@@ -99,6 +99,7 @@ async fn run(
         limits: Default::default(),
         allow_shared_module_replay: false,
         replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     pipeline::run_source(&context, spec).await

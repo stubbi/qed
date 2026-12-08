@@ -388,6 +388,51 @@ async fn staging_codec_preserves_files_and_reports_completed_payload_sizes() {
     assert_eq!(sizes[0], sizes[1]);
 }
 
+/// Distinct runs on one worker use the selected codec for both collectors. The old global/raw
+/// path remains the default, including a raw run after a selected gzip run.
+#[tokio::test]
+async fn staging_canary_is_per_run_for_both_collectors() {
+    let Some(setup) = setup_with(1 << 20, vec![], |s| s.stage_codec_canary = true) else {
+        return;
+    };
+    let data = b"ordinary proof export\n".repeat(3000);
+    let mut sizes = Vec::new();
+    for (i, selected) in [false, true, false].into_iter().enumerate() {
+        let dir = setup.dir.with_file_name(format!("qed-run-fixture-{i}"));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("in/proof.txt"), &data).unwrap();
+        let mut cmd = sh(&dir, "cat ../in/proof.txt > proof.txt");
+        cmd.stage_codec_canary = selected;
+        let (out, _) = run(&setup.exec, cmd).await;
+        assert!(out.ok() && out.sandbox_error.is_none(), "{out:?}");
+        assert_eq!(std::fs::read(dir.join("out/proof.txt")).unwrap(), data);
+        let timing = out.kubernetes_timing.unwrap();
+        let input = timing.attempts[0].stage_in_archive.unwrap();
+        let output = timing.attempts[0].stage_out_archive.unwrap();
+        let codec = if selected { Codec::Gzip1 } else { Codec::Raw };
+        for sample in [input, output] {
+            assert_eq!(sample.codec, codec);
+            if selected {
+                assert!(sample.wire_bytes < sample.raw_bytes);
+            } else {
+                assert_eq!(sample.wire_bytes, sample.raw_bytes);
+            }
+        }
+        sizes.push([input.raw_bytes, output.raw_bytes]);
+        // A different choice for the same run is a typed executor fault before any Job or copy.
+        let jobs = setup.cluster.jobs.lock().unwrap().len();
+        let mut changed = sh(&dir, "/bin/true");
+        changed.stage_codec_canary = !selected;
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let error = setup.exec.run(changed, log).await.unwrap_err();
+        assert!(format!("{error:#}").contains("staging codec cannot change"));
+        assert_eq!(setup.cluster.jobs.lock().unwrap().len(), jobs);
+    }
+    assert_eq!(sizes[0], sizes[1]);
+    assert_eq!(sizes[0], sizes[2]);
+}
+
 /// Runs nothing: each Job succeeds, on the next node of `nodes` (`None`: the node is not known).
 struct PlacingCluster {
     jobs: Mutex<Vec<Job>>,
@@ -546,6 +591,7 @@ struct HoldingCluster {
     collect: Duration,
     out_of_memory: Mutex<usize>,
     exit_codes: Mutex<std::collections::VecDeque<i32>>,
+    volume_barrier: Option<tokio::sync::Barrier>,
     made: Mutex<BTreeMap<String, std::time::Instant>>,
     jobs: Mutex<Vec<Held>>,
 }
@@ -557,6 +603,7 @@ impl HoldingCluster {
             collect,
             out_of_memory: Mutex::new(0),
             exit_codes: Mutex::default(),
+            volume_barrier: None,
             made: Mutex::default(),
             jobs: Mutex::default(),
         }
@@ -589,6 +636,9 @@ impl HoldingCluster {
 #[async_trait]
 impl Cluster for HoldingCluster {
     async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+        if let Some(barrier) = &self.volume_barrier {
+            barrier.wait().await;
+        }
         Ok(())
     }
     async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
@@ -832,7 +882,7 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
         ));
         let (_root, mut exec, dir) = holding(cluster.clone(), |s| {
             many(s);
-            s.stage_codec = codec;
+            s.stage_codec_canary = codec == Codec::Gzip1;
         });
         let staging = Arc::new(MemoryStaging::default());
         exec.staging = staging.clone();
@@ -863,6 +913,8 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
             &["build/solution"],
             memory,
         );
+        export.stage_codec_canary = codec == Codec::Gzip1;
+        build.stage_codec_canary = export.stage_codec_canary;
         if batch {
             export.prestage = Some(Prestage::PairStart);
             build.prestage = export.prestage;
@@ -948,6 +1000,58 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
     }
 }
 
+#[tokio::test]
+async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, base_dir) = holding(cluster.clone(), |s| s.stage_codec_canary = true);
+    for (i, selected) in [false, true, false].into_iter().enumerate() {
+        let dir = base_dir.with_file_name(format!("qed-run-fixture-{i}"));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in/proof.txt"), b"ordinary fixture\n".repeat(3000)).unwrap();
+        let mut command = step_in(&dir, &["in"], &[], None);
+        command.stage_codec_canary = selected;
+        let (out, _) = run(&exec, command.clone()).await;
+        assert!(out.ok(), "{out:?}");
+        let sample = out.kubernetes_timing.unwrap().attempts[0]
+            .stage_in_archive
+            .unwrap();
+        assert_eq!(
+            sample.codec,
+            if selected { Codec::Gzip1 } else { Codec::Raw }
+        );
+        if selected {
+            assert!(sample.wire_bytes < sample.raw_bytes);
+        } else {
+            assert_eq!(sample.wire_bytes, sample.raw_bytes);
+        }
+        command.stage_codec_canary = !selected;
+        let jobs = cluster.jobs("step").len();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(exec.run(command, tx).await.is_err());
+        assert_eq!(cluster.jobs("step").len(), jobs);
+    }
+    // Both callers miss the cached Run before either creates its volume: exercise the check
+    // after insertion as well as the cached path above.
+    let mut racing = HoldingCluster::new(Duration::ZERO, Duration::ZERO);
+    racing.volume_barrier = Some(tokio::sync::Barrier::new(2));
+    let (_root, racing_exec, dir) = holding(Arc::new(racing), |s| s.stage_codec_canary = true);
+    let (raw, gzip) = tokio::join!(
+        racing_exec.volume_of(&dir, Codec::Raw),
+        racing_exec.volume_of(&dir, Codec::Gzip1)
+    );
+    match (raw, gzip) {
+        (Ok(run), Err(error)) => {
+            assert_eq!(run.codec, Codec::Raw);
+            assert!(error.to_string().contains("staging codec cannot change"));
+        }
+        (Err(error), Ok(run)) => {
+            assert_eq!(run.codec, Codec::Gzip1);
+            assert!(error.to_string().contains("staging codec cannot change"));
+        }
+        _ => panic!("exactly one initial codec must win"),
+    }
+}
+
 /// The shared preparation cannot reserve or change a fresh directory another step is using.
 /// If it has ceased to be fresh, preparation does nothing.
 #[tokio::test]
@@ -964,7 +1068,10 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
     ] {
         std::fs::create_dir_all(dir.join(path)).unwrap();
     }
-    let run = exec.volume_of(&dir).await.unwrap();
+    let run = exec
+        .volume_of(&dir, exec.settings.stage_codec)
+        .await
+        .unwrap();
     let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
     let prep = exec.prestage(&dir, &run, Prestage::PairStart);
     tokio::pin!(prep);
@@ -1020,7 +1127,10 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     let staging = Arc::new(MemoryStaging::default());
     exec.staging = staging.clone();
     std::fs::write(dir.join("input"), b"x").unwrap();
-    let run = exec.volume_of(&dir).await.unwrap();
+    let run = exec
+        .volume_of(&dir, exec.settings.stage_codec)
+        .await
+        .unwrap();
     let (_place, _live) = run.placement.enter().await;
     let claimed = run.steps.claim(vec!["input".into()], vec![]).await;
     let paths = vec!["input".into()];
@@ -1042,7 +1152,10 @@ async fn a_copy_out_signs_its_urls_only_after_placement() {
     let (_root, mut exec, dir) = holding(cluster, many);
     let staging = Arc::new(MemoryStaging::default());
     exec.staging = staging.clone();
-    let run = exec.volume_of(&dir).await.unwrap();
+    let run = exec
+        .volume_of(&dir, exec.settings.stage_codec)
+        .await
+        .unwrap();
     let (_place, _live) = run.placement.enter().await;
     let paths = vec!["output".into()];
     let copy = exec.stage_out(&dir, &run, 1, &paths, vec![], 1 << 20);
@@ -1134,11 +1247,13 @@ async fn counted_memory_canary_retries_every_unsuccessful_outcome_at_full_limit(
         let (_root, exec, dir) = holding(cluster.clone(), |s| {
             s.step_memory = "10Gi".into();
             s.run_memory = "20Gi".into();
+            s.stage_codec_canary = true;
         });
         std::fs::create_dir_all(dir.join("sealed")).unwrap();
         let mut cmd = step_in(&dir, &["sealed"], &[], Some(5 << 30));
         cmd.timeout = Duration::from_secs(150);
         cmd.replay_memory_canary = true;
+        cmd.stage_codec_canary = true;
         let (outcome, log) = run(&exec, cmd).await;
         assert_eq!(outcome.exit_code, Some(final_code));
         let jobs = cluster.jobs("step");
@@ -1154,6 +1269,10 @@ async fn counted_memory_canary_retries_every_unsuccessful_outcome_at_full_limit(
         let timing = outcome.kubernetes_timing.as_ref().unwrap();
         assert_eq!(timing.attempts.len(), jobs.len());
         assert_eq!(timing.attempts[0].job_exit_code, Some(first));
+        assert_eq!(
+            timing.attempts[0].stage_in_archive.unwrap().codec,
+            Codec::Gzip1
+        );
         if first != 0 {
             assert_eq!(timing.attempts[1].job_exit_code, Some(final_code));
             let first_pod = &jobs[0].job["spec"]["template"]["spec"];
@@ -1246,7 +1365,10 @@ async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
     std::fs::create_dir_all(dir.join("sealed")).unwrap();
     let mut cmd = step_in(&dir, &["sealed"], &[], None);
     cmd.timeout = Duration::from_secs(120);
-    let run = exec.volume_of(&dir).await.unwrap();
+    let run = exec
+        .volume_of(&dir, exec.settings.stage_codec)
+        .await
+        .unwrap();
     let lock = run.volume.lock().await;
     let job = spec::step_job(
         &exec.settings,
@@ -1712,6 +1834,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         limits: Default::default(),
         allow_shared_module_replay: false,
         replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;

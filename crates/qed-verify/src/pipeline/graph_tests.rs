@@ -320,6 +320,7 @@ async fn run_in_mode(
         allow_shared_module_replay,
         false,
         false,
+        false,
     )
     .await
 }
@@ -331,7 +332,10 @@ async fn run_with_comparator(
     exports: bool,
     counts: bool,
 ) -> Run {
-    run_with_options(root, places, script, exports, None, false, counts, false).await
+    run_with_options(
+        root, places, script, exports, None, false, counts, false, false,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,6 +348,7 @@ async fn run_with_options(
     allow_shared_module_replay: bool,
     counts: bool,
     replay_memory_canary: bool,
+    stage_codec_canary: bool,
 ) -> Run {
     let mut env = environment(root);
     env.comparator.as_mut().unwrap().counts = counts;
@@ -388,6 +393,7 @@ async fn run_with_options(
         limits: Default::default(),
         allow_shared_module_replay,
         replay_memory_canary,
+        stage_codec_canary,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -732,7 +738,18 @@ async fn a_step_that_ran_out_of_memory_says_so() {
 #[tokio::test]
 async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let r = run_with_options(root.path(), 8, all_exit_0, true, Some(0), true, false, true).await;
+    let r = run_with_options(
+        root.path(),
+        8,
+        all_exit_0,
+        true,
+        Some(0),
+        true,
+        false,
+        true,
+        true,
+    )
+    .await;
     let module: Vec<_> = r
         .commands
         .iter()
@@ -744,6 +761,10 @@ async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallba
     assert!(!module[1].replay_memory_canary);
     assert_eq!(module[1].memory, None);
     for c in &r.commands {
+        assert!(
+            c.stage_codec_canary,
+            "every selected run command, including fallback, has the same codec"
+        );
         if step_of(c) != "kernel:module-a" {
             assert!(!c.replay_memory_canary);
         }
@@ -756,6 +777,7 @@ async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallba
 async fn pair_preparation_does_not_change_step_mounts() {
     let r = run(8, all_exit_0, true).await;
     for c in &r.commands {
+        assert!(!c.stage_codec_canary);
         let step = step_of(c);
         assert_eq!(
             c.prestage,
@@ -886,6 +908,7 @@ async fn kernels_run_at_once_in_their_places() {
         limits: Default::default(),
         allow_shared_module_replay: false,
         replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

@@ -30,6 +30,8 @@ pub struct Config {
     pub shared_module_replay: SharedModuleReplay,
     /// Operator-only experiment at 5Gi on the same exact shared replay canary.
     pub replay_memory_canary: bool,
+    /// Operator-only gzip1 trial on the same exact shared replay canary.
+    pub stage_codec_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -225,6 +227,16 @@ impl Config {
             && self.shared_module_replay.allows(env, spec)
     }
 
+    pub fn allows_stage_codec_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.stage_codec_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -264,6 +276,19 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_REPLAY_MEMORY_CANARY must be unset or 5Gi"),
         };
+        let stage_codec_canary = match var("QED_STAGE_CODEC_CANARY").as_deref() {
+            None => false,
+            Some("gzip1") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                        && var("QED_STAGE_CODEC").as_deref().unwrap_or("raw") == "raw",
+                    "QED_STAGE_CODEC_CANARY requires the kube executor, exact QED_SHARED_MODULE_REPLAY canary and raw global codec"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_STAGE_CODEC_CANARY must be unset or gzip1"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -277,6 +302,7 @@ impl Config {
             )?,
             shared_module_replay,
             replay_memory_canary,
+            stage_codec_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -722,6 +748,58 @@ mod tests {
             })
         };
         assert!(!memory(&canary, None, "kube")?.allows_replay_memory_canary(&env, &spec));
+        let codec = |policy: &str, trial: Option<&str>, executor: &str, global: Option<&str>| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(policy),
+                    "QED_STAGE_CODEC_CANARY" => trial,
+                    "QED_STAGE_CODEC" => global,
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(!codec(&canary, None, "kube", None)?.allows_stage_codec_canary(&env, &spec));
+        for global in [None, Some("raw")] {
+            assert!(
+                codec(&canary, Some("gzip1"), "kube", global)?
+                    .allows_stage_codec_canary(&env, &spec)
+            );
+        }
+        for policy in ["off", "all"] {
+            assert!(codec(policy, Some("gzip1"), "kube", None).is_err());
+        }
+        assert!(codec(&canary, Some("gzip1"), "local", None).is_err());
+        assert!(codec(&canary, Some("gzip1"), "kube", Some("gzip1")).is_err());
+        assert!(codec(&canary, Some("gzip1"), "kube", Some("other")).is_err());
+        assert!(codec(&canary, Some("raw"), "kube", None).is_err());
+        let codec_policy = codec(&canary, Some("gzip1"), "kube", None)?;
+        let mut repeat = p.clone();
+        repeat.external_id = "same pair, different request".into();
+        assert!(codec_policy.allows_stage_codec_canary(&env, &Spec::Pair(repeat)));
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!codec_policy.allows_stage_codec_canary(&env, &Spec::Pair(changed)));
+        let mut changed_env = env.clone();
+        changed_env.id.push_str("-other");
+        assert!(!codec_policy.allows_stage_codec_canary(&changed_env, &spec));
+        changed_env.id = env.id.clone();
+        changed_env.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        assert!(!codec_policy.allows_stage_codec_canary(&changed_env, &spec));
+        let unrelated_project = Spec::Project(ProjectSpec {
+            source: "requests".into(),
+            external_id: "project".into(),
+            repo: "https://github.com/example/project".into(),
+            commit: "a".repeat(40),
+            path: None,
+            comparators: vec![],
+        });
+        assert!(!codec_policy.allows_stage_codec_canary(&env, &unrelated_project));
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {

@@ -324,6 +324,7 @@ async fn run_created(
         allow_shared_module_replay: app.config.shared_module_replay.allows(env, spec),
         replay_memory_canary: app.kube.is_some()
             && app.config.allows_replay_memory_canary(env, spec),
+        stage_codec_canary: app.kube.is_some() && app.config.allows_stage_codec_canary(env, spec),
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks)

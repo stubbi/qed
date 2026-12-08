@@ -13,6 +13,7 @@ mod places;
 mod prestage;
 mod replay_memory;
 pub mod spec;
+mod stage_codec;
 pub mod staging;
 mod timing;
 
@@ -51,6 +52,8 @@ struct Run {
     /// The run's id, as `qed.so/run` labels it.
     id: String,
     claim: String,
+    /// Fixed before the run's first copy. Never selected by a sandbox or changed on retry.
+    codec: Codec,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
     volume: tokio::sync::Mutex<RunVolume>,
@@ -143,6 +146,7 @@ impl KubeExecutor {
                 "gzip1" => Codec::Gzip1,
                 _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
             },
+            stage_codec_canary: config.stage_codec_canary,
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         if config.replay_memory_canary {
@@ -197,6 +201,7 @@ impl KubeExecutor {
             settings.run_memory,
             settings.step_memory
         );
+        stage_codec::choose(settings.stage_codec, settings.stage_codec_canary, false)?;
         // What a run needs is measured against the quotas every few seconds.
         spec::run_need(&settings)?;
         // Refused at start-up, where the error names the setting; later a bad name would show only
@@ -222,8 +227,9 @@ impl KubeExecutor {
         self.settings.work_root.join(".qed-staging")
     }
 
-    async fn volume_of(&self, dir: &Path) -> anyhow::Result<Arc<Run>> {
+    async fn volume_of(&self, dir: &Path, codec: Codec) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            stage_codec::check_fixed(v.codec, codec)?;
             return Ok(v.clone());
         }
         let claim = dir
@@ -239,6 +245,7 @@ impl KubeExecutor {
         let v = Arc::new(Run {
             id: run,
             claim,
+            codec,
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
                 seq: 0,
@@ -249,14 +256,17 @@ impl KubeExecutor {
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
-        // Two first steps of a run at once both get the one that went in first.
-        Ok(self
+        // Two first steps of a run at once both get the one that went in first. Check the
+        // winning codec too; a concurrent mismatch may not stage anything on this volume.
+        let run = self
             .runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(dir.to_path_buf())
             .or_insert(v)
-            .clone())
+            .clone();
+        stage_codec::check_fixed(run.codec, codec)?;
+        Ok(run)
     }
 
     /// Run `job` for `run`: on the node of the run's live pods while it has any, and otherwise
@@ -531,7 +541,7 @@ impl KubeExecutor {
             max_entries: Limits::default().max_entries,
         };
         // Inputs have no new project-size cap; the signed plan names both exact lengths.
-        let codec = self.settings.stage_codec;
+        let codec = run.codec;
         let digest = wire::pack(
             std::io::BufWriter::new(local.as_file_mut()),
             codec,
@@ -620,7 +630,7 @@ impl KubeExecutor {
             paths: paths.to_vec(),
             limits: self.limits(max_file_bytes),
             chunk_bytes: self.settings.chunk_bytes,
-            codec: self.settings.stage_codec,
+            codec: run.codec,
             chunk_urls,
             index_url: self
                 .staging
@@ -638,7 +648,7 @@ impl KubeExecutor {
         }
         let index: Index =
             serde_json::from_slice(&self.staging.get_bytes(&index_key, 4096).await?)?;
-        let codec = self.settings.stage_codec;
+        let codec = run.codec;
         let max = self.settings.max_output_bytes;
         let digest = index.checked(codec, max, self.settings.chunk_bytes)?;
         let wire_size = digest.wire_digest(codec, max)?.size;
@@ -783,8 +793,13 @@ impl KubeExecutor {
             )
         })?;
         let mounts = spec::mounts(&dir, cmd)?;
+        let codec = stage_codec::choose(
+            self.settings.stage_codec,
+            self.settings.stage_codec_canary,
+            cmd.stage_codec_canary,
+        )?;
         let start = Instant::now();
-        let volume = self.volume_of(&dir).await;
+        let volume = self.volume_of(&dir, codec).await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = volume?;
         let rels: Vec<String> = mounts

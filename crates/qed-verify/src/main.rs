@@ -198,6 +198,7 @@ async fn run(
         limits: Limits::default(),
         allow_shared_module_replay: false,
         replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     let out = match &spec {
@@ -270,6 +271,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 limits: Limits::default(),
                 allow_shared_module_replay: false,
                 replay_memory_canary: false,
+                stage_codec_canary: false,
                 modules: None,
             };
             let roots = if roots.is_empty() {
@@ -352,6 +354,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 scratch: vec![],
                 prestage: None,
                 memory: None,
+                replay_memory_canary: false,
+                replay_retry_deadline: None,
+                stage_codec_canary: false,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

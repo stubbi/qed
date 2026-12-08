@@ -38,6 +38,27 @@ CPU and has a 512 MiB memory limit.
   completed. These are packed payload sizes, excluding plans, indexes and retries,
   not network byte counters.
 
+## Exact-pair qualification
+
+Keep `QED_STAGE_CODEC=raw` (the default). The proposed `QED_STAGE_CODEC_CANARY=gzip1` is accepted
+only with the Kubernetes executor and `QED_SHARED_MODULE_REPLAY=canary:...` (ADR 0026). It reuses
+that policy's exact environment ID, library image digest and pair input fingerprint. This is a
+separate opt-in from the counted replay memory tier. No candidate can set it. Other pairs and
+projects retain raw staging, even on the same worker.
+
+The trusted pipeline supplies the choice for the whole run. The executor fixes it when it records
+the run's volume and checks it again for each step and retry, including two initial steps racing
+to create the volume. A mismatch faults before copying. The batch preparation and both collectors
+use the fixed codec. No additional credentials, mounts, permissions, output limits or verifier
+trust rules change. Setting a global gzip codec and this canary together is refused.
+
+A raw baseline and the gzip trial must use the same pinned images and sealed pair. Measure the
+actual collection path under the production limits, including worker compression/decompression,
+copy Job times, object transport and verdict evidence. A smaller archive on a host does not
+measure staging latency or collector resource use. Qualify the staging and replay memory trials
+individually before comparing them together. Leave the canary unset until the reviewed production
+qualification; remove it to return the exact pair to raw without changing other runs.
+
 ## Qualification and rollout
 
 1. Keep raw as the production default. Land the worker and verifier that both
@@ -55,8 +76,7 @@ CPU and has a 512 MiB memory limit.
    during encoding and decoding. The production Kubernetes step telemetry does not
    currently include trusted CPU or peak memory samples; do not substitute zero or
    parse a step's log. Compare the same pinned inputs, images and resource limits.
-4. Enable only in an explicitly configured qualification worker after the matching
-   verifier is live. If it reduces end-to-end verification latency without increasing
+4. Enable only in a reviewed exact-pair qualification after the matching verifier is live. If it reduces end-to-end verification latency without increasing
    faults or exceeding resource limits, consider enabling in the production worker
    through the reviewed cloud configuration. Revert to `raw` to stop using gzip.
 

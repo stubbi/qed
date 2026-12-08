@@ -472,7 +472,10 @@ the unchanged archive and path checks. When completed, staging records `stage_in
 and `wire_bytes`, excluding plan and index bytes and retransmissions. Input sizes sum copies
 completed by the attempt, including the initial pair batch if this attempt ran it. Another
 step waiting for that batch records no bytes for the same copy. Missing fields are not
-measurements. Keep raw as the default pending actual production measurements.
+measurements. Keep raw as the default pending actual production measurements. The optional gzip
+staging trial requires the exact shared replay canary (ADR 0034). The worker fixes its codec for
+the entire run, including preparation, both collectors and all retries. A different choice for the
+same run faults before staging; other runs retain the global raw codec.
 
 **What the trusted side reads.** The exit code or signal comes from the container's status in the
 API server, never from the step. The log is the pod's log, read through the API server and stored

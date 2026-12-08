@@ -195,6 +195,8 @@ pub struct Context<'a> {
     pub allow_shared_module_replay: bool,
     /// Exact operator-selected Kubernetes pair canary, never a candidate setting.
     pub replay_memory_canary: bool,
+    /// Trusted exact-pair gzip staging trial; never set by a submitted spec.
+    pub stage_codec_canary: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -904,6 +906,7 @@ impl<'a> Context<'a> {
             memory: None,
             replay_memory_canary: false,
             replay_retry_deadline: None,
+            stage_codec_canary: self.stage_codec_canary,
         }
     }
 

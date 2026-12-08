@@ -54,6 +54,8 @@ pub struct Command {
     pub replay_memory_canary: bool,
     /// Trusted absolute deadline for a full-limit retry of this replay canary.
     pub replay_retry_deadline: Option<Instant>,
+    /// Trusted run metadata; every step and retry of a selected pair uses the same codec.
+    pub stage_codec_canary: bool,
 }
 
 /// The one set of files the trusted pipeline can prepare together before independent steps.
