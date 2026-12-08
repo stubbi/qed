@@ -38,6 +38,8 @@ pub struct Config {
     pub warm_placement_canary: bool,
     /// Operator-only batching of prepared advisory export-reader inputs.
     pub pair_readers_prestage_canary: bool,
+    /// Operator-only bounded terminal observation for the exact Kubernetes pair.
+    pub fast_terminal_poll_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -286,6 +288,16 @@ impl Config {
                 .all(|k| k.input != qed_verify::env::KernelInput::Export || !k.counts)
     }
 
+    pub fn allows_fast_terminal_poll_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.fast_terminal_poll_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -381,6 +393,18 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_PAIR_READERS_PRESTAGE_CANARY must be unset or on"),
         };
+        let fast_terminal_poll_canary = match var("QED_FAST_TERMINAL_POLL_CANARY").as_deref() {
+            None => false,
+            Some("on") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
+                    "QED_FAST_TERMINAL_POLL_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_FAST_TERMINAL_POLL_CANARY must be unset or on"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -398,6 +422,7 @@ impl Config {
             comparator_derive_canary,
             warm_placement_canary,
             pair_readers_prestage_canary,
+            fast_terminal_poll_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -1022,6 +1047,31 @@ mod tests {
         }
         assert!(reader(&canary, Some("on"), "local").is_err());
         assert!(reader(&canary, Some("all"), "kube").is_err());
+        let fast_poll = |policy: &str, trial: Option<&str>, executor: &str| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(policy),
+                    "QED_FAST_TERMINAL_POLL_CANARY" => trial,
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(!fast_poll(&canary, None, "kube")?.allows_fast_terminal_poll_canary(&env, &spec));
+        let poll = fast_poll(&canary, Some("on"), "kube")?;
+        assert!(poll.allows_fast_terminal_poll_canary(&env, &spec));
+        assert!(!poll.allows_fast_terminal_poll_canary(&changed_env, &spec));
+        assert!(!poll.allows_fast_terminal_poll_canary(&env, &unrelated_project));
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!poll.allows_fast_terminal_poll_canary(&env, &Spec::Pair(changed)));
+        for policy in ["off", "all"] {
+            assert!(fast_poll(policy, Some("on"), "kube").is_err());
+        }
+        assert!(fast_poll(&canary, Some("on"), "local").is_err());
+        assert!(fast_poll(&canary, Some("all"), "kube").is_err());
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {

@@ -16,6 +16,7 @@ pub mod spec;
 mod stage_codec;
 mod stage_timing;
 pub mod staging;
+mod terminal_poll;
 mod timing;
 mod warm_placement;
 
@@ -59,6 +60,8 @@ struct Run {
     codec: Codec,
     /// Trusted optional scheduling hint, fixed for the run.
     warm_placement_canary: bool,
+    /// Trusted terminal polling policy fixed across steps and memory retries.
+    fast_terminal_poll: bool,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
     volume: tokio::sync::Mutex<RunVolume>,
@@ -246,6 +249,11 @@ impl KubeExecutor {
         })
     }
 
+    /// Used only after the worker selects the trusted exact-pair polling canary.
+    pub(crate) fn fast_terminal_poll(&self) -> FastTerminalExecutor<'_> {
+        FastTerminalExecutor { inner: self }
+    }
+
     fn staging_dir(&self) -> PathBuf {
         self.settings.work_root.join(".qed-staging")
     }
@@ -255,9 +263,14 @@ impl KubeExecutor {
         dir: &Path,
         codec: Codec,
         warm_placement_canary: bool,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
             stage_codec::check_fixed(v.codec, codec)?;
+            anyhow::ensure!(
+                v.fast_terminal_poll == fast_terminal_poll,
+                "terminal polling policy cannot change during a run"
+            );
             return Ok(v.clone());
         }
         let claim = dir
@@ -275,6 +288,7 @@ impl KubeExecutor {
             claim,
             codec,
             warm_placement_canary: warm_placement_canary && self.settings.warm_library.is_some(),
+            fast_terminal_poll,
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
                 seq: 0,
@@ -296,6 +310,10 @@ impl KubeExecutor {
             .or_insert(v)
             .clone();
         stage_codec::check_fixed(run.codec, codec)?;
+        anyhow::ensure!(
+            run.fast_terminal_poll == fast_terminal_poll,
+            "terminal polling policy cannot change during a run"
+        );
         Ok(run)
     }
 
@@ -464,7 +482,9 @@ impl KubeExecutor {
             );
             wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
         }
-        let running = self.cluster.run_job(&job, wait, log);
+        let running = self
+            .cluster
+            .run_job(&job, wait, log, run.fast_terminal_poll);
         tokio::pin!(running);
         let ran = loop {
             tokio::select! {
@@ -603,8 +623,9 @@ impl KubeExecutor {
                 &["sealed/challenge", "in/solution"],
                 &["build/solution", "exports/describe-challenge"],
             ),
-            // Both readers already require one of these roots. Exports are checked and copied
-            // by each ordinary step, as before. No new paths become visible in either pod.
+            // Both readers require the common exports root. Merge its missing parent metadata
+            // with the private configs when the exported content is already on the volume.
+            // Each reader still checks and copies its ordinary mounts before dispatch.
             Prestage::PairExportReaders => (prestage::READER_ROOTS, &[]),
         };
         let reads: Vec<String> = reads.iter().copied().map(String::from).collect();
@@ -679,7 +700,11 @@ impl KubeExecutor {
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                transfer::diff(&now, &vol.on_volume, paths)
+                if reader_batch {
+                    prestage::reader_diff(&now, &vol.on_volume, paths)
+                } else {
+                    transfer::diff(&now, &vol.on_volume, paths)
+                }
             };
             let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
             if !run.steps.read_while_running(&changed, claimed) {
@@ -932,6 +957,7 @@ impl KubeExecutor {
         log: &Sender<Vec<u8>>,
         memory_limit_bytes: u64,
         timings: &mut KubernetesStepTiming,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let mut timing = KubernetesAttemptTiming {
@@ -946,7 +972,9 @@ impl KubeExecutor {
                 }),
             ..Default::default()
         };
-        let result = self.run_measured(cmd, log, &mut timing).await;
+        let result = self
+            .run_measured(cmd, log, &mut timing, fast_terminal_poll)
+            .await;
         timing.total_elapsed_ms = elapsed_ms(start);
         timings.attempts.push(timing);
         result
@@ -958,6 +986,7 @@ impl KubeExecutor {
         cmd: &Command,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
@@ -972,7 +1001,9 @@ impl KubeExecutor {
             cmd.stage_codec_canary,
         )?;
         let start = Instant::now();
-        let volume = self.volume_of(&dir, codec, cmd.warm_placement_canary).await;
+        let volume = self
+            .volume_of(&dir, codec, cmd.warm_placement_canary, fast_terminal_poll)
+            .await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = volume?;
         let rels: Vec<String> = mounts
@@ -1160,6 +1191,7 @@ impl KubeExecutor {
         asked: u64,
         most: u64,
         timings: &mut KubernetesStepTiming,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let read_only_replay = cmd.stage == Stage::Replay
             && cmd.rw.is_empty()
@@ -1185,10 +1217,12 @@ impl KubeExecutor {
                 "the counted replay memory canary requires a read-only replay at 5Gi with a 10Gi full limit"
             );
             return self
-                .run_counted_replay_canary(cmd, log, asked, most, timings)
+                .run_counted_replay_canary(cmd, log, asked, most, timings, fast_terminal_poll)
                 .await;
         }
-        let first = self.run_once(&cmd, log, asked, timings).await?;
+        let first = self
+            .run_once(&cmd, log, asked, timings, fast_terminal_poll)
+            .await?;
         if first.out_of_memory.is_none() {
             return Ok(first);
         }
@@ -1220,6 +1254,7 @@ impl KubeExecutor {
                 log,
                 most,
                 timings,
+                fast_terminal_poll,
             )
             .await?;
         Ok(Outcome {
@@ -1237,10 +1272,13 @@ impl KubeExecutor {
         asked: u64,
         most: u64,
         timings: &mut KubernetesStepTiming,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         // A typed error (including NoRoom) is not a process outcome and must propagate.
-        let first = self.run_once(&cmd, log, asked, timings).await?;
+        let first = self
+            .run_once(&cmd, log, asked, timings, fast_terminal_poll)
+            .await?;
         let evidence = timings
             .attempts
             .last_mut()
@@ -1278,7 +1316,8 @@ impl KubeExecutor {
         };
         let retry_timings = &mut *timings;
         let again = local::capture_retry_log(log, |retry_log| async move {
-            self.run_once(&retry, &retry_log, most, retry_timings).await
+            self.run_once(&retry, &retry_log, most, retry_timings, fast_terminal_poll)
+                .await
         })
         .await?;
         let submitted = timings
@@ -1334,14 +1373,18 @@ fn fault(why: String) -> Outcome {
     }
 }
 
-#[async_trait]
-impl Executor for KubeExecutor {
-    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+impl KubeExecutor {
+    async fn run_with_terminal_poll(
+        &self,
+        cmd: Command,
+        log: Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = spec::memory_bytes(&self.settings.step_memory)?;
         let mut timings = KubernetesStepTiming::default();
         let result = self
-            .run_with_memory_retry(cmd, &log, asked, most, &mut timings)
+            .run_with_memory_retry(cmd, &log, asked, most, &mut timings, fast_terminal_poll)
             .await;
         match result {
             Ok(mut outcome) => {
@@ -1350,6 +1393,13 @@ impl Executor for KubeExecutor {
             }
             Err(error) => Err(KubernetesTimingError::new(error, timings).into()),
         }
+    }
+}
+
+#[async_trait]
+impl Executor for KubeExecutor {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+        self.run_with_terminal_poll(cmd, log, false).await
     }
 
     async fn finish(&self, work: &Path) {
@@ -1386,6 +1436,42 @@ impl Executor for KubeExecutor {
 
     fn host(&self) -> String {
         "kubernetes".into()
+    }
+}
+
+/// A run-scoped executor for the operator-selected canary, with identical execution and cleanup.
+pub(crate) struct FastTerminalExecutor<'a> {
+    inner: &'a KubeExecutor,
+}
+
+#[async_trait]
+impl Executor for FastTerminalExecutor<'_> {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+        self.inner.run_with_terminal_poll(cmd, log, true).await
+    }
+
+    async fn finish(&self, work: &Path) {
+        self.inner.finish(work).await
+    }
+
+    fn steps_at_once(&self) -> usize {
+        self.inner.steps_at_once()
+    }
+
+    fn minimum_step_timeout(&self) -> Duration {
+        self.inner.minimum_step_timeout()
+    }
+
+    fn sandbox(&self) -> String {
+        self.inner.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.inner.image()
+    }
+
+    fn host(&self) -> String {
+        self.inner.host()
     }
 }
 

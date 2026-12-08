@@ -39,9 +39,9 @@ pub(super) fn snapshot(
     Ok(Some(now))
 }
 
-pub(super) const READER_ROOTS: &[&str] = &["scratch", "comparator"];
+pub(super) const READER_ROOTS: &[&str] = &["scratch", "comparator", "exports"];
 
-/// Optional reader preparation may copy only completed ordinary input trees. If either root is
+/// Optional reader preparation may copy only completed ordinary input trees. If a root is
 /// missing or cannot be scanned as expected, the normal step-local copies keep their checks.
 pub(super) fn reader_snapshot(root: &Path, paths: &[String]) -> Option<BTreeMap<String, Item>> {
     if !paths
@@ -61,6 +61,31 @@ pub(super) fn reader_snapshot(root: &Path, paths: &[String]) -> Option<BTreeMap<
             .values()
             .all(|item| matches!(item, Item::Dir | Item::File { .. })))
     .then_some(now)
+}
+
+/// Input readers mount the common exports directory. Stage-out records the explicit child paths,
+/// not their implicit parent directory. Include that directory record in the shared batch if all
+/// export content is unchanged. If any export data differs (including a legacy renamed export),
+/// leave the whole exports tree to the readers' ordinary checked staging instead.
+pub(super) fn reader_diff(
+    now: &BTreeMap<String, Item>,
+    on_volume: &BTreeMap<String, Item>,
+    paths: &[String],
+) -> (BTreeMap<String, Item>, Vec<String>) {
+    let (mut send, mut removed) = transfer::diff(now, on_volume, paths);
+    let exports = |p: &str| p == "exports" || p.starts_with("exports/");
+    let changed = on_volume
+        .get("exports")
+        .is_some_and(|item| *item != Item::Dir)
+        || send
+            .iter()
+            .any(|(path, item)| exports(path) && (path != "exports" || *item != Item::Dir))
+        || removed.iter().any(|path| exports(path));
+    if changed {
+        send.retain(|path, _| !exports(path));
+        removed.retain(|path| !exports(path));
+    }
+    (send, removed)
 }
 
 /// The batch must never copy a step's existing outputs, even if a later trusted caller would
@@ -94,10 +119,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("scratch")).unwrap();
         std::fs::write(root.path().join("scratch/kernel.json"), "{}").unwrap();
-        let paths = vec!["scratch".to_string(), "comparator".to_string()];
+        let paths = READER_ROOTS
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>();
         assert!(reader_snapshot(root.path(), &paths).is_none());
         std::fs::create_dir_all(root.path().join("comparator/tmp")).unwrap();
         std::fs::write(root.path().join("comparator/comparator.json"), "{}").unwrap();
+        assert!(reader_snapshot(root.path(), &paths).is_none());
         std::fs::create_dir(root.path().join("exports")).unwrap();
         std::fs::write(root.path().join("exports/solution.ndjson"), "export").unwrap();
         let snap = reader_snapshot(root.path(), &paths).unwrap();
@@ -105,7 +134,69 @@ mod tests {
         assert!(snap.contains_key("scratch/kernel.json"));
         assert!(snap.contains_key("comparator/comparator.json"));
         assert!(snap.contains_key("comparator/tmp"));
-        assert!(!snap.keys().any(|p| p.starts_with("exports")));
+        assert_eq!(snap.get("exports"), Some(&Item::Dir));
+        assert!(snap.contains_key("exports/solution.ndjson"));
+    }
+
+    #[test]
+    fn reader_batch_repairs_common_parent_metadata_without_copying_changed_exports() {
+        let root = tempfile::tempdir().unwrap();
+        for path in ["scratch", "comparator", "exports/describe-solution"] {
+            std::fs::create_dir_all(root.path().join(path)).unwrap();
+        }
+        for (path, data) in [
+            ("scratch/kernel.json", "{}"),
+            ("comparator/comparator.json", "{}"),
+            ("exports/challenge.ndjson", "challenge"),
+            ("exports/solution.ndjson", "solution"),
+            ("exports/describe-solution/statement", "description"),
+        ] {
+            std::fs::write(root.path().join(path), data).unwrap();
+        }
+        let paths = READER_ROOTS
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>();
+        let volume = transfer::scan(
+            root.path(),
+            &[
+                "exports/challenge.ndjson".into(),
+                "exports/solution.ndjson".into(),
+                "exports/describe-solution".into(),
+            ],
+        )
+        .unwrap();
+        assert!(!volume.contains_key("exports"));
+        let snap = reader_snapshot(root.path(), &paths).unwrap();
+        let (send, removed) = reader_diff(&snap, &volume, &paths);
+        assert!(removed.is_empty());
+        assert_eq!(send.get("exports"), Some(&Item::Dir));
+        assert!(!send.keys().any(|p| p.starts_with("exports/")));
+        assert!(
+            send.contains_key("scratch/kernel.json")
+                && send.contains_key("comparator/comparator.json")
+        );
+
+        // The verifier pin may no longer qualify local derivation. Normal step staging owns
+        // the newly renamed file and any other actual change; the batch still copies configs.
+        std::fs::write(
+            root.path().join("exports/solution-as-target.ndjson"),
+            "renamed solution",
+        )
+        .unwrap();
+        let snap = reader_snapshot(root.path(), &paths).unwrap();
+        let (send, removed) = reader_diff(&snap, &volume, &paths);
+        assert!(removed.is_empty() && !send.keys().any(|p| p.starts_with("exports")));
+        assert!(send.contains_key("scratch/kernel.json"));
+        let ordinary = transfer::scan(root.path(), &["exports".into()]).unwrap();
+        let (send, _) = transfer::diff(&ordinary, &volume, &["exports".into()]);
+        assert!(send.contains_key("exports/solution-as-target.ndjson"));
+
+        std::fs::remove_file(root.path().join("exports/solution-as-target.ndjson")).unwrap();
+        std::fs::remove_file(root.path().join("exports/challenge.ndjson")).unwrap();
+        let snap = reader_snapshot(root.path(), &paths).unwrap();
+        let (send, removed) = reader_diff(&snap, &volume, &paths);
+        assert!(removed.is_empty() && !send.keys().any(|p| p.starts_with("exports")));
     }
 
     #[test]

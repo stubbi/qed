@@ -307,7 +307,16 @@ async fn run_created(
         .await
         .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
         .unwrap_or(true);
-    let executor = crate::room::Watched::new(app.executor.as_ref());
+    let fast_terminal = app
+        .kube
+        .as_ref()
+        .filter(|_| app.config.allows_fast_terminal_poll_canary(env, spec))
+        .map(|kube| kube.fast_terminal_poll());
+    let inner: &dyn pipeline::Executor = match &fast_terminal {
+        Some(selected) => selected,
+        None => app.executor.as_ref(),
+    };
+    let executor = crate::room::Watched::new(inner);
     let ctx = Context {
         env,
         reference,

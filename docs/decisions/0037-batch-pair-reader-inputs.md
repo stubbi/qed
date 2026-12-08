@@ -12,6 +12,17 @@ seconds for 527 bytes (349 on the wire), including its wait behind the other
 copy. These intervals cannot be added. The time of a collect Job and the wait
 for the run's copy lock matter even when the transfer is small.
 
+The first clean reader-batch trial finished in 179.238 seconds. Its shared
+collector Job took 28.126 seconds; another ordinary input collector took
+14.098 seconds. The attempt's aggregate archive size was 1,075 raw bytes.
+The worker records paths explicitly returned from a stage-out archive. Creating
+an implicit parent directory for a child is not an explicit archive entry, so
+its `on_volume` map can hold identical NDJSON files and described directories
+without the common `exports` directory record. An ordinary read of that whole
+root sends the missing directory metadata. An ordinary fixture with the same
+child-only record reproduced the extra collector; the production archive's
+individual entries were not observed.
+
 ## Decision
 
 Leave `QED_PAIR_READERS_PRESTAGE_CANARY` unset. The operator may set it to `on`
@@ -27,11 +38,16 @@ existing path. The preparation barrier does not wait for any sandboxed reader,
 acquire an execution place or hold the export parsing turn during dispatch.
 
 The first dispatched reader requests one fixed optional input batch. It copies
-only the worker-prepared `scratch` and `comparator` roots. The second reader can
-reuse the batch, even if the first reader is still running. The initial pair
-batch of ADR 0024 has its own independent marker. Both readers still compare
-and copy their own mounts as needed; a difference in the exports can require a
-further collector. No reader receives the other's mount.
+the worker-prepared `scratch` and `comparator` roots and checks the common
+read-only `exports` root. If every export descendant agrees with the tracked
+volume and there are no export removals, it includes the missing `exports`
+directory record in that same archive. It sends no export file bytes in the
+shared batch. If any export content differs, including a legacy renamed export
+when ADR 0035's verifier qualification does not match, it leaves the entire
+exports tree to ordinary step staging as before. The second reader can reuse
+the batch, even if the first reader is still running. The initial pair batch
+has its own independent marker. Both readers still compare and copy their own
+mounts as needed. No reader receives the other's mount.
 
 The batch holds read claims for those fixed roots before the normal per-step
 claims, and uses the existing copy lock, archive, limits and digest checks. A
@@ -53,7 +69,8 @@ Compare the same sealed pair, verifier and library pins, resource limits and
 other canary settings with and without this flag. Check the complete reader
 commands and mount sets, required kernel results, export and archive digests,
 copy Job counts and stage-in intervals. Repeat both orders with raw and gzip
-fixtures, then measure actual gVisor staging and the complete run on warm and
+fixtures whose export children are recorded without parent metadata; check
+that changed exports stay on the ordinary path. Then measure actual gVisor staging and the complete run on warm and
 cold nodes. Include concurrent runs and advisory memory retries. An input batch
 is not a new verdict and a smaller count of collectors does not prove a latency
 saving. Enable only after independent review and a same-release baseline. Remove

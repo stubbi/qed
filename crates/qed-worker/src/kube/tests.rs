@@ -223,6 +223,7 @@ impl Cluster for FakeCluster {
         job: &Job,
         _wait: Duration,
         log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
@@ -338,7 +339,7 @@ fn sh(dir: &Path, script: &str) -> Command {
     }
 }
 
-async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
+async fn run(exec: &dyn Executor, cmd: Command) -> (Outcome, String) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut log = Vec::new();
     let drain = async {
@@ -452,6 +453,7 @@ impl Cluster for PlacingCluster {
         job: &Job,
         _wait: Duration,
         _log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let node = self.nodes.lock().unwrap().remove(0);
@@ -564,6 +566,7 @@ struct Held {
     start: std::time::Instant,
     end: std::time::Instant,
     job: Value,
+    fast_terminal_poll: bool,
 }
 
 impl Held {
@@ -653,6 +656,7 @@ impl Cluster for HoldingCluster {
         job: &Job,
         _wait: Duration,
         log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
@@ -664,6 +668,7 @@ impl Cluster for HoldingCluster {
             start,
             end: std::time::Instant::now(),
             job: serde_json::to_value(job)?,
+            fast_terminal_poll,
         });
         let oom = step && {
             let mut left = self.out_of_memory.lock().unwrap();
@@ -1037,15 +1042,20 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
     }
 }
 
-/// Reader preparation is independent of the initial batch. It copies only the two prepared
-/// roots, once, with the existing wire checks. Each reader still has its isolated mount list.
+/// Reader preparation is independent of the initial batch and polling policy. It copies the
+/// prepared files and common parent metadata once, with the existing wire checks. Each reader
+/// still has its isolated mount list.
 #[tokio::test]
 async fn pair_export_readers_share_one_config_copy_in_either_order() {
-    for (codec, comparator_first) in [
-        (Codec::Raw, false),
-        (Codec::Raw, true),
-        (Codec::Gzip1, false),
-        (Codec::Gzip1, true),
+    for (codec, comparator_first, fast_poll) in [
+        (Codec::Raw, false, false),
+        (Codec::Raw, true, false),
+        (Codec::Gzip1, false, false),
+        (Codec::Gzip1, true, false),
+        (Codec::Raw, false, true),
+        (Codec::Raw, true, true),
+        (Codec::Gzip1, false, true),
+        (Codec::Gzip1, true, true),
     ] {
         let cluster = Arc::new(HoldingCluster::new(
             Duration::from_millis(30),
@@ -1065,7 +1075,9 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
         ] {
             std::fs::create_dir_all(dir.join(path)).unwrap();
         }
-        let volume = exec.volume_of(&dir, codec, false).await.unwrap();
+        let fast = exec.fast_terminal_poll();
+        let executor: &dyn Executor = if fast_poll { &fast } else { &exec };
+        let volume = exec.volume_of(&dir, codec, false, fast_poll).await.unwrap();
         assert!(
             exec.prestage(
                 &dir,
@@ -1079,10 +1091,38 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
             .unwrap()
             .is_some()
         );
-        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled export").unwrap();
-        let mut seed = step_in(&dir, &["exports"], &[], Some(2 << 30));
+        // Stage-out records each export and description path, not the implicit parent directory.
+        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled solution").unwrap();
+        std::fs::write(dir.join("exports/challenge.ndjson"), b"compiled challenge").unwrap();
+        std::fs::create_dir(dir.join("exports/describe-solution")).unwrap();
+        std::fs::write(
+            dir.join("exports/describe-solution/statement"),
+            b"description",
+        )
+        .unwrap();
+        let mut seed = step_in(
+            &dir,
+            &[
+                "exports/solution.ndjson",
+                "exports/challenge.ndjson",
+                "exports/describe-solution",
+            ],
+            &[],
+            Some(2 << 30),
+        );
         seed.stage_codec_canary = codec == Codec::Gzip1;
-        assert!(run(&exec, seed).await.0.ok());
+        assert!(run(executor, seed).await.0.ok());
+        {
+            let known = volume.volume.lock().await;
+            assert!(!known.on_volume.contains_key("exports"));
+            assert!(known.on_volume.contains_key("exports/solution.ndjson"));
+            assert!(known.on_volume.contains_key("exports/challenge.ndjson"));
+            assert!(
+                known
+                    .on_volume
+                    .contains_key("exports/describe-solution/statement")
+            );
+        }
         let copies_before = cluster.jobs("in").len();
         std::fs::create_dir_all(dir.join("scratch")).unwrap();
         std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
@@ -1097,9 +1137,9 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
         cmp.stage_codec_canary = kernel.stage_codec_canary;
         cmp.prestage = kernel.prestage;
         let (a, b) = if comparator_first {
-            tokio::join!(run(&exec, cmp), run(&exec, kernel))
+            tokio::join!(run(executor, cmp), run(executor, kernel))
         } else {
-            tokio::join!(run(&exec, kernel), run(&exec, cmp))
+            tokio::join!(run(executor, kernel), run(executor, cmp))
         };
         assert!(a.0.ok() && b.0.ok());
         let attempts = [&a.0, &b.0].map(|o| &o.kubernetes_timing.as_ref().unwrap().attempts[0]);
@@ -1170,9 +1210,18 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
                 "comparator",
                 "comparator/comparator.json",
                 "comparator/tmp",
+                "exports",
                 "scratch",
                 "scratch/kernel.json"
             ]
+        );
+        assert!(
+            cluster
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|job| job.fast_terminal_poll == fast_poll)
         );
         for step in cluster.jobs("step").iter().skip(1) {
             let c = &step.job["spec"]["template"]["spec"]["containers"][0];
@@ -1253,8 +1302,8 @@ async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
     racing.volume_barrier = Some(tokio::sync::Barrier::new(2));
     let (_root, racing_exec, dir) = holding(Arc::new(racing), |s| s.stage_codec_canary = true);
     let (raw, gzip) = tokio::join!(
-        racing_exec.volume_of(&dir, Codec::Raw, false),
-        racing_exec.volume_of(&dir, Codec::Gzip1, false)
+        racing_exec.volume_of(&dir, Codec::Raw, false, false),
+        racing_exec.volume_of(&dir, Codec::Gzip1, false, false)
     );
     match (raw, gzip) {
         (Ok(run), Err(error)) => {
@@ -1286,7 +1335,7 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
         std::fs::create_dir_all(dir.join(path)).unwrap();
     }
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false)
+        .volume_of(&dir, exec.settings.stage_codec, false, false)
         .await
         .unwrap();
     let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
@@ -1347,7 +1396,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     exec.staging = staging.clone();
     std::fs::write(dir.join("input"), b"x").unwrap();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false)
+        .volume_of(&dir, exec.settings.stage_codec, false, false)
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
@@ -1384,7 +1433,7 @@ async fn a_copy_out_signs_its_urls_only_after_placement() {
     let staging = Arc::new(MemoryStaging::default());
     exec.staging = staging.clone();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false)
+        .volume_of(&dir, exec.settings.stage_codec, false, false)
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
@@ -1509,6 +1558,57 @@ async fn warm_placement_is_one_soft_hint_and_preserves_unknown_evidence() {
             usize::from(selected)
         );
     }
+}
+
+#[tokio::test]
+async fn terminal_poll_policy_is_fixed_per_run_for_its_steps_collectors_and_retries() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    let other = dir.with_file_name("qed-run-fedcba98-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    for root in [&dir, &other] {
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::write(root.join("in/proof.txt"), b"ordinary proof input").unwrap();
+    }
+    // The base executor remains unchanged even while a selected run uses the same cluster.
+    let fast = exec.fast_terminal_poll();
+    assert!(run(&exec, step_in(&other, &["in"], &[], None)).await.0.ok());
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (out, _) = run(&fast, step_in(&dir, &["in"], &[], Some(2 << 30))).await;
+    assert!(out.ok());
+    assert_eq!(out.ran_out_of_memory_at, Some(2 << 30));
+    assert_eq!(out.kubernetes_timing.unwrap().attempts.len(), 2);
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    // The fake collector writes no output index. Its Job was nevertheless observed.
+    let (out, _) = run(&fast, step_in(&dir, &["in"], &["out"], None)).await;
+    assert!(out.sandbox_error.is_some());
+    {
+        let jobs = cluster.jobs.lock().unwrap();
+        assert!(jobs.iter().any(|j| j.is("out")));
+        for j in jobs.iter() {
+            assert_eq!(
+                j.fast_terminal_poll,
+                j.name.starts_with("qed-0f6b1d2e-"),
+                "{}",
+                j.name
+            );
+        }
+    }
+
+    // Changing the policy on an existing run faults before submitting another Job.
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let before = cluster.jobs.lock().unwrap().len();
+    let err = exec
+        .run(step_in(&dir, &["in"], &[], None), log)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("terminal polling policy cannot change")
+    );
+    assert_eq!(cluster.jobs.lock().unwrap().len(), before);
+    fast.finish(&dir).await;
+    let (out, _) = run(&exec, step_in(&other, &["in"], &[], None)).await;
+    assert!(out.ok());
 }
 
 #[tokio::test]
@@ -1726,7 +1826,7 @@ async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
     let mut cmd = step_in(&dir, &["sealed"], &[], None);
     cmd.timeout = Duration::from_secs(120);
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false)
+        .volume_of(&dir, exec.settings.stage_codec, false, false)
         .await
         .unwrap();
     let lock = run.volume.lock().await;
@@ -2282,6 +2382,7 @@ impl Cluster for RoomCluster {
         job: &Job,
         _wait: Duration,
         _log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap();
         self.jobs.lock().unwrap().push(name.clone());
