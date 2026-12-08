@@ -270,14 +270,15 @@ async fn environment_exists(st: &AppState, id: &str) -> Result<bool, ApiError> {
     )
 }
 
-/// `GET /api/v1/modules/{key}`
+/// `GET /api/v1/modules/{key}`: the preferred visible record, or one exact verification.
 pub async fn get(
     State(st): State<Shared>,
     headers: HeaderMap,
     Path(key): Path<String>,
+    ApiQuery(query): ApiQuery<ModuleQuery>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer(&st, Some(&headers)).await?;
-    let m = module_json(&st, &key, viewer).await?;
+    let m = module_json_for_verification(&st, &key, viewer, query.verification_id).await?;
     let mut resp = Json(&m).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -321,7 +322,7 @@ pub async fn find(
 }
 
 #[derive(Deserialize)]
-pub struct CompiledQuery {
+pub struct ModuleQuery {
     verification_id: Option<Uuid>,
 }
 
@@ -338,7 +339,7 @@ pub async fn compiled(
     method: Method,
     headers: HeaderMap,
     Path(key): Path<String>,
-    ApiQuery(query): ApiQuery<CompiledQuery>,
+    ApiQuery(query): ApiQuery<ModuleQuery>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer(&st, Some(&headers)).await?;
     let m = module_json_for_verification(&st, &key, viewer, query.verification_id).await?;

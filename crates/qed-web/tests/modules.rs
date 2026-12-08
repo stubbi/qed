@@ -283,6 +283,14 @@ async fn private_modules_are_seen_only_by_their_client() {
     .await
     .unwrap();
     let next = record_batch_attempt(&db.pool, candidate, job, &inputs, &sha, false).await;
+    // This later verification exists but did not record this module. An exact
+    // lookup cannot return the previous attempt's module record.
+    let absent = get(
+        Some(as_alice.clone()),
+        format!("{url}?verification_id={next}"),
+    )
+    .await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.body);
     let invalid = get(
         Some(as_alice.clone()),
         format!("{latest_url}?verification_id=not-a-uuid"),
@@ -360,6 +368,22 @@ async fn private_modules_are_seen_only_by_their_client() {
     .await;
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED, "{}", stale.body);
     assert!(stale.body.contains("verification_authentication_required"));
+    let exact = format!(
+        "{url}?verification_id={}",
+        v["verification"]["id"].as_str().unwrap()
+    );
+    let stale_exact = get(
+        Some(bearer(&format!("qedv_{}", "c".repeat(64)))),
+        exact.clone(),
+    )
+    .await;
+    assert_eq!(stale_exact.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(Some("Bearer qed_not_a_verification_token".into()), exact)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 
     // The compiled file, with its hash.
     let r = get(Some(as_alice.clone()), format!("{url}/compiled")).await;
@@ -508,6 +532,66 @@ async fn a_compiled_url_names_the_records_bytes_after_a_later_public_build() {
         1
     );
     tx.commit().await.unwrap();
+
+    // Metadata must use the same exact record selector as the compiled URL.
+    // An accessible public record of this key must never substitute for the
+    // pinned private record, even when the request cannot see that private record.
+    let private_id = private["verification"]["id"].as_str().unwrap();
+    let private_lookup = format!("{lookup}?verification_id={private_id}");
+    let public_lookup = format!("{lookup}?verification_id={vid}");
+    let r = a.req("GET", &private_lookup, &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), private);
+    assert_eq!(r.headers["cache-control"], "private, no-store");
+    let public_exact = a.req("GET", &public_lookup, &[], None).await;
+    assert_eq!(public_exact.status, StatusCode::OK, "{}", public_exact.body);
+    let public_exact_body: Value = serde_json::from_str(&public_exact.body).unwrap();
+    assert_eq!(public_exact_body["verification"]["id"], vid.to_string());
+    assert_eq!(public_exact_body["compiled"]["sha256"], public_sha);
+    assert_eq!(public_exact.headers["cache-control"], "public, max-age=300");
+    let owner_default = a.req("GET", &lookup, &headers, None).await;
+    assert_eq!(
+        owner_default.status,
+        StatusCode::OK,
+        "{}",
+        owner_default.body
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&owner_default.body).unwrap(),
+        public_exact_body
+    );
+    let missing_id = Uuid::new_v4();
+    let missing_lookup = format!("{lookup}?verification_id={missing_id}");
+    let missing = a.req("GET", &missing_lookup, &headers, None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let other = bearer(&other_token);
+    for h in [&[][..], &[("authorization", other.as_str())][..]] {
+        let denied = a.req("GET", &private_lookup, h, None).await;
+        assert_eq!(denied.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            denied.body.replace(private_id, "ID"),
+            missing.body.replace(&missing_id.to_string(), "ID")
+        );
+        assert_eq!(denied.headers["cache-control"], "no-store");
+        let allowed = a.req("GET", &public_lookup, h, None).await;
+        assert_eq!(allowed.status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&allowed.body).unwrap(),
+            public_exact_body
+        );
+    }
+    for bad in [
+        format!("{lookup}?verification_id=not-a-uuid"),
+        format!("{lookup}?verification_id={vid}&verification_id={private_id}"),
+        format!("{lookup}?verification_id={vid}&unknown=1"),
+    ] {
+        let r = a.req("GET", &bad, &headers, None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&r.body).unwrap()["error"]["code"],
+            "bad_request"
+        );
+    }
 
     // The saved link still names the first record, while an unqualified lookup prefers public.
     let r = a.req("GET", private_url, &headers, None).await;
