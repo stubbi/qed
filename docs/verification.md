@@ -153,11 +153,17 @@ The counted kernels of the module-replay profile read compiled modules, so the r
   lakefile cache configures the build, as the lakefile does, and is never on a module path. A
   package the environment links must still be the link to the environment's directory.
 
-**What the kernels load.** `LEAN_PATH` is the toolchain's library, the environment's libraries, the
-environment's packages the run links, then the run's own libraries: the project's build and each
-fetched package's build. Lean takes a module root from the first directory that has it, so a run
-cannot put its copy of an environment module in front of the environment's. After the build the
-trusted side lists every module of the run's libraries and faults the run when:
+**What the kernels load.** `LEAN_PATH` is the environment's library directories (including the
+toolchain), the environment's packages the run links, then the run's own libraries: the project's
+build and each fetched package's build. Lean takes a module root from the first directory that has
+it, so a run cannot put its copy of an environment module in front of the environment's. A rebuilt
+library image has one library directory, `lib/lean`, which holds every package's modules as hard links
+and comes before the toolchain's. Old images with several directories keep the toolchain first
+(ADR 0032). The worker refuses an environment in which a module root is in two of its directories,
+the toolchain's included (`Environment::check_one_dir_per_root`), or a module root entry is a symbolic
+link. The order of the environment's directories therefore does not change the file a name resolves
+to. After the build the trusted side lists every module of the run's libraries and faults the run
+when:
 
 - a module's root is `Init`, `Std`, `Lean`, `Lake`, a declared root of the environment, or the name
   of a module file or directory at the top of one of the environment's libraries (the attacks
