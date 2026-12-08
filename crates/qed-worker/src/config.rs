@@ -40,6 +40,8 @@ pub struct Config {
     pub pair_readers_prestage_canary: bool,
     /// Operator-only bounded terminal observation for the exact Kubernetes pair.
     pub fast_terminal_poll_canary: bool,
+    /// Optional predictions in the initial pair archive.
+    pub early_reader_seed_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -298,6 +300,12 @@ impl Config {
             && self.shared_module_replay.allows(env, spec)
     }
 
+    pub fn allows_early_reader_seed_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.early_reader_seed_canary
+            && self.allows_pair_readers_prestage_canary(env, spec)
+            && self.allows_comparator_derive_canary(env, spec)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -405,6 +413,20 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_FAST_TERMINAL_POLL_CANARY must be unset or on"),
         };
+        let early_reader_seed_canary = match var("QED_EARLY_READER_SEED_CANARY").as_deref() {
+            None => false,
+            Some("on") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                        && pair_readers_prestage_canary
+                        && comparator_derive_canary.is_some(),
+                    "QED_EARLY_READER_SEED_CANARY requires the exact shared Kubernetes canary, reader preparation and qualified comparator pin"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_EARLY_READER_SEED_CANARY must be unset or on"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -423,6 +445,7 @@ impl Config {
             warm_placement_canary,
             pair_readers_prestage_canary,
             fast_terminal_poll_canary,
+            early_reader_seed_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -1072,6 +1095,34 @@ mod tests {
         }
         assert!(fast_poll(&canary, Some("on"), "local").is_err());
         assert!(fast_poll(&canary, Some("all"), "kube").is_err());
+        let seed =
+            |trial: Option<&str>, reader: Option<&str>, qualifier: Option<&str>, image: &str| {
+                Config::from_env_values(|name| {
+                    match name {
+                        "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                        "QED_SHARED_MODULE_REPLAY" => Some(canary.as_str()),
+                        "QED_EXECUTOR" => Some("kube"),
+                        "QED_EARLY_READER_SEED_CANARY" => trial,
+                        "QED_PAIR_READERS_PRESTAGE_CANARY" => reader,
+                        "QED_COMPARATOR_DERIVE_CANARY" => qualifier,
+                        "QED_VERIFY_IMAGE" => Some(image),
+                        _ => None,
+                    }
+                    .map(str::to_owned)
+                })
+            };
+        assert!(
+            !seed(None, Some("on"), Some(&verify), &verify)?
+                .allows_early_reader_seed_canary(&advisory, &spec)
+        );
+        let seeded = seed(Some("on"), Some("on"), Some(&verify), &verify)?;
+        assert!(seeded.allows_early_reader_seed_canary(&advisory, &spec));
+        assert!(!seeded.allows_early_reader_seed_canary(&required, &spec));
+        assert!(!seeded.allows_early_reader_seed_canary(&changed_env, &spec));
+        assert!(!seeded.allows_early_reader_seed_canary(&newer_env, &spec));
+        assert!(!seeded.allows_early_reader_seed_canary(&advisory, &unrelated_project));
+        assert!(seed(Some("on"), None, Some(&verify), &verify).is_err());
+        assert!(seed(Some("on"), Some("on"), None, &verify).is_err());
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {
