@@ -13,5 +13,6 @@ pub mod libraries;
 pub mod local;
 pub mod pipeline;
 pub mod pretty;
+pub mod reuse;
 pub mod spec;
 pub mod transfer;

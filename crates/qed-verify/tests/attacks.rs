@@ -137,6 +137,7 @@ fn attempt_output(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
@@ -888,6 +889,7 @@ fn attempt_project_at(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();

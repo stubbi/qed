@@ -1,5 +1,6 @@
 //! Running one verify job: candidate → run → steps → sealed attestation → recorded verdict.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,12 +10,15 @@ use qed_core::db::registry::CandidateInput;
 use qed_core::db::{jobs, record, registry, runs};
 use qed_core::run::{StepKind, StepRecord};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
+use qed_verify::reuse;
 use qed_verify::spec::Spec;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::app::App;
+use crate::modules::DbModules;
 
 /// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens.
 pub struct DbObserver {
@@ -258,9 +262,8 @@ async fn run_created(
     reference_sha256: &str,
     run_id: Uuid,
 ) -> anyhow::Result<()> {
-    let work = app.config.work_root.join(format!("qed-run-{run_id}"));
-    std::fs::create_dir_all(&work)?;
-    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
+    let work = work_dir.path().to_path_buf();
     // Renew the lease while the run goes on; if it is lost, nothing is written.
     let lost = Arc::new(AtomicBool::new(false));
     let hb = {
@@ -288,6 +291,22 @@ async fn run_created(
         run: run_id,
         seq: Default::default(),
     };
+    // A registry that cannot be read leaves the run to build every module.
+    let module_registry = match DbModules::for_candidate(&app.pool, input.id).await {
+        Ok(r) => Some(r),
+        Err(error) => {
+            tracing::warn!(run = %run_id, %error, "the module registry is not available to this run");
+            None
+        }
+    };
+    // A run of inputs QED already gave a verdict (a sweep's sample, an environment sweep, another
+    // attempt) re-checks QED's own build of them, so it builds every module from source and
+    // reuses none, not even its own earlier run's (ADR 0023). When that cannot be read, the run
+    // builds.
+    let rechecks = registry::has_verdict(&app.pool, input)
+        .await
+        .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
+        .unwrap_or(true);
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let ctx = Context {
         env,
@@ -302,6 +321,10 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
+        modules: module_registry
+            .as_ref()
+            .filter(|_| !rechecks)
+            .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
     let out = match spec {
@@ -311,7 +334,6 @@ async fn run_created(
     };
     hb.abort();
     app.executor.finish(&work).await;
-    let _ = std::fs::remove_dir_all(&work);
     if let Some(refusal) = executor.refused() {
         return wait_for_room(app, job, run_id, &refusal).await;
     }
@@ -352,8 +374,190 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
+    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
+    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
+    // reuse: storing them can neither delay the verdict nor cost the job its lease.
+    let n = record_reusable(app, &work, recorded.verification_id, att).await;
+    if n > 0 {
+        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
+            Some(_) => "private",
+            None => "public",
+        };
+        crate::metrics::modules_recorded(visibility, n);
+    }
+    Ok(())
+}
+
+/// A run's work directory, removed when the run is over, on every path out of it.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+        std::fs::create_dir_all(&path)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(WorkDir(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Store each module a run built and record it, one module at a time, each in a transaction of
+/// its own, after the verification they come from is recorded. Storing takes at most
+/// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Uploads
+/// and the whole database attempt use the remaining budget. PostgreSQL also bounds the insert
+/// and commit with transaction-local statement timeouts. Only confirmed commits are counted;
+/// an interrupted or failed attempt closes its connection without returning it to the pool.
+async fn record_reusable(
+    app: &App,
+    work: &Path,
+    verification: Uuid,
+    att: &qed_core::attestation::Attestation,
+) -> u64 {
+    let budget = Duration::from_secs(app.config.module_cache_secs);
+    let deadline = Instant::now() + budget;
+    let status = qed_core::module::status(att);
+    let mut added = 0;
+    for built in reuse::recordable_files(work, att) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            tracing::warn!(%verification, recorded = added, "storing the run's compiled modules took longer than {} s; the rest are left out", budget.as_secs());
+            break;
+        }
+        let module = built.module.inputs.module.clone();
+        let timeout = left.min(reuse::STORE_TIMEOUT);
+        let Some(stored) = reuse::store(app.blobs.as_ref(), built, timeout).await else {
+            continue;
+        };
+        match record_one(app, verification, status, &stored, deadline).await {
+            Ok(n) => added += n,
+            Err(error) => {
+                tracing::warn!(%verification, module, %error, "a compiled module could not be recorded");
+            }
+        }
+    }
+    added
+}
+
+/// Record one stored module in a transaction of its own. A key whose records hold other bytes
+/// is reported: QED's builds are meant to be reproducible, and a re-check that builds a recorded
+/// module again is how that is seen.
+async fn record_one(
+    app: &App,
+    verification: Uuid,
+    status: &str,
+    stored: &reuse::Stored,
+    deadline: Instant,
+) -> anyhow::Result<u64> {
+    let modules = crate::modules::new_modules(std::slice::from_ref(stored));
+    let n = cache_transaction(&app.pool, deadline, async |conn| {
+        let mut tx = conn.begin().await?;
+        let result: anyhow::Result<u64> = async {
+            cache_statement_timeout(&mut tx, deadline).await?;
+            let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
+            cache_statement_timeout(&mut tx, deadline).await?;
+            Ok(n)
+        }
+        .await;
+        match result {
+            Ok(n) => {
+                tx.commit().await?;
+                Ok(n)
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                Err(e)
+            }
+        }
+    })
+    .await?;
+    let m = &stored.module;
+    // Rebuild diagnostics are optional. A committed row counts even when the diagnostic read
+    // fails or its time is up. This read is outside a transaction.
+    let others = match tokio::time::timeout_at(
+        deadline,
+        qed_core::db::modules::other_builds(&app.pool, &m.key, &m.compiled_sha256),
+    )
+    .await
+    {
+        Ok(Ok(others)) => others,
+        Ok(Err(error)) => {
+            tracing::warn!(%verification, key = %m.key, %error, "could not compare module rebuilds");
+            return Ok(n);
+        }
+        Err(_) => {
+            tracing::warn!(%verification, key = %m.key, "module rebuild comparison exceeded the cache budget");
+            return Ok(n);
+        }
+    };
+    if !others.is_empty() {
+        tracing::warn!(%verification, key = %m.key, module = %m.inputs.module, built = %m.compiled_sha256,
+            recorded = ?others, "a module built again to other bytes than its record");
+        crate::metrics::module_rebuilt("different");
+    } else if n == 0 {
+        crate::metrics::module_rebuilt("same");
+    }
+    Ok(n)
+}
+
+/// The borrowed connection must never return to the pool if the transaction's outcome is
+/// uncertain. This also covers cancellation of the caller, not just the cache deadline.
+struct CacheConnection {
+    conn: PoolConnection<Postgres>,
+    confirmed: bool,
+}
+
+impl Drop for CacheConnection {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
+/// Bound acquisition and the entire transaction, including BEGIN and cleanup. Server statement
+/// timeouts alone do not bound transport waits. On interruption the guard tells SQLx to close
+/// the connection instead of lending it to another caller.
+async fn cache_transaction<T>(
+    pool: &PgPool,
+    deadline: Instant,
+    run: impl AsyncFnOnce(&mut PgConnection) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let conn = tokio::time::timeout_at(deadline, pool.acquire()).await??;
+    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
+    let mut conn = CacheConnection {
+        conn,
+        confirmed: false,
+    };
+    let result = tokio::time::timeout_at(deadline, run(&mut conn.conn)).await??;
+    conn.confirmed = true;
+    Ok(result)
+}
+
+/// Limit the next statement by the budget left. The timeout is local to this transaction and
+/// PostgreSQL resets it on commit or rollback, before the connection returns to the pool.
+async fn cache_statement_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!left.is_zero(), "module cache budget elapsed");
+    // PostgreSQL measures statement_timeout in milliseconds. Zero would turn it off.
+    let ms = left.as_millis().clamp(1, i32::MAX as u128);
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(format!("{ms}ms"))
+        .execute(&mut **tx)
+        .await?;
+    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
     Ok(())
 }
 
@@ -392,6 +596,44 @@ mod tests {
     use super::*;
     use crate::room::NoRoom;
     use qed_verify::local::{Command, Outcome};
+
+    /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's
+    /// statement timer. The connection from such an attempt must not return to the pool.
+    #[tokio::test]
+    async fn a_timed_out_cache_transaction_closes_its_connection() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        let first: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        let mut entered = false;
+        let result = cache_transaction(
+            &pool,
+            Instant::now() + Duration::from_millis(500),
+            async |conn| {
+                let tx = conn.begin().await?;
+                entered = true;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tx.rollback().await?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(entered, "the transaction began before the deadline");
+        assert!(result.is_err(), "the stalled transaction must time out");
+        let next: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(next, first, "the timed-out backend is not reused");
+        pool.close().await;
+        Ok(())
+    }
 
     /// Refuses every step for lack of room, as the cluster did on 7 Dec 2026.
     struct Full;
@@ -472,6 +714,17 @@ mod tests {
         assert_eq!(
             recorded, 0,
             "no fault is recorded for a run that never had room"
+        );
+        let modules: i64 = sqlx::query_scalar("select count(*) from module_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(modules, 0, "no modules are recorded for a room refusal");
+        assert!(
+            std::fs::read_dir(&app.config.work_root)
+                .unwrap()
+                .next()
+                .is_none()
         );
     }
 }

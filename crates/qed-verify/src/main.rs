@@ -188,6 +188,7 @@ async fn run(
         operated_by: operated_by.into(),
         keep_exports_up_to: args.keep_exports_up_to,
         limits: Limits::default(),
+        modules: None,
     };
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
@@ -257,6 +258,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 operated_by: "qed".into(),
                 keep_exports_up_to: 0,
                 limits: Limits::default(),
+                modules: None,
             };
             let roots = if roots.is_empty() {
                 env.roots.clone()

@@ -338,6 +338,20 @@ pub async fn pass_environment<'e, E: sqlx::PgExecutor<'e>>(
     .await?)
 }
 
+/// Whether QED's own runs already gave these inputs a verdict, pass or fail. A later run of them
+/// re-checks QED's build, so it compiles every module from source (ADR 0023).
+pub async fn has_verdict(pool: &PgPool, input: CandidateInput) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from verifications
+                        where candidate_id = $1 and candidate_input_generation = $2
+                          and runner = 'qed' and result in ('pass', 'fail'))",
+    )
+    .bind(input.id)
+    .bind(input.generation)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Start a run if these inputs are still runnable. `None` means the job was superseded or its
 /// candidate is skipped or parked. Otherwise return whether the run is in another environment.
 pub async fn begin_run(

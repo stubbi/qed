@@ -81,6 +81,21 @@ pub async fn append_log(
     seq: i32,
     data: &[u8],
 ) -> anyhow::Result<bool> {
+    // The live writer is dropped when its step ends, and its caller times it out. A future dropped
+    // while sqlx 0.8 waits for `BEGIN` hands its connection back to the pool inside the
+    // transaction, where other callers' statements would then run and hold their locks. As a task
+    // of its own, the write commits or rolls back whatever becomes of its caller.
+    let (pool, data) = (pool.clone(), data.to_vec());
+    tokio::spawn(async move { append_log_now(&pool, run, idx, seq, &data).await }).await?
+}
+
+async fn append_log_now(
+    pool: &PgPool,
+    run: Uuid,
+    idx: u32,
+    seq: i32,
+    data: &[u8],
+) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     // Serialize the budget and duplicate check for this step. A retried sequence is
     // resolved against committed chunks after the row lock is acquired.
@@ -285,6 +300,63 @@ mod tests {
             live_log(&pool, run, 1, 0).await?,
             [(LIVE_LOG_CHUNK_CAP, b"last".to_vec())]
         );
+        Ok(())
+    }
+
+    /// A live log write its caller drops at any point leaves no pooled connection inside a
+    /// transaction, where the pool's next statements would run.
+    #[tokio::test]
+    async fn a_dropped_live_log_write_leaves_no_transaction_open() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        let run = Uuid::new_v4();
+        sqlx::query("insert into environments (id, toolchain) values ('log-test', 'test')")
+            .execute(&pool)
+            .await?;
+        create_run(&pool, run, None, None, "project", "qed", "log-test").await?;
+        step_started(&pool, run, 0, "build:test", StepKind::Build, &[]).await?;
+        // The writes go through a pool of their own, named so that its sessions can be found.
+        let name = format!("qed-log-test-{}", Uuid::new_v4().simple());
+        let schema: String = sqlx::query_scalar("select current_schema()")
+            .fetch_one(&pool)
+            .await?;
+        let options = std::env::var("DATABASE_URL")?
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .application_name(&name)
+            .options([("search_path", schema.as_str())]);
+        let writers = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        // Drop writes at every point from before `BEGIN` to after `COMMIT`. A write that runs on
+        // ends within a moment; a transaction left open stays open.
+        for i in 0..200u64 {
+            let write = append_log(&writers, run, 0, i as i32 + 1, b"x");
+            let _ = tokio::time::timeout(std::time::Duration::from_micros(i * 10), write).await;
+            let mut waited = 0;
+            loop {
+                let open: i64 = sqlx::query_scalar(
+                    "select count(*) from pg_stat_activity
+                     where application_name = $1 and state like 'idle in transaction%'",
+                )
+                .bind(&name)
+                .fetch_one(&pool)
+                .await?;
+                if open == 0 {
+                    break;
+                }
+                assert!(
+                    waited < 2_000,
+                    "a write dropped after {} us left its transaction open",
+                    i * 10
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 10;
+            }
+        }
+        writers.close().await;
         Ok(())
     }
 }

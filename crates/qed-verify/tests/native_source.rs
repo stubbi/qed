@@ -97,6 +97,7 @@ async fn run(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     pipeline::run_source(&context, spec).await
 }

@@ -13,9 +13,11 @@ mod auth;
 mod auth_passkey;
 pub mod config;
 pub mod course;
+pub mod downloads;
 pub mod identity;
 pub mod mcp;
 pub mod metrics;
+pub mod modules;
 mod native;
 mod native_discovery;
 pub mod net;
@@ -29,6 +31,7 @@ pub mod render;
 pub mod responses;
 pub mod schema_check;
 pub mod seed;
+pub mod send_timeout;
 pub mod seo;
 pub mod shell;
 pub mod state;
@@ -47,6 +50,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 
@@ -69,6 +73,9 @@ pub fn app(st: Shared) -> Router {
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
         )
+        .route("/modules/find", post(modules::find))
+        .route("/modules/{key}", get(modules::get))
+        .route("/modules/{key}/compiled", get(modules::compiled))
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
         .route(
@@ -237,7 +244,10 @@ pub fn app(st: Shared) -> Router {
         .fallback(fallback)
         .route_layer(middleware::from_fn_with_state(st.clone(), metrics::record))
         .layer(middleware::from_fn(security_headers))
-        .layer(CompressionLayer::new())
+        // Compiled modules (application/octet-stream) go out as stored, streamed and checked.
+        .layer(CompressionLayer::new().compress_when(
+            DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))

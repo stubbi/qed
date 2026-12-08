@@ -8,7 +8,7 @@ use qed_source::verification::Batch;
 use uuid::Uuid;
 
 use crate::{
-    api::ApiError,
+    api::{ApiError, ApiQuery},
     native::{body_error, no_store},
     state::Shared,
 };
@@ -146,14 +146,21 @@ pub(crate) async fn get(
     Ok(no_store(StatusCode::OK, status))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct EvidenceQuery {
+    verification_id: Option<Uuid>,
+}
+
 pub(crate) async fn evidence(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((batch, item)): Path<(Uuid, Uuid)>,
+    ApiQuery(query): ApiQuery<EvidenceQuery>,
 ) -> Result<Response, ApiError> {
+    let token = token(&headers)?;
     Ok(no_store(
         StatusCode::OK,
-        db::evidence(&state.db, token(&headers)?, batch, item)
+        db::evidence_for_attempt(&state.db, token, batch, item, query.verification_id)
             .await
             .map_err(api_error)?,
     ))

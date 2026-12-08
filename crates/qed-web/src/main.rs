@@ -1,6 +1,5 @@
 //! `qed-web`: serve the site. `qed-web server-json` prints the MCP Registry record instead.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qed_web::{config::Config, state::AppState};
@@ -101,14 +100,16 @@ async fn main() -> anyhow::Result<()> {
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
-    axum::serve(
+    // A connection whose client takes nothing of its response for a minute is closed.
+    qed_web::send_timeout::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        qed_web::send_timeout::SEND_TIMEOUT,
+        app,
+        async move {
+            let signal = shutdown.wait().await;
+            tracing::info!(signal, "finishing open requests");
+        },
     )
-    .with_graceful_shutdown(async move {
-        let signal = shutdown.wait().await;
-        tracing::info!(signal, "finishing open requests");
-    })
     .await?;
     Ok(())
 }

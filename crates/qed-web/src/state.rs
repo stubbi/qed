@@ -26,6 +26,8 @@ pub struct AppState {
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
     /// and the attestation hold.
     pub blobs: Option<Arc<dyn BlobStore>>,
+    /// The compiled-module downloads under way, and their bounds.
+    pub downloads: Arc<crate::downloads::Downloads>,
     /// The course on `/learn`.
     pub course: Arc<crate::course::Course>,
     /// How often a page that follows a live run asks for its steps.
@@ -70,6 +72,7 @@ impl AppState {
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
+            downloads: Arc::default(),
             course: Arc::new(crate::course::Course::builtin()),
             live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),

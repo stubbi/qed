@@ -126,6 +126,9 @@ pub struct TheoremPage {
     pub definitions: Vec<DefView>,
     /// For a pair read from a repository: its statement and proof files at the commit.
     pub pair_files: Vec<(String, String, Option<String>)>,
+    /// Statement modules the latest run reused (ADR 0023): the module, the short attestation
+    /// SHA-256 of the run that compiled it, and that run's page.
+    pub reused: Vec<(String, String, Option<String>)>,
     pub dependents: Vec<LinkView>,
     pub dependents_total: i64,
     pub related: Vec<LinkView>,
@@ -459,6 +462,23 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .collect();
     let deps_other_more = deps_other.len().saturating_sub(60);
     deps_other.truncate(60);
+    // Only a pair's run builds challenge modules, so only a pair's can have reused one.
+    let reused: Vec<(String, String, Option<String>)> = match t.verification_id {
+        // A pair's record has a polarity; a project's theorem has none.
+        Some(v) if t.kind.as_deref() == Some("pair") || t.polarity.is_some() => {
+            qed_core::read::verifications::reused_modules(&st.db, v).await?
+        }
+        _ => vec![],
+    }
+    .into_iter()
+    .map(|m| {
+        (
+            m.module,
+            m.attestation_sha256.chars().take(12).collect(),
+            m.verification.map(|v| format!("/v/{v}")),
+        )
+    })
+    .collect();
     let pair_files: Vec<(String, String, Option<String>)> =
         match (&t.candidate_upstream, t.repository(), t.commit()) {
             (Some(up), Some(r), Some(c)) => [
@@ -749,6 +769,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         deps_other_more,
         definitions,
         pair_files,
+        reused,
         dependents: dependents.iter().map(link_view).collect(),
         dependents_total,
         related: related.iter().map(link_view).collect(),
@@ -1034,6 +1055,12 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             "\n## Verification\n\n- Record: {}\n",
             st.cfg.url(r)
         ));
+        for (module, short, href) in &p.reused {
+            let from = href.as_deref().map(|h| st.cfg.url(h)).unwrap_or_default();
+            md.push_str(&format!(
+                "- Reused {module}, compiled in an earlier run (attestation {short}) {from}. Later checks use the reused module if they run. The latest run shows their results.\n"
+            ));
+        }
     }
     if !p.deps.is_empty() {
         md.push_str("\n## Uses these listed theorems\n\n");
