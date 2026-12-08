@@ -211,8 +211,12 @@ repository. The feature therefore ships in stages:
 
 - Require the hosted qualification and the existing verdict and coverage tests before merging.
   Both counted kernels must pass their measured overlapping and independent ordinary
-  workloads under the hosted limits, with measured cgroup peaks. The new binary's
-  process-per-module command must retain the old verification behavior.
+  workloads under the hosted limits, with measured cgroup peaks. This includes the
+  actual candidate binaries invoked as singleton processes on the same compiled fixtures,
+  under the same 2 CPU / 10 GiB limits, in both native and gVisor containers. The legacy and
+  candidate singleton modes must accept with exact replay order and identical lean4lean
+  per-module counts; shared mode must accept with complete reverse replay order and the
+  same total count. A missing mode or unmeasured bound fails qualification.
 - Publish with `QED_SHARED_MODULE_REPLAY=off` (also the default when unset). Production still
   runs the new binary one module at a time. No public request can select shared replay.
 - For real production qualification, the operator may set

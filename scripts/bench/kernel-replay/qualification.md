@@ -3,9 +3,20 @@
 The earlier measurement in ADR 0026 used the Lean core toolchain alone.
 This runner uses the actual source-built `v4.33.1-fc-9097e2f9` image.
 It compiles ordinary Lean modules once and gives the same compiled bytes to
-both verifier images. The legacy binary runs once per module. The capable
-binary runs once for the entire list. Both kernels must pass and replay every
-named module. The lean4lean declaration counts must agree.
+both verifier images. Each fixture runs in three modes:
+
+- `before`: the legacy binary once per module.
+- `candidate-per-module`: the capable binary once per module, as the default-off
+  rollout uses it.
+- `after`: the same capable binary once for the entire list.
+
+All modes use the same compiled inputs, isolation and limits. Each kernel must
+exit successfully and replay every named module. The two singleton loops must
+replay in input order; the shared process must replay the exact reverse order,
+as both programs' target list inserts each new module first. For lean4lean, the
+ordered per-module declaration counts must match between singleton loops and
+sum to the shared process's count. Leanchecker does not report declaration counts;
+its replay coverage and exit status are compared.
 
 ## Run
 
@@ -69,7 +80,7 @@ container remains alive briefly after a completed step for that measurement.
 If the cgroup cannot be located, the peak cannot be read, or the process is
 killed before completion, the run cannot qualify. A partial peak remains in
 the evidence, labelled incomplete. The step is stopped at its deadline.
-The runs are sequential and alternate before/after order across repetitions.
+The runs are sequential and rotate the three modes across repetitions.
 The preparation of compiled modules may warm the filesystem cache; this is
 not a cold-cache experiment.
 
@@ -81,8 +92,8 @@ binary hashes, library pins, runtime and host, and limits.
 OOM indications, replayed modules, per-process RSS and times, and the cgroup
 peak and whether it was complete. Each attempt has its own kernel log and
 timing records. `summary.json` gives the median process wall time and maximum
-RSS and cgroup peak across repetitions for each qualified before/after pair.
-A missing record, failed check, memory fault, wrong replay coverage or
+RSS and cgroup peak across repetitions for each qualified three-mode group.
+A missing mode or record, failed check, memory fault, wrong replay order or
 different declaration count fails qualification. Failed groups have no
 speedup claim. The script returns nonzero if any selected group fails.
 
@@ -110,7 +121,8 @@ The baseline is the deployed `2125eba` verifier
 The library is the existing source-built image
 (`sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6`).
 The job installs the same pinned gVisor archive as the import benchmark.
-It measures one repetition per case, with a 600 second step deadline.
+It measures one repetition per case in all three modes, with a 600 second
+deadline for each measured mode.
 The job summary and `kernel-qualification` artifact carry completed and
 failed attempts. Unrelated PRs and main pushes do not pull the library.
 The runner has no publishing permission and logs in to no registry.

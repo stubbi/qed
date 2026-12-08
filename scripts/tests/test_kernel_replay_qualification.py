@@ -60,7 +60,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_full_coverage_and_budget_are_required(self):
         modules = ["A", "B"]
-        log = "replaying B\nchecked 2 declarations\nreplaying A\nchecked 1 declarations\n"
+        log = "replaying B\nreplaying A\nchecked 3 declarations\n"
         measured = {"memory_peak_bytes": 12345, "oom_kill": 0, "oom": 0}
         processes = [{"exit": 0, "rss_kib": 100, "wall_s": 0.1}]
         row = q.assess(modules, log, processes, 0, measured, "after", False)
@@ -77,16 +77,42 @@ class QualificationTests(unittest.TestCase):
             self.assertFalse(q.assess(*args)["qualified"])
 
 
+    def test_candidate_singleton_loop_replays_all_modules_in_input_order(self):
+        modules = ["A", "B"]
+        process = {"exit": 0, "rss_kib": 100, "wall_s": 0.1}
+        sample = {"memory_peak_bytes": 12345, "oom_kill": 0, "oom": 0}
+        log = "replaying A\nchecked 1 declarations\nreplaying B\nchecked 2 declarations\n"
+        for mode in ("before", "candidate-per-module"):
+            row = q.assess(modules, log, [process, process], 0, sample, mode, False)
+            self.assertTrue(row["qualified"])
+            self.assertEqual(row["declaration_counts"], [1, 2])
+            reversed_log = "replaying B\nchecked 2 declarations\nreplaying A\nchecked 1 declarations\n"
+            self.assertFalse(q.assess(modules, reversed_log, [process, process], 0, sample, mode, False)["qualified"])
+            self.assertFalse(q.assess(modules, log, [process], 0, sample, mode, False)["qualified"])
+        shared_log = "replaying B\nreplaying A\nchecked 3 declarations\n"
+        self.assertTrue(q.assess(modules, shared_log, [process], 0, sample, "after", False)["qualified"])
+        self.assertFalse(q.assess(modules, log, [process], 0, sample, "after", False)["qualified"])
+        self.assertEqual(q.MODE_IMAGES["candidate-per-module"], "after")
+        self.assertEqual(q.command_for("/bin/kernel", modules, "candidate-per-module"),
+                         ["/bin/kernel", "-v", "A", "--", "/bin/kernel", "-v", "B"])
+        self.assertEqual(q.command_for("/bin/kernel", modules, "after"),
+                         ["/bin/kernel", "-v", "A", "B"])
+
     def test_summary_refuses_different_declaration_counts_or_missing_attempts(self):
         base = {"runtime": "runsc", "kernel": "lean4lean", "case": "overlap-seven",
-                "qualified": True, "checked_declarations": 7, "process_wall_s": 0.5,
+                "qualified": True, "exit": 0, "checked_declarations": 7,
+                "declaration_counts": [1, 1, 1, 1, 1, 1, 1], "process_wall_s": 0.5,
                 "peak_rss_kib": 123, "cgroup": {"memory_peak_bytes": 456},
                 "repetition": 1}
         before = dict(base, mode="before")
-        after = dict(base, mode="after")
-        self.assertTrue(q.compare([before, after])[0]["qualified"])
-        self.assertFalse(q.compare([before, dict(after, checked_declarations=6)])[0]["qualified"])
-        self.assertFalse(q.compare([before, after, dict(before, repetition=2)])[0]["qualified"])
+        singleton = dict(base, mode="candidate-per-module")
+        after = dict(base, mode="after", declaration_counts=[7])
+        self.assertTrue(q.compare([before, singleton, after])[0]["qualified"])
+        self.assertFalse(q.compare([before, after])[0]["qualified"])
+        self.assertFalse(q.compare([before, singleton, dict(after, checked_declarations=6)])[0]["qualified"])
+        self.assertFalse(q.compare([before, singleton, dict(after, exit=1)])[0]["qualified"])
+        self.assertFalse(q.compare([before, dict(singleton, declaration_counts=[2, 0, 1, 1, 1, 1, 1]), after])[0]["qualified"])
+        self.assertFalse(q.compare([before, singleton, after, dict(before, repetition=2)])[0]["qualified"])
 
 
 if __name__ == "__main__":

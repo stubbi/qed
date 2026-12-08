@@ -26,15 +26,17 @@ summary() {
   # Preserve the failure status, and show the raw evidence even for a fault.
   {
     printf '\n## Shared import replay on a hosted runner\n\n'
-    printf 'One repetition per case, 2 CPU, 10 GiB, 600 s per step. '
+    printf 'One repetition per case in each of three modes, 2 CPU, 10 GiB, 600 s per step. '
     printf 'This is a Docker runtime measurement, not a production pod qualification.\n\n'
     printf 'Merge commit: %s.\n\n' "$sha"
     if [[ -f "$report/results/summary.json" ]]; then
-      printf '| Runtime | Kernel | Case | Before | After | Peak RSS before | Peak RSS after | Peak cgroup before | Peak cgroup after |\n'
-      printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
+      printf 'Every cell lists legacy singleton / candidate singleton / candidate shared.\n\n'
+      printf '| Runtime | Kernel | Case | Wall (s) | Peak RSS (KiB) | Peak cgroup (bytes) |\n'
+      printf '| --- | --- | --- | --- | --- | --- |\n'
       jq -r '.[] | if .qualified then
-        "| \(.runtime) | \(.kernel) | \(.case) | \(.before.wall_s_median) s | \(.after.wall_s_median) s | \(.before.rss_kib_max) KiB | \(.after.rss_kib_max) KiB | \(.before.cgroup_peak_bytes_max) B | \(.after.cgroup_peak_bytes_max) B |"
-        else "| \(.runtime) | \(.kernel) | \(.case) | No qualification | | | | | |" end' \
+        .["candidate-per-module"] as $single |
+        "| \(.runtime) | \(.kernel) | \(.case) | \(.before.wall_s_median) / \($single.wall_s_median) / \(.after.wall_s_median) | \(.before.rss_kib_max) / \($single.rss_kib_max) / \(.after.rss_kib_max) | \(.before.cgroup_peak_bytes_max) / \($single.cgroup_peak_bytes_max) / \(.after.cgroup_peak_bytes_max) |"
+        else "| \(.runtime) | \(.kernel) | \(.case) | No qualification | | |" end' \
         "$report/results/summary.json"
     else
       printf 'Qualification did not finish. See the partial evidence and job log.\n'

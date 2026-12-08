@@ -29,6 +29,10 @@ KERNELS = {
 }
 MEMORY = 10 * 2**30
 CPUS = 2
+# Preserve the existing before/after evidence names. The candidate's default-off invocation
+# uses the same image as shared mode, but starts one process per module just like production.
+MODE_IMAGES = {"before": "before", "candidate-per-module": "after", "after": "after"}
+MODES = tuple(MODE_IMAGES)
 CASES = {
     "overlap-one": ["QBenchB1"],
     "overlap-seven": [f"QBenchB{i}" for i in range(1, 7)] + ["QBenchS7"],
@@ -171,11 +175,30 @@ def container_cgroup(pid, container):
     raise ValueError(f"cannot locate container {container}'s enforcing cgroup")
 
 
+def command_for(binary, modules, mode):
+    if mode not in MODES:
+        raise ValueError(f"unknown replay mode: {mode}")
+    if mode == "after":
+        return [binary, "-v", *modules]
+    command = []
+    for index, module in enumerate(modules):
+        if index:
+            command.append("--")
+        command.extend([binary, "-v", module])
+    return command
+
+
 def assess(modules, log, processes, exit_code, sample, mode, oom_killed):
+    if mode not in MODES:
+        raise ValueError(f"unknown replay mode: {mode}")
     replayed = re.findall(r"^replaying (\S+)\s*$", log, re.M)
     counts = [int(n) for n in re.findall(r"^checked (\d+) declarations$", log, re.M)]
-    complete = collections.Counter(replayed) == collections.Counter(modules)
-    expected_processes = len(modules) if mode == "before" else 1
+    # Both binaries' targetModules is built with List.insert (ADR 0026). In shared mode
+    # the distinct exact module names of these fixtures replay in reverse argument order.
+    # A singleton loop must replay each module in the original input order.
+    expected = list(reversed(modules)) if mode == "after" else modules
+    complete = replayed == expected
+    expected_processes = 1 if mode == "after" else len(modules)
     qualified = bool(
         exit_code == 0 and len(processes) == expected_processes
         and all(p["exit"] == 0 and p["rss_kib"] > 0 for p in processes)
@@ -185,6 +208,7 @@ def assess(modules, log, processes, exit_code, sample, mode, oom_killed):
     )
     return {"qualified": qualified, "replayed": replayed,
             "checked_declarations": sum(counts) if counts else None,
+            "declaration_counts": counts,
             "peak_rss_kib": max((p["rss_kib"] for p in processes), default=None),
             "process_wall_s": sum(p["wall_s"] for p in processes)}
 
@@ -194,12 +218,7 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
     result.chmod(0o777)  # the image runs as nobody, even on a root-owned runner
     modules = CASES[case]
     binary = KERNELS[kernel]
-    command = [binary, "-v", *modules]
-    if mode == "before":
-        command = []
-        for module in modules:
-            command.extend([binary, "-v", module, "--"])
-        command.pop()
+    command = command_for(binary, modules, mode)
     # Hold the container briefly after the commands finish, so Docker has not
     # yet removed the cgroup when memory.peak is read. Result files are outside
     # the container. No kernel output is interpreted as resource evidence.
@@ -263,8 +282,10 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
     log = (result / "kernel.log").read_text(errors="replace") if (result / "kernel.log").exists() else ""
     row = assess(modules, log, processes, exit_code, sample if exact_peak else None,
                  mode, state.get("OOMKilled", False))
-    if kernel == "lean4lean" and row["checked_declarations"] is None:
-        row["qualified"] = False
+    if kernel == "lean4lean":
+        expected_counts = 1 if mode == "after" else len(modules)
+        if len(row["declaration_counts"]) != expected_counts or not row["checked_declarations"]:
+            row["qualified"] = False
     oom = state.get("OOMKilled", False) or (sample and sample["oom_kill"] > 0)
     outcome = ("resource_fault" if oom else "deadline" if error == "step deadline expired"
                else "completed" if exit_code == 0 else "nonzero" if exit_code is not None
@@ -284,16 +305,29 @@ def compare(rows):
         groups[(row["runtime"], row["kernel"], row["case"])].append(row)
     summary = []
     for (runtime, kernel, case), rs in groups.items():
-        before = [r for r in rs if r["mode"] == "before"]
-        after = [r for r in rs if r["mode"] == "after"]
-        repetitions = {r["repetition"] for r in before}
-        qualified = bool(before and after and all(r["qualified"] for r in rs)
-                         and len(before) == len(after) == len(repetitions)
-                         and repetitions == {r["repetition"] for r in after}
+        by_mode = {mode: [r for r in rs if r["mode"] == mode] for mode in MODES}
+        repetitions = {r["repetition"] for r in by_mode["before"]}
+        qualified = bool(repetitions and all(r["qualified"] and r["exit"] == 0 for r in rs)
+                         and len(rs) == len(MODES) * len(repetitions)
+                         and all(len(results) == len(repetitions)
+                                 and repetitions == {r["repetition"] for r in results}
+                                 for results in by_mode.values())
                          and len({r["checked_declarations"] for r in rs}) == 1)
+        if qualified and kernel == "lean4lean":
+            # Compare the per-module declaration counts for the two singleton loops,
+            # and the total for each shared process. The loop order is already qualified.
+            for repetition in repetitions:
+                legacy, singleton, shared = [
+                    next(r for r in by_mode[mode] if r["repetition"] == repetition)
+                    for mode in MODES
+                ]
+                counts = legacy["declaration_counts"]
+                if counts != singleton["declaration_counts"] or shared["declaration_counts"] != [sum(counts)]:
+                    qualified = False
+                    break
         part = {"runtime": runtime, "kernel": kernel, "case": case, "qualified": qualified}
         if qualified:
-            for mode, results in (("before", before), ("after", after)):
+            for mode, results in by_mode.items():
                 part[mode] = {
                     "wall_s_median": statistics.median(r["process_wall_s"] for r in results),
                     "rss_kib_max": max(r["peak_rss_kib"] for r in results),
@@ -378,7 +412,7 @@ def main():
                                             if line.startswith("model name")), None),
                     "runtimes": runtime_info,
                     "memory_limit_bytes": MEMORY, "cpu_limit": CPUS, "timeout_s": args.timeout,
-                    "runs": args.runs, "cases": CASES}
+                    "runs": args.runs, "cases": CASES, "mode_images": MODE_IMAGES}
         (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         rows = []
         with (args.out / "results.jsonl").open("w") as out:
@@ -386,12 +420,12 @@ def main():
                 for case in CASES:
                     for kernel in KERNELS:
                         for repetition in range(args.runs):
-                            # Alternate order; do not present a cold-first / warm-second
-                            # effect as a faster kernel. Both see the same library files.
-                            modes = ["before", "after"] if repetition % 2 == 0 else ["after", "before"]
-                            for mode in modes:
+                            # Rotate the three modes across repetitions. All see the same
+                            # read-only compiled inputs; the candidate modes use one image.
+                            offset = repetition % len(MODES)
+                            for mode in MODES[offset:] + MODES[:offset]:
                                 name = f"{runtime}-{case}-{kernel}-{repetition + 1}-{mode}"
-                                row = trial(images[mode]["id"], runtime, mode, kernel, case,
+                                row = trial(images[MODE_IMAGES[mode]]["id"], runtime, mode, kernel, case,
                                             library, work, lean_path, args.out / name, args.timeout)
                                 row["repetition"] = repetition + 1
                                 row["evidence_directory"] = name
