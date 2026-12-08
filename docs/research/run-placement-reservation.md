@@ -39,6 +39,7 @@ The following are proposed rows, not an implemented schema.
 | `placement_run` | Immutable allocation ID, run ID, scope, allocating generation, phase (initial pending, assigned, draining), assigned node or null, ambiguity flag, claim name and exact UID when known, volume create/closure state. Unique run and unique non-null reserved node per scope while retained, including draining. At most one retained reservation with unknown node and at most three retained reservations per scope. |
 | `placement_grant` | Immutable never-reused grant ID, run allocation ID, allocating generation, exact unique Job name, canonical spec identity and exclusion set or required node, allocation/submission state, exact Job UID and owned Pod UID when read, submission closure and drain evidence. Unique grant and Job name. Retain detailed old grants until the run drains. |
 | `placement_grant_identity` | Durable uniqueness record for every allocated grant ID and Job name. Its primary key and unique Job-name constraint survive run and grant cleanup and writer handoff. Insert in the same transaction as allocation. |
+| `placement_object_identity` | Unique nonempty Kubernetes UID per scope, with immutable kind and grant identity, for every retained Job or Pod readback. Uniqueness spans both kinds and all retained grants, including retired grants in a run still draining. Record it transactionally with the matching readback. |
 
 Store no signed URLs in reservation rows or public telemetry. Persist the
 immutable allocation and trusted operation identity before preparing transfer
@@ -88,6 +89,12 @@ draining nodes are excluded as well as active nodes.
    conflicting or multiple incompatible observations cannot infer assignment.
    Do not select the first matching Pod name alone. Handle a Job that finishes
    before polling observes its Pod. Read back the exact Pod before deletion.
+   The Job UID and Pod UID must each be nonempty, distinct and attributable
+   to exactly one retained grant. Verify this across active and draining
+   runs, and verify it again when restoring durable state. Separate unique
+   constraints on Job and Pod columns would miss a UID reused across kinds;
+   the shared UID identity relation or an equivalent transactional constraint
+   must reject that ambiguity.
 4. Commit the observed assignment atomically against all retained reservations.
    If it conflicts, drain that attempt and retain the ambiguous reservation.
    No fresh selected allocation can proceed while an actual node is uncertain.
@@ -106,7 +113,12 @@ passive readbacks of older grants under its current generation. A new or
 contradictory Pod observation, including the reappearance of the same Pod
 after its grant was retired, reopens that grant and marks the reservation
 ambiguous. Retain the previous node until full drain. Do not grant new
-selected placement on that stale assignment. An already known unretired
+selected placement on that stale assignment. An observed UID attributed to
+two retained grants, or to both a Job and a Pod, contradicts the identity
+record. Quarantine all implicated grants, reopen retired grants and mark
+each affected reservation ambiguous without replacing its recorded node
+or identities. A restore with duplicate or empty recorded UIDs fails closed.
+An already known unretired
 Pod at its exact recorded node can be observed without adopting the run
 or creating new work. Keep the affected run in drain and alert.
 

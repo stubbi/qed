@@ -113,6 +113,7 @@ impl Allocator {
         let mut nodes = BTreeSet::new();
         let mut unknown = 0;
         let mut grants = BTreeSet::new();
+        let mut uids = BTreeSet::new();
         for reservation in snapshot.reservations.values_mut() {
             if let Some(node) = &reservation.node {
                 if node.is_empty() || !nodes.insert(node.clone()) {
@@ -127,6 +128,10 @@ impl Allocator {
                         || !grants.insert(name.clone())
                         || g.writer > snapshot.writer
                         || (g.pod_uid.is_some() && g.job_uid.is_none())
+                        || [g.job_uid.as_ref(), g.pod_uid.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|uid| uid.is_empty() || !uids.insert(uid.clone()))
                 })
             {
                 return Err(Error::Ambiguous);
@@ -262,6 +267,59 @@ impl Allocator {
         Ok(Placement::Require(node))
     }
 
+    /// The same Kubernetes UID cannot identify two retained allocations, or a Job and a Pod.
+    /// Reopening all implicated grants keeps their old drain observations from authorizing reuse.
+    /// Do not overwrite the originally recorded identities with the contradictory ones.
+    fn check_uids(
+        &mut self,
+        run: &str,
+        grant: &str,
+        job_uid: &str,
+        pod_uid: Option<&str>,
+    ) -> Result<(), Error> {
+        if !self
+            .state
+            .reservations
+            .get(run)
+            .is_some_and(|r| r.grants.contains_key(grant))
+        {
+            return Err(Error::InvalidState);
+        }
+        let job_uid = (!job_uid.is_empty()).then_some(job_uid);
+        let pod_uid = pod_uid.filter(|uid| !uid.is_empty());
+        let mut conflicts = BTreeSet::new();
+        for (other_run, reservation) in &self.state.reservations {
+            for (other_grant, g) in &reservation.grants {
+                let same_grant = other_run == run && other_grant == grant;
+                let duplicate_job = job_uid.is_some_and(|uid| {
+                    (!same_grant && g.job_uid.as_deref() == Some(uid))
+                        || g.pod_uid.as_deref() == Some(uid)
+                });
+                let duplicate_pod = pod_uid.is_some_and(|uid| {
+                    (!same_grant && g.pod_uid.as_deref() == Some(uid))
+                        || g.job_uid.as_deref() == Some(uid)
+                });
+                if duplicate_job || duplicate_pod {
+                    conflicts.insert((other_run.clone(), other_grant.clone()));
+                }
+            }
+        }
+        if conflicts.is_empty() && job_uid.zip(pod_uid).is_none_or(|(job, pod)| job != pod) {
+            return Ok(());
+        }
+        conflicts.insert((run.into(), grant.into()));
+        for (run, grant) in conflicts {
+            if let Some(reservation) = self.state.reservations.get_mut(&run)
+                && let Some(g) = reservation.grants.get_mut(&grant)
+            {
+                g.drained = false;
+                reservation.draining = true;
+                reservation.ambiguous = true;
+            }
+        }
+        Err(Error::Ambiguous)
+    }
+
     /// A trusted adapter reads the exact allocated Job identity and UID. During restart this
     /// can record a late Job belonging to an old grant. It does not allow any new submission.
     pub fn created(
@@ -275,6 +333,7 @@ impl Allocator {
         if job_uid.is_empty() {
             return Err(Error::Ambiguous);
         }
+        self.check_uids(run, grant, job_uid, None)?;
         let reservation = self
             .state
             .reservations
@@ -308,14 +367,15 @@ impl Allocator {
         node: &str,
     ) -> Result<(), Error> {
         self.writer(writer)?;
+        if !self.reconciling && self.state.reservations.get(run).is_none_or(|r| !r.draining) {
+            return Err(Error::InvalidState);
+        }
+        self.check_uids(run, grant, job_uid, Some(pod_uid))?;
         let reservation = self
             .state
             .reservations
             .get_mut(run)
             .ok_or(Error::InvalidState)?;
-        if !self.reconciling && !reservation.draining {
-            return Err(Error::InvalidState);
-        }
         let g = reservation
             .grants
             .get_mut(grant)
@@ -358,6 +418,7 @@ impl Allocator {
                 Error::InvalidState
             });
         }
+        self.check_uids(run, grant, job_uid, Some(pod_uid))?;
         let collision = self
             .state
             .reservations
@@ -770,6 +831,106 @@ mod tests {
             Allocator::restore(malformed, 2),
             Err(Error::Ambiguous)
         ));
+    }
+
+    #[test]
+    fn duplicated_job_uid_quarantines_both_retained_grants() {
+        let mut a = open();
+        first(&mut a, "a", "a-first");
+        a.created(1, "a", "a-first", "job-a").unwrap();
+        a.assigned(1, "a", "a-first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.cancel(1, "a").unwrap();
+        a.grant_drained(1, "a", "a-first", GRANT_DRAINED).unwrap();
+        first(&mut a, "b", "b-first");
+        assert_eq!(a.created(1, "b", "b-first", "job-a"), Err(Error::Ambiguous));
+        assert_eq!(a.run_drained(1, "a", RUN_DRAINED), Err(Error::NotDrained));
+        a.enqueue(1, "c").unwrap();
+        assert_eq!(a.initial(1, "c", "c-first"), Err(Error::Wait));
+    }
+
+    #[test]
+    fn duplicated_pod_uid_quarantines_both_grants_even_during_drain() {
+        let mut a = open();
+        first(&mut a, "a", "a-first");
+        a.created(1, "a", "a-first", "job-a").unwrap();
+        a.assigned(1, "a", "a-first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.cancel(1, "a").unwrap();
+        a.grant_drained(1, "a", "a-first", GRANT_DRAINED).unwrap();
+        first(&mut a, "b", "b-first");
+        a.created(1, "b", "b-first", "job-b").unwrap();
+        assert_eq!(
+            a.assigned(1, "b", "b-first", "job-b", "pod-a", "node-b"),
+            Err(Error::Ambiguous)
+        );
+        assert_eq!(a.run_drained(1, "a", RUN_DRAINED), Err(Error::NotDrained));
+        a.grant_drained(1, "a", "a-first", GRANT_DRAINED).unwrap();
+        a.grant_drained(1, "b", "b-first", GRANT_DRAINED).unwrap();
+        assert_eq!(
+            a.observe_draining_assignment(1, "b", "b-first", "job-b", "pod-a", "node-b"),
+            Err(Error::Ambiguous)
+        );
+        assert_eq!(a.run_drained(1, "a", RUN_DRAINED), Err(Error::NotDrained));
+        assert_eq!(a.run_drained(1, "b", RUN_DRAINED), Err(Error::NotDrained));
+    }
+
+    #[test]
+    fn the_same_grant_cannot_alias_job_and_pod_and_another_grant_cannot_reuse_uid() {
+        let mut a = open();
+        first(&mut a, "a", "a-first");
+        a.created(1, "a", "a-first", "job-a").unwrap();
+        assert_eq!(
+            a.assigned(1, "a", "a-first", "job-a", "job-a", "node-a"),
+            Err(Error::Ambiguous)
+        );
+        assert_eq!(a.followup(1, "a", "unexpected"), Err(Error::InvalidState));
+
+        let mut a = open();
+        first(&mut a, "a", "a-first");
+        a.created(1, "a", "a-first", "job-a").unwrap();
+        a.assigned(1, "a", "a-first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.followup(1, "a", "a-next").unwrap();
+        assert_eq!(a.created(1, "a", "a-next", "pod-a"), Err(Error::Ambiguous));
+        assert_eq!(a.followup(1, "a", "unexpected"), Err(Error::InvalidState));
+    }
+
+    #[test]
+    fn restore_rejects_empty_or_duplicate_retained_uids() {
+        let mut a = open();
+        first(&mut a, "a", "a-first");
+        a.created(1, "a", "a-first", "job-a").unwrap();
+        a.assigned(1, "a", "a-first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        first(&mut a, "b", "b-first");
+        a.created(1, "b", "b-first", "job-b").unwrap();
+        a.assigned(1, "b", "b-first", "job-b", "pod-b", "node-b")
+            .unwrap();
+        let snapshot = a.snapshot();
+        for (job, pod) in [
+            ("job-a", "pod-b"),
+            ("job-b", "pod-a"),
+            ("", "pod-b"),
+            ("job-b", ""),
+            ("job-b", "job-b"),
+            ("pod-a", "pod-b"),
+        ] {
+            let mut broken = snapshot.clone();
+            let grant = broken
+                .reservations
+                .get_mut("b")
+                .unwrap()
+                .grants
+                .get_mut("b-first")
+                .unwrap();
+            grant.job_uid = Some(job.into());
+            grant.pod_uid = Some(pod.into());
+            assert!(
+                matches!(Allocator::restore(broken, 2), Err(Error::Ambiguous)),
+                "job={job:?}, pod={pod:?}"
+            );
+        }
     }
 
     #[test]
