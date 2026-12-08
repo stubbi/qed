@@ -12,6 +12,8 @@ mod assignment_observation;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
 mod first_spread;
+#[cfg(test)]
+mod placement_intent;
 mod places;
 mod prestage;
 mod replay_memory;
