@@ -308,6 +308,8 @@ async fn readback_refuses_wrong_version_length_range_body_and_transport_without_
         reply("307 Temporary Redirect", "Location: /fixture-bucket/redirected\r\n", b""),
         reply("503 Service Unavailable", "", b"unknown"),
         reply("200 OK", "x-amz-version-id: v1\r\nContent-Encoding: gzip\r\n", BODY),
+        reply("200 OK", "x-amz-version-id: v1\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\n", BODY),
+        reply("200 OK", "x-amz-version-id: v1\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\n", BODY),
         reply("200 OK", "", BODY),
         reply("200 OK", "x-amz-version-id: v1\r\nx-amz-version-id: v2\r\n", BODY),
         get("v1", b"short"),
@@ -410,7 +412,15 @@ fn actual_constructor_refuses_http_or_ambiguous_endpoint_configuration() {
 
 #[tokio::test]
 async fn empty_artifact_and_scoped_path_remain_exact() {
-    let mock = Mock::new(vec![put("v1"), get("v1", b"")]).await;
+    let mock = Mock::new(vec![
+        put("v1"),
+        reply(
+            "200 OK",
+            "x-amz-version-id: v1\r\nContent-Encoding: identity\r\n",
+            b"",
+        ),
+    ])
+    .await;
     let owner_id = Uuid::new_v4();
     let scope = Scope::Owner { owner_id };
     let port = mock.client(scope);
@@ -502,4 +512,70 @@ async fn invalid_or_truncated_input_never_reaches_a_put() {
         );
     }
     assert_eq!(mock.count(), 0);
+}
+
+#[test]
+fn invalid_signing_header_inputs_fail_at_construction() {
+    let make = |access_key_id: String, session_token: Option<String>| {
+        S3AllocationPort::new(
+            S3AllocationConfig {
+                endpoint: "https://example.invalid".into(),
+                region: "fixture-region".into(),
+                bucket: "fixture-bucket".into(),
+                scope: Scope::Public,
+            },
+            S3AllocationCredentials {
+                access_key_id,
+                secret_access_key: "fixture-secret".into(),
+                session_token,
+            },
+        )
+    };
+    for key in [
+        "",
+        "line\nbreak",
+        "space key",
+        "a\tb",
+        "a/b",
+        "a,b",
+        "a=b",
+        "aé",
+    ] {
+        assert!(make(key.into(), None).is_err());
+    }
+    for token in [
+        "",
+        "line\nbreak",
+        "space token",
+        "a\tb",
+        "a\r",
+        "a\x7f",
+        "aé",
+    ] {
+        assert!(make("fixture-key".into(), Some(token.into())).is_err());
+    }
+    assert!(make("a".repeat(129), None).is_err());
+    assert!(make("fixture-key".into(), Some("a".repeat(8193))).is_err());
+    assert!(make("fixture_key-1".into(), Some("fixture+/=".into())).is_ok());
+}
+
+#[test]
+fn signed_header_values_are_preserved_and_marked_sensitive() {
+    use reqwest13::header::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", HeaderValue::from_static("dummy-signature"));
+    headers.insert(
+        "x-amz-security-token",
+        HeaderValue::from_static("dummy-token"),
+    );
+    headers.insert("content-length", HeaderValue::from_static("11"));
+    mark_signed_headers(&mut headers);
+    for (name, bytes) in [
+        ("authorization", b"dummy-signature".as_slice()),
+        ("x-amz-security-token", b"dummy-token".as_slice()),
+    ] {
+        assert!(headers[name].is_sensitive());
+        assert_eq!(headers[name].as_bytes(), bytes);
+    }
+    assert!(!headers["content-length"].is_sensitive());
 }
