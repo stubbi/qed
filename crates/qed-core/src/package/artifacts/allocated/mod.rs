@@ -6,6 +6,7 @@
 
 mod coordinator;
 mod identity;
+pub mod s3;
 
 use async_trait::async_trait;
 

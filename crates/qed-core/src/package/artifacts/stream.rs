@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::{ArtifactDigest, ArtifactError, ArtifactResult, ArtifactStream};
 
-const MAX_CHUNK_BYTES: usize = 1 << 20;
+pub(super) const MAX_CHUNK_BYTES: usize = 1 << 20;
 const MAX_CHUNKS: u64 = 1 << 20;
 
 struct Verification {
