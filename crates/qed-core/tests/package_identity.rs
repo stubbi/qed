@@ -581,7 +581,7 @@ fn closure_accepts_transitive_import_and_exact_toolchain_parts_but_rejects_wrong
                 v.modules[0].imports.push(duplicate);
                 v
             },
-            Some(ClosureError::Conflict),
+            None,
         ),
     ] {
         // Every candidate is a new exact immutable selection, not a mutated manifest under an old digest.
@@ -604,6 +604,37 @@ fn closure_accepts_transitive_import_and_exact_toolchain_parts_but_rejects_wrong
             assert!(result.is_ok());
         }
     }
+}
+
+#[test]
+fn closure_preserves_ordered_runtime_and_meta_imports_of_the_same_module() {
+    // Lean 4.33.1 writes both an ordinary and a meta Init import in real module headers.
+    // The mode tokens name the observed views; the admission adapter must establish them.
+    let mut runtime = tc_import(digest('a'));
+    runtime.mode = "public-runtime".into();
+    let mut meta = runtime.clone();
+    meta.mode = "public-meta".into();
+    let a = version(build("A", vec![]), digest('d'), vec![runtime, meta]);
+    let a_sha = a.digest().unwrap();
+    let request = closure_request(vec![root_edge(&a)], Scope::Public);
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let tc = toolchain(&request, &roots, &parts);
+    let plan = resolve_closure(&request, &tc, &[selected(&a, &a_sha, request.scope)]).unwrap();
+
+    let mut reversed = a.clone();
+    reversed.modules[0].imports.reverse();
+    let reversed_sha = reversed.digest().unwrap();
+    let request = closure_request(vec![root_edge(&reversed)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    let reversed_plan = resolve_closure(
+        &request,
+        &tc,
+        &[selected(&reversed, &reversed_sha, request.scope)],
+    )
+    .unwrap();
+    assert_ne!(a_sha, reversed_sha);
+    assert_ne!(plan.digest().unwrap(), reversed_plan.digest().unwrap());
 }
 
 #[test]
