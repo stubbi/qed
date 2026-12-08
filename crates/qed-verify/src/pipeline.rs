@@ -2082,6 +2082,9 @@ fn comparator_command(
     ];
     c.ro.extend([w.join("exports"), dir.clone()]);
     c.scratch.push(tmp);
+    // The advisory comparator reads these exact exports, including a renamed
+    // solution when needed. Counted comparisons keep the executor's full limit.
+    c.memory = comparator_memory_hint(cmp.counts, ch_export, &sol);
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
@@ -2092,7 +2095,12 @@ fn comparator_command(
     Ok(CompareStep::Run(Box::new(c), outputs))
 }
 
-/// The memory a kernel that reads exports is expected to need: 512 MiB and eight times the
+/// Use the measured export-reader estimate only for an advisory comparator.
+fn comparator_memory_hint(counts: bool, challenge: &Path, solution: &Path) -> Option<u64> {
+    (!counts).then(|| export_reader_memory(&[challenge, solution]))
+}
+
+/// The memory a step that reads exports is expected to need: 512 MiB and eight times the
 /// exports' size. Measured natively on a 96 MB Formal Conjectures export, the v4.36 kernels peaked
 /// at 156 to 369 MiB (ADR 0024); this asks for 1.3 GiB there.
 fn export_reader_memory(exports: &[&Path]) -> u64 {
@@ -3993,13 +4001,15 @@ async fn compare_config(
                     "theorem_names": x.cfg.theorem_names, "definition_names": x.cfg.definition_names,
                     "permitted_axioms": STANDARD_AXIOMS}))?,
             )?;
+            let ch_export = x.export(w, "challenge");
+            let sol_export = x.export(w, "solution");
             let argv = vec![
                 lc.lake.display().to_string(),
                 "comparator".into(),
                 "--challenge-from-export".into(),
-                x.export(w, "challenge").display().to_string(),
+                ch_export.display().to_string(),
                 "--solution-from-export".into(),
-                x.export(w, "solution").display().to_string(),
+                sol_export.display().to_string(),
                 "--config".into(),
                 config.display().to_string(),
                 "--inadvisably-no-sandbox".into(),
@@ -4019,6 +4029,7 @@ async fn compare_config(
             c.ro.extend([w.join("exports"), dir.clone()]);
             // Nothing reads the comparator's temporary files afterwards.
             c.scratch.push(tmp);
+            c.memory = comparator_memory_hint(lc.counts, &ch_export, &sol_export);
             let mut outputs = BTreeMap::new();
             outputs.insert("from".into(), json!(lc.from));
             outputs.insert("note".into(), json!(lc.note));

@@ -909,6 +909,12 @@ mod tests {
             r["limits"]["memory"].as_str().unwrap().to_string()
         };
         assert_eq!(asked(&s, &cmd), "14336Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 14 << 30);
+        // The advisory comparator read two 57,372,407-byte exports in the
+        // hosted profile. Its memory hint rounds to 1,388 MiB, above collect.
+        cmd.memory = Some(1_454_829_424);
+        assert_eq!(asked(&s, &cmd), "1388Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 1388 << 20);
         for (need, asks) in [
             (3 << 30, "3072Mi"),
             (100 << 20, "1024Mi"),
