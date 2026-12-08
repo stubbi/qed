@@ -469,7 +469,7 @@ fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
     Ok(value.to_string())
 }
 
-fn isolated_ok(s: &StepRecord, image: &str) -> anyhow::Result<()> {
+pub(super) fn isolated_ok(s: &StepRecord, image: &str) -> anyhow::Result<()> {
     ensure!(
         s.image == image
             && s.sandbox == SANDBOX
@@ -477,6 +477,35 @@ fn isolated_ok(s: &StepRecord, image: &str) -> anyhow::Result<()> {
             && s.signal.is_none()
             && s.verdict == StepVerdict::Ok,
         "required isolated step {} did not succeed in the exact image",
+        s.name
+    );
+    // The selected executor must bind the actual admitted Job, owned terminal Pod and
+    // runtime immutable image for every dispatched attempt. Intended command metadata alone
+    // does not establish this evidence.
+    let timing: crate::telemetry::KubernetesStepTiming = serde_json::from_value(
+        s.outputs
+            .get("kubernetes_timing")
+            .cloned()
+            .context("required actual Kubernetes timing is missing")?,
+    )?;
+    let attempts: Vec<_> = timing
+        .attempts
+        .iter()
+        .filter(|a| a.job_elapsed_ms.is_some())
+        .collect();
+    let last = attempts
+        .last()
+        .context("required isolated step has no actual dispatched Job")?;
+    ensure!(
+        last.job_exit_code == s.exit_code
+            && last.job_signal == s.signal
+            && last.job_timed_out == Some(false)
+            && attempts.iter().all(|a| a
+                .pod_timing
+                .as_ref()
+                .and_then(|p| p.strict_dependency_readback.as_ref())
+                .is_some_and(|r| r.matches(image, a.job_exit_code, a.job_signal))),
+        "required isolated step {} has no matching actual strict Job/Pod evidence",
         s.name
     );
     Ok(())
@@ -1191,13 +1220,13 @@ mod tests {
 
     #[test]
     fn only_a_fresh_isolated_matching_build_can_be_captured() {
-        let image = "verify@sha256:test";
+        let image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64));
         let mut step = StepRecord {
             idx: 1,
             name: "build:challenge:Base".into(),
             kind: StepKind::Build,
             command: vec!["lean".into()],
-            image: image.into(),
+            image: image.clone(),
             sandbox: "job:gvisor-qed".into(),
             started_at: "".into(),
             finished_at: "".into(),
@@ -1215,16 +1244,50 @@ mod tests {
                 (module::MODULE_KEY.into(), json!("b".repeat(64))),
             ]),
         };
-        assert!(check_build(&step, image).is_ok());
+        // The positive policy fixture simulates an exact, successful owned Job readback.
+        // No real Kubernetes or mathematical coverage is inferred by this unit test.
+        assert!(check_build(&step, &image).is_err());
+        let readback = crate::telemetry::StrictDependencyReadback {
+            schema: crate::telemetry::StrictDependencyReadback::SCHEMA.into(),
+            submitted_job_spec_sha256: "1".repeat(64),
+            admitted_job_spec_sha256: "2".repeat(64),
+            final_job_spec_sha256: "2".repeat(64),
+            pod_spec_sha256: "3".repeat(64),
+            pod_labels_sha256: "4".repeat(64),
+            job_uid_sha256: "5".repeat(64),
+            pod_uid_sha256: "6".repeat(64),
+            terminal_status_sha256: "7".repeat(64),
+            image: image.clone(),
+            image_id: image.clone(),
+            exit_code: Some(0),
+            signal: None,
+        };
+        step.outputs.insert(
+            "kubernetes_timing".into(),
+            json!(crate::telemetry::KubernetesStepTiming {
+                attempts: vec![crate::telemetry::KubernetesAttemptTiming {
+                    job_elapsed_ms: Some(1),
+                    job_exit_code: Some(0),
+                    job_timed_out: Some(false),
+                    pod_timing: Some(crate::telemetry::KubernetesPodTiming {
+                        strict_dependency_readback: Some(readback),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        assert!(check_build(&step, &image).is_ok());
         step.outputs
             .insert(module::REUSED_FROM.into(), json!("previous"));
-        assert!(check_build(&step, image).is_err());
+        assert!(check_build(&step, &image).is_err());
         step.outputs.remove(module::REUSED_FROM);
         step.outputs
             .insert(module::UNSEALED_PARTS.into(), json!(["out.olean.private"]));
-        assert!(check_build(&step, image).is_err());
+        assert!(check_build(&step, &image).is_err());
         step.outputs.remove(module::UNSEALED_PARTS);
         step.sandbox = "trusted".into();
-        assert!(check_build(&step, image).is_err());
+        assert!(check_build(&step, &image).is_err());
     }
 }

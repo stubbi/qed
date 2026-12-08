@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     Context, Recorder,
-    dependency_capture::{BaseReport, MeasuredView, check_advisory, observe_view_at},
+    dependency_capture::{BaseReport, MeasuredView, check_advisory, isolated_ok, observe_view_at},
     export_reads, module_commands, read_export, tool_sha256,
 };
 use crate::{
@@ -160,7 +160,8 @@ fn lookup<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRec
     Ok(result)
 }
 
-fn sealed_part(s: &StepRecord) -> anyhow::Result<&str> {
+fn sealed_part<'a>(s: &'a StepRecord, image: &str) -> anyhow::Result<&'a str> {
+    isolated_ok(s, image)?;
     ensure!(
         s.kind == StepKind::Build
             && s.counts
@@ -207,8 +208,8 @@ fn verify_coverage(
         views.len() == 4,
         "not every counted kernel's exact module view was measured"
     );
-    let challenge_sha = sealed_part(challenge)?;
-    let solution_sha = sealed_part(solution)?;
+    let challenge_sha = sealed_part(challenge, &trial.base.image)?;
+    let solution_sha = sealed_part(solution, &trial.base.image)?;
     for observer in [Observer::Lean, Observer::Lean4Lean] {
         let challenge_view = &measure_for(views, observer, target)?.view;
         let solution_view = &measure_for(views, observer, SUBMISSION)?.view;
@@ -372,6 +373,9 @@ fn check_kernels(
     steps: &[StepRecord],
 ) -> anyhow::Result<()> {
     let modules = vec![spec.challenge[0].module.clone(), SUBMISSION.into()];
+    for name in ["export:challenge", "export:solution", "check:modules"] {
+        isolated_ok(lookup(steps, name)?, &trial.base.image)?;
+    }
     let check = lookup(steps, "check:modules")?;
     ensure!(
         check.verdict == StepVerdict::Ok
@@ -406,6 +410,7 @@ fn check_kernels(
     );
     for k in &ctx.env.kernels {
         let s = lookup(steps, &format!("kernel:{}", k.name))?;
+        isolated_ok(s, &trial.base.image)?;
         let binary = k.argv.first().context("kernel binary missing")?;
         ensure!(
             s.kind == StepKind::Kernel
@@ -443,13 +448,17 @@ fn check_kernels(
         }
     }
     if ctx.env.comparator.is_some() {
+        let comparator = lookup(steps, "compare:comparator")?;
         ensure!(
             matches!(
-                lookup(steps, "compare:comparator")?.verdict,
+                comparator.verdict,
                 StepVerdict::Ok | StepVerdict::NotApplicable
             ),
             "trial comparator did not complete"
         );
+        if comparator.verdict == StepVerdict::Ok {
+            isolated_ok(comparator, &trial.base.image)?;
+        }
     }
     Ok(())
 }

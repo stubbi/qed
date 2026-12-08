@@ -364,12 +364,10 @@ async fn run_created(
         None => app.executor.as_ref(),
     };
     let executor = crate::room::Watched::new(inner);
-    let guarded = admitted_trial
-        .as_ref()
-        .map(|trial| crate::dependency_trial::GuardedExecutor {
-            inner: &executor,
-            bundle: &trial.materialized,
-        });
+    let guarded = private_policy.then(|| crate::dependency_trial::GuardedExecutor {
+        inner: &executor,
+        bundle: admitted_trial.as_ref().map(|trial| &trial.materialized),
+    });
     let effective_executor: &dyn pipeline::Executor = match &guarded {
         Some(guarded) => guarded,
         None => &executor,

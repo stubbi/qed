@@ -300,7 +300,7 @@ async fn admit_once<'a>(
 /// entries, then run the materializer's guard and the renderer's independent guard.
 pub struct GuardedExecutor<'a> {
     pub inner: &'a dyn Executor,
-    pub bundle: &'a MaterializedDependencies,
+    pub bundle: Option<&'a MaterializedDependencies>,
 }
 
 #[async_trait]
@@ -311,20 +311,23 @@ impl Executor for GuardedExecutor<'_> {
         log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         ensure!(!cmd.network, "private dependency commands are offline");
-        let mut root_seen = false;
-        cmd.ro.retain(|p| {
-            if p == self.bundle.root() {
-                if root_seen {
-                    false
+        cmd.strict_dependency_readback = true;
+        if let Some(bundle) = self.bundle {
+            let mut root_seen = false;
+            cmd.ro.retain(|p| {
+                if p == bundle.root() {
+                    if root_seen {
+                        false
+                    } else {
+                        root_seen = true;
+                        true
+                    }
                 } else {
-                    root_seen = true;
                     true
                 }
-            } else {
-                true
-            }
-        });
-        private_dependencies::validate_reader(self.bundle, &cmd)?;
+            });
+            private_dependencies::validate_reader(bundle, &cmd)?;
+        }
         self.inner.run(cmd, log).await
     }
     async fn finish(&self, work: &Path) {
