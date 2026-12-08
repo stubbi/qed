@@ -71,6 +71,9 @@ struct Reservation {
 pub struct Snapshot {
     writer: u64,
     reservations: BTreeMap<String, Reservation>,
+    /// The immutable grant/Job names already allocated, including fully drained runs.
+    /// A durable adapter may replace these model tombstones with a never-reused sequence.
+    used_grants: BTreeSet<String>,
 }
 
 pub struct Allocator {
@@ -87,6 +90,7 @@ impl Allocator {
             state: Snapshot {
                 writer,
                 reservations: BTreeMap::new(),
+                used_grants: BTreeSet::new(),
             },
             reconciling: true,
             queue: VecDeque::new(),
@@ -103,6 +107,9 @@ impl Allocator {
         if writer <= snapshot.writer {
             return Err(Error::Fenced);
         }
+        if snapshot.used_grants.iter().any(String::is_empty) {
+            return Err(Error::Ambiguous);
+        }
         let mut nodes = BTreeSet::new();
         let mut unknown = 0;
         let mut grants = BTreeSet::new();
@@ -116,7 +123,7 @@ impl Allocator {
             }
             if reservation.grants.is_empty()
                 || reservation.grants.iter().any(|(name, g)| {
-                    name.is_empty()
+                    !snapshot.used_grants.contains(name)
                         || !grants.insert(name.clone())
                         || g.writer > snapshot.writer
                         || (g.pod_uid.is_some() && g.job_uid.is_none())
@@ -179,12 +186,7 @@ impl Allocator {
     }
 
     fn unused_grant(&self, grant: &str) -> bool {
-        !grant.is_empty()
-            && self
-                .state
-                .reservations
-                .values()
-                .all(|r| !r.grants.contains_key(grant))
+        !grant.is_empty() && !self.state.used_grants.contains(grant)
     }
 
     fn grant(writer: u64) -> Grant {
@@ -222,6 +224,7 @@ impl Allocator {
             .into_iter()
             .collect();
         self.queue.pop_front();
+        self.state.used_grants.insert(grant.into());
         self.state.reservations.insert(
             run.into(),
             Reservation {
@@ -255,6 +258,7 @@ impl Allocator {
             .ok_or(Error::InvalidState)?;
         let node = reservation.node.clone().ok_or(Error::Wait)?;
         reservation.grants.insert(grant.into(), Self::grant(writer));
+        self.state.used_grants.insert(grant.into());
         Ok(Placement::Require(node))
     }
 
@@ -290,6 +294,48 @@ impl Allocator {
         Ok(())
     }
 
+    /// Observe a Pod of an existing immutable grant while draining or reconciling.
+    /// The current writer can read old grants; it cannot adopt them for new work.
+    /// A new or contradictory observation invalidates prior absence and blocks new placement.
+    /// Never replace the reserved node or the original observed identities during drain.
+    pub fn observe_draining_assignment(
+        &mut self,
+        writer: u64,
+        run: &str,
+        grant: &str,
+        job_uid: &str,
+        pod_uid: &str,
+        node: &str,
+    ) -> Result<(), Error> {
+        self.writer(writer)?;
+        let reservation = self
+            .state
+            .reservations
+            .get_mut(run)
+            .ok_or(Error::InvalidState)?;
+        if !self.reconciling && !reservation.draining {
+            return Err(Error::InvalidState);
+        }
+        let g = reservation
+            .grants
+            .get_mut(grant)
+            .ok_or(Error::InvalidState)?;
+        let already_known = !g.drained
+            && !job_uid.is_empty()
+            && !pod_uid.is_empty()
+            && !node.is_empty()
+            && g.job_uid.as_deref() == Some(job_uid)
+            && g.pod_uid.as_deref() == Some(pod_uid)
+            && reservation.node.as_deref() == Some(node);
+        if already_known {
+            return Ok(());
+        }
+        g.drained = false;
+        reservation.draining = true;
+        reservation.ambiguous = true;
+        Err(Error::Ambiguous)
+    }
+
     /// Only report a Pod whose exact controller Job UID was verified by the adapter. Missing
     /// readback keeps the grant unresolved. A contradictory node or identity enters drain and
     /// blocks fresh allocations; it cannot replace a reserved node.
@@ -302,9 +348,15 @@ impl Allocator {
         pod_uid: &str,
         node: &str,
     ) -> Result<(), Error> {
-        self.ready(writer)?;
-        if job_uid.is_empty() || pod_uid.is_empty() || node.is_empty() {
-            return Err(Error::Ambiguous);
+        self.writer(writer)?;
+        if self.reconciling || self.state.reservations.get(run).is_some_and(|r| r.draining) {
+            // Even a caller using the active path cannot discard a late observation.
+            self.observe_draining_assignment(writer, run, grant, job_uid, pod_uid, node)?;
+            return Err(if self.reconciling {
+                Error::Reconciling
+            } else {
+                Error::InvalidState
+            });
         }
         let collision = self
             .state
@@ -316,25 +368,27 @@ impl Allocator {
             .reservations
             .get_mut(run)
             .ok_or(Error::InvalidState)?;
-        if reservation.draining {
-            return Err(Error::InvalidState);
-        }
         let g = reservation
             .grants
             .get_mut(grant)
             .ok_or(Error::InvalidState)?;
-        if g.job_uid.is_none() {
-            return Err(Error::Ambiguous);
-        }
         if g.drained
-            || g.job_uid.as_deref() != Some(job_uid)
+            || g.job_uid
+                .as_deref()
+                .is_some_and(|old| !job_uid.is_empty() && old != job_uid)
             || g.pod_uid.as_ref().is_some_and(|uid| uid != pod_uid)
-            || reservation.node.as_ref().is_some_and(|prior| prior != node)
+            || reservation
+                .node
+                .as_ref()
+                .is_some_and(|prior| !node.is_empty() && prior != node)
             || collision
         {
             g.drained = false;
             reservation.draining = true;
             reservation.ambiguous = true;
+            return Err(Error::Ambiguous);
+        }
+        if g.job_uid.is_none() || job_uid.is_empty() || pod_uid.is_empty() || node.is_empty() {
             return Err(Error::Ambiguous);
         }
         g.pod_uid = Some(pod_uid.into());
@@ -580,6 +634,116 @@ mod tests {
             Err(Error::Ambiguous)
         );
         assert_eq!(a.run_drained(1, "a", RUN_DRAINED), Err(Error::NotDrained));
+    }
+
+    #[test]
+    fn late_pod_after_grant_drain_blocks_new_placement_and_reopens_grant() {
+        let mut a = open();
+        first(&mut a, "a", "first");
+        a.created(1, "a", "first", "job-a").unwrap();
+        a.assigned(1, "a", "first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.cancel(1, "a").unwrap();
+        a.grant_drained(1, "a", "first", GRANT_DRAINED).unwrap();
+        // A late Pod observation may contradict the old reserved node even after prior drain.
+        assert_eq!(
+            a.assigned(1, "a", "first", "job-a", "late-pod", "node-b"),
+            Err(Error::Ambiguous)
+        );
+        a.enqueue(1, "b").unwrap();
+        assert_eq!(a.initial(1, "b", "b-first"), Err(Error::Wait));
+        assert_eq!(a.run_drained(1, "a", RUN_DRAINED), Err(Error::NotDrained));
+        a.grant_drained(1, "a", "first", GRANT_DRAINED).unwrap();
+        a.run_drained(1, "a", RUN_DRAINED).unwrap();
+        assert_eq!(a.initial(1, "b", "b-first"), Ok(Placement::Exclude(vec![])));
+    }
+
+    #[test]
+    fn late_pod_after_restart_reopens_old_grant() {
+        let mut a = open();
+        first(&mut a, "a", "first");
+        a.created(1, "a", "first", "job-a").unwrap();
+        a.assigned(1, "a", "first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.cancel(1, "a").unwrap();
+        a.grant_drained(1, "a", "first", GRANT_DRAINED).unwrap();
+        let mut restored = Allocator::restore(a.snapshot(), 2).unwrap();
+        assert_eq!(
+            restored.assigned(1, "a", "first", "job-a", "pod-a", "node-a"),
+            Err(Error::Fenced)
+        );
+        assert_eq!(
+            restored.assigned(2, "a", "first", "job-a", "pod-a", "node-a"),
+            Err(Error::Ambiguous)
+        );
+        assert_eq!(
+            restored.run_drained(2, "a", RUN_DRAINED),
+            Err(Error::NotDrained)
+        );
+    }
+
+    #[test]
+    fn passive_drain_readback_accepts_only_a_known_unretired_pod() {
+        let mut a = open();
+        first(&mut a, "a", "first");
+        a.created(1, "a", "first", "job-a").unwrap();
+        a.assigned(1, "a", "first", "job-a", "pod-a", "node-a")
+            .unwrap();
+        a.followup(1, "a", "late-followup").unwrap();
+        a.created(1, "a", "late-followup", "job-b").unwrap();
+        assert_eq!(
+            a.observe_draining_assignment(1, "a", "first", "job-a", "pod-a", "node-a"),
+            Err(Error::InvalidState)
+        );
+        a.cancel(1, "a").unwrap();
+        assert_eq!(
+            a.observe_draining_assignment(1, "a", "first", "job-a", "pod-a", "node-a"),
+            Ok(())
+        );
+        assert_eq!(
+            a.observe_draining_assignment(1, "a", "late-followup", "job-b", "new-pod", "node-a"),
+            Err(Error::Ambiguous)
+        );
+        a.enqueue(1, "b").unwrap();
+        assert_eq!(a.initial(1, "b", "second"), Err(Error::Wait));
+    }
+
+    #[test]
+    fn grant_identity_is_never_reused_after_full_drain_or_restore() {
+        let mut a = open();
+        first(&mut a, "a", "first");
+        a.cancel(1, "a").unwrap();
+        a.grant_drained(1, "a", "first", GRANT_DRAINED).unwrap();
+        a.run_drained(1, "a", RUN_DRAINED).unwrap();
+        a.enqueue(1, "b").unwrap();
+        assert_eq!(a.initial(1, "b", "first"), Err(Error::InvalidState));
+        let mut restored = Allocator::restore(a.snapshot(), 2).unwrap();
+        restored
+            .open(
+                2,
+                Reconciliation {
+                    writers_closed: true,
+                    namespace_empty: true,
+                },
+            )
+            .unwrap();
+        restored.enqueue(2, "b").unwrap();
+        assert_eq!(restored.initial(2, "b", "first"), Err(Error::InvalidState));
+        assert_eq!(
+            restored.initial(2, "b", "new-grant"),
+            Ok(Placement::Exclude(vec![]))
+        );
+        restored.created(2, "b", "new-grant", "job-b").unwrap();
+        restored
+            .assigned(2, "b", "new-grant", "job-b", "pod-b", "node-b")
+            .unwrap();
+        assert_eq!(restored.followup(2, "b", "first"), Err(Error::InvalidState));
+        let mut malformed = restored.snapshot();
+        malformed.used_grants.remove("new-grant");
+        assert!(matches!(
+            Allocator::restore(malformed, 3),
+            Err(Error::Ambiguous)
+        ));
     }
 
     #[test]

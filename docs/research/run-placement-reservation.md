@@ -37,7 +37,8 @@ The following are proposed rows, not an implemented schema.
 | --- | --- |
 | `placement_scope` | Namespace and pool primary key; current monotonically increasing writer generation, process identity, reconciliation state. Allocate or adopt only under a transaction lock on this row. |
 | `placement_run` | Immutable allocation ID, run ID, scope, allocating generation, phase (initial pending, assigned, draining), assigned node or null, ambiguity flag, claim name and exact UID when known, volume create/closure state. Unique run and unique non-null reserved node per scope while retained, including draining. At most one retained reservation with unknown node and at most three retained reservations per scope. |
-| `placement_grant` | Immutable never-reused grant ID, run allocation ID, allocating generation, exact unique Job name, canonical spec identity and exclusion set or required node, allocation/submission state, exact Job UID and owned Pod UID when read, submission closure and drain evidence. Unique grant and Job name. Retain old grants until the run drains. |
+| `placement_grant` | Immutable never-reused grant ID, run allocation ID, allocating generation, exact unique Job name, canonical spec identity and exclusion set or required node, allocation/submission state, exact Job UID and owned Pod UID when read, submission closure and drain evidence. Unique grant and Job name. Retain detailed old grants until the run drains. |
+| `placement_grant_identity` | Durable uniqueness record for every allocated grant ID and Job name. Its primary key and unique Job-name constraint survive run and grant cleanup and writer handoff. Insert in the same transaction as allocation. |
 
 Store no signed URLs in reservation rows or public telemetry. Persist the
 immutable allocation and trusted operation identity before preparing transfer
@@ -47,7 +48,14 @@ Canonicalize API defaulted fields consistently for exact readback; the
 identity covers placement, mounts, limits and deadline. No reusable credential
 is stored. Record volume allocation before creating its PVC. Use bounded transactions and retry conflicts; do not keep
 a transaction open across API calls. The unique indexes are a second guard
-against allocator errors, not a replacement for the scope lock.
+against allocator errors, not a replacement for the scope lock. The model
+retains grant-name tombstones in its durable snapshot even after full run
+drain. A production adapter may instead allocate a never-repeating,
+generation-qualified monotonic sequence and derive each immutable Job name
+injectively from it. A counter must survive restart, archival and cleanup;
+reserve its next value transactionally and fail on exhaustion. Uniqueness
+restricted to the retained active rows would permit a stale grant identity
+to be reused and is not sufficient.
 
 The pure allocator models the transitions under that transaction lock. Its
 proof arguments represent facts the adapter must establish; a caller cannot
@@ -93,7 +101,14 @@ submission, or driver cancellation is an unresolved grant until reconciled.
 Do not allocate another Job name to work around an uncertain create. If a
 grant is read back, adopt only that exact Job for cleanup. A contradictory
 UID or node invalidates prior drain observations; it does not replace a
-reservation. Keep the affected run in drain and alert.
+reservation. While draining or reconciling, the current writer may record
+passive readbacks of older grants under its current generation. A new or
+contradictory Pod observation, including the reappearance of the same Pod
+after its grant was retired, reopens that grant and marks the reservation
+ambiguous. Retain the previous node until full drain. Do not grant new
+selected placement on that stale assignment. An already known unretired
+Pod at its exact recorded node can be observed without adopting the run
+or creating new work. Keep the affected run in drain and alert.
 
 ## Closure and drain
 
@@ -169,6 +184,8 @@ to be reviewed separately; it is not authorized by this prototype.
 The pure prototype has no live dispatcher, database migration or Cloud
 change. Its tests cover allocation order, unknown and contradictory
 assignments, cancellation, draining nodes, late objects, restart fencing
-and conservative restoration. The parser and spec tests check independent
+and conservative restoration. Regressions cover late Pods during drain and
+after restart, invalidating prior retirement, and refusing reused grant
+identities after full drain or restore. The parser and spec tests check independent
 exact identity selection, bounded list size, and singleton node affinity
 without broadening existing terms.
