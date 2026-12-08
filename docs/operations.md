@@ -128,7 +128,10 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
-| `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
+| `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request. Every step requests `QED_STEP_MEMORY` except the advisory export kernels, which request their measured need (ADR 0024) |
+| `QED_STEP_MEMORY_MIN` | `1Gi` | The least a step with a measured need requests; set it to `QED_STEP_MEMORY` to give every step the same |
+| `QED_RUN_STEPS` | `1` | Steps of one run at once, where their inputs are ready (ADR 0024). A run then holds up to this many pods |
+| `QED_RUN_MEMORY` | `QED_STEP_MEMORY` | What the steps of one run that run at once request together. At least `QED_STEP_MEMORY`, which the worker checks at start; at most what one node of the pool has free, since the steps share the run's volume and so its node |
 | `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |
 | `QED_DOI_ENABLED` and the DataCite settings | off | [dois.md](dois.md) |
 | `QED_REVIEWS_ENABLED` and the provider settings | off | [reviews.md](reviews.md) |
@@ -160,7 +163,7 @@ the bytes read from its recorded object version.
   ResourceQuotas the worker leases verify jobs without regard to the quota, and
   `qed_verify_run_slots` is -1.
 - **Quota.** The `qed-verify` quota decides how many runs may run at once, across workers: the
-  least, over claims, pods, memory and CPU, of what it leaves for one run's volume and Job. Other
+  least, over claims, pods, memory and CPU, of what it leaves for one run's volume and parallel step budget. Other
   pods in the namespace count against it. The worker reads it; it needs no setting of its own.
 - **Step pods.** RuntimeClass `gvisor-qed` on the tainted QED Lean pool. The verifier image is
   public. The production manifests still require a pull Secret for the kubelet (ADR 0007).
@@ -277,9 +280,13 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   does not go); pods of other kinds in `qed-verify` (`kubectl -n qed-verify get pods`, and
   `qed_verify_left_behind` for pods, memory and CPU); the quota itself (`kubectl -n qed-verify
   describe resourcequota`), which may be smaller than one run, as the worker's log says.
-- **Many faults.** Look at the reason of the first faulted step. Exit 137 is the out-of-memory
-  killer: lower the class concurrency or raise the pod limit. A time limit means the class is wrong
-  for the job.
+- **Many faults.** Look at the reason of the first faulted step. "out of memory: the step used all
+  of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
+  `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
+  has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). Where
+  that keeps happening, set `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at
+  `QED_STEP_MEMORY` runs out, raise `QED_STEP_MEMORY` toward the namespace's LimitRange, and
+  `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.
 - **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
   publishes the new key when it first signs; old heads keep their key id and stay verifiable.
 

@@ -128,6 +128,7 @@ impl Toolchain {
             tc.join("bin/lean"),
             format!(
                 "echo \"lean $5\" >> {log}\n\
+                 if grep -q 'does not compile' \"$5\"; then exit 1; fi\n\
                  {{ echo compiled; cat \"$5\"; cat \"$(dirname \"$5\")/QedExtra.lean\" 2>/dev/null; }} > \"$4\"\n\
                  if grep -q 'module system' \"$5\"; then echo part > \"$4.server\"; fi",
                 log = log.display()
@@ -313,6 +314,9 @@ impl Executor for Recording {
     fn host(&self) -> String {
         self.inner.host()
     }
+    fn steps_at_once(&self) -> usize {
+        self.inner.steps_at_once()
+    }
 }
 
 /// A pair: a definitions module, the statement module that imports it and states A or B, and a
@@ -470,6 +474,15 @@ fn statement_sha256(o: &RunOutput) -> String {
 /// build for them, and still exports them and replays them in both counted kernels.
 #[tokio::test]
 async fn a_second_run_reuses_the_first_runs_modules_and_the_kernels_replay_them() {
+    reuse_and_replay(1).await;
+}
+
+#[tokio::test]
+async fn parallel_steps_replay_the_same_reused_modules() {
+    reuse_and_replay(4).await;
+}
+
+async fn reuse_and_replay(places: usize) {
     let t = Toolchain::new();
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
@@ -506,8 +519,21 @@ async fn a_second_run_reuses_the_first_runs_modules_and_the_kernels_replay_them(
     assert_eq!(registry.len(), 2);
 
     t.forget_calls();
-    let (second, _) = t.run(&spec, &blobs, Some(&registry)).await;
+    let mut executor = Recording::default();
+    executor.inner.steps_at_once = places;
+    let (second, _) = t.run_with(&executor, &spec, &blobs, Some(&registry)).await;
     let a2 = &second.attestation;
+    assert_eq!(
+        a2.steps
+            .iter()
+            .map(|s| (s.idx, &s.name))
+            .collect::<Vec<_>>(),
+        a1.steps
+            .iter()
+            .map(|s| (s.idx, &s.name))
+            .collect::<Vec<_>>(),
+        "reuse keeps the step indices of the original run"
+    );
     assert_eq!(a2.claim.result, RunResult::Pass, "{}", a2.claim.reason);
     let calls = t.calls();
     assert_eq!(builds_of(&calls, "QedDefs.lean"), 0, "{calls:#?}");
@@ -564,8 +590,8 @@ async fn a_second_run_reuses_the_first_runs_modules_and_the_kernels_replay_them(
     );
 }
 
-/// The log of a reused build describes later checks as conditional, since a mismatched
-/// solution can stop a run before the kernels.
+/// The log of a reused build describes later checks as conditional, since a solution that
+/// fails to compile stops the module kernels.
 #[tokio::test]
 async fn a_reused_build_does_not_claim_that_skipped_checks_ran() {
     let t = Toolchain::new();
@@ -576,11 +602,12 @@ async fn a_reused_build_does_not_claim_that_skipped_checks_ran() {
     registry
         .record(&blobs, &work, &first.attestation, "v1")
         .await;
-    let (failed, _) = t
-        .run(&pair("one", false, true), &blobs, Some(&registry))
-        .await;
+    let mut spec = pair("one", false, false);
+    spec.solution.text.push_str("-- does not compile\n");
+    let (failed, _) = t.run(&spec, &blobs, Some(&registry)).await;
     let a = &failed.attestation;
     assert_eq!(a.claim.result, RunResult::Fail);
+    assert_eq!(step(a, "build:solution").verdict, StepVerdict::Rejected);
     assert_eq!(step(a, "kernel:kernel-a").verdict, StepVerdict::Skipped);
     let s = step(a, "build:challenge:QedStatement");
     assert_eq!(s.sandbox, "trusted");
@@ -590,6 +617,39 @@ async fn a_reused_build_does_not_claim_that_skipped_checks_ran() {
         log.contains("Later checks use the reused module if they run."),
         "{log}"
     );
+}
+
+/// A statement mismatch rejects the pair but does not skip the independent module kernels.
+#[tokio::test]
+async fn a_rejected_statement_still_records_accepted_challenge_modules() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let registry = Registry::default();
+    let mut executor = Recording::default();
+    executor.inner.steps_at_once = 4;
+    let (failed, work) = t
+        .run_with(&executor, &pair("one", false, true), &blobs, None)
+        .await;
+    let a = &failed.attestation;
+    assert_eq!(a.claim.result, RunResult::Fail);
+    assert_eq!(step(a, "analyze").verdict, StepVerdict::Rejected);
+    assert_eq!(step(a, "kernel:kernel-a").verdict, StepVerdict::Ok);
+    assert_eq!(step(a, "kernel:kernel-b").verdict, StepVerdict::Ok);
+    registry.record(&blobs, &work, a, "v1").await;
+    assert_eq!(registry.len(), 2);
+    t.forget_calls();
+    let (again, _) = t
+        .run_with(
+            &executor,
+            &pair("one", false, false),
+            &blobs,
+            Some(&registry),
+        )
+        .await;
+    assert_eq!(again.attestation.claim.result, RunResult::Pass);
+    assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 0);
+    assert_eq!(builds_of(&t.calls(), "QedStatement.lean"), 0);
 }
 
 /// A run without a registry builds every module and asks nothing: local runs are unchanged.

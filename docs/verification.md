@@ -51,6 +51,12 @@ A run is a list of ordered steps, like a CI job. Each step records its name, com
 secrets), image digest, sandbox, start and end, wall time, CPU time, peak memory, exit code or
 signal, verdict, whether it counts toward the result, a reason, and its full log.
 
+A step starts once the steps it reads from have finished, and steps that do not read each other's
+outputs may run at once, as many as the executor has places for (ADR 0024): one by default, and
+`QED_RUN_STEPS` in Kubernetes. Each step keeps its number below whenever it ran. A step is skipped
+when a step it reads from rejected or faulted, and only then: the kernels are independent checks,
+so none is skipped for another's verdict.
+
 ### A pair: a challenge and a solution
 
 A challenge is a statement file (`theorem main : … := sorry`). A solution is a Lean file that imports
@@ -60,13 +66,13 @@ the challenge's module and declares the expected theorem.
 | --- | --- | --- | --- |
 | 0 | `fetch:inputs` | Writes the challenge and solution files into the run's work directory | none |
 | 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order, or the module an earlier run built from the same inputs ([Reused modules](#reused-modules)) | none |
-| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations | none |
+| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations. Runs beside 3 | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
-| 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)) | none |
-| 4 | `export:solution` | Exports the solution's environment and describes its declarations | none |
-| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | n/a |
-| 6.. | `kernel:<name>` | One step per kernel of the environment's profile | none |
-| n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it | none |
+| 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)). After 3, beside 4 | none |
+| 4 | `export:solution` | Exports the solution's environment and describes its declarations. After 3 | none |
+| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names. After 2 and 4 | n/a |
+| 6.. | `kernel:<name>` | One step per kernel of the environment's profile, all at once: a module or fresh kernel after 3b, an export kernel after 5 | none |
+| n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it. After 5, beside the export kernels | none |
 | n | `seal` | Writes the attestation | n/a |
 
 ### Reused modules
@@ -95,16 +101,17 @@ that fails a check is refused, the module is built, and the step says why in `re
 one of a fixed set of reasons that name no path of the worker and no error of its store.
 
 Reuse changes no later step or its verdict rule. If reached, `export:challenge` exports the
-module, `check:modules` checks it, and the counted kernels replay it. A run that stops earlier
-records which steps were skipped. The statement QED lists comes from this run's own export. A
-wrong module therefore cannot make a pass for a statement it does not hold. What the kernels do not
+module, `check:modules` checks it, and the counted kernels replay it. A step whose inputs did
+not pass is skipped; independent branches continue. The statement QED lists comes from this run's
+own export. A wrong module therefore cannot make a pass for a statement it does not hold. What the kernels do not
 check is that the module is what the source file compiles to; ADR 0023 says what that link rests
 on.
 
 After a run's verification is recorded and its job is done, the worker records each challenge
 module the run built itself as a Kubernetes Job, in a transaction of its own, when every counted
 kernel step is `ok` and read the run's modules, `check:modules` passed, and the build wrote
-nothing besides `out.olean`. It stores the sealed file in the blob store first; the file must hash
+nothing besides `out.olean`. The pair can fail while its independent module checks pass. The
+worker stores the sealed file in the blob store first; the file must hash
 to what the run sealed. The phase has 120 s and never delays the verdict. A run whose counted
 kernels read exports records nothing.
 
@@ -120,7 +127,7 @@ kernels read exports records nothing.
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', except challenge modules, and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 3b | `export:challenge:<config>`, `export:solution:<config>` | Export each comparator module with its declaration ownership table | none |
-| 4.. | `kernel:<name>` | One step per kernel, including the disjoint challenge inputs | none |
+| 4.. | `kernel:<name>` | One step per kernel, including the disjoint challenge inputs, all at once | none |
 | 5.. | `analyze:<config>`, `compare:comparator:<config>` | Per comparator configuration (below) | none |
 | n | `seal` | Writes the attestation | n/a |
 
@@ -356,6 +363,17 @@ last Job (`spec::prefer_node`, a preferred node affinity): when that node lacks 
 requests or is gone, the Job runs elsewhere and the volume follows it. While it has room, a run's
 steps share that node even when another node is idle.
 
+**Steps of a run at once.** Steps of one run that run at once share its volume, so they must
+share a node. While a pod of the run is live, every other Job of the run requires that pod's node
+(`spec::require_node`); the worker learns the node once the pod is placed (`Cluster::node_of`,
+every 250 ms), and a Job made while a live pod is not placed yet waits until it is. With no pod of
+the run live, a Job prefers the run's last node, as above. A required pod that finds no room on the
+node waits there within its Job's deadline. A step waits for its share of the run's memory
+(`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by default), then until no other step of the run writes a path
+it reads or writes, or reads a path it writes (`kube/places.rs`). Copies onto the volume go one at
+a time, and one waits while a running step reads a path it would change. The worker holds what it
+knows of the volume only to read or change it, never for a Job.
+
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
 with no node, and the cluster autoscaler starts one only for a pod at or above its expendable
@@ -365,7 +383,13 @@ digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (A
 Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
 with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation and all capabilities
 dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
-ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit.
+ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit,
+`QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
+and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
+kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
+that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. A
+step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty directories
+of its own pod.
 The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
@@ -380,7 +404,8 @@ step's mounts with what it last put on the volume. When anything differs, it wri
 the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
 bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. Set `QED_STAGING_BUCKET`
 to use a separate bucket for these transfers. It defaults to `QED_ARTIFACTS_BUCKET`. After a step
-that may write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
+that may write, a second `collect` Job packs exactly the paths the step could write and uploads them;
+its scratch directories are not among them. A
 `collect` Job runs only `qed-verify collect`, with one argument that matters: a pre-signed GET URL
 of a plan the worker wrote, and the plan's SHA-256. The plan holds a URL for the input archive
 (with its SHA-256 and size), or one PUT URL per 64 MiB chunk of the outputs and one for their index.
@@ -410,11 +435,11 @@ object whose run is not running then belongs to a run that ended. The staging bu
 
 ### Waiting for room
 
-The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU, a run
-holds one claim and one pod at a time, and the QED Lean pool has a node limit (stubbi/cloud
-`deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers). When there is no room,
-the cluster says "not now". That is no verdict and no fault, and it uses none of a job's attempts
-(ADR 0029).
+The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU. A run
+holds one claim and its configured share of pods, memory and CPU. The QED Lean pool has a node
+limit (stubbi/cloud `deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers).
+When there is no room, the cluster says "not now". That is no verdict and no fault, and it uses
+none of a job's attempts (ADR 0029).
 
 **What counts as no room.** The executor (`crates/qed-worker/src/kube/cluster.rs`) maps these to
 `NoRoom` (`crates/qed-worker/src/room.rs`):
@@ -432,10 +457,11 @@ faults, as before. So is a request larger than the quota's whole limit: it never
 cannot help. Ten minutes is the Job's startup margin: a pod placed later would not get its full
 time.
 
-**What the worker does.** A run stops at the first step the cluster had no room for, and asks the
-cluster for nothing more (`room::Watched`). The worker records no attestation for it. It abandons
-the run, puts the candidate back to `queued` with the reason `waiting for room in QED's cluster:
-<what was refused>`, and queues the job again without counting the attempt it was claimed for
+**What the worker does.** After the first refusal, the executor accepts no new steps
+(`room::Watched`). Steps already admitted to the executor finish. The worker records no
+attestation for the run. It abandons the run, puts the candidate back to `queued` with the reason
+`waiting for room in QED's cluster: <what was refused>`, and queues the job again without
+counting the attempt it was claimed for
 (`jobs::wait_for_room`). The job waits 30 s, then twice as long after each refusal, at most five
 minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
 way; a trigger on `jobs` ends it then, whichever code moves the job
@@ -453,9 +479,10 @@ The reason is `QED cannot retry within its limit of 6 hours spent waiting for ro
 the next run clears the reason.
 
 **Leasing only what fits.** Every ten seconds the worker reads the run volumes, the run pods, the
-quotas of `qed-verify` (`ResourceQuota`), and the runs that are running, in that order. A
-run needs at most one claim, one pod, and the larger of a step's and a `collect` Job's memory and
-CPU requests (`spec::run_need`). For each of those resources a quota limits, what it counts that no
+quotas of `qed-verify` (`ResourceQuota`), and the runs that are running, in that order. A run needs
+one claim, at most `QED_RUN_STEPS` pods, and `QED_RUN_MEMORY` of memory. Its CPU need is
+`QED_RUN_STEPS` times the larger of a step's and a collect Job's CPU requests (`spec::run_need`).
+For each of those resources a quota limits, what it counts that no
 running run holds is left behind: the volumes and pods of runs that ended, until they are gone, and
 any other pod, such as the warm DaemonSets'. The room is the least, over those resources, of the
 limit less what is left behind, divided by what one run needs (`room::room`). The worker leases a
