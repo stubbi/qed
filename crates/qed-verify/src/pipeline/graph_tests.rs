@@ -547,7 +547,7 @@ async fn a_capable_kernel_uses_per_module_replay_when_the_gate_is_off() {
     let step = run.step("kernel:module-a");
     assert_eq!(step.verdict, StepVerdict::Ok);
     assert_eq!(step.outputs["module_replay_mode"], "per-module");
-    assert!(step.outputs.get("shared_module_fallback").is_none());
+    assert!(!step.outputs.contains_key("shared_module_fallback"));
     assert_eq!(run.attestation.claim.result, RunResult::Pass);
     let commands: Vec<_> = run
         .commands
