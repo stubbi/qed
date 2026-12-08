@@ -12,7 +12,7 @@ on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
     types: [labeled, ready_for_review, synchronize]
   workflow_run: # zizmor: ignore[dangerous-triggers] as above: main's script, the API only.
-    workflows: [CI, CLI archives]
+    workflows: [CI, CLI archives, Pair step profile]
     types: [completed]
   push:
     branches: [main]

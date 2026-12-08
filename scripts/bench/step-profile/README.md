@@ -10,6 +10,12 @@ reads the two full generated exports as a same-name pair, so no export is fabric
 
 ## Run on a disposable Linux host
 
+The `Pair step profile` pull request workflow runs this benchmark when this directory or its
+workflow changes. It uses public signed images, one repetition for each runtime, a fresh
+ubuntu-24.04 runner and read-only repository permissions. It attaches the evidence and a table
+of attempted steps even when a check fails. This job does not build or publish an image and is
+separate from the release gate. To repeat it independently, follow the setup below.
+
 Use Linux amd64, Docker with local cgroup v2 and readable `memory.peak`, at least two available
 CPUs and 10 GiB of RAM, enough disk for both images and the extracted library, Python 3.11+, Git,
 Cosign, and a C compiler with static libc. A hosted runner after the kernel-replay qualification
@@ -42,18 +48,18 @@ Docker on that disposable host:
 ```
 
 From a clean repository checkout, provide the registry digest and full signing commit of each
-image. The example below uses a known signed v4.33.1 verifier and the original source-built
+image. The example below uses the signed verifier containing the parallel step change and the original source-built
 Formal Conjectures library. For the warm production comparison, substitute the exact current
 signed digest and commit of each image. The harness accepts the original nine-directory library
 or the signed one-directory repack and uses the import order of the image's manifest.
 
 ```sh
 python3 scripts/bench/step-profile/profile.py \
-  --verify ghcr.io/stubbi/qed-verify@sha256:5a0d83d1a5fa05c0f031a4b4f230f1d19c5a5a0c902ffb2f6b9d7aa2c3187d4b \
-  --verify-commit 2125eba2b02f980ea89052af4ae25ba0d7c8c4fd \
+  --verify ghcr.io/stubbi/qed-verify@sha256:d27fb97538f2b9a189795a59e0dd9a4e1833951e2b056e447554a1dbc5e4ff00 \
+  --verify-commit 04289421c7562cc751760107dbb85b76a80e7236 \
   --library ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6 \
   --library-commit 3806fb83ecaf3dcba09f975f56f3d8b927de472e \
-  --runs 1 --timeout 900 --out "$RUNNER_TEMP/step-profile"
+  --runs 1 --timeout 600 --out "$RUNNER_TEMP/step-profile"
 ```
 
 No Docker login is needed for the public images. Cosign verifies the exact signing workflow,

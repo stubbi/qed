@@ -14,6 +14,7 @@ build the library names (checked)."""
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import urllib.request
@@ -25,9 +26,48 @@ from common import (FC, GVISOR_RELEASE, GVISOR_SHA512, HERE, HOSTENV, ID, INPUTS
 REPO = "stubbi/qed-env"
 
 
+# The standard sidecars listed by runsc/gvisorbinaries at release-20261012.0.
+# They are looked up under gvisor-bin next to the runtime executable.
+RUNSC_FILES = (
+    "runsc", "containerd-shim-runsc-v1",
+    "gvisor-bin/gvisor_sentry", "gvisor-bin/runsc-metric-server",
+    "gvisor-bin/checkpointgofer", "gvisor-bin/gvisor-sentry-prewarmer",
+    "gvisor-bin/runsc-fd-parking",
+)
+
+
+def validate_runsc_tree(root: Path) -> Path:
+    if root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o555 != 0o555:
+        raise ValueError(f"{root}: expected a runtime directory accessible to all users")
+    sidecars = root / "gvisor-bin"
+    if sidecars.is_symlink() or not sidecars.is_dir() or sidecars.stat().st_mode & 0o555 != 0o555:
+        raise ValueError(f"{sidecars}: expected a directory accessible to all users")
+    # Check every expected binary and any additional sidecars. Sentry may
+    # re-execute as an unprivileged user, so owner-only permissions do not work.
+    for path in sorted({root / name for name in RUNSC_FILES} | set(sidecars.iterdir())):
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o555 != 0o555:
+            raise ValueError(f"{path}: expected a regular executable readable by all users")
+    return root / "runsc"
+
+
+def install_runsc_tree(source: Path, destination: Path, install: tuple[str, ...]) -> Path:
+    """Keep the verified release together at a directory reachable by unprivileged users."""
+    validate_runsc_tree(source)
+    if destination.exists():
+        raise ValueError(f"{destination}: install into a new runtime directory")
+    subprocess.run([*install, "-d", "-m", "0755", str(destination / "gvisor-bin")], check=True)
+    for name in ("runsc", "containerd-shim-runsc-v1"):
+        subprocess.run([*install, "-m", "0755", str(source / name), str(destination / name)], check=True)
+    for sidecar in sorted((source / "gvisor-bin").iterdir()):
+        subprocess.run([*install, "-m", "0755", str(sidecar),
+                        str(destination / "gvisor-bin" / sidecar.name)], check=True)
+    return validate_runsc_tree(destination)
+
+
 def runsc():
     if RUNSC.exists():
-        return
+        validate_runsc_tree(RUNSC.parent)
+        return RUNSC.parent
     RUNSC.parent.mkdir(parents=True, exist_ok=True)
     archive = RUNSC.parent / "gvisor.tar.zstd"
     url = f"https://storage.googleapis.com/gvisor/releases/release/{GVISOR_RELEASE}/x86_64/gvisor.tar.zstd"
@@ -37,6 +77,8 @@ def runsc():
         sys.exit(f"runsc archive SHA-512 {h} is not the pinned one")
     subprocess.run(["tar", "--zstd", "-xf", str(archive), "-C", str(RUNSC.parent)], check=True)
     archive.unlink()
+    validate_runsc_tree(RUNSC.parent)
+    return RUNSC.parent
 
 
 def library():
