@@ -160,6 +160,10 @@ impl DependencyTrialConfig {
         );
         let w: WireTrial = serde_json::from_str(raw)
             .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_TRIAL must be exact JSON"))?;
+        Self::from_wire(w)
+    }
+
+    fn from_wire(w: WireTrial) -> anyhow::Result<Self> {
         let eligibility = BaseCaptureConfig::from_wire(w.eligibility)
             .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_TRIAL eligibility is invalid"))?;
         anyhow::ensure!(
@@ -220,6 +224,92 @@ impl DependencyTrialConfig {
     pub fn log_key(&self) -> &VerifyingKey {
         &self.log_key
     }
+}
+
+/// A deliberately bounded matched trial group. All entries use the same exact signed base,
+/// private owner anchor, environment and verifier image. Only their distinct fresh pair
+/// fingerprints and explicit modes can differ. One original object remains accepted.
+#[derive(Clone)]
+pub struct DependencyTrialAllowlist(Vec<DependencyTrialConfig>);
+
+impl fmt::Debug for DependencyTrialAllowlist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DependencyTrialAllowlist")
+            .finish_non_exhaustive()
+    }
+}
+
+impl DependencyTrialAllowlist {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        const MAX_ENTRIES: usize = 2;
+        anyhow::ensure!(
+            !raw.is_empty() && raw.len() <= MAX_TRIAL_CONFIG_BYTES * MAX_ENTRIES + 3,
+            "QED_DEPENDENCY_TRIAL exceeds its allowlist bound"
+        );
+        let entries = if raw.trim_start().starts_with('[') {
+            // Deserialize the typed array directly, preserving duplicate field rejection.
+            let wire: Vec<WireTrial> = serde_json::from_str(raw)
+                .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_TRIAL must be exact JSON"))?;
+            anyhow::ensure!(
+                (1..=MAX_ENTRIES).contains(&wire.len()),
+                "QED_DEPENDENCY_TRIAL needs one or two exact entries"
+            );
+            wire.into_iter()
+                .map(DependencyTrialConfig::from_wire)
+                .collect::<anyhow::Result<Vec<_>>>()?
+        } else {
+            vec![DependencyTrialConfig::parse(raw)?]
+        };
+        if let [a, b] = entries.as_slice() {
+            anyhow::ensure!(
+                same_base(a, b),
+                "QED_DEPENDENCY_TRIAL entries must use the same exact owner and base pins"
+            );
+            anyhow::ensure!(
+                a.eligibility.pair_input_sha256 != b.eligibility.pair_input_sha256,
+                "QED_DEPENDENCY_TRIAL entries overlap"
+            );
+        }
+        Ok(Self(entries))
+    }
+
+    /// At most one configured entry can match this trusted context. Never choose by order.
+    pub fn matching(
+        &self,
+        executor: &str,
+        environment: &str,
+        configured_image: &str,
+        descriptor_image: Option<&str>,
+        pair_input_sha256: &str,
+    ) -> Option<&DependencyTrialConfig> {
+        let mut matches = self.0.iter().filter(|cfg| {
+            cfg.eligibility.matches(
+                executor,
+                environment,
+                configured_image,
+                descriptor_image,
+                pair_input_sha256,
+            )
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+}
+
+fn same_base(a: &DependencyTrialConfig, b: &DependencyTrialConfig) -> bool {
+    let x = &a.eligibility;
+    let y = &b.eligibility;
+    x.owner_anchor_candidate == y.owner_anchor_candidate
+        && x.owner_anchor_verification == y.owner_anchor_verification
+        && x.owner_anchor_attestation == y.owner_anchor_attestation
+        && x.environment == y.environment
+        && x.verify_image == y.verify_image
+        && a.base_verification == b.base_verification
+        && a.base_attestation_sha256 == b.base_attestation_sha256
+        && a.base_module_key == b.base_module_key
+        && a.bundle_sha256 == b.bundle_sha256
+        && a.check_report_sha256 == b.check_report_sha256
+        && a.log_key.as_bytes() == b.log_key.as_bytes()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

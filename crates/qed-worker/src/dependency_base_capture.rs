@@ -17,37 +17,48 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Check both exact configured selectors before any database read. Neither is selected on
 /// overlap, even if their private owner anchors differ. The caller may stop before dispatch.
-fn selection(
-    config: &Config,
+fn selection<'a>(
+    config: &'a Config,
     env: &Environment,
     spec: &Spec,
     candidate: CandidateInput,
-) -> Selection {
+) -> (Selection, Option<&'a DependencyTrialConfig>) {
     if config.dependency_base_capture.is_none() && config.dependency_trial.is_none() {
-        return Selection::None;
+        return (Selection::None, None);
     }
     let Spec::Pair(pair) = spec else {
-        return Selection::None;
+        return (Selection::None, None);
     };
     if pair.source != "verification-requests"
         || pair.external_id != candidate.id.to_string()
         || pair.origin.is_some()
         || !env.packages.is_empty()
     {
-        return Selection::None;
+        return (Selection::None, None);
     }
     let Ok(fingerprint) = pair.replay_input_sha256() else {
-        return Selection::None;
+        return (Selection::None, None);
     };
-    matching_selection(
+    let descriptor_image = env.images.get("verify").map(String::as_str);
+    let trial = config.dependency_trial.as_ref().and_then(|allowed| {
+        allowed.matching(
+            &config.executor,
+            &env.id,
+            &config.verify_image,
+            descriptor_image,
+            &fingerprint,
+        )
+    });
+    let selected = matching_selection(
         config.dependency_base_capture.as_ref(),
-        config.dependency_trial.as_ref(),
+        trial,
         &config.executor,
         &env.id,
         &config.verify_image,
-        env.images.get("verify").map(String::as_str),
+        descriptor_image,
         &fingerprint,
-    )
+    );
+    (selected, trial)
 }
 
 pub fn conflicting(
@@ -56,7 +67,7 @@ pub fn conflicting(
     spec: &Spec,
     candidate: CandidateInput,
 ) -> bool {
-    selection(config, env, spec, candidate) == Selection::Conflict
+    selection(config, env, spec, candidate).0 == Selection::Conflict
 }
 
 /// Only a matching, explicitly configured pair in the exact core verifier image can trigger
@@ -71,7 +82,7 @@ pub async fn select(
     job: Uuid,
     run: Uuid,
 ) -> Option<Uuid> {
-    match selection(config, env, spec, candidate) {
+    match selection(config, env, spec, candidate).0 {
         Selection::Base => (),
         Selection::Conflict => {
             tracing::warn!("private base capture and trial selectors overlap; neither is selected");
@@ -107,7 +118,8 @@ pub async fn select_trial<'a>(
     job: Uuid,
     run: Uuid,
 ) -> Option<SelectedTrial<'a>> {
-    match selection(config, env, spec, candidate) {
+    let (selected, trial) = selection(config, env, spec, candidate);
+    match selected {
         Selection::Trial => (),
         Selection::Conflict => {
             tracing::warn!("private base capture and trial selectors overlap; neither is selected");
@@ -115,7 +127,7 @@ pub async fn select_trial<'a>(
         }
         _ => return None,
     }
-    let trial = config.dependency_trial.as_ref()?;
+    let trial = trial?;
     let owner = resolve(config, pool, trial.eligibility(), spec, candidate, job, run).await?;
     Some(SelectedTrial {
         owner,

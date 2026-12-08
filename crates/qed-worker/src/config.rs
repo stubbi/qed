@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use qed_core::db::dependency_base_capture::{BaseCaptureConfig, DependencyTrialConfig};
+use qed_core::db::dependency_base_capture::{BaseCaptureConfig, DependencyTrialAllowlist};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::spec::Spec;
 
@@ -48,7 +48,7 @@ pub struct Config {
     /// Exact private base capture. Unset means the ordinary path.
     pub dependency_base_capture: Option<BaseCaptureConfig>,
     /// Exact private dependency trial pins, default off.
-    pub dependency_trial: Option<DependencyTrialConfig>,
+    pub dependency_trial: Option<DependencyTrialAllowlist>,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -450,7 +450,7 @@ impl Config {
             .transpose()?;
         let dependency_trial = var("QED_DEPENDENCY_TRIAL")
             .as_deref()
-            .map(DependencyTrialConfig::parse)
+            .map(DependencyTrialAllowlist::parse)
             .transpose()?;
         let comparator_derive_canary = var("QED_COMPARATOR_DERIVE_CANARY");
         if let Some(image) = &comparator_derive_canary {

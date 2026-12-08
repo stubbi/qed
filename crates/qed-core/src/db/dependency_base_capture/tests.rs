@@ -538,3 +538,155 @@ fn overlapping_base_and_trial_fingerprints_never_select_either() {
     );
     assert_eq!(choose(Some(&base), Some(&different), &fp2), Selection::None);
 }
+
+#[test]
+fn bounded_trial_allowlist_selects_two_exact_distinct_pairs() {
+    let eligibility = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let full = trial_value(eligibility.clone());
+    let mut incremental = full.clone();
+    incremental["mode"] = json!("incremental");
+    incremental["eligibility"]["pair_input_sha256"] = json!("1".repeat(64));
+    let image = eligibility["verify_image"].as_str().unwrap();
+    let full_fp = eligibility["pair_input_sha256"].as_str().unwrap();
+    let incremental_fp = incremental["eligibility"]["pair_input_sha256"]
+        .as_str()
+        .unwrap();
+
+    // The original single object and a one-entry array are identical selector inputs.
+    for raw in [full.clone(), json!([full.clone()])] {
+        let allowed = DependencyTrialAllowlist::parse(&raw.to_string()).unwrap();
+        assert_eq!(
+            allowed
+                .matching("kube", "v4.33.1-core", image, Some(image), full_fp)
+                .unwrap()
+                .mode(),
+            TrialMode::Full
+        );
+        assert!(
+            allowed
+                .matching("kube", "v4.33.1-core", image, Some(image), incremental_fp)
+                .is_none()
+        );
+    }
+    let allowed =
+        DependencyTrialAllowlist::parse(&json!([full.clone(), incremental.clone()]).to_string())
+            .unwrap();
+    assert_eq!(
+        allowed
+            .matching("kube", "v4.33.1-core", image, Some(image), full_fp)
+            .unwrap()
+            .mode(),
+        TrialMode::Full
+    );
+    assert_eq!(
+        allowed
+            .matching("kube", "v4.33.1-core", image, Some(image), incremental_fp)
+            .unwrap()
+            .mode(),
+        TrialMode::Incremental
+    );
+    assert!(
+        allowed
+            .matching("local", "v4.33.1-core", image, Some(image), incremental_fp)
+            .is_none()
+    );
+    let base = BaseCaptureConfig::parse(&eligibility.to_string()).unwrap();
+    for (fp, want) in [
+        (full_fp, Selection::Conflict),
+        (incremental_fp, Selection::Trial),
+    ] {
+        let trial = allowed.matching("kube", "v4.33.1-core", image, Some(image), fp);
+        assert_eq!(
+            matching_selection(
+                Some(&base),
+                trial,
+                "kube",
+                "v4.33.1-core",
+                image,
+                Some(image),
+                fp
+            ),
+            want
+        );
+    }
+    // The matched crossover still uses two independent exact mode pins.
+    let mut swapped_full = full.clone();
+    swapped_full["mode"] = json!("incremental");
+    let mut swapped_incremental = incremental.clone();
+    swapped_incremental["mode"] = json!("full");
+    let swapped =
+        DependencyTrialAllowlist::parse(&json!([swapped_full, swapped_incremental]).to_string())
+            .unwrap();
+    assert_eq!(
+        swapped
+            .matching("kube", "v4.33.1-core", image, Some(image), full_fp)
+            .unwrap()
+            .mode(),
+        TrialMode::Incremental
+    );
+    assert_eq!(
+        swapped
+            .matching("kube", "v4.33.1-core", image, Some(image), incremental_fp)
+            .unwrap()
+            .mode(),
+        TrialMode::Full
+    );
+}
+
+#[test]
+fn trial_allowlist_refuses_duplicate_overlap_and_different_base_pins() {
+    let eligibility = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let a = trial_value(eligibility.clone());
+    let mut b = a.clone();
+    b["mode"] = json!("incremental");
+    assert!(DependencyTrialAllowlist::parse(&json!([a.clone(), b.clone()]).to_string()).is_err());
+    b["eligibility"]["pair_input_sha256"] = json!("1".repeat(64));
+    assert!(DependencyTrialAllowlist::parse("[]").is_err());
+    assert!(
+        DependencyTrialAllowlist::parse(&json!([a.clone(), b.clone(), a.clone()]).to_string())
+            .is_err()
+    );
+    for field in [
+        "base_verification",
+        "base_attestation_sha256",
+        "base_module_key",
+        "bundle_sha256",
+        "check_report_sha256",
+        "log_key_hex",
+    ] {
+        let mut different = b.clone();
+        different[field] = match field {
+            "base_verification" => json!(Uuid::new_v4().to_string()),
+            "log_key_hex" => json!(hex::encode(
+                ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+                    .verifying_key()
+                    .as_bytes()
+            )),
+            _ => json!("2".repeat(64)),
+        };
+        assert!(
+            DependencyTrialAllowlist::parse(&json!([a.clone(), different]).to_string()).is_err(),
+            "{field}"
+        );
+    }
+    for field in [
+        "owner_anchor_candidate",
+        "owner_anchor_verification",
+        "owner_anchor_attestation",
+        "verify_image",
+    ] {
+        let mut different = b.clone();
+        different["eligibility"][field] = match field {
+            "verify_image" => json!(format!(
+                "ghcr.io/stubbi/qed-verify@sha256:{}",
+                "2".repeat(64)
+            )),
+            "owner_anchor_attestation" => json!("2".repeat(64)),
+            _ => json!(Uuid::new_v4().to_string()),
+        };
+        assert!(
+            DependencyTrialAllowlist::parse(&json!([a.clone(), different]).to_string()).is_err(),
+            "{field}"
+        );
+    }
+}

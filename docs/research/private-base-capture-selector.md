@@ -60,8 +60,9 @@ independently qualified observer and recording path before activation.
 
 ## Exact consumer trial selector
 
-`QED_DEPENDENCY_TRIAL` is independently off when unset. Its bounded,
-strict JSON object has these fields:
+`QED_DEPENDENCY_TRIAL` is independently off when unset. Its bounded
+strict JSON value is one object or an array of one or two objects.
+Every entry has these fields:
 
 - `eligibility`: the complete six-field base-capture selector shape
   above, including a single exact pair fingerprint and the same owner's
@@ -86,5 +87,11 @@ Do not switch an already selected research run to a less checked
 mode on a failure. No actual execution or marker insertion is
 installed by this selector.
 
-There is one fingerprint per configuration. Separate full and
-incremental measurements must use explicitly approved config rounds.
+A two-entry group uses the same exact private owner-anchor, core
+environment, verifier image, base verification/attestation/module,
+bundle, check report, and pinned log key. Only distinct fresh pair
+fingerprints and explicit modes can differ. Duplicate or overlapping
+entries and groups larger than two are refused. This allows an exact
+two-input matched crossover without an additional worker roll per
+input. A base-capture selector conflicts only with the matching
+current input. It never selects the first entry as a default.
