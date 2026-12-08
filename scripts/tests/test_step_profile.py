@@ -91,6 +91,97 @@ class StepProfile(unittest.TestCase):
             self.assertNotIn("sorry", text)
             self.assertIn(p.THEOREM, text)
 
+    def test_import_delta_controls_preserve_exact_module_paths_and_fixture_imports(self):
+        controls = p.import_only_sources()
+        self.assertEqual(set(controls), set(p.sources()))
+        for module, text in p.sources().items():
+            self.assertEqual(controls[module], text.split("\n\n", 1)[0] + "\n")
+            self.assertNotIn(p.THEOREM, controls[module])
+
+    def test_import_delta_plan_compares_separate_artifacts_and_replay_orders(self):
+        for controls_first in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                commands = {}
+                def fake_trial(image, runtime, name, command, mounts, env, timer, result, timeout):
+                    commands[name] = (command, dict((dest, host) for host, dest in mounts), env)
+                    result.mkdir()
+                    if name.startswith("build:"):
+                        (result / "out.olean").write_bytes(name.encode())
+                    if name.startswith("export:"):
+                        (result / "stdout").write_text('{"meta":{"lean":{"githash":"g"}}}\n')
+                        if "--describe-out" in command:
+                            (result / "describe.jsonl").write_text('{"name":"ordinary"}\n')
+                    return dict(step=name, runtime=runtime, command=command, successful=True,
+                                process={"wall_s":1}, cgroup=None, exit=0)
+                with patch.object(p, "trial", side_effect=fake_trial):
+                    report = root / "report"
+                    with report.open("w") as out:
+                        ok = p.run_pair("image", "runsc", root/"lib", {"lean_path":["lib/lean"],
+                            "lean_githash":"g"}, root/"timer", root/"pair", out, 60,
+                            measure_import_deltas=True, controls_first=controls_first)
+                self.assertTrue(ok)
+                names = list(commands)
+                for role, module in (("challenge", p.CHALLENGE), ("solution", p.SOLUTION)):
+                    real = f"build:{role}"
+                    control = f"{real}-import-only"
+                    self.assertEqual(commands[real][0], commands[control][0])
+                    self.assertEqual(commands[real][2], commands[control][2])
+                    self.assertEqual(commands[real][0][-1], f"/bench/input/{module}.lean")
+                    self.assertNotEqual(commands[real][1]["/bench/input"], commands[control][1]["/bench/input"])
+                    self.assertEqual(names.index(control) < names.index(real), controls_first)
+                    full = f"export:{role}"
+                    no_desc = f"{full}-no-describe"
+                    self.assertNotIn("--describe-out", commands[no_desc][0])
+                    self.assertEqual(commands[no_desc][1], commands[full][1])
+                    self.assertEqual(names.index(no_desc) < names.index(full), controls_first)
+                    self.assertIn(f"{full}-import-only", commands)
+                for name, binary in p.KERNELS.items():
+                    full, control = commands[f"{name}:shared"], commands[f"{name}:shared-import-only"]
+                    self.assertEqual(full[0], [binary, "-v", p.CHALLENGE, p.SOLUTION])
+                    self.assertEqual(full[0], control[0])
+                    self.assertNotEqual(full[1]["/bench/challenge"], control[1]["/bench/challenge"])
+                    self.assertNotEqual(full[1]["/bench/solution"], control[1]["/bench/solution"])
+                    self.assertEqual(names.index(f"{name}:shared-import-only") < names.index(f"{name}:shared"), controls_first)
+                rows = [json.loads(line) for line in report.read_text().splitlines()]
+                self.assertEqual(len([r for r in rows if r.get("export_matches") is not None]), 2)
+                self.assertTrue(all(r["export_matches"] for r in rows if r.get("export_matches") is not None))
+
+    def test_failed_control_or_export_difference_is_not_a_qualified_pair(self):
+        for failure in ("build", "different-export"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                def fake_trial(image, runtime, name, command, mounts, env, timer, result, timeout):
+                    result.mkdir()
+                    if name.startswith("build:"):
+                        (result / "out.olean").write_bytes(name.encode())
+                    if name.startswith("export:"):
+                        extra = '{}\n' if failure == "different-export" and name == "export:challenge-no-describe" else ""
+                        (result / "stdout").write_text('{"meta":{"lean":{"githash":"g"}}}\n' + extra)
+                        if "--describe-out" in command:
+                            (result / "describe.jsonl").write_text("")
+                    successful = not (failure == "build" and name == "build:challenge-import-only")
+                    return dict(step=name, runtime=runtime, command=command, successful=successful,
+                                process={"wall_s":1}, cgroup=None, exit=0 if successful else 1)
+                with patch.object(p, "trial", side_effect=fake_trial):
+                    report = root / "report"
+                    with report.open("w") as out:
+                        ok = p.run_pair("image", "runsc", root/"lib", {"lean_path":["lib/lean"],
+                            "lean_githash":"g"}, root/"timer", root/"pair", out, 60,
+                            measure_import_deltas=True, controls_first=False)
+                self.assertFalse(ok)
+                rows = {r["step"]:r for r in map(json.loads, report.read_text().splitlines())}
+                self.assertTrue(rows["compare:comparator"]["successful"])
+                if failure == "build":
+                    self.assertFalse(rows["build:challenge-import-only"]["successful"])
+                    self.assertNotIn("export:challenge-import-only", rows)
+                    self.assertTrue(rows["kernel:lean-4.33.1:shared"]["successful"])
+                    self.assertNotIn("kernel:lean-4.33.1:shared-import-only", rows)
+                else:
+                    row = rows["export:challenge-no-describe"]
+                    self.assertFalse(row["successful"])
+                    self.assertIs(row["export_matches"], False)
+
     def test_library_first_only_for_one_directory(self):
         self.assertEqual(p.lean_path(["lib/lean"]), f"{p.ENV_ROOT}/lib/lean:{p.TOOLCHAIN}/lib/lean")
         self.assertEqual(p.lean_path(["a", "b"]), f"{p.TOOLCHAIN}/lib/lean:{p.ENV_ROOT}/a:{p.ENV_ROOT}/b")

@@ -11,7 +11,7 @@ reads the two full generated exports as a same-name pair, so no export is fabric
 ## Run on a disposable Linux host
 
 The `Pair step profile` pull request workflow runs this benchmark when this directory or its
-workflow changes. It uses public signed images, one repetition for each runtime, a fresh
+workflow changes. It uses public signed images, two repetitions for each runtime, alternating the control order, a fresh
 ubuntu-24.04 runner and read-only repository permissions. It attaches the evidence and a table
 of attempted steps even when a check fails. This job does not build or publish an image and is
 separate from the release gate. To repeat it independently, follow the setup below.
@@ -51,9 +51,7 @@ limits to at least 1,048,576, and verify the running services inherited them:
 ```
 
 From a clean repository checkout, provide the registry digest and full signing commit of each
-image. The example below uses the signed verifier containing the parallel step change and the original source-built
-Formal Conjectures library. For the warm production comparison, substitute the exact current
-signed digest and commit of each image. The harness accepts the original nine-directory library
+image. The example below uses the verifier and repacked library signed for the production pair at the time of this experiment. For later measurements, use the exact qualifying immutable pins. The harness accepts the original nine-directory library
 or the signed one-directory repack and uses the import order of the image's manifest.
 For ADR 0033's exact resumed candidate, pass the actual successful qualification workflow's
 signing SHA as `--library-commit` and its original OCI revision as
@@ -64,11 +62,12 @@ qualifies.
 
 ```sh
 python3 scripts/bench/step-profile/profile.py \
-  --verify ghcr.io/stubbi/qed-verify@sha256:d27fb97538f2b9a189795a59e0dd9a4e1833951e2b056e447554a1dbc5e4ff00 \
-  --verify-commit 04289421c7562cc751760107dbb85b76a80e7236 \
-  --library ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6 \
-  --library-commit 3806fb83ecaf3dcba09f975f56f3d8b927de472e \
-  --runs 1 --timeout 600 --measure-compression --out "$RUNNER_TEMP/step-profile"
+  --verify ghcr.io/stubbi/qed-verify@sha256:a0e8853863e28e16fc32d9ba3212a56eff216278df47468ff226f5b4b8227b4b \
+  --verify-commit 7a8b18d48dcd9050ef6ed9d91358210415bf4041 \
+  --library ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef \
+  --library-commit 55f022f036bfcff6ed32034c968fa2e20ec6e16d \
+  --library-build-commit fcec8c6f47d25c462e084820823b75a17adbb546 \
+  --runs 2 --timeout 600 --measure-compression --measure-import-deltas --out "$RUNNER_TEMP/step-profile"
 ```
 
 No Docker login is needed for the public images. Cosign verifies the exact signing workflow,
@@ -81,6 +80,38 @@ and output directories, and a fresh container for every step. The host checks th
 cgroup's exact `memory.peak` and `memory.events` after the command exits and before the
 container is removed. The child command's monotonic wall time and RSS come from `wait4`; the
 host also records wall time from Docker start to the final sample and the cgroup CPU accounting.
+
+## Matched import and proof controls
+
+With `--measure-import-deltas`, each runtime measures the original ordinary pair and
+the following separate processes under the same runtime, limits and toolchain.
+
+- Each build gets an import-only control: the same source module name, source and output
+  paths, import stanza, flags and library. Its separate source directory differs from the
+  real build's input tree only in that module's theorem text. The control's compiled
+  bytes never become an input to the real proof.
+- Each full export has an otherwise identical command without `--describe-out`. Both
+  read the same compiled proof module, include the same primitives and produce the
+  same NDJSON bytes and SHA-256, or the comparison fails. The duration difference is
+  a proxy for declaration-description work, not an internal profiler interval.
+  An additional export of each import-only compiled module keeps the primitive
+  export and description work. It has no theorem's transitive proof export.
+- The two counted kernels each run the original singleton-process commands, the
+  shared full-pair command and the identical shared command on the two import-only
+  compiled modules. Require the signed verifier descriptor's shared capability.
+  The control modules pass the module check before shared replay; a failed control
+  remains evidence and does not count as a successful replay measurement.
+
+The first repetition runs controls before their corresponding proof processes where
+dependencies permit; the second reverses this order. The singleton-process baseline
+still precedes the shared trials. The output records the order, actual commands,
+compiled and export hashes, description hashes and the second full/no-description
+comparison result. No host cache is flushed. Each process has its own enforcing cgroup.
+These are matched workload measurements, not direct instrumentation of import,
+elaboration, serialization or individual kernel phases. A difference in wall times
+also includes different output writes, and cache state can differ. Do not subtract
+them and call the result exact Lean CPU time. A later instrumented tool would be needed
+to measure those internal intervals. The fixture differs from a real production pair.
 
 ## Optional export compression measurement
 
@@ -105,9 +136,8 @@ output. A failed comparator may reflect v4.36 versus v4.33 kernel compatibility;
 and peak remain evidence of that attempt, not a successful comparator measurement.
 
 Compare successful steps only, on the same machine and with the same inputs. Repeat the run for
-variance and report the generated exports' sizes. This fixture's export sizes have not yet been
-measured. Compare them with the 70 to 96 MB examples described in ADR 0024 before treating its
-comparator peak as representative. A substantially smaller or larger export has different costs.
+variance and report the generated exports' sizes. Report this fixture's actual generated export sizes and compare them with
+the 70 to 96 MB examples described in ADR 0024 before treating its comparator peak as representative. A substantially smaller or larger export has different costs.
 The whole Mathlib import relies on the high open-file limit, as in the kernel-replay qualification. Each step records the actual guest soft
 and hard limits and refuses to measure if either differs from 1,048,576.
 Page caches are not flushed; the runtimes alternate order across repetitions. These measurements

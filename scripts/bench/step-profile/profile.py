@@ -181,8 +181,14 @@ def sources():
             SOLUTION: f"import Mathlib\n\n{stmt} by\n  exact Nat.sum_four_squares n\n"}
 
 
-def export_command(module):
-    return [EXPORTER, "--describe-out", "/result/describe.jsonl",
+def import_only_sources():
+    # The fixture has one identical import stanza followed by the theorem. Keep the same
+    # logical module names and change only this source file for each control build.
+    return {module: text.split("\n\n", 1)[0] + "\n" for module, text in sources().items()}
+
+
+def export_command(module, describe=True):
+    return [EXPORTER, *(["--describe-out", "/result/describe.jsonl"] if describe else []),
             *[arg for name in PRIMITIVES for arg in ("--also", name)], module]
 
 
@@ -322,7 +328,8 @@ def step_artifacts(name, dest, desc):
     return {}
 
 
-def run_pair(image, runtime, library, desc, timer, root, report, timeout, measure_compression=False):
+def run_pair(image, runtime, library, desc, timer, root, report, timeout, measure_compression=False,
+             measure_import_deltas=False, controls_first=False):
     inputs = root / "input"
     inputs.mkdir(parents=True)
     for module, text in sources().items():
@@ -331,22 +338,38 @@ def run_pair(image, runtime, library, desc, timer, root, report, timeout, measur
     ch, sol = root / "challenge", root / "solution"
     ch.mkdir()
     sol.mkdir()
-    base = [(library, ENV_ROOT), (inputs, "/bench/input")]
+    control_inputs, control_modules = {}, {}
+    if measure_import_deltas:
+        for role, module in (("challenge", CHALLENGE), ("solution", SOLUTION)):
+            control_inputs[role] = root / f"input-{role}-import-only"
+            shutil.copytree(inputs, control_inputs[role])
+            (control_inputs[role] / f"{module}.lean").write_text(import_only_sources()[module])
+            control_modules[role] = root / f"{role}-import-only"
+            control_modules[role].mkdir()
     env = {"PATH": f"{TOOLCHAIN}/bin:/usr/bin:/bin", "LEAN_SYSROOT": TOOLCHAIN,
            "LEAN_ABORT_ON_PANIC": "1", "HOME": "/tmp", "LANG": "C.UTF-8"}
     lp = lean_path(desc["lean_path"])
     entries = []
-    def step(name, command, extra=(), path=lp, extra_env=None):
+    def step(name, command, extra=(), path=lp, extra_env=None, source_dir=inputs, compare=None):
         dest = root / name.replace(":", "-")
-        row = trial(image, runtime, name, command, base + list(extra),
+        row = trial(image, runtime, name, command, [(library, ENV_ROOT), (source_dir, "/bench/input")] + list(extra),
                     dict(env, LEAN_PATH=path) if extra_env is None else extra_env, timer, dest, timeout)
+        if measure_import_deltas:
+            row["control_order"] = "controls_first" if controls_first else "proof_first"
         entries.append(row)
         if row["successful"]:
             try:
                 row.update(step_artifacts(name, dest, desc))
+                if measure_import_deltas and name.startswith("export:") and "--describe-out" in command:
+                    row["description"] = hash_file(dest / "describe.jsonl")
+                if compare is not None:
+                    row["export_matches"] = row["export"] == compare["export"]
+                    row["compared_export_step"] = compare["step"]
+                    if not row["export_matches"]:
+                        raise ValueError("export differs when only description output changes")
             except (OSError, ValueError, KeyError) as exc:
                 row.update(successful=False, error=f"missing or invalid output: {exc}")
-        if measure_compression and row["successful"] and "export" in row:
+        if measure_compression and row["successful"] and name in ("export:challenge", "export:solution"):
             try:
                 row["compression"] = compression_profile(dest / "stdout", row["export"])
             except (OSError, EOFError, ValueError, zlib.error) as exc:
@@ -357,33 +380,80 @@ def run_pair(image, runtime, library, desc, timer, root, report, timeout, measur
         print(f"{runtime} {name}: {row['process'].get('wall_s')} s; "
               f"peak={row['cgroup']['memory_peak_bytes'] if row['cgroup'] else None}; exit={row['exit']}", flush=True)
         return row["successful"], dest
-    def build(module, role, sealed, visible, path):
+    def build(module, role, sealed, visible, path, source_dir=inputs):
         ok, dest = step(f"build:{role}", [f"{TOOLCHAIN}/bin/lean", "-R", "/bench/input",
-                                          "-o", "/result/out.olean", f"/bench/input/{module}.lean"], visible, path)
+                                          "-o", "/result/out.olean", f"/bench/input/{module}.lean"],
+                        visible, path, source_dir=source_dir)
         if ok:
             shutil.copyfile(dest / "out.olean", sealed / f"{module}.olean")
         return ok
+    def measured_build(module, role, sealed, visible, path):
+        def control():
+            return build(module, f"{role}-import-only", control_modules[role], visible, path,
+                         control_inputs[role])
+        if measure_import_deltas and controls_first:
+            control_ok[role] = control()
+        ok = build(module, role, sealed, visible, path)
+        if measure_import_deltas and not controls_first:
+            control_ok[role] = control()
+        return ok
+
+    def measured_export(module, role, visible, path, control_visible):
+        def control_export():
+            if measure_import_deltas and control_ok[role]:
+                step(f"export:{role}-import-only", export_command(module), control_visible, path,
+                     source_dir=control_inputs[role])
+        if controls_first:
+            control_export()
+        if measure_import_deltas and controls_first:
+            other_ok, _ = step(f"export:{role}-no-describe", export_command(module, False), visible, path)
+            other = entries[-1] if other_ok else None
+            ok, dest = step(f"export:{role}", export_command(module), visible, path, compare=other)
+        else:
+            ok, dest = step(f"export:{role}", export_command(module), visible, path)
+            proof = entries[-1] if ok else None
+            if measure_import_deltas:
+                step(f"export:{role}-no-describe", export_command(module, False), visible, path, compare=proof)
+        if not controls_first:
+            control_export()
+        return ok, dest
+
+    control_ok = {}
     ch_mount = [(ch, "/bench/challenge")]
     sol_mount = [(sol, "/bench/solution")]
-    if not build(CHALLENGE, "challenge", ch, [], lp):
+    if not measured_build(CHALLENGE, "challenge", ch, [], lp):
         return False
-    if not build(SOLUTION, "solution", sol, ch_mount, lp + ":/bench/challenge"):
+    if not measured_build(SOLUTION, "solution", sol, ch_mount, lp + ":/bench/challenge"):
         return False
-    ok, ch_export = step("export:challenge", export_command(CHALLENGE), ch_mount, lp + ":/bench/challenge")
+    ch_control = [(control_modules["challenge"], "/bench/challenge")] if measure_import_deltas else []
+    sol_control = [(control_modules["solution"], "/bench/solution")] if measure_import_deltas else []
+    ok, ch_export = measured_export(CHALLENGE, "challenge", ch_mount, lp + ":/bench/challenge", ch_control)
     if not ok:
         return False
     both = ch_mount + sol_mount
     pair_path = lp + ":/bench/solution:/bench/challenge"
-    ok, sol_export = step("export:solution", export_command(SOLUTION), both, pair_path)
+    ok, sol_export = measured_export(SOLUTION, "solution", both, pair_path, ch_mount + sol_control)
     if not ok:
         return False
     if not step("check:modules", [MODCHECK, CHALLENGE, SOLUTION], both, pair_path)[0]:
         return False
-    # Like the regular library profile, replay each of the run's modules in a separate process.
+    controls_ready = measure_import_deltas and all(control_ok.values())
+    if controls_ready:
+        controls_ready = step("check:modules-import-only", [MODCHECK, CHALLENGE, SOLUTION],
+                              ch_control + sol_control, pair_path)[0]
+    # Keep the established process-per-module measurement. The matched shared-mode control
+    # uses the same signed binary and arguments as the full shared replay, with separate files.
     for name, binary in KERNELS.items():
         command = ["/bin/sh", "-ec", 'tool=$1; shift; for m do "$tool" -v "$m"; done',
                    "replay", binary, CHALLENGE, SOLUTION]
         step(name, command, both, pair_path)
+        if measure_import_deltas:
+            shared = [binary, "-v", CHALLENGE, SOLUTION]
+            if controls_ready and controls_first:
+                step(f"{name}:shared-import-only", shared, ch_control + sol_control, pair_path)
+            step(f"{name}:shared", shared, both, pair_path)
+            if controls_ready and not controls_first:
+                step(f"{name}:shared-import-only", shared, ch_control + sol_control, pair_path)
     step("compare:comparator", comparator_command(), [(ch_export, "/bench/challenge-export"),
          (sol_export, "/bench/solution-export")], extra_env={"PATH": f"{COMP_TOOLCHAIN}/bin:/usr/bin:/bin",
          "TMPDIR": "/tmp", "HOME": "/tmp", "LEAN_ABORT_ON_PANIC": "1", "LANG": "C.UTF-8"})
@@ -403,6 +473,8 @@ def main():
     a.add_argument("--timeout", type=int, default=900)
     a.add_argument("--measure-compression", action="store_true",
                    help="report host gzip-1 size and time of each full export, with a verified roundtrip")
+    a.add_argument("--measure-import-deltas", action="store_true",
+                   help="matched ordinary import-only builds, exports and shared kernel controls")
     a.add_argument("--out", type=Path, required=True)
     args = a.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -447,6 +519,10 @@ def main():
             EXPORTER, MODCHECK, f"{COMP_TOOLCHAIN}/bin/lake"
         ) or not set(KERNELS.values()) <= {k["argv"][0] for k in core["kernels"]}:
             raise ValueError("signed verifier tools differ from this harness's step commands")
+        if args.measure_import_deltas:
+            capable = {k["argv"][0] for k in core["kernels"] if k.get("shared_module_imports") is True}
+            if not set(KERNELS.values()) <= capable:
+                raise ValueError("the signed verifier must advertise both shared module kernels")
         timer = work / "timer"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", str(HERE / "timer.c"),
                         "-o", str(timer)], check=True, timeout=120)
@@ -454,14 +530,18 @@ def main():
             "runtimes": runtime_info, "host": platform.platform(), "logical_cpus": len(os.sched_getaffinity(0)),
             "profile_tree": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "cpu_limit": CPUS,
             "memory_limit_bytes": MEMORY, "swap_limit_bytes": 0, "runs": args.runs,
-            "timeout_s": args.timeout, "measure_compression": args.measure_compression}, indent=2) + "\n")
+            "timeout_s": args.timeout, "measure_compression": args.measure_compression,
+            "measure_import_deltas": args.measure_import_deltas,
+            "control_order": ("alternate: controls_first on odd repetitions, proof_first on even"
+                              if args.measure_import_deltas else None)}, indent=2) + "\n")
         success = True
         with (args.out / "steps.jsonl").open("w") as report:
             for n in range(1, args.runs + 1):
                 # Interleave runtimes between repetitions; do not claim a cold-cache measurement.
                 for runtime in runtimes if n % 2 else reversed(runtimes):
                     ok = run_pair(images["verify"]["id"], runtime, library, desc, timer,
-                                  args.out / f"{runtime}-{n}", report, args.timeout, args.measure_compression)
+                                  args.out / f"{runtime}-{n}", report, args.timeout, args.measure_compression,
+                                  args.measure_import_deltas, controls_first=n % 2 == 1)
                     success = success and ok
     return 0 if success else 1
 

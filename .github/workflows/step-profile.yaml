@@ -39,11 +39,15 @@ jobs:
           mkdir -p "$report"
           {
             printf '## Pair step profile\n\n'
-            printf 'One repetition per runtime; 2 CPU, 10 GiB, swap disabled. This is a Docker measurement, not a production pod qualification.\n\n'
+            printf 'Two repetitions per runtime, alternating control order; 2 CPU, 10 GiB, swap disabled. Matched import-only and no-description controls are separate processes, not exact phase durations. This is a Docker measurement, not a production pod qualification.\n\n'
             if [[ -s "$report/results/steps.jsonl" ]]; then
               printf '| Runtime | Step | Process wall (s) | Cgroup peak (bytes) | Exact peak | Export (bytes) | Exit | Successful |\n'
               printf '| --- | --- | ---: | ---: | --- | ---: | ---: | --- |\n'
               jq -Rr 'fromjson? | "| \(.runtime) | \(.step) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete) | \(.export.bytes // "n/a") | \(.exit // "n/a") | \(.successful) |"' "$report/results/steps.jsonl"
+              printf '\nImport/control comparisons. A matching export check is only recorded on the second of each successful full/no-description pair.\n\n'
+              printf '| Runtime | Control order | Step | Process wall (s) | Export SHA match |\n'
+              printf '| --- | --- | --- | ---: | --- |\n'
+              jq -Rr 'fromjson? | select(.control_order) | "| \(.runtime) | \(.control_order) | \(.step) | \(.process.wall_s // "n/a") | \(.export_matches | if . == null then "n/a" else tostring end) |"' "$report/results/steps.jsonl"
               printf '\nHost gzip level 1; separate from step times.\n\n'
               printf '| Runtime | Export step | Compressed (bytes) | Compress (s) | Decompress + SHA-256 (s) | Roundtrip verified |\n'
               printf '| --- | --- | ---: | ---: | ---: | --- |\n'
