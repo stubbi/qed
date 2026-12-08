@@ -1306,8 +1306,9 @@ pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String,
     let Some(s) = steps.iter().find(|s| s.index == n) else {
         return Err(ApiError::not_found(
             format!("Verification {id} has no step {n}."),
-            format!("Steps are numbered 1 to {}.", steps.len()),
-        ));
+            "Call GET /api/v1/verifications/{id} for the available step indices.",
+        )
+        .mcp("Call get_verification for the available step indices."));
     };
     let Some(log) = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await? else {
         return Err(ApiError::not_found(

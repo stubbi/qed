@@ -1,7 +1,7 @@
 //! Room in the cluster for runs (docs/verification.md, "Waiting for room").
 //!
-//! Each run holds a volume and one pod at a time, and the quotas of `qed-verify` hold a fixed
-//! amount of claims, pods, memory and CPU. The worker leases a verify job only while every quota
+//! Each run holds one volume and its configured share of pods, memory and CPU. The quotas of
+//! `qed-verify` limit those resources. The worker leases a verify job only while every quota
 //! has room for one more run, counting what ended runs and other pods hold. When the cluster
 //! refuses a run's volume, Job or pod anyway, or no node takes a step's pod in time, the run is not
 //! judged: its job goes back to the queue after a backoff without using an attempt
@@ -51,9 +51,9 @@ pub fn no_room(e: &anyhow::Error) -> Option<&NoRoom> {
 }
 
 /// An executor that remembers the first step the cluster had no room for. The pipeline records
-/// that step as a fault and decides nothing after it; the worker reads [`Watched::refused`] and
-/// puts the job back instead of recording the run. Steps asked for after a refusal are refused
-/// too, so the run leaves nothing new in the cluster.
+/// that step as a fault; the worker reads [`Watched::refused`] and puts the job back instead of
+/// recording the run. Steps asked for after a refusal are refused too. Steps already admitted
+/// to the executor finish before the run is abandoned.
 pub struct Watched<'a> {
     inner: &'a dyn Executor,
     refused: Mutex<Option<NoRoom>>,

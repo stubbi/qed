@@ -384,11 +384,11 @@ object whose run is not running then belongs to a run that ended. The staging bu
 
 ### Waiting for room
 
-The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU, a run
-holds one claim and one pod at a time, and the QED Lean pool has a node limit (stubbi/cloud
-`deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers). When there is no room,
-the cluster says "not now". That is no verdict and no fault, and it uses none of a job's attempts
-(ADR 0029).
+The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU. A run
+holds one claim and its configured share of pods, memory and CPU. The QED Lean pool has a node
+limit (stubbi/cloud `deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers).
+When there is no room, the cluster says "not now". That is no verdict and no fault, and it uses
+none of a job's attempts (ADR 0029).
 
 **What counts as no room.** The executor (`crates/qed-worker/src/kube/cluster.rs`) maps these to
 `NoRoom` (`crates/qed-worker/src/room.rs`):
@@ -406,10 +406,11 @@ faults, as before. So is a request larger than the quota's whole limit: it never
 cannot help. Ten minutes is the Job's startup margin: a pod placed later would not get its full
 time.
 
-**What the worker does.** A run stops at the first step the cluster had no room for, and asks the
-cluster for nothing more (`room::Watched`). The worker records no attestation for it. It abandons
-the run, puts the candidate back to `queued` with the reason `waiting for room in QED's cluster:
-<what was refused>`, and queues the job again without counting the attempt it was claimed for
+**What the worker does.** After the first refusal, the executor accepts no new steps
+(`room::Watched`). Steps already admitted to the executor finish. The worker records no
+attestation for the run. It abandons the run, puts the candidate back to `queued` with the reason
+`waiting for room in QED's cluster: <what was refused>`, and queues the job again without
+counting the attempt it was claimed for
 (`jobs::wait_for_room`). The job waits 30 s, then twice as long after each refusal, at most five
 minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
 way; a trigger on `jobs` ends it then, whichever code moves the job
