@@ -148,6 +148,7 @@ fn attempt_at_once(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: true,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -933,6 +934,7 @@ fn attempt_project_at(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: true,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1309,10 +1311,11 @@ fn a_challenge_kernel_rejection_decides_the_project() {
                 k.name = "test-challenge-kernel".into();
                 k.counts = true;
                 k.input = input;
+                k.shared_module_imports = input == KernelInput::Module;
                 let placeholder = if input == KernelInput::Fresh {
                     "{root}"
                 } else {
-                    "{module}"
+                    "{modules}"
                 };
                 k.argv = [
                     "/bin/sh",

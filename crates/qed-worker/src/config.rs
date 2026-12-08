@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use qed_verify::env::{Environment, Reference};
+use qed_verify::spec::Spec;
 
 #[derive(Debug, Clone)]
 pub enum Blobs {
@@ -25,6 +26,8 @@ pub struct Config {
     pub environments_dir: PathBuf,
     /// Qualified library images, named by environment ID and immutable OCI digest.
     pub environment_images: BTreeMap<String, String>,
+    /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
+    pub shared_module_replay: SharedModuleReplay,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -70,6 +73,76 @@ pub struct Config {
 pub enum LogKey {
     PemFile(PathBuf),
     SeedBase64(String),
+}
+
+/// Shared import replay is off until its bounded-memory and production qualification passes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SharedModuleReplay {
+    #[default]
+    Off,
+    /// The exact deterministic pair in one pinned library environment, not an API flag.
+    Canary {
+        environment: String,
+        library_image: String,
+        pair_input_sha256: String,
+    },
+    /// Operator enablement after qualification. The kernel must still declare capability.
+    All,
+}
+
+impl SharedModuleReplay {
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "" | "off" => return Ok(Self::Off),
+            "all" => return Ok(Self::All),
+            _ => {}
+        }
+        let invalid = || {
+            anyhow::anyhow!(
+                "QED_SHARED_MODULE_REPLAY must be off, all, or canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>"
+            )
+        };
+        let value = value.strip_prefix("canary:").ok_or_else(invalid)?;
+        let (environment, value) = value.split_once(':').ok_or_else(invalid)?;
+        let (library_digest, pair_input_sha256) = value.split_once(':').ok_or_else(invalid)?;
+        anyhow::ensure!(
+            pair_input_sha256.len() == 64
+                && pair_input_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "QED_SHARED_MODULE_REPLAY: the pair fingerprint must be lowercase SHA-256"
+        );
+        let library_image = format!("ghcr.io/stubbi/qed-env@sha256:{library_digest}");
+        // Reuse the admission config's exact environment ID and image-digest validation.
+        let images = parse_environment_images(&format!("{environment}={library_image}"))
+            .map_err(|e| anyhow::anyhow!("QED_SHARED_MODULE_REPLAY: {e}"))?;
+        anyhow::ensure!(
+            images.len() == 1 && images.get(environment) == Some(&library_image),
+            "QED_SHARED_MODULE_REPLAY: specify exactly one environment and image digest"
+        );
+        Ok(Self::Canary {
+            environment: environment.into(),
+            library_image,
+            pair_input_sha256: pair_input_sha256.into(),
+        })
+    }
+
+    pub fn allows(&self, env: &Environment, spec: &Spec) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Canary {
+                environment,
+                library_image,
+                pair_input_sha256,
+            } => {
+                env.id == *environment
+                    && env.images.get("environment") == Some(library_image)
+                    && matches!(spec, Spec::Pair(pair)
+                        if pair.replay_input_sha256().is_ok_and(|sha| sha == *pair_input_sha256))
+            }
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -168,6 +241,9 @@ impl Config {
             ),
             environment_images: parse_environment_images(
                 &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
+            )?,
+            shared_module_replay: SharedModuleReplay::parse(
+                &var("QED_SHARED_MODULE_REPLAY").unwrap_or_default(),
             )?,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
@@ -558,6 +634,94 @@ mod tests {
             std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
             let err = envs.load_images_at(temp.path(), &pins).unwrap_err();
             assert!(err.to_string().contains("is in"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_replay_is_off_by_default_and_canaries_match_exact_inputs_and_library()
+    -> anyhow::Result<()> {
+        use qed_verify::spec::{PairSpec, ProjectSpec, Spec};
+        let mut env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))?;
+        env.id = "qualification-env".into();
+        let digest = "a".repeat(64);
+        env.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
+        );
+        let p: PairSpec = serde_json::from_value(serde_json::json!({
+            "source": "requests", "external_id": "request-one",
+            "challenge": [{"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"}],
+            "solution": {"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target": "T", "target_module": "Statement", "candidates": ["S"]
+        }))?;
+        let spec = Spec::Pair(p.clone());
+        let fingerprint = p.replay_input_sha256()?;
+        let config = |setting: Option<&str>| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => setting,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(!config(None)?.shared_module_replay.allows(&env, &spec));
+        assert!(
+            !config(Some("off"))?
+                .shared_module_replay
+                .allows(&env, &spec)
+        );
+        assert!(
+            config(Some("all"))?
+                .shared_module_replay
+                .allows(&env, &spec)
+        );
+        let canary = format!("canary:{}:{digest}:{fingerprint}", env.id);
+        let policy = config(Some(&canary))?.shared_module_replay;
+        assert!(policy.allows(&env, &spec));
+        let mut repeat = p.clone();
+        repeat.external_id = "request-two".into();
+        assert!(policy.allows(&env, &Spec::Pair(repeat)));
+        let mut other = p.clone();
+        other.solution.text.push(' ');
+        assert!(!policy.allows(&env, &Spec::Pair(other)));
+        let mut other = p.clone();
+        other.target = "S".into();
+        assert!(!policy.allows(&env, &Spec::Pair(other)));
+        let mut other_env = env.clone();
+        other_env.id = "other-env".into();
+        assert!(!policy.allows(&other_env, &spec));
+        let mut other_env = env.clone();
+        other_env.images.remove("environment");
+        assert!(!policy.allows(&other_env, &spec));
+        other_env.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        assert!(!policy.allows(&other_env, &spec));
+        assert!(!policy.allows(
+            &env,
+            &Spec::Project(ProjectSpec {
+                source: "requests".into(),
+                external_id: "other".into(),
+                repo: "https://github.com/example/project".into(),
+                commit: "a".repeat(40),
+                path: None,
+                comparators: vec![]
+            })
+        ));
+        for malformed in [
+            "true",
+            "shared",
+            "canary:*",
+            "canary:qualification-env:a:b",
+            "canary:qed/other:",
+        ] {
+            assert!(config(Some(malformed)).is_err(), "{malformed}");
         }
         Ok(())
     }

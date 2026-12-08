@@ -267,10 +267,11 @@ operator registered for it, and so do submissions of the library's repository.
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
 compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
-kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays each
-`Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export of
-every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
-the result (its SHA-256, result, roots and each step) on the environment's row in
+kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays
+each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export
+of every declaration under the roots goes through each of them. The local environment replay
+starts one process per root by default, including when the binary supports shared imports.
+`qed-worker record-env-replay` stores the result (its SHA-256, result, roots and each step) on the environment's row in
 `environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
 and no attestation names a replay. So runs in a library environment whose counted kernels replay
 modules (v4.33.1) are not listed (ADR 0021, stubbi/qed#158).
@@ -425,7 +426,13 @@ named hosts. Build and replay pods have no egress.
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
 the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
-bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. Set `QED_STAGING_BUCKET`
+bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. The first export
+and solution build of a pair can share one copy. The batch holds read claims on the sealed
+challenge and solution source, and write claims on the two fresh output directories. The
+directories must be empty on the worker and absent from its volume inventory. The batch copies
+only their directory entries, never existing output files. Each step still stages and mounts its
+own paths under its own claims. If the batch's preconditions fail, the steps copy their inputs
+separately. Set `QED_STAGING_BUCKET`
 to use a separate bucket for these transfers. It defaults to `QED_ARTIFACTS_BUCKET`. After a step
 that may write, a second `collect` Job packs exactly the paths the step could write and uploads them;
 its scratch directories are not among them. A
@@ -438,6 +445,19 @@ chunks with its own key, checks the archive against the index, and unpacks it on
 step could write. Unpacking never follows a link, refuses `..`, absolute paths and paths outside
 those, checks every file's SHA-256, and makes no FIFO, socket or device. Outputs are capped at
 `QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) and each file at the step's own limit.
+
+**Staging wire encoding (ADR 0034).** The raw archive format remains unchanged.
+`QED_STAGE_CODEC=gzip1` is an operator-only opt-in after qualification with the matching
+verifier image. The integrity-checked plan and output index name the raw archive and the wire
+archive separately; the worker requires the index's codec to match the plan. Both output
+representations must fit the packed output limit. Input transfers are bounded by the exact
+length named in the plan. A receiver verifies both byte streams before unpacking, then applies
+the unchanged archive and path checks. When completed, staging records `stage_in_archive` or
+`stage_out_archive` in that step attempt's timing evidence. They identify `codec`, `raw_bytes`
+and `wire_bytes`, excluding plan and index bytes and retransmissions. Input sizes sum copies
+completed by the attempt, including the initial pair batch if this attempt ran it. Another
+step waiting for that batch records no bytes for the same copy. Missing fields are not
+measurements. Keep raw as the default pending actual production measurements.
 
 **What the trusted side reads.** The exit code or signal comes from the container's status in the
 API server, never from the step. The log is the pod's log, read through the API server and stored
@@ -737,7 +757,21 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
   name's own file and directory instead of listing and resolving every file of the search path
   (ADR 0022). Under runsc, dropping the listing took a replay of one Mathlib module from 28.8 s to
-  2.3 s for `leanchecker` and from 24.6 s to 2.0 s for lean4lean.
+  2.3 s for `leanchecker` and from 24.6 s to 2.0 s for lean4lean. Where the verifier descriptor
+  declares `shared_module_imports` and the trusted worker has enabled the mode for the run,
+  the kernel step is one process given every run module. By default it remains one process
+  per module. The step records the selected mode in `module_replay_mode`. With shared mode,
+  the process reads each imported file once and replays the modules one after another, each against the
+  environment of its own import closure, which `finalizeImport` builds
+  from exactly the modules a process of its own would list, in its order (ADR 0026). The image build
+  compares the verdicts with those of upstream's programs run once per module, on chains, a diamond,
+  unconnected modules, name clashes and forged modules, each in both orders
+  (`deploy/lean/replay/same-verdicts.sh`). A capable descriptor names `{modules}` in the
+  command; an older descriptor names `{module}`, and its binary always runs one process per
+  module. This lets the worker and verifier images roll out in either order. ADR 0026
+  requires separate hosted and production qualification before a general rollout.
+  Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
+  and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.

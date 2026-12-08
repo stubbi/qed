@@ -1,6 +1,6 @@
 --- QedLeanchecker.lean
 +++ QedLeanchecker.lean
-@@ -6,6 +6,7 @@
+@@ -6,10 +6,11 @@
  import Lean.CoreM
  import Lean.Replay
  import Lake.Load.Manifest
@@ -8,7 +8,29 @@
  
  open Lean
  
-@@ -88,11 +89,10 @@
+-unsafe def replayFromImports (module : Name) : IO Unit := do
++unsafe def replayFromImports (imports : QedModules.Imports) (module : Name) : IO Unit := do
+   let mFile ← findOLean module
+   unless (← mFile.pathExists) do
+     throw <| IO.userError s!"object file '{mFile}' of module {module} does not exist"
+@@ -24,14 +25,13 @@
+   let parts ← readModuleDataParts fnames
+   if h : parts.size = 0 then throw <| IO.userError "failed to read module data" else
+   let (mod, _) := parts[0]
+-  let (_, s) ← importModulesCore mod.imports |>.run
++  let s ← imports.state mod.imports
+   let env ← finalizeImport s mod.imports {} 0 false false (isModule := true)
+   let mut newConstants := {}
+   -- Collect constants from last ("most private") part, which subsumes all prior ones
+   for name in parts[parts.size-1].1.constNames, ci in parts[parts.size-1].1.constants do
+     newConstants := newConstants.insert name ci
+-  let env' ← env.replay newConstants
+-  env'.freeRegions
++  discard <| env.replay newConstants
+ 
+ unsafe def replayFromFresh (module : Name) : IO Unit := do
+   Lean.withImportModules #[{module}] {} fun env => do
+@@ -88,11 +88,10 @@
    let sp ← searchPathRef.get
    for target in targets do
      let mut found := false
@@ -24,3 +46,18 @@
      if not found then
        throw <| IO.userError s!"Could not find any oleans for: {target}"
    if fresh then
+@@ -103,12 +102,10 @@
+       if verbose then IO.println s!"replaying {m} with --fresh"
+       replayFromFresh m
+   else
+-    let mut tasks := #[]
++    let imports ← QedModules.Imports.new
+     for m in targetModules do
+-      tasks := tasks.push (m, ← IO.asTask (replayFromImports m))
+-    for (m, t) in tasks do
+       if verbose then IO.println s!"replaying {m}"
+-      if let .error e := t.get then
++      if let .error e ← (replayFromImports imports m).toBaseIO then
+         IO.eprintln s!"leanchecker found a problem in {m}"
+         throw e
+   return 0

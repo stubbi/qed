@@ -26,7 +26,7 @@ pub const VOLUME_MOUNT: &str = "/volume";
 /// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
 pub const STEP_OUT: &str = "/qed-step";
 
-const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
 /// How much longer a Job may live than its pod: the time to find a node and pull the image.
 pub(super) const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
 /// What a `collect` Job's container requests, and limits for memory.
@@ -100,6 +100,8 @@ pub struct JobSettings {
     /// The most a step's outputs may weigh, packed.
     pub max_output_bytes: u64,
     pub chunk_bytes: u64,
+    /// Staging wire encoding, raw unless explicitly enabled by the worker operator.
+    pub stage_codec: qed_verify::wire::Codec,
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
@@ -565,6 +567,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         collect_timeout: Duration::from_secs(900),
         max_output_bytes: 4 << 30,
         chunk_bytes: 64 << 20,
+        stage_codec: qed_verify::wire::Codec::Raw,
         pull_secret: None,
     }
 }
@@ -909,6 +912,12 @@ mod tests {
             r["limits"]["memory"].as_str().unwrap().to_string()
         };
         assert_eq!(asked(&s, &cmd), "14336Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 14 << 30);
+        // The advisory comparator read two 57,372,407-byte exports in the
+        // hosted profile. Its memory hint rounds to 1,388 MiB, above collect.
+        cmd.memory = Some(1_454_829_424);
+        assert_eq!(asked(&s, &cmd), "1388Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 1388 << 20);
         for (need, asks) in [
             (3 << 30, "3072Mi"),
             (100 << 20, "1024Mi"),

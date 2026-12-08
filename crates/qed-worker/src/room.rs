@@ -113,6 +113,10 @@ impl Executor for Watched<'_> {
     fn steps_at_once(&self) -> usize {
         self.inner.steps_at_once()
     }
+
+    fn minimum_step_timeout(&self) -> std::time::Duration {
+        self.inner.minimum_step_timeout()
+    }
 }
 
 /// What the quotas leave for runs.
@@ -321,12 +325,20 @@ mod tests {
         fn steps_at_once(&self) -> usize {
             6
         }
+
+        fn minimum_step_timeout(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(60)
+        }
     }
 
     #[test]
     fn watched_keeps_the_executors_parallel_step_limit() {
         let inner = scripted(vec![]);
         assert_eq!(Watched::new(&inner).steps_at_once(), 6);
+        assert_eq!(
+            Watched::new(&inner).minimum_step_timeout(),
+            std::time::Duration::from_secs(60)
+        );
     }
 
     fn scripted(script: Vec<anyhow::Result<Outcome>>) -> Scripted {

@@ -24,9 +24,9 @@ pub const ROOT_MODULE: &str = "QedRoot";
 pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
-    /// A compiled module, replayed on top of its imports' compiled modules
-    /// (`qed-leanchecker M`): checks the module's own declarations. Used by library environments of
-    /// toolchains whose own kernels read no export (ADR 0021).
+    /// Compiled modules, each replayed on top of its imports' compiled modules. When the binary
+    /// supports shared sequential imports, several modules can be given to one process. Used by
+    /// library environments of toolchains whose own kernels read no export (ADR 0021, ADR 0026).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
     /// (`qed-leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
@@ -39,10 +39,15 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` one module name or, in the environment
-    /// replay, one root (a module kernel runs once for each), `{root}` the root module of a fresh
-    /// kernel, `{config}` a nanoda configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{module}` one module per process, `{modules}`
+    /// the module list for a capable binary (one module at a time unless the trusted caller
+    /// enables shared replay), `{root}` the root module of a fresh kernel, `{config}` a nanoda
+    /// configuration QED writes for the export.
     pub argv: Vec<String>,
+    /// The verifier image's binary supports sequential replay with shared imports (ADR 0026).
+    /// An older image's descriptor omits this; its binaries require one process per module.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_module_imports: bool,
     /// The toolchain the binary comes from.
     pub from: String,
     pub version: String,
@@ -66,6 +71,45 @@ pub struct KernelSpec {
     /// The toolchain's own checker, which every listed declaration needs.
     #[serde(default)]
     pub own: bool,
+}
+
+/// Where a capable module kernel's command takes module names (ADR 0026): one per process by
+/// default, or all names as separate arguments of one process when the caller enables it.
+pub const MODULES: &str = "{modules}";
+
+/// Where a legacy module kernel's command takes one module (ADR 0021).
+pub const MODULE: &str = "{module}";
+
+impl KernelSpec {
+    fn module_placeholder(&self) -> &'static str {
+        if self.shared_module_imports {
+            MODULES
+        } else {
+            MODULE
+        }
+    }
+
+    /// The module placeholder must match the binary's capability, occur once, and never be
+    /// combined with the other form. Neither is an argument of a fresh or export kernel.
+    pub fn check_placeholders(&self) -> anyhow::Result<()> {
+        let count = |s: &str| self.argv.iter().filter(|a| *a == s).count();
+        if self.input == KernelInput::Module {
+            let expected = self.module_placeholder();
+            anyhow::ensure!(
+                count(expected) == 1 && count(MODULE) + count(MODULES) == 1,
+                "kernel {}: a module kernel's command names `{expected}` once, according to \
+                 shared_module_imports, and no other module placeholder",
+                self.name
+            );
+        } else {
+            anyhow::ensure!(
+                count(MODULE) + count(MODULES) == 0,
+                "kernel {}: only a module kernel's command can name `{MODULE}` or `{MODULES}`",
+                self.name
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +249,10 @@ impl Environment {
                 return Err(missing("the file", f));
             }
         }
+        for k in &env.kernels {
+            k.check_placeholders()
+                .with_context(|| format!("environment {} ({})", env.id, path.display()))?;
+        }
         Ok(env)
     }
 
@@ -267,31 +315,35 @@ impl Environment {
 
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
-    /// of the library's compiled modules instead (`qed-leanchecker M`): the same binary, without
-    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
-    /// a step's time limit. The library's modules are taken as given in the run. Other kernels
-    /// are kept as they are.
+    /// of the library's compiled modules instead (`qed-leanchecker M1 M2 …`): the same binary,
+    /// without `--fresh`. Binaries that support ADR 0026 can get every module in one process
+    /// when the trusted caller enables shared replay. Otherwise they, like older binaries, get
+    /// one process per module, as in ADR 0021. Fresh replay of a Mathlib closure did
+    /// not finish within a step's time limit. The library's modules are taken as given in the run.
+    /// Other kernels are kept as they are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
         let mut kernels = self.kernels.clone();
         let mut fresh = 0;
         for k in kernels.iter_mut().filter(|k| k.input == KernelInput::Fresh) {
+            k.check_placeholders()?;
             let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
             anyhow::ensure!(
-                count("--fresh") == 1 && count("{root}") == 1 && count("{module}") == 0,
+                count("--fresh") == 1 && count("{root}") == 1,
                 "kernel {} of {}: a fresh kernel's command must have `--fresh` and `{{root}}` once",
                 k.name,
                 self.id
             );
+            let placeholder = k.module_placeholder();
             k.argv.retain(|a| a != "--fresh");
             for a in &mut k.argv {
                 if a == "{root}" {
-                    *a = "{module}".into();
+                    *a = placeholder.into();
                 }
             }
             k.input = KernelInput::Module;
             k.note = format!(
-                "{} replays the run's own modules on top of the library's compiled modules, which \
-                 this run takes as given",
+                "{} replays the run's own modules, each on top of its imports' \
+                 compiled modules, which this run takes as given",
                 k.name
             );
             fresh += 1;
@@ -461,6 +513,7 @@ mod tests {
                 tc.join("bin/leanchecker").display().to_string(),
                 "{export}".into(),
             ],
+            shared_module_imports: false,
             from: "t".into(),
             version: "t".into(),
             counts: true,
@@ -568,7 +621,7 @@ mod tests {
             );
             if c.input == KernelInput::Fresh {
                 assert_eq!(k.input, KernelInput::Module);
-                assert_eq!(k.argv, [c.argv[0].clone(), "{module}".to_string()]);
+                assert_eq!(k.argv, [c.argv[0].clone(), "{modules}".to_string()]);
                 assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             } else {
                 assert_eq!(k, c);
@@ -598,6 +651,97 @@ mod tests {
         let mut odd = core.clone();
         odd.kernel_profile = "v4.33-closure".into();
         assert!(odd.library_profile().is_err());
+    }
+
+    /// A capable library profile supports replaying all modules in one process when opted in;
+    /// the profile's note describes coverage, not which mode the worker chose.
+    #[test]
+    fn a_library_profile_advertises_shared_replay_capability() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let module_kernels: Vec<&KernelSpec> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .collect();
+        assert_eq!(module_kernels.len(), 2);
+        for k in module_kernels {
+            let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
+            assert!(k.shared_module_imports, "{}", k.name);
+            assert_eq!(count("{modules}"), 1, "{}", k.name);
+            assert_eq!(count("{module}") + count("{root}") + count("--fresh"), 0);
+            assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
+            assert!(
+                k.from.contains("one import for several modules"),
+                "{}: the attestation's `from` says which build replays the modules: {}",
+                k.name,
+                k.from
+            );
+        }
+
+        let mut odd = core.clone();
+        odd.kernels[0].argv.push("{modules}".into());
+        assert!(odd.library_profile().is_err());
+    }
+
+    /// An older core descriptor omits the shared replay capability. A new worker loading that
+    /// descriptor must continue to launch the legacy binaries one module per process.
+    #[test]
+    fn a_legacy_core_descriptor_keeps_one_process_per_module() {
+        let mut descriptor: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        for k in descriptor["kernels"].as_array_mut().unwrap() {
+            k.as_object_mut().unwrap().remove("shared_module_imports");
+        }
+        let core: Environment = serde_json::from_value(descriptor).unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let module_kernels: Vec<_> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .collect();
+        assert_eq!(module_kernels.len(), 2);
+        for k in module_kernels {
+            assert!(!k.shared_module_imports);
+            assert_eq!(k.argv, [k.argv[0].clone(), "{module}".into()]);
+            assert!(k.note.ends_with("this run takes as given"));
+            k.check_placeholders().unwrap();
+        }
+    }
+
+    /// The module form must match the binary's declared capability. Fresh and export kernels may
+    /// not name either module placeholder.
+    #[test]
+    fn a_module_placeholder_must_match_the_binary_capability() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, mut env) = complete_env(t.path());
+        let checker = t.path().join("qed-modcheck");
+        std::fs::write(&checker, b"").unwrap();
+        env.module_check = Some(checker);
+        let load = |argv: &[&str], input: KernelInput, shared: bool| {
+            let mut env = env.clone();
+            env.kernels[0].input = input;
+            env.kernels[0].shared_module_imports = shared;
+            env.kernels[0].argv.truncate(1);
+            env.kernels[0]
+                .argv
+                .extend(argv.iter().map(|a| a.to_string()));
+            std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+            Environment::load(&file)
+        };
+        for (shared, expected, other) in [(true, MODULES, MODULE), (false, MODULE, MODULES)] {
+            assert!(load(&[expected], KernelInput::Module, shared).is_ok());
+            for argv in [&[other][..], &[expected, other], &[], &[expected, expected]] {
+                let e = load(argv, KernelInput::Module, shared).unwrap_err();
+                assert!(format!("{e:#}").contains(expected), "{argv:?}: {e:#}");
+            }
+            for input in [KernelInput::Export, KernelInput::Fresh] {
+                assert!(load(&[expected], input, shared).is_err());
+            }
+        }
     }
 
     /// The trusted side lists the libraries for the module roots a run may not use, and the worker

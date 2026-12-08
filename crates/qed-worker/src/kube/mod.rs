@@ -10,11 +10,11 @@
 
 pub mod cluster;
 mod places;
+mod prestage;
 pub mod spec;
 pub mod staging;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,10 +22,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
-use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome};
+use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Prestage};
 use qed_verify::pipeline::Executor;
-use qed_verify::telemetry::{KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError};
+use qed_verify::telemetry::{
+    KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError, StageArchiveSize,
+};
 use qed_verify::transfer::{self, Item, Limits};
+use qed_verify::wire::{self, Codec};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -50,6 +53,9 @@ struct Run {
     volume: tokio::sync::Mutex<RunVolume>,
     /// One copy onto the volume at a time, so that two steps never copy the same file there.
     copying_in: tokio::sync::Mutex<()>,
+    /// True once the initial pair batch has copied or found its preconditions did not hold.
+    /// Held before normal step path claims, to ensure neither step blocks the batch's claims.
+    prestage_checked: tokio::sync::Mutex<bool>,
     steps: places::Steps,
     placement: places::Placement,
 }
@@ -123,6 +129,11 @@ impl KubeExecutor {
                 .transpose()?
                 .unwrap_or(4 << 30),
             chunk_bytes: 64 << 20,
+            stage_codec: match var("QED_STAGE_CODEC").as_deref().unwrap_or("raw") {
+                "raw" => Codec::Raw,
+                "gzip1" => Codec::Gzip1,
+                _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
+            },
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         let client = kube::Client::try_default().await?;
@@ -217,6 +228,7 @@ impl KubeExecutor {
                 node: None,
             }),
             copying_in: tokio::sync::Mutex::new(()),
+            prestage_checked: tokio::sync::Mutex::new(false),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
@@ -365,8 +377,52 @@ impl KubeExecutor {
         }
     }
 
+    /// Prepare both initial pair steps once, before either takes its own path claims. All four
+    /// roots are fixed by the trusted pipeline; no mount or claim persists from this batch after
+    /// its transfer. Each step still compares its own mounts with the volume before running.
+    async fn prestage(
+        &self,
+        dir: &Path,
+        run: &Run,
+        preparation: Prestage,
+    ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
+        let mut checked = run.prestage_checked.lock().await;
+        if *checked {
+            return Ok(Ok(None));
+        }
+        let (reads, fresh_dirs) = match preparation {
+            Prestage::PairStart => (
+                ["sealed/challenge", "in/solution"],
+                ["build/solution", "exports/describe-challenge"],
+            ),
+        };
+        let reads: Vec<String> = reads.into_iter().map(String::from).collect();
+        let fresh_dirs: Vec<String> = fresh_dirs.into_iter().map(String::from).collect();
+        let paths: Vec<String> = reads.iter().chain(&fresh_dirs).cloned().collect();
+        for path in &paths {
+            transfer::check_rel(path)?;
+        }
+        // Read claims keep other steps from writing the inputs, and write claims keep any step
+        // from using the prospective output directories while the batch prepares them.
+        let claimed = run.steps.claim(reads, fresh_dirs.clone()).await;
+        let seq = {
+            let mut vol = run.volume.lock().await;
+            vol.seq += 1;
+            vol.seq
+        };
+        let result = self
+            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs)
+            .await?;
+        if result.is_ok() {
+            *checked = true;
+        }
+        Ok(result)
+    }
+
     /// Copy onto the volume what differs under `paths` between the run's directory and the volume.
-    /// Waits while a running step of the run reads a path the copy would change.
+    /// Waits while a running step of the run reads a path the copy would change. A batch with
+    /// nonempty `fresh_dirs` skips the whole extra copy if any of those directories is no longer
+    /// fresh and empty, leaving normal copies of individual step mounts to do the work.
     async fn stage_in(
         &self,
         dir: &Path,
@@ -374,14 +430,23 @@ impl KubeExecutor {
         claimed: &places::Claimed<'_>,
         seq: u32,
         paths: &[String],
-    ) -> anyhow::Result<Result<(), String>> {
+        fresh_dirs: &[String],
+    ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let (_turn, send, removed) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
             released.as_mut().enable();
             let turn = run.copying_in.lock().await;
-            let now = transfer::scan(dir, paths)?;
-            let (send, removed) = transfer::diff(&now, &run.volume.lock().await.on_volume, paths);
+            let Some(now) = prestage::snapshot(dir, paths, fresh_dirs)? else {
+                return Ok(Ok(None));
+            };
+            let (send, removed) = {
+                let vol = run.volume.lock().await;
+                if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
+                    return Ok(Ok(None));
+                }
+                transfer::diff(&now, &vol.on_volume, paths)
+            };
             let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
             if !run.steps.read_while_running(&changed, claimed) {
                 break (turn, send, removed);
@@ -390,28 +455,33 @@ impl KubeExecutor {
             released.await;
         };
         if send.is_empty() && removed.is_empty() {
-            return Ok(Ok(()));
+            return Ok(Ok(None));
         }
         let name = format!("qed-{}-{seq:04}-in", short(&run.id));
         std::fs::create_dir_all(self.staging_dir())?;
-        let local = self.staging_dir().join(&name);
+        let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
         let limits = Limits {
             max_file_bytes: u64::MAX,
             max_total_bytes: u64::MAX,
             max_entries: Limits::default().max_entries,
         };
-        let size = {
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&local)?);
-            transfer::write_archive(dir, &send, &removed, &limits, &mut f)?;
-            std::io::Write::flush(&mut f)?;
-            drop(f);
-            std::fs::metadata(&local)?.len()
-        };
-        let sha = file_sha256(&local)?;
+        // Inputs have no new project-size cap; the signed plan names both exact lengths.
+        let codec = self.settings.stage_codec;
+        let digest = wire::pack(
+            std::io::BufWriter::new(local.as_file_mut()),
+            codec,
+            u64::MAX,
+            u64::MAX,
+            |mut w| {
+                transfer::write_archive(dir, &send, &removed, &limits, &mut w)?;
+                Ok(())
+            },
+        )?;
+        let size = digest.raw.size;
+        let wire_size = digest.wire_digest(codec, u64::MAX)?.size;
         let key = format!("{}/{name}.archive", run.id);
-        let put = self.staging.put_file(&key, &local).await;
-        let _ = std::fs::remove_file(&local);
-        put?;
+        self.staging.put_file(&key, local.path()).await?;
+        drop(local);
         // All URLs in the plan must have their full validity when the Job is submitted.
         let placement = run.placement.enter().await;
         let plan = Plan::In {
@@ -419,8 +489,10 @@ impl KubeExecutor {
                 .staging
                 .url(Method::GET, &key, self.settings.collect_url_ttl())
                 .await?,
-            archive_sha256: sha,
+            archive_sha256: digest.raw.sha256,
             archive_size: size,
+            codec,
+            wire: digest.wire,
             limits: PlanLimits {
                 max_file_bytes: size,
                 max_total_bytes: size,
@@ -437,7 +509,13 @@ impl KubeExecutor {
             });
             vol.on_volume.extend(send);
         }
-        Ok(r)
+        Ok(r.map(|()| {
+            Some(StageArchiveSize {
+                codec,
+                raw_bytes: size,
+                wire_bytes: wire_size,
+            })
+        }))
     }
 
     /// Copy back into the run's directory what the step left under `paths`, after moving its
@@ -450,7 +528,7 @@ impl KubeExecutor {
         paths: &[String],
         place: Vec<(String, String)>,
         max_file_bytes: u64,
-    ) -> anyhow::Result<Result<(), String>> {
+    ) -> anyhow::Result<Result<StageArchiveSize, String>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
             .settings
@@ -477,6 +555,7 @@ impl KubeExecutor {
             paths: paths.to_vec(),
             limits: self.limits(max_file_bytes),
             chunk_bytes: self.settings.chunk_bytes,
+            codec: self.settings.stage_codec,
             chunk_urls,
             index_url: self
                 .staging
@@ -494,20 +573,17 @@ impl KubeExecutor {
         }
         let index: Index =
             serde_json::from_slice(&self.staging.get_bytes(&index_key, 4096).await?)?;
-        anyhow::ensure!(
-            index.format == transfer::FORMAT
-                && index.size <= self.settings.max_output_bytes
-                && index.chunks <= chunks,
-            "the outputs' index is not one this worker reads"
-        );
+        let codec = self.settings.stage_codec;
+        let max = self.settings.max_output_bytes;
+        let digest = index.checked(codec, max, self.settings.chunk_bytes)?;
+        let wire_size = digest.wire_digest(codec, max)?.size;
+        // checked() also requires the exact chunk count for the bounded wire length.
         std::fs::create_dir_all(self.staging_dir())?;
-        let local = self.staging_dir().join(&name);
-        let got = self.fetch_chunks(run, &name, &index, &local).await;
-        let result = got.and_then(|()| {
-            anyhow::ensure!(
-                file_sha256(&local)? == index.sha256,
-                "the outputs do not have the SHA-256 their index gives"
-            );
+        let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
+        self.fetch_chunks(run, &name, wire_size, local.as_file_mut())
+            .await?;
+        let items = {
+            let mut r = wire::verified(local.as_file_mut(), codec, &digest, max)?;
             for p in paths {
                 let target = dir.join(p);
                 if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir()) {
@@ -516,39 +592,45 @@ impl KubeExecutor {
                     std::fs::remove_file(&target)?;
                 }
             }
-            let mut r = BufReader::new(std::fs::File::open(&local)?);
             let limits = Limits::from(self.limits(max_file_bytes));
-            Ok(transfer::read_archive(&mut r, dir, Some(paths), &limits)?)
-        });
-        let _ = std::fs::remove_file(&local);
-        run.volume.lock().await.on_volume.extend(result?);
-        Ok(Ok(()))
+            transfer::read_archive(&mut r, dir, Some(paths), &limits)?
+        };
+        run.volume.lock().await.on_volume.extend(items);
+        Ok(Ok(StageArchiveSize {
+            codec,
+            raw_bytes: index.size,
+            wire_bytes: wire_size,
+        }))
     }
 
     async fn fetch_chunks(
         &self,
         run: &Run,
         name: &str,
-        index: &Index,
-        local: &Path,
+        wire_size: u64,
+        out: &mut std::fs::File,
     ) -> anyhow::Result<()> {
-        let mut out = std::fs::File::create(local)?;
-        let part = local.with_extension("part");
-        for i in 0..index.chunks {
+        let part = tempfile::NamedTempFile::new_in(self.staging_dir())?;
+        let mut remaining = wire_size;
+        for i in 0..wire_size.div_ceil(self.settings.chunk_bytes) {
+            let expected = remaining.min(self.settings.chunk_bytes);
             let n = self
                 .staging
-                .get_to_file(
-                    &format!("{}/{name}/{i:06}", run.id),
-                    &part,
-                    self.settings.chunk_bytes,
-                )
+                .get_to_file(&format!("{}/{name}/{i:06}", run.id), part.path(), expected)
                 .await?;
-            anyhow::ensure!(n > 0, "chunk {i} of the outputs is empty");
-            std::io::copy(&mut std::fs::File::open(&part)?, &mut out)?;
+            anyhow::ensure!(
+                n == expected,
+                "chunk {i} of the outputs is not its named length"
+            );
+            let copied = std::io::copy(&mut std::fs::File::open(part.path())?, out)?;
+            anyhow::ensure!(
+                copied == expected,
+                "chunk {i} of the outputs changed length"
+            );
+            remaining -= expected;
         }
-        let _ = std::fs::remove_file(&part);
         anyhow::ensure!(
-            out.metadata()?.len() == index.size,
+            out.metadata()?.len() == wire_size && remaining == 0,
             "the outputs are not as long as their index says"
         );
         Ok(())
@@ -663,6 +745,19 @@ impl KubeExecutor {
         let start = Instant::now();
         let _memory = run.steps.memory(memory).await;
         timing.memory_wait_ms = Some(elapsed_ms(start));
+        if let Some(preparation) = cmd.prestage {
+            let start = Instant::now();
+            let prepared = self.prestage(&dir, &run, preparation).await;
+            timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
+            match prepared? {
+                Ok(size) => timing.add_stage_in_archive(size),
+                Err(why) => {
+                    return Ok(fault(format!(
+                        "the pair's initial files could not be copied to its volume: {why}"
+                    )));
+                }
+            }
+        }
         let start = Instant::now();
         let claimed = run.steps.claim(reads, writes.clone()).await;
         timing.path_wait_ms = Some(elapsed_ms(start));
@@ -672,12 +767,20 @@ impl KubeExecutor {
             vol.seq
         };
         let start = Instant::now();
-        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels).await;
-        timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
-        if let Err(why) = staged? {
-            return Ok(fault(format!(
-                "the step's inputs could not be copied to its volume: {why}"
-            )));
+        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels, &[]).await;
+        timing.stage_in_elapsed_ms = Some(
+            timing
+                .stage_in_elapsed_ms
+                .unwrap_or(0)
+                .saturating_add(elapsed_ms(start)),
+        );
+        match staged? {
+            Ok(size) => timing.add_stage_in_archive(size),
+            Err(why) => {
+                return Ok(fault(format!(
+                    "the step's inputs could not be copied to its volume: {why}"
+                )));
+            }
         }
         claimed.staged();
         let name = format!("qed-{}-{seq:04}-step", short(&run.id));
@@ -710,7 +813,10 @@ impl KubeExecutor {
             .await;
         timing.stage_out_elapsed_ms = Some(elapsed_ms(start));
         match staged {
-            Ok(Ok(())) => Ok(outcome),
+            Ok(Ok(size)) => {
+                timing.stage_out_archive = Some(size);
+                Ok(outcome)
+            }
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
             Err(e) if crate::room::no_room(&e).is_some() => Err(e),
@@ -788,13 +894,6 @@ fn short(run: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn file_sha256(p: &Path) -> anyhow::Result<String> {
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex::encode(h.finalize()))
-}
-
 fn fault(why: String) -> Outcome {
     Outcome {
         sandbox_error: Some(why),
@@ -838,6 +937,10 @@ impl Executor for KubeExecutor {
 
     fn steps_at_once(&self) -> usize {
         self.settings.run_steps
+    }
+
+    fn minimum_step_timeout(&self) -> Duration {
+        spec::MIN_POD_DEADLINE
     }
 
     fn sandbox(&self) -> String {

@@ -101,6 +101,9 @@ struct Fake {
     places: usize,
     script: Script,
     exports: bool,
+    // When set, the capable kernel A runs out of memory in shared mode. Its standalone
+    // second attempt has this exit status (or OUT_OF_MEMORY).
+    replay_fallback: Option<i32>,
     commands: Mutex<Vec<Command>>,
 }
 
@@ -121,7 +124,17 @@ impl Executor for Fake {
             };
             std::fs::write(p, text)?;
         }
-        Ok(match (self.script)(step) {
+        let code = match (step, self.replay_fallback) {
+            ("kernel:module-a", Some(second)) => {
+                if cmd.argv.first().is_some_and(|a| a == "/bin/sh") {
+                    second
+                } else {
+                    OUT_OF_MEMORY
+                }
+            }
+            _ => (self.script)(step),
+        };
+        Ok(match code {
             OUT_OF_MEMORY => Outcome {
                 signal: Some(9),
                 out_of_memory: Some(2 << 30),
@@ -149,7 +162,10 @@ impl Executor for Fake {
 
 /// When each step started and finished, as the live record saw it.
 #[derive(Default)]
-struct Times(Mutex<BTreeMap<String, (Instant, Option<Instant>)>>);
+struct Times(
+    Mutex<BTreeMap<String, (Instant, Option<Instant>)>>,
+    Mutex<BTreeMap<String, usize>>,
+);
 
 #[async_trait]
 impl Observer for Times {
@@ -158,6 +174,7 @@ impl Observer for Times {
             .lock()
             .unwrap()
             .insert(name.into(), (Instant::now(), None));
+        *self.1.lock().unwrap().entry(name.into()).or_default() += 1;
     }
     async fn step_finished(&self, s: &StepRecord) {
         if let Some(t) = self.0.lock().unwrap().get_mut(&s.name) {
@@ -191,6 +208,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
         name: name.into(),
         input,
         argv: vec![format!("{BIN}/{}", &name[name.len() - 1..]), arg.into()],
+        shared_module_imports: false,
         from: "test".into(),
         version: "1".into(),
         counts,
@@ -282,7 +300,59 @@ impl Run {
 
 /// A pair through the whole pipeline with [`Fake`], in a work directory of its own under `root`.
 async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Run {
-    let env = environment(root);
+    run_in_mode(root, places, script, exports, None, false).await
+}
+
+async fn run_in_mode(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    replay_fallback: Option<i32>,
+    allow_shared_module_replay: bool,
+) -> Run {
+    run_with_options(
+        root,
+        places,
+        script,
+        exports,
+        replay_fallback,
+        allow_shared_module_replay,
+        false,
+    )
+    .await
+}
+
+async fn run_with_comparator(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    counts: bool,
+) -> Run {
+    run_with_options(root, places, script, exports, None, false, counts).await
+}
+
+async fn run_with_options(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    replay_fallback: Option<i32>,
+    allow_shared_module_replay: bool,
+    counts: bool,
+) -> Run {
+    let mut env = environment(root);
+    env.comparator.as_mut().unwrap().counts = counts;
+    if replay_fallback.is_some() {
+        let kernel = env
+            .kernels
+            .iter_mut()
+            .find(|k| k.name == "module-a")
+            .unwrap();
+        kernel.shared_module_imports = true;
+        kernel.argv[1] = "{modules}".into();
+    }
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: String::new(),
@@ -293,6 +363,7 @@ async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Ru
         places,
         script,
         exports,
+        replay_fallback,
         commands: Mutex::default(),
     };
     let blobs = LocalBlobStore::new(root.join("blobs"));
@@ -312,6 +383,7 @@ async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Ru
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -434,6 +506,91 @@ async fn independent_steps_run_at_once_and_each_waits_for_its_inputs() {
             "{then} started before {first} ended"
         );
     }
+}
+
+#[tokio::test]
+async fn shared_replay_resource_fault_runs_the_same_ordered_modules_again_at_one_step_index() {
+    for places in [1, 8] {
+        for (second, verdict) in [
+            (0, StepVerdict::Ok),
+            (1, StepVerdict::Rejected),
+            (OUT_OF_MEMORY, StepVerdict::Fault),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let run = run_in_mode(root.path(), places, all_exit_0, true, Some(second), true).await;
+            let step = run.step("kernel:module-a");
+            assert_eq!(step.verdict, verdict);
+            assert_eq!(step.outputs["module_replay_mode"], "shared");
+            let evidence = &step.outputs["shared_module_fallback"];
+            assert_eq!(evidence["first"]["out_of_memory_limit_bytes"], 2u64 << 30);
+            assert!(evidence["second"].is_object());
+            assert_eq!(run.step("kernel:module-b").verdict, StepVerdict::Ok);
+            assert_eq!(run.times.1.lock().unwrap()["kernel:module-a"], 1);
+            let commands: Vec<_> = run
+                .commands
+                .iter()
+                .filter(|c| step_of(c) == "kernel:module-a")
+                .collect();
+            assert_eq!(commands.len(), 2);
+            let (first, retry) = (commands[0], commands[1]);
+            assert_eq!(first.argv[1..], ["QedStatement", SUBMISSION]);
+            assert_eq!(retry.argv[0], "/bin/sh");
+            assert_eq!(
+                &retry.argv[4..],
+                [
+                    first.argv[0].as_str(),
+                    "QedStatement",
+                    first.argv[0].as_str(),
+                    SUBMISSION
+                ]
+            );
+            assert_eq!(first.ro, retry.ro);
+            assert_eq!(first.env, retry.env);
+            assert_eq!(first.memory, retry.memory);
+            assert!(retry.timeout < first.timeout);
+            assert_eq!(evidence["fallback_command"], json!(retry.argv));
+            assert_eq!(
+                run.attestation
+                    .steps
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>(),
+                ORDER
+            );
+            assert!(
+                run.attestation
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| i as u32 == s.idx)
+            );
+            assert_eq!(
+                run.attestation.claim.result == RunResult::Pass,
+                verdict == StepVerdict::Ok
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_capable_kernel_uses_per_module_replay_when_the_gate_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_in_mode(root.path(), 8, all_exit_0, true, Some(0), false).await;
+    let step = run.step("kernel:module-a");
+    assert_eq!(step.verdict, StepVerdict::Ok);
+    assert_eq!(step.outputs["module_replay_mode"], "per-module");
+    assert!(!step.outputs.contains_key("shared_module_fallback"));
+    assert_eq!(run.attestation.claim.result, RunResult::Pass);
+    let commands: Vec<_> = run
+        .commands
+        .iter()
+        .filter(|c| step_of(c) == "kernel:module-a")
+        .collect();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].argv[0], "/bin/sh");
+    assert_eq!(commands[0].argv[5], "QedStatement");
+    assert_eq!(commands[0].argv[7], SUBMISSION);
+    assert!(commands[0].rw.is_empty());
 }
 
 #[tokio::test]
@@ -566,11 +723,45 @@ async fn a_step_that_ran_out_of_memory_says_so() {
     );
 }
 
-/// In module replay `check:modules` writes nothing, so the Kubernetes executor copies nothing back.
-/// Counted steps and the comparator ask for the executor's default memory.
+/// Only the two initial, independent pair steps request shared file preparation.
 #[tokio::test]
-async fn the_module_check_writes_nothing_and_only_advisory_kernels_are_sized() {
+async fn pair_preparation_does_not_change_step_mounts() {
     let r = run(8, all_exit_0, true).await;
+    for c in &r.commands {
+        let step = step_of(c);
+        assert_eq!(
+            c.prestage,
+            match step {
+                "export:challenge" | "build:solution" => Some(local::Prestage::PairStart),
+                _ => None,
+            },
+            "{step}",
+        );
+        if step == "export:challenge" {
+            assert!(
+                !c.ro
+                    .iter()
+                    .chain(&c.rw)
+                    .any(|p| p.ends_with("in/solution") || p.ends_with("build/solution"))
+            );
+        }
+        if step == "build:solution" {
+            assert!(
+                !c.ro
+                    .iter()
+                    .chain(&c.rw)
+                    .any(|p| p.ends_with("exports/describe-challenge"))
+            );
+        }
+    }
+}
+
+/// In module replay `check:modules` writes nothing, so the Kubernetes executor copies nothing back.
+/// Only advisory export readers ask for less than the executor's default memory.
+#[tokio::test]
+async fn the_module_check_writes_nothing_and_only_advisory_readers_are_sized() {
+    let root = tempfile::tempdir().unwrap();
+    let r = run_in(root.path(), 8, all_exit_0, true).await;
     let of = |step: &str| {
         r.commands
             .iter()
@@ -582,17 +773,43 @@ async fn the_module_check_writes_nothing_and_only_advisory_kernels_are_sized() {
         "{:?}",
         of("check:modules").rw
     );
-    for step in [
-        "check:modules",
-        "build:solution",
-        "kernel:module-a",
-        "compare:comparator",
-    ] {
+    for step in ["check:modules", "build:solution", "kernel:module-a"] {
         assert_eq!(of(step).memory, None, "{step}");
     }
     assert!(of("kernel:export-c").memory.is_some());
     let cmp = of("compare:comparator");
     assert!(cmp.rw.is_empty() && cmp.scratch.len() == 1, "{cmp:?}");
+    assert!(!r.step("compare:comparator").counts);
+    let argument_path = |flag: &str| {
+        let i = cmp.argv.iter().position(|a| a == flag).unwrap();
+        PathBuf::from(&cmp.argv[i + 1])
+    };
+    let challenge = argument_path("--challenge-from-export");
+    let solution = argument_path("--solution-from-export");
+    let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert_eq!(solution.file_name().unwrap(), "solution-as-target.ndjson");
+    assert_ne!(
+        size(&solution),
+        size(&solution.with_file_name("solution.ndjson")),
+        "the renamed export must exercise the actual comparator input size"
+    );
+    assert_eq!(
+        cmp.memory,
+        Some((512 << 20) + 8 * (size(&challenge) + size(&solution)))
+    );
+
+    // The v4.36 profile's counted comparator must still receive the full
+    // executor limit, even when the exports have identical sizes.
+    let required_root = tempfile::tempdir().unwrap();
+    let required = run_with_comparator(required_root.path(), 8, all_exit_0, true, true).await;
+    assert!(required.step("compare:comparator").counts);
+    assert_eq!(required.attestation.claim.result, RunResult::Pass);
+    let required_cmp = required
+        .commands
+        .iter()
+        .find(|c| step_of(c) == "compare:comparator")
+        .unwrap();
+    assert_eq!(required_cmp.memory, None);
 }
 
 /// The kernels that read an export run at once, each at its place in the profile's order; an
@@ -616,6 +833,7 @@ async fn kernels_run_at_once_in_their_places() {
         places: 8,
         script: all_exit_0,
         exports: true,
+        replay_fallback: None,
         commands: Mutex::default(),
     };
     let blobs = LocalBlobStore::new(root.path().join("blobs"));
@@ -638,6 +856,7 @@ async fn kernels_run_at_once_in_their_places() {
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

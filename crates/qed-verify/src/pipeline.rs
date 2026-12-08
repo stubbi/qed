@@ -31,11 +31,13 @@ use futures::FutureExt;
 use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
-use crate::local::{self, Command, Outcome, Sandbox, Stage};
+use crate::local::{self, Command, Outcome, Prestage, Sandbox, Stage};
 use crate::reuse;
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
+
+mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -56,6 +58,10 @@ pub trait Executor: Send + Sync {
     /// after another, in the order of the record.
     fn steps_at_once(&self) -> usize {
         1
+    }
+    /// The smallest deadline this executor can enforce without extending it.
+    fn minimum_step_timeout(&self) -> Duration {
+        Duration::ZERO
     }
     /// How steps are isolated, for the record.
     fn sandbox(&self) -> String;
@@ -185,6 +191,8 @@ pub struct Context<'a> {
     /// Exports up to this size are kept in the blob store.
     pub keep_exports_up_to: u64,
     pub limits: Limits,
+    /// The trusted caller's opt-in to shared module replay, in addition to binary capability.
+    pub allow_shared_module_replay: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -388,10 +396,27 @@ impl<'a> Recorder<'a> {
         idx: u32,
         name: &str,
         kind: StepKind,
+        cmd: Command,
+        counts: bool,
+        classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+        outputs: BTreeMap<String, Value>,
+    ) -> Ran {
+        self.run_with_fallback(idx, name, kind, cmd, counts, classify, outputs, None)
+            .await
+    }
+
+    /// Run a step with an optional bounded retry of the same kernel's entire module list.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_fallback(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
         mut cmd: Command,
         counts: bool,
         classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
         mut outputs: BTreeMap<String, Value>,
+        fallback_argv: Option<Vec<String>>,
     ) -> Ran {
         cmd.stage = match kind {
             StepKind::Fetch => Stage::Fetch,
@@ -419,7 +444,14 @@ impl<'a> Recorder<'a> {
         let truncated = &live_truncated;
         let header = format!("$ {}\n", command.join(" ")).into_bytes();
         let observer = self.ctx.observer;
-        let run = self.ctx.executor.run(cmd, tx);
+        let fallback = fallback_argv.map(|argv| replay_fallback::Fallback {
+            recorded_argv: argv
+                .iter()
+                .map(|a| a.replace(&self.ctx.work.display().to_string(), "/work"))
+                .collect(),
+            argv,
+        });
+        let run = replay_fallback::run(self.ctx.executor, cmd, fallback, tx);
         let drain = async move {
             let mut capture = LogCapture::default();
             capture.push(&header);
@@ -456,7 +488,12 @@ impl<'a> Recorder<'a> {
             result = &mut capture_run => result,
             () = persist => capture_run.await,
         };
-        let (outcome, verdict, reason) = match outcome {
+        let retried = outcome.retried;
+        let prior_usage = outcome.prior_usage;
+        if let Some(evidence) = outcome.evidence {
+            outputs.insert("shared_module_fallback".into(), evidence);
+        }
+        let (outcome, verdict, reason) = match outcome.outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
                     (
@@ -486,6 +523,10 @@ impl<'a> Recorder<'a> {
                         } else {
                             recent.as_slice()
                         }
+                    } else if retried {
+                        // The captured prefix may be from the unsuccessful first attempt. The
+                        // verdict is the second attempt's; its diagnostics remain in the log.
+                        &[]
                     } else {
                         head.as_slice()
                     };
@@ -494,12 +535,7 @@ impl<'a> Recorder<'a> {
                 (o, v, r)
             }
             Err(e) => (
-                Outcome {
-                    log_incomplete: true,
-                    log_transport_interrupted: true,
-                    kubernetes_timing: crate::telemetry::KubernetesTimingError::timing(&e).cloned(),
-                    ..Outcome::default()
-                },
+                replay_fallback::fault_outcome(prior_usage, retried, &e),
                 StepVerdict::Fault,
                 format!("the step could not be run: {e}"),
             ),
@@ -730,15 +766,20 @@ fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, Stri
         .find(|l| !l.trim().is_empty())
         .map(|l| l.chars().take(200).collect::<String>())
         .unwrap_or_default();
+    let detail = if first.is_empty() {
+        String::new()
+    } else {
+        format!(": {first}")
+    };
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
         (Some(1), _) => (
             StepVerdict::Rejected,
-            format!("the kernel rejected it (exit 1): {first}"),
+            format!("the kernel rejected it (exit 1){detail}"),
         ),
         (Some(c), _) => (
             StepVerdict::Fault,
-            format!("the kernel exited with {c}, which is no verdict: {first}"),
+            format!("the kernel exited with {c}, which is no verdict{detail}"),
         ),
         (None, Some(s)) => (
             StepVerdict::Fault,
@@ -853,6 +894,7 @@ impl<'a> Context<'a> {
             max_file_bytes: 8 << 30,
             stage: Stage::Replay,
             scratch: vec![],
+            prestage: None,
             memory: None,
         }
     }
@@ -1355,6 +1397,7 @@ async fn kernels(
         );
         outputs.insert("own".into(), json!(k.own));
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
+        let mut fallback = None;
         let cmd = match k.input {
             KernelInput::Export => {
                 // There is a turn exactly when the run has an export.
@@ -1443,7 +1486,32 @@ async fn kernels(
                     );
                     continue;
                 }
-                let mut c = ctx.base_cmd(module_commands(&k.argv, modules), Path::new("/tmp"));
+                let shared = k.shared_module_imports && ctx.allow_shared_module_replay;
+                let argv = match module_commands(k, modules, shared) {
+                    Ok(argv) => argv,
+                    Err(e) => {
+                        records.push(
+                            rec.unrun_at(
+                                idx,
+                                &name,
+                                StepKind::Kernel,
+                                k.counts,
+                                StepVerdict::Fault,
+                                &format!("{e:#}"),
+                            )
+                            .await,
+                        );
+                        continue;
+                    }
+                };
+                outputs.insert(
+                    "module_replay_mode".into(),
+                    json!(if shared { "shared" } else { "per-module" }),
+                );
+                if shared && modules.len() > 1 {
+                    fallback = Some(per_module_commands(&k.argv, modules, crate::env::MODULES));
+                }
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 for p in lean_path.split(':') {
                     c.ro.push(PathBuf::from(p));
@@ -1491,14 +1559,14 @@ async fn kernels(
                 c
             }
         };
-        commands.push((idx, name, k.counts, cmd, outputs));
+        commands.push((idx, name, k.counts, cmd, outputs, fallback));
     }
     drop(turn);
     let runs = commands
         .into_iter()
-        .map(|(idx, name, counts, cmd, outputs)| async move {
+        .map(|(idx, name, counts, cmd, outputs, fallback)| async move {
             let ran = rec
-                .run(
+                .run_with_fallback(
                     idx,
                     &name,
                     StepKind::Kernel,
@@ -1506,6 +1574,7 @@ async fn kernels(
                     counts,
                     classify_kernel,
                     outputs,
+                    fallback,
                 )
                 .await;
             rec.announce(&ran.record).await;
@@ -1515,18 +1584,43 @@ async fn kernels(
     records
 }
 
-/// A module kernel's command: one process per module, one after another. Given several modules,
-/// v4.33.1's `leanchecker` and lean4lean replay them in one process at the same time, and every
-/// import after the first is read into memory instead of mapped. Two modules that import Formal
-/// Conjectures took more than 5.8 GiB that way; one took 5.3 GiB (ADR 0021).
-fn module_commands(argv: &[String], modules: &[String]) -> Vec<String> {
+/// The module kernel's command. Shared mode needs both capability (ADR 0026) and trusted
+/// rollout opt-in. Without either, replay one module per process, including with capable binaries.
+fn module_commands(
+    k: &KernelSpec,
+    modules: &[String],
+    allow_shared: bool,
+) -> anyhow::Result<Vec<String>> {
+    k.check_placeholders()?;
+    if !k.shared_module_imports || !allow_shared {
+        let placeholder = if k.shared_module_imports {
+            crate::env::MODULES
+        } else {
+            crate::env::MODULE
+        };
+        return Ok(per_module_commands(&k.argv, modules, placeholder));
+    }
+    Ok(k.argv
+        .iter()
+        .flat_map(|a| {
+            if a == crate::env::MODULES {
+                modules.to_vec()
+            } else {
+                vec![a.clone()]
+            }
+        })
+        .collect())
+}
+
+/// Run the same trusted command once per module. The capable binary also accepts one name.
+fn per_module_commands(argv: &[String], modules: &[String], placeholder: &str) -> Vec<String> {
     kernel_commands(
         modules
             .iter()
             .map(|m| {
                 argv.iter()
                     .map(|a| {
-                        if a == "{module}" {
+                        if a == placeholder {
                             m.clone()
                         } else {
                             a.clone()
@@ -2082,6 +2176,9 @@ fn comparator_command(
     ];
     c.ro.extend([w.join("exports"), dir.clone()]);
     c.scratch.push(tmp);
+    // The advisory comparator reads these exact exports, including a renamed
+    // solution when needed. Counted comparisons keep the executor's full limit.
+    c.memory = comparator_memory_hint(cmp.counts, ch_export, &sol);
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
@@ -2092,7 +2189,12 @@ fn comparator_command(
     Ok(CompareStep::Run(Box::new(c), outputs))
 }
 
-/// The memory a kernel that reads exports is expected to need: 512 MiB and eight times the
+/// Use the measured export-reader estimate only for an advisory comparator.
+fn comparator_memory_hint(counts: bool, challenge: &Path, solution: &Path) -> Option<u64> {
+    (!counts).then(|| export_reader_memory(&[challenge, solution]))
+}
+
+/// The memory a step that reads exports is expected to need: 512 MiB and eight times the
 /// exports' size. Measured natively on a 96 MB Formal Conjectures export, the v4.36 kernels peaked
 /// at 156 to 369 MiB (ADR 0024); this asks for 1.3 GiB there.
 fn export_reader_memory(exports: &[&Path]) -> u64 {
@@ -2389,6 +2491,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
             c.ro.push(sealed_c.clone());
             c.rw.push(ch_described_dir.clone());
+            c.prestage = Some(Prestage::PairStart);
             c.stdout_to = Some(ch_export.clone());
             let ran = r
                 .run(
@@ -2435,6 +2538,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
                 c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
                 c.rw.push(out_dir.clone());
+                c.prestage = Some(Prestage::PairStart);
                 let mut ran = r
                     .run(
                         idx,
@@ -3993,13 +4097,15 @@ async fn compare_config(
                     "theorem_names": x.cfg.theorem_names, "definition_names": x.cfg.definition_names,
                     "permitted_axioms": STANDARD_AXIOMS}))?,
             )?;
+            let ch_export = x.export(w, "challenge");
+            let sol_export = x.export(w, "solution");
             let argv = vec![
                 lc.lake.display().to_string(),
                 "comparator".into(),
                 "--challenge-from-export".into(),
-                x.export(w, "challenge").display().to_string(),
+                ch_export.display().to_string(),
                 "--solution-from-export".into(),
-                x.export(w, "solution").display().to_string(),
+                sol_export.display().to_string(),
                 "--config".into(),
                 config.display().to_string(),
                 "--inadvisably-no-sandbox".into(),
@@ -4019,6 +4125,7 @@ async fn compare_config(
             c.ro.extend([w.join("exports"), dir.clone()]);
             // Nothing reads the comparator's temporary files afterwards.
             c.scratch.push(tmp);
+            c.memory = comparator_memory_hint(lc.counts, &ch_export, &sol_export);
             let mut outputs = BTreeMap::new();
             outputs.insert("from".into(), json!(lc.from));
             outputs.insert("note".into(), json!(lc.note));
@@ -4189,33 +4296,120 @@ mod tests {
         assert!(export_reads().await._permit.is_some());
     }
 
-    /// Every module is replayed in a process of its own, and the step fails with the first module
-    /// that does not pass.
+    /// Every module goes to one process, in the run's order, and the step takes that process's exit
+    /// code: it fails when any module does not pass.
     #[test]
-    fn a_module_kernel_replays_each_module_in_its_own_process() {
-        let kernel = [
-            "/bin/sh".to_string(),
-            "-c".into(),
-            "test \"$#\" = 1 && test \"$1\" != Bad".into(),
-            "kernel".into(),
-            "{module}".into(),
-        ];
+    fn a_module_kernel_replays_every_module_in_one_process() {
+        let kernel = |argv: &[&str], shared_module_imports| KernelSpec {
+            name: "test-module-kernel".into(),
+            input: KernelInput::Module,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            shared_module_imports,
+            from: "test".into(),
+            version: "0".into(),
+            counts: true,
+            note: String::new(),
+            toolchain_dir: None,
+            standard_axioms_only: false,
+            family: None,
+            own: false,
+        };
+        let k = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
+             for m do test \"$m\" != Bad || exit 1; done",
+                "kernel",
+                "--flag",
+                "{modules}",
+            ],
+            true,
+        );
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            module_commands(&kernel, &modules(&["One"])),
-            [&kernel[..4], &["One".to_string()]].concat()
+            module_commands(&k, &modules(&["One", "QedSubmission"]), true).unwrap(),
+            [&k.argv[..5], &modules(&["One", "QedSubmission"])].concat()
         );
         for (run, expected) in [
             (vec!["One"], 0),
             (vec!["One", "Two", "QedSubmission"], 0),
             (vec!["One", "Bad", "QedSubmission"], 1),
         ] {
-            let argv = module_commands(&kernel, &modules(&run));
+            let argv = module_commands(&k, &modules(&run), true).unwrap();
             let status = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
+                .env("EXPECT", run.join(" "))
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(expected), "{run:?}");
+        }
+        // A legacy binary receives one argument per invocation and the shell loop stops on a
+        // failing module. Both descriptor forms work without depending on image rollout order.
+        let legacy = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
+                "kernel",
+                "{module}",
+            ],
+            false,
+        );
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
+        ] {
+            let argv = module_commands(&legacy, &modules(&run), true).unwrap();
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
+        }
+        // The capable binary accepts one module at a time while the rollout gate is off.
+        let capable = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
+                "kernel",
+                "{modules}",
+            ],
+            true,
+        );
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
+        ] {
+            let argv = module_commands(&capable, &modules(&run), false).unwrap();
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
+        }
+        // A command cannot use a placeholder inconsistent with its declared capability.
+        for argv in [
+            &["/bin/kernel", "{module}"][..],
+            &["/bin/kernel", "{modules}", "{module}"],
+            &["/bin/kernel"],
+            &["/bin/kernel", "{modules}", "{modules}"],
+        ] {
+            let e = module_commands(&kernel(argv, true), &modules(&["One"]), true).unwrap_err();
+            assert!(e.to_string().contains("{modules}"), "{argv:?}: {e}");
         }
     }
 
@@ -4370,6 +4564,7 @@ mod tests {
             name: "nanoda".into(),
             input: KernelInput::Export,
             argv: vec!["nanoda_bin".into(), "{config}".into()],
+            shared_module_imports: false,
             from: "leanprover/lean4:v4.36.0".into(),
             version: "0.4.17".into(),
             counts: true,

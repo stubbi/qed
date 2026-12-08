@@ -98,11 +98,12 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    waits cannot form a cycle. The two exports write their declaration descriptions to separate
    directories (`exports/describe-challenge`, `exports/describe-solution`) so that they can run at
    once.
-7. **Advisory export kernels request what was measured for them.** They request 512 MiB plus eight
-   times the exports' size: 1.3 GiB for the 96 MB export above, 3.5 times the largest peak measured
-   natively for the v4.36 kernels on that one export. Every other step requests `QED_STEP_MEMORY`, as
-   before, until it is measured in the cluster: the steps that load compiled modules, the counted
-   export kernels, the comparator (not measured at all) and `check:modules` (measured on the corpus's
+7. **Advisory export readers request what was measured for them.** They request 512 MiB plus
+   eight times the exports' size: 1.3 GiB for the 96 MB export above, 3.5 times the largest peak
+   measured natively for the v4.36 kernels on that one export. The advisory comparator uses the
+   same estimate for the sum of the two exports it actually receives, including a renamed solution
+   for a pair when needed. Every counted comparator keeps `QED_STEP_MEMORY`, as do the steps that
+   load compiled modules, the counted export kernels and `check:modules` (measured on the corpus's
    good pair only). A request is at least `QED_STEP_MEMORY_MIN` (1 GiB) and at most
    `QED_STEP_MEMORY`; setting `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY` restores equal requests
    without a release. A container the kernel ends for its memory is recorded as out of memory, with
@@ -110,6 +111,31 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    more with it: its log says so, and the step records the smaller limit
    (`earlier_attempt_out_of_memory_bytes`). Pod memory requests and run budgets are rounded up
    to whole MiB, so admission, the run's memory permits and the recorded limits use the same units.
+
+   On 8 Dec 2026, hosted profile run [47989372369](https://github.com/stubbi/qed/actions/runs/47989372369)
+   ran the comparator in gVisor under Docker with 2 CPU, 10 GiB and swap disabled, using two
+   exports of 57,372,407 bytes each. It finished in 9.798 s with 335,656 KiB process peak RSS
+   (0.320 GiB) and a cgroup peak of 367,632,384 bytes (0.342 GiB). The estimate for those two
+   files is 1,454,829,424 bytes, rounded to 1,388 MiB for the pod and its run reservation.
+   The pinned verifier was
+   `sha256:d27fb97538f2b9a189795a59e0dd9a4e1833951e2b056e447554a1dbc5e4ff00`; the library
+   was `sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6`.
+   This was one hosted sample, not a production memory measurement.
+
+   In an isolated warm production run started at 04:56:57 UTC that day, the advisory
+   comparator waited 11,996 ms for its 10 GiB memory request. The whole run took 276.691 s
+   from execution start to finish. The verifier was
+   `sha256:c7bdccd3cfb4c2b71337a4222edad14485fce570497007865a4380f3c94835be`, the worker
+   `sha256:02424588a3729f153cb6ab9a8be88dd9de1a7f89f2e6d87331bcfa9384ad9688`, and the same
+   library was mounted. The production timing record has no trusted peak-memory sample.
+
+   Qualify the advisory comparator hint before claiming a latency gain: repeat the same ordinary
+   pairs and project comparisons at the actual Kubernetes step limits and concurrency, before and
+   after, with the same pinned inputs and toolchains. Compare the memory reservation and wait,
+   comparator time, whole run time, verdicts and out-of-memory retries. Measure peak cgroup memory
+   on the actual step pods. Any increase in faults or a change in counted verdicts fails
+   qualification; setting the minimum equal to the full step limit restores the old reservation.
+
 8. **Two copies fewer.** `check:modules` mounts its root directory writable only where a counted
    kernel is fresh; in module replay nothing comes back, so no copy-back Job runs. The comparator's
    temporary directory is an empty directory of its own pod (`Command::scratch`), which nobody reads

@@ -175,6 +175,7 @@ fi"#
                 root.join("tools").join(name).display().to_string(),
                 "{module}".into(),
             ],
+            shared_module_imports: false,
             from: "fake".into(),
             version: "1".into(),
             counts: true,
@@ -270,6 +271,7 @@ fi"#
             operated_by: "qed".into(),
             keep_exports_up_to: 0,
             limits: Default::default(),
+            allow_shared_module_replay: false,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

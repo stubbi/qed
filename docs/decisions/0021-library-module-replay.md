@@ -2,7 +2,10 @@
 
 Status: accepted, 7 Dec 2026. Amends ADR 0008 (decision 1, the profile a library is bound to),
 ADR 0019 and ADR 0005 (what the environment replay covers). Follows ADR 0005, decision 6. ADR 0022
-amends decision 1: the two programs find their modules without listing the search path.
+amends decision 1: the two programs find their modules without listing the search path. ADR 0026
+amends it again: a capable counted kernel can replay all of a run's modules in one process with
+shared imports, each module against the environment of its own imports. This requires a trusted
+rollout opt-in; the default and the older descriptors keep the process-per-module command.
 
 ## Context
 
