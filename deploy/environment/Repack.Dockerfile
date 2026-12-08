@@ -27,6 +27,5 @@ WORKDIR /opt/env/v4.33.1-fc-9097e2f9/workspace
 RUN --network=none \
     --mount=from=source,source=/opt/env/v4.33.1-fc-9097e2f9,target=/source \
     --mount=from=old-verifier,source=/opt/lean/v4.33.1,target=/source-toolchain \
-    --mount=from=candidate,source=/opt/env/v4.33.1-fc-9097e2f9,target=/opt/env/v4.33.1-fc-9097e2f9 \
-    /bin/bash /recipe/repack.sh verify /source /opt/env/v4.33.1-fc-9097e2f9 /source-toolchain /opt/lean/v4.33.1 /recipe/pins.tsv /recipe/merge-libraries.sh \
-    && HOME=/tmp PATH=/opt/lean/v4.33.1/bin:$PATH LEAN_SYSROOT=/opt/lean/v4.33.1 MATHLIB_NO_CACHE_ON_UPDATE=1 lake --no-cache --no-build build
+    --mount=from=candidate,source=/opt/env/v4.33.1-fc-9097e2f9,target=/opt/env/v4.33.1-fc-9097e2f9,readonly \
+    /bin/bash /recipe/repack.sh qualify /source /opt/env/v4.33.1-fc-9097e2f9 /source-toolchain /opt/lean/v4.33.1 /recipe/pins.tsv /recipe/merge-libraries.sh

@@ -5,7 +5,7 @@ export LC_ALL=C
 fail() { echo "repack: $*" >&2; exit 1; }
 [[ $# == 7 ]] || fail 'expected action, source, candidate, previous toolchain, toolchain, pins and merge script'
 action=$1; source=$2; candidate=$3; old_toolchain=$4; toolchain=$5; pins=$6; merge=$7
-[[ "$action" == pack || "$action" == verify ]] || fail 'unknown action'
+[[ "$action" == pack || "$action" == verify || "$action" == qualify ]] || fail 'unknown action'
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 paths=()
@@ -57,6 +57,7 @@ compare_tree() {
     new=$(tree_digest "$target_tree" "$@")
     [[ "$old" == "$new" ]] || fail "tree changed: $source_tree ($old) versus $target_tree ($new)"
     printf 'Identical tree SHA-256: %s (%s)\n' "$new" "$target_tree"
+    verified_digest=$new
 }
 # The only top-level additions are lib/lean; library.json changes only its path.
 # Shell globs include hidden entries so any extra name is rejected.
@@ -71,6 +72,7 @@ done
 [[ -f "$source/library.json" && ! -L "$source/library.json" && -f "$candidate/library.json" && ! -L "$candidate/library.json" ]] || fail 'manifest is not a plain file'
 cmp -s "$candidate/library.json" "$work/new.json" || fail 'unexpected new manifest'
 compare_tree "$source/workspace" "$candidate/workspace"
+workspace_digest=$verified_digest
 # The compiler is an independently unpacked release tarball; its bytes, names,
 # links and modes must match, but the extraction time of its root may differ.
 compare_tree "$old_toolchain" "$toolchain" --mtime=@0
@@ -100,3 +102,47 @@ sort -z "$work/expected" > "$work/expected.sorted"
 cmp -s "$work/expected.sorted" "$work/actual.sorted" || fail 'merged file set differs'
 printf 'Merged name set SHA-256: '
 sha256sum < "$work/actual.sorted"
+
+[[ "$action" == qualify ]] || exit 0
+# Use the same absolute package paths as the worker's project build. The
+# published image is mounted read-only, so only the scratch project can build.
+workspace="$candidate/workspace"
+[[ ! -w "$workspace" ]] || fail 'candidate workspace is writable'
+project="$work/project"
+mkdir -p "$project/.lake/packages" "$work/home"
+cp "$workspace/lean-toolchain" "$workspace/lake-manifest.json" "$workspace/lakefile.toml" "$project/"
+# Keep the package name, dependency declarations and manifest in agreement.
+# Select only the new library target; the original FC sources are not copied.
+printf '\n[[lean_lib]]\nname = "QedLinkedSmoke"\n' >> "$project/lakefile.toml"
+cat > "$project/QedLinkedSmoke.lean" <<'LEAN'
+import Mathlib.Algebra.Ring.Basic
+
+universe u
+example (R : Type u) [Ring R] (x : R) : x + 0 = x := add_zero x
+LEAN
+while read -r name rev; do
+    pkg="$workspace/.lake/packages/$name"
+    [[ -d "$pkg" && ! -w "$pkg" ]] || fail "missing or writable dependency: $name"
+    ln -s "$pkg" "$project/.lake/packages/$name"
+done < "$pins"
+# Lake inspects Git worktrees owned by the library image's build user.
+printf '[safe]\n\tdirectory = *\n' > "$work/gitconfig"
+export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_TERMINAL_PROMPT=0
+export HOME="$work/home" PATH="$toolchain/bin:$PATH" LEAN_SYSROOT="$toolchain"
+export MATHLIB_NO_CACHE_ON_UPDATE=1
+(cd "$workspace" && lake --no-cache --no-build build) || fail 'source workspace no-build failed'
+export LEAN_PATH="$candidate/lib/lean:$toolchain/lib/lean"
+(
+    cd "$project"
+    lake --no-cache env true || fail 'linked project dependency resolution failed'
+    lake --no-cache build QedLinkedSmoke || fail 'linked project build failed'
+    test -f .lake/build/lib/lean/QedLinkedSmoke.olean || fail 'linked project produced no module'
+    lake --no-cache --no-build build QedLinkedSmoke || fail 'linked project no-build failed'
+    cmp lean-toolchain "$workspace/lean-toolchain"
+    cmp lake-manifest.json "$workspace/lake-manifest.json"
+    while read -r name rev; do
+        [[ -L ".lake/packages/$name" && "$(readlink ".lake/packages/$name")" == "$workspace/.lake/packages/$name" ]] || fail "dependency link changed: $name"
+    done < "$pins"
+)
+[[ "$(tree_digest "$workspace")" == "$workspace_digest" ]] || fail 'workspace changed during qualification'
+printf 'Linked project built, repeat no-build passed, unchanged workspace SHA-256: %s\n' "$workspace_digest"

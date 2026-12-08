@@ -32,6 +32,11 @@ class RepackTests(unittest.TestCase):
             (p / "X.olean").write_bytes(name.encode())
             (p / "X.olean.private").write_bytes(b"private")
         pins = dict(line.split("\t") for line in (RECIPE / "pins.tsv").read_text().splitlines())
+        workspace = self.source / "workspace"
+        (workspace / "lean-toolchain").write_text("leanprover/lean4:v4.33.1\n")
+        (workspace / "lake-manifest.json").write_text(json.dumps({"packages": pins}))
+        (workspace / "lakefile.toml").write_text('name = "formal_conjectures"\n[[require]]\nname = "mathlib"\n')
+        (workspace / ".lake/packages/Cli").mkdir()
         manifest = dict(schema="qed.library/v1", id=RECIPE.name, toolchain="leanprover/lean4:v4.33.1",
                         lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
                         packages=dict(formal_conjectures="9097e2f90e66d2f6244209cb1c07f7120d17ec53", **pins),
@@ -43,6 +48,39 @@ class RepackTests(unittest.TestCase):
         lean = self.compiler / "bin/lean"
         lean.write_text("#!/bin/sh\necho 819816b2e0a3bf405af45ae5c7af2491d8f5bee6\n")
         lean.chmod(0o755)
+        lake = self.compiler / "bin/lake"
+        lake.write_text(r'''#!/bin/bash
+set -eu
+printf '%s\n' "$*" >> "$TEST_LAKE_LOG"
+if [[ "$PWD" == "$TEST_LAKE_CANDIDATE/workspace" ]]; then
+    [[ "$*" == '--no-cache --no-build build' ]] || exit 1
+    exit 0
+fi
+cmp lake-manifest.json "$TEST_LAKE_CANDIDATE/workspace/lake-manifest.json"
+cmp lean-toolchain "$TEST_LAKE_CANDIDATE/workspace/lean-toolchain"
+cat "$TEST_LAKE_CANDIDATE/workspace/lakefile.toml" > expected-lakefile
+printf '\n[[lean_lib]]\nname = "QedLinkedSmoke"\n' >> expected-lakefile
+cmp lakefile.toml expected-lakefile
+grep -Fxq 'import Mathlib.Algebra.Ring.Basic' QedLinkedSmoke.lean
+[[ "$LEAN_PATH" == "$TEST_LAKE_CANDIDATE/lib/lean:$LEAN_SYSROOT/lib/lean" ]] || exit 1
+while read -r name rev; do
+    [[ -L ".lake/packages/$name" && "$(readlink ".lake/packages/$name")" == "$TEST_LAKE_CANDIDATE/workspace/.lake/packages/$name" ]] || exit 1
+done < "$TEST_LAKE_PINS"
+case "$*" in
+    '--no-cache env true') ;;
+    '--no-cache build QedLinkedSmoke')
+        [[ "$TEST_LAKE_FAILURE" != build ]] || exit 1
+        mkdir -p .lake/build/lib/lean
+        touch .lake/build/lib/lean/QedLinkedSmoke.olean ;;
+    '--no-cache --no-build build QedLinkedSmoke')
+        [[ "$TEST_LAKE_FAILURE" != repeat && -f .lake/build/lib/lean/QedLinkedSmoke.olean ]] || exit 1
+        if [[ "$TEST_LAKE_FAILURE" == mutate ]]; then
+            printf 'changed' > "$TEST_LAKE_CANDIDATE/workspace/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/X.olean"
+        fi ;;
+    *) exit 1 ;;
+esac
+''')
+        lake.chmod(0o755)
         shutil.copytree(self.compiler, self.previous_compiler)
         shutil.copytree(self.source, self.candidate)
         self.env = dict(os.environ)
@@ -63,6 +101,54 @@ class RepackTests(unittest.TestCase):
     def verify(self, succeeds):
         result = self.run_repack("verify")
         self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+
+    def prepare_qualification(self, readonly=True):
+        self.pack()
+        self.log = self.root / "lake-calls"
+        self.env.update(TEST_LAKE_CANDIDATE=str(self.candidate), TEST_LAKE_LOG=str(self.log),
+                        TEST_LAKE_PINS=str(RECIPE / "pins.tsv"), TEST_LAKE_FAILURE="none")
+        if readonly:
+            for root in (self.source, self.candidate):
+                workspace = root / "workspace"
+                for directory in [workspace, *(workspace / ".lake/packages").iterdir()]:
+                    directory.chmod(0o555)
+                    self.addCleanup(directory.chmod, 0o755)
+
+    def test_qualification_builds_a_linked_project_and_repeats_no_build(self):
+        self.prepare_qualification()
+        result = self.run_repack("qualify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["--no-cache --no-build build",
+                         "--no-cache env true", "--no-cache build QedLinkedSmoke",
+                         "--no-cache --no-build build QedLinkedSmoke"])
+
+    def test_qualification_rejects_writable_packages(self):
+        self.prepare_qualification(readonly=False)
+        result = self.run_repack("qualify")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("writable", result.stderr)
+
+    def test_qualification_rejects_a_writable_dependency_root(self):
+        self.prepare_qualification()
+        for root in (self.source, self.candidate):
+            (root / "workspace/.lake/packages/mathlib").chmod(0o755)
+        result = self.run_repack("qualify")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("writable dependency: mathlib", result.stderr)
+
+    def test_qualification_rejects_build_or_no_build_failure(self):
+        self.prepare_qualification()
+        for failure in ("build", "repeat"):
+            self.env["TEST_LAKE_FAILURE"] = failure
+            result = self.run_repack("qualify")
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+
+    def test_qualification_detects_dependency_changes_after_smoke(self):
+        self.prepare_qualification()
+        self.env["TEST_LAKE_FAILURE"] = "mutate"
+        result = self.run_repack("qualify")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("workspace changed during qualification", result.stderr)
 
     def test_preserves_manifest_pins_and_workspace_bytes(self):
         self.pack()
@@ -133,7 +219,9 @@ class RepackPublicationTests(unittest.TestCase):
         self.assertIn("cosign verify-attestation --type spdxjson", builder)
         self.assertIn("--target qualify", builder)
         self.assertIn("RUN --network=none", docker)
-        self.assertIn("lake --no-cache --no-build build", docker)
+        self.assertIn("/recipe/repack.sh qualify", docker)
+        self.assertIn("target=/opt/env/v4.33.1-fc-9097e2f9,readonly", docker)
+        self.assertIn("lake --no-cache --no-build build", REPACK.read_text())
         self.assertIn("scripts/sign-library-image.sh", workflow)
         self.assertIn("default: false", workflow)
 
