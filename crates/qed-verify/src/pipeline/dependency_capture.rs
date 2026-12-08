@@ -25,7 +25,7 @@ use crate::{
     spec::{PairSpec, SUBMISSION, module_path},
 };
 
-pub const BASE_CAPTURE_STEP: &str = "capture:dependency-base";
+pub const BASE_CAPTURE_STEP: &str = qed_core::attestation::DEPENDENCY_BASE_CAPTURE_STEP;
 const BUNDLE_SCHEMA: &str = "qed.ordinary-pair-dependency-bundle/v1";
 const REPORT_SCHEMA: &str = "qed.ordinary-pair-dependency-capture/v1";
 const SANDBOX: &str = "job:gvisor-qed";
@@ -310,6 +310,8 @@ impl BaseReport {
                     && observation.schema == schema
                     && observation.roots == *raw_roots
                     && observation.lean_githash == import_observation::LEAN_PIN
+                    && observation.ordinary_names_disjoint
+                    && observation.ordinary_selected_constants_match
                     && (if mode == Mode::Fresh {
                         target == ROOT_MODULE
                     } else {

@@ -415,3 +415,65 @@ async fn research_dependency_trial_records_only_owner_scoped_sealed_evidence() -
     web.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn private_base_capture_requires_independent_owner_intent() -> anyhow::Result<()> {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return Ok(());
+    };
+    let f = private_trial_fixture(&pool).await?;
+    let mut a = f.attestation.clone();
+    a.research_dependency = None;
+    let mut step = a.steps[0].clone();
+    step.idx = a.steps.len() as u32;
+    step.name = crate::attestation::DEPENDENCY_BASE_CAPTURE_STEP.into();
+    step.kind = crate::run::StepKind::Analyze;
+    step.sandbox = "trusted".into();
+    step.command = vec!["qed-verify".into(), "capture-dependency-base".into()];
+    step.counts = true;
+    step.verdict = crate::run::StepVerdict::Ok;
+    step.exit_code = Some(0);
+    step.outputs = std::collections::BTreeMap::from([
+        ("bundle_sha256".into(), serde_json::json!("a".repeat(64))),
+        (
+            "check_report_sha256".into(),
+            serde_json::json!("b".repeat(64)),
+        ),
+    ]);
+    a.steps.push(step);
+    let a = a.seal()?;
+    assert!(RecordIntent::Ordinary.check_attestation(&a).is_err());
+    for owner in [f.other_owner, f.owner] {
+        let mut tx = worker_tx(&pool).await;
+        assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker").await?);
+        let result = record_with_intent(
+            &mut tx,
+            f.run,
+            Some(CandidateInput::initial(f.candidate)),
+            None,
+            &a,
+            &[],
+            &[],
+            RecordIntent::PrivateBaseCapture {
+                owner_id: owner,
+                job_id: f.job,
+            },
+        )
+        .await;
+        if owner == f.other_owner {
+            assert!(result.is_err());
+            tx.rollback().await?;
+            assert_no_trial_rows(&pool).await?;
+        } else {
+            let recorded = result?;
+            tx.commit().await?;
+            let (visibility, owner): (String, Option<Uuid>) =
+                sqlx::query_as("select visibility,owner_id from verifications where id=$1")
+                    .bind(recorded.verification_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!((visibility, owner), ("private".into(), Some(f.owner)));
+        }
+    }
+    Ok(())
+}

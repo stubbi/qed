@@ -244,6 +244,9 @@ pub struct RunInfo {
     pub limits: BTreeMap<String, u64>,
 }
 
+/// Counted evidence-capture step of an operator-selected private full-fresh base.
+pub const DEPENDENCY_BASE_CAPTURE_STEP: &str = "capture:dependency-base";
+
 /// Identity of the separately qualified private dependency evidence. The marker itself is not a
 /// coverage or admission decision. A trusted recording intent must independently match it.
 pub const RESEARCH_DEPENDENCY_SCHEMA: &str = "qed.research-dependency/v1";

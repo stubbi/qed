@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-pub const SCHEMA: &str = "qed.module-import-observation/v1";
-pub const LEAN4LEAN_SCHEMA: &str = "qed.lean4lean-module-import-observation/v1";
+pub const SCHEMA: &str = "qed.module-import-observation/v2";
+pub const LEAN4LEAN_SCHEMA: &str = "qed.lean4lean-module-import-observation/v2";
 pub const LEAN4LEAN_PIN: &str = "61ff34ddcc852e9cec61a73f3e688b6b2011b78e";
 pub const LEAN_PIN: &str = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6";
 const MAX_REPORT: u64 = 16 << 20;
@@ -124,6 +124,8 @@ pub struct Observation {
     pub modules: Vec<EffectiveModule>,
     pub finalized_regions: Vec<Region>,
     pub ambiguous_loaded_data_choices: bool,
+    pub ordinary_names_disjoint: bool,
+    pub ordinary_selected_constants_match: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,7 +352,9 @@ pub fn bind_with(
                 }
             && !report.load_ir_sig
             && report.finalized_is_module == (mode == Mode::Module && !l4_module)
-            && report.trust_level == 0,
+            && report.trust_level == 0
+            && report.ordinary_names_disjoint
+            && report.ordinary_selected_constants_match,
         "import observation profile differs from the qualified mode"
     );
     ensure!(
@@ -647,7 +651,8 @@ mod tests {
             "target_loaded_oleans":[r(1,"Base.olean",4)],"target_replay_part_index":0,
             "target_run_declared_names":["Base.theorem"],
             "modules":[row("Init",r(0,"Init.olean",4),json!(null))],
-            "finalized_regions":[r(0,"Init.olean",4)],"ambiguous_loaded_data_choices":false
+            "finalized_regions":[r(0,"Init.olean",4)],"ambiguous_loaded_data_choices":false,
+            "ordinary_names_disjoint":true,"ordinary_selected_constants_match":true
         });
         (
             serde_json::from_value(report).unwrap(),
@@ -767,6 +772,9 @@ mod tests {
         let mut unreachable = r.clone();
         unreachable.direct_imports.clear();
         assert!(bind(unreachable, &roots, Mode::Module, "Base").is_err());
+        let mut unbound = r.clone();
+        unbound.ordinary_selected_constants_match = false;
+        assert!(bind(unbound, &roots, Mode::Module, "Base").is_err());
         let mut flags = r.clone();
         flags.modules[0].is_exported = true;
         assert!(bind(flags, &roots, Mode::Module, "Base").is_err());

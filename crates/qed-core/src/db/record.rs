@@ -165,6 +165,10 @@ async fn insert_declarations(
 #[derive(Debug, Clone, Copy)]
 pub enum RecordIntent<'a> {
     Ordinary,
+    PrivateBaseCapture {
+        owner_id: Uuid,
+        job_id: Uuid,
+    },
     PrivateDependencyTrial {
         owner_id: Uuid,
         job_id: Uuid,
@@ -176,17 +180,59 @@ impl RecordIntent<'_> {
     /// A missing or unexpected marker is an infrastructure fault, never a mathematical verdict.
     /// The worker checks this before storing the attestation; the DB writer checks it again.
     pub fn check_attestation(self, a: &Attestation) -> anyhow::Result<()> {
+        let mut captures = a
+            .steps
+            .iter()
+            .filter(|s| s.name == crate::attestation::DEPENDENCY_BASE_CAPTURE_STEP);
+        let capture = captures.next();
+        anyhow::ensure!(
+            captures.next().is_none(),
+            "dependency base capture step is repeated"
+        );
         match self {
             Self::Ordinary => anyhow::ensure!(
-                a.research_dependency.is_none(),
-                "ordinary recording cannot contain research dependency evidence"
+                a.research_dependency.is_none() && capture.is_none(),
+                "ordinary recording cannot contain selected dependency evidence"
             ),
+            Self::PrivateBaseCapture { .. } => {
+                let step = capture
+                    .ok_or_else(|| anyhow::anyhow!("the selected base run has no capture step"))?;
+                anyhow::ensure!(
+                    a.research_dependency.is_none()
+                        && a.schema == SCHEMA
+                        && matches!(a.subject, Subject::Pair(_))
+                        && a.run.runner == "qed"
+                        && a.run.operated_by == "qed"
+                        && RunResult::of_steps(&a.steps) == a.claim.result
+                        && step.kind == crate::run::StepKind::Analyze
+                        && step.counts
+                        && step.sandbox == "trusted"
+                        && step.command == ["qed-verify", "capture-dependency-base"],
+                    "the selected private base run does not have its exact capture identity"
+                );
+                if a.claim.result == RunResult::Pass {
+                    anyhow::ensure!(
+                        step.verdict == crate::run::StepVerdict::Ok
+                            && step.exit_code == Some(0)
+                            && ["bundle_sha256", "check_report_sha256"]
+                                .iter()
+                                .all(|key| step
+                                    .outputs
+                                    .get(*key)
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(crate::module::is_sha256)),
+                        "the selected private base pass has no completed report"
+                    );
+                }
+            }
             Self::PrivateDependencyTrial { expected, .. } => {
                 let expected = expected.ok_or_else(|| {
                     anyhow::anyhow!("the selected dependency trial has no qualified report")
                 })?;
                 anyhow::ensure!(
-                    expected.valid() && a.research_dependency.as_ref() == Some(expected),
+                    expected.valid()
+                        && a.research_dependency.as_ref() == Some(expected)
+                        && capture.is_none(),
                     "the selected dependency trial does not have its exact evidence marker"
                 );
                 anyhow::ensure!(
@@ -205,7 +251,7 @@ impl RecordIntent<'_> {
 
 /// Match the existing private batch association before writing any evidence. The candidate row
 /// is already locked by `lock_candidate_input` and the worker already holds its job lease fence.
-async fn trial_owner(
+async fn private_dependency_owner(
     tx: &mut Transaction<'_, Postgres>,
     intent: RecordIntent<'_>,
     a: &Attestation,
@@ -214,11 +260,12 @@ async fn trial_owner(
     project_id: Option<Uuid>,
     current: bool,
 ) -> anyhow::Result<Option<Uuid>> {
-    let RecordIntent::PrivateDependencyTrial {
-        owner_id, job_id, ..
-    } = intent
-    else {
-        return Ok(None);
+    let (owner_id, job_id) = match intent {
+        RecordIntent::Ordinary => return Ok(None),
+        RecordIntent::PrivateBaseCapture { owner_id, job_id }
+        | RecordIntent::PrivateDependencyTrial {
+            owner_id, job_id, ..
+        } => (owner_id, job_id),
     };
     let (Some(candidate_id), Subject::Pair(pair)) = (candidate_id, &a.subject) else {
         anyhow::bail!("the selected dependency trial needs a private batch pair")
@@ -319,7 +366,7 @@ pub async fn record_with_intent(
     };
     let update_projection = current && !elsewhere;
     let candidate_id = candidate_input.map(|input| input.id);
-    let trial_owner = trial_owner(
+    let trial_owner = private_dependency_owner(
         tx,
         intent,
         a,

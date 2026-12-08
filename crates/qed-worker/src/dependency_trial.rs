@@ -310,6 +310,7 @@ impl Executor for GuardedExecutor<'_> {
         mut cmd: Command,
         log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
+        ensure!(!cmd.network, "private dependency commands are offline");
         let mut root_seen = false;
         cmd.ro.retain(|p| {
             if p == self.bundle.root() {

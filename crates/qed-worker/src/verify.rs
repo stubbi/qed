@@ -318,8 +318,7 @@ async fn run_created(
         job.id,
         run_id,
     )
-    .await
-    .is_some();
+    .await;
     let selected_trial = crate::dependency_base_capture::select_trial(
         &app.config,
         &app.pool,
@@ -344,7 +343,7 @@ async fn run_created(
         }
         None => None,
     };
-    let private_policy = base_capture || admitted_trial.is_some();
+    let private_policy = base_capture.is_some() || admitted_trial.is_some();
     let fast_terminal = !private_policy && app.config.allows_fast_terminal_poll_canary(env, spec);
     let seed = if !private_policy && app.config.allows_early_reader_seed_canary(env, spec) {
         match spec {
@@ -419,7 +418,7 @@ async fn run_created(
         Spec::Pair(p) => {
             if let Some(admitted) = &admitted_trial {
                 pipeline::run_pair_verified_dependencies(&ctx, p, &admitted.policy()).await
-            } else if base_capture {
+            } else if base_capture.is_some() {
                 pipeline::run_pair_capture_dependency_base(&ctx, p).await
             } else {
                 pipeline::run_pair(&ctx, p).await
@@ -447,7 +446,13 @@ async fn run_created(
                 expected: out.dependency_record.as_ref(),
             }
         }
-        None => record::RecordIntent::Ordinary,
+        None => match base_capture {
+            Some(owner_id) => record::RecordIntent::PrivateBaseCapture {
+                owner_id,
+                job_id: job.id,
+            },
+            None => record::RecordIntent::Ordinary,
+        },
     };
     record_intent.check_attestation(att)?;
     let bytes = att.canonical_bytes()?;
@@ -488,7 +493,11 @@ async fn run_created(
         attestation = %att.attestation_sha256, "recorded");
     // Only now, with the verdict recorded and the job done, the compiled modules a later run may
     // reuse: storing them can neither delay the verdict nor cost the job its lease.
-    let n = record_reusable(app, &work, recorded.verification_id, att).await;
+    let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {
+        0
+    } else {
+        record_reusable(app, &work, recorded.verification_id, att).await
+    };
     if n > 0 {
         let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
             Some(_) => "private",

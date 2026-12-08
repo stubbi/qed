@@ -56,7 +56,9 @@ impl<'a> View<'a> {
                     }
                 && r.finalized_is_module == (mode == Mode::Module && !independent_module)
                 && r.trust_level == 0
-                && !r.load_ir_sig,
+                && !r.load_ir_sig
+                && r.ordinary_names_disjoint
+                && r.ordinary_selected_constants_match,
             "import coverage observer or mode differs",
         )?;
         require(
@@ -346,6 +348,21 @@ fn same_ordinary_target(imported: &View<'_>, m: &EffectiveModule, target: &View<
 }
 
 fn covers_module(base: &View<'_>, trial: &View<'_>, fresh: Option<&View<'_>>) -> Result<()> {
+    // The pilot does not infer a new selected toolchain constant table from a subset.
+    // Its entire measured toolchain roster, in order, remains exactly the full-fresh base.
+    let roster = |view: &View<'_>| -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for m in &view.report.modules {
+            if view.module_role(m)? == RootRole::Toolchain {
+                names.push(m.module.clone());
+            }
+        }
+        Ok(names)
+    };
+    require(
+        roster(base)? == roster(trial)?,
+        "the exact toolchain closure differs",
+    )?;
     let target = trial.target_part()?;
     let base_target = base
         .modules
@@ -582,6 +599,8 @@ mod tests {
                     .map(|(_, names)| names.iter().map(|n| (*n).into()).collect()),
                 modules,
                 finalized_regions,
+                ordinary_names_disjoint: true,
+                ordinary_selected_constants_match: true,
                 ambiguous_loaded_data_choices: true,
             },
             parts,
@@ -700,6 +719,43 @@ mod tests {
             ir.sha256 = "1".repeat(64);
             assert!(check_covered_imports(&base, &changed, None, observer).is_err());
         }
+    }
+
+    #[test]
+    fn a_different_toolchain_roster_has_no_qualified_coverage() {
+        let observer = Observer::Lean;
+        let base = fixture(
+            observer,
+            Mode::Fresh,
+            "QedRoot",
+            &[
+                RootRole::Toolchain,
+                RootRole::Dependency,
+                RootRole::Synthetic,
+            ],
+            vec![
+                init(0),
+                row("A", 1, &["Init"], Some(&["a"])),
+                row("OtherCore", 0, &[], None),
+                row("QedRoot", 2, &["A", "OtherCore"], Some(&[])),
+            ],
+            &["QedRoot"],
+            None,
+        );
+        let trial = fixture(
+            observer,
+            Mode::Module,
+            "C",
+            &[
+                RootRole::Toolchain,
+                RootRole::Dependency,
+                RootRole::Challenge,
+            ],
+            vec![init(0), row("A", 1, &["Init"], Some(&["a"]))],
+            &["A"],
+            Some((2, &["c"])),
+        );
+        assert!(check_covered_imports(&base, &trial, None, observer).is_err());
     }
 
     #[test]

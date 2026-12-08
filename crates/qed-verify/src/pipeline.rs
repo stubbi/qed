@@ -1799,6 +1799,7 @@ async fn check_modules(
 
 /// [`check_modules`] at place `idx`, announced and not recorded; no step where the run has none
 /// ([`checks_modules`]). `blocked`: a step it depends on decided the run.
+#[allow(clippy::too_many_arguments)]
 async fn check_modules_at(
     rec: &Recorder<'_>,
     ctx: &Context<'_>,
