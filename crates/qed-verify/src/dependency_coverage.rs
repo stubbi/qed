@@ -148,6 +148,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires actual pinned observer and exporter fixtures at QED_PLANNED_COVERAGE_SAMPLE"]
+    fn actual_planned_exports_cover_every_ordinary_declaration() {
+        let dir = std::path::PathBuf::from(std::env::var("QED_PLANNED_COVERAGE_SAMPLE").unwrap());
+        for case in ["base", "fresh-1", "fresh-2"] {
+            let root = dir.join(case);
+            let challenge_names = match case {
+                "base" => vec![
+                    "QedRegistryBaseA20261208".to_string(),
+                    "QedRegistryBaseB20261208".to_string(),
+                ],
+                "fresh-1" => vec!["QedRegistryFresh120261208".to_string()],
+                _ => vec!["QedRegistryFresh220261208".to_string()],
+            };
+            let mut observed = Vec::new();
+            for name in &challenge_names {
+                let report = crate::import_observation::read(
+                    &root.join("reports").join(format!("lean-{name}.json")),
+                )
+                .unwrap();
+                observed.push(ObservedModuleDeclarations {
+                    module: name.clone(),
+                    names: report.target_run_declared_names.unwrap(),
+                });
+            }
+            let export = Export::parse(
+                std::fs::File::open(root.join("exports/challenge.ndjson")).unwrap(),
+                Limits::default(),
+            )
+            .unwrap();
+            let coverage = checked_base_declarations(&export, &challenge_names, &observed).unwrap();
+            assert_eq!(coverage.modules.len(), challenge_names.len());
+            let solution =
+                crate::import_observation::read(&root.join("reports/lean-QedSubmission.json"))
+                    .unwrap();
+            let export = Export::parse(
+                std::fs::File::open(root.join("exports/solution.ndjson")).unwrap(),
+                Limits::default(),
+            )
+            .unwrap();
+            let coverage = checked_base_declarations(
+                &export,
+                &["QedSubmission".into()],
+                &[ObservedModuleDeclarations {
+                    module: "QedSubmission".into(),
+                    names: solution.target_run_declared_names.unwrap(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(coverage.modules[0].declarations.len(), 1);
+            assert!(coverage.modules[0].declarations[0].axioms.is_empty());
+            assert!(coverage.modules[0].declarations[0].value_sha256.is_some());
+        }
+    }
+
+    #[test]
     fn exact_observed_base_declarations_bind_values_and_axioms() {
         let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
         let evidence =

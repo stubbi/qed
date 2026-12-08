@@ -244,6 +244,10 @@ pub fn kernels_accepted_modules(a: &Attestation) -> bool {
 /// Private research dependency trials use a separate identity and record no v1 modules.
 pub fn recordable(a: &Attestation) -> Vec<BuiltModule> {
     if a.research_dependency.is_some()
+        || (a.claim.result != crate::run::RunResult::Pass
+            && a.steps
+                .iter()
+                .any(|step| step.name == crate::attestation::DEPENDENCY_BASE_CAPTURE_STEP))
         || a.run.runner != "qed"
         || !a.check_seal()
         || !kernels_accepted_modules(a)
