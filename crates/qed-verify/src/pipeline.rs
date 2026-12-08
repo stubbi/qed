@@ -37,6 +37,10 @@ use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
 
+mod dependency_capture;
+pub use dependency_capture::{
+    BASE_CAPTURE_STEP, BaseBundle, BasePart, BaseReport, MAX_REPORT_BYTES, MeasuredView,
+};
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2378,6 +2382,22 @@ fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
+    run_pair_inner(ctx, spec, false).await
+}
+
+/// The worker's exact private base-capture selection. Never selected by a submitted spec.
+pub async fn run_pair_capture_dependency_base(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+) -> anyhow::Result<RunOutput> {
+    run_pair_inner(ctx, spec, true).await
+}
+
+async fn run_pair_inner(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+    capture_dependency_base: bool,
+) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
     let w = &ctx.work;
@@ -2990,6 +3010,9 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         reference_constants,
         ..
     } = analysis;
+    if capture_dependency_base {
+        dependency_capture::capture_base(&mut rec, ctx, spec, &sol_lp, &ch_export).await;
+    }
     // 9. Seal.
     // The theorem a pair lists is the solution's, as Lean checked it, and its statement is the
     // challenge's: the target's own for a proof, its negation for a disproof (docs/verification.md,
