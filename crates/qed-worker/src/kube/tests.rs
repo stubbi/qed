@@ -25,7 +25,7 @@ use tokio::sync::mpsc::Sender;
 use super::*;
 
 #[derive(Default)]
-struct MemoryStaging(Mutex<BTreeMap<String, Vec<u8>>>);
+struct MemoryStaging(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<Vec<String>>);
 
 #[async_trait]
 impl Staging for MemoryStaging {
@@ -53,6 +53,7 @@ impl Staging for MemoryStaging {
         Ok(b)
     }
     async fn url(&self, method: Method, key: &str, _ttl: Duration) -> anyhow::Result<String> {
+        self.1.lock().unwrap().push(key.to_string());
         Ok(format!("mem://{method}/{key}"))
     }
     async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<()> {
@@ -790,6 +791,70 @@ async fn a_jobs_node_is_required_while_a_pod_of_its_run_is_live() {
         None,
         "no pod of the run was live"
     );
+}
+
+/// The collect plan and its payload URLs all get their full validity after placement.
+#[tokio::test]
+async fn a_copy_in_signs_its_urls_only_after_placement() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, mut exec, dir) = holding(cluster, many);
+    let staging = Arc::new(MemoryStaging::default());
+    exec.staging = staging.clone();
+    std::fs::write(dir.join("input"), b"x").unwrap();
+    let run = exec.volume_of(&dir).await.unwrap();
+    let (_place, _live) = run.placement.enter().await;
+    let claimed = run.steps.claim(vec!["input".into()], vec![]).await;
+    let paths = vec!["input".into()];
+    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths);
+    tokio::pin!(copy);
+    assert!(futures::poll!(&mut copy).is_pending());
+    assert!(
+        staging.1.lock().unwrap().is_empty(),
+        "URLs signed before placement"
+    );
+    run.placement.placed("node-a");
+    assert!(copy.await.unwrap().is_ok());
+    assert_eq!(staging.1.lock().unwrap().len(), 2, "archive and plan");
+}
+
+#[tokio::test]
+async fn a_copy_out_signs_its_urls_only_after_placement() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, mut exec, dir) = holding(cluster, many);
+    let staging = Arc::new(MemoryStaging::default());
+    exec.staging = staging.clone();
+    let run = exec.volume_of(&dir).await.unwrap();
+    let (_place, _live) = run.placement.enter().await;
+    let paths = vec!["output".into()];
+    let copy = exec.stage_out(&dir, &run, 1, &paths, vec![], 1 << 20);
+    tokio::pin!(copy);
+    assert!(futures::poll!(&mut copy).is_pending());
+    assert!(
+        staging.1.lock().unwrap().is_empty(),
+        "URLs signed before placement"
+    );
+    run.placement.placed("node-a");
+    // The fake collector creates no archive, but the copy submitted its plan.
+    assert!(copy.await.unwrap_err().to_string().contains("index"));
+    assert!(
+        staging.1.lock().unwrap().len() > 2,
+        "chunks, index and plan"
+    );
+}
+
+#[tokio::test]
+async fn oom_evidence_reports_the_actual_pod_limit() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 2;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10G".into();
+        s.run_memory = s.step_memory.clone();
+    });
+    let (o, _) = run(&exec, step_in(&dir, &["a"], &[], Some((2 << 30) + 1))).await;
+    let asked = cluster.jobs("step");
+    let limit = |job: &Held| spec::bytes(job.memory().as_str().unwrap()).unwrap();
+    assert_eq!(o.ran_out_of_memory_at, Some(limit(&asked[0])));
+    assert_eq!(o.out_of_memory, Some(limit(&asked[1])));
 }
 
 /// A step that asked for its measured need and ran out of it runs once more with

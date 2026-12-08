@@ -40,7 +40,7 @@ pub fn run_need(s: &JobSettings) -> anyhow::Result<BTreeMap<String, i64>> {
         super::cluster::amount(key, value)
             .ok_or_else(|| anyhow::anyhow!("{value:?} is not an amount of {key}"))
     };
-    let memory = amount("memory", &s.run_memory)?;
+    let memory = i64::try_from(memory_bytes(&s.run_memory)?)?;
     anyhow::ensure!(
         memory >= amount("memory", COLLECT_MEMORY)?,
         "QED_RUN_MEMORY must cover a collect Job's memory ({COLLECT_MEMORY})"
@@ -111,11 +111,11 @@ impl JobSettings {
         job_deadline(self.collect_timeout) + Duration::from_secs(60)
     }
 
-    /// The memory a step requests and may use, in bytes: its measured need, at least
-    /// `step_memory_min` and at most `step_memory`; `step_memory` where QED measured nothing.
+    /// The memory a step requests and may use, in whole MiB expressed in bytes: its measured
+    /// need bounded by the configured minimum and maximum, rounded up to a whole MiB.
     pub fn step_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
         let most = bytes(&self.step_memory)?;
-        Ok(match cmd.memory {
+        whole_mib(match cmd.memory {
             Some(need) => need.max(bytes(&self.step_memory_min)?).min(most),
             None => most,
         })
@@ -125,6 +125,18 @@ impl JobSettings {
     pub(super) fn step_reservation_of(&self, cmd: &Command) -> anyhow::Result<u64> {
         Ok(self.step_memory_of(cmd)?.max(bytes(COLLECT_MEMORY)?))
     }
+}
+
+/// A quantity rounded up to the unit used by pod requests and the run's memory semaphore.
+pub(super) fn memory_bytes(quantity: &str) -> anyhow::Result<u64> {
+    whole_mib(bytes(quantity)?)
+}
+
+fn whole_mib(bytes: u64) -> anyhow::Result<u64> {
+    bytes
+        .div_ceil(1 << 20)
+        .checked_mul(1 << 20)
+        .ok_or_else(|| anyhow::anyhow!("memory rounded to MiB is out of range"))
 }
 
 /// A Kubernetes memory quantity in bytes: a whole number with an optional suffix `Ki`, `Mi`, `Gi`,
@@ -471,7 +483,7 @@ pub fn step_job(
     if !cmd.env.iter().any(|(k, _)| k == "HOME") {
         env.push(json!({"name": "HOME", "value": "/tmp"}));
     }
-    let memory = format!("{}Mi", s.step_memory_of(cmd)?.div_ceil(1 << 20));
+    let memory = format!("{}Mi", s.step_memory_of(cmd)? / (1 << 20));
     let container = json!({
         "name": "step",
         "image": s.image,
@@ -581,6 +593,26 @@ mod tests {
         assert_eq!(need["persistentvolumeclaims"], 1);
         settings.step_cpu = "100m".into();
         assert_eq!(run_need(&settings).unwrap()["requests.cpu"], 1500);
+    }
+
+    #[test]
+    fn admission_reserves_the_actual_rounded_pod_memory() {
+        let mut s = settings();
+        s.step_memory = "10G".into();
+        s.run_memory = s.step_memory.clone();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = build_cmd(&dir);
+        let job =
+            serde_json::to_value(step_job(&s, "n", "1", "c", &dir, 1, &cmd).unwrap()).unwrap();
+        let memory =
+            job["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"]
+                .as_str()
+                .unwrap();
+        let reserved = bytes(memory).unwrap();
+        assert_eq!(reserved, 9537 << 20);
+        assert_eq!(s.step_memory_of(&cmd).unwrap(), reserved);
+        assert_eq!(run_need(&s).unwrap()["requests.memory"], reserved as i64);
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), reserved);
     }
 
     #[test]

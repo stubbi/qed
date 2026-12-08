@@ -155,7 +155,7 @@ impl KubeExecutor {
             ("QED_STEP_MEMORY_MIN", &settings.step_memory_min),
             ("QED_RUN_MEMORY", &settings.run_memory),
         ] {
-            spec::bytes(value).map_err(|e| anyhow::anyhow!("{name} is {value:?}: {e}"))?;
+            spec::memory_bytes(value).map_err(|e| anyhow::anyhow!("{name} is {value:?}: {e}"))?;
         }
         anyhow::ensure!(
             (1..=64).contains(&settings.run_steps),
@@ -163,7 +163,7 @@ impl KubeExecutor {
             settings.run_steps
         );
         anyhow::ensure!(
-            spec::bytes(&settings.run_memory)? >= spec::bytes(&settings.step_memory)?,
+            spec::memory_bytes(&settings.run_memory)? >= spec::memory_bytes(&settings.step_memory)?,
             "QED_RUN_MEMORY ({}) is less than QED_STEP_MEMORY ({}), which one step may request",
             settings.run_memory,
             settings.step_memory
@@ -216,7 +216,7 @@ impl KubeExecutor {
                 node: None,
             }),
             copying_in: tokio::sync::Mutex::new(()),
-            steps: places::Steps::new(spec::bytes(&self.settings.run_memory)?),
+            steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
         // Two first steps of a run at once both get the one that went in first.
@@ -234,11 +234,23 @@ impl KubeExecutor {
     async fn run_on_volume(
         &self,
         run: &Run,
-        mut job: k8s_openapi::api::batch::v1::Job,
+        job: k8s_openapi::api::batch::v1::Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<qed_verify::local::Outcome> {
         let (place, _live) = run.placement.enter().await;
+        self.run_placed(run, job, wait, log, place).await
+    }
+
+    /// Run a Job for which the caller already holds a placement guard.
+    async fn run_placed(
+        &self,
+        run: &Run,
+        mut job: k8s_openapi::api::batch::v1::Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        place: places::Place,
+    ) -> anyhow::Result<Outcome> {
         match &place {
             places::Place::Required(node) => spec::require_node(&mut job, node),
             places::Place::Free => {
@@ -276,7 +288,9 @@ impl KubeExecutor {
         run: &Run,
         name: &str,
         plan: &Plan,
+        placement: (places::Place, places::Entered<'_>),
     ) -> anyhow::Result<Result<(), String>> {
+        let (place, _live) = placement;
         let bytes = serde_json::to_vec(plan)?;
         let sha = hex::encode(Sha256::digest(&bytes));
         let key = format!("{}/{name}.plan", run.id);
@@ -288,7 +302,7 @@ impl KubeExecutor {
         let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
-        let run = async move { self.run_on_volume(run, job, wait, &tx).await };
+        let run = async move { self.run_placed(run, job, wait, &tx, place).await };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -391,6 +405,8 @@ impl KubeExecutor {
         let put = self.staging.put_file(&key, &local).await;
         let _ = std::fs::remove_file(&local);
         put?;
+        // All URLs in the plan must have their full validity when the Job is submitted.
+        let placement = run.placement.enter().await;
         let plan = Plan::In {
             archive_url: self
                 .staging
@@ -404,7 +420,7 @@ impl KubeExecutor {
                 max_entries: limits.max_entries,
             },
         };
-        let r = self.collect(run, &name, &plan).await?;
+        let r = self.collect(run, &name, &plan, placement).await?;
         if r.is_ok() {
             let mut vol = run.volume.lock().await;
             vol.on_volume.retain(|k, _| {
@@ -434,6 +450,8 @@ impl KubeExecutor {
             .max_output_bytes
             .div_ceil(self.settings.chunk_bytes)
             + 1;
+        // Placement can wait for another Job's node. Only sign after that wait.
+        let placement = run.placement.enter().await;
         let mut chunk_urls = Vec::new();
         for i in 0..chunks {
             chunk_urls.push(
@@ -464,7 +482,7 @@ impl KubeExecutor {
                 .iter()
                 .any(|p| k == p || k.starts_with(&format!("{p}/")))
         });
-        if let Err(e) = self.collect(run, &name, &plan).await? {
+        if let Err(e) = self.collect(run, &name, &plan, placement).await? {
             return Ok(Err(e));
         }
         let index: Index =
@@ -681,7 +699,7 @@ fn fault(why: String) -> Outcome {
 impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
-        let most = spec::bytes(&self.settings.step_memory)?;
+        let most = spec::memory_bytes(&self.settings.step_memory)?;
         let first = self.run_once(&cmd, &log).await?;
         if first.out_of_memory.is_none() {
             return Ok(first);

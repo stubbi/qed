@@ -87,7 +87,8 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    lost node does not hold the run. A required pod that has no room on that node waits there within
    its Job's deadline; the run's memory bound below keeps a run's concurrent pods within one node.
    When that node is lost, the run's live pods end with it, and a Job that requires it faults at its
-   deadline and the run is retried.
+   deadline and the run is retried. A collect Job's pre-signed URLs are made after this placement
+   wait so their validity covers its Job deadline.
 6. **The executor keeps concurrent steps apart.** `KubeExecutor` holds the run's volume record only
    to read or change it, never for a Job. A step first waits for its share of the run's memory
    (`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by default), then until no step of the run writes what it
@@ -107,7 +108,8 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    without a release. A container the kernel ends for its memory is recorded as out of memory, with
    its limit, and faults the step. A step that asked for less than `QED_STEP_MEMORY` first runs once
    more with it: its log says so, and the step records the smaller limit
-   (`earlier_attempt_out_of_memory_bytes`).
+   (`earlier_attempt_out_of_memory_bytes`). Pod memory requests and run budgets are rounded up
+   to whole MiB, so admission, the run's memory permits and the recorded limits use the same units.
 8. **Two copies fewer.** `check:modules` mounts its root directory writable only where a counted
    kernel is fresh; in module replay nothing comes back, so no copy-back Job runs. The comparator's
    temporary directory is an empty directory of its own pod (`Command::scratch`), which nobody reads
