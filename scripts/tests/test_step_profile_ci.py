@@ -70,8 +70,10 @@ class StepProfileCI(unittest.TestCase):
         self.assertIn("--fdlimit=$nofile", RUNTIME.read_text())
         self.assertIn("d27fb97538f2b9a189795a59e0dd9a4e1833951e2b056e447554a1dbc5e4ff00", text)
         self.assertIn("04289421c7562cc751760107dbb85b76a80e7236", text)
-        self.assertIn("55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6", text)
-        self.assertIn("3806fb83ecaf3dcba09f975f56f3d8b927de472e", text)
+        self.assertIn("ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef", text)
+        self.assertIn("55f022f036bfcff6ed32034c968fa2e20ec6e16d", text)
+        self.assertIn("fcec8c6f47d25c462e084820823b75a17adbb546", text)
+        self.assertIn('--library-build-commit "$library_build_commit"', text)
 
     def test_summary_keeps_failed_and_partial_attempts(self):
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["profile"]["steps"]
