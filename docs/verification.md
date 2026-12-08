@@ -22,6 +22,11 @@ The trusted side reads exactly three things:
 2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`;
 3. hashes it computes itself over files it sealed.
 
+A pair may also take a compiled challenge module from an earlier QED run instead of building it
+([Reused modules](#reused-modules)). The trusted side then reads that run's sealed attestation from
+the registry, checks it, and hashes the module it places. The module is untrusted input as a built
+one is: the export, the module check and the kernels read it again.
+
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
 of the export's theorems a project run lists, and the module, position, docstring, and binder names
 and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
@@ -60,7 +65,7 @@ the challenge's module and declares the expected theorem.
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
 | 0 | `fetch:inputs` | Writes the challenge and solution files into the run's work directory | none |
-| 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order | none |
+| 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order, or the module an earlier run built from the same inputs ([Reused modules](#reused-modules)) | none |
 | 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations. Runs beside 3 | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
 | 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)). After 3, beside 4 | none |
@@ -69,6 +74,46 @@ the challenge's module and declares the expected theorem.
 | 6.. | `kernel:<name>` | One step per kernel of the environment's profile, all at once: a module or fresh kernel after 3b, an export kernel after 5 | none |
 | n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it. After 5, beside the export kernels | none |
 | n | `seal` | Writes the attestation | n/a |
+
+### Reused modules
+
+Each challenge source is staged in a directory of its own, `in/challenge/c<k>`, and module k's
+build mounts that directory and the modules sealed before it, and no other challenge source. So,
+as a Kubernetes Job, a build reads nothing of the run that its key does not name, and a statement
+file cannot read the other challenge files of its pair (`include_str`, `IO.FS.readFile`). The
+local `bwrap` sandbox binds `/` read-only, so there a build can read them; modules built locally
+are never recorded.
+
+Before each challenge module's build, the run computes the module's key: the SHA-256 of the
+canonical JSON of `qed.module-key/v1`, the environment id, its library image, the `lean` binary's
+SHA-256, the module name, the source file's SHA-256 and the compiled SHA-256 of every challenge module sealed before it
+(ADR 0023). The build step records it as `module_key`. With a registry on its `Context` (the
+worker's; local runs have none), the run asks for a record of that key, as the run's requester
+sees records: a public run sees public records, a private run also its requester's own. A run of
+inputs that already have a verdict gets no registry ([Re-verification](#re-verification)).
+
+The run uses a record only when the earlier run's sealed attestation holds its seal and, recomputed
+by this run, shows that run compiling this key to the record's SHA-256 with every counted kernel
+accepting its modules, and when the bytes from the blob store hash to that SHA-256 once placed
+where the build would have sealed them. The step is then a trusted step,
+`qed-verify reuse <key>`, with `reused_from` and `reused_verification`, and no pod runs. A record
+that fails a check is refused, the module is built, and the step says why in `reuse_refused`, in
+one of a fixed set of reasons that name no path of the worker and no error of its store.
+
+Reuse changes no later step or its verdict rule. If reached, `export:challenge` exports the
+module, `check:modules` checks it, and the counted kernels replay it. A step whose inputs did
+not pass is skipped; independent branches continue. The statement QED lists comes from this run's
+own export. A wrong module therefore cannot make a pass for a statement it does not hold. What the kernels do not
+check is that the module is what the source file compiles to; ADR 0023 says what that link rests
+on.
+
+After a run's verification is recorded and its job is done, the worker records each challenge
+module the run built itself as a Kubernetes Job, in a transaction of its own, when every counted
+kernel step is `ok` and read the run's modules, `check:modules` passed, and the build wrote
+nothing besides `out.olean`. The pair can fail while its independent module checks pass. The
+worker stores the sealed file in the blob store first; the file must hash
+to what the run sealed. The phase has 120 s and never delays the verdict. A run whose counted
+kernels read exports records nothing.
 
 ### A project at a commit
 
@@ -159,11 +204,17 @@ The counted kernels of the module-replay profile read compiled modules, so the r
   lakefile cache configures the build, as the lakefile does, and is never on a module path. A
   package the environment links must still be the link to the environment's directory.
 
-**What the kernels load.** `LEAN_PATH` is the toolchain's library, the environment's libraries, the
-environment's packages the run links, then the run's own libraries: the project's build and each
-fetched package's build. Lean takes a module root from the first directory that has it, so a run
-cannot put its copy of an environment module in front of the environment's. After the build the
-trusted side lists every module of the run's libraries and faults the run when:
+**What the kernels load.** `LEAN_PATH` is the environment's library directories (including the
+toolchain), the environment's packages the run links, then the run's own libraries: the project's
+build and each fetched package's build. Lean takes a module root from the first directory that has
+it, so a run cannot put its copy of an environment module in front of the environment's. A rebuilt
+library image has one library directory, `lib/lean`, which holds every package's modules as hard links
+and comes before the toolchain's. Old images with several directories keep the toolchain first
+(ADR 0032). The worker refuses an environment in which a module root is in two of its directories,
+the toolchain's included (`Environment::check_one_dir_per_root`), or a module root entry is a symbolic
+link. The order of the environment's directories therefore does not change the file a name resolves
+to. After the build the trusted side lists every module of the run's libraries and faults the run
+when:
 
 - a module's root is `Init`, `Std`, `Lean`, `Lake`, a declared root of the environment, or the name
   of a module file or directory at the top of one of the environment's libraries (the attacks
@@ -771,6 +822,13 @@ last run ended in a fault: a fault is no verdict, so a candidate gets one once t
 works again. Idempotency keys make each sweep
 happen once however many workers run, and queue each candidate once per sweep.
 
+A run of inputs that QED already gave a verdict, pass or fail, builds every challenge module from
+source and reuses no module record, not even one its own earlier run made (ADR 0023). So the sample
+re-checks QED's build of each listed pair: a statement module that does not compile again, or
+compiles to a module whose kernels or statement differ, fails or changes the run as it would have
+without reuse. A rebuild to other bytes than the module's record is logged and counted in
+`qed_module_rebuilds_total{bytes="different"}`.
+
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
 `lean-toolchain` at submission), or by the environment `submit-project --environment` or
 `QED_DEFAULT_ENVIRONMENT` names. The worker does not read `lean-toolchain` itself, so an ingested
@@ -833,7 +891,8 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 - `environment`: id, toolchain, packages with revisions, kernel profile, image digests, the
   reference's SHA-256;
 - `tools`: every binary with its SHA-256;
-- `steps`: every step as described above, with the SHA-256 of its log;
+- `steps`: every step as described above, with the SHA-256 of its log. A pair's build steps
+  record each challenge module's `module_key`, and a reused one `reused_from`;
 - `evidence`: each export's SHA-256, size and format version, the digest of the sorted declaration
   hashes, the reference constants count;
 - `claim`: result, reason, polarity, theorem, target, axioms, conditional, the verdict of every

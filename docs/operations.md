@@ -122,6 +122,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
@@ -215,6 +216,9 @@ an evidence table revokes the worker's writes.
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
+| `qed_module_reuse_total` | counter | `outcome`: `reused`, `built`, `refused`, `error`, `rebuilt` (a run that re-checks a verdict) (ADR 0023) |
+| `qed_modules_recorded_total` | counter | `visibility` |
+| `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
 | `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
@@ -245,6 +249,8 @@ a minute unless something holds them; the quotas unread for 15 minutes (`time() 
 qed_verify_room_read_timestamp_seconds > 900`). Gate the queue-based ones on a fresh snapshot
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
+Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
+which means records that runs could not use or a registry they could not read.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 

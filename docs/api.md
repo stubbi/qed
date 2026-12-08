@@ -15,7 +15,10 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
-| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
+| `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url` |
+| `POST /api/v1/modules/find` | The same record, looked up by what its key is made from: `environment`, `module`, `source_sha256`, `imports` and, optionally, `lean_sha256` and `environment_image` |
+| `GET /api/v1/modules/{key}/compiled` | The compiled module's bytes; `X-QED-SHA256` is their SHA-256 |
+| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files`. A build step that used a module an earlier run compiled has `reused_from` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
 | `GET /api/v1/verifications/{id}/files/{name}` | A file of a run: `spec.json` (what the run checked) and `environment.json` (the toolchain, packages, images and kernels it used, read from its sealed attestation: each kernel's command, version and binary hash as it ran), which a witness needs, or a submitted pair's `Challenge.lean` and `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
 | `GET /api/v1/log/head` | The newest signed head, the signed message, whether the signature checks out, the Rekor entry |
@@ -43,7 +46,7 @@ The private pilot does not yet publish these results.
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
 | `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
-| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 
 Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
 items, an explicit environment ID and an input per item. A same-name pair checks exactly one
@@ -189,6 +192,74 @@ nothing answers "No match. QED lists no verified theorem with this hash." A stat
 brackets, `¬` and binders more than 400 levels deep is not compared (`parsed: false`). A `limit`
 outside 1 to 50 is refused with `bad_request`. The site asks the same at `/search?mode=statement`,
 and the MCP tool is `find_statement`.
+
+## Module records
+
+A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
+counted kernel of that run replayed it, QED records the compiled module under a key (ADR 0023).
+A later run with the same inputs may reuse the record. Its own export and kernel replay steps use
+the reused module if they run. Read the result of each step to see what it checked. A listed
+statement comes from that run's own export. The build step names the earlier attestation in
+`reused_from`, and the run page says "Reused from attestation".
+
+The key is the SHA-256 of the RFC 8785 canonical JSON of `schema` (`qed.module-key/v1`),
+`environment`, `environment_image` (the library image in the run's `environment.json`, under
+`images.environment`, or `""`), `lean_sha256` (the `lean` tool's SHA-256 there), `module`,
+`source_sha256` and `imports`: the compiled SHA-256 of each module compiled before it in the same
+run, in build order. A run records each key in its build step's `module_key`. With `jq`:
+
+```sh
+jq -cjS -n '{schema: "qed.module-key/v1", environment: $e, environment_image: $i, lean_sha256: $l,
+  module: $m, source_sha256: $s, imports: []}' --arg e "$ENV" --arg i "$IMAGE" --arg l "$LEAN" \
+  --arg m "$MODULE" --arg s "$SRC" | sha256sum
+```
+
+```console
+$ curl -s -X POST http://127.0.0.1:8791/api/v1/modules/find -H 'content-type: application/json' \
+    -d '{"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": "66ae78a7c7dbbf1120453399c1c88af8a88a81121b1e09d8e8a2c5c323912b63", "imports": []}' \
+    | jq -c '{key, status: .module.status, finished_at: .module.verification.finished_at, compiled: .module.compiled.sha256, step: .module.verification.step}'
+{"key":"bdd152043304d3b0f45616c988d6368b594fe5e68a44fc5be4b6a4c559b7894d","status":"kernels_accepted","finished_at":"2026-12-02T10:16:43Z","compiled":"b012143b4ec7f2d3a2caacd1cd9ac14463e5d4c073478f0e2773efff2d3eaf84","step":"build:challenge:OMAStatements.Fixture"}
+
+$ curl -s http://127.0.0.1:8791/api/v1/modules/bdd152043304d3b0f45616c988d6368b594fe5e68a44fc5be4b6a4c559b7894d \
+    | jq -c '{module, environment, visibility, verification: .verification.result}'
+{"module":"OMAStatements.Fixture","environment":"v4.33.1-0df444a3","visibility":"public","verification":"pass"}
+```
+
+`status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
+of the run accepted the module and they meet the kernel count of QED's listing rule, and
+`unchecked` when they replayed it on top of a library QED has not replayed (ADR 0021) or were fewer
+than the rule needs. A module is
+a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
+does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
+the record, and `verification.result` that run's own result; its kernels accepted the module
+whatever the result. Without `lean_sha256` or `environment_image`, `find` matches a record of any
+`lean` build or library image of the environment. A key may be sent in capitals. A miss answers
+`200` with `module: null` and an `answer` that says so. An environment QED does not have answers
+`422 unknown_environment`, so that a typo is not taken for a miss.
+
+`compiled.url` includes `verification_id` so it always names the bytes in that record, even when
+another run records the same key. `GET /api/v1/modules/{key}/compiled` without `verification_id`
+prefers the public record, else the client's own. With it, the request reads only the named
+record if it may see it, or gets `404`. The endpoint streams the file as stored, uncompressed, and checks it
+against its SHA-256 as it goes: a file that does not match ends in an error before its last
+chunk. `HEAD` answers with its size and reads nothing. The `ETag` is the SHA-256, quoted. One byte
+range resumes a download: `Range: bytes=1048576-` with `If-Range` set to the `ETag` answers `206`
+with those bytes, unchecked, since a part cannot be checked against the whole's SHA-256. Check the
+whole file against `X-QED-SHA256`. Several ranges, or an `If-Range` that does not match, get the
+whole file; a range that starts past the end answers `416`. A server sends at most 16 files at
+once (`503` beyond that) and 2 to one client, an IPv4 address or an IPv6 /64
+(`429 too_many_downloads`), each with `Retry-After`. A download that stalls for 60 seconds, or
+runs for 15 minutes, ends with an error, and a connection whose client takes nothing for 60
+seconds is closed. A client slower than about 75 KB/s cannot fetch a 64 MiB file in 15 minutes;
+it resumes with a range. A record whose file is missing from storage answers `500 missing_file`.
+
+A private verification's module records are seen only by the verification client that requested it:
+send its credential (`Authorization: Bearer qedv_…`). A private record's `verification.api_url` is
+the batch item's evidence with `verification_id` set to the verification that built the module,
+which the same credential reads even when another attempt has run. Any other request reads public
+modules, and a private module of another client answers `404`, as a missing one does. A credential that is not
+current answers `401`. `POST /api/v1/modules/find` counts against the read limit. The MCP tools
+are `find_module` and `get_module`.
 
 ## A run and its logs
 

@@ -18,6 +18,7 @@ use qed_core::attestation::{
     Subject, Tool,
 };
 use qed_core::blob::{BlobStore, LogCapture};
+use qed_core::module;
 use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
 use qed_core::witness::{DeclarationHashes, declarations_sha256};
 use qed_source::{Revision, SOURCE_FILE};
@@ -31,6 +32,7 @@ use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
 use crate::local::{self, Command, Outcome, Sandbox, Stage};
+use crate::reuse;
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
@@ -183,6 +185,9 @@ pub struct Context<'a> {
     /// Exports up to this size are kept in the blob store.
     pub keep_exports_up_to: u64,
     pub limits: Limits,
+    /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
+    /// every module.
+    pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
 }
 
 /// What a run produced.
@@ -2094,6 +2099,12 @@ fn export_reader_memory(exports: &[&Path]) -> u64 {
     (512u64 << 20).saturating_add(bytes.saturating_mul(8))
 }
 
+/// Where challenge module `k`'s source is staged: a directory of its own, so that its build can
+/// read no other challenge source (ADR 0023).
+fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
+    w.join(format!("in/challenge/c{k}"))
+}
+
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
     let started = now();
@@ -2134,11 +2145,12 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             spec.target_module
         ));
     }
-    for (role, f) in spec
+    for (k, (role, f)) in spec
         .challenge
         .iter()
         .map(|f| ("challenge", f))
         .chain(std::iter::once(("solution", &spec.solution)))
+        .enumerate()
     {
         let sha = qed_core::sha256_hex(f.text.as_bytes());
         inputs.push(InputFile {
@@ -2150,11 +2162,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         });
         if let Ok(rel) = module_path(&f.module) {
             let dir = if role == "challenge" {
-                "in/challenge"
+                challenge_source_root(w, k)
             } else {
-                "in/solution"
+                w.join("in/solution")
             };
-            let p = w.join(dir).join(rel);
+            let p = dir.join(rel);
             if let Some(parent) = p.parent() {
                 mkdir(parent)?;
             }
@@ -2187,9 +2199,13 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     .await;
 
     // 2. Build the challenge, one module at a time, each into a directory of its own, then seal it.
+    // A module that an earlier run compiled from the same inputs, and whose kernels accepted it, is
+    // reused instead of built (ADR 0023). Each module's key names every module sealed before it.
     let sealed_c = w.join("sealed/challenge");
+    let lean_sha256 = tool_sha256(&ctx.env.lean());
+    let mut sealed_before: Vec<String> = Vec::new();
     for (k, f) in spec.challenge.iter().enumerate() {
-        let name = format!("build:challenge:{}", f.module);
+        let name = format!("{}{}", module::BUILD_STEP_PREFIX, f.module);
         if rec.decided() {
             rec.skip(
                 &name,
@@ -2204,13 +2220,67 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         let out_dir = w.join(format!("build/c{k}"));
         mkdir(&out_dir)?;
         let olean = out_dir.join("out.olean");
-        let src = w.join("in/challenge").join(&rel);
+        let dst = sealed_c.join(rel.replace(".lean", ".olean"));
+        let key_inputs = module::KeyInputs {
+            environment: ctx.env.id.clone(),
+            environment_image: ctx
+                .env
+                .images
+                .get(module::ENVIRONMENT_IMAGE)
+                .cloned()
+                .unwrap_or_default(),
+            lean_sha256: lean_sha256.clone(),
+            module: f.module.clone(),
+            source_sha256: qed_core::sha256_hex(f.text.as_bytes()),
+            imports: sealed_before.clone(),
+        };
+        let mut outputs = BTreeMap::new();
+        if key_inputs.problem().is_none() {
+            let key = key_inputs.key();
+            outputs.insert(module::MODULE_KEY.to_string(), json!(key));
+            match reuse::place(ctx.modules, ctx.blobs, &key, &olean, &dst).await {
+                reuse::Reuse::Placed(found) => {
+                    let compiled = found.compiled_sha256.clone();
+                    let from = found.attestation.attestation_sha256.clone();
+                    let command = vec!["qed-verify".into(), "reuse".into(), key];
+                    rec.trusted(&name, StepKind::Build, command, |log| {
+                        log.extend_from_slice(
+                            format!(
+                                "{} compiled to {compiled} ({} bytes) in verification {} \
+                                 (attestation {from}), whose counted kernels accepted it.\n\
+                                 Later checks use the reused module if they run. See their separate results.\n",
+                                f.module, found.compiled_bytes, found.verification_id
+                            )
+                            .as_bytes(),
+                        );
+                        outputs.insert("olean_sha256".into(), json!(compiled));
+                        outputs.insert(module::REUSED_FROM.into(), json!(from));
+                        outputs.insert(
+                            module::REUSED_VERIFICATION.into(),
+                            json!(found.verification_id),
+                        );
+                        (StepVerdict::Ok, String::new(), outputs)
+                    })
+                    .await;
+                    sealed_before.push(found.compiled_sha256);
+                    continue;
+                }
+                reuse::Reuse::Refused(why) => {
+                    outputs.insert(module::REUSE_REFUSED.into(), json!(why));
+                }
+                reuse::Reuse::None => {}
+            }
+        }
+        // The build sees its own source and the modules sealed before it, and nothing else of the
+        // run: everything it can read is in its key.
+        let root = challenge_source_root(w, k);
+        let src = root.join(&rel);
         let lp = ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c));
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.lean().display().to_string(),
                 "-R".into(),
-                w.join("in/challenge").display().to_string(),
+                root.display().to_string(),
                 "-o".into(),
                 olean.display().to_string(),
                 src.display().to_string(),
@@ -2218,21 +2288,31 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             &out_dir,
         );
         c.env = ctx.lean_env(&lp);
-        c.ro.extend([w.join("in/challenge"), sealed_c.clone()]);
+        c.ro.extend([root, sealed_c.clone()]);
         c.rw.push(out_dir.clone());
         let (o, idx) = rec
             .exec(&name, StepKind::Build, c, true, |o, head, work| match o.exit_code {
                 Some(0) => (StepVerdict::Ok, String::new()),
                 _ => (StepVerdict::Fault, format!("the registered statement module does not compile in this environment: {}", first_error(head, work))),
-            }, BTreeMap::new())
+            }, outputs)
             .await;
         if o.ok() {
-            let dst = sealed_c.join(rel.replace(".lean", ".olean"));
+            // Only `out.olean` is sealed. A record covers every file Lean wrote, so a module that
+            // wrote more is never recorded for reuse.
+            let mut unsealed: Vec<String> = std::fs::read_dir(&out_dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "out.olean")
+                .collect();
+            unsealed.sort();
             match local::seal_file(&olean, &dst, 2 << 30) {
                 Ok(sha) => {
-                    rec.steps[idx as usize]
-                        .outputs
-                        .insert("olean_sha256".into(), json!(sha));
+                    let outputs = &mut rec.steps[idx as usize].outputs;
+                    outputs.insert("olean_sha256".into(), json!(sha));
+                    if !unsealed.is_empty() {
+                        outputs.insert(module::UNSEALED_PARTS.into(), json!(unsealed));
+                    }
+                    sealed_before.push(sha);
                 }
                 Err(e) => {
                     let s = &mut rec.steps[idx as usize];

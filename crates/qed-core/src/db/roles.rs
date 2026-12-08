@@ -11,8 +11,9 @@ const WEB: &str = "qed_web_access";
 const WORKER: &str = "qed_worker_access";
 const SIGNER: &str = "qed_signer_access";
 
-/// The verdict and the log. Only the owner may change or remove a row of these.
-const EVIDENCE: [&str; 7] = [
+/// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
+/// row of these.
+const EVIDENCE: [&str; 8] = [
     "verifications",
     "declarations",
     "statements",
@@ -20,9 +21,16 @@ const EVIDENCE: [&str; 7] = [
     "log_heads",
     "log_head_anchors",
     "signing_keys",
+    "module_records",
 ];
 /// What the worker appends when it records a run.
-const WORKER_APPENDS: [&str; 4] = ["verifications", "declarations", "statements", "log_entries"];
+const WORKER_APPENDS: [&str; 5] = [
+    "verifications",
+    "declarations",
+    "statements",
+    "log_entries",
+    "module_records",
+];
 /// What the signer reads, and what it appends.
 const SIGNER_READS: [&str; 5] = [
     "_sqlx_migrations",
@@ -131,6 +139,8 @@ async fn the_worker_appends_evidence_and_never_changes_it() {
         "delete from verifications",
         "update declarations set name = 'x'",
         "delete from statements",
+        "update module_records set compiled_sha256 = key",
+        "delete from module_records",
         "truncate verifications cascade",
         "insert into log_heads (seq, head, key_id, signature) values (1, 'h', 'k', 's')",
         "insert into signing_keys (key_id, public_key, public_key_pem) values ('k', 'p', 'p')",

@@ -85,6 +85,40 @@ pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx
         .is_some_and(|a| crate::listing::took_library_as_given(&a)))
 }
 
+/// A module a run used instead of compiling it (ADR 0023): the module, and the attestation and
+/// verification of the earlier run that compiled it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ReusedModule {
+    pub module: String,
+    pub attestation_sha256: String,
+    pub verification: Option<Uuid>,
+}
+
+/// The modules a verification reused, in build order, read from its sealed attestation's build
+/// steps.
+pub async fn reused_modules(pool: &PgPool, id: Uuid) -> Result<Vec<ReusedModule>, sqlx::Error> {
+    sqlx::query_as(
+        "select substr(s.step->>'name', length($2) + 1) as module,
+                s.step->'outputs'->>$3 as attestation_sha256,
+                case when s.step->'outputs'->>$4 ~ '^[0-9a-f-]{36}$'
+                     then (s.step->'outputs'->>$4)::uuid end as verification
+         from verifications v
+         cross join lateral jsonb_array_elements(
+             case when jsonb_typeof(v.attestation->'steps') = 'array'
+                  then v.attestation->'steps' else '[]'::jsonb end
+         ) with ordinality as s(step, n)
+         where v.id = $1 and s.step->>'name' like $2 || '%'
+           and s.step->'outputs'->>$3 ~ '^[0-9a-f]{64}$'
+         order by s.n",
+    )
+    .bind(id)
+    .bind(crate::module::BUILD_STEP_PREFIX)
+    .bind(crate::module::REUSED_FROM)
+    .bind(crate::module::REUSED_VERIFICATION)
+    .fetch_all(pool)
+    .await
+}
+
 /// A run the engine has not sealed yet (running, or abandoned by a worker that stopped), in the
 /// shape of a verification so that the run page can follow it. `result` is `running` or `fault`,
 /// and it has no attestation or log entry. A sealed run has a verification of its own.

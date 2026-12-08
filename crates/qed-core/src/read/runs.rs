@@ -106,6 +106,22 @@ pub struct Step {
     pub raw: serde_json::Value,
 }
 
+impl Step {
+    /// For a build step that used a module an earlier run compiled (ADR 0023): that run's
+    /// attestation SHA-256, and its verification when the step names it.
+    pub fn reused_from(&self) -> Option<(String, Option<Uuid>)> {
+        let get = |k: &str| {
+            self.outputs
+                .iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        let from = get(crate::module::REUSED_FROM).filter(|s| crate::module::is_sha256(s))?;
+        let verification = get(crate::module::REUSED_VERIFICATION).and_then(|v| v.parse().ok());
+        Some((from.to_string(), verification))
+    }
+}
+
 fn ordinal_of(r: &serde_json::Value) -> Option<i64> {
     ji64(r, "ordinal")
         .or_else(|| ji64(r, "position"))

@@ -201,6 +201,11 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
+    ("/modules/{key}/compiled", &["verification_id"]),
+    (
+        "/verification-batches/{id}/items/{item}/verification",
+        &["verification_id"],
+    ),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -575,6 +580,26 @@ pub struct TheoremItem {
     pub summary: String,
 }
 
+/// Where a reused build step's module came from (ADR 0023). A public run reuses only public
+/// records, so the earlier run's pages are public too.
+pub fn reused_from(st: &AppState, s: &runs::Step) -> Option<r::ReusedFrom> {
+    let (attestation_sha256, verification) = s.reused_from()?;
+    Some(reused_from_ref(st, attestation_sha256, verification))
+}
+
+fn reused_from_ref(
+    st: &AppState,
+    attestation_sha256: String,
+    verification: Option<Uuid>,
+) -> r::ReusedFrom {
+    r::ReusedFrom {
+        attestation_sha256,
+        verification,
+        url: verification.map(|v| st.cfg.url(&format!("/v/{v}"))),
+        api_url: verification.map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
+    }
+}
+
 /// A run another record points to.
 #[derive(Serialize, JsonSchema)]
 pub struct VerificationRef {
@@ -831,6 +856,20 @@ pub async fn theorem_json(
         }
         _ => "QED has not finished a run of this theorem, so it is not listed.".to_string(),
     };
+    // Only a pair's run builds challenge modules, so only a pair's can have reused one.
+    let reused_modules = match t.verification_id {
+        // A pair's record has a polarity; a project's theorem has none.
+        Some(v) if t.kind.as_deref() == Some("pair") || t.polarity.is_some() => {
+            read::verifications::reused_modules(&st.db, v).await?
+        }
+        _ => vec![],
+    }
+    .into_iter()
+    .map(|m| r::ReusedModule {
+        module: m.module,
+        reused_from: reused_from_ref(st, m.attestation_sha256, m.verification),
+    })
+    .collect();
     let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
         let p = up.get(key).and_then(|p| p.as_str())?;
         Some(r::PairFile {
@@ -974,6 +1013,7 @@ pub async fn theorem_json(
                     .collect(),
             })
             .collect(),
+        reused_modules,
         badge: st.cfg.url(&format!(
             "/badge/{}/{}.svg",
             util::seg(&t.project_slug),
@@ -1098,6 +1138,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
                     "/api/v1/verifications/{}/steps/{}/log",
                     v.id, s.index
                 )),
+                reused_from: reused_from(st, s),
             })
             .collect(),
         declarations: v.declarations,

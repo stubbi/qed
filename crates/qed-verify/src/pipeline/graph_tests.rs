@@ -312,6 +312,7 @@ async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Ru
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
     Run {
@@ -637,6 +638,7 @@ async fn kernels_run_at_once_in_their_places() {
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let rec = Recorder::new(&ctx);
     let none = ComparisonExports::default();

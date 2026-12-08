@@ -1245,6 +1245,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
     for st in &a.steps {

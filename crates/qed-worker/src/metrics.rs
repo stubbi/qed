@@ -122,6 +122,47 @@ static OLDEST_UNANCHORED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static MODULES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_module_reuse_total",
+                "Challenge modules a run looked up in the module registry, by outcome: \
+                 reused, built (no record), refused (a record the run did not use), error, or \
+                 rebuilt (a run that re-checks a verdict looks nothing up)",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    )
+});
+static MODULE_REBUILDS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_module_rebuilds_total",
+                "Compiled modules a run built whose key already had a record, by whether the \
+                 bytes are the record's: same or different (a build that is not reproducible, or \
+                 a wrong record)",
+            ),
+            &["bytes"],
+        )
+        .expect("valid metric"),
+    )
+});
+static MODULES_RECORDED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_modules_recorded_total",
+                "Compiled modules recorded in the module registry, by visibility",
+            ),
+            &["visibility"],
+        )
+        .expect("valid metric"),
+    )
+});
+
 static ROOM_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register(
         IntCounterVec::new(
@@ -226,6 +267,9 @@ pub fn init() {
     LazyLock::force(&HEAD_SIGNED_AT);
     LazyLock::force(&OLDEST_UNSIGNED_AT);
     LazyLock::force(&OLDEST_UNANCHORED_AT);
+    LazyLock::force(&MODULES);
+    LazyLock::force(&MODULES_RECORDED);
+    LazyLock::force(&MODULE_REBUILDS);
     LazyLock::force(&ROOM_WAITS);
     LazyLock::force(&WAITING_FOR_ROOM);
     LazyLock::force(&LONGEST_WAIT_FOR_ROOM);
@@ -234,6 +278,21 @@ pub fn init() {
     LazyLock::force(&LEFT_BEHIND);
     LazyLock::force(&ROOM_READ_AT);
     LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
+}
+
+/// The outcome of one challenge module's lookup: `reused`, `built`, `refused`, `error` or
+/// `rebuilt`.
+pub fn module_lookup(outcome: &str) {
+    MODULES.with_label_values(&[outcome]).inc();
+}
+
+/// A module built again under a key that had a record: `same` or `different` bytes.
+pub fn module_rebuilt(bytes: &str) {
+    MODULE_REBUILDS.with_label_values(&[bytes]).inc();
+}
+
+pub fn modules_recorded(visibility: &str, n: u64) {
+    MODULES_RECORDED.with_label_values(&[visibility]).inc_by(n);
 }
 
 /// A run the cluster had no room for: its job was `queued` again or `ended`.
@@ -368,6 +427,9 @@ mod tests {
     #[tokio::test]
     async fn metrics_render() {
         super::run_finished("pass", 12.0);
+        super::module_lookup("reused");
+        super::modules_recorded("public", 2);
+        super::module_rebuilt("different");
         let sampled_at = 1_767_456_010;
         {
             let _guard = super::lock_snapshot();
@@ -425,6 +487,9 @@ mod tests {
         assert!(unknown.contains("qed_verify_run_slots -1"));
         assert!(!unknown.contains("qed_verify_left_behind{"));
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
+        assert!(text.contains("qed_module_reuse_total{outcome=\"reused\"} 1"));
+        assert!(text.contains("qed_modules_recorded_total{visibility=\"public\"} 2"));
+        assert!(text.contains("qed_module_rebuilds_total{bytes=\"different\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
         assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));

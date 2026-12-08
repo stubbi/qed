@@ -65,6 +65,32 @@ fn violations(doc: &Value, method: &str, path: &str, status: u16, body: &str) ->
         .collect()
 }
 
+/// Descriptions of reuse distinguish the prior accepted build from any checks the current
+/// run might skip.
+#[test]
+fn reuse_descriptions_do_not_claim_that_later_checks_ran() {
+    let doc = qed_web::openapi::document("https://qedsquare.com");
+    let schemas = &doc["components"]["schemas"];
+    for description in [
+        &schemas["Step"]["properties"]["reused_from"]["description"],
+        &schemas["TheoremRecord"]["properties"]["reused_modules"]["description"],
+        &schemas["ModuleRecord"]["description"],
+    ] {
+        assert!(
+            description
+                .as_str()
+                .is_some_and(|s| s.contains("if they run")),
+            "{description}"
+        );
+    }
+    for docs in [
+        include_str!("../../../docs/api.md"),
+        include_str!("../../../skill/qed/SKILL.md"),
+    ] {
+        assert!(docs.contains("if they run"));
+    }
+}
+
 #[tokio::test]
 async fn answers_match_the_generated_schemas() {
     let Some(db) = fresh_db().await else {
@@ -103,6 +129,11 @@ async fn answers_match_the_generated_schemas() {
     .await
     .expect("an unlisted theorem");
 
+    let (module_key, module_source): (String, String) =
+        sqlx::query_as("select key, source_sha256 from module_records limit 1")
+            .fetch_one(&db.pool)
+            .await
+            .expect("a seeded module record");
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
     let mut calls = vec![
@@ -141,6 +172,19 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         post("/api/v1/statements/find", json!({})),
+        get(&format!("/api/v1/modules/{module_key}")),
+        get("/api/v1/modules/not-a-key"),
+        get(&format!("/api/v1/modules/{}", "0".repeat(64))),
+        get(&format!("/api/v1/modules/{module_key}/compiled")),
+        post(
+            "/api/v1/modules/find",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source}),
+        ),
+        post(
+            "/api/v1/modules/find",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": "1".repeat(64), "lean_sha256": "2".repeat(64)}),
+        ),
+        post("/api/v1/modules/find", json!({"environment": "x"})),
         post("/api/v1/witness-runs", json!({"nonsense": true})),
         get("/api/v1/status"),
         get("/api/v1/version"),
@@ -179,6 +223,8 @@ async fn answers_match_the_generated_schemas() {
     let needs_data: BTreeSet<(String, String)> = [
         ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
         ("get", "/api/v1/verifications/{id}/files/{name}"),
+        // The seeded module's file is in no blob store.
+        ("get", "/api/v1/modules/{key}/compiled"),
         ("post", "/api/v1/witness-runs"),
         ("post", "/api/v1/verification-batches"),
         ("get", "/api/v1/verification-batches/{id}"),
@@ -264,6 +310,11 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
+        ("get_module", json!({"key": module_key})),
+        (
+            "find_module",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source, "imports": []}),
+        ),
         ("list_fields", json!({})),
         ("get_verification", json!({"id": vid})),
         (

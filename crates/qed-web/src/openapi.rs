@@ -8,6 +8,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Value, json};
 
 use crate::api::FindBody;
+use crate::modules::FindModuleBody;
 use crate::responses as r;
 
 /// The paths the document describes, as `(method, path)`, for the route test and the docs.
@@ -24,6 +25,9 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/suggest"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
+    ("get", "/api/v1/modules/{key}"),
+    ("get", "/api/v1/modules/{key}/compiled"),
+    ("post", "/api/v1/modules/find"),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
     ("post", "/api/v1/verification-batches"),
@@ -151,6 +155,9 @@ pub fn document(origin: &str) -> Value {
     let status = s.out::<r::Status>();
     let version = s.out::<r::Version>();
     let find_body = s.inp::<FindBody>();
+    let module_record = s.out::<r::ModuleRecord>();
+    let module_match = s.out::<r::ModuleMatch>();
+    let find_module_body = s.inp::<FindModuleBody>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
     let batch_request = s.inp::<qed_source::verification::Batch>();
     let batch_evidence = s.out::<qed_core::db::verification_batches::Evidence>();
@@ -234,6 +241,50 @@ pub fn document(origin: &str) -> Value {
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches)}))
             }
         },
+        "/api/v1/modules/{key}": {"get": {
+            "tags": ["modules"], "operationId": "getModule", "summary": "A module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed",
+            "description": "The record, its status (what the kernels did, nothing about axioms or sorry) and the date of the run behind it, the verification and attestation whose build step compiled it, and where to download the compiled file. A verification client's credential (Bearer qedv_…) also finds its own private records; any other request finds public ones. A private record another client owns answers 404, as a missing one does. A key may be sent in capitals.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits")],
+            "responses": with(json!({"200": ok("The module record", module_record), "401": err("The verification client credential is not current"), "404": err("QED has no module record with this key that the request may see")}))
+        }},
+        "/api/v1/modules/{key}/compiled": {"get": {
+            "tags": ["modules"], "operationId": "getModuleFile", "summary": "Download a recorded module's compiled file",
+            "description": "The bytes the record's run sealed, streamed as stored and never compressed, and checked against their SHA-256 as they go: a file that does not match ends in an error before its last chunk. HEAD answers with the size and reads nothing. One byte range (Range: bytes=…, with If-Range set to the ETag) resumes a download: a part goes out unchecked, so check the whole file against X-QED-SHA256. Several ranges, or an If-Range that does not match, get the whole file. A server sends at most 16 files at once and 2 to one client (an IPv4 address or an IPv6 /64); a download that stalls for 60 seconds or runs for 15 minutes ends, and so does a connection whose client takes nothing for 60 seconds.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits"),
+                           query("verification_id", "Download only the record from this verification, if the request may see it. Omit to prefer the public record, else the client's own.", json!({"type": "string", "format": "uuid"})),
+                           {"name": "Range", "in": "header", "required": false, "description": "One byte range, such as bytes=1048576-", "schema": {"type": "string"}},
+                           {"name": "If-Range", "in": "header", "required": false, "description": "The ETag of the file a range continues", "schema": {"type": "string"}}],
+            "responses": with(json!({
+                "200": {"description": "The compiled module (a Lean .olean file)",
+                        "headers": {"X-QED-SHA256": {"description": "The file's SHA-256, the record's compiled.sha256", "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+                                    "ETag": {"description": "The file's SHA-256, quoted", "schema": {"type": "string"}},
+                                    "Accept-Ranges": {"description": "bytes", "schema": {"type": "string"}},
+                                    "Content-Length": {"description": "The file's size in bytes, the record's compiled.bytes", "schema": {"type": "integer"}}},
+                        "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                "206": {"description": "The bytes of one range, unchecked",
+                        "headers": {"Content-Range": {"description": "The range and the file's size, such as bytes 1048576-2097151/4194304", "schema": {"type": "string"}},
+                                    "X-QED-SHA256": {"description": "The whole file's SHA-256", "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+                                    "ETag": {"description": "The file's SHA-256, quoted", "schema": {"type": "string"}},
+                                    "Content-Length": {"description": "The range's size in bytes", "schema": {"type": "integer"}}},
+                        "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                "400": err("Invalid key or verification ID"),
+                "401": err("The verification client credential is not current"),
+                "404": err("QED has no matching module record that the request may see"),
+                "429": err("This client has 2 downloads open (too_many_downloads), or used its reads for this window (rate_limited). Retry-After says when to send again."),
+                "416": err("The range starts past the end of the file (range_not_satisfiable). Content-Range gives the size."),
+                "500": err("The record stands, but storage has no file under its SHA-256 (missing_file). Sending again will not help."),
+                "503": err("Every download slot is taken, storage did not answer, or this server keeps no compiled modules. Retry-After says when to send again.")
+            }))
+        }},
+        "/api/v1/modules/find": {"post": {
+            "tags": ["modules"], "operationId": "findModule", "summary": "Has QED compiled this module already?",
+            "description": "Looks a module up by what its key is made from: the environment, the module name, its source's SHA-256 and the compiled SHA-256 of each module compiled before it. Without lean_sha256 or environment_image it matches a record of any lean build or library image of the environment. Counted against the read limit.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "requestBody": request(find_module_body),
+            "responses": with(json!({"200": ok("The record, when QED has one the request may see", module_match), "401": err("The verification client credential is not current"), "422": err("QED has no environment with this id (unknown_environment)")}))
+        }},
         "/api/v1/witness-runs": {"post": {
             "tags": ["verifications"], "operationId": "postWitnessRun", "summary": "Post a signed witness run",
             "description": "The qed.witness-run/v1 file qed-verify writes, unchanged. QED verifies its signature against a registered key and compares it with its latest run of the same subject.",
@@ -259,10 +310,11 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/verification-batches/{id}/items/{item}/verification": {"get": {
             "tags": ["submissions"], "operationId": "getVerificationBatchEvidence",
-            "summary": "Read the sealed evidence for a completed private request",
+            "summary": "Read the sealed evidence of a private verification attempt",
             "security": [{"qedVerificationToken": []}],
-            "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID")],
-            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
+            "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID"),
+                query("verification_id", "Exact finished verification of this item, even while its job retries. Omit to read the latest finished verification of a completed item.", json!({"type": "string", "format": "uuid"}))],
+            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "400": err("Invalid verification ID"), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",
@@ -345,7 +397,7 @@ pub fn document(origin: &str) -> Value {
         },
         "servers": [{"url": origin}],
         "tags": [
-            {"name": "theorems"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
+            {"name": "theorems"}, {"name": "modules"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
         ],
         "paths": paths,
         "components": {
