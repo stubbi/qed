@@ -1835,6 +1835,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         allow_shared_module_replay: false,
         replay_memory_canary: false,
         stage_codec_canary: false,
+        comparator_derive_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;

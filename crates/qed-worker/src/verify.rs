@@ -325,6 +325,8 @@ async fn run_created(
         replay_memory_canary: app.kube.is_some()
             && app.config.allows_replay_memory_canary(env, spec),
         stage_codec_canary: app.kube.is_some() && app.config.allows_stage_codec_canary(env, spec),
+        comparator_derive_canary: app.kube.is_some()
+            && app.config.allows_comparator_derive_canary(env, spec),
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks)

@@ -321,6 +321,7 @@ async fn run_in_mode(
         false,
         false,
         false,
+        false,
     )
     .await
 }
@@ -333,7 +334,7 @@ async fn run_with_comparator(
     counts: bool,
 ) -> Run {
     run_with_options(
-        root, places, script, exports, None, false, counts, false, false,
+        root, places, script, exports, None, false, counts, false, false, false,
     )
     .await
 }
@@ -349,6 +350,7 @@ async fn run_with_options(
     counts: bool,
     replay_memory_canary: bool,
     stage_codec_canary: bool,
+    comparator_derive_canary: bool,
 ) -> Run {
     let mut env = environment(root);
     env.comparator.as_mut().unwrap().counts = counts;
@@ -394,6 +396,7 @@ async fn run_with_options(
         allow_shared_module_replay,
         replay_memory_canary,
         stage_codec_canary,
+        comparator_derive_canary,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -748,6 +751,7 @@ async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallba
         false,
         true,
         true,
+        false,
     )
     .await;
     let module: Vec<_> = r
@@ -862,6 +866,162 @@ async fn the_module_check_writes_nothing_and_only_advisory_readers_are_sized() {
     assert_eq!(required_cmp.memory, None);
 }
 
+#[tokio::test]
+async fn local_advisory_derivation_removes_only_the_duplicate_staged_export() {
+    let baseline_root = tempfile::tempdir().unwrap();
+    let baseline = run_in(baseline_root.path(), 8, all_exit_0, true).await;
+    let selected_root = tempfile::tempdir().unwrap();
+    let selected = run_with_options(
+        selected_root.path(),
+        8,
+        all_exit_0,
+        true,
+        None,
+        true,
+        false,
+        false,
+        false,
+        true,
+    )
+    .await;
+    let compare = |r: &Run| {
+        r.commands
+            .iter()
+            .find(|c| step_of(c) == "compare:comparator")
+            .unwrap()
+            .clone()
+    };
+    let direct = compare(&baseline);
+    let wrapped = compare(&selected);
+    assert_eq!(wrapped.argv[1], "comparator-derive");
+    let separator = wrapped.argv.iter().position(|a| a == "--").unwrap();
+    let normalize = |a: &str, root: &Path| {
+        a.replace(&root.display().to_string(), "/root").replace(
+            "comparator/tmp/solution-as-target.ndjson",
+            "exports/solution-as-target.ndjson",
+        )
+    };
+    assert_eq!(
+        direct
+            .argv
+            .iter()
+            .map(|a| normalize(a, baseline_root.path()))
+            .collect::<Vec<_>>(),
+        wrapped.argv[separator + 1..]
+            .iter()
+            .map(|a| normalize(a, selected_root.path()))
+            .collect::<Vec<_>>()
+    );
+    assert!(wrapped.rw.is_empty() && !wrapped.network && wrapped.scratch.len() == 1);
+    assert_eq!(
+        direct
+            .ro
+            .iter()
+            .map(|p| normalize(&p.display().to_string(), baseline_root.path()))
+            .collect::<Vec<_>>(),
+        wrapped
+            .ro
+            .iter()
+            .map(|p| normalize(&p.display().to_string(), selected_root.path()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        direct
+            .scratch
+            .iter()
+            .map(|p| normalize(&p.display().to_string(), baseline_root.path()))
+            .collect::<Vec<_>>(),
+        wrapped
+            .scratch
+            .iter()
+            .map(|p| normalize(&p.display().to_string(), selected_root.path()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(wrapped.memory, direct.memory);
+    assert_eq!(wrapped.timeout, direct.timeout);
+    let step = selected.step("compare:comparator");
+    let legacy_step = baseline.step("compare:comparator");
+    let original = selected
+        .attestation
+        .evidence
+        .exports
+        .iter()
+        .find(|e| e.role == "solution")
+        .unwrap();
+    assert_eq!(
+        step.outputs["original_solution_export_sha256"],
+        json!(original.sha256)
+    );
+    assert_eq!(
+        step.outputs["original_solution_export_bytes"],
+        json!(original.bytes)
+    );
+    assert_eq!(
+        step.outputs["solution_export_sha256"],
+        legacy_step.outputs["solution_export_sha256"]
+    );
+    assert_eq!(
+        step.outputs["solution_derivation"],
+        json!("comparator-job/v1")
+    );
+    assert!(
+        !selected_root
+            .path()
+            .join("work-8/exports/solution-as-target.ndjson")
+            .exists()
+    );
+    assert_eq!(
+        selected.attestation.claim.result,
+        baseline.attestation.claim.result
+    );
+    assert_eq!(step.verdict, legacy_step.verdict);
+    assert!(!step.counts);
+    let fault_root = tempfile::tempdir().unwrap();
+    let fault = run_with_options(
+        fault_root.path(),
+        8,
+        |step| if step == "compare:comparator" { 70 } else { 0 },
+        true,
+        None,
+        true,
+        false,
+        false,
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(fault.step("compare:comparator").verdict, StepVerdict::Fault);
+    assert_eq!(
+        fault.attestation.claim.result,
+        baseline.attestation.claim.result
+    );
+
+    let counted_root = tempfile::tempdir().unwrap();
+    let counted = run_with_options(
+        counted_root.path(),
+        8,
+        all_exit_0,
+        true,
+        None,
+        true,
+        true,
+        false,
+        false,
+        true,
+    )
+    .await;
+    assert!(counted.step("compare:comparator").counts);
+    let cmp = compare(&counted);
+    assert_eq!(cmp.argv[0], format!("{BIN}/lake"));
+    assert_eq!(cmp.memory, None);
+    assert!(
+        counted_root
+            .path()
+            .join("work-8/exports/solution-as-target.ndjson")
+            .exists()
+    );
+}
+
 /// The kernels that read an export run at once, each at its place in the profile's order; an
 /// advisory one asks for memory in proportion to the export, a counted one for the default.
 #[tokio::test]
@@ -909,6 +1069,7 @@ async fn kernels_run_at_once_in_their_places() {
         allow_shared_module_replay: false,
         replay_memory_canary: false,
         stage_codec_canary: false,
+        comparator_derive_canary: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

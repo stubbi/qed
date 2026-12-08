@@ -197,6 +197,8 @@ pub struct Context<'a> {
     pub replay_memory_canary: bool,
     /// Trusted exact-pair gzip staging trial; never set by a submitted spec.
     pub stage_codec_canary: bool,
+    /// Trusted, exact advisory Statement pair trial with a compatible pinned verifier.
+    pub comparator_derive_canary: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -985,7 +987,7 @@ impl<'a> Context<'a> {
 }
 
 /// Parse an export a step wrote, as a regular file only.
-fn open_export(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_export(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -1872,6 +1874,15 @@ pub fn rename_for_comparator(
     to: &str,
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(solution)?;
+    std::fs::write(out, rename_for_comparator_text(&text, from, to)?)?;
+    Ok(())
+}
+
+pub(crate) fn rename_for_comparator_text(
+    text: &str,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<String> {
     let mut names: BTreeMap<String, u64> = BTreeMap::new();
     let mut full: Vec<String> = vec![String::new()];
     let mut keep = Vec::new();
@@ -1939,8 +1950,7 @@ pub fn rename_for_comparator(
     decl["thm"]["name"] = json!(pre);
     decl["thm"]["all"] = json!([pre]);
     keep.push(decl.to_string());
-    std::fs::write(out, keep.join("\n") + "\n")?;
-    Ok(())
+    Ok(keep.join("\n") + "\n")
 }
 
 /// Where each step after a pair's challenge build goes in the record: its place in a run that
@@ -2110,6 +2120,7 @@ async fn analyze_pair(
 enum CompareStep {
     Run(Box<Command>, BTreeMap<String, Value>),
     Unrun(String),
+    Fault(String),
 }
 
 /// The comparator's command, with its inputs written: the solution's export with the candidate
@@ -2122,6 +2133,7 @@ fn comparator_command(
     pair: Option<&PairVerdict>,
     ch_export: &Path,
     sol_export: &Path,
+    exports: &[ExportRef],
 ) -> anyhow::Result<CompareStep> {
     let Some(cmp) = &ctx.env.comparator else {
         return Ok(CompareStep::Unrun("not applicable: no comparator".into()));
@@ -2140,13 +2152,33 @@ fn comparator_command(
     };
     let dir = w.join("comparator");
     mkdir(&dir)?;
-    let renamed = w.join("exports/solution-as-target.ndjson");
-    let prep = match spec.style {
-        PairStyle::Statement => {
-            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target)
-                .map(|_| renamed.clone())
+    use crate::comparator_derivation::{self, Identity};
+    let tmp = dir.join("tmp");
+    let local = ctx.comparator_derive_canary && !cmp.counts && spec.style == PairStyle::Statement;
+    let mut derivation = None;
+    if local {
+        let Some(sealed) = exports.iter().find(|e| e.role == "solution") else {
+            return Ok(CompareStep::Fault(
+                "the solution export identity is absent".into(),
+            ));
+        };
+        let original = Identity {
+            sha256: sealed.sha256.clone(),
+            bytes: sealed.bytes,
+        };
+        match comparator_derivation::trial(sol_export, &original, &p.theorem, &spec.target) {
+            Ok(Some(expected)) => derivation = Some((original, expected)),
+            Ok(None) => {}
+            Err(e) => return Ok(CompareStep::Fault(format!("comparator preparation: {e}"))),
         }
-        PairStyle::SameName => Ok(sol_export.to_path_buf()),
+    }
+    let prep = match (spec.style, &derivation) {
+        (PairStyle::Statement, Some(_)) => Ok(tmp.join("solution-as-target.ndjson")),
+        (PairStyle::Statement, None) => {
+            let renamed = w.join("exports/solution-as-target.ndjson");
+            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target).map(|_| renamed)
+        }
+        (PairStyle::SameName, _) => Ok(sol_export.to_path_buf()),
     };
     let theorem_names = match spec.style {
         PairStyle::Statement => vec![spec.target.clone()],
@@ -2177,8 +2209,35 @@ fn comparator_command(
     ];
     // The comparator writes each kernel's configuration to a temporary file before it runs the
     // kernel. The sandbox's /tmp belongs to root, and nothing reads these files afterwards.
-    let tmp = dir.join("tmp");
     mkdir(&tmp)?;
+    let argv = match &derivation {
+        None => argv,
+        Some((original, expected)) => {
+            let mut wrapper = vec![
+                "/usr/local/bin/qed-verify".into(),
+                "comparator-derive".into(),
+                "--source".into(),
+                sol_export.display().to_string(),
+                "--source-sha256".into(),
+                original.sha256.clone(),
+                "--source-bytes".into(),
+                original.bytes.to_string(),
+                "--renamed".into(),
+                sol.display().to_string(),
+                "--renamed-sha256".into(),
+                expected.sha256.clone(),
+                "--renamed-bytes".into(),
+                expected.bytes.to_string(),
+                "--from".into(),
+                p.theorem.clone(),
+                "--to".into(),
+                spec.target.clone(),
+                "--".into(),
+            ];
+            wrapper.extend(argv);
+            wrapper
+        }
+    };
     let mut c = ctx.base_cmd(argv, &dir);
     c.env = vec![
         (
@@ -2193,14 +2252,36 @@ fn comparator_command(
     c.scratch.push(tmp);
     // The advisory comparator reads these exact exports, including a renamed
     // solution when needed. Counted comparisons keep the executor's full limit.
-    c.memory = comparator_memory_hint(cmp.counts, ch_export, &sol);
+    // The local derivation uses the same reader estimate; prepare and compare run in turn.
+    c.memory = match &derivation {
+        Some((_, expected)) => Some(export_reader_memory_bytes(
+            std::fs::metadata(ch_export)?
+                .len()
+                .saturating_add(expected.bytes),
+        )),
+        None => comparator_memory_hint(cmp.counts, ch_export, &sol),
+    };
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
-    outputs.insert(
-        "solution_export_sha256".into(),
-        json!(file_sha256(&sol).unwrap_or_default()),
-    );
+    if let Some((original, expected)) = derivation {
+        outputs.insert(
+            "original_solution_export_sha256".into(),
+            json!(original.sha256),
+        );
+        outputs.insert(
+            "original_solution_export_bytes".into(),
+            json!(original.bytes),
+        );
+        outputs.insert("solution_export_sha256".into(), json!(expected.sha256));
+        outputs.insert("solution_export_bytes".into(), json!(expected.bytes));
+        outputs.insert("solution_derivation".into(), json!("comparator-job/v1"));
+    } else {
+        outputs.insert(
+            "solution_export_sha256".into(),
+            json!(file_sha256(&sol).unwrap_or_default()),
+        );
+    }
     Ok(CompareStep::Run(Box::new(c), outputs))
 }
 
@@ -2217,6 +2298,10 @@ fn export_reader_memory(exports: &[&Path]) -> u64 {
         .iter()
         .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .fold(0u64, u64::saturating_add);
+    export_reader_memory_bytes(bytes)
+}
+
+fn export_reader_memory_bytes(bytes: u64) -> u64 {
     (512u64 << 20).saturating_add(bytes.saturating_mul(8))
 }
 
@@ -2713,6 +2798,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                             analysis.pair.as_ref(),
                             &ch_export,
                             &sol_export,
+                            &analysis.exports,
                         )?,
                     )),
                     _ => None,
@@ -2739,6 +2825,17 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                             CompareStep::Unrun(why) => {
                                 r.skipped_at(idx, name, StepKind::Compare, cmp.counts, &why)
                                     .await
+                            }
+                            CompareStep::Fault(why) => {
+                                r.unrun_at(
+                                    idx,
+                                    name,
+                                    StepKind::Compare,
+                                    cmp.counts,
+                                    StepVerdict::Fault,
+                                    &why,
+                                )
+                                .await
                             }
                             CompareStep::Run(c, outputs) => {
                                 let ran = r

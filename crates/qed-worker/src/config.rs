@@ -32,6 +32,8 @@ pub struct Config {
     pub replay_memory_canary: bool,
     /// Operator-only gzip1 trial on the same exact shared replay canary.
     pub stage_codec_canary: bool,
+    /// Exact verifier image qualified for local advisory comparator derivation.
+    pub comparator_derive_canary: Option<String>,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -237,6 +239,19 @@ impl Config {
             && self.shared_module_replay.allows(env, spec)
     }
 
+    pub fn allows_comparator_derive_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.comparator_derive_canary.as_ref().is_some_and(|image| {
+            image == &self.verify_image && env.images.get("verify") == Some(image)
+        }) && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+            && matches!(spec, Spec::Pair(p) if p.style == qed_verify::spec::PairStyle::Statement)
+            && env.comparator.as_ref().is_some_and(|cmp| !cmp.counts)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -289,6 +304,24 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_STAGE_CODEC_CANARY must be unset or gzip1"),
         };
+        let verify_image = var("QED_VERIFY_IMAGE").unwrap_or_default();
+        let comparator_derive_canary = var("QED_COMPARATOR_DERIVE_CANARY");
+        if let Some(image) = &comparator_derive_canary {
+            anyhow::ensure!(
+                executor == "kube"
+                    && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                    && image.split_once("@sha256:").is_some_and(|(name, digest)| {
+                        !name.is_empty()
+                            && !name.contains('@')
+                            && !name.chars().any(char::is_whitespace)
+                            && digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    }),
+                "QED_COMPARATOR_DERIVE_CANARY requires the exact shared Kubernetes canary and immutable verifier reference"
+            );
+        }
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -303,6 +336,7 @@ impl Config {
             shared_module_replay,
             replay_memory_canary,
             stage_codec_canary,
+            comparator_derive_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -354,7 +388,7 @@ impl Config {
                 .unwrap_or(120),
             pisa_url: var("QED_PISA_URL"),
             namespace: var("QED_VERIFY_NAMESPACE").unwrap_or_else(|| "qed-verify".into()),
-            verify_image: var("QED_VERIFY_IMAGE").unwrap_or_default(),
+            verify_image,
             runtime_class: var("QED_VERIFY_RUNTIME_CLASS").unwrap_or_else(|| "gvisor-qed".into()),
         })
     }
@@ -800,6 +834,53 @@ mod tests {
             comparators: vec![],
         });
         assert!(!codec_policy.allows_stage_codec_canary(&env, &unrelated_project));
+        let verify = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "c".repeat(64));
+        let derive = |policy: &str, trial: Option<&str>, executor: &str, image: &str| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(policy),
+                    "QED_COMPARATOR_DERIVE_CANARY" => trial,
+                    "QED_VERIFY_IMAGE" => Some(image),
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        env.images.insert("verify".into(), verify.clone());
+        // Qualify only an advisory comparator.
+        let mut advisory = env.clone();
+        advisory
+            .comparator
+            .as_mut()
+            .expect("fixture has a comparator")
+            .counts = false;
+        let disabled = derive(&canary, None, "kube", &verify)?;
+        assert!(!disabled.allows_comparator_derive_canary(&advisory, &spec));
+        let selected = derive(&canary, Some(&verify), "kube", &verify)?;
+        assert!(selected.allows_comparator_derive_canary(&advisory, &spec));
+        let mut required = advisory.clone();
+        required.comparator.as_mut().unwrap().counts = true;
+        assert!(!selected.allows_comparator_derive_canary(&required, &spec));
+        assert!(!selected.allows_comparator_derive_canary(&changed_env, &spec));
+        assert!(!selected.allows_comparator_derive_canary(&advisory, &unrelated_project));
+        let mut different = p.clone();
+        different.solution.text.push(' ');
+        assert!(!selected.allows_comparator_derive_canary(&advisory, &Spec::Pair(different)));
+        let mut wrong_verify = advisory.clone();
+        wrong_verify.images.insert("verify".into(), "other".into());
+        assert!(!selected.allows_comparator_derive_canary(&wrong_verify, &spec));
+        for policy in ["off", "all"] {
+            assert!(derive(policy, Some(&verify), "kube", &verify).is_err());
+        }
+        assert!(derive(&canary, Some(&verify), "local", &verify).is_err());
+        let newer = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "d".repeat(64));
+        let moved = derive(&canary, Some(&verify), "kube", &newer)?;
+        let mut newer_env = advisory.clone();
+        newer_env.images.insert("verify".into(), newer);
+        assert!(!moved.allows_comparator_derive_canary(&newer_env, &spec));
+        assert!(derive(&canary, Some("latest"), "kube", "latest").is_err());
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {
