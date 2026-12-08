@@ -31,7 +31,8 @@ jobs. A process-local map cannot repair these gaps.
 
 Use additive Postgres migrations and the existing worker role. No Node access,
 extra service, new privileged agent or persistent anchor Pod is needed.
-The following are proposed rows, not an implemented schema.
+The following are proposed rows. The held partial implementation in migration
+0405 is described below; the external authority and drain records remain proposed.
 
 | Row | Fields and constraints |
 | --- | --- |
@@ -193,11 +194,68 @@ to be reviewed separately; it is not authorized by this prototype.
   the existing autoscaler cap. Use ADR 0040's throughput and latency goals.
   Report cold scale-up separately and do not raise the node minimum.
 
-The pure prototype has no live dispatcher, database migration or Cloud
-change. Its tests cover allocation order, unknown and contradictory
+The original pure prototype had no dispatcher or migration. Neither it
+nor the held ledger below is deployed; no Cloud change is proposed. Its tests cover allocation order, unknown and contradictory
 assignments, cancellation, draining nodes, late objects, restart fencing
 and conservative restoration. Regressions cover late Pods during drain and
 after restart, invalidating prior retirement, and refusing reused grant
 identities after full drain or restore. The parser and spec tests check independent
 exact identity selection, bounded list size, and singleton node affinity
 without broadening existing terms.
+
+## Held Postgres grant ledger
+
+Migration 0405 in this draft introduces the scope, retained reservation,
+immutable Job grant, immutable rendered-spec digest and shared Job/Pod
+UID tables. It is an additive held schema, not a dispatch adapter. It is
+based on the pure model in this branch. Migration 0404 is reserved for
+the independent artifact ledger; integrate that migration before any
+deployment of this draft.
+
+The scope row is the transaction lock. Initial acquisition creates a
+closed scope at epoch one. Compare-and-swap writer handoff increments
+the epoch by exactly one, closes the scope and marks retained runs
+draining in the same transaction. A stale generation cannot append
+grants, bind a spec or record an observation. Grant allocation records
+the run and its unique claim name before any future external authority;
+the immutable grant and Job name are never deleted. A separate
+append-only row binds the exact rendered spec digest without storing
+signed URLs. No method issues a submit permit or calls Kubernetes.
+
+The initial transaction excludes every retained known node and refuses
+an unknown or ambiguous assignment, more than three retained runs, or
+a closed scope. Unique indexes additionally enforce one unresolved
+reservation and one reservation per known node. The initial reservation
+trigger locks the scope and refuses closed or stale epochs. Follow-up
+grants require the existing exact node. Fair admission order remains a
+requirement on the future trusted queue adapter.
+
+The current writer may record exact Job and owned-Pod identities after
+a grant is bound. A Job-only observation cannot assign its node.
+A shared UID relation prevents aliasing across Job and Pod kinds and
+across grants in the same scope. Contradictory readbacks quarantine all
+implicated retained reservations and never replace observed nodes or
+identities. A late observation can be recorded for cleanup, but cannot
+adopt an old grant for new work.
+
+The worker role cannot open a scope, release a reservation, change a
+rendered spec digest, delete a grant, or delete a writer record. It can
+only advance the writer or conservatively record assignment/drain
+state. The trusted Ledger methods enforce generation checks; raw worker-role
+DML is not an independent authenticator of the current writer or observed
+objects. The future adapter must use the fenced methods. The web and signer cannot read the ledger. No method accepts a
+boolean as evidence that external create authority has closed or that
+a Job, Pod or PVC is gone. There is no drain-complete/release API.
+A scope cannot open while any retained reservation remains.
+
+A real scope opening will need a separately reviewed transition
+after authoritative proof of closed writers, verified namespaced
+objects, and confirmed external drain. No such proof is supplied by
+this change, the current worker lease, or the Kubernetes Role.
+A later adapter must establish exact claim UID and object/spec
+readback, persist the per-operation create authority and qualify
+one-use external submission/closure. Keep the configuration disabled
+until then. Isolated database tests may arrange an empty open scope as
+the migration owner to exercise transaction semantics; this fixture
+is not available to the production worker and establishes no actual
+external readiness or drain.
