@@ -764,9 +764,11 @@ fn mkdir(p: &Path) -> anyhow::Result<()> {
 }
 
 fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
+    // A captured retry head starts with the final process's own bytes, not a command header.
+    // Keep the ordinary path's existing treatment of the head.
     let first = String::from_utf8_lossy(head)
         .lines()
-        .skip(1)
+        .skip(usize::from(o.retry_log_head.is_none()))
         .find(|l| !l.trim().is_empty())
         .map(|l| l.chars().take(200).collect::<String>())
         .unwrap_or_default();
@@ -901,6 +903,7 @@ impl<'a> Context<'a> {
             prestage: None,
             memory: None,
             replay_memory_canary: false,
+            replay_retry_deadline: None,
         }
     }
 
@@ -4624,6 +4627,28 @@ mod tests {
         assert_eq!(
             replaced_packages(&[p("mathlib", "aaa"), p("batteries", "ccc")], &env),
             ["batteries at ccc (the environment has bbb)"]
+        );
+    }
+
+    #[test]
+    fn the_final_memory_retry_diagnostic_can_be_its_first_line() {
+        let body = b"first final diagnostic\nsecond final diagnostic\n";
+        let outcome = Outcome {
+            exit_code: Some(1),
+            retry_log_head: Some(body.to_vec()),
+            ..Default::default()
+        };
+        let (verdict, why) = classify_kernel(&outcome, body, Path::new("/"));
+        assert_eq!(verdict, StepVerdict::Rejected);
+        assert!(why.ends_with("first final diagnostic"), "{why}");
+        let original = Outcome {
+            retry_log_head: None,
+            ..outcome
+        };
+        let (_, why) = classify_kernel(&original, body, Path::new("/"));
+        assert!(
+            why.ends_with("second final diagnostic"),
+            "keep ordinary diagnostic behavior: {why}"
         );
     }
 

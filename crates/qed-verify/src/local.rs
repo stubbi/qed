@@ -52,6 +52,8 @@ pub struct Command {
     pub memory: Option<u64>,
     /// Trusted pipeline-only canary. A reduced-memory failure cannot settle a counted replay.
     pub replay_memory_canary: bool,
+    /// Trusted absolute deadline for a full-limit retry of this replay canary.
+    pub replay_retry_deadline: Option<Instant>,
 }
 
 /// The one set of files the trusted pipeline can prepare together before independent steps.

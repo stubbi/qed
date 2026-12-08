@@ -308,8 +308,9 @@ unsuccessful returned outcome requires one complete invocation of the same comma
 only that result may decide the check. An actual API-reported memory kill is recorded separately
 from another failure. Typed executor errors, including refusals for room, propagate. Deduct elapsed
 work from the original command budget, round down, and observe the 60 s enforceable pod floor.
-Recheck the remaining budget after staging, memory and placement waits before submitting the full
-retry. Existing pod and Job deadlines and the Job's startup margin still apply. Insufficient
+Carry an absolute deadline into each full-limit retry, including singleton replay. Recheck the
+remaining budget after staging, memory, placement and the final volume lock immediately before
+submitting the retry Job. Existing pod and Job deadlines and the Job's startup margin still apply. Insufficient
 retry budget is a fault, never a rejection or a reason to try singleton replay at 5 GiB.
 If the full shared attempt runs out of memory, its complete per-module fallback uses 10 GiB as
 before and takes the remaining budget. Keep all attempt timings and status in order. The

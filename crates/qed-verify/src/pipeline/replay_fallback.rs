@@ -106,8 +106,12 @@ pub(super) async fn run(
     // The second attempt shares the first attempt's budget. Round down to whole seconds, as a
     // Kubernetes Job's deadline is specified in seconds. Some executors raise short deadlines;
     // do not retry when the remaining budget is below the executor's enforceable minimum.
-    let elapsed = start.elapsed().max(Duration::from_millis(first.wall_ms));
+    let observed = Instant::now();
+    let elapsed = observed
+        .saturating_duration_since(start)
+        .max(Duration::from_millis(first.wall_ms));
     let remaining = cmd.timeout.saturating_sub(elapsed).as_secs();
+    let tier = cmd.replay_memory_canary;
     let mut evidence = json!({
         "first": attempt(&first, "shared"),
         "fallback_command": fallback.recorded_argv,
@@ -131,6 +135,23 @@ pub(super) async fn run(
         };
     }
 
+    let retry_deadline = if tier {
+        // Carry the remaining budget, including any wait to send the log or prepare the next
+        // Job, to the executor. A stale duration must not start a late singleton replay.
+        let Some(deadline) = observed.checked_add(Duration::from_secs(remaining)) else {
+            evidence["skipped_reason"] = json!("absolute retry deadline is out of range");
+            return Replay {
+                outcome: Ok(first),
+                evidence: Some(evidence),
+                retried: false,
+                prior_usage: Outcome::default(),
+            };
+        };
+        Some(deadline)
+    } else {
+        cmd.replay_retry_deadline
+    };
+
     let _ = log
         .send(
             format!(
@@ -143,12 +164,12 @@ pub(super) async fn run(
     // The read-only sealed inputs, isolation, environment, stage and binary stay the same.
     // A reduced-tier trial has already been followed by a full-tier invocation if it failed.
     // Any subsequent singleton fallback must run at the full limit too.
-    let tier = cmd.replay_memory_canary;
     let retry = Command {
         argv: fallback.argv,
         timeout: Duration::from_secs(remaining),
         memory: if tier { None } else { cmd.memory },
         replay_memory_canary: false,
+        replay_retry_deadline: retry_deadline,
         ..cmd
     };
     let result = if tier {
@@ -376,6 +397,10 @@ mod tests {
         assert!(commands[0].replay_memory_canary);
         assert_eq!(commands[1].memory, None);
         assert!(!commands[1].replay_memory_canary);
+        let deadline = commands[1]
+            .replay_retry_deadline
+            .expect("full singleton fallback keeps the absolute budget");
+        assert!(deadline.saturating_duration_since(Instant::now()) <= commands[1].timeout);
         let final_outcome = run.outcome.unwrap();
         assert_eq!(final_outcome.exit_code, Some(0));
         assert_eq!(

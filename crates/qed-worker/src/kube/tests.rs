@@ -1235,6 +1235,56 @@ async fn counted_memory_canary_without_enough_time_faults_without_a_rejection() 
     );
 }
 
+/// The final volume lock can consume the last enforceable seconds after placement.
+#[tokio::test]
+async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    std::fs::create_dir_all(dir.join("sealed")).unwrap();
+    let mut cmd = step_in(&dir, &["sealed"], &[], None);
+    cmd.timeout = Duration::from_secs(120);
+    let run = exec.volume_of(&dir).await.unwrap();
+    let lock = run.volume.lock().await;
+    let job = spec::step_job(
+        &exec.settings,
+        "fixture-step",
+        &run.id,
+        &run.claim,
+        &dir,
+        1,
+        &cmd,
+    )
+    .unwrap();
+    let (log, _rx) = tokio::sync::mpsc::channel(8);
+    let mut timing = KubernetesAttemptTiming::default();
+    let deadline = Instant::now() + spec::MIN_POD_DEADLINE + Duration::from_millis(200);
+    let outcome = {
+        let result = exec.run_on_volume(
+            &run,
+            job,
+            Duration::from_secs(1200),
+            &log,
+            &mut timing,
+            Some(deadline),
+        );
+        tokio::pin!(result);
+        assert!(
+            futures::poll!(&mut result).is_pending(),
+            "the Job is still waiting on the volume lock"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(lock);
+        result.await.unwrap()
+    };
+    assert!(outcome.sandbox_error.is_some());
+    assert!(cluster.jobs("step").is_empty());
+    assert!(timing.full_retry_timeout_remaining_secs.unwrap() < spec::MIN_POD_DEADLINE.as_secs());
+    assert_eq!(timing.job_elapsed_ms, None);
+}
+
 #[tokio::test]
 async fn a_full_retry_which_expires_during_setup_submits_no_main_job() {
     let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
@@ -1243,13 +1293,11 @@ async fn a_full_retry_which_expires_during_setup_submits_no_main_job() {
         s.run_memory = "20Gi".into();
     });
     std::fs::create_dir_all(dir.join("sealed")).unwrap();
-    let cmd = step_in(&dir, &["sealed"], &[], None);
+    let mut cmd = step_in(&dir, &["sealed"], &[], None);
+    cmd.replay_retry_deadline = Some(Instant::now());
     let (log, _rx) = tokio::sync::mpsc::channel(8);
-    let mut timing = KubernetesStepTiming::default();
-    let outcome = exec
-        .run_once(&cmd, &log, 10 << 30, &mut timing, Some(Instant::now()))
-        .await
-        .unwrap();
+    let outcome = exec.run(cmd, log).await.unwrap();
+    let timing = outcome.kubernetes_timing.as_ref().unwrap();
     assert!(cluster.jobs("step").is_empty());
     assert!(outcome.sandbox_error.is_some());
     assert_eq!(

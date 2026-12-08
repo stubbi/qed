@@ -73,6 +73,12 @@ struct RunVolume {
     node: Option<String>,
 }
 
+/// A full-limit retry's deadline, recorded where its Job would actually be submitted.
+struct RetrySubmission<'a> {
+    deadline: Instant,
+    remaining_secs: &'a mut Option<u64>,
+}
+
 pub struct KubeExecutor {
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
@@ -258,8 +264,8 @@ impl KubeExecutor {
     async fn run_on_volume(
         &self,
         run: &Run,
-        mut job: k8s_openapi::api::batch::v1::Job,
-        mut wait: Duration,
+        job: k8s_openapi::api::batch::v1::Job,
+        wait: Duration,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
         retry_deadline: Option<Instant>,
@@ -267,31 +273,20 @@ impl KubeExecutor {
         let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
         timing.placement_wait_ms = Some(elapsed_ms(start));
-        // Recompute after memory, path, staging and placement waits, before submitting a Job.
-        if let Some(deadline) = retry_deadline {
-            let remaining =
-                Duration::from_secs(deadline.saturating_duration_since(Instant::now()).as_secs());
-            timing.full_retry_timeout_remaining_secs = Some(remaining.as_secs());
-            if remaining < spec::MIN_POD_DEADLINE {
-                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
-            }
-            let job_spec = job
-                .spec
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("the retry Job has no spec"))?;
-            let pod = job_spec
-                .template
-                .spec
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("the retry Job has no pod spec"))?;
-            pod.active_deadline_seconds = Some(i64::try_from(remaining.as_secs())?);
-            job_spec.active_deadline_seconds =
-                Some(i64::try_from(spec::job_deadline(remaining).as_secs())?);
-            wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
-        }
         let start = Instant::now();
-        let result = self.run_placed(run, job, wait, log, place).await;
-        timing.job_elapsed_ms = Some(elapsed_ms(start));
+        let retry = retry_deadline.map(|deadline| RetrySubmission {
+            deadline,
+            remaining_secs: &mut timing.full_retry_timeout_remaining_secs,
+        });
+        let result = self.run_placed(run, job, wait, log, place, retry).await;
+        // An expired retry never submitted a Job. Keep the other attempt phases and the final
+        // budget, without claiming a Job interval or process status.
+        if timing
+            .full_retry_timeout_remaining_secs
+            .is_none_or(|secs| secs >= spec::MIN_POD_DEADLINE.as_secs())
+        {
+            timing.job_elapsed_ms = Some(elapsed_ms(start));
+        }
         result
     }
 
@@ -300,9 +295,10 @@ impl KubeExecutor {
         &self,
         run: &Run,
         mut job: k8s_openapi::api::batch::v1::Job,
-        wait: Duration,
+        mut wait: Duration,
         log: &Sender<Vec<u8>>,
         place: places::Place,
+        retry: Option<RetrySubmission<'_>>,
     ) -> anyhow::Result<Outcome> {
         match &place {
             places::Place::Required(node) => spec::require_node(&mut job, node),
@@ -316,6 +312,41 @@ impl KubeExecutor {
         // a time leaves no other pod to place.
         let mut placed = place != places::Place::Free || self.settings.run_steps == 1;
         let name = job.metadata.name.clone().unwrap_or_default();
+        // The volume lock above is the last await before submission. Check here, so neither a
+        // wait for placement nor the node lookup can spend the remaining time unnoticed.
+        if let Some(retry) = retry {
+            let remaining = Duration::from_secs(
+                retry
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs(),
+            );
+            *retry.remaining_secs = Some(remaining.as_secs());
+            if remaining < spec::MIN_POD_DEADLINE {
+                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
+            }
+            let job_spec = job
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no spec"))?;
+            let pod = job_spec
+                .template
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no pod spec"))?;
+            let seconds = i64::try_from(remaining.as_secs())?;
+            let job_seconds = i64::try_from(spec::job_deadline(remaining).as_secs())?;
+            pod.active_deadline_seconds = Some(
+                pod.active_deadline_seconds
+                    .map_or(seconds, |old| old.min(seconds)),
+            );
+            job_spec.active_deadline_seconds = Some(
+                job_spec
+                    .active_deadline_seconds
+                    .map_or(job_seconds, |old| old.min(job_seconds)),
+            );
+            wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
+        }
         let running = self.cluster.run_job(&job, wait, log);
         tokio::pin!(running);
         let ran = loop {
@@ -355,7 +386,7 @@ impl KubeExecutor {
         let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
-        let run = async move { self.run_placed(run, job, wait, &tx, place).await };
+        let run = async move { self.run_placed(run, job, wait, &tx, place, None).await };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -718,7 +749,6 @@ impl KubeExecutor {
         log: &Sender<Vec<u8>>,
         memory_limit_bytes: u64,
         timings: &mut KubernetesStepTiming,
-        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let mut timing = KubernetesAttemptTiming {
@@ -733,9 +763,7 @@ impl KubeExecutor {
                 }),
             ..Default::default()
         };
-        let result = self
-            .run_measured(cmd, log, &mut timing, retry_deadline)
-            .await;
+        let result = self.run_measured(cmd, log, &mut timing).await;
         timing.total_elapsed_ms = elapsed_ms(start);
         timings.attempts.push(timing);
         result
@@ -747,7 +775,6 @@ impl KubeExecutor {
         cmd: &Command,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
-        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
@@ -838,7 +865,7 @@ impl KubeExecutor {
                 cmd.timeout + Duration::from_secs(900),
                 log,
                 timing,
-                retry_deadline,
+                cmd.replay_retry_deadline,
             )
             .await?;
         if timing.job_elapsed_ms.is_none() {
@@ -891,22 +918,34 @@ impl KubeExecutor {
         most: u64,
         timings: &mut KubernetesStepTiming,
     ) -> anyhow::Result<Outcome> {
+        let read_only_replay = cmd.stage == Stage::Replay
+            && cmd.rw.is_empty()
+            && cmd.stdout_to.is_none()
+            && cmd.prestage.is_none()
+            && !cmd.network;
+        if cmd.replay_retry_deadline.is_some() {
+            anyhow::ensure!(
+                read_only_replay
+                    && !cmd.replay_memory_canary
+                    && cmd.memory.is_none()
+                    && asked == most
+                    && most == local::REPLAY_MEMORY_FULL_BYTES,
+                "a counted replay retry requires the full 10Gi limit and no reduced tier"
+            );
+        }
         if cmd.replay_memory_canary {
             anyhow::ensure!(
                 asked == local::REPLAY_MEMORY_CANARY_BYTES
                     && most == local::REPLAY_MEMORY_FULL_BYTES
-                    && cmd.stage == Stage::Replay
-                    && cmd.rw.is_empty()
-                    && cmd.stdout_to.is_none()
-                    && cmd.prestage.is_none()
-                    && !cmd.network,
+                    && read_only_replay
+                    && cmd.replay_retry_deadline.is_none(),
                 "the counted replay memory canary requires a read-only replay at 5Gi with a 10Gi full limit"
             );
             return self
                 .run_counted_replay_canary(cmd, log, asked, most, timings)
                 .await;
         }
-        let first = self.run_once(&cmd, log, asked, timings, None).await?;
+        let first = self.run_once(&cmd, log, asked, timings).await?;
         if first.out_of_memory.is_none() {
             return Ok(first);
         }
@@ -938,7 +977,6 @@ impl KubeExecutor {
                 log,
                 most,
                 timings,
-                None,
             )
             .await?;
         Ok(Outcome {
@@ -959,7 +997,7 @@ impl KubeExecutor {
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         // A typed error (including NoRoom) is not a process outcome and must propagate.
-        let first = self.run_once(&cmd, log, asked, timings, None).await?;
+        let first = self.run_once(&cmd, log, asked, timings).await?;
         let evidence = timings
             .attempts
             .last_mut()
@@ -991,13 +1029,13 @@ impl KubeExecutor {
         let retry = Command {
             memory: None,
             replay_memory_canary: false,
+            replay_retry_deadline: Some(deadline),
             timeout: remaining,
             ..cmd
         };
         let retry_timings = &mut *timings;
         let again = local::capture_retry_log(log, |retry_log| async move {
-            self.run_once(&retry, &retry_log, most, retry_timings, Some(deadline))
-                .await
+            self.run_once(&retry, &retry_log, most, retry_timings).await
         })
         .await?;
         let submitted = timings
