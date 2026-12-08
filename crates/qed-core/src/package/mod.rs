@@ -7,6 +7,7 @@
 //! storage policy. Existing module-key/v1 records keep their meaning.
 
 mod build;
+mod check;
 mod closure;
 mod manifest;
 mod module;
@@ -16,6 +17,9 @@ use serde::Serialize;
 use crate::canonical;
 
 pub use build::{BuildInputs, DeclaredInput, DependencyEdge, Platform, Scope, ScopedBuildKey};
+pub use check::{
+    CheckEvidenceLocator, CheckIdentity, CheckProfile, CheckRole, EffectiveArg, ModuleViewIdentity,
+};
 pub use closure::{
     ClosureError, ClosurePlan, ClosureRequest, PlannedPackage, SelectedPackage,
     ToolchainModuleParts, ToolchainSelection, resolve_closure,
