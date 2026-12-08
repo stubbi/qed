@@ -19,6 +19,11 @@ on:
         required: false
         type: boolean
         default: false
+      resume_failed_repack:
+        description: Qualify only the pinned unsigned candidate from failed run 47984748391
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -82,10 +87,11 @@ jobs:
           ID: ${{ inputs.environment_id }}
           VERIFY_IMAGE: ${{ inputs.verify_image }}
           REPACK_EXISTING: ${{ inputs.repack_existing }}
+          RESUME_FAILED_REPACK: ${{ inputs.resume_failed_repack }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA" "$REPACK_EXISTING")"
+          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA" "$REPACK_EXISTING" "$RESUME_FAILED_REPACK")"
           ref="ghcr.io/stubbi/qed-env@$digest"
           scripts/sign-library-image.sh "$ref" "$SHA"
-          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n\nLayout-only repack: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" "$REPACK_EXISTING" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n\nLayout-only repack: %s\n\nResumed prior candidate: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" "$REPACK_EXISTING" "$RESUME_FAILED_REPACK" >> "$GITHUB_STEP_SUMMARY"
