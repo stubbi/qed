@@ -57,57 +57,62 @@ compare_tree() {
     new=$(tree_digest "$target_tree" "$@")
     [[ "$old" == "$new" ]] || fail "tree changed: $source_tree ($old) versus $target_tree ($new)"
     printf 'Identical tree SHA-256: %s (%s)\n' "$new" "$target_tree"
-    verified_digest=$new
 }
-# The only top-level additions are lib/lean; library.json changes only its path.
-# Shell globs include hidden entries so any extra name is rejected.
-shopt -s dotglob nullglob
-source_entries=("$source"/*)
-candidate_entries=("$candidate"/*)
-lib_entries=("$candidate/lib"/*)
-[[ ${#source_entries[@]} == 2 && ${#candidate_entries[@]} == 3 && ${#lib_entries[@]} == 1 ]] || fail 'unexpected image tree'
-for directory in "$source/workspace" "$candidate/workspace" "$candidate/lib" "$candidate/lib/lean"; do
-    [[ -d "$directory" && ! -L "$directory" ]] || fail "not a plain directory: $directory"
-done
-[[ -f "$source/library.json" && ! -L "$source/library.json" && -f "$candidate/library.json" && ! -L "$candidate/library.json" ]] || fail 'manifest is not a plain file'
-cmp -s "$candidate/library.json" "$work/new.json" || fail 'unexpected new manifest'
-compare_tree "$source/workspace" "$candidate/workspace"
-workspace_digest=$verified_digest
-# The compiler is an independently unpacked release tarball; its bytes, names,
-# links and modes must match, but the extraction time of its root may differ.
-compare_tree "$old_toolchain" "$toolchain" --mtime=@0
+if [[ "$action" == verify ]]; then
+    # The only top-level additions are lib/lean; library.json changes only its path.
+    # Shell globs include hidden entries so any extra name is rejected.
+    shopt -s dotglob nullglob
+    source_entries=("$source"/*)
+    candidate_entries=("$candidate"/*)
+    lib_entries=("$candidate/lib"/*)
+    [[ ${#source_entries[@]} == 2 && ${#candidate_entries[@]} == 3 && ${#lib_entries[@]} == 1 ]] || fail 'unexpected image tree'
+    for directory in "$source/workspace" "$candidate/workspace" "$candidate/lib" "$candidate/lib/lean"; do
+        [[ -d "$directory" && ! -L "$directory" ]] || fail "not a plain directory: $directory"
+    done
+    [[ -f "$source/library.json" && ! -L "$source/library.json" && -f "$candidate/library.json" && ! -L "$candidate/library.json" ]] || fail 'manifest is not a plain file'
+    cmp -s "$candidate/library.json" "$work/new.json" || fail 'unexpected new manifest'
+    compare_tree "$source/workspace" "$candidate/workspace"
+    # The compiler is an independently unpacked release tarball; its bytes, names,
+    # links and modes must match, but the extraction time of its root may differ.
+    compare_tree "$old_toolchain" "$toolchain" --mtime=@0
 
-# Every name in each original library must occur once in the new directory,
-# and every regular file must be a hard link to its original name there.
-# The unchanged workspace digest above binds each of those original files.
-: > "$work/expected"
-for relative in "${paths[@]}"; do
-    dir="$candidate/$relative"
-    [[ -d "$dir" && ! -L "$dir" ]] || fail "unexpected library: $dir"
-    (cd "$dir" && find . -mindepth 1 -print0) > "$work/names"
-    cat "$work/names" >> "$work/expected"
-    while IFS= read -r -d '' name; do
-        original="$dir/$name"
-        alias="$candidate/lib/lean/$name"
-        [[ ! -L "$original" && ! -L "$alias" ]] || fail "symbolic link: $name"
-        if [[ -f "$original" ]]; then
-            [[ -f "$alias" && "$original" -ef "$alias" ]] || fail "not the original file: $name"
-        else
-            [[ -d "$original" && -d "$alias" ]] || fail "not a directory: $name"
-        fi
-    done < "$work/names"
-done
-sort -z "$work/expected" > "$work/expected.sorted"
-(cd "$candidate/lib/lean" && find . -mindepth 1 -print0) | sort -z > "$work/actual.sorted"
-cmp -s "$work/expected.sorted" "$work/actual.sorted" || fail 'merged file set differs'
-printf 'Merged name set SHA-256: '
-sha256sum < "$work/actual.sorted"
+    # Every name in each original library must occur once in the new directory,
+    # and every regular file must be a hard link to its original name there.
+    # The unchanged workspace digest above binds each of those original files.
+    : > "$work/expected"
+    for relative in "${paths[@]}"; do
+        dir="$candidate/$relative"
+        [[ -d "$dir" && ! -L "$dir" ]] || fail "unexpected library: $dir"
+        (cd "$dir" && find . -mindepth 1 -print0) > "$work/names"
+        cat "$work/names" >> "$work/expected"
+        while IFS= read -r -d '' name; do
+            original="$dir/$name"
+            alias="$candidate/lib/lean/$name"
+            [[ ! -L "$original" && ! -L "$alias" ]] || fail "symbolic link: $name"
+            if [[ -f "$original" ]]; then
+                [[ -f "$alias" && "$original" -ef "$alias" ]] || fail "not the original file: $name"
+            else
+                [[ -d "$original" && -d "$alias" ]] || fail "not a directory: $name"
+            fi
+        done < "$work/names"
+    done
+    sort -z "$work/expected" > "$work/expected.sorted"
+    (cd "$candidate/lib/lean" && find . -mindepth 1 -print0) | sort -z > "$work/actual.sorted"
+    cmp -s "$work/expected.sorted" "$work/actual.sorted" || fail 'merged file set differs'
+    printf 'Merged name set SHA-256: '
+    sha256sum < "$work/actual.sorted"
+    exit 0
+fi
 
-[[ "$action" == qualify ]] || exit 0
+# The preceding offline root RUN verifies the full compiler (including
+# files unreadable by uid 65534), workspace and merged aliases. In this RUN
+# execute only as the unprivileged build user and measure the workspace again.
+[[ "$EUID" != 0 ]] || fail 'the linked project must not run as root'
 # Use the same absolute package paths as the worker's project build. The
 # published image is mounted read-only, so only the scratch project can build.
 workspace="$candidate/workspace"
 [[ ! -w "$workspace" ]] || fail 'candidate workspace is writable'
+workspace_digest=$(tree_digest "$workspace")
 project="$work/project"
 mkdir -p "$project/.lake/packages" "$work/home"
 cp "$workspace/lean-toolchain" "$workspace/lake-manifest.json" "$workspace/lakefile.toml" "$project/"
