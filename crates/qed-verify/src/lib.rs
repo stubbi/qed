@@ -21,3 +21,4 @@ pub mod transfer;
 pub mod wire;
 
 pub mod dependency_coverage;
+pub mod import_observation;
