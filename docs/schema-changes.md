@@ -226,3 +226,12 @@ input generation and finish time. The migration leaves existing sealed attestati
 Adds operator-provisioned verification clients, credential hashes, owner-scoped request batches and
 items. Each item points to a private candidate and its existing verify job. The client row serializes
 admission across replicas. A credential cannot authorize native drafts or a contributor claim. Reported contributors and source references are recorded on each item, separate from account ownership. No existing verdict or attestation changes.
+
+## 0404_registry_artifact_allocations.sql
+
+Adds the held artifact ledger of ADR 0042. It has one public scope and distinct owner scopes,
+fenced writer leases, never-reused scoped allocation generations, exact provider version
+receipts, byte checks and immutable selection rows. Each selection binds one scope and digest
+to an independently checked allocation and exact version. The worker role appends evidence
+and advances expired leases. The site and signer have no access. The verifier, API and current
+artifact store do not use these tables.

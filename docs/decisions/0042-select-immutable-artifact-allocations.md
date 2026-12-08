@@ -162,3 +162,31 @@ Before enabling a production route:
 The existing approved infrastructure and budget remain unchanged. This is a
 proposed data and storage protocol; it activates no provider, database
 migration, API route, verification job, delivery mount or additional spend.
+
+## Held Postgres implementation
+
+Migration 0404 and `qed_core::db::package_artifacts::PgAllocationRecords` implement the
+six-table ledger, including a dedicated writer lease until the library-run coordinator
+exists. The trusted caller supplies the already authorized scope, configured store
+and its library run ID. The database issues fence 1, then increments by one only
+after the prior lease expires. Scope and store cannot change across fences. The
+adapter locks the writer row, checks the database clock after acquiring the lock
+and rechecks expiry before committing each dispatch, receipt and selection. A
+lost acquisition response leaves the lease to expire. Lease renewal and adoption
+of retained receipts across fences remain held.
+
+The worker appends immutable allocation, receipt, byte-check and selection rows.
+Composite foreign keys connect exact scope, store, generation, digest, length
+and version. Writer leases cannot be deleted; a trigger rejects changing their
+scope, store, run identity or fence out of order. The web role cannot read any
+of the six tables. Its future shared lookup needs a qualified entitlement adapter
+and a separately reviewed grant. The worker role is trusted; submitted Lean
+code has no database connection.
+
+The database integration tests use an isolated schema and a fake exact-version
+provider. They test competing writer leases and selections, repeated receipt
+and selection calls, cross-scope and cross-store refusals, expiry and fencing,
+invalid evidence links and database grants. No real provider, library-run
+scheduler or API route calls this ledger. Provider retention, actual version
+receipts, write-once dispatch transport, restart adoption and bounded cleanup
+remain qualification gates.
