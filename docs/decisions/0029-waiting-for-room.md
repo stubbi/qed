@@ -27,8 +27,9 @@ pass took 42 to 43 s at 1,000 holds.
    The run stops, records no attestation, and its job is queued again with its attempts unchanged,
    after 30 s doubling to 5 minutes.
 2. A wait is bounded by refused time only: each refused step's own wait and each backoff. Time
-   queued behind other jobs never counts. At `QED_ROOM_WAIT_SECS` (six hours) the job ends `failed`
-   and its candidate `fault` with a reason that says so.
+   queued behind other jobs never counts. If the next backoff would reach or exceed
+   `QED_ROOM_WAIT_SECS` (six hours), the job ends `failed` and its candidate `fault` without
+   charging that backoff. A refused job may end up to five minutes before the limit.
 3. The worker leases a verify job only while the quotas leave room for its run, across all
    workers, under an advisory lock.
 4. A stopping worker puts back the jobs it holds with no attempt used and deletes their runs'

@@ -416,18 +416,21 @@ way; a trigger on `jobs` ends it then, whichever code moves the job
 (`migrations/0006_engine_room_waits.sql`). It counts only the time refusals took: each refused
 step's own wait for room and each backoff. A refusal of a collect Job counts its wait alone,
 not the work the step finished before it. A quota refusal at creation counts no placement wait.
-The time a job spends queued does not count: a refused
-job queues behind the jobs that were ready before its backoff ended, as a faulted one does, and a
-job that a room of zero keeps back (below) was never refused. A wait that reaches
-`QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the reason
-`QED waited 6 hours for room in its cluster to run this: <what was refused>`. The batch status shows
-a waiting item as `queued`, with `waiting_for_room_since` and the reason. A claim clears
-`waiting_for_room_since`, and the start of the next run clears the reason.
+The time a job spends queued does not count: a refused job queues behind the jobs that were ready
+before its backoff ended, as a faulted one does, and a job that a room of zero keeps back (below)
+was never refused. If the next backoff would reach or
+exceed `QED_ROOM_WAIT_SECS` (six hours), the worker ends the job `failed` and its candidate
+`fault` without charging that backoff. This may end a job up to five minutes before the limit.
+The reason is `QED cannot retry within its limit of 6 hours spent waiting for room in its cluster:
+<what was refused>`. The batch status shows a waiting item as `queued`, with
+`waiting_for_room_since` and the reason. A claim clears `waiting_for_room_since`, and the start of
+the next run clears the reason.
 
-**Leasing only what fits.** Every ten seconds the worker reads the quotas of `qed-verify`
-(`ResourceQuota`), the run volumes, the run pods, and the runs that are running, in that order. A
-run needs one claim, at most `QED_RUN_STEPS` pods, and `QED_RUN_MEMORY` of memory. Its CPU need is
-`QED_RUN_STEPS` times the larger of a step's and a collect Job's CPU requests (`spec::run_need`). For each of those resources a quota limits, what it counts that no
+**Leasing only what fits.** Every ten seconds the worker reads the run volumes, the run pods, the
+quotas of `qed-verify` (`ResourceQuota`), and the runs that are running, in that order. A run needs
+one claim, at most `QED_RUN_STEPS` pods, and `QED_RUN_MEMORY` of memory. Its CPU need is
+`QED_RUN_STEPS` times the larger of a step's and a collect Job's CPU requests (`spec::run_need`).
+For each of those resources a quota limits, what it counts that no
 running run holds is left behind: the volumes and pods of runs that ended, until they are gone, and
 any other pod, such as the warm DaemonSets'. The room is the least, over those resources, of the
 limit less what is left behind, divided by what one run needs (`room::room`). The worker leases a

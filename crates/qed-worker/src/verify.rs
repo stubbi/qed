@@ -358,8 +358,8 @@ async fn run_created(
 }
 
 /// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
-/// abandoned and no attempt is used; past `QED_ROOM_WAIT_SECS` of waiting the job ends, and its
-/// candidate is a fault that says why (`jobs::wait_for_room`).
+/// abandoned and no attempt is used. The job ends if the next backoff would exhaust
+/// `QED_ROOM_WAIT_SECS`, and its candidate is a fault that says why (`jobs::wait_for_room`).
 async fn wait_for_room(
     app: &App,
     job: &jobs::Job,
@@ -378,7 +378,7 @@ async fn wait_for_room(
         }
         Some(jobs::RoomWait::Ended) => {
             crate::metrics::room_wait("ended");
-            tracing::warn!(job = %job.id, %run, why, "the job waited too long for room in the cluster");
+            tracing::warn!(job = %job.id, %run, why, "the next backoff would exhaust the job's wait for room");
         }
         None => anyhow::bail!(
             "the job's lease was lost while its run waited for room; another worker has it"
