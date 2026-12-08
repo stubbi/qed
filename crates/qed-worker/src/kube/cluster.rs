@@ -62,6 +62,7 @@ pub trait Cluster: Send + Sync {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         fast_terminal_poll: bool,
+        pod_watch_wake: bool,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
@@ -99,6 +100,12 @@ const PATIENCE: Patience = Patience {
     placement: super::spec::JOB_STARTUP_MARGIN,
     poll: Duration::from_secs(2),
 };
+
+struct WaitPolicy<'a> {
+    fast_terminal_poll: bool,
+    spread: Option<&'a super::first_spread::Readback>,
+    watch_job_uid: Option<&'a str>,
+}
 
 pub struct KubeCluster {
     jobs: Api<Job>,
@@ -195,9 +202,17 @@ impl KubeCluster {
         clip(&format!("no pod was created; {}", parts.join("; ")), 600)
     }
 
-    async fn the_pod(&self, job: &str) -> anyhow::Result<Option<Pod>> {
+    async fn pod_observation(&self, job: &str) -> anyhow::Result<(Option<Pod>, Option<String>)> {
         let lp = ListParams::default().labels(&format!("batch.kubernetes.io/job-name={job}"));
-        Ok(self.pods.list(&lp).await?.items.into_iter().next())
+        let list = self.pods.list(&lp).await?;
+        Ok((
+            list.items.into_iter().next(),
+            list.metadata.resource_version,
+        ))
+    }
+
+    async fn the_pod(&self, job: &str) -> anyhow::Result<Option<Pod>> {
+        Ok(self.pod_observation(job).await?.0)
     }
 
     async fn wait(
@@ -207,6 +222,7 @@ impl KubeCluster {
         log: &Sender<Vec<u8>>,
         submission: Option<(&Job, &Job)>,
         fast_terminal_poll: bool,
+        pod_watch_wake: bool,
     ) -> anyhow::Result<Outcome> {
         let mut observed = super::timing::Observed::default();
         if let Some((_, created)) = submission {
@@ -214,14 +230,25 @@ impl KubeCluster {
         }
         let spread = submission
             .and_then(|(sent, created)| super::first_spread::Readback::new(sent, created));
+        let watch_job_uid = submission.and_then(|(sent, created)| {
+            (pod_watch_wake
+                && sent.metadata.name.as_deref() == Some(name)
+                && created.metadata.name.as_deref() == Some(name))
+            .then_some(created.metadata.uid.as_deref())
+            .flatten()
+            .filter(|uid| !uid.is_empty())
+        });
         let mut outcome = self
             .wait_observed(
                 name,
                 wait,
                 log,
                 &mut observed,
-                fast_terminal_poll,
-                spread.as_ref(),
+                WaitPolicy {
+                    fast_terminal_poll,
+                    spread: spread.as_ref(),
+                    watch_job_uid,
+                },
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
@@ -234,12 +261,13 @@ impl KubeCluster {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         observed: &mut super::timing::Observed,
-        fast_terminal_poll: bool,
-        spread: Option<&super::first_spread::Readback>,
+        policy: WaitPolicy<'_>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
         let mut waiting: Option<Pod> = None;
+        let mut watch_started = false;
+        let mut hint = None;
         // Waiting for a pod that runs (or already ended).
         let pod_name = loop {
             if Instant::now() > deadline {
@@ -262,7 +290,8 @@ impl KubeCluster {
                 observed.job(&job);
                 Self::job_failed(&job)
             });
-            match self.the_pod(name).await? {
+            let (pod, resource_version) = self.pod_observation(name).await?;
+            match pod {
                 None => {
                     if started.elapsed() > self.patience.create
                         && let Some(why) = self.create_failure(name).await
@@ -316,7 +345,8 @@ impl KubeCluster {
                     }
                     if started.elapsed() > self.patience.placement
                         && let Some(why) = no_node(&p).or_else(|| {
-                            spread
+                            policy
+                                .spread
                                 .and_then(|rule| rule.blocked(&p))
                                 .map(|message| clip(message, 240))
                         })
@@ -351,8 +381,30 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(self.patience.poll).await;
+            if !watch_started && let Some(uid) = policy.watch_job_uid {
+                watch_started = true;
+                if let Some(version) = resource_version.filter(|v| !v.is_empty()) {
+                    hint = Some(Box::pin(super::startup_wake::watch(
+                        self.pods.clone(),
+                        name.into(),
+                        uid.into(),
+                        version,
+                    )));
+                }
+            }
+            if let Some(watch) = &mut hint {
+                let woke = tokio::select! {
+                    () = tokio::time::sleep(self.patience.poll) => false,
+                    () = watch.as_mut() => true,
+                };
+                if woke {
+                    hint = None; // one wake only; still re-read Job and Pod directly
+                }
+            } else {
+                tokio::time::sleep(self.patience.poll).await;
+            }
         };
+        drop(hint); // close any still-pending startup watch before opening the log stream
         let log_started = Instant::now();
         let lp = LogParams {
             follow: true,
@@ -401,7 +453,7 @@ impl KubeCluster {
                 });
             }
             tokio::time::sleep(super::terminal_poll::delay(
-                fast_terminal_poll && log_eof,
+                policy.fast_terminal_poll && log_eof,
                 &mut rapid_sleeps,
                 status_poll_started.elapsed(),
             ))
@@ -790,6 +842,7 @@ impl Cluster for KubeCluster {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         fast_terminal_poll: bool,
+        pod_watch_wake: bool,
     ) -> anyhow::Result<Ran> {
         let name = job
             .metadata
@@ -802,7 +855,14 @@ impl Cluster for KubeCluster {
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
         let out = self
-            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .wait(
+                &name,
+                wait,
+                log,
+                Some((job, &created)),
+                fast_terminal_poll,
+                pod_watch_wake,
+            )
             .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
@@ -996,7 +1056,7 @@ mod tests {
         let job: Job = serde_json::from_value(job()).unwrap();
         let (log, _messages) = tokio::sync::mpsc::channel(8);
         let ran = cluster
-            .run_job(&job, Duration::from_secs(5), &log, false)
+            .run_job(&job, Duration::from_secs(5), &log, false, false)
             .await
             .unwrap();
         assert_eq!(ran.outcome.exit_code, Some(0));
@@ -1014,6 +1074,121 @@ mod tests {
         assert_eq!(node_of_run(None, Later::Pod).await, None);
         assert_eq!(node_of_run(Some("node-7"), Later::Empty).await, None);
         assert_eq!(node_of_run(Some("node-7"), Later::Error).await, None);
+    }
+
+    #[tokio::test]
+    async fn selected_watch_only_wakes_an_authoritative_startup_poll() {
+        use axum::{Json, Router, http::Uri, response::IntoResponse, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn scenario(
+            selected: bool,
+            owner: &'static str,
+            error: bool,
+            pending_twice: bool,
+        ) -> (u64, usize, usize) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let watches = Arc::new(AtomicUsize::new(0));
+            let direct = reads.clone();
+            let watched = watches.clone();
+            let fixture = |phase, uid| {
+                json!({
+                    "apiVersion":"v1", "kind":"Pod",
+                    "metadata":{"name":"step-pod","ownerReferences":[{
+                        "apiVersion":"batch/v1","kind":"Job","name":"step","uid":uid,"controller":true
+                    }]},
+                    "status":{"phase":phase,"containerStatuses":[{
+                        "name":"step","ready":false,"restartCount":0,"image":"i","imageID":"",
+                        "state":{"terminated":{"exitCode":0}}
+                    }]}
+                })
+            };
+            let api = Router::new()
+                .route("/apis/batch/v1/namespaces/test/jobs/step", get(|| async {
+                    Json(json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"step"},"status":{}}))
+                }))
+                .route("/api/v1/namespaces/test/pods", get(move |uri: Uri| {
+                    let query = uri.query().unwrap_or_default();
+                    let is_watch = query.split('&').any(|part| part == "watch=true");
+                    let body = if is_watch {
+                        watched.fetch_add(1, Ordering::SeqCst);
+                        assert!(query.split('&').any(|part| part == "resourceVersion=100"));
+                        if error {
+                            json!({"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","status":"Failure",
+                                "reason":"Expired","message":"expired watch","code":410}})
+                        } else {
+                            json!({"type":"MODIFIED","object":fixture("Running", owner)})
+                        }
+                    } else {
+                        let n = direct.fetch_add(1, Ordering::SeqCst);
+                        let phase = if n == 0 || (pending_twice && n == 1) { "Pending" } else { "Running" };
+                        json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"100"},
+                               "items":[fixture(phase, "job-uid")]})
+                    };
+                    async move {
+                        if is_watch {
+                            ([("content-type","application/json")], format!("{body}\n")).into_response()
+                        } else {
+                            Json(body).into_response()
+                        }
+                    }
+                }))
+                .route("/api/v1/namespaces/test/pods/step-pod", get(move || async move {
+                    Json(fixture("Succeeded", "job-uid"))
+                }))
+                .route("/api/v1/namespaces/test/pods/step-pod/log", get(|| async { "ordinary diagnostic\n" }));
+            let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+            let sent: Job = serde_json::from_value(json!({
+                "apiVersion":"batch/v1","kind":"Job","metadata":{"name":"step"}
+            }))
+            .unwrap();
+            let mut created = sent.clone();
+            created.metadata.uid = Some("job-uid".into());
+            let (log, _rx) = tokio::sync::mpsc::channel(8);
+            let out = cluster
+                .wait(
+                    "step",
+                    Duration::from_secs(10),
+                    &log,
+                    Some((&sent, &created)),
+                    false,
+                    selected,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, Some(0));
+            assert!(!out.timed_out);
+            (
+                out.kubernetes_pod_timing
+                    .unwrap()
+                    .api_wait_until_non_pending_ms
+                    .unwrap(),
+                reads.load(Ordering::SeqCst),
+                watches.load(Ordering::SeqCst),
+            )
+        }
+
+        let (fast, ordinary, wrong, expired, still_pending) = tokio::join!(
+            scenario(true, "job-uid", false, false),
+            scenario(false, "job-uid", false, false),
+            scenario(true, "wrong-owner", false, false),
+            scenario(true, "job-uid", true, false),
+            scenario(true, "job-uid", false, true),
+        );
+        assert_eq!((fast.1, fast.2), (2, 1));
+        assert_eq!((ordinary.1, ordinary.2), (2, 0));
+        assert_eq!((wrong.1, wrong.2), (2, 1));
+        assert_eq!((expired.1, expired.2), (2, 1));
+        assert_eq!((still_pending.1, still_pending.2), (3, 1));
+        assert!(fast.0 < ordinary.0, "{fast:?} vs {ordinary:?}");
+        assert!(ordinary.0 >= 1800 && wrong.0 >= 1800 && expired.0 >= 1800);
+        assert!(
+            still_pending.0 >= 1800,
+            "the watch must not substitute a verdict for a direct Pending read"
+        );
     }
 
     #[tokio::test]
@@ -1080,7 +1255,7 @@ mod tests {
             let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
             let (log, mut messages) = tokio::sync::mpsc::channel(8);
             let outcome = cluster
-                .wait("step", Duration::from_secs(10), &log, None, fast)
+                .wait("step", Duration::from_secs(10), &log, None, fast, false)
                 .await
                 .unwrap();
             assert_eq!(outcome.exit_code, Some(7));
@@ -1182,7 +1357,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, mut messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(3), &log, None, false)
+            .wait("step", Duration::from_secs(3), &log, None, false, false)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, Some(1));
@@ -1406,7 +1581,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, _messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(1), &log, None, false)
+            .wait("step", Duration::from_secs(1), &log, None, false, false)
             .await
             .unwrap();
         assert!(!outcome.timed_out);
@@ -1568,7 +1743,7 @@ mod tests {
         .unwrap();
         let (log, _) = tokio::sync::mpsc::channel(1);
         let e = cluster
-            .run_job(&job, Duration::from_secs(5), &log, false)
+            .run_job(&job, Duration::from_secs(5), &log, false, false)
             .await
             .unwrap_err();
         assert!(crate::room::no_room(&e).is_none(), "{e:#}");
@@ -1582,7 +1757,7 @@ mod tests {
         );
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let e = cluster
-            .run_job(&job, Duration::from_secs(5), &log, false)
+            .run_job(&job, Duration::from_secs(5), &log, false, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1627,7 +1802,7 @@ mod tests {
         let (log, _) = tokio::sync::mpsc::channel(1);
         let started = Instant::now();
         let e = quick(api(quota), placement)
-            .wait("step", Duration::from_secs(30), &log, None, false)
+            .wait("step", Duration::from_secs(30), &log, None, false, false)
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for room");
@@ -1644,7 +1819,7 @@ mod tests {
             'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
             runtime class.";
         let outcome = quick(api(policy), Duration::from_secs(600))
-            .wait("step", Duration::from_secs(30), &log, None, false)
+            .wait("step", Duration::from_secs(30), &log, None, false, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1707,6 +1882,7 @@ mod tests {
                 &log,
                 Some((&sent, &created)),
                 false,
+                false,
             )
             .await
             .unwrap_err();
@@ -1732,6 +1908,7 @@ mod tests {
                     &log,
                     Some((&sent, &created)),
                     false,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -1752,6 +1929,7 @@ mod tests {
                 Duration::from_millis(250),
                 &log,
                 Some((&unselected, &created)),
+                false,
                 false,
             )
             .await
@@ -1799,7 +1977,7 @@ mod tests {
         let placement = Duration::from_millis(400);
         let started = Instant::now();
         let e = quick(api(full), placement)
-            .wait("step", Duration::from_secs(30), &log, None, false)
+            .wait("step", Duration::from_secs(30), &log, None, false, false)
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for a node");
@@ -1814,7 +1992,7 @@ mod tests {
 
         let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
         let outcome = quick(api(tainted), Duration::from_millis(100))
-            .wait("step", Duration::from_millis(600), &log, None, false)
+            .wait("step", Duration::from_millis(600), &log, None, false, false)
             .await
             .unwrap();
         let fault = outcome.sandbox_error.expect("a fault");
