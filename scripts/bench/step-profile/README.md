@@ -1,0 +1,91 @@
+# Resource profile of the steps of a Lean pair
+
+This harness measures build, export, module check, both counted module kernels and comparator.
+It uses actual signed QED images and two small ordinary Lean modules. Each module imports
+`Mathlib` and proves Lagrange's four-square theorem with `Nat.sum_four_squares` from the pinned
+Mathlib source. The pair uses the same theorem name in two independent modules. There is no
+submission data and no `sorry`. Each export uses QED's normal exporter and all 33 comparator
+primitives, including the transitive proof closure and declaration descriptions. The comparator
+reads the two full generated exports as a same-name pair, so no export is fabricated or renamed.
+
+## Run on a disposable Linux host
+
+Use Linux amd64, Docker with local cgroup v2 and readable `memory.peak`, at least two available
+CPUs and 10 GiB of RAM, enough disk for both images and the extracted library, Python 3.11+, Git,
+Cosign, and a C compiler with static libc. A hosted runner after the kernel-replay qualification
+can reuse its installed `runsc` runtime and pinned Cosign. Do not run this on a production node.
+
+For a native-only run, use `--runtime runc`. To measure both native and gVisor (the default),
+Docker must register `runsc` from the exact 20261012.0 release pinned in `gvisor-imports/common.py`.
+If the kernel-replay qualification has not already set it up, on a **fresh disposable hosted
+runner only** obtain the pinned complete runtime bundle and register it:
+
+```sh
+runtime=/usr/local/lib/qed-profile-gvisor
+archive=$(mktemp)
+curl -fsSL -o "$archive" https://storage.googleapis.com/gvisor/releases/release/20261012.0/x86_64/gvisor.tar.zstd
+printf '%s  %s\n' ce2e1aeb853c104e854dea6644333a1dba0fbc9dd1646af97e1d013fdf810da6d4176dd96f2139d7b055e5382117c0d7c4567ebd64ed9bef47fdd15f80fd67ab "$archive" | sha512sum -c -
+sudo install -d -m 0755 "$runtime"
+sudo tar --zstd -xf "$archive" -C "$runtime"
+rm "$archive"
+# Keep gvisor-bin beside runsc. The release's Sentry and gofer are separate executables.
+"$runtime/runsc" --version
+sudo docker info --format '{{json .Runtimes}}'
+```
+
+Use the existing qualification job's Docker runtime configuration, or add the following entry
+under `runtimes` in `/etc/docker/daemon.json` without replacing other settings, then restart
+Docker on that disposable host:
+
+```json
+{"runsc":{"path":"/usr/local/lib/qed-profile-gvisor/runsc","runtimeArgs":["--platform=systrap"]}}
+```
+
+From a clean repository checkout, provide the registry digest and full signing commit of each
+image. The example below uses a known signed v4.33.1 verifier and the original source-built
+Formal Conjectures library. For the warm production comparison, substitute the exact current
+signed digest and commit of each image. The harness accepts the original nine-directory library
+or the signed one-directory repack and uses the import order of the image's manifest.
+
+```sh
+python3 scripts/bench/step-profile/profile.py \
+  --verify ghcr.io/stubbi/qed-verify@sha256:5a0d83d1a5fa05c0f031a4b4f230f1d19c5a5a0c902ffb2f6b9d7aa2c3187d4b \
+  --verify-commit 2125eba2b02f980ea89052af4ae25ba0d7c8c4fd \
+  --library ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6 \
+  --library-commit 3806fb83ecaf3dcba09f975f56f3d8b927de472e \
+  --runs 1 --timeout 900 --out "$RUNNER_TEMP/step-profile"
+```
+
+No Docker login is needed for the public images. Cosign verifies the exact signing workflow,
+main branch and commit before pulling. The image label, Linux amd64 platform, Lean Git hash,
+reviewed library source pins and verifier tool paths are checked. No network or credentials
+enter a measured step. The native and gVisor workloads have the same limits: 2 CPU, 10 GiB RAM,
+no swap, a read-only root and library, uid 65534, dropped capabilities, only writable temporary
+and output directories, and a fresh container for every step. The host checks the limits in
+`cpu.max`, `memory.max`, and `memory.swap.max` of the enforcing container cgroup. It reads that
+cgroup's exact `memory.peak` and `memory.events` after the command exits and before the
+container is removed. The child command's monotonic wall time and RSS come from `wait4`; the
+host also records wall time from Docker start to the final sample and the cgroup CPU accounting.
+
+## Evidence and interpretation
+
+Keep the complete output directory as a CI artifact. `inputs.json` names the image digests,
+full commits, selected runtime and machine. `steps.jsonl` has one record per attempted step,
+including the command, its exit status, exact-peak flag, child wall/RSS, enforcing cgroup peak,
+OOM counters, CPU accounting and error. Each step has its raw stdout/stderr, process timing,
+compiled output or full export. Exports have byte counts and SHA-256 hashes. The harness exits
+nonzero if any step fails, times out, lacks a final peak, or produces missing or inconsistent
+output. A failed comparator may reflect v4.36 versus v4.33 kernel compatibility; its elapsed time
+and peak remain evidence of that attempt, not a successful comparator measurement.
+
+Compare successful steps only, on the same machine and with the same inputs. Repeat the run for
+variance and report the generated exports' sizes. This fixture's export sizes have not yet been
+measured. Compare them with the 70 to 96 MB examples described in ADR 0024 before treating its
+comparator peak as representative. A substantially smaller or larger export has different costs.
+The whole Mathlib import relies on the high open-file limit, as in the kernel-replay qualification.
+Page caches are not flushed; the runtimes alternate order across repetitions. These measurements
+do not include Kubernetes scheduling, image pulling, collect Jobs, transfer, staging volume I/O,
+or the trusted analysis. The Docker gVisor setup is not a containerd pod and need not charge
+runtime helpers in the same way as production. No resource setting should change on this evidence
+alone. The production gate remains measured cgroup peaks and completed canaries on the actual
+step runtime.

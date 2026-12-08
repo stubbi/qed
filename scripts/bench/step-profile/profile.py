@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Measure the commands of an ordinary Lean pair on a disposable Linux amd64 Docker host."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+ENV_ID = "v4.33.1-fc-9097e2f9"
+ENV_ROOT = f"/opt/env/{ENV_ID}"
+TOOLCHAIN = "/opt/lean/v4.33.1"
+COMP_TOOLCHAIN = "/opt/lean/v4.36.0"
+EXPORTER = "/opt/qed-export/v4.33.1/bin/qed-export"
+MODCHECK = "/opt/qed-export/v4.33.1/bin/qed-modcheck"
+CHALLENGE, SOLUTION = "QedProfileChallenge", "QedSubmission"
+THEOREM = "QedResourceProfile.target"
+MEMORY = 10 * 2**30
+CPUS = 2
+PRIMITIVES = (
+    "propext", "Classical.choice", "Quot.sound", "Quot", "Quot.mk", "Quot.lift",
+    "Quot.ind", "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.gcd", "Nat.div",
+    "Nat.mod", "Nat.beq", "Nat.ble", "Nat.land", "Nat.lor", "Nat.xor", "Nat.shiftLeft",
+    "Nat.shiftRight", "String.ofList", "Char.ofNat", "List", "eagerReduce", "Nat",
+    "String", "String.mk", "Char", "optParam", "autoParam", "semiOutParam", "outParam",
+)
+KERNELS = {
+    "kernel:lean-4.33.1": "/opt/qed-export/v4.33.1/bin/qed-leanchecker",
+    "kernel:lean4lean-4.33.1": "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+}
+
+
+def pinned(ref, repository, commit):
+    if not re.fullmatch(rf"ghcr\.io/stubbi/{repository}@sha256:[0-9a-f]{{64}}", ref):
+        raise ValueError(f"use the immutable signed {repository} digest")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("use the full commit named by the signed image")
+    return ref
+
+
+def docker(*args, **kw):
+    return subprocess.run(["docker", *map(str, args)], check=True, text=True,
+                          timeout=kw.pop("timeout", 120), **kw)
+
+
+def output(*args, timeout=30):
+    return docker(*args, capture_output=True, timeout=timeout).stdout.strip()
+
+
+def signed_image(ref, repo, commit, report):
+    pinned(ref, repo, commit)
+    workflow = "library-images.yaml" if repo == "qed-env" else "images.yaml"
+    identity = f"https://github.com/stubbi/qed/.github/workflows/{workflow}@refs/heads/main"
+    scope = ["--certificate-identity", identity, "--certificate-oidc-issuer",
+             "https://token.actions.githubusercontent.com", "--certificate-github-workflow-repository",
+             "stubbi/qed", "--certificate-github-workflow-ref", "refs/heads/main",
+             "--certificate-github-workflow-sha", commit]
+    with (report / f"{repo}-signature.json").open("w") as log:
+        subprocess.run(["cosign", "verify", *scope, ref], stdout=log, check=True, timeout=120)
+    docker("pull", "--platform", "linux/amd64", ref, timeout=3600)
+    meta = json.loads(output("image", "inspect", ref))[0]
+    if (meta["Os"], meta["Architecture"]) != ("linux", "amd64"):
+        raise ValueError("not a Linux amd64 image")
+    if (meta["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != commit:
+        raise ValueError("image revision label differs from its signing commit")
+    return {"ref": ref, "id": meta["Id"], "commit": commit}
+
+
+def extract_library(image, directory):
+    container = output("create", "--entrypoint", "/bin/true", image)
+    try:
+        docker("cp", f"{container}:{ENV_ROOT}/.", directory, timeout=3600)
+    finally:
+        docker("rm", container)
+    desc = json.loads((directory / "library.json").read_text())
+    recipe = ROOT / "deploy/environments" / ENV_ID
+    pins = dict(line.split() for line in (recipe / "pins.tsv").read_text().splitlines())
+    pins["formal_conjectures"] = re.search(r"^FC_COMMIT=([0-9a-f]{40})$",
+                                           (recipe / "inputs.sh").read_text(), re.M)[1]
+    if (desc["schema"], desc["id"], desc["toolchain"], desc["packages"]) != (
+        "qed.library/v1", ENV_ID, "leanprover/lean4:v4.33.1", pins
+    ):
+        raise ValueError("library does not match the reviewed source recipe")
+    if not desc["lean_path"]:
+        raise ValueError("library has an empty import path")
+    for rel in desc["lean_path"]:
+        p = directory / rel
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", rel)
+                or not p.resolve().is_relative_to(directory.resolve()) or not p.is_dir()):
+            raise ValueError(f"invalid library directory: {rel}")
+    return desc
+
+
+def lean_path(dirs):
+    toolchain = [f"{TOOLCHAIN}/lib/lean"]
+    library = [f"{ENV_ROOT}/{p}" for p in dirs]
+    return ":".join(library + toolchain if len(library) == 1 else toolchain + library)
+
+
+def sandbox(runtime):
+    return ["--runtime", runtime, "--platform", "linux/amd64", "--network", "none",
+            "--cpus", str(CPUS), "--memory", str(MEMORY), "--memory-swap", str(MEMORY),
+            "--ulimit", "nofile=1048576:1048576", "--user", "65534:65534", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=4g",
+            "--workdir", "/tmp"]
+
+
+def cgroup_sample(path):
+    # Read limits and peak from the *host* enforcing cgroup, not guest /proc or RSS.
+    quota, period = (path / "cpu.max").read_text().split()
+    if quota == "max" or int(period) <= 0 or int(quota) != CPUS * int(period):
+        raise ValueError("not an enforcing 2-CPU cgroup")
+    if (path / "memory.max").read_text().strip() != str(MEMORY):
+        raise ValueError("not an enforcing 10 GiB cgroup")
+    if (path / "memory.swap.max").read_text().strip() != "0":
+        raise ValueError("swap is not disabled")
+    events = dict(line.split() for line in (path / "memory.events").read_text().splitlines())
+    cpu = {k: int(v) for k, v in map(str.split, (path / "cpu.stat").read_text().splitlines())}
+    return {"path": str(path), "cpu_max": f"{quota} {period}", "memory_max_bytes": MEMORY,
+            "memory_swap_max_bytes": 0, "memory_peak_bytes": int((path / "memory.peak").read_text()),
+            "oom": int(events["oom"]), "oom_kill": int(events["oom_kill"]), "cpu_stat": cpu}
+
+
+def container_cgroup(pid, container):
+    for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            path = Path("/sys/fs/cgroup") / line[3:].lstrip("/")
+            for p in (path, *path.parents):
+                if container in p.name or p.name == container[:12]:
+                    try:
+                        cgroup_sample(p)
+                        return p
+                    except (OSError, ValueError):
+                        # A nested process cgroup need not itself enforce the limits.
+                        # Its enforcing ancestor must still belong to this container.
+                        continue
+    raise ValueError("cannot locate this container's enforcing cgroup on this host")
+
+
+def complete(exit_code, timing, sample, exact, oom_killed):
+    return bool(exit_code == 0 and timing.get("exit") == 0 and timing.get("wall_s", 0) > 0
+                and timing.get("rss_kib", 0) > 0 and exact and sample
+                and 0 < sample["memory_peak_bytes"] <= MEMORY and sample["oom"] == 0
+                and sample["oom_kill"] == 0 and not oom_killed)
+
+
+def sources():
+    stmt = f"theorem {THEOREM} (n : ℕ) : ∃ a b c d : ℕ, a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 = n :="
+    return {CHALLENGE: f"import Mathlib\n\n{stmt}\n  Nat.sum_four_squares n\n",
+            SOLUTION: f"import Mathlib\n\n{stmt} by\n  exact Nat.sum_four_squares n\n"}
+
+
+def export_command(module):
+    return [EXPORTER, "--describe-out", "/result/describe.jsonl",
+            *[arg for name in PRIMITIVES for arg in ("--also", name)], module]
+
+
+def comparator_config():
+    return {"challenge_module": CHALLENGE, "solution_module": SOLUTION,
+            "theorem_names": [THEOREM], "definition_names": [],
+            "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]}
+
+
+def comparator_command():
+    return [f"{COMP_TOOLCHAIN}/bin/lake", "comparator", "--challenge-from-export",
+            "/bench/challenge-export/stdout", "--solution-from-export", "/bench/solution-export/stdout",
+            "--config", "/bench/input/comparator.json", "--inadvisably-no-sandbox"]
+
+
+def trial(image, runtime, name, command, mounts, env, timer, result, timeout):
+    result.mkdir(mode=0o777)
+    result.chmod(0o777)  # the workload runs as uid 65534
+    args = [*sandbox(runtime), "-v", f"{timer}:/timer:ro", "-v", f"{result}:/result:rw"]
+    for folder, dest in mounts:
+        args.extend(["-v", f"{folder}:{dest}:ro"])
+    for key, value in env.items():
+        args.extend(["-e", f"{key}={value}"])
+    # Keep the completed container alive just long enough to read its final peak.
+    shell = ('/timer /result/stdout "$@" >/result/timing.json 2>/result/stderr; rc=$?; '
+             'printf "%s\\n" "$rc" >/result/done.tmp; mv /result/done.tmp /result/done; sleep 120; exit "$rc"')
+    container = output("create", *args, "--entrypoint", "/bin/sh", image, "-c", shell, "step", *command)
+    start = time.monotonic()
+    state, sample, exact, code, error, cgroup = {}, None, False, None, None, None
+    try:
+        if output("inspect", "--format", "{{.HostConfig.Runtime}}", container) != runtime:
+            raise ValueError("Docker selected the wrong runtime")
+        docker("start", container, timeout=timeout)
+        deadline = start + timeout
+        while time.monotonic() < deadline:
+            state = json.loads(output("inspect", "--format", "{{json .State}}", container))
+            if not state["Running"]:
+                error = "container stopped before final peak could be read"
+                break
+            try:
+                if cgroup is None:
+                    cgroup = container_cgroup(state["Pid"], container)
+                sample = cgroup_sample(cgroup)
+                if (result / "done").exists():
+                    code = int((result / "done").read_text())
+                    sample = cgroup_sample(cgroup)
+                    exact = True
+                    error = None
+                    break
+            except (OSError, ValueError) as exc:
+                error = str(exc)
+                if (result / "done").exists():
+                    break
+            time.sleep(0.25)
+        else:
+            error = "step deadline expired"
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        error = str(exc)
+    finally:
+        elapsed = time.monotonic() - start
+        try:
+            docker("rm", "-f", container)
+        except (OSError, subprocess.SubprocessError) as exc:
+            exact = False
+            error = f"could not remove the step container: {exc}"
+    try:
+        timing = json.loads((result / "timing.json").read_text())
+    except (OSError, ValueError):
+        timing = {}
+    return {"step": name, "runtime": runtime, "command": command, "exit": code,
+            "process": timing, "host_wall_s": elapsed, "cgroup": sample,
+            "cgroup_peak_complete": exact, "docker_oom_killed": state.get("OOMKilled", False),
+            "successful": complete(code, timing, sample, exact, state.get("OOMKilled", False)),
+            "error": error, "evidence_directory": str(result)}
+
+
+def hash_file(path):
+    with path.open("rb") as f:
+        return {"bytes": path.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+
+
+def step_artifacts(name, dest, desc):
+    if name.startswith("build:"):
+        result = hash_file(dest / "out.olean")
+        if not result["bytes"]:
+            raise ValueError("build produced an empty .olean")
+        return {"olean": result}
+    if name.startswith("export:"):
+        result = hash_file(dest / "stdout")
+        if not result["bytes"]:
+            raise ValueError("export is empty")
+        with (dest / "stdout").open() as f:
+            meta = json.loads(f.readline())["meta"]["lean"]
+        if meta["githash"] != desc["lean_githash"]:
+            raise ValueError("export toolchain hash mismatch")
+        return {"export": result}
+    return {}
+
+
+def run_pair(image, runtime, library, desc, timer, root, report, timeout):
+    inputs = root / "input"
+    inputs.mkdir(parents=True)
+    for module, text in sources().items():
+        (inputs / f"{module}.lean").write_text(text)
+    (inputs / "comparator.json").write_text(json.dumps(comparator_config(), indent=2) + "\n")
+    ch, sol = root / "challenge", root / "solution"
+    ch.mkdir()
+    sol.mkdir()
+    base = [(library, ENV_ROOT), (inputs, "/bench/input")]
+    env = {"PATH": f"{TOOLCHAIN}/bin:/usr/bin:/bin", "LEAN_SYSROOT": TOOLCHAIN,
+           "LEAN_ABORT_ON_PANIC": "1", "HOME": "/tmp", "LANG": "C.UTF-8"}
+    lp = lean_path(desc["lean_path"])
+    entries = []
+    def step(name, command, extra=(), path=lp, extra_env=None):
+        dest = root / name.replace(":", "-")
+        row = trial(image, runtime, name, command, base + list(extra),
+                    dict(env, LEAN_PATH=path) if extra_env is None else extra_env, timer, dest, timeout)
+        entries.append(row)
+        if row["successful"]:
+            try:
+                row.update(step_artifacts(name, dest, desc))
+            except (OSError, ValueError, KeyError) as exc:
+                row.update(successful=False, error=f"missing or invalid output: {exc}")
+        report.write(json.dumps(row) + "\n"); report.flush()
+        print(f"{runtime} {name}: {row['process'].get('wall_s')} s; "
+              f"peak={row['cgroup']['memory_peak_bytes'] if row['cgroup'] else None}; exit={row['exit']}", flush=True)
+        return row["successful"], dest
+    def build(module, role, sealed, visible, path):
+        ok, dest = step(f"build:{role}", [f"{TOOLCHAIN}/bin/lean", "-R", "/bench/input",
+                                          "-o", "/result/out.olean", f"/bench/input/{module}.lean"], visible, path)
+        if ok:
+            shutil.copyfile(dest / "out.olean", sealed / f"{module}.olean")
+        return ok
+    ch_mount = [(ch, "/bench/challenge")]
+    sol_mount = [(sol, "/bench/solution")]
+    if not build(CHALLENGE, "challenge", ch, [], lp):
+        return False
+    if not build(SOLUTION, "solution", sol, ch_mount, lp + ":/bench/challenge"):
+        return False
+    ok, ch_export = step("export:challenge", export_command(CHALLENGE), ch_mount, lp + ":/bench/challenge")
+    if not ok:
+        return False
+    both = ch_mount + sol_mount
+    pair_path = lp + ":/bench/solution:/bench/challenge"
+    ok, sol_export = step("export:solution", export_command(SOLUTION), both, pair_path)
+    if not ok:
+        return False
+    if not step("check:modules", [MODCHECK, CHALLENGE, SOLUTION], both, pair_path)[0]:
+        return False
+    # Like the regular library profile, replay each of the run's modules in a separate process.
+    for name, binary in KERNELS.items():
+        command = ["/bin/sh", "-ec", 'tool=$1; shift; for m do "$tool" -v "$m"; done',
+                   "replay", binary, CHALLENGE, SOLUTION]
+        step(name, command, both, pair_path)
+    step("compare:comparator", comparator_command(), [(ch_export, "/bench/challenge-export"),
+         (sol_export, "/bench/solution-export")], extra_env={"PATH": f"{COMP_TOOLCHAIN}/bin:/usr/bin:/bin",
+         "TMPDIR": "/tmp", "HOME": "/tmp", "LEAN_ABORT_ON_PANIC": "1", "LANG": "C.UTF-8"})
+    return all(row["successful"] for row in entries)
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__)
+    for name in ("library", "library-commit", "verify", "verify-commit"):
+        a.add_argument(f"--{name}", required=True)
+    a.add_argument("--runtime", choices=["runc", "runsc"], action="append")
+    a.add_argument("--runs", type=int, default=1)
+    a.add_argument("--timeout", type=int, default=900)
+    a.add_argument("--out", type=Path, required=True)
+    args = a.parse_args()
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        a.error("requires real Linux amd64, no emulation")
+    if len(os.sched_getaffinity(0)) < CPUS:
+        a.error("host must have at least two CPUs available")
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+        a.error("run the recorded harness from a clean git checkout")
+    if not (1 <= args.runs <= 10 and 1 <= args.timeout <= 1800):
+        a.error("runs must be 1–10 and timeout 1–1800 seconds")
+    runtimes = list(dict.fromkeys(args.runtime or ["runc", "runsc"]))
+    info = json.loads(output("info", "--format", "{{json .}}"))
+    if info["CgroupVersion"] != "2" or not all(r in info["Runtimes"] for r in runtimes):
+        a.error("Docker needs cgroup v2 and the requested runtimes")
+    runtime_info = {r: info["Runtimes"][r] for r in runtimes}
+    if "runsc" in runtimes:
+        executable = runtime_info["runsc"].get("path", "")
+        if not executable or Path(executable).name != "runsc":
+            a.error("runsc must name the pinned gVisor executable")
+        version = subprocess.run([executable, "--version"], check=True, capture_output=True,
+                                 text=True, timeout=10).stdout.strip()
+        if "20261012.0" not in version:
+            a.error("use gVisor release 20261012.0 (see gvisor-imports/common.py)")
+        runtime_info["runsc"]["version_output"] = version
+    args.out = args.out.resolve()
+    args.out.mkdir()
+    images = {"verify": signed_image(args.verify, "qed-verify", args.verify_commit, args.out),
+              "library": signed_image(args.library, "qed-env", args.library_commit, args.out)}
+    with tempfile.TemporaryDirectory(prefix="qed-step-profile-") as tmp:
+        work = Path(tmp)
+        library = work / "library"
+        library.mkdir()
+        desc = extract_library(images["library"]["id"], library)
+        got = output("run", "--rm", *sandbox("runc"), "--entrypoint", f"{TOOLCHAIN}/bin/lean",
+                     images["verify"]["id"], "--githash")
+        if got != desc["lean_githash"]:
+            raise ValueError("verifier's Lean hash differs from source-built library")
+        core = json.loads(output("run", "--rm", *sandbox("runc"), "--entrypoint", "/bin/cat",
+                                images["verify"]["id"], "/opt/qed/environments/env-v4.33.1-core.json"))
+        if (core["exporter"], core["module_check"], core["comparator"]["lake"]) != (
+            EXPORTER, MODCHECK, f"{COMP_TOOLCHAIN}/bin/lake"
+        ) or not set(KERNELS.values()) <= {k["argv"][0] for k in core["kernels"]}:
+            raise ValueError("signed verifier tools differ from this harness's step commands")
+        timer = work / "timer"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", str(HERE / "timer.c"),
+                        "-o", str(timer)], check=True, timeout=120)
+        (args.out / "inputs.json").write_text(json.dumps({"images": images, "library": desc,
+            "runtimes": runtime_info, "host": platform.platform(), "logical_cpus": len(os.sched_getaffinity(0)),
+            "profile_tree": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "cpu_limit": CPUS,
+            "memory_limit_bytes": MEMORY, "swap_limit_bytes": 0, "runs": args.runs,
+            "timeout_s": args.timeout}, indent=2) + "\n")
+        success = True
+        with (args.out / "steps.jsonl").open("w") as report:
+            for n in range(1, args.runs + 1):
+                # Interleave runtimes between repetitions; do not claim a cold-cache measurement.
+                for runtime in runtimes if n % 2 else reversed(runtimes):
+                    ok = run_pair(images["verify"]["id"], runtime, library, desc, timer,
+                                  args.out / f"{runtime}-{n}", report, args.timeout)
+                    success = success and ok
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
