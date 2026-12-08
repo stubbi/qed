@@ -8,7 +8,10 @@ pub mod ingest;
 pub mod kube;
 pub mod metrics;
 pub mod pisa;
+pub mod room;
 pub mod signer;
 pub mod sweep;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod trust;
 pub mod verify;

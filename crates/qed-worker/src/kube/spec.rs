@@ -27,7 +27,41 @@ pub const VOLUME_MOUNT: &str = "/volume";
 pub const STEP_OUT: &str = "/qed-step";
 
 const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
-const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
+/// How much longer a Job may live than its pod: the time to find a node and pull the image.
+pub(super) const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
+/// What a `collect` Job's container requests, and limits for memory.
+const COLLECT_CPU: &str = "250m";
+const COLLECT_MEMORY: &str = "512Mi";
+
+/// What one run holds at most against each quota resource. Its steps share a memory budget,
+/// and each step holds at most one pod (its collect or step Job) at a time.
+pub fn run_need(s: &JobSettings) -> anyhow::Result<BTreeMap<String, i64>> {
+    let amount = |key: &str, value: &str| {
+        super::cluster::amount(key, value)
+            .ok_or_else(|| anyhow::anyhow!("{value:?} is not an amount of {key}"))
+    };
+    let memory = amount("memory", &s.run_memory)?;
+    anyhow::ensure!(
+        memory >= amount("memory", COLLECT_MEMORY)?,
+        "QED_RUN_MEMORY must cover a collect Job's memory ({COLLECT_MEMORY})"
+    );
+    let pods = i64::try_from(s.run_steps)?;
+    let cpu = amount("cpu", &s.step_cpu)?
+        .max(amount("cpu", COLLECT_CPU)?)
+        .checked_mul(pods)
+        .ok_or_else(|| anyhow::anyhow!("QED_RUN_STEPS times QED_STEP_CPU is out of range"))?;
+    Ok(BTreeMap::from([
+        ("persistentvolumeclaims".into(), 1),
+        ("count/persistentvolumeclaims".into(), 1),
+        ("pods".into(), pods),
+        ("count/pods".into(), pods),
+        ("requests.memory".into(), memory),
+        ("memory".into(), memory),
+        ("limits.memory".into(), memory),
+        ("requests.cpu".into(), cpu),
+        ("cpu".into(), cpu),
+    ]))
+}
 
 pub(super) fn job_deadline(pod_deadline: Duration) -> Duration {
     pod_deadline.max(MIN_POD_DEADLINE) + JOB_STARTUP_MARGIN
@@ -85,6 +119,11 @@ impl JobSettings {
             Some(need) => need.max(bytes(&self.step_memory_min)?).min(most),
             None => most,
         })
+    }
+
+    /// A step's copy Jobs run in turn with it and can need more memory than a small step.
+    pub(super) fn step_reservation_of(&self, cmd: &Command) -> anyhow::Result<u64> {
+        Ok(self.step_memory_of(cmd)?.max(bytes(COLLECT_MEMORY)?))
     }
 }
 
@@ -480,8 +519,8 @@ pub fn collect_job(
             "--root", VOLUME_MOUNT, "--scratch", "/tmp"],
         "workingDir": "/tmp",
         "env": [{"name": "HOME", "value": "/tmp"}],
-        "resources": {"requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
-                      "limits": {"memory": "512Mi", "ephemeral-storage": scratch}},
+        "resources": {"requests": {"cpu": COLLECT_CPU, "memory": COLLECT_MEMORY, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": COLLECT_MEMORY, "ephemeral-storage": scratch}},
         "securityContext": container_security(),
         "volumeMounts": [
             {"name": "run", "mountPath": VOLUME_MOUNT, "readOnly": false},
@@ -524,6 +563,24 @@ mod tests {
 
     fn settings() -> JobSettings {
         test_settings(Path::new("/var/lib/qed/work"))
+    }
+
+    #[test]
+    fn capacity_counts_the_whole_parallel_run() {
+        let mut settings = settings();
+        settings.step_memory = "10Gi".into();
+        settings.run_memory = "20Gi".into();
+        settings.run_steps = 6;
+        settings.step_cpu = "1".into();
+        let need = run_need(&settings).unwrap();
+        assert_eq!(need["pods"], 6);
+        assert_eq!(need["count/pods"], 6);
+        assert_eq!(need["requests.memory"], 20 << 30);
+        assert_eq!(need["limits.memory"], 20 << 30);
+        assert_eq!(need["requests.cpu"], 6000);
+        assert_eq!(need["persistentvolumeclaims"], 1);
+        settings.step_cpu = "100m".into();
+        assert_eq!(run_need(&settings).unwrap()["requests.cpu"], 1500);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Start the worker, stop taking jobs on a signal, and wait for active jobs.
+//! Start the worker, stop taking jobs on a signal, wait for active jobs, and put back the jobs
+//! that are still running when the grace period ends.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,16 @@ use tokio::task::JoinSet;
 
 /// How long the worker waits for `qed-worker migrate` at start.
 const SCHEMA_WAIT: Duration = Duration::from_secs(90);
+
+/// After the grace period: for aborted job tasks to return, to put their jobs back, and to remove
+/// what their runs left in the cluster. With the default grace of 25 s the worker is gone within
+/// 45 s, before the kubelet's 60 s (stubbi/cloud deploy/apps/qed/worker.yaml).
+const ABORT_WAIT: Duration = Duration::from_secs(5);
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// Why a job went back when its worker stopped.
+const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
 
 pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
@@ -71,18 +82,8 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         background.spawn(trust::trust_loop(app.pool.clone(), trust, stopped.clone()));
     }
 
-    let mut job_loops = JoinSet::new();
-    for (class, slots) in &app.config.classes {
-        if *slots > 0 {
-            job_loops.spawn(app::job_loop(
-                app.clone(),
-                class.clone(),
-                *slots,
-                stopped.clone(),
-            ));
-        }
-    }
-    tracing::info!(classes = ?app.config.classes, "taking jobs");
+    let (cancel, cancelled) = watch::channel(false);
+    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
 
     let signal = if serve {
         Some(shutdown.wait().await)
@@ -113,12 +114,53 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         .await
         .is_err()
     {
-        tracing::warn!("jobs still running after the grace period will be handled by lease expiry");
+        tracing::warn!("jobs still running after the grace period go back to the queue");
+        let _ = cancel.send(true);
+        let _ = tokio::time::timeout(ABORT_WAIT, async {
+            while job_loops.join_next().await.is_some() {}
+        })
+        .await;
+        release(&app).await;
         // Tokio's runtime waits for blocking local verification steps on drop. Exit at the
-        // deadline so they cannot hold the worker open. The usual lease expiry recovers the jobs.
+        // deadline so they cannot hold the worker open.
         std::process::exit(0);
     }
+    release(&app).await;
     Ok(())
+}
+
+/// Put back the jobs this worker still holds, without using their attempts, and remove what their
+/// runs left in the cluster, so that the next worker finds the quota free. What fails here the
+/// lease expiry and the next worker's reaper recover.
+async fn release(app: &app::App) {
+    let worker = &app.config.worker_id;
+    match tokio::time::timeout(
+        RELEASE_WAIT,
+        qed_core::db::jobs::release_held(&app.pool, worker, STOPPED),
+    )
+    .await
+    {
+        Ok(Ok(0)) => return,
+        Ok(Ok(n)) => tracing::info!(released = n, "put back the jobs that were still running"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "putting back the running jobs failed; their leases will run out");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "putting back the running jobs took too long; their leases will run out"
+            );
+            return;
+        }
+    }
+    let Some(k) = &app.kube else { return };
+    match tokio::time::timeout(REAP_WAIT, app::reap(app, k)).await {
+        Ok(Ok(n)) => tracing::info!(removed = n, "removed the Jobs and volumes of those runs"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "removing the Jobs and volumes of those runs failed")
+        }
+        Err(_) => tracing::warn!("removing the Jobs and volumes of those runs took too long"),
+    }
 }
 
 async fn drain_queue(app: &app::App) -> anyhow::Result<()> {

@@ -219,8 +219,8 @@ allocator or a lease.
 - How this fits #167. #167 leases a run only while the quota has room for what one run needs, and
   takes that from one step: one pod and the larger of a step's and a `collect` Job's requests
   (`spec::run_need`). With this change a run needs `QED_RUN_STEPS` pods, `QED_RUN_MEMORY` of memory
-  and `QED_RUN_STEPS` × `QED_STEP_CPU` of CPU; whichever of the two merges second makes
-  `run_need` say so. Its `room::Watched` wraps the executor and must pass `steps_at_once` through,
+  and `QED_RUN_STEPS` times the larger of the step and collect CPU requests; `run_need` accounts
+  for the entire run. A step reserves at least the collect Job's memory. Its `room::Watched` wraps the executor and must pass `steps_at_once` through,
   or every run takes one step at a time. Before #167 is deployed, `QED_CLASSES` must hold the runs
   to three (`S=1,M=1,L=1`); after it, its room check does, and the classes can stay as they are.
 - A failing run can run more steps than before (decision 3). They are sandboxed like every step and

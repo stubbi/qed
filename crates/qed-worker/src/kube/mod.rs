@@ -28,7 +28,7 @@ use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use cluster::{Cluster, KubeCluster, Labelled, Ran};
+pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
 pub use staging::{S3Staging, Staging};
 
@@ -168,6 +168,8 @@ impl KubeExecutor {
             settings.run_memory,
             settings.step_memory
         );
+        // What a run needs is measured against the quotas every few seconds.
+        spec::run_need(&settings)?;
         // Refused at start-up, where the error names the setting; later a bad name would show only
         // as faulted steps.
         if let Some(name) = &settings.pull_secret {
@@ -527,12 +529,19 @@ impl KubeExecutor {
         Ok(())
     }
 
-    /// Delete Jobs and volumes of runs that are not in `running`, once they are older than
-    /// `grace` (a run's volume is made just after its run is recorded).
-    pub async fn reap(&self, running: &HashSet<String>, grace: Duration) -> anyhow::Result<usize> {
+    /// Delete the Jobs and volumes of runs that are not running, however new. `running` is read
+    /// after the listing: a run is recorded before its volume and Jobs are made, so a listed object
+    /// whose run is not running then belongs to a run that ended.
+    pub async fn reap<F, R>(&self, running: F) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
+    {
+        let listed = self.cluster.labelled().await?;
+        let running = running().await?;
         let mut n = 0;
-        for l in self.cluster.labelled().await? {
-            if running.contains(&l.run) || l.age < grace {
+        for l in listed {
+            if running.contains(&l.run) {
                 continue;
             }
             if l.job {
@@ -544,6 +553,21 @@ impl KubeExecutor {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// What the quotas leave for runs, with `running` read after the listings as in
+    /// [`KubeExecutor::reap`]. `None` when no quota limits anything a run needs.
+    pub async fn room<F, R>(&self, running: F) -> anyhow::Result<Option<crate::room::Room>>
+    where
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
+    {
+        let listed = self.cluster.labelled().await?;
+        let pods = self.cluster.run_pods().await?;
+        let quotas = self.cluster.quotas().await?;
+        let running = running().await?;
+        let need = spec::run_need(&self.settings)?;
+        Ok(crate::room::room(&quotas, &need, &listed, &pods, &running))
     }
 
     /// One attempt of a step: its inputs onto the volume, its Job, its outputs back.
@@ -583,7 +607,10 @@ impl KubeExecutor {
             .map(|m| m.sub.clone())
             .collect();
         // The run's share of memory, then the paths: a step that waits for memory holds no path.
-        let _memory = run.steps.memory(self.settings.step_memory_of(cmd)?).await;
+        let _memory = run
+            .steps
+            .memory(self.settings.step_reservation_of(cmd)?)
+            .await;
         let claimed = run.steps.claim(reads, writes.clone()).await;
         let seq = {
             let mut vol = run.volume.lock().await;
@@ -615,6 +642,7 @@ impl KubeExecutor {
             Ok(Ok(())) => Ok(outcome),
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
+            Err(e) if crate::room::no_room(&e).is_some() => Err(e),
             Ok(Err(why)) => Ok(Outcome {
                 sandbox_error: Some(format!("the step's outputs could not be collected: {why}")),
                 ..outcome
