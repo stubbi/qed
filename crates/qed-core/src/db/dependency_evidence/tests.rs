@@ -429,3 +429,48 @@ async fn a_batch_never_inherits_public_read_authority() -> anyhow::Result<()> {
     assert!(read(&pool, a.owner, &a, &key).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_batch_job_with_a_different_candidate_is_not_independently_public() -> anyhow::Result<()>
+{
+    let Some(pool) = testdb::pool().await else {
+        return Ok(());
+    };
+    let a = fixture(&pool, "private-batch", true).await?;
+    let p = fixture(&pool, "public-candidate", false).await?;
+    let (signer, key) = signer(1);
+    insert_head(&pool, &signer.sign_head(p.entry.seq, &p.entry.entry_sha256)).await?;
+    assert!(read(&pool, None, &p, &key).await?.is_some());
+    // A disposable inconsistent relationship: candidate and job are separate foreign keys.
+    sqlx::query("update runs set job_id=(select job_id from verification_batch_items where candidate_id=$2) where verification_id=$1")
+        .bind(p.verification).bind(a.candidate).execute(&pool).await?;
+    for viewer in [None, a.owner] {
+        assert!(read(&pool, viewer, &p, &key).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sealed_subject_kind_must_match_the_run_kind() -> anyhow::Result<()> {
+    let Some(pool) = testdb::pool().await else {
+        return Ok(());
+    };
+    let a = fixture(&pool, "subject-kind", true).await?;
+    let (signer, key) = signer(1);
+    insert_head(&pool, &signer.sign_head(a.entry.seq, &a.entry.entry_sha256)).await?;
+    assert!(read(&pool, a.owner, &a, &key).await?.is_some());
+    // The signed subject remains a pair; both disposable relational fields now disagree.
+    sqlx::query("update verifications set kind='project' where id=$1")
+        .bind(a.verification)
+        .execute(&pool)
+        .await?;
+    sqlx::query("update runs set kind='project' where verification_id=$1")
+        .bind(a.verification)
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        read(&pool, a.owner, &a, &key).await,
+        Err(EvidenceError::Attestation)
+    ));
+    Ok(())
+}

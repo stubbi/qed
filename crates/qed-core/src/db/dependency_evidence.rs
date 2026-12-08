@@ -8,7 +8,7 @@ use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::attestation::{Attestation, SCHEMA};
+use crate::attestation::{Attestation, SCHEMA, Subject};
 use crate::log::{
     Entry, InclusionError, InclusionTarget, MAX_INCLUSION_SUFFIX, SignedHead, VerifiedInclusion,
     verify_inclusion,
@@ -95,6 +95,7 @@ struct StoredVerification {
     owner_id: Option<Uuid>,
     attestation: Option<Value>,
     run_id: Uuid,
+    kind: String,
     environment_id: Option<String>,
     subject_sha256: Option<String>,
     seq: Option<i64>,
@@ -123,7 +124,7 @@ const EXACT_SQL: &str =
           and verification_id = $2 and attestation_sha256 = $3 limit 1)
      ), exact as materialized (
        select m.owner_id, case when octet_length(v.attestation::text) <= $5 then v.attestation end as attestation,
-            r.id as run_id,
+            r.id as run_id, v.kind,
             case when octet_length(v.environment_id) <= 512 then v.environment_id end as environment_id,
             case when octet_length(v.subject_sha256) = 64 then v.subject_sha256 end as subject_sha256,
             le.seq,
@@ -148,7 +149,9 @@ const EXACT_SQL: &str =
             and (v.build_id is null or (build.visibility = 'public' and bp.visibility = 'public'))
             and (c.project_id is null or cp.visibility = 'public')
             and not exists (select 1 from verification_batch_items i
-                            where i.candidate_id = v.candidate_id))
+                            where i.candidate_id = v.candidate_id)
+            and not exists (select 1 from verification_batch_items i
+                            where i.job_id = r.job_id))
            or
            (m.owner_id = $4 and m.visibility = 'private' and v.visibility = 'private'
             and c.visibility = 'private' and c.owner_id = $4
@@ -266,6 +269,10 @@ fn checked_attestation(
     let raw = stored.attestation.as_ref().ok_or(EvidenceError::Bound)?;
     let attestation: Attestation =
         serde_json::from_value(raw.clone()).map_err(|_| EvidenceError::Attestation)?;
+    let subject_kind = match &attestation.subject {
+        Subject::Pair(_) => "pair",
+        Subject::Project(_) | Subject::Source(_) => "project",
+    };
     // The typed deserializer allows unknown JSON fields. Do not silently discard a field of
     // the stored evidence, even if its typed seal still checks.
     if serde_json::to_value(&attestation).ok().as_ref() != Some(raw)
@@ -275,6 +282,7 @@ fn checked_attestation(
         || attestation.run.runner != "qed"
         || attestation.run.operated_by != "qed"
         || attestation.run.run_id != stored.run_id.to_string()
+        || subject_kind != stored.kind
         || attestation.claim.result != RunResult::Pass
         || RunResult::of_steps(&attestation.steps) != RunResult::Pass
         || stored.environment_id.as_deref() != Some(&attestation.environment.id)
