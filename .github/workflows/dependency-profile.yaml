@@ -1,0 +1,63 @@
+name: Generic dependency replay profile
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/dependency-profile/**
+      - .github/workflows/dependency-profile.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    if: github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Profile the exact signed counted replay tools
+        id: profile
+        timeout-minutes: 100
+        run: bash scripts/bench/dependency-profile/hosted-ci.sh
+
+      - name: Summarize attempted measurements
+        if: ${{ always() }}
+        env:
+          PROFILE_OUTCOME: ${{ steps.profile.outcome }}
+        run: |
+          report="$RUNNER_TEMP/dependency-profile"
+          mkdir -p "$report"
+          {
+            printf '## Generic dependency replay profile\n\n'
+            printf 'Ordinary Init → A → B → fresh C fixture. Each command ran separately. No registry admission, full proof verdict or production latency measurement.\n\n'
+            if [[ -s "$report/experiment/results/base-check.json" ]]; then
+              printf 'Base counted replay, export and module check passed: %s\n\n' "$(jq -r '.passed' "$report/experiment/results/base-check.json")"
+            fi
+            if [[ -s "$report/experiment/results/steps.jsonl" ]]; then
+              printf '| Step | Process wall (s) | Cgroup peak (bytes) | Exact peak | Exit | Successful |\n'
+              printf '| --- | ---: | ---: | --- | ---: | --- |\n'
+              jq -Rr 'fromjson? | "| \(.step) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete // false) | \(.exit // "n/a") | \(.successful) |"' "$report/experiment/results/steps.jsonl"
+            else
+              printf 'No completed step record. See the job log and partial evidence.\n'
+            fi
+            printf '\nProfile outcome: %s. Raw evidence: dependency-profile artifact.\n' "$PROFILE_OUTCOME"
+          } | tee "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: dependency-profile
+          path: ${{ runner.temp }}/dependency-profile
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3
