@@ -868,6 +868,14 @@ mod tests {
         assert!(r.list(&incomplete).is_err());
         let mut r = make();
         let mut bad = pod.clone();
+        bad["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("1");
+        assert!(r.list(&list(vec![bad])).is_err());
+        let mut r = make();
+        let mut bad = pod.clone();
+        bad["metadata"]["annotations"] = json!({"kubernetes.io/limit-ranger":"LimitRanger plugin set: cpu limit for container step"});
+        assert!(r.list(&list(vec![bad])).is_err());
+        let mut r = make();
+        let mut bad = pod.clone();
         let ro = bad["spec"]["containers"][0]["volumeMounts"]
             .as_array_mut()
             .unwrap()
