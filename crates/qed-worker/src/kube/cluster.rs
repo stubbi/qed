@@ -1078,7 +1078,7 @@ mod tests {
 
     #[tokio::test]
     async fn selected_watch_only_wakes_an_authoritative_startup_poll() {
-        use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
+        use axum::{Json, Router, http::Uri, response::IntoResponse, routing::get};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -1110,11 +1110,12 @@ mod tests {
                 .route("/apis/batch/v1/namespaces/test/jobs/step", get(|| async {
                     Json(json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"step"},"status":{}}))
                 }))
-                .route("/api/v1/namespaces/test/pods", get(move |Query(query): Query<BTreeMap<String,String>>| {
-                    let is_watch = query.get("watch").is_some_and(|v| v == "true");
+                .route("/api/v1/namespaces/test/pods", get(move |uri: Uri| {
+                    let query = uri.query().unwrap_or_default();
+                    let is_watch = query.split('&').any(|part| part == "watch=true");
                     let body = if is_watch {
                         watched.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(query.get("resourceVersion").map(String::as_str), Some("100"));
+                        assert!(query.split('&').any(|part| part == "resourceVersion=100"));
                         if error {
                             json!({"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","status":"Failure",
                                 "reason":"Expired","message":"expired watch","code":410}})
