@@ -433,14 +433,23 @@ fn check_completed(
 
 /// One measured view, using the same pinned toolchain/path as the counted checker.
 /// stdout is transferred through the normal designated-file collector, not pod logs.
-pub(super) async fn observe_view(
-    rec: &mut Recorder<'_>,
+fn view_name(observer: Observer, target: &str) -> String {
+    format!(
+        "observe:dependency-view:{}:{target}",
+        match observer {
+            Observer::Lean => "lean",
+            Observer::Lean4Lean => "lean4lean",
+        }
+    )
+}
+
+fn view_command(
     ctx: &Context<'_>,
     roots: &[Root],
     mode: Mode,
     target: &str,
     observer: Observer,
-) -> anyhow::Result<MeasuredView> {
+) -> anyhow::Result<(crate::local::Command, std::path::PathBuf, String)> {
     let (name, reader) = match observer {
         Observer::Lean => (
             "lean",
@@ -497,9 +506,39 @@ pub(super) async fn observe_view(
     cmd.ro.extend(roots.iter().map(|r| r.path.clone()));
     cmd.stdout_to = Some(out.clone());
     cmd.max_file_bytes = 16 << 20;
-    let name = format!("observe:dependency-view:{name}:{target}");
-    let (outcome, idx) = rec
-        .exec(
+
+    Ok((cmd, out, binary_sha256))
+}
+
+pub(super) async fn observe_view_at(
+    rec: &Recorder<'_>,
+    ctx: &Context<'_>,
+    idx: u32,
+    roots: &[Root],
+    mode: Mode,
+    target: &str,
+    observer: Observer,
+) -> (StepRecord, anyhow::Result<MeasuredView>) {
+    let name = view_name(observer, target);
+    let (cmd, out, binary_sha256) = match view_command(ctx, roots, mode, target, observer) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            let step = rec
+                .unrun_at(
+                    idx,
+                    &name,
+                    StepKind::Analyze,
+                    true,
+                    StepVerdict::Fault,
+                    "measured import observer is unavailable",
+                )
+                .await;
+            return (step, Err(err));
+        }
+    };
+    let ran = rec
+        .run(
+            idx,
             &name,
             StepKind::Analyze,
             cmd,
@@ -508,30 +547,55 @@ pub(super) async fn observe_view(
             BTreeMap::from([("binary_sha256".into(), json!(binary_sha256))]),
         )
         .await;
-    ensure!(outcome.ok(), "measured import observer did not complete");
-    isolated_ok(&rec.steps[idx as usize], &ctx.executor.image())?;
-    let roots = roots.to_vec();
-    let target = target.to_string();
-    let view = tokio::task::spawn_blocking(move || {
-        import_observation::bind_with(
-            import_observation::read(&out)?,
-            &roots,
-            mode,
-            &target,
+    let mut step = ran.record;
+    let result = async {
+        ensure!(
+            ran.outcome.ok(),
+            "measured import observer did not complete"
+        );
+        isolated_ok(&step, &ctx.executor.image())?;
+        let roots = roots.to_vec();
+        let target = target.to_string();
+        let view = tokio::task::spawn_blocking(move || {
+            import_observation::bind_with(
+                import_observation::read(&out)?,
+                &roots,
+                mode,
+                &target,
+                observer,
+            )
+        })
+        .await??;
+        let sha = canonical::sha256_of_serializable(&view)?;
+        step.outputs.insert("bound_view_sha256".into(), json!(sha));
+        Ok(MeasuredView {
+            step: idx,
             observer,
-        )
-    })
-    .await??;
-    let sha = canonical::sha256_of_serializable(&view)?;
-    rec.steps[idx as usize]
-        .outputs
-        .insert("bound_view_sha256".into(), json!(sha));
-    Ok(MeasuredView {
-        step: idx,
-        observer,
-        binary_sha256,
-        view,
-    })
+            binary_sha256,
+            view,
+        })
+    }
+    .await;
+    if let Err(err) = &result {
+        step.verdict = StepVerdict::Fault;
+        step.reason = format!("could not establish exact measured import view: {err:#}");
+    }
+    rec.announce(&step).await;
+    (step, result)
+}
+
+pub(super) async fn observe_view(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    roots: &[Root],
+    mode: Mode,
+    target: &str,
+    observer: Observer,
+) -> anyhow::Result<MeasuredView> {
+    let (step, result) =
+        observe_view_at(rec, ctx, rec.next_idx(), roots, mode, target, observer).await;
+    rec.record(step);
+    result
 }
 
 fn base_parts(
