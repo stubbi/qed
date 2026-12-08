@@ -53,7 +53,7 @@ The private pilot provisions environment IDs through the operator. An environmen
 use the existing exact-toolchain and manifest checks.
 
 Prefer one small JSON body over a new upload protocol. The initial limits are 100 items,
-256 KiB per source file, 16 challenge files per pair and 8 MiB total decoded source per batch.
+512 KiB per pair file (standalone source retains its 256 KiB limit), 16 challenge files per pair and 8 MiB total decoded source per batch.
 Limit HTTP body size before decoding. Return a field-specific error or `413` for an over-size
 batch. Reject unknown fields so typos do not silently change the mathematical claim. The
 client can split a larger collection into independently retryable batches.

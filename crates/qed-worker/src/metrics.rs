@@ -163,6 +163,97 @@ static MODULES_RECORDED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+static ROOM_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_room_waits_total",
+                "Runs the cluster had no room for, by what happened to their job: queued again \
+                 without using an attempt, or ended when the next backoff would exhaust the wait budget",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    )
+});
+static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_jobs_waiting_for_room",
+            "Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a \
+             class whose current reading has no room",
+        )
+        .expect("valid metric"),
+    )
+});
+static LONGEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_jobs_waiting_for_room_longest_seconds",
+            "The longest wait for room of those jobs as the limit counts it, in seconds: the \
+             time refusals took, never the time a job spent queued",
+        )
+        .expect("valid metric"),
+    )
+});
+static RUN_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_run_slots",
+            "Verify jobs that may run at once across workers: the least the quotas of the \
+             verification namespace leave over the resources a run needs; -1 when not known, \
+             and then leasing is not limited",
+        )
+        .expect("valid metric"),
+    )
+});
+static RUN_SLOTS_BY_RESOURCE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_verify_run_slots_by_resource",
+                "Verify jobs the quota leaves room for, by quota resource",
+            ),
+            &["resource"],
+        )
+        .expect("valid metric"),
+    )
+});
+static LEFT_BEHIND: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_verify_left_behind",
+                "What the quota counts that no running run holds, by quota resource: claims and \
+                 pods by number, memory in bytes, CPU in millicores",
+            ),
+            &["resource"],
+        )
+        .expect("valid metric"),
+    )
+});
+static ROOM_HELD_OUTSIDE_QED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_room_held_outside_qed",
+            "1 when the quotas of the verification namespace leave room for no run and no QED \
+             verify job runs: something else holds the room, and verify jobs wait until it is \
+             freed; 0 otherwise",
+        )
+        .expect("valid metric"),
+    )
+});
+static ROOM_READ_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_room_read_timestamp_seconds",
+            "Unix timestamp of the last time the worker read the quotas of the verification \
+             namespace; 0 before the first",
+        )
+        .expect("valid metric"),
+    )
+});
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -179,6 +270,14 @@ pub fn init() {
     LazyLock::force(&MODULES);
     LazyLock::force(&MODULES_RECORDED);
     LazyLock::force(&MODULE_REBUILDS);
+    LazyLock::force(&ROOM_WAITS);
+    LazyLock::force(&WAITING_FOR_ROOM);
+    LazyLock::force(&LONGEST_WAIT_FOR_ROOM);
+    LazyLock::force(&RUN_SLOTS);
+    LazyLock::force(&RUN_SLOTS_BY_RESOURCE);
+    LazyLock::force(&LEFT_BEHIND);
+    LazyLock::force(&ROOM_READ_AT);
+    LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
 }
 
 /// The outcome of one challenge module's lookup: `reused`, `built`, `refused`, `error` or
@@ -194,6 +293,46 @@ pub fn module_rebuilt(bytes: &str) {
 
 pub fn modules_recorded(visibility: &str, n: u64) {
     MODULES_RECORDED.with_label_values(&[visibility]).inc_by(n);
+}
+
+/// A run the cluster had no room for: its job was `queued` again or `ended`.
+pub fn room_wait(outcome: &str) {
+    room_waits(outcome, 1);
+}
+
+/// `n` jobs that waited for room were `queued` again or `ended`.
+pub fn room_waits(outcome: &str, n: u64) {
+    ROOM_WAITS.with_label_values(&[outcome]).inc_by(n);
+}
+
+/// What the quotas leave for runs, or `None` when the worker cannot tell.
+pub fn room(room: Option<&crate::room::Room>) {
+    let _guard = lock_snapshot();
+    RUN_SLOTS_BY_RESOURCE.reset();
+    LEFT_BEHIND.reset();
+    let Some(room) = room else {
+        RUN_SLOTS.set(-1);
+        return;
+    };
+    RUN_SLOTS.set(i64::from(room.runs));
+    for (resource, r) in &room.by_resource {
+        RUN_SLOTS_BY_RESOURCE
+            .with_label_values(&[resource.as_str()])
+            .set(i64::from(r.runs));
+        LEFT_BEHIND
+            .with_label_values(&[resource.as_str()])
+            .set(r.left_behind);
+    }
+}
+
+/// Whether the quotas leave room for no run while no QED verify job runs.
+pub fn room_held_outside_qed(held: bool) {
+    ROOM_HELD_OUTSIDE_QED.set(i64::from(held));
+}
+
+/// The worker read the quotas at `unix_seconds`.
+pub fn room_read(unix_seconds: i64) {
+    ROOM_READ_AT.set(unix_seconds);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -234,15 +373,24 @@ fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
     SNAPSHOT_AT.set(snapshot_at);
 }
 
+fn set_room_waits(waits: &jobs::RoomWaits) {
+    WAITING_FOR_ROOM.set(waits.waiting);
+    LONGEST_WAIT_FOR_ROOM.set(waits.longest_seconds);
+}
+
 pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
     // Use the start of the successful read so a slow query never makes old data look newer.
     let snapshot_at = chrono::Utc::now().timestamp();
-    let (groups, head) =
-        tokio::try_join!(jobs::metric_groups(pool, classes), log::head_metrics(pool))?;
+    let (groups, head, waits) = tokio::try_join!(
+        jobs::metric_groups(pool, classes),
+        log::head_metrics(pool),
+        jobs::room_waits(pool, classes)
+    )?;
     // Scrapes see either the previous snapshot or the replacement, including removed labels.
     let _guard = lock_snapshot();
     set_queue(&groups, snapshot_at);
     set_head(&head);
+    set_room_waits(&waits);
     Ok(())
 }
 
@@ -301,7 +449,43 @@ mod tests {
                 sampled_at,
             );
         }
+        super::room_wait("queued");
+        let claims = crate::room::ResourceRoom {
+            hard: 8,
+            left_behind: 7,
+            need: 1,
+            runs: 1,
+        };
+        super::room(Some(&crate::room::Room {
+            runs: 1,
+            by_resource: [("persistentvolumeclaims".to_string(), claims)].into(),
+        }));
+        super::room_read(1_767_456_020);
+        super::room_held_outside_qed(true);
+        {
+            let _guard = super::lock_snapshot();
+            super::set_room_waits(&super::jobs::RoomWaits {
+                waiting: 76,
+                longest_seconds: 246,
+            });
+        }
         let text = super::render();
+        assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
+        assert!(text.contains("qed_jobs_waiting_for_room 76"));
+        assert!(text.contains("qed_jobs_waiting_for_room_longest_seconds 246"));
+        assert!(text.contains("qed_verify_run_slots 1"));
+        assert!(
+            text.contains(
+                "qed_verify_run_slots_by_resource{resource=\"persistentvolumeclaims\"} 1"
+            )
+        );
+        assert!(text.contains("qed_verify_left_behind{resource=\"persistentvolumeclaims\"} 7"));
+        assert!(text.contains("qed_verify_room_read_timestamp_seconds 1767456020"));
+        assert!(text.contains("qed_verify_room_held_outside_qed 1"));
+        super::room(None);
+        let unknown = super::render();
+        assert!(unknown.contains("qed_verify_run_slots -1"));
+        assert!(!unknown.contains("qed_verify_left_behind{"));
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_module_reuse_total{outcome=\"reused\"} 1"));
         assert!(text.contains("qed_modules_recorded_total{visibility=\"public\"} 2"));

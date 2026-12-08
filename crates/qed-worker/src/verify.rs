@@ -110,7 +110,8 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 
 /// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
 /// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
-/// is tried again after a backoff until its attempts run out.
+/// is tried again after a backoff until its attempts run out. A run the cluster had no room for is
+/// not recorded: its job waits for room without using an attempt.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
@@ -306,11 +307,12 @@ async fn run_created(
         .await
         .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
         .unwrap_or(true);
+    let executor = crate::room::Watched::new(app.executor.as_ref());
     let ctx = Context {
         env,
         reference,
         reference_sha256: reference_sha256.to_string(),
-        executor: app.executor.as_ref(),
+        executor: &executor,
         blobs: app.blobs.as_ref(),
         observer: &observer,
         work: work.clone(),
@@ -332,6 +334,9 @@ async fn run_created(
     };
     hb.abort();
     app.executor.finish(&work).await;
+    if let Some(refusal) = executor.refused() {
+        return wait_for_room(app, job, run_id, &refusal).await;
+    }
     let out = out?;
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
@@ -556,9 +561,41 @@ async fn cache_statement_timeout(
     Ok(())
 }
 
+/// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
+/// abandoned and no attempt is used. The job ends if the next backoff would exhaust
+/// `QED_ROOM_WAIT_SECS`, and its candidate is a fault that says why (`jobs::wait_for_room`).
+async fn wait_for_room(
+    app: &App,
+    job: &jobs::Job,
+    run: Uuid,
+    refusal: &crate::room::NoRoom,
+) -> anyhow::Result<()> {
+    let why = refusal.why.as_str();
+    let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
+    let worker = &app.config.worker_id;
+    let limit = app.config.room_wait_secs;
+    let waited = jobs::wait_for_room(&app.pool, job.id, worker, why, refused_secs, limit).await?;
+    match waited {
+        Some(jobs::RoomWait::Queued { after_secs }) => {
+            crate::metrics::room_wait("queued");
+            tracing::info!(job = %job.id, %run, after_secs, why, "no room in the cluster; the job waits");
+        }
+        Some(jobs::RoomWait::Ended) => {
+            crate::metrics::room_wait("ended");
+            tracing::warn!(job = %job.id, %run, why, "the next backoff would exhaust the job's wait for room");
+        }
+        None => anyhow::bail!(
+            "the job's lease was lost while its run waited for room; another worker has it"
+        ),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::room::NoRoom;
+    use qed_verify::local::{Command, Outcome};
 
     /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's
     /// statement timer. The connection from such an attempt must not return to the pool.
@@ -596,5 +633,98 @@ mod tests {
         assert_ne!(next, first, "the timed-out backend is not reused");
         pool.close().await;
         Ok(())
+    }
+
+    /// Refuses every step for lack of room, as the cluster did on 7 Dec 2026.
+    struct Full;
+
+    #[async_trait]
+    impl qed_verify::pipeline::Executor for Full {
+        async fn run(
+            &self,
+            _cmd: Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Outcome> {
+            Err(NoRoom::new(
+                "the cluster refused the run's volume: exceeded quota: qed-verify",
+                Duration::ZERO,
+            )
+            .into())
+        }
+        fn sandbox(&self) -> String {
+            "full".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// A run the cluster has no room for records no verdict and no fault: its job goes back to
+    /// the queue with its attempts as they were, and the item says it waits for room.
+    #[tokio::test]
+    async fn a_run_without_room_waits_and_records_nothing() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Full), None, "M=1");
+        let (candidate, id) = crate::testing::pair(&pool, "pair").await;
+        let job = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((job.id, job.attempts), (id, 1));
+
+        run(&app, &job).await.unwrap();
+
+        let (state, attempts, waiting): (String, i32, bool) = sqlx::query_as(
+            "select state, attempts, waiting_since is not null from jobs where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), attempts, waiting), ("queued", 0, true));
+        let (cand, reason): (String, String) =
+            sqlx::query_as("select state, reason from candidates where id = $1")
+                .bind(candidate)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cand, "queued");
+        assert_eq!(
+            reason,
+            "waiting for room in QED's cluster: the cluster refused the run's volume: \
+             exceeded quota: qed-verify"
+        );
+        let runs: Vec<String> = sqlx::query_scalar("select state from runs where job_id = $1")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, ["abandoned"]);
+        let recorded: i64 = sqlx::query_scalar("select count(*) from verifications")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded, 0,
+            "no fault is recorded for a run that never had room"
+        );
+        let modules: i64 = sqlx::query_scalar("select count(*) from module_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(modules, 0, "no modules are recorded for a room refusal");
+        assert!(
+            std::fs::read_dir(&app.config.work_root)
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 }

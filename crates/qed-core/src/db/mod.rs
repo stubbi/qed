@@ -217,7 +217,7 @@ pub(crate) mod testdb {
             .expect_err("a database never migrated is not ready");
         let msg = format!("{e:#}");
         assert!(
-            msg.contains("lacks migrations 1, 2, 3, 4, 5, 101")
+            msg.contains("lacks migrations 1, 2, 3, 4, 5, 6, 101")
                 && msg.contains("qed-worker migrate"),
             "{msg}"
         );

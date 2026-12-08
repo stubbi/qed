@@ -189,8 +189,12 @@ async fn assert_drains(command: &str, number: libc::c_int, signal: &str) {
     queue.drop().await;
 }
 
+/// 7 Dec 2026: a rollout stopped the worker mid-run, and the job used an attempt when its lease
+/// ran out; one pair ended `fault` that way. A worker that stops puts back what it still runs
+/// after the grace period: the job is queued at once with its attempts as they were, its run is
+/// abandoned and its candidate queued with the reason.
 #[tokio::test]
-async fn serve_exits_after_grace_while_a_local_build_is_still_running() {
+async fn serve_puts_back_a_job_still_running_after_grace() {
     let Some(queue) = Queue::prepare().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -214,15 +218,27 @@ async fn serve_exits_after_grace_while_a_local_build_is_still_running() {
     assert!(signaled.elapsed() >= Duration::from_secs(1));
     drop(worker);
 
-    let still_leased: bool = sqlx::query_scalar(
-        "select lease_expires_at > now() and locked_by is not null from jobs where id = $1",
+    let (locked_by, ready): (Option<String>, bool) =
+        sqlx::query_as("select locked_by, run_after <= now() from jobs where id = $1")
+            .bind(verify)
+            .fetch_one(&queue.pool)
+            .await
+            .unwrap();
+    assert_eq!((locked_by, ready), (None, true));
+    assert_eq!(queue.state(verify).await, ("queued".into(), 0));
+    let (run, candidate, reason): (String, String, String) = sqlx::query_as(
+        "select r.state, c.state, c.reason from runs r join candidates c on c.id = r.candidate_id
+         where r.job_id = $1",
     )
     .bind(verify)
     .fetch_one(&queue.pool)
     .await
     .unwrap();
-    assert!(still_leased);
-    assert_eq!(queue.state(verify).await, ("running".into(), 1));
+    assert_eq!((run.as_str(), candidate.as_str()), ("abandoned", "queued"));
+    assert!(
+        reason.starts_with("the worker stopped before the run ended"),
+        "{reason}"
+    );
     assert_eq!(queue.state(queue.first).await, ("queued".into(), 0));
     queue.drop().await;
 }

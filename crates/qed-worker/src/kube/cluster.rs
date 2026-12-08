@@ -1,16 +1,20 @@
 //! What the executor asks of Kubernetes, behind a port, and the adapter that asks the API server.
 //! The worker's Role in `qed-verify` allows exactly this: Jobs and claims (create, get, list,
-//! watch, delete), reading pods and their logs, and reading events.
+//! watch, delete), reading pods and their logs, reading events, and reading the quota.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, ResourceQuota};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
 use qed_verify::local::Outcome;
 use tokio::sync::mpsc::Sender;
+
+use crate::room::NoRoom;
 
 /// A Job or a volume labelled `qed.so/run`, for reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +22,22 @@ pub struct Labelled {
     pub job: bool,
     pub name: String,
     pub run: String,
-    pub age: Duration,
+}
+
+/// What one ResourceQuota allows and counts, by resource, in whole units: objects by number,
+/// memory and storage in bytes, CPU in millicores (see [`amount`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quota {
+    pub hard: BTreeMap<String, i64>,
+    pub used: BTreeMap<String, i64>,
+}
+
+/// A pod labelled with a run that the quota counts (one that has not ended), with what it counts
+/// against each resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPod {
+    pub run: String,
+    pub counts: BTreeMap<String, i64>,
 }
 
 /// How a Job's container ended, and the node its pod ran on when it was placed.
@@ -46,13 +65,37 @@ pub trait Cluster: Send + Sync {
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// Every Job and volume labelled with a run.
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>>;
+    /// The namespace's ResourceQuotas, as the API server counts them.
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>>;
+    /// The pods labelled with a run that the quotas count: those that have not ended.
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>>;
 }
+
+/// How long the adapter waits on the cluster.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// How long a Job may be without a pod before its `FailedCreate` events are read.
+    create: Duration,
+    /// How long a step's pod may wait for room (a quota, a node) before the run goes back to the
+    /// queue: the Job's startup margin, after which the step would not get its full time.
+    placement: Duration,
+    /// Between two looks at a Job.
+    poll: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    create: Duration::from_secs(30),
+    placement: super::spec::JOB_STARTUP_MARGIN,
+    poll: Duration::from_secs(2),
+};
 
 pub struct KubeCluster {
     jobs: Api<Job>,
     pods: Api<Pod>,
     claims: Api<PersistentVolumeClaim>,
     events: Api<Event>,
+    quotas: Api<ResourceQuota>,
+    patience: Patience,
 }
 
 impl KubeCluster {
@@ -61,7 +104,9 @@ impl KubeCluster {
             jobs: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
-            events: Api::namespaced(client, namespace),
+            events: Api::namespaced(client.clone(), namespace),
+            quotas: Api::namespaced(client, namespace),
+            patience: PATIENCE,
         }
     }
 
@@ -175,16 +220,29 @@ impl KubeCluster {
             let job_failure = self.job_failed(name).await;
             match self.the_pod(name).await? {
                 None => {
-                    if started.elapsed() > Duration::from_secs(30)
+                    if started.elapsed() > self.patience.create
                         && let Some(why) = self.create_failure(name).await
                     {
-                        return Ok(Outcome {
-                            sandbox_error: Some(format!(
-                                "the cluster refused the step's pod: {why}"
-                            )),
-                            wall_ms: started.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        });
+                        // The Job controller makes the pod once the quota has room again.
+                        if !exceeded_quota(&why) {
+                            return Ok(Outcome {
+                                sandbox_error: Some(format!(
+                                    "the cluster refused the step's pod: {why}"
+                                )),
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                ..Default::default()
+                            });
+                        }
+                        if started.elapsed() > self.patience.placement {
+                            return Err(NoRoom::new(
+                                format!(
+                                    "the cluster refused the step's pod for {}: {why}",
+                                    minutes(self.patience.placement)
+                                ),
+                                started.elapsed(),
+                            )
+                            .into());
+                        }
                     }
                 }
                 Some(p) => {
@@ -204,6 +262,18 @@ impl KubeCluster {
                         .unwrap_or_default();
                     if phase != "Pending" {
                         break p.metadata.name.unwrap_or_default();
+                    }
+                    if started.elapsed() > self.patience.placement
+                        && let Some(why) = no_node(&p)
+                    {
+                        return Err(NoRoom::new(
+                            format!(
+                                "no node had room for the step's pod for {}: {why}",
+                                minutes(self.patience.placement)
+                            ),
+                            started.elapsed(),
+                        )
+                        .into());
                     }
                     waiting = Some(p);
                 }
@@ -226,7 +296,7 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(self.patience.poll).await;
         };
         let lp = LogParams {
             follow: true,
@@ -405,6 +475,144 @@ fn held_by(p: &Pod, events: &[Event]) -> String {
     clip(&parts.join("; "), 600)
 }
 
+/// Whether the API server's message is a ResourceQuota's refusal for lack of room: room that
+/// another run may free. A request larger than the quota's whole limit never fits, and other quota
+/// refusals (a missing limit, a quota not counted yet) are the request's own fault.
+fn exceeded_quota(message: &str) -> bool {
+    message.contains("exceeded quota") && !never_fits(message)
+}
+
+/// Whether the quota's message asks for more of some resource than the quota allows at all:
+/// `requested: requests.memory=90Gi, used: …, limited: requests.memory=80Gi`.
+fn never_fits(message: &str) -> bool {
+    let list = |from: &str, to: &str| -> BTreeMap<String, i64> {
+        let Some(start) = message.find(from).map(|i| i + from.len()) else {
+            return BTreeMap::new();
+        };
+        let rest = &message[start..];
+        let rest = rest.find(to).map_or(rest, |end| &rest[..end]);
+        rest.split(',')
+            .filter_map(|item| {
+                let (k, v) = item.trim().split_once('=')?;
+                let v = v.split_whitespace().next()?.trim_end_matches(['"', '.']);
+                Some((k.to_string(), amount(k, v)?))
+            })
+            .collect()
+    };
+    let requested = list("requested: ", ", used: ");
+    let limited = list("limited: ", "\n");
+    requested
+        .iter()
+        .any(|(k, r)| limited.get(k).is_some_and(|l| r > l))
+}
+
+/// `value` of quota resource `resource` in whole units: CPU in millicores, everything else in
+/// units (bytes for memory and storage). `None` for a value that is not a Kubernetes quantity.
+pub(crate) fn amount(resource: &str, value: &str) -> Option<i64> {
+    let value = value.trim();
+    let digits = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(digits);
+    let number: f64 = number.parse().ok()?;
+    let scale = match suffix {
+        "" => 1.0,
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let unit = if resource.ends_with("cpu") { 1e3 } else { 1.0 };
+    let whole = (number * scale * unit).ceil();
+    (whole.is_finite() && whole < i64::MAX as f64).then_some(whole as i64)
+}
+
+/// `e` as [`NoRoom`] when a quota had no room for `what`, else as it is.
+fn refused(e: kube::Error, what: &str) -> anyhow::Error {
+    match e {
+        kube::Error::Api(s) if s.code == 403 && exceeded_quota(&s.message) => NoRoom::new(
+            format!("the cluster refused {what}: {}", clip(&s.message, 400)),
+            Duration::ZERO,
+        )
+        .into(),
+        e => e.into(),
+    }
+}
+
+/// The scheduler's message when no node has room for the pod: too little CPU, memory or disk
+/// left, or too many pods or volumes on every node that may take it. A pod that no node may take
+/// (a taint, a selector) does not wait for room, and is not named here.
+fn no_node(p: &Pod) -> Option<String> {
+    let c = p
+        .status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False")?;
+    let m = c.message.as_deref()?;
+    (c.reason.as_deref() == Some("Unschedulable")
+        && ["Insufficient ", "Too many pods", "exceed max volume count"]
+            .iter()
+            .any(|s| m.contains(s)))
+    .then(|| clip(m, 240))
+}
+
+/// What one ResourceQuota allows and counts, from its status: what the API server enforces.
+fn quota_of(q: &ResourceQuota) -> Option<Quota> {
+    let amounts = |m: &BTreeMap<String, Quantity>| {
+        m.iter()
+            .filter_map(|(k, v)| Some((k.clone(), amount(k, &v.0)?)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let status = q.status.as_ref()?;
+    Some(Quota {
+        hard: amounts(status.hard.as_ref()?),
+        used: status.used.as_ref().map(amounts).unwrap_or_default(),
+    })
+}
+
+/// What a pod that has not ended counts against a quota: itself, and its containers' requests and
+/// limits of memory and CPU. `None` for a pod that has ended, which the quota no longer counts.
+fn run_pod(p: &Pod) -> Option<RunPod> {
+    let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+    if matches!(phase, Some("Succeeded" | "Failed")) {
+        return None;
+    }
+    let run = p.metadata.labels.as_ref()?.get("qed.so/run")?.clone();
+    let mut counts = BTreeMap::from([("pods".to_string(), 1), ("count/pods".to_string(), 1)]);
+    for c in p
+        .spec
+        .as_ref()
+        .map(|s| s.containers.as_slice())
+        .unwrap_or_default()
+    {
+        let Some(r) = &c.resources else { continue };
+        for (kind, values) in [("requests", &r.requests), ("limits", &r.limits)] {
+            for (name, q) in values.iter().flatten() {
+                if name != "memory" && name != "cpu" {
+                    continue;
+                }
+                let key = format!("{kind}.{name}");
+                let Some(v) = amount(&key, &q.0) else {
+                    continue;
+                };
+                *counts.entry(key).or_default() += v;
+                if kind == "requests" {
+                    *counts.entry(name.clone()).or_default() += v;
+                }
+            }
+        }
+    }
+    Some(RunPod { run, counts })
+}
+
 /// A container that cannot start, as its waiting reason says. Image pulls are given time.
 fn start_failure(p: &Pod) -> Option<String> {
     let w = p
@@ -483,7 +691,7 @@ impl Cluster for KubeCluster {
         match self.claims.create(&PostParams::default(), pvc).await {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(s)) if s.code == 409 => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(refused(e, "the run's volume")),
         }
     }
 
@@ -506,7 +714,10 @@ impl Cluster for KubeCluster {
             .name
             .clone()
             .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
-        self.jobs.create(&PostParams::default(), job).await?;
+        self.jobs
+            .create(&PostParams::default(), job)
+            .await
+            .map_err(|e| refused(e, "the step's Job"))?;
         let out = self.wait(&name, wait, log).await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
@@ -541,13 +752,6 @@ impl Cluster for KubeCluster {
 
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         let lp = ListParams::default().labels("qed.so/run");
-        let now = k8s_openapi::jiff::Timestamp::now();
-        let age = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
-            m.creation_timestamp
-                .as_ref()
-                .and_then(|t| Duration::try_from(now.duration_since(t.0)).ok())
-                .unwrap_or_default()
-        };
         let run = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
             m.labels
                 .as_ref()
@@ -560,7 +764,6 @@ impl Cluster for KubeCluster {
                 job: true,
                 name: j.metadata.name.clone().unwrap_or_default(),
                 run: run(&j.metadata),
-                age: age(&j.metadata),
             });
         }
         for c in self.claims.list(&lp).await?.items {
@@ -568,10 +771,26 @@ impl Cluster for KubeCluster {
                 job: false,
                 name: c.metadata.name.clone().unwrap_or_default(),
                 run: run(&c.metadata),
-                age: age(&c.metadata),
             });
         }
         Ok(out)
+    }
+
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+        let quotas = self.quotas.list(&ListParams::default()).await?;
+        Ok(quotas.items.iter().filter_map(quota_of).collect())
+    }
+
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+        let lp = ListParams::default().labels("qed.so/run");
+        Ok(self
+            .pods
+            .list(&lp)
+            .await?
+            .items
+            .iter()
+            .filter_map(run_pod)
+            .collect())
     }
 }
 
@@ -1038,5 +1257,315 @@ mod tests {
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "ContainerCreating"}}}]}}))
         .unwrap();
         assert_eq!(start_failure(&pulling), None);
+    }
+
+    fn quick(api: axum::Router, placement: Duration) -> KubeCluster {
+        let mut cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        cluster.patience = Patience {
+            create: Duration::ZERO,
+            placement,
+            poll: Duration::from_millis(20),
+        };
+        cluster
+    }
+
+    fn forbidden(message: &str) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({"apiVersion": "v1", "kind": "Status", "metadata": {},
+                "status": "Failure", "message": message, "reason": "Forbidden", "code": 403})),
+        )
+    }
+
+    const CLAIM_QUOTA: &str = "persistentvolumeclaims \"qed-run-1\" is forbidden: exceeded quota: \
+        qed-verify, requested: persistentvolumeclaims=1, used: persistentvolumeclaims=8, \
+        limited: persistentvolumeclaims=8";
+
+    /// The API server's 403 `exceeded quota` on a run's volume or a step's Job is no room, as on
+    /// 7 Dec 2026; a 403 for any other reason (the admission policy) is not.
+    #[tokio::test]
+    async fn a_quota_refusal_is_no_room_and_other_refusals_are_not() {
+        use axum::{Router, routing::post};
+        let policy = "jobs.batch \"step\" is forbidden: ValidatingAdmissionPolicy \
+            'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
+            runtime class.";
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/persistentvolumeclaims",
+                post(|| async { forbidden(CLAIM_QUOTA) }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs",
+                post(move || async move { forbidden(policy) }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let pvc: PersistentVolumeClaim = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "qed-run-1"}
+        }))
+        .unwrap();
+        let e = cluster.create_volume(&pvc).await.unwrap_err();
+        assert_eq!(crate::room::no_room(&e).unwrap().waited, Duration::ZERO);
+        assert_eq!(
+            crate::room::no_room(&e).map(|n| n.why.clone()),
+            Some(format!(
+                "the cluster refused the run's volume: {CLAIM_QUOTA}"
+            ))
+        );
+        let job: Job = serde_json::from_value(json!({
+            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"}
+        }))
+        .unwrap();
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        let e = cluster
+            .run_job(&job, Duration::from_secs(5), &log)
+            .await
+            .unwrap_err();
+        assert!(crate::room::no_room(&e).is_none(), "{e:#}");
+        assert!(format!("{e:#}").contains("gvisor-qed"), "{e:#}");
+
+        let quota = "jobs.batch \"step\" is forbidden: exceeded quota: qed-verify, requested: \
+            count/jobs.batch=1, used: count/jobs.batch=32, limited: count/jobs.batch=32";
+        let api = Router::new().route(
+            "/apis/batch/v1/namespaces/test/jobs",
+            post(move || async move { forbidden(quota) }),
+        );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let e = cluster
+            .run_job(&job, Duration::from_secs(5), &log)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::room::no_room(&e).map(|n| n.why.clone()),
+            Some(format!("the cluster refused the step's Job: {quota}"))
+        );
+    }
+
+    /// A Job whose pod the quota refuses waits, since the Job controller makes the pod once the
+    /// quota has room, and the run goes back to the queue when the wait is longer than the
+    /// startup margin. A pod refused by the admission policy is the step's fault at once.
+    #[tokio::test]
+    async fn a_pod_the_quota_refuses_waits_for_room() {
+        use axum::{Json, Router, routing::get};
+        let api = |message: &'static str| {
+            Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({"apiVersion": "batch/v1", "kind": "Job",
+                            "metadata": {"name": "step"}, "status": {}}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(|| async {
+                        Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/events",
+                    get(move || async move {
+                        Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                            {"metadata": {"name": "e"}, "involvedObject": {}, "type": "Warning",
+                             "reason": "FailedCreate", "message": message}]}))
+                    }),
+                )
+        };
+        let quota = "Error creating: pods \"step-x\" is forbidden: exceeded quota: qed-verify, \
+            requested: requests.memory=10Gi, used: requests.memory=80Gi, limited: requests.memory=80Gi";
+        let placement = Duration::from_millis(300);
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        let started = Instant::now();
+        let e = quick(api(quota), placement)
+            .wait("step", Duration::from_secs(30), &log)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= placement, "it waited for room");
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
+        assert!(
+            why.starts_with("the cluster refused the step's pod for ") && why.ends_with(quota),
+            "{why}"
+        );
+
+        let policy = "Error creating: pods \"step-x\" is forbidden: ValidatingAdmissionPolicy \
+            'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
+            runtime class.";
+        let outcome = quick(api(policy), Duration::from_secs(600))
+            .wait("step", Duration::from_secs(30), &log)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.sandbox_error,
+            Some(format!("the cluster refused the step's pod: {policy}"))
+        );
+    }
+
+    /// A pod that no node has room for waits for the autoscaler, and its run goes back to the
+    /// queue past the startup margin. A pod no node may take (a taint) is not waiting for room.
+    #[tokio::test]
+    async fn a_pod_no_node_has_room_for_waits_for_room() {
+        use axum::{Json, Router, routing::get};
+        let api = |message: &'static str| {
+            Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({"apiVersion": "batch/v1", "kind": "Job",
+                            "metadata": {"name": "step"}, "status": {}}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(move || async move {
+                        Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [{
+                            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-x"},
+                            "status": {"phase": "Pending", "conditions": [{
+                                "type": "PodScheduled", "status": "False",
+                                "reason": "Unschedulable", "message": message
+                            }]}
+                        }]}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/events",
+                    get(|| async {
+                        Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": []}))
+                    }),
+                )
+        };
+        let full = "0/6 nodes are available: 2 node(s) didn't match Pod's node affinity/selector, \
+            4 Insufficient memory.";
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        // The autoscaler gets the whole margin to start a node.
+        let placement = Duration::from_millis(400);
+        let started = Instant::now();
+        let e = quick(api(full), placement)
+            .wait("step", Duration::from_secs(30), &log)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= placement, "it waited for a node");
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
+        assert!(
+            why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),
+            "{why}"
+        );
+
+        let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
+        let outcome = quick(api(tainted), Duration::from_millis(100))
+            .wait("step", Duration::from_millis(600), &log)
+            .await
+            .unwrap();
+        let fault = outcome.sandbox_error.expect("a fault");
+        assert!(fault.starts_with("its pod did not start within"), "{fault}");
+    }
+
+    /// The quotas come from their status, in whole units; the run pods are those labelled with a
+    /// run that have not ended, with what they request and limit.
+    #[tokio::test]
+    async fn quotas_and_run_pods_come_from_the_namespace() {
+        use axum::{Json, Router, routing::get};
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/resourcequotas",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "ResourceQuotaList", "metadata": {},
+                        "items": [
+                            {"metadata": {"name": "qed-verify"}, "status": {
+                                "hard": {"persistentvolumeclaims": "8", "requests.memory": "80Gi",
+                                         "requests.cpu": "24", "services": "0"},
+                                "used": {"persistentvolumeclaims": "5", "requests.memory": "30848Mi",
+                                         "requests.cpu": "6250m"}}},
+                            {"metadata": {"name": "not-counted-yet"},
+                             "spec": {"hard": {"persistentvolumeclaims": "1"}}}
+                        ]}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    let pod = |name: &str, phase: &str| json!({
+                        "metadata": {"name": name, "labels": {"qed.so/run": "r"}},
+                        "spec": {"containers": [{"name": "step", "resources": {
+                            "requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
+                            "limits": {"memory": "512Mi"}}}]},
+                        "status": {"phase": phase}});
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {},
+                        "items": [pod("a", "Running"), pod("b", "Succeeded"), pod("c", "Pending")]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let gi = 1 << 30;
+        assert_eq!(
+            cluster.quotas().await.unwrap(),
+            vec![Quota {
+                hard: BTreeMap::from([
+                    ("persistentvolumeclaims".into(), 8),
+                    ("requests.cpu".into(), 24_000),
+                    ("requests.memory".into(), 80 * gi),
+                    ("services".into(), 0),
+                ]),
+                used: BTreeMap::from([
+                    ("persistentvolumeclaims".into(), 5),
+                    ("requests.cpu".into(), 6250),
+                    ("requests.memory".into(), 30848 << 20),
+                ]),
+            }]
+        );
+        let pods = cluster.run_pods().await.unwrap();
+        assert_eq!(pods.len(), 2, "a pod that ended is not counted");
+        assert_eq!(
+            pods[0].counts,
+            BTreeMap::from([
+                ("count/pods".into(), 1),
+                ("cpu".into(), 250),
+                ("limits.memory".into(), 512 << 20),
+                ("memory".into(), 512 << 20),
+                ("pods".into(), 1),
+                ("requests.cpu".into(), 250),
+                ("requests.memory".into(), 512 << 20),
+            ])
+        );
+
+        let api = Router::new().route(
+            "/api/v1/namespaces/test/resourcequotas",
+            get(|| async { forbidden("resourcequotas is forbidden") }),
+        );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        assert!(cluster.quotas().await.is_err());
+    }
+
+    #[test]
+    fn quantities_are_whole_units() {
+        assert_eq!(amount("requests.memory", "10Gi"), Some(10 << 30));
+        assert_eq!(amount("requests.memory", "64Mi"), Some(64 << 20));
+        assert_eq!(amount("requests.memory", "1G"), Some(1_000_000_000));
+        assert_eq!(amount("requests.cpu", "250m"), Some(250));
+        assert_eq!(amount("requests.cpu", "1.5"), Some(1500));
+        assert_eq!(amount("pods", "16"), Some(16));
+        assert_eq!(amount("pods", "lots"), None);
+        assert_eq!(amount("requests.memory", "1Xi"), None);
+    }
+
+    /// A quota refusal is room another run may free, unless the request is larger than the quota
+    /// allows at all: then waiting cannot help, and the step is a fault.
+    #[test]
+    fn a_request_larger_than_the_whole_quota_is_no_wait() {
+        assert!(exceeded_quota(CLAIM_QUOTA));
+        let memory = "pods \"step-x\" is forbidden: exceeded quota: qed-verify, requested: \
+            limits.memory=10Gi,requests.memory=10Gi, used: limits.memory=80Gi,requests.memory=80Gi, \
+            limited: limits.memory=80Gi,requests.memory=80Gi";
+        assert!(exceeded_quota(memory));
+        let never = "pods \"step-x\" is forbidden: exceeded quota: qed-verify, requested: \
+            limits.memory=90Gi,requests.memory=90Gi, used: limits.memory=0,requests.memory=0, \
+            limited: limits.memory=80Gi,requests.memory=80Gi";
+        assert!(!exceeded_quota(never));
+        assert!(!exceeded_quota(
+            "failed quota: qed-verify: must specify limits.memory"
+        ));
     }
 }
