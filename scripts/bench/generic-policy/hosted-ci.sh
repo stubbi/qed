@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request && "${GITHUB_REPOSITORY:-}" == stubbi/qed &&
+   "${GITHUB_HEAD_REF:-}" == bench/generic-policy-replay-codex &&
    "${QED_GENERIC_POLICY_RESEARCH:-}" == 1 ]] || {
   echo 'Run only in the explicitly enabled hosted generic policy research job.' >&2
   exit 2

@@ -2,7 +2,7 @@
 
 The counted dependency profile established that a fresh ordinary Lean module can be replayed against a sealed generic base much faster than replaying its import closure. It did not run the complete project/source verifier policy. This experiment is the next, deliberately held test. It calls the actual Rust `pipeline::run_project` and `pipeline::run_source` functions, not a reimplementation of export, kernel classification, axiom checking or attestation construction.
 
-The workflow is disabled unless the repository operator sets `QED_GENERIC_POLICY_RESEARCH=1`. Do not enable it before independent review. It runs only on disposable GitHub-hosted pull request runners. There is no database, worker, registry client, storage credential, witness key, public log or production cluster access.
+The workflow runs only for the reviewed, repository-owned `bench/generic-policy-replay-codex` pull request branch. It uses disposable GitHub-hosted runners. There is no database, worker, registry client, storage credential, witness key, public log or production cluster access.
 
 ## Experiment
 
