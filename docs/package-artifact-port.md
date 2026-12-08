@@ -85,3 +85,12 @@ verification jobs. The future library-run coordinator must establish the authori
 them, and the future provider adapter must qualify exact-version writes and reads. No
 web role can read these ledger tables. No current verifier, package API or provider uses
 the adapter.
+
+The held S3 adapter in `qed_core::package::artifacts::allocated::s3` uses a
+dedicated, explicitly configured client and an exact-version request protocol.
+Its initial 16 MiB single-PUT limit deliberately excludes larger artifacts.
+The local signed HTTP fixtures establish the client behavior, including no
+retry or redirect after an uncertain write and no current-key access. They do
+not establish the versioning, retention, credential or permission behavior of
+a real provider. See ADR 0042's held transport section before considering
+activation.

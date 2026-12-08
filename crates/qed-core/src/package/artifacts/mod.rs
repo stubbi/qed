@@ -40,6 +40,8 @@ pub enum ArtifactError {
     ChunkBounds,
     #[error("the staged input stream did not finish its verification")]
     IncompleteInput,
+    #[error("the artifact exceeds the selected transport's single-upload limit")]
+    TransportLimit,
     #[error("the artifact length differs from its descriptor")]
     LengthMismatch,
     #[error("the artifact SHA-256 differs from its descriptor")]

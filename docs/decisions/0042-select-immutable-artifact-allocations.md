@@ -191,3 +191,57 @@ invalid evidence links and database grants. No real provider, library-run
 scheduler or API route calls this ledger. Provider retention, actual version
 receipts, write-once dispatch transport, restart adoption and bounded cleanup
 remain qualification gates.
+
+## Held S3 transport
+
+The pinned `object_store` 0.14.2 client cannot use its ordinary HTTP defaults for
+one-use allocation writes. In `src/aws/mod.rs`, ordinary `put_opts` marks the
+PUT idempotent. A retry cap of zero exhausts the loop in
+`src/client/retry.rs` immediately and disables the streamed GET resume in
+`src/client/get.rs`. It does not disable redirects or transport retries in
+the default connector: `src/client/mod.rs` builds reqwest without setting
+those policies.
+
+The held adapter uses a dedicated `AmazonS3Builder::new`, with explicit
+trusted endpoint, bucket, signing region, scope and credentials. Its store
+identity binds the normalized endpoint, bucket, region and exact-version
+policy. It reads no environment credentials, metadata service or proxy.
+It accepts only an HTTPS origin, without an additional path, user information,
+query or fragment (loopback HTTP exists only in unit tests). The adapter
+cannot construct a key outside its resolved scope or use another store ID.
+
+The custom connector installs the already locked reqwest 0.13.5 client with
+redirects and retries disabled. HTTP/1 is forced and the idle pool is disabled.
+The locked hyper-util 0.1.21 legacy client's canceled-send retry in
+`src/client/legacy/client.rs` requires a reused connection; there is no reused
+connection in this client. These properties are version-specific and must be
+rechecked on a dependency upgrade. The lock file adds a direct reference to
+the existing reqwest version, rather than a new dependency version.
+
+The initial transport refuses any artifact over 16 MiB before reading its
+source. It buffers at most one such input, checks the bounded stream to EOF
+and issues one ordinary PUT to its fresh allocated key. There is no multipart
+completion, conditional PUT, retry, lookup after an uncertain response or
+larger-upload fallback. A complete HTTP 200 response with exactly one
+non-null provider version header and an empty response body yields a candidate
+receipt. Other statuses, incomplete responses, duplicate or ambiguous version
+headers and nonempty PUT response bodies fail.
+
+A GET carries only the exact signed `versionId` query. HTTP 200 must carry
+one actual matching version header and one content length equal to the
+descriptor. Partial responses, content ranges and unexpected encoding fail.
+The library's location metadata comes from the requested path; it is not an
+independent assertion by the provider. The signed request path, exact response
+version and size, full bounded stream at EOF and independent SHA-256 check
+together establish the byte evidence. No HEAD, listing, current-key read or
+body retry is permitted. Error response bodies are dropped without buffering.
+
+Local HTTP tests use dummy signing credentials and record the complete requests.
+They test exact PUT/GET paths and version query, zero-byte objects, scope and
+store identity, size and malformed input refusals, ambiguous write status and
+lost response, redirects, malformed receipts, and mismatched or interrupted
+readback without retries. They do not qualify any real provider, credential
+scope, bucket configuration, version retention or cost. Finite-lifetime and
+allocation-scoped writer credentials, bounded aggregate resources, eventual
+larger streaming transport and actual provider qualification remain held.
+No live code constructs this adapter.
