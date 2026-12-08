@@ -41,6 +41,22 @@ class StepProfile(unittest.TestCase):
                     p.cgroup_sample(path)
                 (path / key).write_text(data[key])
 
+    def test_resumed_library_requires_exact_build_and_signing_identity(self):
+        signer = "a" * 40
+        meta = {"Os": "linux", "Architecture": "amd64", "Id": "id",
+                "Config": {"Labels": {"org.opencontainers.image.revision": p.RESUMED_BUILD,
+                                      "so.qed.repack.source": p.SOURCE_LIBRARY}}}
+        identified = p.image_identity(p.RESUMED_LIBRARY, "qed-env", signer, p.RESUMED_BUILD, meta)
+        self.assertEqual(identified["commit"], signer)
+        self.assertEqual(identified["build_commit"], p.RESUMED_BUILD)
+        with self.assertRaises(ValueError):
+            p.image_identity(p.RESUMED_LIBRARY, "qed-env", signer, signer, meta)
+        with self.assertRaises(ValueError):
+            p.image_identity(p.SOURCE_LIBRARY, "qed-env", signer, p.RESUMED_BUILD, meta)
+        meta["Config"]["Labels"]["so.qed.repack.source"] = "other"
+        with self.assertRaises(ValueError):
+            p.image_identity(p.RESUMED_LIBRARY, "qed-env", signer, p.RESUMED_BUILD, meta)
+
     def test_partial_or_failed_measurements_never_qualify(self):
         sample = {"memory_peak_bytes": 1234567, "oom": 0, "oom_kill": 0}
         timing = {"exit": 0, "wall_s": 1.2, "rss_kib": 5}

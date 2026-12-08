@@ -55,6 +55,12 @@ image. The example below uses the signed verifier containing the parallel step c
 Formal Conjectures library. For the warm production comparison, substitute the exact current
 signed digest and commit of each image. The harness accepts the original nine-directory library
 or the signed one-directory repack and uses the import order of the image's manifest.
+For ADR 0033's exact resumed candidate, pass the actual successful qualification workflow's
+signing SHA as `--library-commit` and its original OCI revision as
+`--library-build-commit fcec8c6f47d25c462e084820823b75a17adbb546`. The signed digest and
+source-image provenance must match the reviewed resumed candidate. Ordinary images must still
+match their signing commit. The profiler records both identities; an unsigned candidate never
+qualifies.
 
 ```sh
 python3 scripts/bench/step-profile/profile.py \

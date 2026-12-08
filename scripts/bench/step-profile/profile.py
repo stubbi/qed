@@ -57,8 +57,33 @@ def output(*args, timeout=30):
     return docker(*args, capture_output=True, timeout=timeout).stdout.strip()
 
 
-def signed_image(ref, repo, commit, report):
+RESUMED_LIBRARY = "ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef"
+SOURCE_LIBRARY = "ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6"
+RESUMED_BUILD = "fcec8c6f47d25c462e084820823b75a17adbb546"
+
+
+def image_identity(ref, repo, commit, build_commit, meta):
     pinned(ref, repo, commit)
+    pinned(ref, repo, build_commit)
+    if (meta["Os"], meta["Architecture"]) != ("linux", "amd64"):
+        raise ValueError("not a Linux amd64 image")
+    labels = meta["Config"].get("Labels") or {}
+    if labels.get("org.opencontainers.image.revision") != build_commit:
+        raise ValueError("image revision label differs from its recorded build commit")
+    # ADR 0033's exact resumed candidate was built before its signing qualification.
+    # No arbitrary caller-selected candidate may use this distinction.
+    if build_commit != commit and (
+        repo != "qed-env" or ref != RESUMED_LIBRARY or build_commit != RESUMED_BUILD
+        or labels.get("so.qed.repack.source") != SOURCE_LIBRARY
+    ):
+        raise ValueError("different signing and build commits require the reviewed resumed library")
+    return {"ref": ref, "id": meta["Id"], "commit": commit, "build_commit": build_commit,
+            "repack_source": labels.get("so.qed.repack.source")}
+
+
+def signed_image(ref, repo, commit, report, build_commit=None):
+    pinned(ref, repo, commit)
+    build_commit = build_commit or commit
     workflow = "library-images.yaml" if repo == "qed-env" else "images.yaml"
     identity = f"https://github.com/stubbi/qed/.github/workflows/{workflow}@refs/heads/main"
     scope = ["--certificate-identity", identity, "--certificate-oidc-issuer",
@@ -69,11 +94,7 @@ def signed_image(ref, repo, commit, report):
         subprocess.run(["cosign", "verify", *scope, ref], stdout=log, check=True, timeout=120)
     docker("pull", "--platform", "linux/amd64", ref, timeout=3600)
     meta = json.loads(output("image", "inspect", ref))[0]
-    if (meta["Os"], meta["Architecture"]) != ("linux", "amd64"):
-        raise ValueError("not a Linux amd64 image")
-    if (meta["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != commit:
-        raise ValueError("image revision label differs from its signing commit")
-    return {"ref": ref, "id": meta["Id"], "commit": commit}
+    return image_identity(ref, repo, commit, build_commit, meta)
 
 
 def extract_library(image, directory):
@@ -374,6 +395,9 @@ def main():
     a = argparse.ArgumentParser(description=__doc__)
     for name in ("library", "library-commit", "verify", "verify-commit"):
         a.add_argument(f"--{name}", required=True)
+    a.add_argument("--library-build-commit",
+                   help="for ADR 0033's exact resumed image, its original OCI build revision; "
+                        "otherwise defaults to --library-commit")
     a.add_argument("--runtime", choices=["runc", "runsc"], action="append")
     a.add_argument("--runs", type=int, default=1)
     a.add_argument("--timeout", type=int, default=900)
@@ -406,7 +430,8 @@ def main():
     args.out = args.out.resolve()
     args.out.mkdir()
     images = {"verify": signed_image(args.verify, "qed-verify", args.verify_commit, args.out),
-              "library": signed_image(args.library, "qed-env", args.library_commit, args.out)}
+               "library": signed_image(args.library, "qed-env", args.library_commit, args.out,
+                                      args.library_build_commit)}
     with tempfile.TemporaryDirectory(prefix="qed-step-profile-") as tmp:
         work = Path(tmp)
         library = work / "library"
