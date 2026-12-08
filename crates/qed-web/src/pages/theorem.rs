@@ -1058,7 +1058,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
         for (module, short, href) in &p.reused {
             let from = href.as_deref().map(|h| st.cfg.url(h)).unwrap_or_default();
             md.push_str(&format!(
-                "- Reused {module}, compiled in an earlier run (attestation {short}) {from}; the latest run checked it again\n"
+                "- Reused {module}, compiled in an earlier run (attestation {short}) {from}. Later checks use the reused module if they run. The latest run shows their results.\n"
             ));
         }
     }

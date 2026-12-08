@@ -65,6 +65,26 @@ fn violations(doc: &Value, method: &str, path: &str, status: u16, body: &str) ->
         .collect()
 }
 
+/// Descriptions of reuse distinguish the prior accepted build from any checks the current
+/// run might skip.
+#[test]
+fn reuse_descriptions_do_not_claim_that_later_checks_ran() {
+    let doc = qed_web::openapi::document("https://qedsquare.com");
+    let schemas = &doc["components"]["schemas"];
+    for description in [
+        &schemas["Step"]["properties"]["reused_from"]["description"],
+        &schemas["TheoremRecord"]["properties"]["reused_modules"]["description"],
+        &schemas["ModuleRecord"]["description"],
+    ] {
+        assert!(
+            description
+                .as_str()
+                .is_some_and(|s| s.contains("if they run")),
+            "{description}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn answers_match_the_generated_schemas() {
     let Some(db) = fresh_db().await else {

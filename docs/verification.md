@@ -94,8 +94,9 @@ where the build would have sealed them. The step is then a trusted step,
 that fails a check is refused, the module is built, and the step says why in `reuse_refused`, in
 one of a fixed set of reasons that name no path of the worker and no error of its store.
 
-Every later step runs as before: `export:challenge` exports the module, `check:modules` checks it,
-and every counted kernel replays it. The statement QED lists comes from this run's own export. A
+Reuse changes no later step or its verdict rule. If reached, `export:challenge` exports the
+module, `check:modules` checks it, and the counted kernels replay it. A run that stops earlier
+records which steps were skipped. The statement QED lists comes from this run's own export. A
 wrong module therefore cannot make a pass for a statement it does not hold. What the kernels do not
 check is that the module is what the source file compiles to; ADR 0023 says what that link rests
 on.

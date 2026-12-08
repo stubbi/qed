@@ -258,6 +258,7 @@ async fn private_modules_are_seen_only_by_their_client() {
     let v: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v["visibility"], "private");
     assert_eq!(v["status"], "unchecked");
+    assert!(v["note"].as_str().unwrap().contains("if they run"));
     assert_eq!(v["compiled"]["sha256"], sha.as_str());
     assert_eq!(v["verification"]["url"], Value::Null, "no public page");
     let evidence = v["verification"]["api_url"].as_str().unwrap();
@@ -647,6 +648,17 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
             )),
         "{}",
         page.body
+    );
+    assert!(
+        page.body
+            .contains("Later checks use the reused module if they run.")
+    );
+    let markdown = a.get(&format!("/t/{slug}.md")).await;
+    assert_eq!(markdown.status, StatusCode::OK);
+    assert!(
+        markdown
+            .body
+            .contains("Later checks use the reused module if they run.")
     );
     let r = a.get(&format!("/api/v1/theorems/{slug}")).await;
     let v: Value = serde_json::from_str(&r.body).unwrap();

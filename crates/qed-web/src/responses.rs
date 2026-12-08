@@ -362,7 +362,8 @@ pub struct TheoremRecord {
     pub used_by: UsedBy,
     pub runs: Vec<TheoremRun>,
     /// Statement modules the latest run used instead of compiling them: an earlier run compiled
-    /// each and its counted kernels accepted it, and the latest run checked it again (ADR 0023).
+    /// each and its counted kernels accepted it. Later checks use the reused module if they run
+    /// (ADR 0023).
     pub reused_modules: Vec<ReusedModule>,
     /// The SVG badge of the theorem's status.
     pub badge: String,
@@ -403,7 +404,7 @@ pub struct Step {
     pub log_sha256: Option<String>,
     pub log_url: String,
     /// For a build step that ran no build: the earlier run whose build compiled the module this
-    /// run used, and checked again in its own later steps (ADR 0023).
+    /// run used. Later checks use the reused module if they run (ADR 0023).
     pub reused_from: Option<ReusedFrom>,
 }
 
@@ -676,8 +677,8 @@ pub struct Version {
 }
 
 /// A module record: a compiled Lean module that a QED run built in a sandbox and every counted
-/// kernel of that run replayed (ADR 0023). A later run in the same environment that compiles the
-/// same source against the same imports reuses it, and checks it again.
+/// kernel of that run replayed (ADR 0023). A later run of the same source and imports in that
+/// environment may reuse it. Later checks use the reused module if they run.
 #[derive(Serialize, JsonSchema)]
 pub struct ModuleRecord {
     /// SHA-256 of the canonical JSON (RFC 8785) of schema `qed.module-key/v1`, environment,

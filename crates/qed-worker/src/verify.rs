@@ -13,7 +13,7 @@ use qed_verify::pipeline::{self, Context, Observer, RunOutput};
 use qed_verify::reuse;
 use qed_verify::spec::Spec;
 use serde_json::Value;
-use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -409,9 +409,9 @@ impl Drop for WorkDir {
 /// Store each module a run built and record it, one module at a time, each in a transaction of
 /// its own, after the verification they come from is recorded. Storing takes at most
 /// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Uploads
-/// and connection acquisition use the remaining budget. PostgreSQL bounds the insert and commit
-/// with transaction-local statement timeouts, and the worker waits for transaction cleanup.
-/// Returns how many records were added; a failed insert is logged and adds none.
+/// and the whole database attempt use the remaining budget. PostgreSQL also bounds the insert
+/// and commit with transaction-local statement timeouts. Only confirmed commits are counted;
+/// an interrupted or failed attempt closes its connection without returning it to the pool.
 async fn record_reusable(
     app: &App,
     work: &Path,
@@ -454,29 +454,27 @@ async fn record_one(
     deadline: Instant,
 ) -> anyhow::Result<u64> {
     let modules = crate::modules::new_modules(std::slice::from_ref(stored));
-    // Bound acquisition separately: never drop a BEGIN, INSERT, COMMIT or ROLLBACK future to
-    // enforce the deadline, since sqlx can return a connection with its transaction still open.
-    let mut conn = tokio::time::timeout_at(deadline, app.pool.acquire()).await??;
-    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
-    let mut tx = conn.begin().await?;
-    let result: anyhow::Result<u64> = async {
-        cache_statement_timeout(&mut tx, deadline).await?;
-        let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
-        cache_statement_timeout(&mut tx, deadline).await?;
-        Ok(n)
-    }
-    .await;
-    let n = match result {
-        Ok(n) => {
-            tx.commit().await?;
-            n
+    let n = cache_transaction(&app.pool, deadline, async |conn| {
+        let mut tx = conn.begin().await?;
+        let result: anyhow::Result<u64> = async {
+            cache_statement_timeout(&mut tx, deadline).await?;
+            let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
+            cache_statement_timeout(&mut tx, deadline).await?;
+            Ok(n)
         }
-        Err(e) => {
-            tx.rollback().await?;
-            return Err(e);
+        .await;
+        match result {
+            Ok(n) => {
+                tx.commit().await?;
+                Ok(n)
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                Err(e)
+            }
         }
-    };
-    drop(conn);
+    })
+    .await?;
     let m = &stored.module;
     // Rebuild diagnostics are optional. A committed row counts even when the diagnostic read
     // fails or its time is up. This read is outside a transaction.
@@ -506,6 +504,40 @@ async fn record_one(
     Ok(n)
 }
 
+/// The borrowed connection must never return to the pool if the transaction's outcome is
+/// uncertain. This also covers cancellation of the caller, not just the cache deadline.
+struct CacheConnection {
+    conn: PoolConnection<Postgres>,
+    confirmed: bool,
+}
+
+impl Drop for CacheConnection {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
+/// Bound acquisition and the entire transaction, including BEGIN and cleanup. Server statement
+/// timeouts alone do not bound transport waits. On interruption the guard tells SQLx to close
+/// the connection instead of lending it to another caller.
+async fn cache_transaction<T>(
+    pool: &PgPool,
+    deadline: Instant,
+    run: impl AsyncFnOnce(&mut PgConnection) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let conn = tokio::time::timeout_at(deadline, pool.acquire()).await??;
+    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
+    let mut conn = CacheConnection {
+        conn,
+        confirmed: false,
+    };
+    let result = tokio::time::timeout_at(deadline, run(&mut conn.conn)).await??;
+    conn.confirmed = true;
+    Ok(result)
+}
+
 /// Limit the next statement by the budget left. The timeout is local to this transaction and
 /// PostgreSQL resets it on commit or rollback, before the connection returns to the pool.
 async fn cache_statement_timeout(
@@ -522,4 +554,47 @@ async fn cache_statement_timeout(
         .await?;
     anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's
+    /// statement timer. The connection from such an attempt must not return to the pool.
+    #[tokio::test]
+    async fn a_timed_out_cache_transaction_closes_its_connection() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        let first: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        let mut entered = false;
+        let result = cache_transaction(
+            &pool,
+            Instant::now() + Duration::from_millis(500),
+            async |conn| {
+                let tx = conn.begin().await?;
+                entered = true;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tx.rollback().await?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(entered, "the transaction began before the deadline");
+        assert!(result.is_err(), "the stalled transaction must time out");
+        let next: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(next, first, "the timed-out backend is not reused");
+        pool.close().await;
+        Ok(())
+    }
 }

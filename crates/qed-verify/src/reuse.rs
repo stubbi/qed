@@ -3,8 +3,8 @@
 //! Before a challenge module's build, a run asks its [`ModuleRegistry`] for a record of the
 //! module's key. It uses one only after it checked, in the earlier run's sealed attestation, that
 //! the earlier run compiled this very key to the record's SHA-256 and that every counted kernel of
-//! that run accepted it, and only once the bytes it placed hash to that SHA-256. Every later step
-//! of this run still runs on the module: the export, the module check and the kernels.
+//! that run accepted it, and only once the bytes it placed hash to that SHA-256. Reuse does not
+//! change which later steps run. The export, module check and kernels use the module if reached.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -118,11 +118,12 @@ job and abandon a completed run (test `a_slow_module_cache_never_costs_a_complet
 in `qed-worker`). Each module is recorded once its own upload is done. The whole phase has
 `QED_MODULE_CACHE_SECS` (120 s): the modules recorded by then stay, and the rest are left out
 (test `the_module_cache_budget_keeps_what_it_recorded_and_leaves_out_the_rest`). The remaining
-budget bounds uploads, database acquisition and statements (test
-`the_module_cache_budget_bounds_database_recording`). The worker waits for any transaction to
-commit or roll back before returning its connection. A failed insert is logged and records
-nothing for its module. A failed or timed-out rebuild comparison does not change the record
-count. A worker that stops between the verdict and a record leaves the verdict without that
+budget bounds uploads, database acquisition and the whole transaction, including transport
+waits (tests `the_module_cache_budget_bounds_database_recording` and
+`a_timed_out_cache_transaction_closes_its_connection`). PostgreSQL also bounds the insert and
+commit with transaction-local statement timeouts. An interrupted or failed transaction closes its
+connection instead of returning it to the pool. The worker counts only confirmed commits; a
+failed or timed-out rebuild comparison does not change that count. A worker that stops between the verdict and a record leaves the verdict without that
 record, which costs a later run a build and nothing else. The run's directory stays until the
 phase ends and is removed on every path.
 
@@ -176,9 +177,10 @@ SHA-256) and `reused_verification`.
 
 ### 6. Reuse never weakens a verdict
 
-Every later step of the reusing run still runs on the module: `export:challenge` exports it,
-`check:modules` checks its name and constant tables, and every counted kernel replays it with the
-solution. The statement QED lists is from this run's own export. The run page, the verification's
+Reuse changes no later step or its verdict rule. If reached, `export:challenge` exports the
+module, `check:modules` checks its name and constant tables, and the counted kernels replay it
+with the solution. A run that stops earlier records which steps were skipped. The statement QED
+lists is from this run's own export. The run page, the verification's
 API answer and the theorem page and record say "reused from" the earlier attestation, with a link.
 
 ## Threat model
@@ -260,8 +262,8 @@ is compiled once, and later runs use that compiled module.
 - A reused step costs two queries (the record and the earlier attestation) and one blob read, and
   the next step's staging uploads the module to the run's volume.
 - In `v4.33.1-fc-9097e2f9` every record is `unchecked`, as every theorem there is until QED replays
-  the library (ADR 0021). Reuse does not depend on the status: the reusing run replays the module
-  in its own kernels.
+  the library (ADR 0021). Reuse does not depend on the status. If the reusing run reaches its
+  kernel steps, those kernels replay the module.
 - Environments whose counted kernels read exports (v4.36) record no modules. Giving the export
   kernels the challenge export would let them (follow-up).
 - Projects and comparator configurations still build every module. Their modules come from
