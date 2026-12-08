@@ -89,8 +89,10 @@ names and discovery use the original inventory bounds. The snapshot is limited
 to 512 MiB total and 32 MiB per part. The reader checks at most 2,048 effective
 modules, 10,240 regions, 256 direct imports per module and 512-byte import names.
 Each native process has a 2,048 MB Lean memory setting and a 60-second wall
-timeout within the 240-second research budget. Output caps are 16 MiB per native
-report and 32 MiB aggregate. The discovered closure is checked after importing
+timeout within the 240-second native-command scheduling budget. The budget
+does not impose a hard deadline on synchronous copying, hashing or serialization.
+Accepted output is capped at 16 MiB per native report and 32 MiB aggregate
+after capture; this is not a streaming memory cap. The discovered closure is checked after importing
 it; these limits do not make the native reader safe for adversarial files.
 
 ## Ordinary fixture observations
