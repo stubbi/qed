@@ -1079,10 +1079,38 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
             .unwrap()
             .is_some()
         );
-        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled export").unwrap();
-        let mut seed = step_in(&dir, &["exports"], &[], Some(2 << 30));
+        // Stage-out records each export and description path, not the implicit parent directory.
+        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled solution").unwrap();
+        std::fs::write(dir.join("exports/challenge.ndjson"), b"compiled challenge").unwrap();
+        std::fs::create_dir(dir.join("exports/describe-solution")).unwrap();
+        std::fs::write(
+            dir.join("exports/describe-solution/statement"),
+            b"description",
+        )
+        .unwrap();
+        let mut seed = step_in(
+            &dir,
+            &[
+                "exports/solution.ndjson",
+                "exports/challenge.ndjson",
+                "exports/describe-solution",
+            ],
+            &[],
+            Some(2 << 30),
+        );
         seed.stage_codec_canary = codec == Codec::Gzip1;
         assert!(run(&exec, seed).await.0.ok());
+        {
+            let known = volume.volume.lock().await;
+            assert!(!known.on_volume.contains_key("exports"));
+            assert!(known.on_volume.contains_key("exports/solution.ndjson"));
+            assert!(known.on_volume.contains_key("exports/challenge.ndjson"));
+            assert!(
+                known
+                    .on_volume
+                    .contains_key("exports/describe-solution/statement")
+            );
+        }
         let copies_before = cluster.jobs("in").len();
         std::fs::create_dir_all(dir.join("scratch")).unwrap();
         std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
@@ -1170,6 +1198,7 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
                 "comparator",
                 "comparator/comparator.json",
                 "comparator/tmp",
+                "exports",
                 "scratch",
                 "scratch/kernel.json"
             ]

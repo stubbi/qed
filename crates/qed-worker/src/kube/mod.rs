@@ -603,8 +603,9 @@ impl KubeExecutor {
                 &["sealed/challenge", "in/solution"],
                 &["build/solution", "exports/describe-challenge"],
             ),
-            // Both readers already require one of these roots. Exports are checked and copied
-            // by each ordinary step, as before. No new paths become visible in either pod.
+            // Both readers require the common exports root. Merge its missing parent metadata
+            // with the private configs when the exported content is already on the volume.
+            // Each reader still checks and copies its ordinary mounts before dispatch.
             Prestage::PairExportReaders => (prestage::READER_ROOTS, &[]),
         };
         let reads: Vec<String> = reads.iter().copied().map(String::from).collect();
@@ -679,7 +680,11 @@ impl KubeExecutor {
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                transfer::diff(&now, &vol.on_volume, paths)
+                if reader_batch {
+                    prestage::reader_diff(&now, &vol.on_volume, paths)
+                } else {
+                    transfer::diff(&now, &vol.on_volume, paths)
+                }
             };
             let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
             if !run.steps.read_while_running(&changed, claimed) {
