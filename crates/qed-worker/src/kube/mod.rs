@@ -19,8 +19,10 @@ pub mod spec;
 mod stage_codec;
 mod stage_timing;
 pub mod staging;
+mod startup_wake;
 mod terminal_poll;
 mod timing;
+mod wake_policy;
 mod warm_placement;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -69,6 +71,7 @@ struct Run {
     first_spread_submitted: AtomicBool,
     /// Trusted terminal polling policy fixed across steps and memory retries.
     fast_terminal_poll: bool,
+    pod_watch_wake: bool,
     early_seed: Option<early_reader_seed::Seed>,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
@@ -110,6 +113,7 @@ struct JobPlacement<'a> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RunPolicy {
     fast_terminal_poll: bool,
+    pod_watch_wake: bool,
     first_placement_spread: bool,
     early_seed: Option<early_reader_seed::Seed>,
 }
@@ -273,6 +277,7 @@ impl KubeExecutor {
         fast_terminal_poll: bool,
         early_seed: Option<early_reader_seed::Seed>,
         first_placement_spread: bool,
+        pod_watch_wake: bool,
     ) -> RunPolicyExecutor<'_> {
         RunPolicyExecutor {
             inner: self,
@@ -280,13 +285,14 @@ impl KubeExecutor {
                 fast_terminal_poll,
                 early_seed,
                 first_placement_spread,
+                pod_watch_wake,
             },
         }
     }
 
     #[cfg(test)]
     fn fast_terminal_poll(&self) -> RunPolicyExecutor<'_> {
-        self.run_policy(true, None, false)
+        self.run_policy(true, None, false, false)
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -305,6 +311,10 @@ impl KubeExecutor {
             anyhow::ensure!(
                 v.first_placement_spread == policy.first_placement_spread,
                 "first placement spread policy cannot change during a run"
+            );
+            anyhow::ensure!(
+                v.pod_watch_wake == policy.pod_watch_wake,
+                "Pod watch wake policy cannot change during a run"
             );
             anyhow::ensure!(
                 v.fast_terminal_poll == policy.fast_terminal_poll,
@@ -334,6 +344,7 @@ impl KubeExecutor {
             first_placement_spread: policy.first_placement_spread,
             first_spread_submitted: AtomicBool::new(false),
             fast_terminal_poll: policy.fast_terminal_poll,
+            pod_watch_wake: policy.pod_watch_wake,
             early_seed: policy.early_seed.clone(),
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
@@ -358,6 +369,10 @@ impl KubeExecutor {
         anyhow::ensure!(
             run.first_placement_spread == policy.first_placement_spread,
             "first placement spread policy cannot change during a run"
+        );
+        anyhow::ensure!(
+            run.pod_watch_wake == policy.pod_watch_wake,
+            "Pod watch wake policy cannot change during a run"
         );
         anyhow::ensure!(
             run.fast_terminal_poll == policy.fast_terminal_poll,
@@ -554,9 +569,9 @@ impl KubeExecutor {
         let observed_from = Instant::now();
         let mut assignment = self.assignments.begin(&run.id);
         let mut observed = AssignmentOverlapTiming::default();
-        let running = self
-            .cluster
-            .run_job(&job, wait, log, run.fast_terminal_poll);
+        let running =
+            self.cluster
+                .run_job(&job, wait, log, run.fast_terminal_poll, run.pod_watch_wake);
         tokio::pin!(running);
         let ran = loop {
             tokio::select! {

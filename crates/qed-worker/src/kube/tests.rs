@@ -224,6 +224,7 @@ impl Cluster for FakeCluster {
         _wait: Duration,
         log: &Sender<Vec<u8>>,
         _fast_terminal_poll: bool,
+        _pod_watch_wake: bool,
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
@@ -454,6 +455,7 @@ impl Cluster for PlacingCluster {
         _wait: Duration,
         _log: &Sender<Vec<u8>>,
         _fast_terminal_poll: bool,
+        _pod_watch_wake: bool,
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let node = self.nodes.lock().unwrap().remove(0);
@@ -567,6 +569,7 @@ struct Held {
     end: std::time::Instant,
     job: Value,
     fast_terminal_poll: bool,
+    pod_watch_wake: bool,
 }
 
 impl Held {
@@ -662,6 +665,7 @@ impl Cluster for HoldingCluster {
         _wait: Duration,
         log: &Sender<Vec<u8>>,
         fast_terminal_poll: bool,
+        pod_watch_wake: bool,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
@@ -682,6 +686,7 @@ impl Cluster for HoldingCluster {
             end: std::time::Instant::now(),
             job: serde_json::to_value(job)?,
             fast_terminal_poll,
+            pod_watch_wake,
         });
         let oom = step && {
             let mut left = self.out_of_memory.lock().unwrap();
@@ -1305,7 +1310,7 @@ async fn early_reader_seed_uses_existing_initial_archive_and_later_checks_actual
             "target":"T","target_module":"Statement","candidates":["S"]
         })).unwrap();
         let seed = early_reader_seed::Seed::for_pair(&dir, &env, &pair).unwrap();
-        let policy = exec.run_policy(true, Some(seed), false);
+        let policy = exec.run_policy(true, Some(seed), false, false);
         let volume = exec
             .volume_of(&dir, codec, false, &policy.policy)
             .await
@@ -1814,7 +1819,7 @@ async fn spread_marks_all_selected_jobs_but_constrains_only_first_collector() {
         std::fs::write(dir.join("in/data"), b"first ordinary input").unwrap();
         let mut command = step_in(&dir, &["in"], &[], None);
         command.warm_placement_canary = true;
-        let policy = exec.run_policy(false, None, selected);
+        let policy = exec.run_policy(false, None, selected, false);
         assert!(run(&policy, command.clone()).await.0.ok());
         std::fs::write(dir.join("in/data"), b"next ordinary input").unwrap();
         assert!(run(&policy, command).await.0.ok());
@@ -1842,7 +1847,7 @@ async fn spread_marks_all_selected_jobs_but_constrains_only_first_collector() {
         }
         let first: Job = serde_json::from_value(jobs[0].job.clone()).unwrap();
         assert_eq!(preferred_node(&first).as_deref(), Some("node-a"));
-        let other = exec.run_policy(false, None, !selected);
+        let other = exec.run_policy(false, None, !selected, false);
         let (log, _rx) = channel(8);
         let error = other
             .run(step_in(&dir, &["in"], &[], None), log)
@@ -1868,7 +1873,7 @@ async fn spread_is_once_even_when_first_job_returns_no_node() {
         spec::test_settings(&work),
     )
     .unwrap();
-    let policy = exec.run_policy(false, None, true);
+    let policy = exec.run_policy(false, None, true, false);
     for _ in 0..3 {
         assert!(
             run(&policy, step_in(&dir, &["missing"], &[], None))
@@ -1970,6 +1975,41 @@ async fn warm_placement_is_one_soft_hint_and_preserves_unknown_evidence() {
             usize::from(selected)
         );
     }
+}
+
+#[tokio::test]
+async fn pod_watch_wake_policy_is_fixed_for_all_jobs_of_only_the_selected_run() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    let other = dir.with_file_name("qed-run-fedcba98-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    for root in [&dir, &other] {
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::write(root.join("in/proof.txt"), b"ordinary input").unwrap();
+    }
+    let selected = exec.run_policy(false, None, false, true);
+    let (a, b) = tokio::join!(
+        run(&selected, step_in(&dir, &["in"], &[], None)),
+        run(&exec, step_in(&other, &["in"], &[], None))
+    );
+    assert!(a.0.ok() && b.0.ok());
+    {
+        let jobs = cluster.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 4);
+        for j in jobs.iter() {
+            assert_eq!(j.pod_watch_wake, j.name.starts_with("qed-0f6b1d2e-"));
+        }
+    }
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let error = exec
+        .run(step_in(&dir, &["in"], &[], None), log)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Pod watch wake policy cannot change")
+    );
+    assert_eq!(cluster.jobs.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -2808,6 +2848,7 @@ impl Cluster for RoomCluster {
         _wait: Duration,
         _log: &Sender<Vec<u8>>,
         _fast_terminal_poll: bool,
+        _pod_watch_wake: bool,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap();
         self.jobs.lock().unwrap().push(name.clone());

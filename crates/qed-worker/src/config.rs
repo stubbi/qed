@@ -42,6 +42,8 @@ pub struct Config {
     pub pair_readers_prestage_canary: bool,
     /// Operator-only bounded terminal observation for the exact Kubernetes pair.
     pub fast_terminal_poll_canary: bool,
+    /// One bounded Pod watch as a startup wake hint for the exact selected pair.
+    pub pod_watch_wake_canary: bool,
     /// Optional predictions in the initial pair archive.
     pub early_reader_seed_canary: bool,
     pub default_environment: Option<String>,
@@ -364,6 +366,16 @@ impl Config {
                 .all(|k| k.input != qed_verify::env::KernelInput::Export || !k.counts)
     }
 
+    pub fn allows_pod_watch_wake_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.pod_watch_wake_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+    }
+
     pub fn allows_fast_terminal_poll_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.fast_terminal_poll_canary
             && self.executor == "kube"
@@ -481,6 +493,18 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_PAIR_READERS_PRESTAGE_CANARY must be unset or on"),
         };
+        let pod_watch_wake_canary = match var("QED_POD_WATCH_WAKE_CANARY").as_deref() {
+            None => false,
+            Some("on") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
+                    "QED_POD_WATCH_WAKE_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_POD_WATCH_WAKE_CANARY must be unset or on"),
+        };
         let fast_terminal_poll_canary = match var("QED_FAST_TERMINAL_POLL_CANARY").as_deref() {
             None => false,
             Some("on") => {
@@ -526,6 +550,7 @@ impl Config {
             first_placement_spread,
             pair_readers_prestage_canary,
             fast_terminal_poll_canary,
+            pod_watch_wake_canary,
             early_reader_seed_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
@@ -1151,6 +1176,28 @@ mod tests {
         }
         assert!(reader(&canary, Some("on"), "local").is_err());
         assert!(reader(&canary, Some("all"), "kube").is_err());
+        let watch = |policy: &str, trial: Option<&str>, executor: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_EXECUTOR" => Some(executor.into()),
+                "QED_POD_WATCH_WAKE_CANARY" => trial.map(str::to_owned),
+                "QED_SHARED_MODULE_REPLAY" => Some(policy.into()),
+                _ => None,
+            })
+        };
+        assert!(!watch(&canary, None, "kube")?.allows_pod_watch_wake_canary(&env, &spec));
+        let selected = watch(&canary, Some("on"), "kube")?;
+        assert!(selected.allows_pod_watch_wake_canary(&env, &spec));
+        assert!(!selected.allows_pod_watch_wake_canary(&changed_env, &spec));
+        assert!(!selected.allows_pod_watch_wake_canary(&env, &unrelated_project));
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!selected.allows_pod_watch_wake_canary(&env, &Spec::Pair(changed)));
+        for policy in ["off", "all"] {
+            assert!(watch(policy, Some("on"), "kube").is_err());
+        }
+        assert!(watch(&canary, Some("on"), "local").is_err());
+        assert!(watch(&canary, Some("all"), "kube").is_err());
         let fast_poll = |policy: &str, trial: Option<&str>, executor: &str| {
             Config::from_env_values(|name| {
                 match name {

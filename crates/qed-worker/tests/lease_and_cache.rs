@@ -232,6 +232,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         first_placement_spread: Default::default(),
         pair_readers_prestage_canary: false,
         fast_terminal_poll_canary: false,
+        pod_watch_wake_canary: false,
         early_reader_seed_canary: false,
         default_environment: None,
         projects: vec![],

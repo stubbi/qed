@@ -317,11 +317,12 @@ async fn run_created(
         None
     };
     let spread = app.config.first_placement_spread.allows(env, spec);
+    let watch_wake = app.config.allows_pod_watch_wake_canary(env, spec);
     let selected = app
         .kube
         .as_ref()
-        .filter(|_| fast_terminal || seed.is_some() || spread)
-        .map(|kube| kube.run_policy(fast_terminal, seed, spread));
+        .filter(|_| fast_terminal || seed.is_some() || spread || watch_wake)
+        .map(|kube| kube.run_policy(fast_terminal, seed, spread, watch_wake));
     let inner: &dyn pipeline::Executor = match &selected {
         Some(selected) => selected,
         None => app.executor.as_ref(),

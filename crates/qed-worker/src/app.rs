@@ -594,6 +594,7 @@ mod tests {
             _wait: Duration,
             _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
             _fast_terminal_poll: bool,
+            _pod_watch_wake: bool,
         ) -> anyhow::Result<Ran> {
             anyhow::bail!("the steps run elsewhere in this test")
         }
@@ -628,6 +629,7 @@ mod tests {
             _wait: Duration,
             _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
             _fast_terminal_poll: bool,
+            _pod_watch_wake: bool,
         ) -> anyhow::Result<Ran> {
             anyhow::bail!("the steps run elsewhere in this test")
         }
