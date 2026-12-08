@@ -22,7 +22,9 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   in `in/challenge/c<k>`, one directory each, and a build mounts only its own.
 - API: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find`,
   `GET /api/v1/modules/{key}/compiled`; a step in `GET /api/v1/verifications/{id}` has
-  `reused_from`, and a theorem record has `reused_modules`. MCP: `find_module`, `get_module`.
+  `reused_from`, and a theorem record has `reused_modules`. The batch-item evidence endpoint takes
+  an optional `verification_id` to read the exact finished attempt, including the one a private
+  module record names. MCP: `find_module`, `get_module`.
 
 ## 0314_native_learn.sql (native, 6 Dec 2026)
 

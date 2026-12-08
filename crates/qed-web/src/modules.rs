@@ -102,7 +102,8 @@ fn record_json(st: &AppState, m: Record) -> r::ModuleRecord {
     } else {
         m.batch_id.zip(m.batch_item).map(|(batch, item)| {
             st.cfg.url(&format!(
-                "/api/v1/verification-batches/{batch}/items/{item}/verification"
+                "/api/v1/verification-batches/{batch}/items/{item}/verification?verification_id={}",
+                m.verification_id
             ))
         })
     };

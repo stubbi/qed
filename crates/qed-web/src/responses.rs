@@ -737,7 +737,7 @@ pub struct ModuleVerification {
     /// The run's page, for a public run.
     pub url: Option<String>,
     /// The run's JSON: for a public run its verification, for a private batch run the batch
-    /// item's evidence, which the same credential reads.
+    /// item's evidence for this exact verification id, which the same credential reads.
     pub api_url: Option<String>,
 }
 

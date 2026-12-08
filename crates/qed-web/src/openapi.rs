@@ -308,10 +308,11 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/verification-batches/{id}/items/{item}/verification": {"get": {
             "tags": ["submissions"], "operationId": "getVerificationBatchEvidence",
-            "summary": "Read the sealed evidence for a completed private request",
+            "summary": "Read the sealed evidence of a private verification attempt",
             "security": [{"qedVerificationToken": []}],
-            "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID")],
-            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
+            "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID"),
+                query("verification_id", "Exact finished verification of this item, even while its job retries. Omit to read the latest finished verification of a completed item.", json!({"type": "string", "format": "uuid"}))],
+            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "400": err("Invalid verification ID"), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",

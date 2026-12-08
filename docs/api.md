@@ -46,7 +46,7 @@ The private pilot does not yet publish these results.
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
 | `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library, and the evidence's `environment.kernel_profile` says which profile ran. |
-| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 
 Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
 items, an explicit environment ID and an input per item. A same-name pair checks exactly one
@@ -252,7 +252,8 @@ it resumes with a range. A record whose file is missing from storage answers `50
 
 A private verification's module records are seen only by the verification client that requested it:
 send its credential (`Authorization: Bearer qedv_…`). A private record's `verification.api_url` is
-the batch item's evidence, which the same credential reads. Any other request reads public
+the batch item's evidence with `verification_id` set to the verification that built the module,
+which the same credential reads even when another attempt has run. Any other request reads public
 modules, and a private module of another client answers `404`, as a missing one does. A credential that is not
 current answers `401`. `POST /api/v1/modules/find` counts against the read limit. The MCP tools
 are `find_module` and `get_module`.

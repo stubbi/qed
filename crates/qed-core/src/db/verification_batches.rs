@@ -302,15 +302,28 @@ pub async fn evidence(
     batch: Uuid,
     item: Uuid,
 ) -> Result<Evidence, Error> {
+    evidence_for_attempt(pool, token, batch, item, None).await
+}
+
+/// With a verification id, read that finished attempt even if its job is waiting for a retry.
+/// Without one, read the latest finished attempt of a completed item, as before.
+pub async fn evidence_for_attempt(
+    pool: &PgPool,
+    token: &str,
+    batch: Uuid,
+    item: Uuid,
+    verification: Option<Uuid>,
+) -> Result<Evidence, Error> {
     let owner = owner(pool, token).await?;
     let result: Evidence = sqlx::query_as("select v.id as verification_id, v.attestation_sha256, v.attestation
         from verification_batches b join verification_batch_items i on i.batch_id = b.id
         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
-        join jobs j on j.id = i.job_id and j.state in ('done','failed')
-        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
-        join verifications v on v.id = r.verification_id and v.visibility = 'private'
+        join jobs j on j.id = i.job_id and (j.state in ('done','failed') or $4::uuid is not null)
+        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null
+            and ($4::uuid is null or verification_id = $4) order by finished_at desc, id desc limit 1) r on true
+        join verifications v on v.id = r.verification_id and v.candidate_id = c.id and v.visibility = 'private'
         where b.id = $1 and b.owner_id = $2 and i.candidate_id = $3")
-        .bind(batch).bind(owner).bind(item).fetch_optional(pool).await?.ok_or(Error::Missing)?;
+        .bind(batch).bind(owner).bind(item).bind(verification).fetch_optional(pool).await?.ok_or(Error::Missing)?;
     let att: crate::attestation::Attestation =
         serde_json::from_value(result.attestation.clone()).map_err(anyhow::Error::from)?;
     if !att.check_seal() || att.attestation_sha256 != result.attestation_sha256 {

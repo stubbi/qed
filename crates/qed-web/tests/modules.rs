@@ -56,7 +56,11 @@ async fn client(pool: &PgPool, handle: &str, n: u8) -> (Uuid, String) {
 
 /// A private run of `owner`'s that recorded one module whose compiled bytes are `compiled`.
 /// The batch item's evidence URL is the record's `api_url`.
-async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String, String) {
+async fn private_module(
+    pool: &PgPool,
+    owner: Uuid,
+    compiled: &[u8],
+) -> (KeyInputs, String, Uuid, Uuid) {
     let candidate: Uuid = sqlx::query_scalar(
         "insert into candidates (source_id, external_id, kind, visibility, owner_id)
          values ('submissions', 'private-pair', 'pair', 'private', $1) returning id",
@@ -65,11 +69,12 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
     .fetch_one(pool)
     .await
     .unwrap();
-    let job: Uuid =
-        sqlx::query_scalar("insert into jobs (kind, state) values ('verify', 'done') returning id")
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let job: Uuid = sqlx::query_scalar(
+        "insert into jobs (kind, state, locked_by, attempts) values ('verify', 'running', 'test', 1) returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let batch: Uuid = sqlx::query_scalar(
         "insert into verification_batches (owner_id, request_id, request_sha256, item_count, body_bytes)
          values ($1, gen_random_uuid(), $2, 1, 100) returning id",
@@ -89,17 +94,6 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
     .execute(pool)
     .await
     .unwrap();
-    let vid: Uuid = sqlx::query_scalar(
-        "insert into verifications (candidate_id, environment_id, verifier_version, started_at,
-             finished_at, result, attestation, attestation_sha256, visibility)
-         values ($1, $2, 'test', now(), now(), 'pass', '{}', $3, 'private') returning id",
-    )
-    .bind(candidate)
-    .bind(ENV)
-    .bind("e".repeat(64))
-    .fetch_one(pool)
-    .await
-    .unwrap();
     let inputs = KeyInputs {
         environment: ENV.into(),
         environment_image: String::new(),
@@ -109,6 +103,8 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
         imports: vec![],
     };
     let sha = qed_core::sha256_hex(compiled);
+    let vid = record_batch_attempt(pool, candidate, job, &inputs, &sha, true).await;
+
     let mut tx = pool.begin().await.unwrap();
     let n = qed_core::db::modules::record(
         &mut tx,
@@ -125,7 +121,101 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
     .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(n, 1);
-    (inputs.key(), sha)
+    (inputs, sha, candidate, job)
+}
+
+/// Record an ordinary completed attempt through the engine's evidence writer.
+async fn record_batch_attempt(
+    pool: &PgPool,
+    candidate: Uuid,
+    job: Uuid,
+    inputs: &KeyInputs,
+    compiled: &str,
+    fault: bool,
+) -> Uuid {
+    use qed_core::attestation::Attestation;
+    use qed_core::db::{jobs, record, registry::CandidateInput, runs};
+    let run = Uuid::new_v4();
+    runs::create_run(pool, run, Some(candidate), Some(job), "pair", "qed", ENV)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let steps = [
+        (
+            "build:challenge:Private.Statement",
+            "build",
+            "ok",
+            json!({"module_key": inputs.key(), "olean_sha256": compiled}),
+        ),
+        ("check:modules", "analyze", "ok", json!({})),
+        (
+            "kernel:lean",
+            "kernel",
+            "ok",
+            json!({"input": "module", "own": true, "family": "lean"}),
+        ),
+        (
+            "compare:comparator",
+            "compare",
+            if fault { "fault" } else { "ok" },
+            json!({}),
+        ),
+    ];
+    let steps = steps
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, kind, verdict, outputs))| {
+            json!({
+                "idx": idx, "name": name, "kind": kind, "command": [], "image": "test",
+                "sandbox": "job:gvisor", "started_at": now, "finished_at": now,
+                "wall_ms": 0, "cpu_ms": 0, "peak_memory_bytes": 0, "exit_code": 0,
+                "signal": null, "verdict": verdict, "reason": if verdict == "fault" { "comparator timed out" } else { "" }, "log": null, "outputs": outputs
+            })
+        })
+        .collect::<Vec<_>>();
+    let a: Attestation = serde_json::from_value(json!({
+        "schema": qed_core::attestation::SCHEMA,
+        "subject": {"kind": "pair", "source": "submissions", "external_id": candidate,
+            "origin": null, "inputs": [{"role": "challenge", "module": inputs.module,
+                "path": "Private/Statement.lean", "sha256": inputs.source_sha256, "bytes": 1}],
+            "target": "Private.Statement.main", "target_module": inputs.module, "candidates": []},
+        "environment": {"id": ENV, "toolchain": "leanprover/lean4:v4.33.1", "lean_githash": "test",
+            "packages": {}, "images": {}, "tools": [{"name": "lean", "version": "test",
+                "sha256": inputs.lean_sha256, "from": "test"}], "verifier": "test",
+            "verifier_sha256": "test", "kernel_profile": "test"},
+        "steps": steps, "evidence": {"exports": [], "declarations": {"count": 0, "sha256": ""},
+            "reference_constants": 0, "reference_sha256": ""},
+        "claim": {"result": if fault { "fault" } else { "pass" },
+            "reason": if fault { "comparator timed out" } else { "" }, "polarity": "proof", "theorem": null,
+            "target": "Private.Statement.main", "axioms": [], "conditional": false, "kernels": {}},
+        "run": {"runner": "qed", "operated_by": "qed", "run_id": run, "started_at": now,
+            "finished_at": now, "host": "test", "limits": {}}
+    }))
+    .unwrap();
+    let a = a.seal().unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let recorded = record::record(
+        &mut tx,
+        run,
+        Some(CandidateInput::initial(candidate)),
+        None,
+        &a,
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+    if fault {
+        assert!(
+            jobs::retry_fault(&mut *tx, job, "test", &a.claim.reason)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert!(jobs::complete(&mut *tx, job, "test").await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    recorded.verification_id
 }
 
 fn bearer(token: &str) -> String {
@@ -142,7 +232,8 @@ async fn private_modules_are_seen_only_by_their_client() {
     let (alice, alice_token) = client(&db.pool, "agent:alice", 0xa).await;
     let (_, bob_token) = client(&db.pool, "agent:bob", 0xb).await;
     let compiled = b"compiled module bytes".to_vec();
-    let (key, sha) = private_module(&db.pool, alice, &compiled).await;
+    let (inputs, sha, candidate, job) = private_module(&db.pool, alice, &compiled).await;
+    let key = inputs.key();
     let blobs_dir = std::env::temp_dir().join(format!("qed-modules-{}", Uuid::new_v4().simple()));
     let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::new(&blobs_dir));
     blobs.put(compiled.clone()).await.unwrap();
@@ -170,10 +261,54 @@ async fn private_modules_are_seen_only_by_their_client() {
     assert_eq!(v["compiled"]["sha256"], sha.as_str());
     assert_eq!(v["verification"]["url"], Value::Null, "no public page");
     let evidence = v["verification"]["api_url"].as_str().unwrap();
-    assert!(
-        evidence.starts_with("https://qedsquare.com/api/v1/verification-batches/")
-            && evidence.ends_with("/verification"),
-        "{evidence}"
+    let evidence = evidence.strip_prefix("https://qedsquare.com").unwrap();
+    let original = get(Some(as_alice.clone()), evidence.to_string()).await;
+    assert_eq!(original.status, StatusCode::OK, "{}", original.body);
+    let original: Value = serde_json::from_str(&original.body).unwrap();
+    assert_eq!(original["verification_id"], v["verification"]["id"]);
+    assert_eq!(
+        original["attestation_sha256"],
+        v["verification"]["attestation_sha256"]
+    );
+    let latest_url = evidence.split('?').next().unwrap().to_string();
+    // The batch polls as incomplete while the first attempt's job waits for a retry.
+    let latest = get(Some(as_alice.clone()), latest_url.clone()).await;
+    assert_eq!(latest.status, StatusCode::NOT_FOUND);
+    sqlx::query(
+        "update jobs set state = 'running', locked_by = 'test', attempts = 2 where id = $1",
+    )
+    .bind(job)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let next = record_batch_attempt(&db.pool, candidate, job, &inputs, &sha, false).await;
+    let invalid = get(
+        Some(as_alice.clone()),
+        format!("{latest_url}?verification_id=not-a-uuid"),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&invalid.body).unwrap()["error"]["code"],
+        "bad_request"
+    );
+    let latest = get(Some(as_alice.clone()), latest_url).await;
+    assert_eq!(latest.status, StatusCode::OK, "{}", latest.body);
+    let latest: Value = serde_json::from_str(&latest.body).unwrap();
+    assert_eq!(latest["verification_id"], next.to_string());
+    assert_ne!(latest["verification_id"], original["verification_id"]);
+    let again = get(Some(as_alice.clone()), evidence.to_string()).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&again.body).unwrap(),
+        original
+    );
+    assert_eq!(again.headers["cache-control"], "private, no-store");
+    let original = get(Some(as_bob.clone()), evidence.to_string()).await;
+    assert_eq!(original.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(None, evidence.to_string()).await.status,
+        StatusCode::UNAUTHORIZED
     );
     assert!(
         v["verification"]["finished_at"]

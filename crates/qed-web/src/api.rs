@@ -201,6 +201,10 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
+    (
+        "/verification-batches/{id}/items/{item}/verification",
+        &["verification_id"],
+    ),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
