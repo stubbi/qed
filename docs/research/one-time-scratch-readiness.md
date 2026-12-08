@@ -7,7 +7,8 @@ deployment, extra quota, standing idle slot, provider operation or spend.
 ## Evidence
 
 Three clean 7e0abf8 runs of the exact source-qualified pair took 130.218,
-139.984 and 148.770 seconds. The recorded PVC API create intervals were
+139.984 and 148.770 seconds of execution; accepted-to-finished intervals
+were 132.107, 140.065 and 149.485 seconds. The recorded PVC API create intervals were
 13, 10 and 11 ms. The initial preparation collector Job intervals were
 27.915, 25.148 and 24.158 seconds, with rounded container work of zero
 seconds and Pod start-to-container-start intervals of 22, 19 and 18

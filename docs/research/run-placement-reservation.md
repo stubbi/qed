@@ -31,7 +31,8 @@ jobs. A process-local map cannot repair these gaps.
 
 Use additive Postgres migrations and the existing worker role. No Node access,
 extra service, new privileged agent or persistent anchor Pod is needed.
-The following are proposed rows, not an implemented schema.
+The following are proposed rows. The held partial implementation in migration
+0405 is described below; the external authority and drain records remain proposed.
 
 | Row | Fields and constraints |
 | --- | --- |
@@ -193,8 +194,8 @@ to be reviewed separately; it is not authorized by this prototype.
   the existing autoscaler cap. Use ADR 0040's throughput and latency goals.
   Report cold scale-up separately and do not raise the node minimum.
 
-The pure prototype has no live dispatcher, database migration or Cloud
-change. Its tests cover allocation order, unknown and contradictory
+The original pure prototype had no dispatcher or migration. Neither it
+nor the held ledger below is deployed; no Cloud change is proposed. Its tests cover allocation order, unknown and contradictory
 assignments, cancellation, draining nodes, late objects, restart fencing
 and conservative restoration. Regressions cover late Pods during drain and
 after restart, invalidating prior retirement, and refusing reused grant
@@ -240,7 +241,9 @@ adopt an old grant for new work.
 The worker role cannot open a scope, release a reservation, change a
 rendered spec digest, delete a grant, or delete a writer record. It can
 only advance the writer or conservatively record assignment/drain
-state. The web and signer cannot read the ledger. No method accepts a
+state. The trusted Ledger methods enforce generation checks; raw worker-role
+DML is not an independent authenticator of the current writer or observed
+objects. The future adapter must use the fenced methods. The web and signer cannot read the ledger. No method accepts a
 boolean as evidence that external create authority has closed or that
 a Job, Pod or PVC is gone. There is no drain-complete/release API.
 A scope cannot open while any retained reservation remains.
