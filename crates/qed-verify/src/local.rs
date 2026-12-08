@@ -77,6 +77,12 @@ pub struct Outcome {
     /// An earlier attempt of the step was ended for using all of this much memory, and the step ran
     /// again with more; this outcome is the second attempt's.
     pub ran_out_of_memory_at: Option<u64>,
+    /// For Kubernetes: the main container's reported time between start and termination. Null
+    /// when either timestamp is unavailable; not the legacy worker/API wall interval. After a
+    /// retry, this is the last attempt's value; see `kubernetes_timing` for all attempts.
+    pub container_wall_ms: Option<u64>,
+    /// Trusted worker phase measurements, including every attempt of a Kubernetes step.
+    pub kubernetes_timing: Option<crate::telemetry::KubernetesStepTiming>,
 }
 
 impl Outcome {
@@ -819,6 +825,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         // A local sandbox has no memory limit of its own.
         out_of_memory: None,
         ran_out_of_memory_at: None,
+        container_wall_ms: None,
+        kubernetes_timing: None,
     })
 }
 
