@@ -209,6 +209,7 @@ an evidence table revokes the worker's writes.
 | `qed_runs_total` | counter | `result` |
 | `qed_run_seconds` | histogram | |
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
+| `qed_kubernetes_phase_seconds` | histogram | `kind`, `verdict` (final step verdict), `phase` |
 | `qed_jobs` | gauge | `kind`, `state` |
 | `qed_queue_oldest_queued_seconds` | gauge | |
 | `qed_queue_snapshot_unixtime_seconds` | gauge | |
@@ -227,6 +228,13 @@ an evidence table revokes the worker's writes.
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
+
+`qed_kubernetes_phase_seconds` observes each measured phase of each attempt once, including
+attempts that were retried. Its fixed phase labels are `attempt`, `volume`, `memory_wait`,
+`path_wait`, `stage_in`, `placement_wait`, `job`, `api_wait`, `container_wall` and `stage_out`.
+Absent measurements produce no sample. The three Job-related intervals overlap; compare their
+distributions separately. The full ordered measurements are in the step's sealed outputs
+([verification](verification.md#kubernetes-production)).
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.

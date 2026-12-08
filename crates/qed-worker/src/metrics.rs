@@ -10,6 +10,7 @@ use qed_core::{
     db::{jobs, log},
     run::StepRecord,
 };
+use qed_verify::telemetry::KubernetesStepTiming;
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SNAPSHOT: Mutex<()> = Mutex::new(());
@@ -53,6 +54,19 @@ static STEP_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
             )
             .buckets(vec![0.1, 1.0, 5.0, 15.0, 60.0, 300.0, 1800.0]),
             &["kind", "verdict"],
+        )
+        .expect("valid metric"),
+    )
+});
+static KUBERNETES_PHASE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register(
+        HistogramVec::new(
+            HistogramOpts::new(
+                "qed_kubernetes_phase_seconds",
+                "Observed durations per Kubernetes step attempt; some intervals overlap",
+            )
+            .buckets(vec![0.01, 0.1, 1.0, 5.0, 15.0, 60.0, 300.0, 1800.0, 3600.0]),
+            &["kind", "verdict", "phase"],
         )
         .expect("valid metric"),
     )
@@ -260,6 +274,7 @@ pub fn init() {
     LazyLock::force(&RUNS);
     LazyLock::force(&RUN_SECONDS);
     LazyLock::force(&STEP_SECONDS);
+    LazyLock::force(&KUBERNETES_PHASE_SECONDS);
     LazyLock::force(&JOBS);
     LazyLock::force(&OLDEST_QUEUED);
     LazyLock::force(&SNAPSHOT_AT);
@@ -348,6 +363,23 @@ pub fn step_finished(s: &StepRecord) {
     STEP_SECONDS
         .with_label_values(&[kind.as_str(), s.verdict.as_str()])
         .observe(s.wall_ms as f64 / 1000.0);
+    if let Some(timing) = s.outputs.get("kubernetes_timing")
+        && let Ok(timing) = serde_json::from_value::<KubernetesStepTiming>(timing.clone())
+    {
+        observe_kubernetes_timings(&kind, s.verdict.as_str(), &timing);
+    }
+}
+
+fn observe_kubernetes_timings(kind: &str, verdict: &str, timing: &KubernetesStepTiming) {
+    for attempt in &timing.attempts {
+        for (phase, ms) in attempt.phase_samples() {
+            if let Some(ms) = ms {
+                KUBERNETES_PHASE_SECONDS
+                    .with_label_values(&[kind, verdict, phase])
+                    .observe(ms as f64 / 1000.0);
+            }
+        }
+    }
 }
 
 fn set_head(head: &log::HeadMetrics) {
@@ -424,6 +456,38 @@ pub async fn serve_health(addr: String) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kubernetes_phase_histogram_observes_attempts_but_not_missing_samples() {
+        use qed_verify::telemetry::{KubernetesAttemptTiming, KubernetesStepTiming};
+        let timing = KubernetesStepTiming {
+            attempts: vec![
+                KubernetesAttemptTiming {
+                    job_elapsed_ms: Some(3000),
+                    container_wall_ms: None,
+                    ..Default::default()
+                },
+                KubernetesAttemptTiming {
+                    job_elapsed_ms: Some(500),
+                    container_wall_ms: Some(0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Use an isolated label set so other tests recording step metrics do not affect counts.
+        super::observe_kubernetes_timings("timing-test", "ok", &timing);
+        let job = super::KUBERNETES_PHASE_SECONDS.with_label_values(&["timing-test", "ok", "job"]);
+        let container = super::KUBERNETES_PHASE_SECONDS.with_label_values(&[
+            "timing-test",
+            "ok",
+            "container_wall",
+        ]);
+        assert_eq!(job.get_sample_count(), 2);
+        assert_eq!(job.get_sample_sum(), 3.5);
+        assert_eq!(container.get_sample_count(), 1);
+        assert_eq!(container.get_sample_sum(), 0.0);
+    }
+
     #[tokio::test]
     async fn metrics_render() {
         super::run_finished("pass", 12.0);
