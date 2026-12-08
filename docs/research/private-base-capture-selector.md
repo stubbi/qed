@@ -57,3 +57,34 @@ The selector is an internal worker interface. This change adds no
 dispatch call, base capture, reduced replay, check coverage, record
 marker, API exposure or production action. It must be paired with the
 independently qualified observer and recording path before activation.
+
+## Exact consumer trial selector
+
+`QED_DEPENDENCY_TRIAL` is independently off when unset. Its bounded,
+strict JSON object has these fields:
+
+- `eligibility`: the complete six-field base-capture selector shape
+  above, including a single exact pair fingerprint and the same owner's
+  private anchor.
+- `mode`: exactly `full` or `incremental`.
+- `base_verification`: canonical non-nil UUID of the exact base record.
+- `base_attestation_sha256` and `base_module_key`: exact lowercase
+  digests identifying one sealed and signed base locator.
+- `bundle_sha256` and `check_report_sha256`: exact lowercase digests
+  of the expected bundle and qualified report.
+- `log_key_hex`: the independently pinned 32-byte Ed25519 public key,
+  lowercase hexadecimal. Invalid or weak public keys are refused.
+
+Both selectors check the same exact loaded pair context before any DB
+lookup. If both match, neither can select; the worker can reject the
+conflicting configuration before dispatch. The mode is not inferred
+from another flag or from whether evidence resolves. A selected
+trial carries the owner and its exact config pins, not admission.
+Its actual signed inclusion, exact bundle/check coverage and
+materialization must still be validated before dispatch and recording.
+Do not switch an already selected research run to a less checked
+mode on a failure. No actual execution or marker insertion is
+installed by this selector.
+
+There is one fingerprint per configuration. Separate full and
+incremental measurements must use explicitly approved config rounds.

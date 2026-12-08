@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
@@ -17,6 +18,7 @@ use crate::run::RunResult;
 const ENVIRONMENT: &str = "v4.33.1-core";
 const IMAGE_PREFIX: &str = "ghcr.io/stubbi/qed-verify@sha256:";
 const MAX_CONFIG_BYTES: usize = 2048;
+const MAX_TRIAL_CONFIG_BYTES: usize = 4096;
 
 /// Exact held selector configuration. No token, owner ID, request field, wildcard or mutable
 /// image tag. Debug never emits the private anchor or input pins.
@@ -57,16 +59,10 @@ impl BaseCaptureConfig {
         );
         let parsed: WireConfig = serde_json::from_str(raw)
             .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_BASE_CAPTURE must be exact JSON"))?;
-        let uuid = |text: &str| -> anyhow::Result<Uuid> {
-            let parsed = Uuid::parse_str(text).map_err(|_| {
-                anyhow::anyhow!("QED_DEPENDENCY_BASE_CAPTURE needs canonical UUIDs")
-            })?;
-            anyhow::ensure!(
-                !parsed.is_nil() && parsed.to_string() == text,
-                "QED_DEPENDENCY_BASE_CAPTURE needs canonical non-nil UUIDs"
-            );
-            Ok(parsed)
-        };
+        Self::from_wire(parsed)
+    }
+
+    fn from_wire(parsed: WireConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
             parsed.environment == ENVIRONMENT
                 && parsed
@@ -78,8 +74,13 @@ impl BaseCaptureConfig {
             "QED_DEPENDENCY_BASE_CAPTURE needs exact core environment, image and SHA-256 pins"
         );
         Ok(Self {
-            owner_anchor_candidate: uuid(&parsed.owner_anchor_candidate)?,
-            owner_anchor_verification: uuid(&parsed.owner_anchor_verification)?,
+            owner_anchor_candidate: canonical_uuid(&parsed.owner_anchor_candidate).ok_or_else(
+                || anyhow::anyhow!("QED_DEPENDENCY_BASE_CAPTURE needs canonical non-nil UUIDs"),
+            )?,
+            owner_anchor_verification: canonical_uuid(&parsed.owner_anchor_verification)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("QED_DEPENDENCY_BASE_CAPTURE needs canonical non-nil UUIDs")
+                })?,
             owner_anchor_attestation: parsed.owner_anchor_attestation,
             environment: parsed.environment,
             verify_image: parsed.verify_image,
@@ -102,6 +103,161 @@ impl BaseCaptureConfig {
             && configured_image == self.verify_image
             && descriptor_image == Some(self.verify_image.as_str())
             && pair_input_sha256 == self.pair_input_sha256
+    }
+}
+
+fn canonical_uuid(text: &str) -> Option<Uuid> {
+    let parsed = Uuid::parse_str(text).ok()?;
+    (!parsed.is_nil() && parsed.to_string() == text).then_some(parsed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialMode {
+    Full,
+    Incremental,
+}
+
+/// Exact operator trial pins; still only selection, not a verified dependency report or
+/// permission to omit checks. The future dispatch must validate the pinned signed evidence.
+#[derive(Clone)]
+pub struct DependencyTrialConfig {
+    eligibility: BaseCaptureConfig,
+    mode: TrialMode,
+    base_verification: Uuid,
+    base_attestation_sha256: String,
+    base_module_key: String,
+    bundle_sha256: String,
+    check_report_sha256: String,
+    log_key: VerifyingKey,
+}
+
+impl fmt::Debug for DependencyTrialConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DependencyTrialConfig")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireTrial {
+    eligibility: WireConfig,
+    mode: TrialMode,
+    base_verification: String,
+    base_attestation_sha256: String,
+    base_module_key: String,
+    bundle_sha256: String,
+    check_report_sha256: String,
+    log_key_hex: String,
+}
+
+impl DependencyTrialConfig {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !raw.is_empty() && raw.len() <= MAX_TRIAL_CONFIG_BYTES,
+            "QED_DEPENDENCY_TRIAL exceeds its configuration bound"
+        );
+        let w: WireTrial = serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_TRIAL must be exact JSON"))?;
+        let eligibility = BaseCaptureConfig::from_wire(w.eligibility)
+            .map_err(|_| anyhow::anyhow!("QED_DEPENDENCY_TRIAL eligibility is invalid"))?;
+        anyhow::ensure!(
+            is_sha256(&w.base_attestation_sha256)
+                && is_sha256(&w.base_module_key)
+                && is_sha256(&w.bundle_sha256)
+                && is_sha256(&w.check_report_sha256)
+                && is_sha256(&w.log_key_hex),
+            "QED_DEPENDENCY_TRIAL needs exact SHA-256 pins and lowercase public-key hex"
+        );
+        let base_verification = canonical_uuid(&w.base_verification).ok_or_else(|| {
+            anyhow::anyhow!("QED_DEPENDENCY_TRIAL needs a canonical non-nil base verification UUID")
+        })?;
+        let mut key_bytes = [0u8; 32];
+        hex::decode_to_slice(&w.log_key_hex, &mut key_bytes).map_err(|_| {
+            anyhow::anyhow!("QED_DEPENDENCY_TRIAL needs a 32-byte Ed25519 public key")
+        })?;
+        let log_key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| {
+            anyhow::anyhow!("QED_DEPENDENCY_TRIAL needs a valid Ed25519 public key")
+        })?;
+        anyhow::ensure!(
+            !log_key.is_weak(),
+            "QED_DEPENDENCY_TRIAL rejects a weak Ed25519 public key"
+        );
+        Ok(Self {
+            eligibility,
+            mode: w.mode,
+            base_verification,
+            base_attestation_sha256: w.base_attestation_sha256,
+            base_module_key: w.base_module_key,
+            bundle_sha256: w.bundle_sha256,
+            check_report_sha256: w.check_report_sha256,
+            log_key,
+        })
+    }
+
+    pub fn eligibility(&self) -> &BaseCaptureConfig {
+        &self.eligibility
+    }
+    pub fn mode(&self) -> TrialMode {
+        self.mode
+    }
+    pub fn base_verification(&self) -> Uuid {
+        self.base_verification
+    }
+    pub fn base_attestation_sha256(&self) -> &str {
+        &self.base_attestation_sha256
+    }
+    pub fn base_module_key(&self) -> &str {
+        &self.base_module_key
+    }
+    pub fn bundle_sha256(&self) -> &str {
+        &self.bundle_sha256
+    }
+    pub fn check_report_sha256(&self) -> &str {
+        &self.check_report_sha256
+    }
+    pub fn log_key(&self) -> &VerifyingKey {
+        &self.log_key
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    None,
+    Base,
+    Trial,
+    Conflict,
+}
+
+/// Both exact configurations are independently checked against the same loaded pair context.
+/// An overlap never selects either mode and requires no DB or dependency fetch.
+pub fn matching_selection(
+    base: Option<&BaseCaptureConfig>,
+    trial: Option<&DependencyTrialConfig>,
+    executor: &str,
+    environment: &str,
+    configured_image: &str,
+    descriptor_image: Option<&str>,
+    pair_input_sha256: &str,
+) -> Selection {
+    let matches = |eligibility: &BaseCaptureConfig| {
+        eligibility.matches(
+            executor,
+            environment,
+            configured_image,
+            descriptor_image,
+            pair_input_sha256,
+        )
+    };
+    match (
+        base.is_some_and(matches),
+        trial.is_some_and(|t| matches(t.eligibility())),
+    ) {
+        (false, false) => Selection::None,
+        (true, false) => Selection::Base,
+        (false, true) => Selection::Trial,
+        (true, true) => Selection::Conflict,
     }
 }
 

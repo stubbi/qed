@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use qed_core::db::dependency_base_capture::BaseCaptureConfig;
+use qed_core::db::dependency_base_capture::{BaseCaptureConfig, DependencyTrialConfig};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::spec::Spec;
 
@@ -47,6 +47,8 @@ pub struct Config {
     pub early_reader_seed_canary: bool,
     /// Exact private base capture. Unset means the ordinary path.
     pub dependency_base_capture: Option<BaseCaptureConfig>,
+    /// Exact private dependency trial pins, default off.
+    pub dependency_trial: Option<DependencyTrialConfig>,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -446,6 +448,10 @@ impl Config {
             .as_deref()
             .map(BaseCaptureConfig::parse)
             .transpose()?;
+        let dependency_trial = var("QED_DEPENDENCY_TRIAL")
+            .as_deref()
+            .map(DependencyTrialConfig::parse)
+            .transpose()?;
         let comparator_derive_canary = var("QED_COMPARATOR_DERIVE_CANARY");
         if let Some(image) = &comparator_derive_canary {
             anyhow::ensure!(
@@ -535,6 +541,7 @@ impl Config {
             fast_terminal_poll_canary,
             early_reader_seed_canary,
             dependency_base_capture,
+            dependency_trial,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")

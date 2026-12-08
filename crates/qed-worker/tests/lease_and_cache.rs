@@ -234,6 +234,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         fast_terminal_poll_canary: false,
         early_reader_seed_canary: false,
         dependency_base_capture: None,
+        dependency_trial: None,
         default_environment: None,
         projects: vec![],
         sweep_sample_secs: 86_400,

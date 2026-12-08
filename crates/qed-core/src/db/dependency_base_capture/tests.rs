@@ -446,3 +446,95 @@ async fn anchor_result_runner_and_batch_link_are_all_required() -> anyhow::Resul
     assert_eq!(f.read(&pool).await?, None);
     Ok(())
 }
+
+fn trial_value(eligibility: Value) -> Value {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]).verifying_key();
+    json!({
+        "eligibility":eligibility,"mode":"full",
+        "base_verification":Uuid::new_v4().to_string(),
+        "base_attestation_sha256":"d".repeat(64),
+        "base_module_key":"e".repeat(64),
+        "bundle_sha256":"f".repeat(64),
+        "check_report_sha256":"0".repeat(64),
+        "log_key_hex":hex::encode(key.as_bytes())
+    })
+}
+
+#[test]
+fn trial_config_requires_exact_nested_eligibility_mode_digests_and_pinned_public_key() {
+    let eligibility = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let raw = trial_value(eligibility);
+    let trial = DependencyTrialConfig::parse(&raw.to_string()).unwrap();
+    assert_eq!(trial.mode(), TrialMode::Full);
+    assert_eq!(
+        trial.base_verification().to_string(),
+        raw["base_verification"]
+    );
+    assert_eq!(
+        trial.base_attestation_sha256(),
+        raw["base_attestation_sha256"]
+    );
+    assert_eq!(trial.base_module_key(), raw["base_module_key"]);
+    assert_eq!(trial.bundle_sha256(), raw["bundle_sha256"]);
+    assert_eq!(trial.check_report_sha256(), raw["check_report_sha256"]);
+    assert_eq!(hex::encode(trial.log_key().as_bytes()), raw["log_key_hex"]);
+    assert!(!format!("{trial:?}").contains(raw["base_verification"].as_str().unwrap()));
+    let mut incremental = raw.clone();
+    incremental["mode"] = json!("incremental");
+    assert_eq!(
+        DependencyTrialConfig::parse(&incremental.to_string())
+            .unwrap()
+            .mode(),
+        TrialMode::Incremental
+    );
+    for (field, value) in [
+        ("mode", json!("auto")),
+        ("base_verification", json!(Uuid::nil().to_string())),
+        ("base_attestation_sha256", json!("D".repeat(64))),
+        ("base_module_key", json!("e".repeat(63))),
+        ("bundle_sha256", json!("not-a-digest")),
+        ("check_report_sha256", json!("0".repeat(65))),
+        ("log_key_hex", json!("not-a-public-key")),
+        ("log_key_hex", json!("0".repeat(64))),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = raw.clone();
+        bad[field] = value;
+        assert!(
+            DependencyTrialConfig::parse(&bad.to_string()).is_err(),
+            "{field}"
+        );
+    }
+    let mut bad = raw.clone();
+    bad["eligibility"]["environment"] = json!("other");
+    assert!(DependencyTrialConfig::parse(&bad.to_string()).is_err());
+    bad = raw.clone();
+    bad.as_object_mut().unwrap().remove("base_module_key");
+    assert!(DependencyTrialConfig::parse(&bad.to_string()).is_err());
+}
+
+#[test]
+fn overlapping_base_and_trial_fingerprints_never_select_either() {
+    let raw = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let base = BaseCaptureConfig::parse(&raw.to_string()).unwrap();
+    let mut trial_raw = trial_value(raw.clone());
+    let trial = DependencyTrialConfig::parse(&trial_raw.to_string()).unwrap();
+    let image = raw["verify_image"].as_str().unwrap();
+    let fp = raw["pair_input_sha256"].as_str().unwrap();
+    let choose =
+        |b, t, fp| matching_selection(b, t, "kube", "v4.33.1-core", image, Some(image), fp);
+    assert_eq!(choose(None, None, fp), Selection::None);
+    assert_eq!(choose(Some(&base), None, fp), Selection::Base);
+    assert_eq!(choose(None, Some(&trial), fp), Selection::Trial);
+    assert_eq!(choose(Some(&base), Some(&trial), fp), Selection::Conflict);
+    trial_raw["eligibility"]["pair_input_sha256"] = json!("1".repeat(64));
+    let different = DependencyTrialConfig::parse(&trial_raw.to_string()).unwrap();
+    assert_eq!(choose(Some(&base), Some(&different), fp), Selection::Base);
+    let fp1 = "1".repeat(64);
+    let fp2 = "2".repeat(64);
+    assert_eq!(
+        choose(Some(&base), Some(&different), &fp1),
+        Selection::Trial
+    );
+    assert_eq!(choose(Some(&base), Some(&different), &fp2), Selection::None);
+}
