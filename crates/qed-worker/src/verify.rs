@@ -307,12 +307,21 @@ async fn run_created(
         .await
         .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
         .unwrap_or(true);
-    let fast_terminal = app
+    let fast_terminal = app.config.allows_fast_terminal_poll_canary(env, spec);
+    let seed = if app.config.allows_early_reader_seed_canary(env, spec) {
+        match spec {
+            Spec::Pair(pair) => crate::kube::early_reader_seed::Seed::for_pair(&work, env, pair),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let selected = app
         .kube
         .as_ref()
-        .filter(|_| app.config.allows_fast_terminal_poll_canary(env, spec))
-        .map(|kube| kube.fast_terminal_poll());
-    let inner: &dyn pipeline::Executor = match &fast_terminal {
+        .filter(|_| fast_terminal || seed.is_some())
+        .map(|kube| kube.run_policy(fast_terminal, seed));
+    let inner: &dyn pipeline::Executor = match &selected {
         Some(selected) => selected,
         None => app.executor.as_ref(),
     };

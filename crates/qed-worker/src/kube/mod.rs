@@ -9,6 +9,7 @@
 //! API server, never from the step.
 
 pub mod cluster;
+pub(crate) mod early_reader_seed;
 mod places;
 mod prestage;
 mod replay_memory;
@@ -62,6 +63,7 @@ struct Run {
     warm_placement_canary: bool,
     /// Trusted terminal polling policy fixed across steps and memory retries.
     fast_terminal_poll: bool,
+    early_seed: Option<early_reader_seed::Seed>,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
     volume: tokio::sync::Mutex<RunVolume>,
@@ -96,6 +98,12 @@ struct JobPlacement<'a> {
     place: places::Place,
     retry: Option<RetrySubmission<'a>>,
     warm_evidence: &'a mut Option<WarmPlacementTiming>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunPolicy {
+    fast_terminal_poll: bool,
+    early_seed: Option<early_reader_seed::Seed>,
 }
 
 pub struct KubeExecutor {
@@ -249,9 +257,24 @@ impl KubeExecutor {
         })
     }
 
-    /// Used only after the worker selects the trusted exact-pair polling canary.
-    pub(crate) fn fast_terminal_poll(&self) -> FastTerminalExecutor<'_> {
-        FastTerminalExecutor { inner: self }
+    /// Used only after the worker selects trusted exact-pair policies.
+    pub(crate) fn run_policy(
+        &self,
+        fast_terminal_poll: bool,
+        early_seed: Option<early_reader_seed::Seed>,
+    ) -> RunPolicyExecutor<'_> {
+        RunPolicyExecutor {
+            inner: self,
+            policy: RunPolicy {
+                fast_terminal_poll,
+                early_seed,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn fast_terminal_poll(&self) -> RunPolicyExecutor<'_> {
+        self.run_policy(true, None)
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -263,13 +286,17 @@ impl KubeExecutor {
         dir: &Path,
         codec: Codec,
         warm_placement_canary: bool,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
             stage_codec::check_fixed(v.codec, codec)?;
             anyhow::ensure!(
-                v.fast_terminal_poll == fast_terminal_poll,
+                v.fast_terminal_poll == policy.fast_terminal_poll,
                 "terminal polling policy cannot change during a run"
+            );
+            anyhow::ensure!(
+                v.early_seed == policy.early_seed,
+                "reader seed policy cannot change during a run"
             );
             return Ok(v.clone());
         }
@@ -288,7 +315,8 @@ impl KubeExecutor {
             claim,
             codec,
             warm_placement_canary: warm_placement_canary && self.settings.warm_library.is_some(),
-            fast_terminal_poll,
+            fast_terminal_poll: policy.fast_terminal_poll,
+            early_seed: policy.early_seed.clone(),
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
                 seq: 0,
@@ -311,8 +339,12 @@ impl KubeExecutor {
             .clone();
         stage_codec::check_fixed(run.codec, codec)?;
         anyhow::ensure!(
-            run.fast_terminal_poll == fast_terminal_poll,
+            run.fast_terminal_poll == policy.fast_terminal_poll,
             "terminal polling policy cannot change during a run"
+        );
+        anyhow::ensure!(
+            run.early_seed == policy.early_seed,
+            "reader seed policy cannot change during a run"
         );
         Ok(run)
     }
@@ -636,8 +668,19 @@ impl KubeExecutor {
         }
         // Read claims keep other steps from writing the inputs, and write claims keep any step
         // from using the prospective output directories while the batch prepares them.
+        let seed = (preparation == Prestage::PairStart)
+            .then_some(run.early_seed.as_ref())
+            .flatten();
+        let mut claim_reads = reads;
+        let mut claim_writes = fresh_dirs.clone();
+        if seed.is_some() {
+            // Only metadata for the existing export parent and the two unused reader roots.
+            // These claims do not change either initial step's mounts or ordinary copy paths.
+            claim_reads.push("exports".into());
+            claim_writes.extend(["scratch".into(), "comparator".into()]);
+        }
         let start = Instant::now();
-        let claimed = run.steps.claim(reads, fresh_dirs.clone()).await;
+        let claimed = run.steps.claim(claim_reads, claim_writes).await;
         measurement.copy_wait(start);
         let seq = {
             let mut vol = run.volume.lock().await;
@@ -653,6 +696,7 @@ impl KubeExecutor {
                 &paths,
                 &fresh_dirs,
                 preparation == Prestage::PairExportReaders,
+                seed,
                 warm_evidence,
                 measurement,
             )
@@ -677,10 +721,11 @@ impl KubeExecutor {
         paths: &[String],
         fresh_dirs: &[String],
         reader_batch: bool,
+        seed: Option<&early_reader_seed::Seed>,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
-        let (_turn, send, removed) = loop {
+        let (_turn, send, removed, additions) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
             released.as_mut().enable();
@@ -695,31 +740,57 @@ impl KubeExecutor {
             let Some(now) = snapshot else {
                 return Ok(Ok(None));
             };
-            let (send, removed) = {
+            let (send, removed, additions) = {
                 let vol = run.volume.lock().await;
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                if reader_batch {
+                let (send, removed) = if reader_batch {
                     prestage::reader_diff(&now, &vol.on_volume, paths)
                 } else {
                     transfer::diff(&now, &vol.on_volume, paths)
-                }
+                };
+                let additions = seed.and_then(|s| s.additions(dir, &vol.on_volume));
+                (send, removed, additions)
             };
-            let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
+            let changed: Vec<String> = send
+                .keys()
+                .chain(&removed)
+                .chain(additions.iter().flat_map(|items| items.keys()))
+                .cloned()
+                .collect();
             if !run.steps.read_while_running(&changed, claimed) {
-                break (turn, send, removed);
+                break (turn, send, removed, additions);
             }
             drop(turn);
             let start = Instant::now();
             released.await;
             measurement.copy_wait(start);
         };
-        if send.is_empty() && removed.is_empty() {
+        if send.is_empty() && removed.is_empty() && additions.is_none() {
             return Ok(Ok(None));
         }
         let name = format!("qed-{}-{seq:04}-in", short(&run.id));
         std::fs::create_dir_all(self.staging_dir())?;
+        // The private overlay can fail before any collector is attempted. In that case the
+        // ordinary archive source and paths are unchanged. No prediction enters the workdir.
+        let overlay = seed.zip(additions.as_ref()).and_then(|(seed, additions)| {
+            early_reader_seed::Overlay::new(
+                dir,
+                &self.staging_dir(),
+                &send,
+                &removed,
+                seed,
+                additions,
+            )
+        });
+        let (archive_root, archive_items) = match &overlay {
+            Some(overlay) => (overlay.root(), &overlay.items),
+            None => (dir, &send),
+        };
+        if archive_items.is_empty() && removed.is_empty() {
+            return Ok(Ok(None));
+        }
         let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
         let limits = Limits {
             max_file_bytes: u64::MAX,
@@ -734,10 +805,16 @@ impl KubeExecutor {
             u64::MAX,
             u64::MAX,
             |mut w| {
-                transfer::write_archive(dir, &send, &removed, &limits, &mut w)?;
+                transfer::write_archive(archive_root, archive_items, &removed, &limits, &mut w)?;
                 Ok(())
             },
         )?;
+        // A linked ordinary source must still be the same file in the logical run. Drop the
+        // private input tree before upload; the collector sees only the checked archive.
+        let send = match overlay {
+            Some(overlay) => overlay.finish(dir, &send)?,
+            None => send,
+        };
         let size = digest.raw.size;
         let wire_size = digest.wire_digest(codec, u64::MAX)?.size;
         let key = format!("{}/{name}.archive", run.id);
@@ -957,7 +1034,7 @@ impl KubeExecutor {
         log: &Sender<Vec<u8>>,
         memory_limit_bytes: u64,
         timings: &mut KubernetesStepTiming,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let mut timing = KubernetesAttemptTiming {
@@ -972,9 +1049,7 @@ impl KubeExecutor {
                 }),
             ..Default::default()
         };
-        let result = self
-            .run_measured(cmd, log, &mut timing, fast_terminal_poll)
-            .await;
+        let result = self.run_measured(cmd, log, &mut timing, policy).await;
         timing.total_elapsed_ms = elapsed_ms(start);
         timings.attempts.push(timing);
         result
@@ -986,7 +1061,7 @@ impl KubeExecutor {
         cmd: &Command,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
@@ -1002,7 +1077,7 @@ impl KubeExecutor {
         )?;
         let start = Instant::now();
         let volume = self
-            .volume_of(&dir, codec, cmd.warm_placement_canary, fast_terminal_poll)
+            .volume_of(&dir, codec, cmd.warm_placement_canary, policy)
             .await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = volume?;
@@ -1098,6 +1173,7 @@ impl KubeExecutor {
                 &rels,
                 &[],
                 false,
+                None,
                 &mut timing.first_warm_placement,
                 &mut measurement,
             )
@@ -1191,7 +1267,7 @@ impl KubeExecutor {
         asked: u64,
         most: u64,
         timings: &mut KubernetesStepTiming,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let read_only_replay = cmd.stage == Stage::Replay
             && cmd.rw.is_empty()
@@ -1217,12 +1293,10 @@ impl KubeExecutor {
                 "the counted replay memory canary requires a read-only replay at 5Gi with a 10Gi full limit"
             );
             return self
-                .run_counted_replay_canary(cmd, log, asked, most, timings, fast_terminal_poll)
+                .run_counted_replay_canary(cmd, log, asked, most, timings, policy)
                 .await;
         }
-        let first = self
-            .run_once(&cmd, log, asked, timings, fast_terminal_poll)
-            .await?;
+        let first = self.run_once(&cmd, log, asked, timings, policy).await?;
         if first.out_of_memory.is_none() {
             return Ok(first);
         }
@@ -1254,7 +1328,7 @@ impl KubeExecutor {
                 log,
                 most,
                 timings,
-                fast_terminal_poll,
+                policy,
             )
             .await?;
         Ok(Outcome {
@@ -1272,13 +1346,11 @@ impl KubeExecutor {
         asked: u64,
         most: u64,
         timings: &mut KubernetesStepTiming,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         // A typed error (including NoRoom) is not a process outcome and must propagate.
-        let first = self
-            .run_once(&cmd, log, asked, timings, fast_terminal_poll)
-            .await?;
+        let first = self.run_once(&cmd, log, asked, timings, policy).await?;
         let evidence = timings
             .attempts
             .last_mut()
@@ -1316,7 +1388,7 @@ impl KubeExecutor {
         };
         let retry_timings = &mut *timings;
         let again = local::capture_retry_log(log, |retry_log| async move {
-            self.run_once(&retry, &retry_log, most, retry_timings, fast_terminal_poll)
+            self.run_once(&retry, &retry_log, most, retry_timings, policy)
                 .await
         })
         .await?;
@@ -1374,17 +1446,17 @@ fn fault(why: String) -> Outcome {
 }
 
 impl KubeExecutor {
-    async fn run_with_terminal_poll(
+    async fn run_with_policy(
         &self,
         cmd: Command,
         log: Sender<Vec<u8>>,
-        fast_terminal_poll: bool,
+        policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = spec::memory_bytes(&self.settings.step_memory)?;
         let mut timings = KubernetesStepTiming::default();
         let result = self
-            .run_with_memory_retry(cmd, &log, asked, most, &mut timings, fast_terminal_poll)
+            .run_with_memory_retry(cmd, &log, asked, most, &mut timings, policy)
             .await;
         match result {
             Ok(mut outcome) => {
@@ -1399,7 +1471,7 @@ impl KubeExecutor {
 #[async_trait]
 impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        self.run_with_terminal_poll(cmd, log, false).await
+        self.run_with_policy(cmd, log, &RunPolicy::default()).await
     }
 
     async fn finish(&self, work: &Path) {
@@ -1440,14 +1512,15 @@ impl Executor for KubeExecutor {
 }
 
 /// A run-scoped executor for the operator-selected canary, with identical execution and cleanup.
-pub(crate) struct FastTerminalExecutor<'a> {
+pub(crate) struct RunPolicyExecutor<'a> {
     inner: &'a KubeExecutor,
+    policy: RunPolicy,
 }
 
 #[async_trait]
-impl Executor for FastTerminalExecutor<'_> {
+impl Executor for RunPolicyExecutor<'_> {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        self.inner.run_with_terminal_poll(cmd, log, true).await
+        self.inner.run_with_policy(cmd, log, &self.policy).await
     }
 
     async fn finish(&self, work: &Path) {

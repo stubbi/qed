@@ -1077,7 +1077,18 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
         }
         let fast = exec.fast_terminal_poll();
         let executor: &dyn Executor = if fast_poll { &fast } else { &exec };
-        let volume = exec.volume_of(&dir, codec, false, fast_poll).await.unwrap();
+        let volume = exec
+            .volume_of(
+                &dir,
+                codec,
+                false,
+                &RunPolicy {
+                    fast_terminal_poll: fast_poll,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert!(
             exec.prestage(
                 &dir,
@@ -1239,6 +1250,179 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
     }
 }
 
+/// Predictions are present only on the volume. Actual matching inputs need no later collector;
+/// a differing restricted config still uses the ordinary checked reader batch.
+#[tokio::test]
+async fn early_reader_seed_uses_existing_initial_archive_and_later_checks_actual_files() {
+    for (codec, differs) in [
+        (Codec::Raw, false),
+        (Codec::Gzip1, false),
+        (Codec::Gzip1, true),
+    ] {
+        let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+        let (_root, mut exec, dir) = holding(cluster.clone(), |s| {
+            many(s);
+            s.stage_codec_canary = codec == Codec::Gzip1;
+        });
+        let staging = Arc::new(MemoryStaging::default());
+        exec.staging = staging.clone();
+        for path in [
+            "sealed/challenge",
+            "in/solution",
+            "exports/describe-challenge",
+            "build/solution",
+            "scratch",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        std::fs::write(dir.join("sealed/challenge/Statement.olean"), b"compiled").unwrap();
+        let env: qed_verify::env::Environment = serde_json::from_str(include_str!(
+            "../../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let pair: qed_verify::spec::PairSpec = serde_json::from_value(serde_json::json!({
+            "source":"fixture", "external_id":"seed", "challenge":[{"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"}],
+            "solution":{"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target":"T","target_module":"Statement","candidates":["S"]
+        })).unwrap();
+        let seed = early_reader_seed::Seed::for_pair(&dir, &env, &pair).unwrap();
+        let policy = exec.run_policy(true, Some(seed));
+        let volume = exec
+            .volume_of(&dir, codec, false, &policy.policy)
+            .await
+            .unwrap();
+        assert!(
+            exec.prestage(
+                &dir,
+                &volume,
+                Prestage::PairStart,
+                &mut None,
+                &mut StageMeasurement::new(StagingPhase::Prestage)
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+        );
+        assert!(!dir.join("scratch/nanoda-4.36.json").exists() && !dir.join("comparator").exists());
+        let initial = cluster.jobs("in");
+        assert_eq!(initial.len(), 1);
+        let name = initial[0].job["metadata"]["name"].as_str().unwrap();
+        let key = format!("{}/{name}.archive", volume.id);
+        let (data, plan) = {
+            let archives = staging.0.lock().unwrap();
+            (
+                archives[&key].clone(),
+                serde_json::from_slice::<Plan>(&archives[&key.replace(".archive", ".plan")])
+                    .unwrap(),
+            )
+        };
+        let Plan::In {
+            archive_sha256,
+            archive_size,
+            codec: actual_codec,
+            wire,
+            ..
+        } = plan
+        else {
+            panic!("expected input plan")
+        };
+        assert_eq!(actual_codec, codec);
+        let digest = wire::ArchiveDigest {
+            raw: wire::Digest {
+                size: archive_size,
+                sha256: archive_sha256,
+            },
+            wire,
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        let mut reader = wire::verified(&mut file, codec, &digest, u64::MAX).unwrap();
+        let decoded = tempfile::tempdir().unwrap();
+        let items =
+            transfer::read_archive(&mut reader, decoded.path(), None, &Limits::default()).unwrap();
+        assert_eq!(items.get("exports"), Some(&Item::Dir));
+        assert!(
+            items.contains_key("scratch/nanoda-4.36.json")
+                && items.contains_key("comparator/comparator.json")
+        );
+        // The verifier pipeline's actual JSON byte equivalence is covered separately; here
+        // simulate its completed ordinary preparation after the exports are present.
+        std::fs::write(dir.join("exports/solution.ndjson"), b"solution export").unwrap();
+        std::fs::write(dir.join("exports/challenge.ndjson"), b"challenge export").unwrap();
+        let mut export = step_in(
+            &dir,
+            &["exports/solution.ndjson", "exports/challenge.ndjson"],
+            &[],
+            Some(2 << 30),
+        );
+        export.stage_codec_canary = codec == Codec::Gzip1;
+        assert!(run(&policy, export).await.0.ok());
+        let before = cluster.jobs("in").len();
+        std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
+        let config = std::fs::read(decoded.path().join("scratch/nanoda-4.36.json")).unwrap();
+        let actual = if differs {
+            let path = dir.join("scratch/restricted.ndjson");
+            std::fs::write(&path, b"ordinary filtered export").unwrap();
+            let mut v: Value = serde_json::from_slice(&config).unwrap();
+            v["export_file_path"] = serde_json::json!(path);
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            config
+        };
+        std::fs::write(dir.join("scratch/nanoda-4.36.json"), &actual).unwrap();
+        std::fs::copy(
+            decoded.path().join("comparator/comparator.json"),
+            dir.join("comparator/comparator.json"),
+        )
+        .unwrap();
+        let mut kernel = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+        kernel.stage_codec_canary = codec == Codec::Gzip1;
+        kernel.prestage = Some(Prestage::PairExportReaders);
+        let mut cmp = step_in(&dir, &["exports", "comparator"], &[], Some(2 << 30));
+        cmp.stage_codec_canary = kernel.stage_codec_canary;
+        cmp.prestage = kernel.prestage;
+        let (a, b) = tokio::join!(run(&policy, kernel), run(&policy, cmp));
+        assert!(a.0.ok() && b.0.ok());
+        assert_eq!(cluster.jobs("in").len(), before + usize::from(differs));
+        for outcome in [&a.0, &b.0] {
+            let attempt = &outcome.kubernetes_timing.as_ref().unwrap().attempts[0];
+            assert!(
+                attempt
+                    .staging
+                    .iter()
+                    .find(|s| s.phase == StagingPhase::In)
+                    .unwrap()
+                    .collector
+                    .is_none()
+            );
+        }
+        let actual_item = transfer::scan(&dir, &["scratch/nanoda-4.36.json".into()]).unwrap();
+        assert_eq!(
+            volume
+                .volume
+                .lock()
+                .await
+                .on_volume
+                .get("scratch/nanoda-4.36.json"),
+            actual_item.get("scratch/nanoda-4.36.json")
+        );
+        assert!(
+            exec.volume_of(
+                &dir,
+                codec,
+                false,
+                &RunPolicy {
+                    fast_terminal_poll: true,
+                    early_seed: None
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
 #[tokio::test]
 async fn reader_batch_preserves_advisory_full_limit_retry() {
     let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
@@ -1302,8 +1486,8 @@ async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
     racing.volume_barrier = Some(tokio::sync::Barrier::new(2));
     let (_root, racing_exec, dir) = holding(Arc::new(racing), |s| s.stage_codec_canary = true);
     let (raw, gzip) = tokio::join!(
-        racing_exec.volume_of(&dir, Codec::Raw, false, false),
-        racing_exec.volume_of(&dir, Codec::Gzip1, false, false)
+        racing_exec.volume_of(&dir, Codec::Raw, false, &RunPolicy::default()),
+        racing_exec.volume_of(&dir, Codec::Gzip1, false, &RunPolicy::default())
     );
     match (raw, gzip) {
         (Ok(run), Err(error)) => {
@@ -1335,7 +1519,12 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
         std::fs::create_dir_all(dir.join(path)).unwrap();
     }
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false, false)
+        .volume_of(
+            &dir,
+            exec.settings.stage_codec,
+            false,
+            &RunPolicy::default(),
+        )
         .await
         .unwrap();
     let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
@@ -1396,7 +1585,12 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     exec.staging = staging.clone();
     std::fs::write(dir.join("input"), b"x").unwrap();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false, false)
+        .volume_of(
+            &dir,
+            exec.settings.stage_codec,
+            false,
+            &RunPolicy::default(),
+        )
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
@@ -1412,6 +1606,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
         &paths,
         &[],
         false,
+        None,
         &mut warm,
         &mut measurement,
     );
@@ -1433,7 +1628,12 @@ async fn a_copy_out_signs_its_urls_only_after_placement() {
     let staging = Arc::new(MemoryStaging::default());
     exec.staging = staging.clone();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false, false)
+        .volume_of(
+            &dir,
+            exec.settings.stage_codec,
+            false,
+            &RunPolicy::default(),
+        )
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
@@ -1826,7 +2026,12 @@ async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
     let mut cmd = step_in(&dir, &["sealed"], &[], None);
     cmd.timeout = Duration::from_secs(120);
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec, false, false)
+        .volume_of(
+            &dir,
+            exec.settings.stage_codec,
+            false,
+            &RunPolicy::default(),
+        )
         .await
         .unwrap();
     let lock = run.volume.lock().await;
