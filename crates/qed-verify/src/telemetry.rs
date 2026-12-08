@@ -3,6 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Packed payload sizes of a completed staging operation, excluding plans, indexes and
+/// retransmissions. This is not a count of network traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StageArchiveSize {
+    pub codec: crate::wire::Codec,
+    pub raw_bytes: u64,
+    pub wire_bytes: u64,
+}
+
 /// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
 /// is a measurement below a millisecond. Null means the measurement is not available or the
 /// phase was not attempted. The recorded phase intervals can be shorter than the total.
@@ -28,6 +37,11 @@ pub struct KubernetesAttemptTiming {
     pub container_wall_ms: Option<u64>,
     /// Inclusive output transfer, if attempted.
     pub stage_out_elapsed_ms: Option<u64>,
+    /// None when there was nothing to transfer or staging did not complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_in_archive: Option<StageArchiveSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_out_archive: Option<StageArchiveSize>,
     /// Main step Job status, not the verdict of the step including staging.
     pub job_exit_code: Option<i32>,
     pub job_signal: Option<i32>,

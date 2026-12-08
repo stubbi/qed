@@ -439,6 +439,17 @@ step could write. Unpacking never follows a link, refuses `..`, absolute paths a
 those, checks every file's SHA-256, and makes no FIFO, socket or device. Outputs are capped at
 `QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) and each file at the step's own limit.
 
+**Staging wire encoding (ADR 0034).** The raw archive format remains unchanged.
+`QED_STAGE_CODEC=gzip1` is an operator-only opt-in after qualification with the matching
+verifier image. The integrity-checked plan and output index name the raw archive and the wire
+archive separately; the worker requires the index's codec to match the plan. Both output
+representations must fit the packed output limit. Input transfers are bounded by the exact
+length named in the plan. A receiver verifies both byte streams before unpacking, then applies
+the unchanged archive and path checks. When completed, staging records `stage_in_archive` or
+`stage_out_archive` in that step attempt's timing evidence. They identify `codec`, `raw_bytes`
+and `wire_bytes`, excluding plan and index bytes and retransmissions. Missing fields are not
+measurements. Keep raw as the default pending actual production measurements.
+
 **What the trusted side reads.** The exit code or signal comes from the container's status in the
 API server, never from the step. The log is the pod's log, read through the API server and stored
 and shown as before. The worker hashes and parses the files it got back itself, with the bounds it
