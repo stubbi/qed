@@ -15,7 +15,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
-| `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url` |
+| `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url`. Optional `verification_id` reads one exact record. |
 | `POST /api/v1/modules/find` | The same record, looked up by what its key is made from: `environment`, `module`, `source_sha256`, `imports` and, optionally, `lean_sha256` and `environment_image` |
 | `GET /api/v1/modules/{key}/compiled` | The compiled module's bytes; `X-QED-SHA256` is their SHA-256 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files`. A build step that used a module an earlier run compiled has `reused_from` |
@@ -245,10 +245,12 @@ whatever the result. Without `lean_sha256` or `environment_image`, `find` matche
 `200` with `module: null` and an `answer` that says so. An environment QED does not have answers
 `422 unknown_environment`, so that a typo is not taken for a miss.
 
-`compiled.url` includes `verification_id` so it always names the bytes in that record, even when
-another run records the same key. `GET /api/v1/modules/{key}/compiled` without `verification_id`
-prefers the public record, else the client's own. With it, the request reads only the named
-record if it may see it, or gets `404`. The endpoint streams the file as stored, uncompressed, and checks it
+`GET /api/v1/modules/{key}` and `GET /api/v1/modules/{key}/compiled` both take optional
+`verification_id` (UUID). Without it they prefer the public record, else the client's own.
+With it they read only the named record if the request may see it, or get `404` without
+falling back to another record of the key. The metadata names that verification, attestation,
+and its exact `compiled.url`, even when another run records the same key. The compiled endpoint
+streams the file as stored, uncompressed, and checks it
 against its SHA-256 as it goes: a file that does not match ends in an error before its last
 chunk. `HEAD` answers with its size and reads nothing. The `ETag` is the SHA-256, quoted. One byte
 range resumes a download: `Range: bytes=1048576-` with `If-Range` set to the `ETag` answers `206`

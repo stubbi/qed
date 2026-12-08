@@ -201,6 +201,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
+    ("/modules/{key}", &["verification_id"]),
     ("/modules/{key}/compiled", &["verification_id"]),
     (
         "/verification-batches/{id}/items/{item}/verification",

@@ -245,8 +245,9 @@ pub fn document(origin: &str) -> Value {
             "tags": ["modules"], "operationId": "getModule", "summary": "A module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed",
             "description": "The record, its status (what the kernels did, nothing about axioms or sorry) and the date of the run behind it, the verification and attestation whose build step compiled it, and where to download the compiled file. A verification client's credential (Bearer qedv_…) also finds its own private records; any other request finds public ones. A private record another client owns answers 404, as a missing one does. A key may be sent in capitals.",
             "security": [{}, {"qedVerificationToken": []}],
-            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits")],
-            "responses": with(json!({"200": ok("The module record", module_record), "401": err("The verification client credential is not current"), "404": err("QED has no module record with this key that the request may see")}))
+            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits"),
+                           query("verification_id", "Read only the record from this verification, if the request may see it. Omit to prefer the public record, else the client's own.", json!({"type": "string", "format": "uuid"}))],
+            "responses": with(json!({"200": ok("The module record", module_record), "400": err("Invalid key or verification ID"), "401": err("The verification client credential is not current"), "404": err("QED has no matching module record that the request may see")}))
         }},
         "/api/v1/modules/{key}/compiled": {"get": {
             "tags": ["modules"], "operationId": "getModuleFile", "summary": "Download a recorded module's compiled file",
