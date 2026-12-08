@@ -5,8 +5,8 @@
 -- claimed. Shown to the client.
 -- room_waits: refusals since a run of the job last ended any other way, for the backoff.
 -- room_waited_secs: the time those refusals took, in seconds: each refused step's own wait and
--- each backoff. Never the time the job spent queued. A job ends when this reaches the worker's
--- limit.
+-- each backoff. Never the time the job spent queued. A job ends if its next backoff would
+-- exhaust the worker's wait budget.
 alter table jobs add column waiting_since timestamptz,
                  add column room_waits int not null default 0,
                  add column room_waited_secs bigint not null default 0;

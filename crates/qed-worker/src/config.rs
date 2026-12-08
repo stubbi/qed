@@ -48,8 +48,8 @@ pub struct Config {
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
     pub shutdown_grace_secs: u64,
-    /// The longest a job waits for room in the cluster before it ends with the reason
-    /// (`QED_ROOM_WAIT_SECS`, six hours by default).
+    /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
+    /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
     pub head_interval_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).

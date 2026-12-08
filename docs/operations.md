@@ -117,7 +117,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, and deletes their runs' Jobs and volumes, which takes at most 20 seconds more. Keep this 20 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
-| `QED_ROOM_WAIT_SECS` | 21600 | The longest a job waits for room in the cluster before it ends `failed` and its candidate `fault` with the reason. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
+| `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
@@ -212,7 +212,7 @@ an evidence table revokes the worker's writes.
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
-| `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (waited past `QED_ROOM_WAIT_SECS`) |
+| `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
 | `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
 | `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
@@ -258,7 +258,8 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
   after its run ended (a finalizer, a pod that does not go) holds a place until it is gone. A pod
   that no node has room for needs the QED Lean pool to grow. Waiting uses no attempt; a refused job
-  ends only after `QED_ROOM_WAIT_SECS` of refusals. `qed_verify_run_slots` at 0 holds back every
+  ends when its next backoff would exhaust `QED_ROOM_WAIT_SECS` of refused time.
+  `qed_verify_run_slots` at 0 holds back every
   verify job, and none of them ever ends for it:
   `qed_verify_run_slots_by_resource` says which resource has no room, and `qed_verify_left_behind`
   what holds it. With nothing left behind, a run needs more than a quota allows; the worker logs

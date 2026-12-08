@@ -396,8 +396,8 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
 pub enum RoomWait {
     /// Queued again, to be claimed after this many seconds.
     Queued { after_secs: i64 },
-    /// The wait had lasted its limit: the job is `failed`, and its candidate a `fault` that says
-    /// why.
+    /// The wait budget cannot fit another backoff: the job is `failed`, and its candidate a
+    /// `fault` that says why.
     Ended,
 }
 
@@ -408,8 +408,9 @@ pub enum RoomWait {
 ///
 /// A wait counts only the time refusals took: each refused step's own wait and each backoff, never
 /// the time the job spent queued. It lasts until a run of the job ends any other way or the job is
-/// put back. Once it reaches `limit_secs`, the job ends `failed` and its candidate `fault`, with
-/// the reason. Returns `None` when the lease was lost.
+/// put back. If the next backoff would reach or exceed `limit_secs`, the job ends `failed`
+/// and its candidate `fault`, without charging that backoff. A job may end up to five minutes
+/// before the limit. Returns `None` when the lease was lost.
 pub async fn wait_for_room(
     pool: &PgPool,
     id: Uuid,
@@ -421,7 +422,7 @@ pub async fn wait_for_room(
     let why: String = why.chars().take(3800).collect();
     let waiting = format!("waiting for room in QED's cluster: {why}");
     let ended = format!(
-        "QED waited {} for room in its cluster to run this: {why}",
+        "QED cannot retry within its limit of {} spent waiting for room in its cluster: {why}",
         span(limit_secs)
     );
     let row: Option<(String, i64)> = sqlx::query_as(
@@ -432,15 +433,19 @@ pub async fn wait_for_room(
                 waiting_since = coalesce(j.waiting_since, now()),
                 room_waits = j.room_waits + 1,
                 room_waited_secs = w.waited + case when w.ended then 0 else w.backoff end,
-                run_after = now() + make_interval(secs => w.backoff),
+                run_after = case when w.ended then now()
+                                 else now() + make_interval(secs => w.backoff) end,
                 finished_at = case when w.ended then now() end,
                 last_error = case when w.ended then $6 else $5 end,
                 locked_by = null, lease_expires_at = null, updated_at = now()
             from (
-                select id, room_waited_secs + $3 as waited, room_waited_secs + $3 >= $4 as ended,
-                       least(300, 30 * power(2, least(room_waits, 4)))::bigint as backoff
-                from jobs
-                where id = $1
+                select id, waited, backoff, waited >= $4 - backoff as ended
+                from (
+                    select id, room_waited_secs + $3 as waited,
+                           least(300, 30 * power(2, least(room_waits, 4)))::bigint as backoff
+                    from jobs
+                    where id = $1
+                ) budget
             ) w
             where j.id = w.id and j.locked_by = $2 and j.state = 'running'
             returning j.id, j.state, j.payload, j.run_after
@@ -1030,7 +1035,7 @@ mod tests {
 
     /// On 7 Dec 2026, 90 and later 76 pairs ended `fault` after five attempts that the quota had
     /// refused. A refusal is no attempt: however often the cluster has no room, the job is queued
-    /// again after a backoff with its attempts as they were, and only a wait past the limit ends it.
+    /// again after a backoff with its attempts as they were, unless the wait budget is exhausted.
     #[tokio::test]
     async fn a_refusal_for_room_uses_no_attempt() {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -1133,7 +1138,7 @@ mod tests {
             "the refused step's wait counts"
         );
 
-        // A wait that reaches the limit ends the job, and the candidate says why.
+        // A wait whose budget is exhausted ends the job, and the candidate says why.
         sqlx::query("update jobs set room_waited_secs = $2 - 10 where id = $1")
             .bind(id)
             .bind(limit)
@@ -1160,9 +1165,47 @@ mod tests {
         let (cand, reason) = candidate_row(&pool, c).await;
         assert_eq!(cand, "fault");
         assert!(
-            reason.starts_with("QED waited 6 hours for room in its cluster to run this: "),
+            reason.starts_with("QED cannot retry within its limit of 6 hours spent waiting for room in its cluster: "),
             "{reason}"
         );
+    }
+
+    /// A refusal must not queue another retry whose backoff would exhaust the wait budget.
+    #[tokio::test]
+    async fn a_backoff_that_would_exhaust_the_wait_budget_ends_the_job() -> anyhow::Result<()> {
+        let kinds = ["verify".to_string()];
+        let classes = ["M".to_string()];
+        for limit in [90, 89] {
+            let Some(pool) = crate::db::testdb::pool().await else {
+                return Ok(());
+            };
+            let [(candidate, id)] = verify_jobs(&pool, &["pair"]).await[..] else {
+                unreachable!()
+            };
+            let claimed = claim(&pool, "w", &kinds, &classes, 60).await?.unwrap();
+            assert_eq!(claimed.id, id);
+            assert_eq!(
+                wait_for_room(&pool, id, "w", QUOTA, 0, limit).await?,
+                Some(RoomWait::Queued { after_secs: 30 })
+            );
+            ready(&pool, id).await;
+            assert_eq!(
+                claim(&pool, "w", &kinds, &classes, 60).await?.unwrap().id,
+                id
+            );
+            // 30 seconds have counted. The next backoff is 60 seconds, so a retry would
+            // exhaust the budget exactly (90 seconds), or exceed it (89 seconds).
+            assert_eq!(
+                wait_for_room(&pool, id, "w", QUOTA, 0, limit).await?,
+                Some(RoomWait::Ended)
+            );
+            let (state, attempts, _, _) = job_row(&pool, id).await;
+            assert_eq!((state.as_str(), attempts), ("failed", 0));
+            assert_eq!(candidate_row(&pool, candidate).await.0, "fault");
+            ready(&pool, id).await;
+            assert!(claim(&pool, "w", &kinds, &classes, 60).await?.is_none());
+        }
+        Ok(())
     }
 
     /// A run that ends any other way ends the wait: a fault was an attempt, and a job put back

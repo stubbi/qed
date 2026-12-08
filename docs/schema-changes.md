@@ -8,7 +8,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 - New columns on `jobs`: `waiting_since` (when the job last went back to wait for room after a
   refusal; cleared by a claim), `room_waits` (refusals in the wait, for the backoff) and
   `room_waited_secs` (the time the refusals took: each refused step's wait and each backoff; never
-  queue time). A wait uses no attempt. The worker ends a job whose wait reaches its limit.
+  queue time). A wait uses no attempt. The worker ends a job if the next backoff would exhaust
+  its wait budget.
 - New trigger `jobs_room_wait_ends`: when a job ends (`done`, `failed`), or a run of it ends any
   other way (from `running` back to `queued` without a new refusal), its wait ends and the three
   columns are cleared.

@@ -128,7 +128,7 @@ static ROOM_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
             Opts::new(
                 "qed_room_waits_total",
                 "Runs the cluster had no room for, by what happened to their job: queued again \
-                 without using an attempt, or ended after waiting too long",
+                 without using an attempt, or ended when the next backoff would exhaust the wait budget",
             ),
             &["outcome"],
         )
