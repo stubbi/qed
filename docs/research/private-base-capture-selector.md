@@ -10,7 +10,9 @@ value must be one bounded strict JSON object with these six fields:
   attestation SHA-256.
 - `environment`: exactly `v4.33.1-core`.
 - `verify_image`: an exact immutable
-  `ghcr.io/stubbi/qed-verify@sha256:<64 lowercase hex>` reference.
+  `ghcr.io/stubbi/qed-verify@sha256:<64 lowercase hex>` reference,
+  optionally carrying QED's canonical `:main-<14-digit UTC>-<7 lowercase hex>`
+  release tag before the digest. The full reference must match exactly.
 - `pair_input_sha256`: the exact existing pair replay-input SHA-256.
 
 There is no user-supplied selector, owner ID, credential, wildcard

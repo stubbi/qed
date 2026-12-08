@@ -690,3 +690,74 @@ fn trial_allowlist_refuses_duplicate_overlap_and_different_base_pins() {
         );
     }
 }
+
+#[test]
+fn immutable_main_release_tag_preserves_exact_full_reference() {
+    let mut raw = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let digest = "a".repeat(64);
+    let tagged = format!("ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa@sha256:{digest}");
+    let untagged = format!("ghcr.io/stubbi/qed-verify@sha256:{digest}");
+    raw["verify_image"] = json!(tagged);
+    let capture = BaseCaptureConfig::parse(&raw.to_string())
+        .expect("canonical immutable GitOps release reference");
+    let fp = raw["pair_input_sha256"].as_str().unwrap();
+    assert!(capture.matches("kube", "v4.33.1-core", &tagged, Some(&tagged), fp));
+    assert!(!capture.matches("kube", "v4.33.1-core", &untagged, Some(&tagged), fp));
+    assert!(!capture.matches("kube", "v4.33.1-core", &tagged, Some(&untagged), fp));
+    for invalid in [
+        "ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa".to_string(),
+        format!("ghcr.io/stubbi/qed-verify:latest@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-verify:main-20261208140100-84663AA@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-verify:main-2026120814010-84663aa@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-verify:main-20269999140100-84663aa@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-verify:main-20261208140100-84663aaa@sha256:{digest}"),
+        format!("ghcr.io/other/qed-verify:main-20261208140100-84663aa@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-worker:main-20261208140100-84663aa@sha256:{digest}"),
+        format!("ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa-extra@sha256:{digest}"),
+        format!(
+            "ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa@sha256:{}",
+            "A".repeat(64)
+        ),
+    ] {
+        raw["verify_image"] = json!(invalid);
+        assert!(
+            BaseCaptureConfig::parse(&raw.to_string()).is_err(),
+            "{invalid}"
+        );
+    }
+    raw["verify_image"] = json!(untagged);
+    assert!(BaseCaptureConfig::parse(&raw.to_string()).is_ok());
+}
+
+#[test]
+fn tagged_release_trials_require_identical_full_image_pin() {
+    let mut eligibility = config_value(Uuid::new_v4(), Uuid::new_v4(), &"c".repeat(64));
+    let digest = "a".repeat(64);
+    let image = format!("ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa@sha256:{digest}");
+    eligibility["verify_image"] = json!(image);
+    let a = trial_value(eligibility.clone());
+    let mut b = a.clone();
+    b["mode"] = json!("incremental");
+    b["eligibility"]["pair_input_sha256"] = json!("1".repeat(64));
+    let allowed =
+        DependencyTrialAllowlist::parse(&json!([a.clone(), b.clone()]).to_string()).unwrap();
+    assert_eq!(
+        allowed
+            .matching(
+                "kube",
+                "v4.33.1-core",
+                &image,
+                Some(&image),
+                &"1".repeat(64)
+            )
+            .unwrap()
+            .mode(),
+        TrialMode::Incremental
+    );
+    b["eligibility"]["verify_image"] = json!(format!(
+        "ghcr.io/stubbi/qed-verify:main-20261208140101-84663aa@sha256:{digest}"
+    ));
+    assert!(DependencyTrialAllowlist::parse(&json!([a.clone(), b.clone()]).to_string()).is_err());
+    b["eligibility"]["verify_image"] = json!(format!("ghcr.io/stubbi/qed-verify@sha256:{digest}"));
+    assert!(DependencyTrialAllowlist::parse(&json!([a, b]).to_string()).is_err());
+}

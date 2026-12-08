@@ -16,7 +16,7 @@ use crate::module::is_sha256;
 use crate::run::RunResult;
 
 const ENVIRONMENT: &str = "v4.33.1-core";
-const IMAGE_PREFIX: &str = "ghcr.io/stubbi/qed-verify@sha256:";
+const IMAGE_REPOSITORY: &str = "ghcr.io/stubbi/qed-verify";
 const MAX_CONFIG_BYTES: usize = 2048;
 const MAX_TRIAL_CONFIG_BYTES: usize = 4096;
 
@@ -65,10 +65,7 @@ impl BaseCaptureConfig {
     fn from_wire(parsed: WireConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
             parsed.environment == ENVIRONMENT
-                && parsed
-                    .verify_image
-                    .strip_prefix(IMAGE_PREFIX)
-                    .is_some_and(is_sha256)
+                && immutable_verify_image(&parsed.verify_image)
                 && is_sha256(&parsed.pair_input_sha256)
                 && is_sha256(&parsed.owner_anchor_attestation),
             "QED_DEPENDENCY_BASE_CAPTURE needs exact core environment, image and SHA-256 pins"
@@ -104,6 +101,36 @@ impl BaseCaptureConfig {
             && descriptor_image == Some(self.verify_image.as_str())
             && pair_input_sha256 == self.pair_input_sha256
     }
+}
+
+/// QED's GitOps references may carry the canonical release tag as well as the digest.
+/// Neither form is normalized: matching still compares the complete exact reference.
+fn immutable_verify_image(image: &str) -> bool {
+    let Some((name, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    if !is_sha256(digest) {
+        return false;
+    }
+    if name == IMAGE_REPOSITORY {
+        return true;
+    }
+    let Some(tag) = name
+        .strip_prefix(IMAGE_REPOSITORY)
+        .and_then(|suffix| suffix.strip_prefix(":main-"))
+    else {
+        return false;
+    };
+    let Some((utc, commit)) = tag.split_once('-') else {
+        return false;
+    };
+    utc.len() == 14
+        && utc.bytes().all(|b| b.is_ascii_digit())
+        && chrono::NaiveDateTime::parse_from_str(utc, "%Y%m%d%H%M%S").is_ok()
+        && commit.len() == 7
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn canonical_uuid(text: &str) -> Option<Uuid> {
