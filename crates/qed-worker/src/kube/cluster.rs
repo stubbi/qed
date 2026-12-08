@@ -234,7 +234,7 @@ impl KubeCluster {
             (pod_watch_wake
                 && sent.metadata.name.as_deref() == Some(name)
                 && created.metadata.name.as_deref() == Some(name))
-            .then(|| created.metadata.uid.as_deref())
+            .then_some(created.metadata.uid.as_deref())
             .flatten()
             .filter(|uid| !uid.is_empty())
         });
