@@ -197,10 +197,10 @@ and the MCP tool is `find_statement`.
 
 A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
 counted kernel of that run replayed it, QED records the compiled module under a key (ADR 0023).
-A later run that would compile the same module in the same environment, from the same source and
-against the same earlier modules, uses the record instead. It still exports the module and replays
-it in its own kernels, and the statement it lists comes from its own export. The run's build step
-names the earlier attestation in `reused_from`, and the run page says "Reused from attestation".
+A later run with the same inputs may reuse the record. Its own export and kernel replay steps use
+the reused module if they run. Read the result of each step to see what it checked. A listed
+statement comes from that run's own export. The build step names the earlier attestation in
+`reused_from`, and the run page says "Reused from attestation".
 
 The key is the SHA-256 of the RFC 8785 canonical JSON of `schema` (`qed.module-key/v1`),
 `environment`, `environment_image` (the library image in the run's `environment.json`, under

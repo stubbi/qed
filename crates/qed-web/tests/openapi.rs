@@ -83,6 +83,12 @@ fn reuse_descriptions_do_not_claim_that_later_checks_ran() {
             "{description}"
         );
     }
+    for docs in [
+        include_str!("../../../docs/api.md"),
+        include_str!("../../../skill/qed/SKILL.md"),
+    ] {
+        assert!(docs.contains("if they run"));
+    }
 }
 
 #[tokio::test]

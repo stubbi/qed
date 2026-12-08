@@ -78,8 +78,9 @@ by a key over its environment, its source and the modules compiled before it.
   `verification.result` is the run's own result: the kernels accepted the module whatever it was.
 - A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
   own private modules.
-- A run that reused a module says so: its build step has `reused_from` with the earlier
-  attestation, and its later steps exported and replayed the module again.
+- A run that reused a module names the earlier attestation in its build step's `reused_from`.
+  Its own export and replay steps use the reused module if they run. Read each step's result
+  before saying it checked the module.
 
 ## Verify and publish a draft
 

@@ -66,7 +66,7 @@ pub fn is_sha256(s: &str) -> bool {
 }
 
 impl KeyInputs {
-    /// The key: the SHA-256 of the RFC 8785 canonical JSON of the schema and the five inputs.
+    /// The key: the SHA-256 of the RFC 8785 canonical JSON of the schema and the six inputs.
     pub fn key(&self) -> String {
         let v = json!({
             "schema": KEY_SCHEMA,
