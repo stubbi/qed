@@ -229,6 +229,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         stage_codec_canary: false,
         comparator_derive_canary: None,
         warm_placement_canary: false,
+        first_placement_spread: Default::default(),
         pair_readers_prestage_canary: false,
         fast_terminal_poll_canary: false,
         early_reader_seed_canary: false,
