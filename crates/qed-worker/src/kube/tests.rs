@@ -599,6 +599,9 @@ struct HoldingCluster {
     jobs: Mutex<Vec<Held>>,
     placement_fixture: Option<Vec<k8s_openapi::api::core::v1::Pod>>,
     placement_calls: std::sync::atomic::AtomicUsize,
+    /// Optional fixture: keep each step alive until the executor actually reads its node.
+    await_readback: bool,
+    readback: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl HoldingCluster {
@@ -613,6 +616,8 @@ impl HoldingCluster {
             jobs: Mutex::default(),
             placement_fixture: None,
             placement_calls: std::sync::atomic::AtomicUsize::new(0),
+            await_readback: false,
+            readback: Mutex::default(),
         }
     }
 
@@ -662,6 +667,14 @@ impl Cluster for HoldingCluster {
         let start = std::time::Instant::now();
         self.made.lock().unwrap().insert(name.clone(), start);
         let step = name.ends_with("-step");
+        if self.await_readback && step {
+            let read = Arc::new(tokio::sync::Notify::new());
+            self.readback
+                .lock()
+                .unwrap()
+                .insert(name.clone(), read.clone());
+            tokio::time::timeout(Duration::from_secs(10), read.notified()).await?;
+        }
         tokio::time::sleep(if step { self.step } else { self.collect }).await;
         self.jobs.lock().unwrap().push(Held {
             name,
@@ -721,9 +734,15 @@ impl Cluster for HoldingCluster {
     }
     async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
         let made = self.made.lock().unwrap().get(job).copied();
-        Ok(made
+        let node = made
             .filter(|t| t.elapsed() >= Duration::from_millis(100))
-            .map(|_| "node-a".to_string()))
+            .map(|_| "node-a".to_string());
+        if node.is_some()
+            && let Some(read) = self.readback.lock().unwrap().remove(job)
+        {
+            read.notify_one();
+        }
+        Ok(node)
     }
 }
 
@@ -1679,6 +1698,84 @@ async fn oom_evidence_reports_the_actual_pod_limit() {
     let limit = |job: &Held| spec::bytes(job.memory().as_str().unwrap()).unwrap();
     assert_eq!(o.ran_out_of_memory_at, Some(limit(&asked[0])));
     assert_eq!(o.out_of_memory, Some(limit(&asked[1])));
+}
+
+#[tokio::test]
+async fn assignment_overlap_counts_distinct_runs_and_gaps_on_actual_readback() {
+    let mut cluster = HoldingCluster::new(Duration::ZERO, Duration::ZERO);
+    cluster.await_readback = true;
+    let cluster = Arc::new(cluster);
+    let (_root, exec, a) = holding(cluster.clone(), many);
+    let b = a.with_file_name("qed-run-1f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(&b).unwrap();
+    // Both runs' steps use a missing input, so there is no collector. Both Jobs wait until
+    // the existing placement polling observes node-a. The runs stay tracked between steps.
+    let ((first, _), (second, _)) = tokio::join!(
+        run(&exec, step_in(&a, &["missing"], &[], None)),
+        run(&exec, step_in(&b, &["missing"], &[], None))
+    );
+    let overlap = |o: Outcome| {
+        o.kubernetes_timing.unwrap().attempts[0]
+            .assignment_overlap
+            .unwrap()
+    };
+    assert!(first.ok() && second.ok());
+    let first = overlap(first);
+    let second = overlap(second);
+    for observation in [first, second] {
+        assert_eq!(observation.early.unwrap().tracked_other_runs, 1);
+        assert_eq!(observation.terminal.unwrap().tracked_other_runs, 1);
+    }
+    assert!(
+        [first, second]
+            .iter()
+            .any(|o| o.terminal.unwrap().other_runs_on_node == Some(1))
+    );
+
+    let (later, _) = run(&exec, step_in(&a, &["missing"], &[], None)).await;
+    assert_eq!(overlap(later).early.unwrap().other_runs_on_node, Some(1));
+    exec.finish(&b).await;
+    let (later, _) = run(&exec, step_in(&a, &["missing"], &[], None)).await;
+    let sample = overlap(later).terminal.unwrap();
+    assert_eq!(sample.tracked_other_runs, 0);
+    assert_eq!(sample.other_runs_on_node, Some(0));
+    assert_eq!(
+        cluster
+            .placement_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn assignment_overlap_retains_late_collector_readback_and_unknown_step() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/data"), b"ordinary input").unwrap();
+    let cluster = Arc::new(PlacingCluster {
+        jobs: Mutex::new(vec![]),
+        nodes: Mutex::new(vec![Some("node-a"), None]),
+    });
+    let mut settings = spec::test_settings(&work);
+    settings.run_steps = 1;
+    let exec = KubeExecutor::with(cluster, Arc::new(MemoryStaging::default()), settings).unwrap();
+    let (out, _) = run(&exec, step_in(&dir, &["in"], &[], None)).await;
+    assert!(out.ok());
+    let timing = out.kubernetes_timing.unwrap();
+    let attempt = &timing.attempts[0];
+    let collector = attempt.staging[0].collector.as_ref().unwrap();
+    let observation = collector.assignment_overlap.unwrap();
+    assert_eq!(observation.early, None);
+    assert_eq!(observation.terminal.unwrap().other_runs_on_node, Some(0));
+    let observation = attempt.assignment_overlap.unwrap();
+    assert_eq!(observation.early, None);
+    assert_eq!(
+        observation.terminal.unwrap().other_runs_on_node_lower_bound,
+        None
+    );
+    assert_eq!(observation.terminal.unwrap().other_runs_on_node, None);
 }
 
 /// The first collection, rather than the step that follows, owns this observation.

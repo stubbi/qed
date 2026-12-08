@@ -72,6 +72,31 @@ pub struct WarmPlacementTiming {
     pub other_active_runs_on_selected: Option<u64>,
 }
 
+/// A worker-local assignment readback. The other runs are those tracked by this worker until
+/// its cleanup operation ends or is cancelled. This is neither a namespace census nor proof of drain.
+/// Only counts are serialized. An unknown selected node leaves both overlap counts null.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AssignmentOverlapSample {
+    /// Time from the Job operation's start to this observation, measured by the worker.
+    pub elapsed_ms: u64,
+    pub tracked_other_runs: u64,
+    /// Includes runs with a pending, absent or conflicting assignment.
+    pub other_runs_with_unknown_assignment: u64,
+    /// Distinct other tracked runs with a matching live readback, or last known between Jobs.
+    /// Zero here only means none observed; it does not establish absence of overlap.
+    pub other_runs_on_node_lower_bound: Option<u64>,
+    /// Same count when all other tracked assignments are known, else null.
+    pub other_runs_on_node: Option<u64>,
+}
+
+/// Separate readbacks, not an interval of measured co-execution. A quick or single-step Job
+/// may only have terminal readback. Never infer a node from requested affinity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AssignmentOverlapTiming {
+    pub early: Option<AssignmentOverlapSample>,
+    pub terminal: Option<AssignmentOverlapSample>,
+}
+
 /// The order in which one step can prepare and transfer files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +119,8 @@ pub struct KubernetesCollectorTiming {
     pub api_wait_elapsed_ms: Option<u64>,
     pub container_wall_ms: Option<u64>,
     pub pod_timing: Option<KubernetesPodTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_overlap: Option<AssignmentOverlapTiming>,
     pub job_exit_code: Option<i32>,
     pub job_signal: Option<i32>,
     pub job_timed_out: Option<bool>,
@@ -145,6 +172,8 @@ pub struct KubernetesAttemptTiming {
     pub pod_timing: Option<KubernetesPodTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_warm_placement: Option<WarmPlacementTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_overlap: Option<AssignmentOverlapTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_memory_canary: Option<ReplayMemoryCanaryTiming>,
     /// Recomputed full retry budget before the main Job would be submitted.
@@ -262,6 +291,39 @@ impl std::error::Error for KubernetesTimingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_observation_roundtrips_only_counts_and_unknowns() {
+        let old = serde_json::to_value(KubernetesAttemptTiming::default()).unwrap();
+        assert!(old.get("assignment_overlap").is_none());
+        let mut attempt: KubernetesAttemptTiming = serde_json::from_value(old).unwrap();
+        attempt.assignment_overlap = Some(AssignmentOverlapTiming {
+            early: None,
+            terminal: Some(AssignmentOverlapSample {
+                elapsed_ms: 15,
+                tracked_other_runs: 2,
+                other_runs_with_unknown_assignment: 1,
+                other_runs_on_node_lower_bound: Some(1),
+                other_runs_on_node: None,
+            }),
+        });
+        let json = serde_json::to_value(&attempt).unwrap();
+        assert_eq!(
+            json["assignment_overlap"],
+            serde_json::json!({
+                "early": null, "terminal": {
+                    "elapsed_ms": 15, "tracked_other_runs": 2,
+                    "other_runs_with_unknown_assignment": 1,
+                    "other_runs_on_node_lower_bound": 1,
+                    "other_runs_on_node": null
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<KubernetesAttemptTiming>(json).unwrap(),
+            attempt
+        );
+    }
 
     #[test]
     fn staging_evidence_is_ordered_optional_and_preserves_no_outcome() {

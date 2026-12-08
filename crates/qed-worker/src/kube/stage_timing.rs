@@ -3,7 +3,9 @@
 use std::time::Instant;
 
 use qed_verify::local::Outcome;
-use qed_verify::telemetry::{KubernetesCollectorTiming, KubernetesStageTiming, StagingPhase};
+use qed_verify::telemetry::{
+    AssignmentOverlapTiming, KubernetesCollectorTiming, KubernetesStageTiming, StagingPhase,
+};
 
 use super::elapsed_ms;
 
@@ -39,10 +41,16 @@ impl StageMeasurement {
         self.evidence.placement_wait_ms = Some(elapsed_ms(started));
     }
 
-    pub(super) fn collected(&mut self, started: Instant, outcome: Option<&Outcome>) {
+    pub(super) fn collected(
+        &mut self,
+        started: Instant,
+        outcome: Option<&Outcome>,
+        assignment_overlap: Option<AssignmentOverlapTiming>,
+    ) {
         let mut collector = KubernetesCollectorTiming {
             start_offset_ms: started.saturating_duration_since(self.started).as_millis() as u64,
             job_elapsed_ms: elapsed_ms(started),
+            assignment_overlap,
             ..Default::default()
         };
         if let Some(outcome) = outcome {
@@ -67,7 +75,7 @@ impl StageMeasurement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qed_verify::telemetry::KubernetesPodTiming;
+    use qed_verify::telemetry::{AssignmentOverlapSample, KubernetesPodTiming};
     use std::time::Duration;
 
     #[test]
@@ -88,7 +96,7 @@ mod tests {
         stage.copy_wait(Instant::now() - Duration::from_millis(4));
         stage.copy_wait(Instant::now() - Duration::from_millis(6));
         stage.placement_wait(Instant::now());
-        stage.collected(Instant::now(), Some(&outcome));
+        stage.collected(Instant::now(), Some(&outcome), None);
         let evidence = stage.finish();
         assert!(evidence.copy_wait_ms.unwrap() >= 10);
         assert!(evidence.placement_wait_ms.is_some());
@@ -107,13 +115,22 @@ mod tests {
     #[test]
     fn a_typed_error_has_a_job_interval_without_invented_status() {
         let mut stage = StageMeasurement::new(StagingPhase::Out);
-        stage.collected(Instant::now(), None);
+        let assignment = AssignmentOverlapTiming {
+            early: None,
+            terminal: Some(AssignmentOverlapSample {
+                tracked_other_runs: 1,
+                other_runs_with_unknown_assignment: 1,
+                ..Default::default()
+            }),
+        };
+        stage.collected(Instant::now(), None, Some(assignment));
         let evidence = stage.finish();
         assert_eq!(evidence.phase, StagingPhase::Out);
         let collector = evidence.collector.unwrap();
         assert_eq!(collector.api_wait_elapsed_ms, None);
         assert_eq!(collector.container_wall_ms, None);
         assert_eq!(collector.pod_timing, None);
+        assert_eq!(collector.assignment_overlap, Some(assignment));
         assert_eq!(collector.job_exit_code, None);
         assert_eq!(collector.job_timed_out, None);
         assert_eq!(collector.job_out_of_memory, None);
