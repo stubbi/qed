@@ -963,7 +963,7 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
     assert!(staging.0.lock().unwrap().is_empty());
     std::fs::write(dir.join("build/solution/out.olean"), b"compiled").unwrap();
     drop(writing);
-    assert!(prep.await.unwrap().is_ok());
+    assert_eq!(prep.await.unwrap().unwrap(), None);
     assert!(
         staging.0.lock().unwrap().is_empty(),
         "no extra data copied on fallback"

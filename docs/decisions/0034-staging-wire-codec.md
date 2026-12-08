@@ -67,7 +67,7 @@ or a speedup on the GitHub comparison. No production qualification has run.
 ## Coordinated release
 
 The staging codec, pair preparation and advisory comparator memory hint (ADR 0024)
-share the release with qualified shared replay (ADR 0026). Pair preparation uses
+share the release with the gated shared replay implementation (ADR 0026). Pair preparation uses
 the same archive writer and verified receiver as other input copies. The fresh
 output-directory checks and individual step mounts still apply. The preparation's
 completed archive sizes do not disappear when a step needs no subsequent copy.
