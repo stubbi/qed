@@ -5,6 +5,7 @@
 //! and the pinned environment image referenced by the step,
 //! the pinned verifier image, and a `qed.so/step` label.
 
+use anyhow::Context as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -369,6 +370,7 @@ pub fn run_dir(work_root: &Path, cmd: &Command) -> Option<PathBuf> {
 /// The step's mounts of the run's volume, parents first; a path both read and written is written.
 /// Paths outside the run's directory are the image's own (toolchains, environments).
 pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
+    crate::private_dependencies::validate_mounts(dir, cmd)?;
     let mut out: Vec<Mount> = Vec::new();
     for (p, writable) in cmd
         .rw
@@ -519,7 +521,31 @@ pub fn step_job(
     if let Some(all) = pod["volumes"].as_array_mut() {
         all.extend(volumes);
     }
-    job(s, name, run, step_label(cmd), cmd.timeout, pod)
+    let mut job = job(s, name, run, step_label(cmd), cmd.timeout, pod)?;
+    if cmd.strict_dependency_readback {
+        anyhow::ensure!(
+            !cmd.network
+                && s.namespace == "qed-verify"
+                && s.runtime_class == "gvisor-qed"
+                && s.priority_class.as_deref() == Some("qed-verify")
+                && qed_verify::telemetry::StrictDependencyReadback::pinned_digest(&s.image)
+                    .is_some(),
+            "strict dependency readback requires the pinned offline QED sandbox"
+        );
+        let label = super::strict_dependency::LABEL;
+        job.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(label.into(), "required".into());
+        job.spec
+            .as_mut()
+            .and_then(|s| s.template.metadata.as_mut())
+            .context("strict Job template missing")?
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(label.into(), "required".into());
+    }
+    Ok(job)
 }
 
 /// The step's own directory on the volume.
@@ -724,6 +750,34 @@ mod tests {
             stage: Stage::Build,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn strict_dependency_main_jobs_are_explicitly_selected_and_offline() {
+        let mut s = settings();
+        s.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64));
+        let dir = s.work_root.join("qed-run-1");
+        let mut cmd = build_cmd(&dir);
+        let ordinary = step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap();
+        let ordinary = serde_json::to_value(ordinary).unwrap();
+        assert!(
+            ordinary["metadata"]["labels"]
+                .get("qed.so/strict-dependency-readback")
+                .is_none()
+        );
+        cmd.strict_dependency_readback = true;
+        let selected = step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap();
+        let selected = serde_json::to_value(selected).unwrap();
+        assert_eq!(
+            selected["metadata"]["labels"]["qed.so/strict-dependency-readback"],
+            "required"
+        );
+        assert_eq!(
+            selected["spec"]["template"]["metadata"]["labels"]["qed.so/strict-dependency-readback"],
+            "required"
+        );
+        cmd.network = true;
+        assert!(step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).is_err());
     }
 
     #[test]

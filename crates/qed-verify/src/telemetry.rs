@@ -12,10 +12,92 @@ pub struct StageArchiveSize {
     pub wire_bytes: u64,
 }
 
+/// Evidence only from an exact terminal owned main-step Pod and admitted Job readback.
+/// Raw names, UIDs and container spec values are represented by digests.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictDependencyReadback {
+    pub schema: String,
+    pub submitted_job_spec_sha256: String,
+    pub admitted_job_spec_sha256: String,
+    pub final_job_spec_sha256: String,
+    pub pod_spec_sha256: String,
+    pub pod_labels_sha256: String,
+    pub job_uid_sha256: String,
+    pub pod_uid_sha256: String,
+    pub terminal_status_sha256: String,
+    pub image: String,
+    pub image_id: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl StrictDependencyReadback {
+    pub const SCHEMA: &'static str = "qed.strict-dependency-job-readback/v1";
+
+    /// Exact QED repository, optionally with its canonical release tag, and an immutable digest.
+    pub fn pinned_digest(image: &str) -> Option<&str> {
+        let (repository, digest) = image.rsplit_once("@sha256:")?;
+        if !qed_core::module::is_sha256(digest) {
+            return None;
+        }
+        const REPO: &str = "ghcr.io/stubbi/qed-verify";
+        if repository != REPO {
+            let tag = repository.strip_prefix(REPO)?.strip_prefix(":main-")?;
+            let (stamp, revision) = tag.split_once('-')?;
+            if stamp.len() != 14
+                || !stamp.bytes().all(|byte| byte.is_ascii_digit())
+                || revision.len() != 7
+                || !revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                return None;
+            }
+        }
+        Some(digest)
+    }
+
+    /// The runtime image identity must identify the same immutable digest. It may omit the
+    /// release tag. Do not infer a platform-manifest or config-digest equivalence.
+    pub fn image_matches(image: &str, image_id: &str) -> bool {
+        let Some(pin) = Self::pinned_digest(image) else {
+            return false;
+        };
+        let reference = image_id
+            .strip_prefix("docker-pullable://")
+            .unwrap_or(image_id);
+        Self::pinned_digest(reference) == Some(pin)
+            || image_id.strip_prefix("sha256:") == Some(pin)
+            || image_id.strip_prefix("containerd://sha256:") == Some(pin)
+    }
+
+    pub fn matches(&self, image: &str, exit_code: Option<i32>, signal: Option<i32>) -> bool {
+        self.schema == Self::SCHEMA
+            && self.image == image
+            && Self::image_matches(image, &self.image_id)
+            && self.exit_code == exit_code
+            && self.signal == signal
+            && self.job_uid_sha256 != self.pod_uid_sha256
+            && [
+                &self.submitted_job_spec_sha256,
+                &self.admitted_job_spec_sha256,
+                &self.final_job_spec_sha256,
+                &self.pod_spec_sha256,
+                &self.pod_labels_sha256,
+                &self.job_uid_sha256,
+                &self.pod_uid_sha256,
+                &self.terminal_status_sha256,
+            ]
+            .iter()
+            .all(|s| qed_core::module::is_sha256(s))
+    }
+}
+
 /// Additional intervals from the already-read Job and Pod status and the worker's API wait.
 /// Status intervals may span different clocks. Report only ordered, non-sentinel endpoints;
 /// these are observations, not a measurement of image pull or volume setup in isolation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KubernetesPodTiming {
     pub job_created_to_pod_created_ms: Option<u64>,
     pub pod_created_to_scheduled_ms: Option<u64>,
@@ -28,6 +110,9 @@ pub struct KubernetesPodTiming {
     pub log_follow_elapsed_ms: Option<u64>,
     /// From the end of log follow to observing terminal Pod status or reaching the deadline.
     pub terminal_status_poll_elapsed_ms: Option<u64>,
+    /// Present only for a selected exact dependency Job's validated terminal readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_dependency_readback: Option<StrictDependencyReadback>,
 }
 
 /// Why a reduced-memory counted replay must be retried at the full limit. Only the API's

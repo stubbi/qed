@@ -569,7 +569,8 @@ class Publishing(unittest.TestCase):
         for module in modules:
             self.assertEqual(len(re.findall(rf"^\s*(pub )?mod {module}\b", lib, re.M)), 1, module)
         core = tomllib.loads((ROOT / "crates/qed-core/Cargo.toml").read_text())
-        self.assertEqual(core["features"]["db"], ["dep:sqlx"])
+        self.assertEqual(core["features"]["db"], ["dep:sqlx", "dep:libc"])
+        self.assertTrue(core["dependencies"]["libc"]["optional"])
         self.assertIn("db", core["features"]["default"])
         self.assertTrue(core["dependencies"]["sqlx"]["optional"])
         for feature, enables in core["features"].items():

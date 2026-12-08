@@ -101,6 +101,7 @@ const PATIENCE: Patience = Patience {
 };
 
 pub struct KubeCluster {
+    client: kube::Client,
     jobs: Api<Job>,
     pods: Api<Pod>,
     claims: Api<PersistentVolumeClaim>,
@@ -112,6 +113,7 @@ pub struct KubeCluster {
 impl KubeCluster {
     pub fn new(client: kube::Client, namespace: &str) -> KubeCluster {
         KubeCluster {
+            client: client.clone(),
             jobs: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
@@ -222,12 +224,51 @@ impl KubeCluster {
                 &mut observed,
                 fast_terminal_poll,
                 spread.as_ref(),
+                None,
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
         Ok(outcome)
     }
 
+    async fn wait_strict(
+        &self,
+        sent: &Job,
+        created: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let mut strict = super::strict_dependency::Readback::new(sent, created)?;
+        let name = sent
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("strict Job name missing"))?;
+        let mut observed = super::timing::Observed::default();
+        observed.job(created);
+        let spread = super::first_spread::Readback::new(sent, created);
+        let mut outcome = self
+            .wait_observed(
+                name,
+                wait,
+                log,
+                &mut observed,
+                fast_terminal_poll,
+                spread.as_ref(),
+                Some(&mut strict),
+            )
+            .await?;
+        let mut timing = observed.finish();
+        timing.strict_dependency_readback = strict.terminal;
+        outcome.kubernetes_pod_timing = Some(timing);
+        Ok(Ran {
+            outcome,
+            node: strict.node,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn wait_observed(
         &self,
         name: &str,
@@ -236,6 +277,7 @@ impl KubeCluster {
         observed: &mut super::timing::Observed,
         fast_terminal_poll: bool,
         spread: Option<&super::first_spread::Readback>,
+        mut strict: Option<&mut super::strict_dependency::Readback>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -258,11 +300,25 @@ impl KubeCluster {
             }
             // Read the Job first so a failure cannot take precedence over a stale Pod listing.
             // The newer Pod status can still supply the process exit and retained log.
-            let job_failure = self.jobs.get(name).await.ok().and_then(|job| {
+            let (job_failure, pod) = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
                 observed.job(&job);
-                Self::job_failed(&job)
-            });
-            match self.the_pod(name).await? {
+                (Self::job_failed(&job), pod)
+            } else {
+                let failed = self.jobs.get(name).await.ok().and_then(|job| {
+                    observed.job(&job);
+                    Self::job_failed(&job)
+                });
+                (failed, self.the_pod(name).await?)
+            };
+            match pod {
                 None => {
                     if started.elapsed() > self.patience.create
                         && let Some(why) = self.create_failure(name).await
@@ -356,6 +412,8 @@ impl KubeCluster {
         let log_started = Instant::now();
         let lp = LogParams {
             follow: true,
+            // A selected main-step result can be read only from the exact named container.
+            container: strict.as_ref().map(|_| "step".into()),
             ..Default::default()
         };
         // The API starts at the latest retained log file. Even a clean EOF cannot certify stdout
@@ -373,7 +431,20 @@ impl KubeCluster {
         let status_poll_started = Instant::now();
         let mut rapid_sleeps = 0;
         loop {
-            let p = self.pods.get(&pod_name).await?;
+            let p = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
+                observed.job(&job);
+                pod.ok_or_else(|| anyhow::anyhow!("strict dependency terminal Pod absent"))?
+            } else {
+                self.pods.get(&pod_name).await?
+            };
             observed.pod(&p);
             let phase = p
                 .status
@@ -383,11 +454,11 @@ impl KubeCluster {
             if phase == "Succeeded" || phase == "Failed" {
                 observed.terminal_status_poll_elapsed_ms =
                     Some(status_poll_started.elapsed().as_millis() as u64);
-                return Ok(outcome_of(
-                    &p,
-                    started.elapsed().as_millis() as u64,
-                    log_eof,
-                ));
+                let outcome = outcome_of(&p, started.elapsed().as_millis() as u64, log_eof);
+                if let Some(strict) = strict.as_deref_mut() {
+                    strict.finish(&p, &outcome)?;
+                }
+                return Ok(outcome);
             }
             if Instant::now() > deadline {
                 observed.terminal_status_poll_elapsed_ms =
@@ -801,6 +872,32 @@ impl Cluster for KubeCluster {
             .create(&PostParams::default(), job)
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
+        if super::strict_dependency::selected(job) {
+            let result = self
+                .wait_strict(job, &created, wait, log, fast_terminal_poll)
+                .await;
+            // Do not delete a replacement Job by name after an ambiguous readback. An exact
+            // UID precondition is available from the server receipt; otherwise TTL/reaper own it.
+            if created.metadata.name.as_ref() == Some(&name)
+                && created.metadata.namespace == job.metadata.namespace
+                && let Some(uid) = created.metadata.uid.as_ref().filter(|uid| !uid.is_empty())
+            {
+                let dp = DeleteParams {
+                    propagation_policy: Some(PropagationPolicy::Background),
+                    preconditions: Some(kube::api::Preconditions {
+                        uid: Some(uid.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if let Err(e) = self.jobs.delete(&name, &dp).await
+                    && !gone(&e)
+                {
+                    tracing::warn!("could not delete an exact strict dependency Job");
+                }
+            }
+            return result;
+        }
         let out = self
             .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
             .await;

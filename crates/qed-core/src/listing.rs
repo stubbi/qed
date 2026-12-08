@@ -48,9 +48,10 @@ pub struct CountedKernel {
 }
 
 /// The counting kernels that accepted a passing run, read from its steps. None, when the run took
-/// a library's compiled modules as given ([`took_library_as_given`]).
+/// a library's compiled modules as given ([`took_library_as_given`]), or is a marked private
+/// research dependency trial that has not been qualified for public listing.
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
-    if took_library_as_given(a) {
+    if a.research_dependency.is_some() || took_library_as_given(a) {
         return Vec::new();
     }
     a.steps

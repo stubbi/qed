@@ -11,6 +11,7 @@ pub mod db;
 pub mod listing;
 pub mod log;
 pub mod module;
+pub mod package;
 pub mod project;
 pub mod rekor;
 pub mod run;

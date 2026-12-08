@@ -6,6 +6,8 @@
 
 pub mod accounts;
 pub mod backup;
+pub mod dependency_base_capture;
+pub mod dependency_evidence;
 pub mod discussions;
 pub mod follows;
 pub mod jobs;
@@ -15,6 +17,7 @@ pub mod lookup;
 pub mod modules;
 pub mod native;
 pub mod native_graph;
+pub mod private_dependencies;
 pub mod record;
 pub mod registry;
 #[cfg(test)]

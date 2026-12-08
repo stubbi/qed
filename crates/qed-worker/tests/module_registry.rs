@@ -91,6 +91,7 @@ fn pair(source: &str, compiled: &str) -> Attestation {
     ];
     Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
         subject: Subject::Pair(PairSubject {
             source: "s".into(),
             external_id: source.into(),

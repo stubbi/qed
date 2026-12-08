@@ -19,3 +19,8 @@ pub mod spec;
 pub mod telemetry;
 pub mod transfer;
 pub mod wire;
+
+pub mod dependency_coverage;
+pub mod import_observation;
+
+pub mod import_coverage;
