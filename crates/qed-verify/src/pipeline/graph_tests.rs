@@ -112,6 +112,24 @@ impl Executor for Fake {
     async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         self.commands.lock().unwrap().push(cmd.clone());
         let step = step_of(&cmd);
+        if cmd.prestage == Some(Prestage::PairExportReaders) {
+            assert!(matches!(step, "kernel:export-c" | "compare:comparator"));
+            let parent = cmd
+                .ro
+                .iter()
+                .find(|p| p.ends_with("scratch") || p.ends_with("comparator"))
+                .unwrap()
+                .parent()
+                .unwrap();
+            assert!(
+                parent.join("scratch/export-c.json").is_file(),
+                "reader config not ready"
+            );
+            assert!(
+                parent.join("comparator/comparator.json").is_file(),
+                "comparator config not ready"
+            );
+        }
         tokio::time::sleep(HOLD * holds(step)).await;
         if let Some(i) = cmd.argv.iter().position(|a| a == "-o") {
             std::fs::write(&cmd.argv[i + 1], b"compiled")?;
@@ -322,6 +340,7 @@ async fn run_in_mode(
         false,
         false,
         false,
+        false,
     )
     .await
 }
@@ -334,7 +353,7 @@ async fn run_with_comparator(
     counts: bool,
 ) -> Run {
     run_with_options(
-        root, places, script, exports, None, false, counts, false, false, false,
+        root, places, script, exports, None, false, counts, false, false, false, false,
     )
     .await
 }
@@ -351,9 +370,18 @@ async fn run_with_options(
     replay_memory_canary: bool,
     stage_codec_canary: bool,
     comparator_derive_canary: bool,
+    pair_readers_prestage_canary: bool,
 ) -> Run {
     let mut env = environment(root);
     env.comparator.as_mut().unwrap().counts = counts;
+    if pair_readers_prestage_canary {
+        env.kernels
+            .iter_mut()
+            .find(|k| k.name == "export-c")
+            .unwrap()
+            .argv
+            .push("{config}".into());
+    }
     if replay_fallback.is_some() {
         let kernel = env
             .kernels
@@ -398,6 +426,7 @@ async fn run_with_options(
         stage_codec_canary,
         comparator_derive_canary,
         warm_placement_canary: false,
+        pair_readers_prestage_canary,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -753,6 +782,7 @@ async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallba
         true,
         true,
         false,
+        false,
     )
     .await;
     let module: Vec<_> = r
@@ -883,6 +913,7 @@ async fn local_advisory_derivation_removes_only_the_duplicate_staged_export() {
         false,
         false,
         true,
+        false,
     )
     .await;
     let compare = |r: &Run| {
@@ -989,6 +1020,7 @@ async fn local_advisory_derivation_removes_only_the_duplicate_staged_export() {
         false,
         false,
         true,
+        false,
     )
     .await;
     assert_eq!(fault.step("compare:comparator").verdict, StepVerdict::Fault);
@@ -1009,6 +1041,7 @@ async fn local_advisory_derivation_removes_only_the_duplicate_staged_export() {
         false,
         false,
         true,
+        false,
     )
     .await;
     assert!(counted.step("compare:comparator").counts);
@@ -1020,6 +1053,66 @@ async fn local_advisory_derivation_removes_only_the_duplicate_staged_export() {
             .path()
             .join("work-8/exports/solution-as-target.ndjson")
             .exists()
+    );
+}
+
+#[tokio::test]
+async fn advisory_pair_reader_batch_only_dispatches_after_both_configs_exist() {
+    for (place, selected, counted, expected) in [
+        (1, true, false, 2),
+        (8, true, false, 2),
+        (8, false, false, 0),
+        (8, true, true, 0),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let r = run_with_options(
+            root.path(),
+            place,
+            all_exit_0,
+            true,
+            None,
+            true,
+            counted,
+            false,
+            false,
+            true,
+            selected,
+        )
+        .await;
+        assert_eq!(r.attestation.claim.result, RunResult::Pass);
+        assert_eq!(
+            r.commands
+                .iter()
+                .filter(|c| c.prestage == Some(Prestage::PairExportReaders))
+                .count(),
+            expected
+        );
+        for cmd in &r.commands {
+            if cmd.prestage == Some(Prestage::PairExportReaders) {
+                assert!(cmd.rw.is_empty() && cmd.stdout_to.is_none() && !cmd.network);
+            }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let skipped = run_with_options(
+        root.path(),
+        8,
+        rejects_the_proof,
+        true,
+        None,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+    )
+    .await;
+    assert!(
+        !skipped
+            .commands
+            .iter()
+            .any(|c| c.prestage == Some(Prestage::PairExportReaders))
     );
 }
 
@@ -1072,6 +1165,7 @@ async fn kernels_run_at_once_in_their_places() {
         stage_codec_canary: false,
         comparator_derive_canary: false,
         warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

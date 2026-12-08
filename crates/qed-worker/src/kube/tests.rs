@@ -1009,6 +1009,156 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
     }
 }
 
+/// Reader preparation is independent of the initial batch. It copies only the two prepared
+/// roots, once, with the existing wire checks. Each reader still has its isolated mount list.
+#[tokio::test]
+async fn pair_export_readers_share_one_config_copy_in_either_order() {
+    for (codec, comparator_first) in [
+        (Codec::Raw, false),
+        (Codec::Raw, true),
+        (Codec::Gzip1, false),
+        (Codec::Gzip1, true),
+    ] {
+        let cluster = Arc::new(HoldingCluster::new(
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+        ));
+        let (_root, mut exec, dir) = holding(cluster.clone(), |s| {
+            many(s);
+            s.stage_codec_canary = codec == Codec::Gzip1;
+        });
+        let staging = Arc::new(MemoryStaging::default());
+        exec.staging = staging.clone();
+        for path in [
+            "sealed/challenge",
+            "in/solution",
+            "build/solution",
+            "exports/describe-challenge",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let volume = exec.volume_of(&dir, codec, false).await.unwrap();
+        assert!(
+            exec.prestage(&dir, &volume, Prestage::PairStart, &mut None)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled export").unwrap();
+        let mut seed = step_in(&dir, &["exports"], &[], Some(2 << 30));
+        seed.stage_codec_canary = codec == Codec::Gzip1;
+        assert!(run(&exec, seed).await.0.ok());
+        let copies_before = cluster.jobs("in").len();
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
+        std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+        std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+        let mut kernel = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+        kernel.argv.push("kernel".into());
+        kernel.stage_codec_canary = codec == Codec::Gzip1;
+        kernel.prestage = Some(Prestage::PairExportReaders);
+        let mut cmp = step_in(&dir, &["exports", "comparator"], &[], Some(2 << 30));
+        cmp.argv.push("comparator".into());
+        cmp.stage_codec_canary = kernel.stage_codec_canary;
+        cmp.prestage = kernel.prestage;
+        let (a, b) = if comparator_first {
+            tokio::join!(run(&exec, cmp), run(&exec, kernel))
+        } else {
+            tokio::join!(run(&exec, kernel), run(&exec, cmp))
+        };
+        assert!(a.0.ok() && b.0.ok());
+        let samples: Vec<_> = [a.0, b.0]
+            .into_iter()
+            .filter_map(|o| o.kubernetes_timing.unwrap().attempts[0].stage_in_archive)
+            .collect();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].codec, codec);
+        let copies = cluster.jobs("in");
+        assert_eq!(copies.len(), copies_before + 1);
+        let name = copies.last().unwrap().job["metadata"]["name"]
+            .as_str()
+            .unwrap();
+        let archives = staging.0.lock().unwrap();
+        let key = format!("{}/{name}.archive", volume.id);
+        let data = &archives[&key];
+        let plan: Plan =
+            serde_json::from_slice(&archives[&key.replace(".archive", ".plan")]).unwrap();
+        let Plan::In {
+            archive_sha256,
+            archive_size,
+            codec: actual_codec,
+            wire,
+            ..
+        } = plan
+        else {
+            panic!("expected input plan")
+        };
+        assert_eq!(actual_codec, codec);
+        assert_eq!(samples[0].raw_bytes, archive_size);
+        assert_eq!(samples[0].wire_bytes, data.len() as u64);
+        let digest = wire::ArchiveDigest {
+            raw: wire::Digest {
+                size: archive_size,
+                sha256: archive_sha256,
+            },
+            wire,
+        };
+        let mut archive = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut archive, data).unwrap();
+        let mut reader = wire::verified(&mut archive, codec, &digest, u64::MAX).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let items =
+            transfer::read_archive(&mut reader, dest.path(), None, &Limits::default()).unwrap();
+        assert_eq!(
+            items.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "comparator",
+                "comparator/comparator.json",
+                "comparator/tmp",
+                "scratch",
+                "scratch/kernel.json"
+            ]
+        );
+        for step in cluster.jobs("step").iter().skip(1) {
+            let c = &step.job["spec"]["template"]["spec"]["containers"][0];
+            let is_kernel = c["command"][1] == "kernel";
+            let paths: Vec<_> = c["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["subPath"].as_str())
+                .collect();
+            assert!(paths.contains(&"exports"));
+            assert_eq!(paths.contains(&"scratch"), is_kernel);
+            assert_eq!(paths.contains(&"comparator"), !is_kernel);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reader_batch_preserves_advisory_full_limit_retry() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    for path in ["exports", "scratch", "comparator"] {
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+    std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+    let mut cmd = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+    cmd.prestage = Some(Prestage::PairExportReaders);
+    let (o, _) = run(&exec, cmd).await;
+    assert!(o.ok());
+    assert_eq!(o.ran_out_of_memory_at, Some(2 << 30));
+    let t = o.kubernetes_timing.unwrap();
+    assert_eq!(t.attempts.len(), 2);
+    assert_eq!(t.attempts[0].memory_limit_bytes, 2 << 30);
+    assert_eq!(t.attempts[1].memory_limit_bytes, 14 << 30);
+    assert!(t.attempts[0].stage_in_archive.is_some());
+    assert!(t.attempts[1].stage_in_archive.is_none());
+}
+
 #[tokio::test]
 async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
     let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
@@ -1929,6 +2079,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         stage_codec_canary: false,
         comparator_derive_canary: false,
         warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
@@ -2126,6 +2277,27 @@ fn in_and_out(dir: &Path) -> Command {
         timeout: Duration::from_secs(60),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn reader_preparation_preserves_typed_room_refusal() {
+    let (_root, cluster, _, exec, dir) = room_executor(RoomCluster {
+        refuse_jobs: Some("-in"),
+        ..Default::default()
+    });
+    for path in ["exports", "scratch", "comparator"] {
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+    std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+    let mut cmd = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+    cmd.prestage = Some(Prestage::PairExportReaders);
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let error = exec.run(cmd, log).await.unwrap_err();
+    assert!(crate::room::no_room(&error).is_some());
+    let jobs = cluster.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].ends_with("-in"));
 }
 
 /// A run the cluster has no room for ends with the refusal itself, never with a step fault that

@@ -62,9 +62,9 @@ struct Run {
     volume: tokio::sync::Mutex<RunVolume>,
     /// One copy onto the volume at a time, so that two steps never copy the same file there.
     copying_in: tokio::sync::Mutex<()>,
-    /// True once the initial pair batch has copied or found its preconditions did not hold.
-    /// Held before normal step path claims, to ensure neither step blocks the batch's claims.
-    prestage_checked: tokio::sync::Mutex<bool>,
+    /// Each optional pair batch is checked once, before normal step path claims so no reader
+    /// holds a conflicting claim while waiting for preparation. Initial and reader batches differ.
+    prestage_checked: tokio::sync::Mutex<HashSet<Prestage>>,
     steps: places::Steps,
     placement: places::Placement,
 }
@@ -280,7 +280,7 @@ impl KubeExecutor {
                 first_warm_observed: false,
             }),
             copying_in: tokio::sync::Mutex::new(()),
-            prestage_checked: tokio::sync::Mutex::new(false),
+            prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
@@ -577,9 +577,8 @@ impl KubeExecutor {
         }
     }
 
-    /// Prepare both initial pair steps once, before either takes its own path claims. All four
-    /// roots are fixed by the trusted pipeline; no mount or claim persists from this batch after
-    /// its transfer. Each step still compares its own mounts with the volume before running.
+    /// Prepare a fixed pair batch before either step takes its own path claims. No mount or claim
+    /// persists from the batch. Each step still compares its own mounts before running.
     async fn prestage(
         &self,
         dir: &Path,
@@ -588,17 +587,20 @@ impl KubeExecutor {
         warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let mut checked = run.prestage_checked.lock().await;
-        if *checked {
+        if checked.contains(&preparation) {
             return Ok(Ok(None));
         }
-        let (reads, fresh_dirs) = match preparation {
+        let (reads, fresh_dirs): (&[&str], &[&str]) = match preparation {
             Prestage::PairStart => (
-                ["sealed/challenge", "in/solution"],
-                ["build/solution", "exports/describe-challenge"],
+                &["sealed/challenge", "in/solution"],
+                &["build/solution", "exports/describe-challenge"],
             ),
+            // Both readers already require one of these roots. Exports are checked and copied
+            // by each ordinary step, as before. No new paths become visible in either pod.
+            Prestage::PairExportReaders => (prestage::READER_ROOTS, &[]),
         };
-        let reads: Vec<String> = reads.into_iter().map(String::from).collect();
-        let fresh_dirs: Vec<String> = fresh_dirs.into_iter().map(String::from).collect();
+        let reads: Vec<String> = reads.iter().copied().map(String::from).collect();
+        let fresh_dirs: Vec<String> = fresh_dirs.iter().copied().map(String::from).collect();
         let paths: Vec<String> = reads.iter().chain(&fresh_dirs).cloned().collect();
         for path in &paths {
             transfer::check_rel(path)?;
@@ -612,10 +614,19 @@ impl KubeExecutor {
             vol.seq
         };
         let result = self
-            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs, warm_evidence)
+            .stage_in(
+                dir,
+                run,
+                &claimed,
+                seq,
+                &paths,
+                &fresh_dirs,
+                preparation == Prestage::PairExportReaders,
+                warm_evidence,
+            )
             .await?;
         if result.is_ok() {
-            *checked = true;
+            checked.insert(preparation);
         }
         Ok(result)
     }
@@ -633,6 +644,7 @@ impl KubeExecutor {
         seq: u32,
         paths: &[String],
         fresh_dirs: &[String],
+        reader_batch: bool,
         warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let (_turn, send, removed) = loop {
@@ -640,7 +652,12 @@ impl KubeExecutor {
             tokio::pin!(released);
             released.as_mut().enable();
             let turn = run.copying_in.lock().await;
-            let Some(now) = prestage::snapshot(dir, paths, fresh_dirs)? else {
+            let snapshot = if reader_batch {
+                prestage::reader_snapshot(dir, paths)
+            } else {
+                prestage::snapshot(dir, paths, fresh_dirs)?
+            };
+            let Some(now) = snapshot else {
                 return Ok(Ok(None));
             };
             let (send, removed) = {
@@ -969,6 +986,19 @@ impl KubeExecutor {
         let _memory = run.steps.memory(memory).await;
         timing.memory_wait_ms = Some(elapsed_ms(start));
         if let Some(preparation) = cmd.prestage {
+            if preparation == Prestage::PairExportReaders {
+                anyhow::ensure!(
+                    cmd.stage == Stage::Replay
+                        && writes.is_empty()
+                        && !cmd.network
+                        && !cmd.replay_memory_canary
+                        && cmd.replay_retry_deadline.is_none()
+                        && rels.len() == 2
+                        && rels.iter().any(|p| p == "exports")
+                        && rels.iter().any(|p| p == "scratch" || p == "comparator"),
+                    "pair reader preparation requires an ordinary read-only reader"
+                );
+            }
             let start = Instant::now();
             let prepared = self
                 .prestage(&dir, &run, preparation, &mut timing.first_warm_placement)
@@ -978,7 +1008,11 @@ impl KubeExecutor {
                 Ok(size) => timing.add_stage_in_archive(size),
                 Err(why) => {
                     return Ok(fault(format!(
-                        "the pair's initial files could not be copied to its volume: {why}"
+                        "{} could not be copied to its volume: {why}",
+                        match preparation {
+                            Prestage::PairStart => "the pair's initial files",
+                            Prestage::PairExportReaders => "the pair's reader inputs",
+                        }
                     )));
                 }
             }
@@ -1000,6 +1034,7 @@ impl KubeExecutor {
                 seq,
                 &rels,
                 &[],
+                false,
                 &mut timing.first_warm_placement,
             )
             .await;

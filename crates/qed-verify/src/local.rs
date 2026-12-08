@@ -60,11 +60,13 @@ pub struct Command {
     pub warm_placement_canary: bool,
 }
 
-/// The one set of files the trusted pipeline can prepare together before independent steps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Fixed sets of files the trusted pipeline can prepare together before independent steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Prestage {
     /// The pair's sealed challenge, solution source, and the two fresh empty output directories.
     PairStart,
+    /// Both reader configurations are ready. Only worker-written scratch/comparator roots.
+    PairExportReaders,
 }
 
 /// What a command does, for the cluster: the Kubernetes executor labels each step pod

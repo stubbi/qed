@@ -276,6 +276,7 @@ fi"#
             stage_codec_canary: false,
             comparator_derive_canary: false,
             warm_placement_canary: false,
+            pair_readers_prestage_canary: false,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

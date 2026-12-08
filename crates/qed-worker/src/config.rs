@@ -36,6 +36,8 @@ pub struct Config {
     pub comparator_derive_canary: Option<String>,
     /// Exact operator-selected first-placement observation and soft hint.
     pub warm_placement_canary: bool,
+    /// Operator-only batching of prepared advisory export-reader inputs.
+    pub pair_readers_prestage_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -264,6 +266,26 @@ impl Config {
             && self.shared_module_replay.allows(env, spec)
     }
 
+    pub fn allows_pair_readers_prestage_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.pair_readers_prestage_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+            && matches!(spec, Spec::Pair(p) if p.style == qed_verify::spec::PairStyle::Statement)
+            && env.comparator.as_ref().is_some_and(|cmp| !cmp.counts)
+            && env
+                .kernels
+                .iter()
+                .any(|k| k.input == qed_verify::env::KernelInput::Export)
+            && env
+                .kernels
+                .iter()
+                .all(|k| k.input != qed_verify::env::KernelInput::Export || !k.counts)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -346,6 +368,19 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_WARM_PLACEMENT_CANARY must be unset or on"),
         };
+        let pair_readers_prestage_canary = match var("QED_PAIR_READERS_PRESTAGE_CANARY").as_deref()
+        {
+            None => false,
+            Some("on") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
+                    "QED_PAIR_READERS_PRESTAGE_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_PAIR_READERS_PRESTAGE_CANARY must be unset or on"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -362,6 +397,7 @@ impl Config {
             stage_codec_canary,
             comparator_derive_canary,
             warm_placement_canary,
+            pair_readers_prestage_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -950,6 +986,42 @@ mod tests {
         assert!(both.allows_warm_placement_canary(&newer_env, &spec));
         assert!(!both.allows_comparator_derive_canary(&changed_env, &spec));
         assert!(!both.allows_warm_placement_canary(&changed_env, &spec));
+        let reader = |policy: &str, trial: Option<&str>, executor: &str| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(policy),
+                    "QED_PAIR_READERS_PRESTAGE_CANARY" => trial,
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(
+            !reader(&canary, None, "kube")?.allows_pair_readers_prestage_canary(&advisory, &spec)
+        );
+        let selected = reader(&canary, Some("on"), "kube")?;
+        assert!(selected.allows_pair_readers_prestage_canary(&advisory, &spec));
+        assert!(!selected.allows_pair_readers_prestage_canary(&required, &spec));
+        let mut counted_export = advisory.clone();
+        counted_export
+            .kernels
+            .iter_mut()
+            .find(|k| k.input == qed_verify::env::KernelInput::Export)
+            .unwrap()
+            .counts = true;
+        assert!(!selected.allows_pair_readers_prestage_canary(&counted_export, &spec));
+        assert!(!selected.allows_pair_readers_prestage_canary(&changed_env, &spec));
+        assert!(!selected.allows_pair_readers_prestage_canary(&advisory, &unrelated_project));
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!selected.allows_pair_readers_prestage_canary(&advisory, &Spec::Pair(changed)));
+        for policy in ["off", "all"] {
+            assert!(reader(policy, Some("on"), "kube").is_err());
+        }
+        assert!(reader(&canary, Some("on"), "local").is_err());
+        assert!(reader(&canary, Some("all"), "kube").is_err());
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {
