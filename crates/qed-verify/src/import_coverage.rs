@@ -43,8 +43,8 @@ impl<'a> View<'a> {
             r.schema == if l4 { LEAN4LEAN_SCHEMA } else { SCHEMA }
                 && r.lean_githash == LEAN_PIN
                 && r.lean4lean_commit.as_deref() == l4.then_some(LEAN4LEAN_PIN)
-                && r.finalized_main_module.as_deref()
-                    == independent_module.then_some(r.target.as_str())
+                && r.finalized_main_module.as_ref().map(|m| m.as_deref())
+                    == l4.then_some(independent_module.then_some(r.target.as_str()))
                 && r.mode == mode
                 && r.global_level == "private"
                 && r.import_state == "isolated-core"
@@ -554,7 +554,7 @@ mod tests {
                 schema: if l4 { LEAN4LEAN_SCHEMA } else { SCHEMA }.into(),
                 lean_githash: LEAN_PIN.into(),
                 lean4lean_commit: l4.then(|| LEAN4LEAN_PIN.into()),
-                finalized_main_module: l4_module.then(|| target.into()),
+                finalized_main_module: l4.then(|| l4_module.then(|| target.into())),
                 mode,
                 target: target.into(),
                 roots: roles
