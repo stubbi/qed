@@ -374,6 +374,29 @@ it reads or writes, or reads a path it writes (`kube/places.rs`). Copies onto th
 a time, and one waits while a running step reads a path it would change. The worker holds what it
 knows of the volume only to read or change it, never for a Job.
 
+**Step timing.** A Kubernetes step's sealed `outputs.kubernetes_timing.attempts` lists each
+attempt in order, including a retry at a higher memory limit. The worker measures volume
+lookup or creation, memory and path waits, stage-in, placement wait, the main Job operation
+and stage-out with its monotonic clock. Stage-in and stage-out include their copy Jobs and
+associated waits. The main Job interval includes creation, waiting for a pod and its exit,
+log retrieval, reading its node and requesting deletion. It excludes the preceding worker
+placement wait. A phase that was not attempted or cannot be measured is null, not zero.
+The total interval also includes worker setup and does not have to equal the sum of the
+recorded phases.
+
+The existing `wall_ms` remains the worker's API wait interval after creating the main Job,
+including observing pod startup, reading logs and waiting for a terminal pod status. It is
+the sum of these intervals when memory is retried. Each attempt also records
+`api_wait_elapsed_ms` and, when the runtime's container start and finish timestamps are
+present and ordered, `container_wall_ms`. The latter is the runtime-reported container
+duration, with the timestamp resolution of the API. It is not a separate measurement of
+scheduler, image pull or mount latency. The worker does not subtract these overlapping
+intervals to estimate a startup time. The Kubernetes API does not supply a trusted sample of
+CPU time or peak cgroup memory, which remain null in the timing output. The legacy top-level
+CPU and peak memory fields remain zero for compatibility; they are not measurements. The
+worker does not read resource figures from a step's output, and these timings do not
+determine any verdict.
+
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
 with no node, and the cluster autoscaler starts one only for a pod at or above its expendable
