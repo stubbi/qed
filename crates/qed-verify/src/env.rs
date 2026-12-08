@@ -40,8 +40,9 @@ pub struct KernelSpec {
     pub name: String,
     pub input: KernelInput,
     /// The command. `{export}` is the export file, `{module}` one module per process, `{modules}`
-    /// all the run's modules or environment roots in one process, `{root}` the root module of a
-    /// fresh kernel, `{config}` a nanoda configuration QED writes for the export.
+    /// the module list for a capable binary (one module at a time unless the trusted caller
+    /// enables shared replay), `{root}` the root module of a fresh kernel, `{config}` a nanoda
+    /// configuration QED writes for the export.
     pub argv: Vec<String>,
     /// The verifier image's binary supports sequential replay with shared imports (ADR 0026).
     /// An older image's descriptor omits this; its binaries require one process per module.
@@ -72,8 +73,8 @@ pub struct KernelSpec {
     pub own: bool,
 }
 
-/// Where a module kernel's command takes the run's modules (or, in the environment replay, its
-/// roots): every one, as separate arguments of one process (ADR 0026).
+/// Where a capable module kernel's command takes module names (ADR 0026): one per process by
+/// default, or all names as separate arguments of one process when the caller enables it.
 pub const MODULES: &str = "{modules}";
 
 /// Where a legacy module kernel's command takes one module (ADR 0021).
@@ -315,8 +316,9 @@ impl Environment {
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
     /// of the library's compiled modules instead (`qed-leanchecker M1 M2 …`): the same binary,
-    /// without `--fresh`. Binaries that support ADR 0026 get every module in one process. Older
-    /// binaries get one process per module, as in ADR 0021. Fresh replay of a Mathlib closure did
+    /// without `--fresh`. Binaries that support ADR 0026 can get every module in one process
+    /// when the trusted caller enables shared replay. Otherwise they, like older binaries, get
+    /// one process per module, as in ADR 0021. Fresh replay of a Mathlib closure did
     /// not finish within a step's time limit. The library's modules are taken as given in the run.
     /// Other kernels are kept as they are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
@@ -339,13 +341,8 @@ impl Environment {
                 }
             }
             k.input = KernelInput::Module;
-            let mode = if k.shared_module_imports {
-                "one process"
-            } else {
-                "one process per module"
-            };
             k.note = format!(
-                "{} replays the run's own modules in {mode}, each on top of its imports' \
+                "{} replays the run's own modules, each on top of its imports' \
                  compiled modules, which this run takes as given",
                 k.name
             );
@@ -656,11 +653,10 @@ mod tests {
         assert!(odd.library_profile().is_err());
     }
 
-    /// A library's counted kernels get every module of a run in one process, which imports the
-    /// modules' imports once and replays each module against the import state a process of its
-    /// own would build (ADR 0026). A process per module imported the library again for each one.
+    /// A capable library profile supports replaying all modules in one process when opted in;
+    /// the profile's note describes coverage, not which mode the worker chose.
     #[test]
-    fn a_library_replays_every_module_of_a_run_in_one_process() {
+    fn a_library_profile_advertises_shared_replay_capability() {
         let core: Environment = serde_json::from_str(include_str!(
             "../../../deploy/verify/environments/env-v4.33.1-core.json"
         ))
@@ -676,7 +672,7 @@ mod tests {
             assert!(k.shared_module_imports, "{}", k.name);
             assert_eq!(count("{modules}"), 1, "{}", k.name);
             assert_eq!(count("{module}") + count("{root}") + count("--fresh"), 0);
-            assert!(k.note.contains("in one process"), "{}", k.note);
+            assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             assert!(
                 k.from.contains("one import for several modules"),
                 "{}: the attestation's `from` says which build replays the modules: {}",
@@ -711,7 +707,7 @@ mod tests {
         for k in module_kernels {
             assert!(!k.shared_module_imports);
             assert_eq!(k.argv, [k.argv[0].clone(), "{module}".into()]);
-            assert!(k.note.contains("one process per module"));
+            assert!(k.note.ends_with("this run takes as given"));
             k.check_placeholders().unwrap();
         }
     }

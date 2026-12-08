@@ -269,9 +269,9 @@ In the module-replay profile a run re-checks its own declarations on top of the 
 compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
 kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays
 each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export
-of every declaration under the roots goes through each of them. With shared imports the module
-kernel receives all roots in one process; a legacy descriptor starts one process per root. `qed-worker record-env-replay` stores
-the result (its SHA-256, result, roots and each step) on the environment's row in
+of every declaration under the roots goes through each of them. The local environment replay
+starts one process per root by default, including when the binary supports shared imports.
+`qed-worker record-env-replay` stores the result (its SHA-256, result, roots and each step) on the environment's row in
 `environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
 and no attestation names a replay. So runs in a library environment whose counted kernels replay
 modules (v4.33.1) are not listed (ADR 0021, stubbi/qed#158).
@@ -716,15 +716,18 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   name's own file and directory instead of listing and resolving every file of the search path
   (ADR 0022). Under runsc, dropping the listing took a replay of one Mathlib module from 28.8 s to
   2.3 s for `leanchecker` and from 24.6 s to 2.0 s for lean4lean. Where the verifier descriptor
-  declares `shared_module_imports`, the kernel step is one process given every run module.
-  It shares imported files and replays the modules one after another, each against the
+  declares `shared_module_imports` and the trusted worker has enabled the mode for the run,
+  the kernel step is one process given every run module. By default it remains one process
+  per module. The step records the selected mode in `module_replay_mode`. With shared mode,
+  the process reads each imported file once and replays the modules one after another, each against the
   environment of its own import closure, which `finalizeImport` builds
   from exactly the modules a process of its own would list, in its order (ADR 0026). The image build
   compares the verdicts with those of upstream's programs run once per module, on chains, a diamond,
   unconnected modules, name clashes and forged modules, each in both orders
   (`deploy/lean/replay/same-verdicts.sh`). A capable descriptor names `{modules}` in the
-  command; an older descriptor names `{module}`, and its binary runs one process per module.
-  This lets the worker and verifier images roll out in either order.
+  command; an older descriptor names `{module}`, and its binary always runs one process per
+  module. This lets the worker and verifier images roll out in either order. ADR 0026
+  requires separate hosted and production qualification before a general rollout.
   Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
   and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It

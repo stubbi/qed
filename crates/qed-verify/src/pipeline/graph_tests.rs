@@ -300,7 +300,7 @@ impl Run {
 
 /// A pair through the whole pipeline with [`Fake`], in a work directory of its own under `root`.
 async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Run {
-    run_in_mode(root, places, script, exports, None).await
+    run_in_mode(root, places, script, exports, None, false).await
 }
 
 async fn run_in_mode(
@@ -309,6 +309,7 @@ async fn run_in_mode(
     script: Script,
     exports: bool,
     replay_fallback: Option<i32>,
+    allow_shared_module_replay: bool,
 ) -> Run {
     let mut env = environment(root);
     if replay_fallback.is_some() {
@@ -350,6 +351,7 @@ async fn run_in_mode(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -483,7 +485,7 @@ async fn shared_replay_resource_fault_runs_the_same_ordered_modules_again_at_one
             (OUT_OF_MEMORY, StepVerdict::Fault),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let run = run_in_mode(root.path(), places, all_exit_0, true, Some(second)).await;
+            let run = run_in_mode(root.path(), places, all_exit_0, true, Some(second), true).await;
             let step = run.step("kernel:module-a");
             assert_eq!(step.verdict, verdict);
             assert_eq!(step.outputs["module_replay_mode"], "shared");
@@ -536,6 +538,27 @@ async fn shared_replay_resource_fault_runs_the_same_ordered_modules_again_at_one
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_capable_kernel_uses_per_module_replay_when_the_gate_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_in_mode(root.path(), 8, all_exit_0, true, Some(0), false).await;
+    let step = run.step("kernel:module-a");
+    assert_eq!(step.verdict, StepVerdict::Ok);
+    assert_eq!(step.outputs["module_replay_mode"], "per-module");
+    assert!(step.outputs.get("shared_module_fallback").is_none());
+    assert_eq!(run.attestation.claim.result, RunResult::Pass);
+    let commands: Vec<_> = run
+        .commands
+        .iter()
+        .filter(|c| step_of(c) == "kernel:module-a")
+        .collect();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].argv[0], "/bin/sh");
+    assert_eq!(commands[0].argv[5], "QedStatement");
+    assert_eq!(commands[0].argv[7], SUBMISSION);
+    assert!(commands[0].rw.is_empty());
 }
 
 #[tokio::test]
@@ -741,6 +764,7 @@ async fn kernels_run_at_once_in_their_places() {
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

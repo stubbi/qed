@@ -88,6 +88,8 @@ enum Cmd {
         #[arg(long, default_value = "bwrap")]
         sandbox: String,
     },
+    /// Print the deterministic input fingerprint of a pair spec without running it.
+    PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
     /// The measuring shim the sandbox runs in front of every step (internal).
@@ -194,6 +196,7 @@ async fn run(
         operated_by: operated_by.into(),
         keep_exports_up_to: args.keep_exports_up_to,
         limits: Limits::default(),
+        allow_shared_module_replay: false,
         modules: None,
     };
     let out = match &spec {
@@ -264,6 +267,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 operated_by: "qed".into(),
                 keep_exports_up_to: 0,
                 limits: Limits::default(),
+                allow_shared_module_replay: false,
                 modules: None,
             };
             let roots = if roots.is_empty() {
@@ -366,6 +370,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 e.bytes,
                 o.wall_ms as f64 / 1000.0
             );
+        }
+        Cmd::PairFingerprint { spec } => {
+            let spec: Spec = serde_json::from_slice(&std::fs::read(spec)?)?;
+            let Spec::Pair(pair) = spec else {
+                anyhow::bail!("the fingerprint command requires a pair spec");
+            };
+            println!("{}", pair.replay_input_sha256()?);
         }
         Cmd::Inspect { export, names } => {
             let t = std::time::Instant::now();

@@ -224,6 +224,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         worker_id: "worker-test".into(),
         environments_dir: PathBuf::new(),
         environment_images: BTreeMap::new(),
+        shared_module_replay: Default::default(),
         default_environment: None,
         projects: vec![],
         sweep_sample_secs: 86_400,

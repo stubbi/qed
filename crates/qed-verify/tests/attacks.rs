@@ -148,6 +148,7 @@ fn attempt_at_once(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: true,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -933,6 +934,7 @@ fn attempt_project_at(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: true,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

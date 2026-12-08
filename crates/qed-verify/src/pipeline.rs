@@ -191,6 +191,8 @@ pub struct Context<'a> {
     /// Exports up to this size are kept in the blob store.
     pub keep_exports_up_to: u64,
     pub limits: Limits,
+    /// The trusted caller's opt-in to shared module replay, in addition to binary capability.
+    pub allow_shared_module_replay: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -1487,7 +1489,8 @@ async fn kernels(
                     );
                     continue;
                 }
-                let argv = match module_commands(k, modules) {
+                let shared = k.shared_module_imports && ctx.allow_shared_module_replay;
+                let argv = match module_commands(k, modules, shared) {
                     Ok(argv) => argv,
                     Err(e) => {
                         records.push(
@@ -1506,13 +1509,9 @@ async fn kernels(
                 };
                 outputs.insert(
                     "module_replay_mode".into(),
-                    json!(if k.shared_module_imports {
-                        "shared"
-                    } else {
-                        "per-module"
-                    }),
+                    json!(if shared { "shared" } else { "per-module" }),
                 );
-                if k.shared_module_imports && modules.len() > 1 {
+                if shared && modules.len() > 1 {
                     fallback = Some(per_module_commands(&k.argv, modules, crate::env::MODULES));
                 }
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
@@ -1588,13 +1587,21 @@ async fn kernels(
     records
 }
 
-/// The module kernel's command. An ADR 0026 binary imports dependencies once for all the modules;
-/// the descriptor of an older binary omits that capability, so it gets one process per module
-/// (ADR 0021). The worker and verifier images can roll out independently.
-fn module_commands(k: &KernelSpec, modules: &[String]) -> anyhow::Result<Vec<String>> {
+/// The module kernel's command. Shared mode needs both capability (ADR 0026) and trusted
+/// rollout opt-in. Without either, replay one module per process, including with capable binaries.
+fn module_commands(
+    k: &KernelSpec,
+    modules: &[String],
+    allow_shared: bool,
+) -> anyhow::Result<Vec<String>> {
     k.check_placeholders()?;
-    if !k.shared_module_imports {
-        return Ok(per_module_commands(&k.argv, modules, crate::env::MODULE));
+    if !k.shared_module_imports || !allow_shared {
+        let placeholder = if k.shared_module_imports {
+            crate::env::MODULES
+        } else {
+            crate::env::MODULE
+        };
+        return Ok(per_module_commands(&k.argv, modules, placeholder));
     }
     Ok(k.argv
         .iter()
@@ -4311,7 +4318,7 @@ mod tests {
         );
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            module_commands(&k, &modules(&["One", "QedSubmission"])).unwrap(),
+            module_commands(&k, &modules(&["One", "QedSubmission"]), true).unwrap(),
             [&k.argv[..5], &modules(&["One", "QedSubmission"])].concat()
         );
         for (run, expected) in [
@@ -4319,7 +4326,7 @@ mod tests {
             (vec!["One", "Two", "QedSubmission"], 0),
             (vec!["One", "Bad", "QedSubmission"], 1),
         ] {
-            let argv = module_commands(&k, &modules(&run)).unwrap();
+            let argv = module_commands(&k, &modules(&run), true).unwrap();
             let status = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .env("EXPECT", run.join(" "))
@@ -4348,7 +4355,35 @@ mod tests {
             ),
             (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
         ] {
-            let argv = module_commands(&legacy, &modules(&run)).unwrap();
+            let argv = module_commands(&legacy, &modules(&run), true).unwrap();
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
+        }
+        // The capable binary accepts one module at a time while the rollout gate is off.
+        let capable = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
+                "kernel",
+                "{modules}",
+            ],
+            true,
+        );
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
+        ] {
+            let argv = module_commands(&capable, &modules(&run), false).unwrap();
             let result = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .output()
@@ -4363,7 +4398,7 @@ mod tests {
             &["/bin/kernel"],
             &["/bin/kernel", "{modules}", "{modules}"],
         ] {
-            let e = module_commands(&kernel(argv, true), &modules(&["One"])).unwrap_err();
+            let e = module_commands(&kernel(argv, true), &modules(&["One"]), true).unwrap_err();
             assert!(e.to_string().contains("{modules}"), "{argv:?}: {e}");
         }
     }

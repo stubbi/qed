@@ -3,9 +3,8 @@
 Status: accepted, 7 Dec 2026. Amends ADR 0021, decision 1 (one process per module), and ADR 0022,
 decision 1 (the one change to each program). It is item 3 of stubbi/qed#163, and the decision on the
 counted kernels' binaries that ADR 0025 (draft, stubbi/qed#171, decision 4) leaves to its own record.
-In ADR 0025's order of work it follows item 1 (#164). Of the code #167, #168 and #169 change, it
-touches one function of `crates/qed-verify/src/pipeline.rs`, `module_commands`, whose call site
-#169 moves, and one line of `crates/qed-verify/tests/attacks.rs`.
+In ADR 0025's order of work it follows item 1 (#164). The shared replay path uses the same
+kernel steps and sealed inputs as ADR 0024's parallel graph (#169).
 
 ## Context
 
@@ -32,17 +31,20 @@ for `leanchecker` and 4 to 6 s for lean4lean, against about 2 minutes each insid
 
 ## Decision
 
-1. **One process for all of a run's modules on a binary that supports it.** The verifier image's
+1. **One process for all of a run's modules when qualified and enabled.** The verifier image's
    core descriptor marks each capable binary with `shared_module_imports: true`. In its library
-   profile the kernel gets every run module in one process: `qed-leanchecker M1 … Mn`,
-   `qed-lean4lean M1 … Mn` (`{modules}` in `Environment::library_profile`). The environment
-   replay passes its roots the same way. The worker and verifier images are released
-   independently. If the mounted descriptor has no capability, the worker continues to give the
-   older binary one process per module (`{module}`, ADR 0021). An older worker ignores the new
-   capability and continues to give the newer binary one module at a time. Both orders of rollout
-   work. A module kernel's command must name the placeholder for its capability once, and
+   profile the kernel command uses `{modules}` (`Environment::library_profile`). Capability
+   alone does not enable shared replay. The trusted worker's `QED_SHARED_MODULE_REPLAY` policy
+   defaults to `off`: the same new binary receives one module at a time, in its own process.
+   Only the explicit qualification selector or later `all` policy gives the capable binary every
+   run module in one process (`qed-leanchecker M1 … Mn`, `qed-lean4lean M1 … Mn`).
+   Local verification and environment replay keep the process-per-module mode by default.
+   The worker and verifier images can roll out independently. If the mounted descriptor has no
+   capability, every worker policy still uses one process per module (`{module}`, ADR 0021).
+   An older worker ignores the new capability and continues to give the newer binary one module
+   at a time. A module kernel's command must name the placeholder for its capability once, and
    neither form can appear in an export or fresh kernel's command
-   (`KernelSpec::check_placeholders`).
+   (`KernelSpec::check_placeholders`). The step records the actual selected `module_replay_mode`.
 2. **One import, an environment per module.** The programs replay the modules one after another.
    For each module, `QedModules.Imports.state` (deploy/lean/replay/QedModules.lean) runs Lean's
    `importModulesCore` on top of every module the process has read already, so only files new to
@@ -195,10 +197,48 @@ ADR 0021 measured one process of the pair `mo-327780` at 5.3 GiB. The hypothesis
 is that the shared import will stay near that peak, under production's `QED_STEP_MEMORY`
 (10 GiB). Run both kernels on `mo-327780` and the 8-module Erdős 142 pair natively with the
 library image on 2 CPU and under the actual gVisor step limits. Record before and after wall
-time, peak RSS and the step's peak cgroup memory for each. A measurement that exceeds the
-step limit is a failed qualification. The production measurements and the bounded-memory
-qualification below are required before merging: normal image publication from main
-automatically sends the verifier to the deployment repository.
+time and peak RSS. The hosted harness records the peak from the enforcing cgroup and the
+actual limits. A missing or exceeded bound is a failed hosted qualification. In production,
+record the actual enforced cap, termination status, replay coverage and timings from the
+sealed run. Where the runtime does not supply a trusted peak cgroup or RSS sample, mark
+it unavailable. A successful bounded pod proves the run fit its cap, not what peak it
+reached. Never estimate these samples from a log or treat a legacy zero as a measurement.
+
+### Rollout gates
+
+Normal image publication from main automatically sends the verifier to the deployment
+repository. The feature therefore ships in stages:
+
+- Require the hosted qualification and the existing verdict and coverage tests before merging.
+  Both counted kernels must pass their measured overlapping and independent ordinary
+  workloads under the hosted limits, with measured cgroup peaks. The new binary's
+  process-per-module command must retain the old verification behavior.
+- Publish with `QED_SHARED_MODULE_REPLAY=off` (also the default when unset). Production still
+  runs the new binary one module at a time. No public request can select shared replay.
+- For real production qualification, the operator may set
+  `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>`. The selector matches
+  only a pair with the exact deterministic fingerprint in that exact pinned environment.
+  The worker computes it itself; it is not accepted from a request. Every other run stays
+  per-module. The operator can change the selector for each approved workload and return
+  to `off` at any time.
+- Record comparable process-per-module and canary runs using the exact required pair inputs,
+  actual production gVisor caps and both counted kernels. Confirm verdicts, complete replay
+  coverage, fault handling, sealed inputs and times. Qualify ordinary independent and
+  bounded-memory workloads below, including the complete fallback. Keep unavailable
+  resource measurements explicitly unavailable.
+- Do not set `all` until the hosted and actual production gates above and the bounded-memory
+  qualification have passed and been recorded. `all` is a further reviewed operator
+  configuration change, never part of the automatic image rollout.
+
+The pair input fingerprint is SHA-256 of RFC 8785 canonical JSON with schema
+`qed.pair-replay-input/v1` and fields `challenge`, `solution` (each file includes
+`module`, `path`, `text`), `target`, `target_module`, `candidates`, `style` and
+`theorem_names`. The lists retain their order, with default `statement` style and empty
+optional lists as in the verifier spec. Request identity and origin/provenance are not
+inputs to the Lean replay and do not enter the fingerprint. The operator can compute it
+with `qed-verify pair-fingerprint pair-spec.json` on the normalized `kind: pair` verifier
+spec, without running it. The selector binds the environment ID and immutable admitted
+library image digest separately.
 
 ### Bounded memory for independent closures
 
@@ -244,8 +284,8 @@ stay a fault, as the graph tests assert.
   within the 30-minute step. The new limit has not been measured.
 - When one run module imports the others, the import closure stays bounded by that module's
   closure. The other target module data also stays resident, so peak memory must be measured.
-- On a capable binary the environment replay passes all roots to one process per kernel. Each
-  root's modules are replayed one after another with shared imports.
+- A capable binary supports passing all roots to one process per kernel. Local environment
+  replay remains one process per root by default.
 - The core environment's `fresh` kernels run the same binaries with `--fresh`, whose path this
   change leaves as it was. Its attestations name the new binaries and `from`.
 - The image build runs `same-verdicts.sh` twice, about 30 s each on 2 vCPU.

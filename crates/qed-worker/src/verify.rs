@@ -321,6 +321,7 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
+        allow_shared_module_replay: app.config.shared_module_replay.allows(env, spec),
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks)
