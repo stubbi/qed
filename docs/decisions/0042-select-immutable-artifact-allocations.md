@@ -80,8 +80,8 @@ does not authorize package delivery, admission or a verdict.
 
 ## Durable records and transactions
 
-Use additive migrations, after the planned library leases and writer fences exist.
-The names below are the proposed durable schema, not a migration in this change.
+Use additive migrations. Migration 0404 introduces the ledger below and dedicated
+artifact writer leases while the planned library-run coordinator remains held.
 
 | Table | Immutable identity and constraints |
 | --- | --- |
@@ -159,9 +159,10 @@ Before enabling a production route:
    separate evidence. Test the non-Mathlib dependency milestone. No artifact
    digest, checked byte or selection establishes a proof verdict.
 
-The existing approved infrastructure and budget remain unchanged. This is a
-proposed data and storage protocol; it activates no provider, database
-migration, API route, verification job, delivery mount or additional spend.
+The existing approved infrastructure and budget remain unchanged. The additive
+migration is held in source. Nothing in this change applies it to the live database,
+activates a provider, API route, verification job or delivery mount, or authorizes
+additional spend.
 
 ## Held Postgres implementation
 
