@@ -101,6 +101,9 @@ pub async fn record(State(st): State<Shared>, req: Request, next: Next) -> Respo
 /// `/metrics`
 pub async fn metrics(State(st): State<Shared>) -> Response {
     let mut body = st.metrics.render();
+    if let Some(registry) = &st.registry_packages {
+        registry.render_cache_metrics(&mut body);
+    }
     if let Ok(c) = st.counts().await {
         body.push_str(&format!(
             "# HELP qed_listed_theorems Theorems listed, by status.\n# TYPE qed_listed_theorems gauge\nqed_listed_theorems{{status=\"verified\"}} {}\nqed_listed_theorems{{status=\"conditional\"}} {}\n# HELP qed_log_entries Entries in the attestation log.\n# TYPE qed_log_entries gauge\nqed_log_entries {}\n# HELP qed_fixtures_present 1 when the database holds development fixtures; must be 0 in production.\n# TYPE qed_fixtures_present gauge\nqed_fixtures_present {}\n# HELP qed_summary_age_seconds Seconds since the summary views behind the site's counts were computed.\n# TYPE qed_summary_age_seconds gauge\nqed_summary_age_seconds {}\n",

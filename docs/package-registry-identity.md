@@ -608,11 +608,17 @@ policy before enabling delivery.
 
 The REST and MCP contracts are in [api.md](api.md) and [mcp.md](mcp.md). Every object read
 selects an exact immutable provider version, verifies the whole bounded object and checks current
-policy a second time before returning bytes. Each web process holds at most eight simultaneous
-package responses of at most 16 MiB each. Each provider read has a 30-second deadline. Only
-checked immutable package-name and revision metadata are cached, with a 256-entry bound;
-cached metadata grants no permission to fetch bytes. Stock Lake uses the package name as scope
-and the exact manifest and transport endpoint prefixes.
+policy and selection a second time before returning bytes. These checks also apply to a cache hit
+or a wait for the same exact version. Each web process holds at most eight simultaneous package
+responses of at most 16 MiB each. A cacheable read and any wait share a 30-second deadline.
+Checked immutable package-name and revision metadata are cached, with a 256-entry bound. Verified
+public bytes have a separate 8 MiB and 128-entry resident cache, with a 1 MiB per-object limit and
+60-second expiry from insertion. This cache keys the exact scope, store, generation, version,
+SHA-256 and length. It rechecks the digest and length on each hit and grants no authorization.
+Public responses remain `no-store`. Withdraw the current QED entitlement to stop delivery; a
+storage ACL change alone does not revoke bytes already checked and retained in memory. See
+[operations.md](operations.md#public-package-byte-reads) for bounds and metrics. Stock Lake uses
+the package name as scope and the exact manifest and transport endpoint prefixes.
 
 Exact source discovery supports a build-profile SHA-256 filter. The worker supplies its qualified
 profile; external REST and MCP clients can supply the same digest. The filter applies before the

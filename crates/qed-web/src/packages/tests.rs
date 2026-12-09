@@ -185,7 +185,7 @@ async fn verified_response_holds_slot_until_body_dropped() {
     .unwrap();
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
     let permit = slots.clone().try_acquire_owned().unwrap();
-    let reply = artifact_response(raw, &selected, permit).unwrap();
+    let reply = artifact_response(raw.into(), &selected, permit).unwrap();
     assert_eq!(
         reply.headers()["x-qed-sha256"],
         selected.key().artifact().sha256()
@@ -205,14 +205,16 @@ use qed_core::package::{
     REGISTRY_LAYOUT_V1,
     artifacts::{ArtifactError, ArtifactResult, ArtifactStream, ExactRead, allocated::WritePermit},
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tower::ServiceExt;
 
 struct TestIndex {
     coords: (String, String),
     enabled: Arc<AtomicBool>,
     admission: PublicPackageAdmission,
-    objects: BTreeMap<String, AllocationVersion>,
+    objects: Arc<Mutex<BTreeMap<String, AllocationVersion>>>,
+    resolves: Arc<AtomicUsize>,
+    deny_at: Arc<AtomicUsize>,
 }
 #[async_trait::async_trait]
 impl RegistryIndex for TestIndex {
@@ -244,6 +246,10 @@ impl RegistryIndex for TestIndex {
         coords: &Coordinates,
         artifact: PublicArtifact<'_>,
     ) -> anyhow::Result<Option<AllocationVersion>> {
+        let call = self.resolves.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.deny_at.load(Ordering::SeqCst) {
+            self.enabled.store(false, Ordering::SeqCst);
+        }
         if !self.enabled.load(Ordering::SeqCst)
             || coords.manifest != self.coords.0
             || coords.transport != self.coords.1
@@ -259,7 +265,7 @@ impl RegistryIndex for TestIndex {
             } if input_hash == "fedcba9876543210" && lake_hash == LAKE => "archive",
             _ => return Ok(None),
         };
-        Ok(self.objects.get(name).cloned())
+        Ok(self.objects.lock().unwrap().get(name).cloned())
     }
     async fn archive(
         &self,
@@ -293,6 +299,27 @@ struct TestPort {
     corrupt: AtomicBool,
     revoke: AtomicBool,
     reads: AtomicUsize,
+    delay_ms: AtomicU64,
+    gate: Mutex<Option<Arc<ReadGate>>>,
+}
+struct ReadGate {
+    started: Semaphore,
+    release: Semaphore,
+}
+impl ReadGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+    async fn wait_started(&self) {
+        tokio::time::timeout(Duration::from_secs(2), self.started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
 }
 #[async_trait::async_trait]
 impl AllocationPort for TestPort {
@@ -311,6 +338,15 @@ impl AllocationPort for TestPort {
         selected: &AllocationVersion,
     ) -> ArtifactResult<ExactRead<AllocationVersion>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.started.add_permits(1);
+            gate.release.acquire().await.unwrap().forget();
+        }
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         let mut raw = self
             .bytes
             .get(selected.key().artifact().sha256())
@@ -322,9 +358,10 @@ impl AllocationPort for TestPort {
         if self.revoke.load(Ordering::SeqCst) {
             self.enabled.store(false, Ordering::SeqCst);
         }
+        let chunks: Vec<_> = raw.chunks(1 << 20).map(|b| Ok(b.to_vec())).collect();
         Ok(ExactRead {
             version: selected.clone(),
-            chunks: Box::pin(futures::stream::iter([Ok(raw)])),
+            chunks: Box::pin(futures::stream::iter(chunks)),
         })
     }
 }
@@ -404,11 +441,16 @@ struct Fixture {
     manifest: Vec<u8>,
     map: Vec<u8>,
     archive: Vec<u8>,
+    selections: Arc<Mutex<BTreeMap<String, AllocationVersion>>>,
+    resolves: Arc<AtomicUsize>,
+    deny_at: Arc<AtomicUsize>,
 }
 fn fixture() -> Fixture {
+    fixture_with_archive(b"versioned Lake archive fixture".to_vec())
+}
+fn fixture_with_archive(archive: Vec<u8>) -> Fixture {
     let manifest = fixture_manifest();
     let map = b"\"2026-03-17\"\n[\"fedcba9876543210\",\"0123456789abcdef.ltar\"]\n".to_vec();
-    let archive = b"versioned Lake archive fixture".to_vec();
     let manifest_sha = qed_core::sha256_hex(&manifest);
     let transport_sha = "d".repeat(64);
     let store = StoreId::new("e".repeat(64)).unwrap();
@@ -451,11 +493,16 @@ fn fixture() -> Fixture {
         signed_head_sha256: SHA.into(),
         signing_key_sha256: SHA.into(),
     };
+    let selections = Arc::new(Mutex::new(objects));
+    let resolves = Arc::new(AtomicUsize::new(0));
+    let deny_at = Arc::new(AtomicUsize::new(0));
     let index = TestIndex {
         coords: (manifest_sha.clone(), transport_sha.clone()),
         enabled: enabled.clone(),
         admission,
-        objects,
+        objects: selections.clone(),
+        resolves: resolves.clone(),
+        deny_at: deny_at.clone(),
     };
     let port = Arc::new(TestPort {
         store,
@@ -464,6 +511,8 @@ fn fixture() -> Fixture {
         corrupt: AtomicBool::new(false),
         revoke: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
+        delay_ms: AtomicU64::new(0),
+        gate: Mutex::new(None),
     });
     let db = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://qed@localhost/qed")
@@ -476,6 +525,7 @@ fn fixture() -> Fixture {
         index: Box::new(index),
         provider: port.clone(),
         slots: Arc::new(Semaphore::new(2)),
+        byte_cache: ByteCache::default(),
         identities: Mutex::new(BTreeMap::new()),
     });
     let state = Arc::new(st);
@@ -487,6 +537,9 @@ fn fixture() -> Fixture {
         manifest,
         map,
         archive,
+        selections,
+        resolves,
+        deny_at,
     }
 }
 async fn get(router: &axum::Router, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
@@ -611,6 +664,13 @@ async fn exact_http_discovery_stock_lake_and_recheck_policy() {
     );
 
     // Corruption and a revoked current admission both stop before any artifact bytes.
+    // Use a fresh exact allocation rather than changing a previously checked provider version.
+    let f = fixture();
+    let artifact = format!(
+        "{}/objects/archive?input_hash=fedcba9876543210&lake_hash={LAKE}",
+        f.base
+    );
+    let revision = format!("{}/lake/revisions/base/{REV}.jsonl", f.base);
     f.port.corrupt.store(true, Ordering::SeqCst);
     let (status, _, raw) = get(&f.router, &artifact).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -668,3 +728,6 @@ async fn nonpublic_or_overbudget_selection_never_reaches_provider() {
     }
     assert_eq!(f.port.reads.load(Ordering::SeqCst), 0);
 }
+
+#[path = "cache_route_tests.rs"]
+mod cache_routes;

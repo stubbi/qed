@@ -23,7 +23,7 @@ use qed_core::{
     package::{
         PackageVersion, RegistryPolicy, Scope,
         artifacts::allocated::{
-            AllocationPort, AllocationVersion, read_verified_bytes,
+            AllocationPort, AllocationVersion,
             s3::{
                 MAX_SINGLE_PUT_BYTES, S3AllocationConfig, S3AllocationCredentials, S3AllocationPort,
             },
@@ -38,7 +38,9 @@ use crate::{
     state::{AppState, Shared},
 };
 
+mod cache;
 mod query;
+use cache::ByteCache;
 use query::Coordinates;
 pub use query::{AdmissionResponse, ObjectQuery, ResolvePackage, ResolvePackageResponse};
 
@@ -52,6 +54,7 @@ pub struct RegistryServing {
     index: Box<dyn RegistryIndex>,
     provider: Arc<dyn AllocationPort>,
     slots: Arc<Semaphore>,
+    byte_cache: ByteCache,
     // A bounded cache of immutable metadata, never an authorization cache.
     identities: Mutex<BTreeMap<String, (String, String)>>,
 }
@@ -156,6 +159,7 @@ impl RegistryServing {
             index: Box::new(index),
             provider: Arc::new(provider),
             slots: Arc::new(Semaphore::new(DOWNLOAD_SLOTS)),
+            byte_cache: ByteCache::default(),
             identities: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -183,30 +187,30 @@ impl RegistryServing {
             .ok_or_else(missing)
     }
 
-    async fn read(&self, selected: &AllocationVersion) -> Result<Vec<u8>, ApiError> {
+    pub(crate) fn render_cache_metrics(&self, out: &mut String) {
+        self.byte_cache.render_metrics(out);
+    }
+
+    async fn read(&self, selected: &AllocationVersion) -> Result<Bytes, ApiError> {
         if selected.key().scope() != Scope::Public
             || selected.store_id() != self.provider.store_id()
         {
             return Err(missing());
         }
-        read_verified_bytes(
-            self.provider.as_ref(),
-            selected,
-            MAX_DOWNLOAD_BYTES,
-            READ_TIMEOUT,
-        )
-        .await
-        .map_err(unavailable)
+        self.byte_cache
+            .read(self.provider.as_ref(), selected)
+            .await
+            .map_err(unavailable)
     }
 
     async fn object(
         &self,
         coords: &Coordinates,
         artifact: PublicArtifact<'_>,
-    ) -> Result<(Vec<u8>, AllocationVersion), ApiError> {
+    ) -> Result<(Bytes, AllocationVersion), ApiError> {
         let before = self.authorized(coords, artifact).await?;
         let bytes = self.read(&before).await?;
-        // Do not send after a known policy or scope change during the provider read.
+        // Do not send after a known policy or scope change during the read or cache wait.
         if self.authorized(coords, artifact).await? != before {
             return Err(missing());
         }
@@ -260,7 +264,7 @@ impl RegistryServing {
         &self,
         coords: &Coordinates,
         hash: &str,
-    ) -> Result<(Vec<u8>, AllocationVersion), ApiError> {
+    ) -> Result<(Bytes, AllocationVersion), ApiError> {
         let selection = self
             .index
             .archive(coords, hash)
@@ -271,7 +275,7 @@ impl RegistryServing {
             return Err(missing());
         }
         // find_archive already performed the exact current selection. Read that
-        // version, then recheck the same logical object before sending.
+        // version (or its checked cached bytes), then recheck before sending.
         let bytes = self.read(&selection.artifact).await?;
         let version = self
             .authorized(
@@ -358,7 +362,7 @@ pub async fn resolve(
 }
 
 struct HeldBytes {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     _permit: OwnedSemaphorePermit,
 }
 impl AsRef<[u8]> for HeldBytes {
@@ -367,7 +371,7 @@ impl AsRef<[u8]> for HeldBytes {
     }
 }
 fn artifact_response(
-    bytes: Vec<u8>,
+    bytes: Bytes,
     selected: &AllocationVersion,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
