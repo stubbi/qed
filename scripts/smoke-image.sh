@@ -183,6 +183,13 @@ project() {
     --entrypoint /bin/sh "$ref" -c '
       qed-verify run --env "/opt/qed/environments/env-$1.json" --spec "/spec/$2" \
         --out /tmp/a.json --blobs /tmp/blobs --work /tmp/run --sandbox none >&2
+      case "$2" in
+        *-accepted.json)
+          grep -Fq "\"name\": \"Cmp.extra\"" /tmp/a.declarations.json || exit 1
+          if grep -Fq "\"name\": \"Cmp.runtimeOnly\"" /tmp/a.declarations.json; then exit 1; fi
+          if grep -Fq "\"name\": \"Cmp.InventoryChoice.ctorIdx._impl\"" /tmp/a.declarations.json; then exit 1; fi
+          ;;
+      esac
       cat /tmp/a.json' smoke "$1" "$1-$2.json"
 }
 # The kernels of v4.33.1 replay all of Init: those runs take minutes, the others seconds.

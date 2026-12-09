@@ -291,6 +291,12 @@ MUTATIONS = [
      "if: steps.inputs.outputs.build == 'true' && matrix.image != 'verify' && github.event_name == 'push'",
      "if: always() && steps.inputs.outputs.build == 'true' && matrix.image != 'verify' && github.event_name == 'push'",
      "test_build_cache"),
+    ("the exporter silently omits unsafe constants from its declaration inventory", "deploy/lean/qed-export/QedExport.lean.in",
+     'initState env (if describeOut.isSome then ["--export-unsafe"] else [])',
+     'initState env []', "test_export_inventory"),
+    ("the project smoke no longer checks the unsafe declaration is unlisted", "scripts/smoke-image.sh",
+     '          if grep -Fq "\\"name\\": \\"Cmp.runtimeOnly\\"" /tmp/a.declarations.json; then exit 1; fi\n',
+     '', "test_export_inventory"),
     # The verify image's smoke test
     ("the smoke test judges verifications before they end", "scripts/smoke-image.sh",
      "project v4.36.0-core linked\nwait\n", "project v4.36.0-core linked\n", "test_smoke_image"),

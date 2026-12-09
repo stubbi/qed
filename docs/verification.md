@@ -786,8 +786,12 @@ kernels are recorded as declined for it (see [Listing](#listing)).
 
 Unsafe and partial declarations, measured on the first project run: no kernel checks them. Lean's
 checker and `lean4lean` skip them on replay, `nanoda` panics on them (an assertion in its parser),
-and `con-leche` and `con-ron` decline them. Lean adds a partial `f._unsafe_rec` for every recursive
-definition, so almost every project has some. Every export kernel therefore checks the export
+and `con-leche` and `con-ron` decline them. When `qed-export` writes an own-declaration inventory,
+it includes unsafe constants in the paired raw export with their actual safety flags. Both
+upstream exporters omit them by default; the inventory and raw export must agree before the
+trusted side lists or checks anything. Comparison targets must themselves be checked
+declarations. Exports without an inventory retain their previous scope. Lean adds a partial
+`f._unsafe_rec` for every recursive definition, so almost every project has some. Every export kernel therefore checks the export
 without them. Lean's kernel refuses a safe declaration that mentions one, so what remains is
 closed; QED checks that before writing the file, and an export where a kept declaration mentions
 one is refused. The step records how many it left out (`left_out_unsafe`, `left_out_partial`) and
