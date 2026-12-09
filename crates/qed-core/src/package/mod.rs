@@ -46,8 +46,9 @@ pub use lake_override::{
 pub use lake_source::{LakeGitPin, LakeSourcePins};
 pub use lineage::{
     DEPENDENT_COVERAGE_SCHEMA, DEPENDENT_VIEW_SCHEMA, MAX_REGISTRY_CAPTURE_DEPENDENCIES,
-    MAX_REGISTRY_DEPENDENCIES, RegistryCoverageRoot, RegistryDependencyEvidence,
-    RegistryDependentCoverage, SelectedDependencyLineage, validate_registry_lineage,
+    MAX_REGISTRY_DEPENDENCIES, REGISTRY_DEPENDENT_MODCHECK, RegistryCoverageRoot,
+    RegistryDependencyEvidence, RegistryDependentCoverage, SelectedDependencyLineage,
+    validate_registry_lineage,
 };
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{

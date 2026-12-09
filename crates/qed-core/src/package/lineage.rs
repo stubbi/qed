@@ -80,6 +80,8 @@ impl RegistryDependencyEvidence {
 
 pub const DEPENDENT_COVERAGE_SCHEMA: &str = "qed.registry-package-coverage/v3";
 pub const DEPENDENT_VIEW_SCHEMA: &str = "qed.ordinary-package-import-view/v2";
+/// Exact helper location in the pinned v4.33.1-core production image.
+pub const REGISTRY_DEPENDENT_MODCHECK: &str = "/opt/qed-export/v4.33.1/bin/qed-modcheck";
 
 /// Explicit root slots of the dependent package's full fresh replay. These are
 /// immutable origins, not the observation's ephemeral filesystem paths.

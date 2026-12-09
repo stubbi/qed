@@ -16,8 +16,9 @@ use qed_core::{
     canonical,
     package::{
         ArchiveReadback, DEPENDENT_COVERAGE_SCHEMA, LakeSourcePins, Layout, PackageVersion,
-        REGISTRY_LAYOUT_V1, RegistryCoverageRoot, RegistryDependencyEvidence,
-        RegistryDependentCoverage, SourceTreeEntry, project_lake_overrides,
+        REGISTRY_DEPENDENT_MODCHECK, REGISTRY_LAYOUT_V1, RegistryCoverageRoot,
+        RegistryDependencyEvidence, RegistryDependentCoverage, SourceTreeEntry,
+        project_lake_overrides,
     },
     run::{RunResult, StepKind, StepRecord, StepVerdict},
 };
@@ -697,6 +698,12 @@ pub(super) async fn capture(
     root: &Path,
     export: &Path,
 ) -> anyhow::Result<RegistryPackageCapture> {
+    if !lineage.is_empty() {
+        ensure!(
+            ctx.env.module_check.as_deref() == Some(Path::new(REGISTRY_DEPENDENT_MODCHECK)),
+            "dependent capture requires the exact qualified module-check helper"
+        );
+    }
     completed(ctx, modules, replay, &rec.steps)?;
     ensure!(
         root == ctx.work.join("root") && project == ctx.work.join("source"),

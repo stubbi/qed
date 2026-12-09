@@ -25,7 +25,9 @@ rediscover a replacement child. Parent evidence is signed before public admissio
 Both independent observers measure the complete fresh replay root, including unused dependency
 modules. Both also measure every own module in standalone mode. The dependent root layout is
 ordered toolchain, own library, one distinct root for each flattened lock pin, and the synthetic
-root in fresh mode. The ordinary import equality checks retain their strict relative closure order,
+root in fresh mode. The dependent profile also pins the module-check helper to
+`/opt/qed-export/v4.33.1/bin/qed-modcheck` in the qualified image. The ordinary import equality
+checks retain their strict relative closure order,
 ordered imports and all actual flags, exact part slots, lengths and digests, declaration identities
 and effective data choices. Private challenge and leaf observation profiles are unchanged. Every
 loaded ordinary module is included in the independently measured axiom roster and full counted
@@ -61,7 +63,13 @@ This test's Final source deliberately uses an import order consistent with the c
 fresh root. A different legitimate source order was observed to fail the strict relative order
 check. The release retains that refusal. The ordinary consumer can still verify such source with
 all counted kernels; it cannot publish dependent artifacts under v3 without matching views.
-Extending that equivalence is separate measured work.
+Extending that equivalence is separate measured work. The exact Git fixtures give the same
+result: native Mid at `fc7057039db6f5d03626f75adbaadb7b5425d76b` matches both full and standalone
+relative order, with 631 toolchain modules and four ordinary modules in the fresh root. Final at
+`dcad7ca1ba2bf2946a792004647a8764b60bfef1` measures seven ordinary modules in the fresh root,
+including Alt's unused module. Both fresh observers agree, but the standalone order traverses
+Base and Mid before Alt. Strict capture must refuse this difference. This is a local source and
+observer check, not a production verification.
 
 Real PostgreSQL 18 tests use independently signed synthetic project attestations and exact
 artifact selectors. They exercise the actual Rust pending writer, signature wait, restart, exact

@@ -413,9 +413,10 @@ async fn v3_fixture(
     review: &str,
     children: &[crate::db::package_admission::RegistryAdmissionDependency],
 ) -> anyhow::Result<PackageFixture> {
-    v3_fixture_mutated(admin, label, root, review, children, |_| {}, |_| {}).await
+    v3_fixture_mutated(admin, label, root, review, children, |_| {}, |_| {}, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn v3_fixture_mutated(
     admin: &PgPool,
     label: &str,
@@ -424,6 +425,7 @@ async fn v3_fixture_mutated(
     children: &[crate::db::package_admission::RegistryAdmissionDependency],
     mutate: impl FnOnce(&mut serde_json::Value),
     mutate_view: impl FnOnce(&mut serde_json::Value),
+    wrong_checker: bool,
 ) -> anyhow::Result<PackageFixture> {
     let mut f =
         PackageFixture::with_label(admin, true, false, &"a".repeat(64), label, review).await?;
@@ -678,7 +680,12 @@ async fn v3_fixture_mutated(
                 .outputs
                 .insert("root_imports".into(), serde_json::json!(replay));
             att.steps[2].command = vec![
-                "/opt/qed-modcheck".into(),
+                if wrong_checker {
+                    "/tmp/qed-modcheck"
+                } else {
+                    REGISTRY_DEPENDENT_MODCHECK
+                }
+                .into(),
                 "--root".into(),
                 "/work/root/QedRoot.olean".into(),
             ];
@@ -925,6 +932,7 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
             std::slice::from_ref(&a),
             mutate,
             |_| {},
+            false,
         )
         .await?;
         let mut input = bad.pending_input();
@@ -958,6 +966,7 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
             std::slice::from_ref(&a),
             |_| {},
             |view| view[field] = value,
+            false,
         )
         .await?;
         let mut input = bad.pending_input();
@@ -971,6 +980,27 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
             "unexpected view refusal: {error:#}"
         );
     }
+    let bad = v3_fixture_mutated(
+        &admin,
+        "registry-bad-helper",
+        "BadHelper",
+        &"8".repeat(64),
+        std::slice::from_ref(&a),
+        |_| {},
+        |_| {},
+        true,
+    )
+    .await?;
+    let mut input = bad.pending_input();
+    input.dependent = Some(DependentAdmissionInput {
+        raw_lock: &bad.raw_lock,
+        children: std::slice::from_ref(&a),
+    });
+    let error = pending.record(input).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("dependent synthetic root command differs"),
+        "unexpected helper refusal: {error:#}"
+    );
     // A sealed parent cannot select a child head that includes the parent or later
     // entries. Re-seal the build and coverage with equal/future coordinates while
     // keeping the actual independently authenticated child proof unchanged.

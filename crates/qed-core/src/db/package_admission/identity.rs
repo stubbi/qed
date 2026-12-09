@@ -6,9 +6,10 @@ use crate::{
     canonical,
     module::is_sha256,
     package::{
-        ArchiveReadback, ArtifactRole, DEPENDENT_COVERAGE_SCHEMA, LakeMapping, REGISTRY_LAYOUT_V1,
-        RegistryDependencyEvidence, RegistryDependentCoverage, SourceTreeEntry,
-        artifacts::ArtifactDigest, sealed_strict_execution,
+        ArchiveReadback, ArtifactRole, DEPENDENT_COVERAGE_SCHEMA, LakeMapping,
+        REGISTRY_DEPENDENT_MODCHECK, REGISTRY_LAYOUT_V1, RegistryDependencyEvidence,
+        RegistryDependentCoverage, SourceTreeEntry, artifacts::ArtifactDigest,
+        sealed_strict_execution,
     },
     project::{ProjectClaim, RepoId},
     run::{RunResult, StepKind, StepRecord, StepVerdict},
@@ -604,7 +605,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
     if dependent.is_some() {
         ensure!(
             check.command.len() == 3 + replay_names.len()
-                && check.command[0].ends_with("/qed-modcheck")
+                && check.command[0] == REGISTRY_DEPENDENT_MODCHECK
                 && check.command[1] == "--root"
                 && check.command[2] == "/work/root/QedRoot.olean"
                 && check.command[3..]
