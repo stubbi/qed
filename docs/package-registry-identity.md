@@ -620,6 +620,48 @@ storage ACL change alone does not revoke bytes already checked and retained in m
 [operations.md](operations.md#public-package-byte-reads) for bounds and metrics. Stock Lake uses
 the package name as scope and the exact manifest and transport endpoint prefixes.
 
+## Full-replay worker consumer
+
+The worker selects every exact Git pin in the root's flattened Lake lock. Each pin
+requires exactly one currently deliverable, independently signed public admission
+for the repository, commit, subdirectory and selected toolchain. The package name,
+build profile and manifest digest must also match. The consumer has no latest-version
+selector. After staging it repeats the exact public discovery and eligibility checks for
+every selected admission.
+
+The root's direct edges come from non-inherited pins. Inherited pins must be reachable
+through the exact dependency edges of those selected manifests. The closure planner
+validates the graph, the selected builds, and the imported module identities. The
+stock Lake override projection checks the original lock against the entire selection.
+The existing producer still admits only dependency-free packages. A dependent package
+can use this consumer path for an ordinary verdict, but is not yet eligible for capture.
+
+This profile limits each run to eight selected packages, 2,048 logical payload objects
+and 256 MiB of payload bytes. Each package is further limited to 1,024 objects and 128 MiB.
+Repeated digests count separately toward the budget. The worker checks the remaining
+budget before downloading payload objects. Descriptors and individual payload reads
+retain their existing provider read limit of 16 MiB. Network resolution and the final
+admission recheck share a 120-second cutoff. Only one package and one object are fetched
+at a time per run. The stager separately bounds the expanded run tree and checks every
+copied object's SHA-256 and byte length. Local filesystem staging is fully awaited; the
+cutoff cannot cancel an operating system I/O call. A late result cannot select the registry
+build.
+
+Every selected dependency library is mounted read-only and participates in the ordinary
+module checks, export, axiom analysis and all configured kernel replays. The build step
+records every selection in `registry_dependencies`, in original lock order. Each entry
+names the exact manifest, transport, verification, attestation and signed log head.
+The older `registry_dependency` field remains a singleton only when exactly one package
+was selected; it is null otherwise. Resolution, staging or optional build failure takes
+the untouched original checkout through ordinary dependency fetch and verification.
+A failed counting check after a successful registry build still decides the run.
+
+The native transport experiment in `scripts/bench/lake-registry-multi` also checks stock
+Lake with Client -> Mid -> Base and an additional direct Alt dependency. All three local
+rounds loaded exactly the three used archives and rebuilt only Client; all nine restored
+compiled parts matched their producer bytes. This is transport-only evidence, not a QED
+signed multi-package admission.
+
 Exact source discovery supports a build-profile SHA-256 filter. The worker supplies its qualified
 profile; external REST and MCP clients can supply the same digest. The filter applies before the
 result bound, and every returned admission names its profile. An older verified build under a

@@ -36,8 +36,8 @@ use qed_core::{
 use qed_verify::{
     env::Environment,
     pipeline::{
-        RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
-        RegistryPackageCapture, RegistryProducerProfile,
+        RegistryDependencyBudget, RegistryDependencyEvidence, RegistryDependencyResolver,
+        RegistryDependencySelection, RegistryPackageCapture, RegistryProducerProfile,
     },
     registry_artifacts::RegistryArtifact,
     spec::ProjectSpec,
@@ -398,6 +398,7 @@ impl RegistryRuntime {
         &self,
         admission: &PublicPackageAdmission,
         artifact: PublicArtifact<'_>,
+        expected: Option<&ArtifactDigest>,
     ) -> anyhow::Result<Vec<u8>> {
         let version = self
             .reader
@@ -411,6 +412,10 @@ impl RegistryRuntime {
         ensure!(
             version.key().scope() == Scope::Public,
             "public package selection has a non-public scope"
+        );
+        ensure!(
+            expected.is_none_or(|digest| version.key().artifact() == digest),
+            "logical dependency artifact selection differs from the package manifest"
         );
         Ok(read_verified_bytes(
             &self.storage.port,
@@ -533,9 +538,9 @@ impl RegistryRuntime {
     }
 }
 
-// The first full replay consumer admits no new package evidence. It uses only one
-// exact public, independently verified dependency, then checks all loaded modules
-// in the ordinary full verification. Failure in resolution/staging falls back.
+// The full replay consumer admits no new package evidence. Each exact public dependency
+// is independently verified and selected, then all loaded modules are replayed normally.
+// Failure in resolution/staging falls back.
 #[async_trait::async_trait]
 impl RegistryDependencyResolver for RegistryRuntime {
     async fn resolve_one(
@@ -543,30 +548,44 @@ impl RegistryDependencyResolver for RegistryRuntime {
         pin: &LakeGitPin,
         profile: RegistryProducerProfile<'_>,
         work: &Path,
+        budget: RegistryDependencyBudget,
     ) -> anyhow::Result<RegistryDependencySelection> {
-        tokio::time::timeout(
-            Duration::from_secs(120),
-            self.resolve_dependency(pin, profile, work),
-        )
-        .await?
+        self.resolve_dependency(pin, profile, work, budget).await
+    }
+
+    async fn confirm_one(
+        &self,
+        pin: &LakeGitPin,
+        profile: RegistryProducerProfile<'_>,
+        evidence: &RegistryDependencyEvidence,
+    ) -> anyhow::Result<()> {
+        let admission = self.exact_dependency_admission(pin, profile).await?;
+        ensure!(
+            admission.manifest_sha256 == evidence.manifest_sha256
+                && admission.transport_sha256 == evidence.transport_sha256
+                && admission.verification_id == evidence.verification_id
+                && admission.attestation_sha256 == evidence.attestation_sha256
+                && admission.signed_head_seq == evidence.signed_head_seq
+                && admission.signed_head_sha256 == evidence.signed_head_sha256,
+            "dependency admission changed during closure resolution"
+        );
+        self.confirm_public_coverage(&admission).await
     }
 }
 
 impl RegistryRuntime {
-    async fn resolve_dependency(
+    async fn exact_dependency_admission(
         &self,
         pin: &LakeGitPin,
         profile: RegistryProducerProfile<'_>,
-        work: &Path,
-    ) -> anyhow::Result<RegistryDependencySelection> {
-        let tc = profile.toolchain.digest()?;
+    ) -> anyhow::Result<PublicPackageAdmission> {
         let discovery = self
             .reader
             .discover_source_with_profile(
                 &pin.repository,
                 &pin.commit,
                 &pin.subdirectory,
-                &tc,
+                &profile.toolchain.digest()?,
                 Some(&profile.build.digest()?),
                 2,
             )
@@ -575,11 +594,41 @@ impl RegistryRuntime {
             !discovery.is_ambiguous(),
             "the exact registry dependency has multiple signed admissions"
         );
-        let admission = discovery
+        discovery
             .admissions
             .into_iter()
             .next()
-            .context("the exact registry dependency is not admitted")?;
+            .context("the exact registry dependency is not admitted")
+    }
+    async fn confirm_public_coverage(
+        &self,
+        admission: &PublicPackageAdmission,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            self.reader
+                .resolve(
+                    &admission.manifest_sha256,
+                    &admission.transport_sha256,
+                    PublicArtifact::Coverage {
+                        verification_id: admission.verification_id,
+                        attestation_sha256: &admission.attestation_sha256,
+                    }
+                )
+                .await?
+                .is_some(),
+            "dependency admission changed during staging"
+        );
+        Ok(())
+    }
+    async fn resolve_dependency(
+        &self,
+        pin: &LakeGitPin,
+        profile: RegistryProducerProfile<'_>,
+        work: &Path,
+        budget: RegistryDependencyBudget,
+    ) -> anyhow::Result<RegistryDependencySelection> {
+        let tc = profile.toolchain.digest()?;
+        let admission = self.exact_dependency_admission(pin, profile).await?;
         let signed = public_project_log_evidence(
             &self.pool,
             &PublicProjectEvidenceRequest {
@@ -631,7 +680,7 @@ impl RegistryRuntime {
         );
         let manifest = PackageVersion::from_canonical(
             &self
-                .read_public(&admission, PublicArtifact::Manifest)
+                .read_public(&admission, PublicArtifact::Manifest, None)
                 .await?,
         )?;
         ensure!(
@@ -642,22 +691,21 @@ impl RegistryRuntime {
                 && manifest.build.commit == pin.commit
                 && manifest.build.subdirectory == pin.subdirectory
                 && manifest.build.toolchain_manifest_sha256 == tc
-                && manifest.build.build_profile_sha256 == profile.build.digest()?
-                && manifest.build.dependency_edges.is_empty(),
+                && manifest.build.build_profile_sha256 == profile.build.digest()?,
             "the selected dependency differs from its exact source and environment"
         );
         let source_tree = SourceTree::from_canonical(
             &self
-                .read_public(&admission, PublicArtifact::SourceTree)
+                .read_public(&admission, PublicArtifact::SourceTree, None)
                 .await?,
         )?;
         let raw_mapping = self
-            .read_public(&admission, PublicArtifact::Mapping)
+            .read_public(&admission, PublicArtifact::Mapping, None)
             .await?;
         let mapping = LakeMapping::parse(&raw_mapping)?;
         let transport = LakeTransport::from_canonical(
             &self
-                .read_public(&admission, PublicArtifact::Transport)
+                .read_public(&admission, PublicArtifact::Transport, None)
                 .await?,
             &admission.manifest_sha256,
             &mapping,
@@ -666,6 +714,8 @@ impl RegistryRuntime {
             transport.digest(&admission.manifest_sha256, &mapping)? == admission.transport_sha256,
             "dependency transport differs from signed admission"
         );
+        // Check the remaining closure budget before allocating a spool or fetching payloads.
+        budget.reserve(&manifest, &transport)?;
         // Each input was selected by its logical role and current signed admission.
         // Freeze exact bytes outside the run tree. Do not mount this spool into a job.
         let mut roster = BTreeMap::new();
@@ -699,20 +749,14 @@ impl RegistryRuntime {
                 );
             }
         }
-        ensure!(
-            roster.len() <= 1024
-                && roster
-                    .values()
-                    .try_fold(0u64, |total, (digest, _)| total.checked_add(digest.bytes()))
-                    .is_some_and(|total| total <= 128 << 20),
-            "dependency delivery exceeds the qualified spool budget"
-        );
         let parent = work.parent().context("run work parent missing")?;
         let artifacts = tempfile::Builder::new()
             .prefix("registry-delivery-")
             .tempdir_in(parent)?;
         for (expected, selector) in roster.into_values() {
-            let bytes = self.read_public(&admission, selector).await?;
+            let bytes = self
+                .read_public(&admission, selector, Some(&expected))
+                .await?;
             ensure!(
                 bytes.len() as u64 == expected.bytes()
                     && qed_core::sha256_hex(&bytes) == expected.sha256(),
@@ -728,20 +772,7 @@ impl RegistryRuntime {
             file.flush().await?;
         }
         // Do not reuse permission after a visibility or policy change during delivery.
-        ensure!(
-            self.reader
-                .resolve(
-                    &admission.manifest_sha256,
-                    &admission.transport_sha256,
-                    PublicArtifact::Coverage {
-                        verification_id: admission.verification_id,
-                        attestation_sha256: &admission.attestation_sha256,
-                    }
-                )
-                .await?
-                .is_some(),
-            "dependency admission changed during staging"
-        );
+        self.confirm_public_coverage(&admission).await?;
         let evidence = RegistryDependencyEvidence {
             manifest_sha256: admission.manifest_sha256,
             transport_sha256: admission.transport_sha256,
