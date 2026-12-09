@@ -222,6 +222,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native registry example reports and toolchain manifest"]
+    fn actual_registry_example_is_eligible_for_ordinary_coverage() {
+        use crate::import_observation::{FrozenImportHashes, Mode, Observer, Root, RootRole, read};
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("QED_REGISTRY_EXAMPLE_FIXTURE").unwrap());
+        let toolchain = qed_core::package::ToolchainManifest::from_canonical(
+            &std::fs::read(std::env::var_os("QED_FROZEN_TOOLCHAIN_MANIFEST").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let names =
+            ["QedRegistryBase", "QedRegistryListSum", "QedRegistryScalar"].map(str::to_owned);
+        let mut observed = Vec::new();
+        for (kind, observer) in [("lean", Observer::Lean), ("lean4lean", Observer::Lean4Lean)] {
+            let raw = dir.join(format!("raw-{kind}"));
+            let report = read(&raw.join("fresh.json")).unwrap();
+            let roots = report
+                .roots
+                .iter()
+                .cloned()
+                .zip([RootRole::Toolchain, RootRole::Solution, RootRole::Synthetic])
+                .map(|(path, role)| Root { path, role })
+                .collect::<Vec<_>>();
+            let release = roots[0].path.parent().unwrap().parent().unwrap();
+            let mut fresh_hashes =
+                FrozenImportHashes::new(release, &toolchain, &toolchain.digest().unwrap(), &roots)
+                    .unwrap();
+            let fresh = fresh_hashes
+                .bind(report, Mode::Fresh, "QedRoot", observer)
+                .unwrap();
+            let mut module_hashes = FrozenImportHashes::new(
+                release,
+                &toolchain,
+                &toolchain.digest().unwrap(),
+                &roots[..2],
+            )
+            .unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let bound = module_hashes
+                    .bind(
+                        read(&raw.join(format!("{i}.json"))).unwrap(),
+                        Mode::Module,
+                        name,
+                        observer,
+                    )
+                    .unwrap();
+                crate::import_coverage::check_package_ordinary_coverage(&fresh, &bound, observer)
+                    .unwrap();
+                let current = ObservedModuleDeclarations {
+                    module: name.clone(),
+                    names: bound.observation.target_run_declared_names.unwrap(),
+                };
+                if observer == Observer::Lean {
+                    observed.push(current);
+                } else {
+                    assert_eq!(observed[i], current);
+                }
+            }
+        }
+        let export = Export::parse(
+            std::fs::File::open(dir.join("project.ndjson")).unwrap(),
+            Limits::default(),
+        )
+        .unwrap();
+        let coverage = checked_package_declarations(&export, &names, &observed).unwrap();
+        assert_eq!(
+            coverage
+                .modules
+                .iter()
+                .map(|m| m.declarations.len())
+                .collect::<Vec<_>>(),
+            [0, 3, 2]
+        );
+        println!(
+            "{} independently observed declarations in {} modules",
+            5,
+            coverage.modules.len()
+        );
+    }
+
+    #[test]
     fn exact_observed_base_declarations_bind_values_and_axioms() {
         let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
         let evidence =
