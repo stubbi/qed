@@ -3815,7 +3815,19 @@ async fn run_project_input(
     let deps = if rec.decided() || registry_selected {
         Vec::new()
     } else {
-        manifest_packages(&project_dir)
+        match manifest_packages(&project_dir) {
+            Ok(deps) => deps,
+            Err(why) => {
+                rec.trusted(
+                    "fetch:dependencies",
+                    StepKind::Fetch,
+                    vec!["qed-verify".into(), "dependencies".into()],
+                    |_| (StepVerdict::Fault, why, BTreeMap::new()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
     };
     // A package of the environment at another revision would be built under the environment's
     // module roots, which a run may not use; say so before anything is fetched or built.
@@ -3837,7 +3849,7 @@ async fn run_project_input(
     let gitconfig = wtmp.join("gitconfig");
     let provided: Vec<(String, PathBuf)> = deps
         .iter()
-        .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
+        .filter(|d| d.subdirectory.is_none() && ctx.env.packages.get(&d.name) == Some(&d.rev))
         .filter_map(|d| {
             ctx.env
                 .packages_dir
@@ -3903,8 +3915,13 @@ async fn run_project_input(
             )
             .await;
         // The fetch step ran the packages' lakefiles with write access to the project's directory.
+        let subdirs: BTreeMap<_, _> = deps
+            .iter()
+            .filter_map(|d| d.subdirectory.as_ref().map(|p| (d.name.clone(), p.clone())))
+            .collect();
         if o.ok()
-            && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
+            && let Err(why) =
+                libraries::refuse_compiled_dependencies(&project_dir, &provided, &subdirs)
         {
             let s = &mut rec.steps[idx as usize];
             s.verdict = StepVerdict::Fault;
@@ -3921,7 +3938,7 @@ async fn run_project_input(
         None => deps
             .iter()
             .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-            .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
+            .map(|d| lib_of(&d.checkout_project(&project_dir)))
             .collect(),
     };
     if build_idx.is_none() && rec.decided() {
@@ -4786,6 +4803,16 @@ struct Package {
     name: String,
     rev: String,
     url: String,
+    subdirectory: Option<String>,
+}
+impl Package {
+    fn checkout_project(&self, project: &Path) -> PathBuf {
+        let root = project.join(".lake/packages").join(&self.name);
+        self.subdirectory
+            .as_ref()
+            .map(|path| root.join(path))
+            .unwrap_or(root)
+    }
 }
 
 /// The packages the manifest pins at another revision than the environment has.
@@ -4793,8 +4820,19 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
     deps.iter()
         .filter_map(|d| {
             let have = env.get(&d.name)?;
-            (*have != d.rev)
-                .then(|| format!("{} at {} (the environment has {have})", d.name, d.rev))
+            if *have != d.rev {
+                Some(format!(
+                    "{} at {} (the environment has {have})",
+                    d.name, d.rev
+                ))
+            } else {
+                d.subdirectory.as_ref().map(|path| {
+                    format!(
+                        "{} at {} in {path} (the environment provides its root)",
+                        d.name, d.rev
+                    )
+                })
+            }
         })
         .collect()
 }
@@ -4802,32 +4840,44 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
 /// The packages `lake-manifest.json` pins, read with a size cap. The manifest is untrusted: what is
 /// read here only decides which of the environment's packages to mount; Lake does the fetching in
 /// the sandbox. Names are restricted so that they stay single path segments.
-fn manifest_packages(project: &Path) -> Vec<Package> {
+fn manifest_packages(project: &Path) -> Result<Vec<Package>, String> {
     let Ok(bytes) = local::read_capped(&project.join("lake-manifest.json"), 1 << 20) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    v["packages"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let name = p["name"].as_str()?;
-                    let ok = !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                    ok.then(|| Package {
-                        name: name.to_string(),
-                        rev: p["rev"].as_str().unwrap_or_default().to_string(),
-                        url: p["url"].as_str().unwrap_or_default().to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(packages) = v["packages"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut output = Vec::new();
+    for p in packages {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let subdirectory = match p.get("subDir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(
+                crate::spec::project_path(path)
+                    .map_err(|e| format!("invalid dependency directory for {name}: {e}"))?,
+            ),
+            _ => return Err(format!("invalid dependency directory for {name}")),
+        };
+        output.push(Package {
+            name: name.to_string(),
+            rev: p["rev"].as_str().unwrap_or_default().to_string(),
+            url: p["url"].as_str().unwrap_or_default().to_string(),
+            subdirectory,
+        });
+    }
+    Ok(output)
 }
 
 /// For local runs behind an HTTP proxy: `QED_FETCH_PROXY` is passed to fetch steps, and the CA
@@ -5205,6 +5255,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_git_package_uses_its_exact_project_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let lock = project.join("lake-manifest.json");
+        std::fs::write(&lock, br#"{"packages":[{"name":"base","rev":"abc","subDir":"lean/base"},{"name":"other","rev":"def","subDir":null}]}"#).unwrap();
+        let deps = manifest_packages(project).unwrap();
+        assert_eq!(
+            deps[0]
+                .checkout_project(project)
+                .join(".lake/build/lib/lean"),
+            project.join(".lake/packages/base/lean/base/.lake/build/lib/lean")
+        );
+        assert_eq!(
+            deps[1].checkout_project(project),
+            project.join(".lake/packages/other")
+        );
+        assert_eq!(
+            replaced_packages(&deps, &BTreeMap::from([("base".into(), "abc".into())])).len(),
+            1
+        );
+        std::fs::write(
+            &lock,
+            br#"{"packages":[{"name":"base","subDir":"../other"}]}"#,
+        )
+        .unwrap();
+        assert!(manifest_packages(project).is_err());
+    }
+
+    #[test]
     fn a_package_the_environment_has_at_another_revision_is_refused() {
         let env = BTreeMap::from([
             ("mathlib".to_string(), "aaa".to_string()),
@@ -5214,6 +5293,7 @@ mod tests {
             name: name.into(),
             rev: rev.into(),
             url: String::new(),
+            subdirectory: None,
         };
         assert!(replaced_packages(&[p("mathlib", "aaa"), p("dep", "x")], &env).is_empty());
         assert_eq!(

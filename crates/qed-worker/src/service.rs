@@ -31,6 +31,17 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         qed_core::db::wait_for_schema(&pool, SCHEMA_WAIT).await?;
         pool.close().await;
         let app = Arc::new(app::App::new(config).await?);
+        if serve {
+            // Only the authoritative long-running worker reconciles the current
+            // public delivery policy. CLI and drain processes cannot overwrite it.
+            qed_core::db::package_admission::reconcile_public_package_policy(
+                &app.pool,
+                app.registry_packages
+                    .as_ref()
+                    .map(|runtime| &runtime.policy),
+            )
+            .await?;
+        }
         let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
         Ok::<_, anyhow::Error>((app, trust))
     };

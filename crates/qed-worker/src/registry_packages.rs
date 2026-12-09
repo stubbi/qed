@@ -12,8 +12,8 @@ use qed_core::{
         package_admission::{
             AdmissionInput, CurrentSourcePolicy, PendingCapture, PendingCaptureInput,
             PendingCaptureKey, PendingCaptureState, PendingObject, PendingPackageIndex,
-            PublicArtifact, PublicPackageAdmission, PublicPackageIndex, PublicSourceEntitlement,
-            RedistributionLicense,
+            PublicArtifact, PublicPackageAdmission, PublicPackageIndex, PublicPackageReader,
+            PublicSourceEntitlement, RedistributionLicense,
         },
         package_artifacts::PgAllocationRecords,
         registry::CandidateInput,
@@ -225,6 +225,7 @@ pub struct RegistryRuntime {
     build: RegistryBuildProfile,
     pending: PendingPackageIndex,
     public: PublicPackageIndex,
+    reader: PublicPackageReader,
     pool: PgPool,
 }
 
@@ -279,6 +280,7 @@ impl RegistryRuntime {
         )?;
         let public =
             PublicPackageIndex::new(pool.clone(), storage.port.store_id().clone(), source_policy)?;
+        let reader = PublicPackageReader::new(pool.clone(), &policy)?;
         Ok(Self {
             policy,
             storage,
@@ -286,6 +288,7 @@ impl RegistryRuntime {
             build,
             pending,
             public,
+            reader,
             pool,
         })
     }
@@ -397,7 +400,7 @@ impl RegistryRuntime {
         artifact: PublicArtifact<'_>,
     ) -> anyhow::Result<Vec<u8>> {
         let version = self
-            .public
+            .reader
             .resolve(
                 &admission.manifest_sha256,
                 &admission.transport_sha256,
@@ -558,7 +561,7 @@ impl RegistryRuntime {
     ) -> anyhow::Result<RegistryDependencySelection> {
         let tc = profile.toolchain.digest()?;
         let discovery = self
-            .public
+            .reader
             .discover_source(&pin.repository, &pin.commit, &pin.subdirectory, &tc, 2)
             .await?;
         ensure!(
@@ -589,6 +592,35 @@ impl RegistryRuntime {
                 && inclusion.head().seq == admission.signed_head_seq
                 && inclusion.head().head == admission.signed_head_sha256,
             "the selected dependency admission differs from its independently checked inclusion"
+        );
+        let att = signed.attestation();
+        let mut captures = att
+            .steps
+            .iter()
+            .filter(|s| s.name == "capture:registry-package");
+        let capture = captures
+            .next()
+            .context("signed dependency capture step missing")?;
+        ensure!(
+            captures.next().is_none()
+                && !capture.counts
+                && capture.verdict == qed_core::run::StepVerdict::Ok
+                && capture
+                    .outputs
+                    .get("package_manifest_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&admission.manifest_sha256)
+                && capture
+                    .outputs
+                    .get("lake_transport_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&admission.transport_sha256)
+                && capture
+                    .outputs
+                    .get("coverage_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&admission.coverage_sha256),
+            "selected package does not match the signed dependency capture"
         );
         let manifest = PackageVersion::from_canonical(
             &self
@@ -690,11 +722,14 @@ impl RegistryRuntime {
         }
         // Do not reuse permission after a visibility or policy change during delivery.
         ensure!(
-            self.public
+            self.reader
                 .resolve(
                     &admission.manifest_sha256,
                     &admission.transport_sha256,
-                    PublicArtifact::Manifest
+                    PublicArtifact::Coverage {
+                        verification_id: admission.verification_id,
+                        attestation_sha256: &admission.attestation_sha256,
+                    }
                 )
                 .await?
                 .is_some(),
