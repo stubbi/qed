@@ -481,3 +481,86 @@ async fn failed_checkpoint_insert_rolls_back_entire_signature_batch() -> anyhow:
     assert_eq!(anchor_seqs(&pool).await?, head_seqs(&pool).await?);
     Ok(())
 }
+
+/// Measure the actual bounded signer against real PostgreSQL and the in-memory
+/// Merkle log. Run explicitly on a disposable local database; never contact Rekor.
+#[tokio::test]
+#[ignore = "local synthetic 100,000-entry throughput measurement"]
+async fn benchmark_bounded_signer_100k() -> anyhow::Result<()> {
+    use std::time::Instant;
+    let pool = crate::testing::pool()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("benchmark needs a disposable DATABASE_URL"))?;
+    let signer = as_signer(&pool).await;
+    let key = LogSigner::generate();
+    let memory = MemoryLog::default();
+    append(&pool, 1_000).await?;
+    let time = Instant::now();
+    assert_eq!(
+        sign_and_anchor_with(&signer, &key, Some(&memory)).await?,
+        Some(1_000)
+    );
+    println!(
+        "initial_entries=1000 heads=1 anchors=1 pass_ms={:.3}",
+        time.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let time = Instant::now();
+    append(&pool, 99_000).await?;
+    println!(
+        "fixture_append_entries=99000 ms={:.3}",
+        time.elapsed().as_secs_f64() * 1000.0
+    );
+    let mut expected = 1_000;
+    let mut head_count = 1;
+    for pass in 1..=4 {
+        expected =
+            (expected + (plan::CHECKPOINTS_PER_PASS * MAX_INCLUSION_SUFFIX) as u64).min(100_000);
+        let time = Instant::now();
+        assert_eq!(
+            sign_and_anchor_with(&signer, &key, Some(&memory)).await?,
+            Some(expected)
+        );
+        let elapsed = time.elapsed();
+        let heads = head_seqs(&pool).await?;
+        assert_eq!(anchor_seqs(&pool).await?, heads);
+        let new = heads.len() - head_count;
+        assert!(new <= plan::CHECKPOINTS_PER_PASS);
+        println!(
+            "entries=100000 backlog_pass={pass} new_heads={new} new_anchors={new} signed_seq={expected} pass_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        head_count = heads.len();
+    }
+    assert_eq!(expected, 100_000);
+    let time = Instant::now();
+    assert_eq!(
+        sign_and_anchor_with(&signer, &key, Some(&memory)).await?,
+        None
+    );
+    println!(
+        "entries=100000 no_op_pass_ms={:.3}",
+        time.elapsed().as_secs_f64() * 1000.0
+    );
+    append(&pool, 10).await?;
+    let time = Instant::now();
+    assert_eq!(
+        sign_and_anchor_with(&signer, &key, Some(&memory)).await?,
+        Some(100_010)
+    );
+    println!(
+        "entries=100010 incremental_head=1 anchor=1 pass_ms={:.3}",
+        time.elapsed().as_secs_f64() * 1000.0
+    );
+    let heads = head_seqs(&pool).await?;
+    assert_eq!(heads.len(), 27);
+    assert_eq!(anchor_seqs(&pool).await?, heads);
+    assert!(
+        heads
+            .windows(2)
+            .all(|w| w[1] - w[0] <= MAX_INCLUSION_SUFFIX as i64)
+    );
+    let latest = dblog::latest_head(&pool).await?.unwrap();
+    assert!(verify_head(&key.verifying_key(), &latest));
+    Ok(())
+}

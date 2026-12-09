@@ -84,32 +84,22 @@ pub enum ChainError {
     Digest(u64),
 }
 
-/// Check the next seal against an already verified predecessor (or genesis).
-/// This is the same invariant as verify_chain, exposed for bounded streaming readers.
-pub fn verify_next_entry(prev: Option<&Entry>, e: &Entry) -> Result<(), ChainError> {
-    let want_seq = match prev {
-        Some(p) => p.seq.checked_add(1).ok_or(ChainError::Sequence(e.seq))?,
-        None => 1,
-    };
-    if e.seq != want_seq {
-        return Err(ChainError::Sequence(e.seq));
-    }
-    let want_prev = prev.map_or(GENESIS, |p| p.entry_sha256.as_str());
-    if e.prev != want_prev {
-        return Err(ChainError::Link(e.seq));
-    }
-    if entry_sha256(e.seq, &e.prev, &e.attestation_sha256) != e.entry_sha256 {
-        return Err(ChainError::Digest(e.seq));
-    }
-    Ok(())
-}
-
 /// Re-check every seal and link of a chain that starts at entry 1. Returns the head, or `None`
 /// for an empty log.
 pub fn verify_chain(entries: &[Entry]) -> Result<Option<Entry>, ChainError> {
     let mut prev: Option<&Entry> = None;
     for e in entries {
-        verify_next_entry(prev, e)?;
+        let want_seq = prev.map_or(1, |p| p.seq + 1);
+        if e.seq != want_seq {
+            return Err(ChainError::Sequence(e.seq));
+        }
+        let want_prev = prev.map_or(GENESIS, |p| p.entry_sha256.as_str());
+        if e.prev != want_prev {
+            return Err(ChainError::Link(e.seq));
+        }
+        if entry_sha256(e.seq, &e.prev, &e.attestation_sha256) != e.entry_sha256 {
+            return Err(ChainError::Digest(e.seq));
+        }
         prev = Some(e);
     }
     Ok(prev.cloned())

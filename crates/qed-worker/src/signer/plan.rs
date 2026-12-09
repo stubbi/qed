@@ -4,7 +4,8 @@
 use anyhow::ensure;
 use ed25519_dalek::VerifyingKey;
 use qed_core::{
-    log::{Entry, MAX_INCLUSION_SUFFIX, SignedHead, key_id, verify_head, verify_next_entry},
+    db::log::verify_next_entry,
+    log::{Entry, MAX_INCLUSION_SUFFIX, SignedHead, key_id, verify_head},
     module::is_sha256,
 };
 
