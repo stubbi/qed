@@ -1,8 +1,8 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use qed_core::package::{
-    BuildInputs, ClosurePlan, ClosureRequest, ImportPart, LakeOverrideVersion,
-    PACKAGE_BUILD_SCHEMA, PartKind, Platform, Scope, SourceTree, ToolchainModuleParts,
+    BuildInputs, ClosurePlan, ClosureRequest, ImportPart, PACKAGE_BUILD_SCHEMA, PartKind, Platform,
+    RegistryBuildProfile, Scope, SourceTree, ToolchainManifest, ToolchainModuleParts,
     ToolchainSelection, resolve_closure,
 };
 use qed_verify::{
@@ -18,11 +18,14 @@ fn setup(
     SourceTree,
     BuildInputs,
     ClosurePlan,
+    ToolchainManifest,
+    RegistryBuildProfile,
 ) {
     let work = root.join("run");
     let toolchain = root.join("toolchain");
     fs::create_dir_all(toolchain.join("bin")).unwrap();
-    fs::write(toolchain.join("bin/lake"), b"fixture tool").unwrap();
+    fs::write(toolchain.join("bin/lake"), b"fixture lake").unwrap();
+    fs::write(toolchain.join("bin/lean"), b"fixture lean").unwrap();
     for dir in [
         "source",
         "dependencies",
@@ -50,6 +53,27 @@ fn setup(
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
     }
     let source_tree = capture_source_tree(&source).unwrap();
+    let platform = Platform {
+        os: "linux".into(),
+        architecture: "amd64".into(),
+        variant: String::new(),
+    };
+    let tc_manifest = ToolchainManifest::new(
+        "leanprover/lean4:v4.33.1".into(),
+        platform.clone(),
+        "b".repeat(64),
+        qed_core::sha256_hex(b"fixture lean"),
+        qed_core::sha256_hex(b"fixture lake"),
+        vec![ToolchainModuleParts {
+            module: "Init".into(),
+            parts: vec![ImportPart {
+                kind: PartKind::Olean,
+                sha256: "d".repeat(64),
+            }],
+        }],
+    )
+    .unwrap();
+    let profile = RegistryBuildProfile::new(tc_manifest.release(), &"c".repeat(64)).unwrap();
     let inputs = BuildInputs {
         schema: PACKAGE_BUILD_SCHEMA.into(),
         package: "base".into(),
@@ -57,13 +81,9 @@ fn setup(
         commit: "a".repeat(40),
         subdirectory: String::new(),
         source_tree_sha256: source_tree.digest().unwrap(),
-        toolchain_manifest_sha256: "b".repeat(64),
-        platform: Platform {
-            os: "linux".into(),
-            architecture: "x86_64".into(),
-            variant: String::new(),
-        },
-        build_profile_sha256: "c".repeat(64),
+        toolchain_manifest_sha256: tc_manifest.digest().unwrap(),
+        platform,
+        build_profile_sha256: profile.digest().unwrap(),
         dependency_edges: vec![],
         declared_inputs: vec![],
     };
@@ -76,23 +96,24 @@ fn setup(
         dependencies: vec![],
     };
     let roots = ["Init".into()];
-    let modules = [ToolchainModuleParts {
-        module: "Init".into(),
-        parts: vec![ImportPart {
-            kind: PartKind::Olean,
-            sha256: "d".repeat(64),
-        }],
-    }];
     let selection = ToolchainSelection {
         manifest_sha256: &request.toolchain_manifest_sha256,
         platform: &request.platform,
         roots: &roots,
-        modules: &modules,
+        modules: tc_manifest.modules(),
         authorized_for: Scope::Public,
         qualified: true,
     };
     let plan = resolve_closure(&request, &selection, &[]).unwrap();
-    (work, toolchain, source_tree, inputs, plan)
+    (
+        work,
+        toolchain,
+        source_tree,
+        inputs,
+        plan,
+        tc_manifest,
+        profile,
+    )
 }
 
 fn spec<'a>(
@@ -101,16 +122,18 @@ fn spec<'a>(
     inputs: &'a BuildInputs,
     source_tree: &'a SourceTree,
     closure: &'a ClosurePlan,
+    tc_manifest: &'a ToolchainManifest,
+    profile: &'a RegistryBuildProfile,
 ) -> RegistryBuildSpec<'a> {
     RegistryBuildSpec {
         work,
         toolchain,
-        toolchain_tag: "leanprover/lean4:v4.33.1",
+        toolchain_manifest: tc_manifest,
+        build_profile: profile,
         inputs,
         source_tree,
         closure,
         selected_packages: &[],
-        override_version: LakeOverrideVersion::V1_2,
         timeout: Duration::from_secs(120),
     }
 }
@@ -118,8 +141,18 @@ fn spec<'a>(
 #[test]
 fn prepared_build_binds_actual_source_and_exact_closure_before_staging() {
     let temp = tempfile::tempdir().unwrap();
-    let (work, tc, source, inputs, closure) = setup(&temp.path().canonicalize().unwrap());
-    let bound = RegistryBuildPlan::prepare(spec(&work, &tc, &inputs, &source, &closure)).unwrap();
+    let (work, tc, source, inputs, closure, tc_manifest, profile) =
+        setup(&temp.path().canonicalize().unwrap());
+    let bound = RegistryBuildPlan::prepare(spec(
+        &work,
+        &tc,
+        &inputs,
+        &source,
+        &closure,
+        &tc_manifest,
+        &profile,
+    ))
+    .unwrap();
     assert_eq!(bound.build_key(), inputs.key().unwrap());
     assert_eq!(bound.source_tree_sha256(), inputs.source_tree_sha256);
     assert_eq!(bound.closure_sha256(), closure.digest().unwrap());
@@ -131,9 +164,21 @@ fn prepared_build_binds_actual_source_and_exact_closure_before_staging() {
 #[test]
 fn wrong_source_or_profile_refuses_before_output_scaffold() {
     let temp = tempfile::tempdir().unwrap();
-    let (work, tc, source, mut inputs, closure) = setup(&temp.path().canonicalize().unwrap());
+    let (work, tc, source, mut inputs, closure, tc_manifest, profile) =
+        setup(&temp.path().canonicalize().unwrap());
     inputs.build_profile_sha256 = "e".repeat(64);
-    assert!(RegistryBuildPlan::prepare(spec(&work, &tc, &inputs, &source, &closure)).is_err());
+    assert!(
+        RegistryBuildPlan::prepare(spec(
+            &work,
+            &tc,
+            &inputs,
+            &source,
+            &closure,
+            &tc_manifest,
+            &profile
+        ))
+        .is_err()
+    );
     assert!(!work.join("source/.lake").exists());
     inputs.build_profile_sha256 = closure.request().build_profile_sha256.clone();
     fs::write(
@@ -141,6 +186,38 @@ fn wrong_source_or_profile_refuses_before_output_scaffold() {
         "theorem changed : True := True.intro\n",
     )
     .unwrap();
-    assert!(RegistryBuildPlan::prepare(spec(&work, &tc, &inputs, &source, &closure)).is_err());
+    assert!(
+        RegistryBuildPlan::prepare(spec(
+            &work,
+            &tc,
+            &inputs,
+            &source,
+            &closure,
+            &tc_manifest,
+            &profile
+        ))
+        .is_err()
+    );
+    assert!(!work.join("source/.lake").exists());
+}
+
+#[test]
+fn exact_toolchain_binary_is_required() {
+    let temp = tempfile::tempdir().unwrap();
+    let (work, tc, source, inputs, closure, tc_manifest, profile) =
+        setup(&temp.path().canonicalize().unwrap());
+    fs::write(tc.join("bin/lake"), b"another lake").unwrap();
+    assert!(
+        RegistryBuildPlan::prepare(spec(
+            &work,
+            &tc,
+            &inputs,
+            &source,
+            &closure,
+            &tc_manifest,
+            &profile
+        ))
+        .is_err()
+    );
     assert!(!work.join("source/.lake").exists());
 }

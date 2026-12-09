@@ -78,3 +78,26 @@ fn rejects_incomplete_and_conflicting_inventory() {
         .is_err()
     );
 }
+
+#[test]
+fn build_profile_binds_exact_image_and_release_reader() {
+    use qed_core::package::{LakeOverrideVersion, RegistryBuildProfile};
+    let old = RegistryBuildProfile::new("leanprover/lean4:v4.33.1", &hash('a')).unwrap();
+    let new = RegistryBuildProfile::new("leanprover/lean4:v4.36.0", &hash('a')).unwrap();
+    assert_eq!(old.override_version(), LakeOverrideVersion::V1_2);
+    assert_eq!(new.override_version(), LakeOverrideVersion::V1_3);
+    assert_ne!(old.digest().unwrap(), new.digest().unwrap());
+    assert_ne!(
+        old.digest().unwrap(),
+        RegistryBuildProfile::new(old.release(), &hash('b'))
+            .unwrap()
+            .digest()
+            .unwrap()
+    );
+    assert_eq!(
+        old,
+        RegistryBuildProfile::from_canonical(&old.canonical_bytes().unwrap()).unwrap()
+    );
+    assert!(RegistryBuildProfile::new("leanprover/lean4:v4.34.0", &hash('a')).is_err());
+    assert!(RegistryBuildProfile::new(old.release(), "latest").is_err());
+}

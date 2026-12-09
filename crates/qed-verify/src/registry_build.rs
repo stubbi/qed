@@ -11,8 +11,8 @@ use std::{fs, io::Write, path::Path, time::Duration};
 
 use anyhow::{Context as _, ensure};
 use qed_core::package::{
-    BuildInputs, ClosurePlan, LakeOverrideVersion, LakeSourcePins, PackageVersion, SourceTree,
-    project_lake_overrides,
+    BuildInputs, ClosurePlan, LakeSourcePins, PackageVersion, RegistryBuildProfile, SourceTree,
+    ToolchainManifest, project_lake_overrides,
 };
 
 use crate::{
@@ -24,12 +24,12 @@ use crate::{
 pub struct RegistryBuildSpec<'a> {
     pub work: &'a Path,
     pub toolchain: &'a Path,
-    pub toolchain_tag: &'a str,
+    pub toolchain_manifest: &'a ToolchainManifest,
+    pub build_profile: &'a RegistryBuildProfile,
     pub inputs: &'a BuildInputs,
     pub source_tree: &'a SourceTree,
     pub closure: &'a ClosurePlan,
     pub selected_packages: &'a [&'a PackageVersion],
-    pub override_version: LakeOverrideVersion,
     pub timeout: Duration,
 }
 
@@ -61,12 +61,12 @@ impl RegistryBuildPlan {
         let RegistryBuildSpec {
             work,
             toolchain,
-            toolchain_tag,
+            toolchain_manifest,
+            build_profile,
             inputs,
             source_tree,
             closure,
             selected_packages,
-            override_version,
             timeout,
         } = spec;
         let build_key = inputs.key()?;
@@ -76,6 +76,16 @@ impl RegistryBuildPlan {
             "staged source identity differs from the selected build"
         );
         let request = closure.request();
+        ensure!(
+            toolchain_manifest.digest()? == inputs.toolchain_manifest_sha256
+                && toolchain_manifest.platform() == &inputs.platform
+                && toolchain_manifest.release() == build_profile.release()
+                && build_profile.digest()? == inputs.build_profile_sha256
+                && qed_core::canonical::sha256_of_serializable(&toolchain_manifest.modules())?
+                    == closure.toolchain_inventory_sha256()
+                && toolchain_manifest.roots() == closure.toolchain_roots(),
+            "toolchain or build profile differs from the selected inputs"
+        );
         ensure!(
             request.toolchain_manifest_sha256 == inputs.toolchain_manifest_sha256
                 && request.build_profile_sha256 == inputs.build_profile_sha256
@@ -94,10 +104,24 @@ impl RegistryBuildPlan {
             !toolchain.starts_with(work) && !work.starts_with(toolchain),
             "toolchain and package run must be separate"
         );
+        for (binary, expected) in [
+            ("bin/lean", toolchain_manifest.lean_sha256()),
+            ("bin/lake", toolchain_manifest.lake_sha256()),
+        ] {
+            let path = toolchain.join(binary);
+            ensure!(
+                path.symlink_metadata()?.is_file()
+                    && path.canonicalize()? == path
+                    && crate::pipeline::file_sha256(&path)? == expected,
+                "selected toolchain binary differs from its immutable identity"
+            );
+        }
         let source = work.join("source");
         let control = work.join("control");
         crate::package_build::empty_directory(&control)?;
         verify_source_tree(&source, source_tree)?;
+        crate::libraries::refuse_compiled(&source, None).map_err(anyhow::Error::msg)?;
+        let toolchain_tag = toolchain_manifest.release();
         // All reads here are now from the frozen measured source tree.
         let source_toolchain = crate::package_build::file_bytes(&source.join("lean-toolchain"))?;
         ensure!(
@@ -113,8 +137,12 @@ impl RegistryBuildPlan {
             pins.package() == inputs.package,
             "lockfile package differs from the selected build"
         );
-        let projection =
-            project_lake_overrides(&pins, closure, selected_packages, override_version)?;
+        let projection = project_lake_overrides(
+            &pins,
+            closure,
+            selected_packages,
+            build_profile.override_version(),
+        )?;
         let closure_sha256 = closure.digest()?;
         ensure!(
             projection.closure_plan_sha256() == closure_sha256
