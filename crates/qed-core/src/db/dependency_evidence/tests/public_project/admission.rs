@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     canonical,
     db::package_admission::{
-        AdmissionInput, PackageObserver, PublicArtifact, PublicPackageIndex,
-        PublicSourceEntitlement, RedistributionLicense,
+        AdmissionInput, CurrentSourcePolicy, PackageObserver, PendingCaptureInput,
+        PendingCaptureState, PendingObject, PendingPackageIndex, PublicArtifact,
+        PublicPackageIndex, PublicSourceEntitlement, RedistributionLicense,
     },
     package::{
         artifacts::{ArtifactDigest, StoreId},
@@ -41,9 +42,16 @@ fn artifact(path: &str, raw: &[u8], role: ArtifactRole) -> Artifact {
 }
 impl PackageFixture {
     async fn new(pool: &PgPool) -> anyhow::Result<Self> {
-        Self::with_registry_build(pool, true).await
+        Self::with_options(pool, true, true).await
     }
     async fn with_registry_build(pool: &PgPool, registry_build: bool) -> anyhow::Result<Self> {
+        Self::with_options(pool, registry_build, true).await
+    }
+    async fn with_options(
+        pool: &PgPool,
+        registry_build: bool,
+        signed: bool,
+    ) -> anyhow::Result<Self> {
         let source = b"theorem t : True := True.intro\n";
         let lock = b"{\"lock\":\"fixture\"}";
         let tree = SourceTree::new(vec![
@@ -180,12 +188,14 @@ impl PackageFixture {
             let mut capture=att.steps[1].clone();capture.idx=6;capture.name="capture:registry-package".into();capture.kind=StepKind::Analyze;capture.counts=false;capture.sandbox="trusted".into();capture.outputs=BTreeMap::from([("package_manifest_sha256".into(),serde_json::json!(digest)),("coverage_sha256".into(),serde_json::json!(hash(&coverage))),("coverage_bytes".into(),serde_json::json!(coverage.len())),("lake_transport_sha256".into(),serde_json::json!(transport_sha))]);att.steps.push(capture);
             let mut seal=att.steps[6].clone();seal.idx=7;seal.name="seal".into();seal.kind=StepKind::Seal;seal.counts=true;seal.outputs=BTreeMap::new();att.steps.push(seal);
         }).await?;
-        let (signer, _) = signer(1);
-        insert_head(
-            pool,
-            &signer.sign_head(proof.entry.seq, &proof.entry.entry_sha256),
-        )
-        .await?;
+        if signed {
+            let (signer, _) = signer(1);
+            insert_head(
+                pool,
+                &signer.sign_head(proof.entry.seq, &proof.entry.entry_sha256),
+            )
+            .await?;
+        }
         Ok(Self {
             version,
             tree,
@@ -214,6 +224,28 @@ impl PackageFixture {
     fn input<'a>(&'a self, evidence: &'a PublicProjectLogEvidence) -> AdmissionInput<'a> {
         AdmissionInput {
             evidence,
+            version: &self.version,
+            source_tree: &self.tree,
+            toolchain_manifest: &self.toolchain,
+            build_profile: &self.profile,
+            transport: &self.transport,
+            raw_mapping: &self.raw_map,
+            coverage: &self.coverage,
+            module_views: &self.views,
+            entitlement: self.entitlement(),
+        }
+    }
+    fn policy(&self) -> CurrentSourcePolicy {
+        CurrentSourcePolicy::new(
+            self.entitlement().policy_sha256.into(),
+            vec![self.entitlement().review_evidence_sha256.into()],
+        )
+        .unwrap()
+    }
+    fn pending_input(&self) -> PendingCaptureInput<'_> {
+        PendingCaptureInput {
+            verification_id: self.proof.verification,
+            attestation: &self.proof.attestation,
             version: &self.version,
             source_tree: &self.tree,
             toolchain_manifest: &self.toolchain,
@@ -282,11 +314,7 @@ async fn exact_public_package_admission_and_delivery() -> anyhow::Result<()> {
     let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
     f.select_all(&admin, None).await?;
     let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
-    let index = PublicPackageIndex::new(
-        worker,
-        f.store.clone(),
-        f.entitlement().policy_sha256.into(),
-    )?;
+    let index = PublicPackageIndex::new(worker, f.store.clone(), f.policy())?;
     let admission = index.admit(f.input(&evidence)).await?;
     let version = f.version.digest()?;
     let transport = f
@@ -398,7 +426,11 @@ async fn exact_public_package_admission_and_delivery() -> anyhow::Result<()> {
         observed.key().artifact().sha256(),
         hash(&f.coverage_inputs[3])
     );
-    let stale = PublicPackageIndex::new(admin.clone(), f.store.clone(), "9".repeat(64))?;
+    let stale = PublicPackageIndex::new(
+        admin.clone(),
+        f.store.clone(),
+        CurrentSourcePolicy::new("9".repeat(64), vec![])?,
+    )?;
     assert!(
         !stale
             .contains_exact(&f.version.build_key, &version, &transport)
@@ -451,11 +483,7 @@ async fn missing_selection_or_inexact_policy_never_admits() -> anyhow::Result<()
     let (_, key) = signer(1);
     let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
     f.select_all(&admin, Some(&hash(b"archive"))).await?;
-    let index = PublicPackageIndex::new(
-        admin.clone(),
-        f.store.clone(),
-        f.entitlement().policy_sha256.into(),
-    )?;
+    let index = PublicPackageIndex::new(admin.clone(), f.store.clone(), f.policy())?;
     assert!(index.admit(f.input(&evidence)).await.is_err());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from registry_package_admissions")
@@ -491,11 +519,7 @@ async fn missing_raw_view_root_or_descriptor_refuses_public_admission() -> anyho
             _ => f.toolchain.digest()?,
         };
         f.select_all(&admin, Some(&omit)).await?;
-        let index = PublicPackageIndex::new(
-            admin.clone(),
-            f.store.clone(),
-            f.entitlement().policy_sha256.into(),
-        )?;
+        let index = PublicPackageIndex::new(admin.clone(), f.store.clone(), f.policy())?;
         assert!(index.admit(f.input(&evidence)).await.is_err());
         let version = f.version.digest()?;
         let transport = f
@@ -520,17 +544,202 @@ async fn ordinary_build_does_not_entitle_registry_capture_admission() -> anyhow:
     let (_, key) = signer(1);
     let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
     f.select_all(&admin, None).await?;
-    let index = PublicPackageIndex::new(
-        admin.clone(),
-        f.store.clone(),
-        f.entitlement().policy_sha256.into(),
-    )?;
+    let index = PublicPackageIndex::new(admin.clone(), f.store.clone(), f.policy())?;
     assert!(index.admit(f.input(&evidence)).await.is_err());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from registry_package_admissions")
             .fetch_one(&admin)
             .await?,
         0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_capture_waits_for_exact_signed_admission_and_never_delivers() -> anyhow::Result<()>
+{
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::with_options(&admin, true, false).await?;
+    f.select_all(&admin, None).await?;
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let policy = f.policy();
+    let pending = PendingPackageIndex::new(worker.clone(), f.store.clone(), policy.clone())?;
+    let public = PublicPackageIndex::new(worker, f.store.clone(), policy)?;
+    let key = pending.record(f.pending_input()).await?;
+    assert_eq!(pending.record(f.pending_input()).await?, key);
+    let waiting = pending.fetch(&key).await?.unwrap();
+    assert_eq!(waiting.state, PendingCaptureState::AwaitingSignedHead);
+    assert!(waiting.objects().is_none());
+    assert!(pending.ready(10).await?.is_empty());
+    let manifest = f.version.digest()?;
+    let transport = f
+        .transport
+        .digest(&manifest, &LakeMapping::parse(&f.raw_map)?)?;
+    assert!(
+        public
+            .resolve(&manifest, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    let (signer, verify) = signer(1);
+    insert_head(
+        &admin,
+        &signer.sign_head(f.proof.entry.seq, &f.proof.entry.entry_sha256),
+    )
+    .await?;
+    assert_eq!(
+        pending.ready(10).await?.as_slice(),
+        std::slice::from_ref(&key)
+    );
+    assert_eq!(
+        pending.ready_after(10, None).await?.as_slice(),
+        std::slice::from_ref(&key)
+    );
+    assert!(pending.ready_after(10, Some(&key)).await?.is_empty());
+    assert!(pending.ready(129).await.is_err());
+    let wrong = crate::db::package_admission::PendingCaptureKey {
+        verification_id: key.verification_id,
+        attestation_sha256: "9".repeat(64),
+    };
+    assert!(pending.fetch(&wrong).await?.is_none());
+    assert!(pending.ready_after(10, Some(&wrong)).await.is_err());
+    let ready = pending.fetch(&key).await?.unwrap();
+    assert_eq!(ready.state, PendingCaptureState::ReadyForSignedCheck);
+    assert_eq!(
+        ready
+            .artifact(&PendingObject::Manifest)
+            .unwrap()
+            .key()
+            .artifact()
+            .sha256(),
+        manifest
+    );
+    assert_eq!(
+        ready
+            .artifact(&PendingObject::ModuleView("Base.Core".into()))
+            .unwrap()
+            .key()
+            .artifact()
+            .sha256(),
+        hash(&f.views["Base.Core"])
+    );
+    assert_eq!(
+        ready.entitlement().unwrap().policy_sha256,
+        f.entitlement().policy_sha256
+    );
+    assert!(
+        public
+            .resolve(&manifest, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    let evidence = read_project(&admin, &f.proof, &verify).await?.unwrap();
+    public.admit(f.input(&evidence)).await?;
+    let admitted = pending.fetch(&key).await?.unwrap();
+    assert_eq!(admitted.state, PendingCaptureState::Admitted);
+    assert!(admitted.objects().is_none());
+    assert!(pending.ready(10).await?.is_empty());
+    assert!(
+        public
+            .resolve(&manifest, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_some()
+    );
+
+    let expected_policy = f.entitlement().policy_sha256;
+    let extended_policy = CurrentSourcePolicy::new(
+        expected_policy.into(),
+        vec![
+            "7".repeat(64),
+            f.entitlement().review_evidence_sha256.into(),
+        ],
+    )?;
+    let extended =
+        PublicPackageIndex::new(admin.clone(), f.store.clone(), extended_policy.clone())?;
+    let extended_pending =
+        PendingPackageIndex::new(admin.clone(), f.store.clone(), extended_policy)?;
+    assert_eq!(
+        extended_pending.fetch(&key).await?.unwrap().state,
+        PendingCaptureState::Admitted
+    );
+    assert!(
+        extended
+            .resolve(&manifest, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_some()
+    );
+    let removed_policy = CurrentSourcePolicy::new(expected_policy.into(), vec!["7".repeat(64)])?;
+    let removed = PublicPackageIndex::new(admin.clone(), f.store.clone(), removed_policy.clone())?;
+    let removed_pending = PendingPackageIndex::new(admin.clone(), f.store.clone(), removed_policy)?;
+    assert_eq!(
+        removed_pending.fetch(&key).await?.unwrap().state,
+        PendingCaptureState::PolicyChanged
+    );
+    assert!(removed_pending.ready(10).await?.is_empty());
+    assert!(
+        removed
+            .resolve(&manifest, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    assert!(removed_pending.record(f.pending_input()).await.is_err());
+    assert!(removed.admit(f.input(&evidence)).await.is_err());
+    let stale = PendingPackageIndex::new(
+        admin.clone(),
+        f.store.clone(),
+        CurrentSourcePolicy::new("9".repeat(64), vec![])?,
+    )?;
+    assert_eq!(
+        stale.fetch(&key).await?.unwrap().state,
+        PendingCaptureState::PolicyChanged
+    );
+    assert!(stale.ready(10).await?.is_empty());
+    sqlx::query("update projects set visibility='private' where id=$1")
+        .bind(f.proof.project)
+        .execute(&admin)
+        .await?;
+    assert_eq!(
+        pending.fetch(&key).await?.unwrap().state,
+        PendingCaptureState::Ineligible
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_missing_selection_or_late_link_is_refused() -> anyhow::Result<()> {
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::with_options(&admin, true, false).await?;
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let pending = PendingPackageIndex::new(worker.clone(), f.store.clone(), f.policy())?;
+    f.select_all(&admin, Some(&hash(&f.coverage_inputs[4])))
+        .await?;
+    assert!(pending.record(f.pending_input()).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from registry_package_pending")
+            .fetch_one(&admin)
+            .await?,
+        0
+    );
+    f.select_all(&admin, None).await?;
+    let key = pending.record(f.pending_input()).await?;
+    assert!(sqlx::query("insert into registry_package_pending_objects(scope_id,verification_id,attestation_sha256,kind,slot,qualifier,sha256,bytes) values($1,$2,$3,'file','late.lean','',$4,$5)").bind(Uuid::nil()).bind(key.verification_id).bind(&key.attestation_sha256).bind(hash(b"ordinary")).bind(8_i64).execute(&worker).await.is_err());
+    assert!(
+        sqlx::query("update registry_package_pending set source_policy_sha256=$1")
+            .bind("9".repeat(64))
+            .execute(&worker)
+            .await
+            .is_err()
+    );
+    let web = crate::db::roles::as_role(&admin, "qed_web_access").await;
+    assert!(
+        sqlx::query("select * from registry_package_pending_objects")
+            .execute(&web)
+            .await
+            .is_err()
     );
     Ok(())
 }

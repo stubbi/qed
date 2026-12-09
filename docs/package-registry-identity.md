@@ -480,9 +480,10 @@ to an explicit reviewed redistribution decision. The first permitted SPDX
 identifiers are MIT, Apache-2.0, BSD-2-Clause and BSD-3-Clause. A licence string
 or repository URL does not establish rights. The independently reviewed policy
 and review evidence must exist in the coordinator's trusted store. The adapter
-uses the configured current policy digest; an older policy's admission cannot
-authorize delivery under a different policy. Individual revocation requires
-advancing that reviewed policy or refusing the request in the coordinator.
+uses the configured current policy semantics digest and exact reviewed source
+evidence digest allowlist. An older policy cannot authorize delivery under
+different semantics. Adding an unrelated reviewed source does not remove prior
+permission. Removing a review digest refuses subsequent delivery.
 
 The initial admission profile is dependency-free ordinary Lean 4.33.1. It
 requires the exact successful counted `build:registry-project` step and the
@@ -512,3 +513,26 @@ path or a delivery URL. The actual allocated-artifact reader must still verify
 the exact version's bytes. The web and log signer roles have no raw access to
 these tables. There is no route, pending-capture promotion or worker selection
 in this migration. Admission before a signed head is unavailable.
+
+
+## Pending package capture before a signed head
+
+Migration 0407 retains one immutable capture for the exact public verification,
+sealed passing attestation, log entry and reviewed source decision. It uses the
+same descriptor and coverage validation as the signed admission path, except
+that a signed head need not exist yet. Every descriptor and evidence file has an
+exact public immutable artifact selection in the configured store. Objects and
+header commit together; the object roster is sealed once the header exists.
+PostgreSQL stores identities and references, not the artifact bytes.
+
+The trusted coordinator can enumerate a bounded batch of candidates covered by
+an available log head. A covering-head observation is not a signature check.
+An exact pending fetch classifies the current state and gives internal allocation
+versions only for candidates ready for the signed check. The coordinator must
+read and verify those bytes, obtain the exact independently verified signed
+public project evidence, and call the separate public admission transaction.
+Pending records cannot authorize any public delivery. The public index accepts
+only a signed admission. Successful admission is derived from that immutable
+index rather than a pending-record update. The pending fetch distinguishes a
+missing covering head from a head beyond the supported proof bound, revoked
+source policy, changed store, ineligible current run or conflicting admission.

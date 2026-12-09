@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    attestation::Attestation,
     db::dependency_evidence::PublicProjectLogEvidence,
     module::is_sha256,
     package::{
@@ -21,7 +22,12 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 mod identity;
+mod pending;
 use identity::{AdmissionRow, ArchiveLink, CoverageLink, Link, TransportRow, VersionRow, validate};
+pub use pending::{
+    PendingCapture, PendingCaptureKey, PendingCaptureState, PendingObject, PendingObjectSelection,
+    PendingPackageIndex,
+};
 
 /// Deliberately narrow, explicitly reviewed redistribution policies. A licence name alone is
 /// not evidence of rights. The trusted coordinator establishes the current source policy for
@@ -60,6 +66,66 @@ pub struct PublicSourceEntitlement<'a> {
 
 pub struct AdmissionInput<'a> {
     pub evidence: &'a PublicProjectLogEvidence,
+    pub version: &'a PackageVersion,
+    pub source_tree: &'a SourceTree,
+    pub toolchain_manifest: &'a ToolchainManifest,
+    pub build_profile: &'a RegistryBuildProfile,
+    pub transport: &'a LakeTransport,
+    pub raw_mapping: &'a [u8],
+    pub coverage: &'a [u8],
+    pub module_views: &'a BTreeMap<String, Vec<u8>>,
+    pub entitlement: PublicSourceEntitlement<'a>,
+}
+
+/// Current reviewed source policy. The semantics digest names the reviewed policy version;
+/// membership names independent exact source decisions. Changing unrelated rules leaves an
+/// existing decision usable, while removing its review digest refuses future delivery.
+#[derive(Debug, Clone)]
+pub struct CurrentSourcePolicy {
+    semantics_sha256: String,
+    reviewed_evidence_sha256: Vec<String>,
+}
+impl CurrentSourcePolicy {
+    pub fn new(
+        semantics_sha256: String,
+        mut reviewed_evidence_sha256: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            is_sha256(&semantics_sha256)
+                && reviewed_evidence_sha256.len() <= 4096
+                && reviewed_evidence_sha256.iter().all(|d| is_sha256(d)),
+            "invalid reviewed source policy identity or bound"
+        );
+        reviewed_evidence_sha256.sort();
+        ensure!(
+            reviewed_evidence_sha256.windows(2).all(|w| w[0] < w[1]),
+            "repeated reviewed source evidence digest"
+        );
+        Ok(Self {
+            semantics_sha256,
+            reviewed_evidence_sha256,
+        })
+    }
+    pub fn semantics_sha256(&self) -> &str {
+        &self.semantics_sha256
+    }
+    pub fn reviewed_evidence_sha256(&self) -> &[String] {
+        &self.reviewed_evidence_sha256
+    }
+    pub fn allows(&self, policy: &str, review: &str) -> bool {
+        policy == self.semantics_sha256
+            && self
+                .reviewed_evidence_sha256
+                .binary_search_by(|d| d.as_str().cmp(review))
+                .is_ok()
+    }
+}
+
+/// Capture data from the exact already recorded ordinary project run. This is not signed
+/// admission evidence. Pending records are internal and cannot authorize public delivery.
+pub struct PendingCaptureInput<'a> {
+    pub verification_id: Uuid,
+    pub attestation: &'a Attestation,
     pub version: &'a PackageVersion,
     pub source_tree: &'a SourceTree,
     pub toolchain_manifest: &'a ToolchainManifest,
@@ -120,7 +186,7 @@ pub enum PublicArtifact<'a> {
 }
 
 /// The two exact pinned observation modes retained in the sealed coverage report.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageObserver {
     Lean,
     Lean4Lean,
@@ -139,28 +205,23 @@ impl PackageObserver {
 pub struct PublicPackageIndex {
     pool: PgPool,
     store: StoreId,
-    current_policy_sha256: String,
+    policy: CurrentSourcePolicy,
 }
 impl PublicPackageIndex {
-    pub fn new(
-        pool: PgPool,
-        store: StoreId,
-        current_policy_sha256: String,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            is_sha256(&current_policy_sha256),
-            "expected independently reviewed current source policy digest"
-        );
+    pub fn new(pool: PgPool, store: StoreId, policy: CurrentSourcePolicy) -> anyhow::Result<Self> {
         Ok(Self {
             pool,
             store,
-            current_policy_sha256,
+            policy,
         })
     }
     pub async fn admit(&self, input: AdmissionInput<'_>) -> anyhow::Result<PublicPackageAdmission> {
         let v = validate(input)?;
         ensure!(
-            v.admission.source_policy_sha256 == self.current_policy_sha256,
+            self.policy.allows(
+                &v.admission.source_policy_sha256,
+                &v.admission.source_review_sha256
+            ),
             "reviewed source entitlement policy is not current"
         );
         let scope = Uuid::nil();
@@ -272,7 +333,7 @@ impl PublicPackageIndex {
         if ![build_key, manifest, transport].into_iter().all(is_sha256) {
             return Ok(false);
         }
-        Ok(sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions a join registry_package_versions p using(scope_id,manifest_sha256) where a.scope_id=$1 and p.build_key=$2 and a.manifest_sha256=$3 and a.transport_sha256=$4 and a.source_policy_sha256=$5 and exists(select 1 from registry_artifact_selections s where s.scope_id=a.scope_id and s.sha256=a.manifest_sha256 and s.store_id=$6))").bind(Uuid::nil()).bind(build_key).bind(manifest).bind(transport).bind(&self.current_policy_sha256).bind(self.store.digest()).fetch_one(&self.pool).await?)
+        Ok(sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions a join registry_package_versions p using(scope_id,manifest_sha256) where a.scope_id=$1 and p.build_key=$2 and a.manifest_sha256=$3 and a.transport_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and exists(select 1 from registry_artifact_selections s where s.scope_id=a.scope_id and s.sha256=a.manifest_sha256 and s.store_id=$7))").bind(Uuid::nil()).bind(build_key).bind(manifest).bind(transport).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&self.pool).await?)
     }
 
     /// Resolve the already authorized exact immutable selection for one logical artifact. The
@@ -352,9 +413,10 @@ impl PublicPackageIndex {
             .bind(kind)
             .bind(arg1)
             .bind(arg2)
-            .bind(&self.current_policy_sha256)
+            .bind(self.policy.semantics_sha256())
             .bind(arg3)
             .bind(arg4)
+            .bind(self.policy.reviewed_evidence_sha256())
             .fetch_optional(&self.pool)
             .await?;
         row.map(
@@ -408,7 +470,7 @@ async fn insert_links(
     Ok(())
 }
 const RESOLVE_SQL:&str="with eligible as materialized (
- select * from registry_package_current_admissions where scope_id=$1 and manifest_sha256=$2 and transport_sha256=$3 and source_policy_sha256=$7
+ select * from registry_package_current_admissions where scope_id=$1 and manifest_sha256=$2 and transport_sha256=$3 and source_policy_sha256=$7 and source_review_sha256=any($10)
 ), logical as (
  select manifest_sha256 as sha256,manifest_bytes as bytes from registry_package_versions where scope_id=$1 and manifest_sha256=$2 and $4='manifest'
  union all select source_tree_sha256,source_tree_bytes from registry_package_versions where scope_id=$1 and manifest_sha256=$2 and $4='source'

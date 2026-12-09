@@ -1,5 +1,5 @@
 //! Validate the exact sealed producer identities before entering the database transaction.
-use super::{AdmissionInput, PublicPackageAdmission};
+use super::{AdmissionInput, PendingCaptureInput, PublicPackageAdmission};
 use crate::{
     attestation::Subject,
     canonical,
@@ -104,6 +104,37 @@ pub(super) struct Validated {
     pub(super) selection: BTreeMap<String, i64>,
 }
 
+/// Identity of the complete captured object set, independent of signed log inclusion.
+#[derive(Debug)]
+pub(super) struct CaptureRecord {
+    pub(super) verification_id: Uuid,
+    pub(super) run_id: Uuid,
+    pub(super) attestation_sha256: String,
+    pub(super) manifest_sha256: String,
+    pub(super) transport_sha256: String,
+    pub(super) coverage_sha256: String,
+    pub(super) coverage_bytes: i64,
+    pub(super) root_olean_sha256: String,
+    pub(super) root_olean_bytes: i64,
+    pub(super) closure_sha256: String,
+    pub(super) repository: String,
+    pub(super) subdirectory: String,
+    pub(super) spdx_id: String,
+    pub(super) source_policy_sha256: String,
+    pub(super) source_review_sha256: String,
+}
+
+pub(super) struct ValidatedCapture {
+    pub(super) record: CaptureRecord,
+    pub(super) version: VersionRow,
+    pub(super) transport: TransportRow,
+    pub(super) files: Vec<Link>,
+    pub(super) views: Vec<Link>,
+    pub(super) archives: Vec<ArchiveLink>,
+    pub(super) coverage_views: Vec<CoverageLink>,
+    pub(super) selection: BTreeMap<String, i64>,
+}
+
 fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<(usize, &'a StepRecord)> {
     let mut matches = steps.iter().enumerate().filter(|(_, s)| s.name == name);
     let result = matches
@@ -183,9 +214,10 @@ struct CoverageAxiomModule {
     module: String,
 }
 
-pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
-    let AdmissionInput {
-        evidence,
+pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result<ValidatedCapture> {
+    let PendingCaptureInput {
+        verification_id,
+        attestation: att,
         version,
         source_tree,
         toolchain_manifest,
@@ -196,15 +228,16 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         module_views,
         entitlement,
     } = input;
-    let att = evidence.attestation();
     ensure!(
-        att.check_seal()
+        !verification_id.is_nil()
+            && att.steps.len() <= 64
+            && att.check_seal()
             && att.claim.result == RunResult::Pass
             && !att.claim.conditional
             && att.research_dependency.is_none()
             && att.run.runner == "qed"
             && att.run.operated_by == "qed",
-        "package admission requires exact ordinary signed passing project evidence"
+        "package capture requires exact ordinary sealed passing project evidence"
     );
     let Subject::Project(subject) = &att.subject else {
         anyhow::bail!("package admission requires a repository project")
@@ -581,31 +614,24 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         });
     }
     let run_id = Uuid::parse_str(&att.run.run_id)?;
-    let inclusion = evidence.inclusion();
-    let target = inclusion.target();
-    let head = inclusion.head();
-    ensure!(
-        target.attestation_sha256 == att.attestation_sha256
-            && target.seq > 0
-            && target.seq <= head.seq
-            && head.seq <= i64::MAX as u64,
-        "signed inclusion differs from selected package proof"
-    );
-    let record = PublicPackageAdmission {
-        build_key: version.build_key.clone(),
-        manifest_sha256: manifest.sha256().into(),
-        transport_sha256: transport_artifact.sha256().into(),
-        verification_id: evidence.verification_id(),
+    let record = CaptureRecord {
+        verification_id,
         run_id,
         attestation_sha256: att.attestation_sha256.clone(),
+        manifest_sha256: manifest.sha256().into(),
+        transport_sha256: transport_artifact.sha256().into(),
         coverage_sha256: coverage_artifact.sha256().into(),
-        log_entry_seq: target.seq,
-        log_entry_sha256: target.entry_sha256.clone(),
-        signed_head_seq: head.seq,
-        signed_head_sha256: head.head.clone(),
-        signing_key_sha256: inclusion.trusted_key_sha256().into(),
+        coverage_bytes: coverage_artifact.bytes() as i64,
+        root_olean_sha256: header.root_olean_sha256,
+        root_olean_bytes: header.root_olean_bytes as i64,
+        closure_sha256: closure.into(),
+        repository: version.build.repository.clone(),
+        subdirectory: version.build.subdirectory.clone(),
+        spdx_id: entitlement.license.spdx_id().into(),
+        source_policy_sha256: entitlement.policy_sha256.into(),
+        source_review_sha256: entitlement.review_evidence_sha256.into(),
     };
-    Ok(Validated {
+    Ok(ValidatedCapture {
         version: VersionRow {
             manifest_bytes: manifest.bytes() as i64,
             build_key: version.build_key.clone(),
@@ -628,32 +654,96 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
             mapping_bytes: mapping.bytes() as i64,
             archive_count: archives.len() as i32,
         },
-        admission: AdmissionRow {
-            manifest_sha256: record.manifest_sha256.clone(),
-            transport_sha256: record.transport_sha256.clone(),
-            run_id,
-            attestation_sha256: record.attestation_sha256.clone(),
-            log_entry_seq: record.log_entry_seq as i64,
-            log_entry_sha256: record.log_entry_sha256.clone(),
-            signed_head_seq: record.signed_head_seq as i64,
-            signed_head_sha256: record.signed_head_sha256.clone(),
-            signing_key_sha256: record.signing_key_sha256.clone(),
-            head_key_id: head.key_id.clone(),
-            head_signature: head.signature.clone(),
-            coverage_sha256: record.coverage_sha256.clone(),
-            coverage_bytes: coverage_artifact.bytes() as i64,
-            root_olean_sha256: header.root_olean_sha256,
-            root_olean_bytes: header.root_olean_bytes as i64,
-            closure_sha256: closure.into(),
-            spdx_id: entitlement.license.spdx_id().into(),
-            source_policy_sha256: entitlement.policy_sha256.into(),
-            source_review_sha256: entitlement.review_evidence_sha256.into(),
-        },
         record,
         files: files_out,
         views,
         archives,
         coverage_views,
         selection,
+    })
+}
+
+pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
+    let AdmissionInput {
+        evidence,
+        version,
+        source_tree,
+        toolchain_manifest,
+        build_profile,
+        transport,
+        raw_mapping,
+        coverage,
+        module_views,
+        entitlement,
+    } = input;
+    let captured = validate_capture(PendingCaptureInput {
+        verification_id: evidence.verification_id(),
+        attestation: evidence.attestation(),
+        version,
+        source_tree,
+        toolchain_manifest,
+        build_profile,
+        transport,
+        raw_mapping,
+        coverage,
+        module_views,
+        entitlement,
+    })?;
+    let inclusion = evidence.inclusion();
+    let target = inclusion.target();
+    let head = inclusion.head();
+    let c = captured.record;
+    ensure!(
+        target.attestation_sha256 == c.attestation_sha256
+            && target.seq > 0
+            && target.seq <= head.seq
+            && head.seq <= i64::MAX as u64,
+        "signed inclusion differs from selected package proof"
+    );
+    let record = PublicPackageAdmission {
+        build_key: captured.version.build_key.clone(),
+        manifest_sha256: c.manifest_sha256.clone(),
+        transport_sha256: c.transport_sha256.clone(),
+        verification_id: c.verification_id,
+        run_id: c.run_id,
+        attestation_sha256: c.attestation_sha256.clone(),
+        coverage_sha256: c.coverage_sha256.clone(),
+        log_entry_seq: target.seq,
+        log_entry_sha256: target.entry_sha256.clone(),
+        signed_head_seq: head.seq,
+        signed_head_sha256: head.head.clone(),
+        signing_key_sha256: inclusion.trusted_key_sha256().into(),
+    };
+    let admission = AdmissionRow {
+        manifest_sha256: c.manifest_sha256,
+        transport_sha256: c.transport_sha256,
+        run_id: c.run_id,
+        attestation_sha256: c.attestation_sha256,
+        log_entry_seq: record.log_entry_seq as i64,
+        log_entry_sha256: record.log_entry_sha256.clone(),
+        signed_head_seq: record.signed_head_seq as i64,
+        signed_head_sha256: record.signed_head_sha256.clone(),
+        signing_key_sha256: record.signing_key_sha256.clone(),
+        head_key_id: head.key_id.clone(),
+        head_signature: head.signature.clone(),
+        coverage_sha256: c.coverage_sha256,
+        coverage_bytes: c.coverage_bytes,
+        root_olean_sha256: c.root_olean_sha256,
+        root_olean_bytes: c.root_olean_bytes,
+        closure_sha256: c.closure_sha256,
+        spdx_id: c.spdx_id,
+        source_policy_sha256: c.source_policy_sha256,
+        source_review_sha256: c.source_review_sha256,
+    };
+    Ok(Validated {
+        record,
+        version: captured.version,
+        transport: captured.transport,
+        admission,
+        files: captured.files,
+        views: captured.views,
+        archives: captured.archives,
+        coverage_views: captured.coverage_views,
+        selection: captured.selection,
     })
 }
