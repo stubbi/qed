@@ -10,6 +10,7 @@ pub mod comparator;
 pub mod comparator_derivation;
 pub mod env;
 pub mod export;
+pub mod lake_capture;
 pub mod libraries;
 pub mod local;
 pub mod pipeline;
