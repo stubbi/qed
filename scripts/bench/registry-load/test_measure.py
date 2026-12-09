@@ -110,9 +110,12 @@ class Fake:
         vid = record["verification_id"]
         assert query == f"verification_id={vid}"
         entry = {"seq": len(self.entries) + 1, "prev": self.entries[-1]["entry_sha256"] if self.entries else "0" * 64,
-                 "attestation_sha256": att["attestation_sha256"], "verification_id": vid,
-                 "result": record["verdict"], "logged_at": TIME}
+                 "attestation_sha256": att["attestation_sha256"], "verification_id": None,
+                 "result": "private", "fixture": False, "logged_at": TIME}
         entry["entry_sha256"] = measure.digest({k:entry[k] for k in ("seq", "prev", "attestation_sha256")})
+        if self.failure == "public-leak":
+            entry["verification_id"] = vid
+            entry["result"] = record["verdict"]
         if self.failure == "chain":
             entry["prev"] = "f" * 64
         self.entries.append(entry)
@@ -163,7 +166,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(fake.batches), 7)
 
     def test_stop_on_first_wave_fault_refusal_policy_seal_or_chain(self):
-        for failure in ["submit", "fault", "waiting", "idempotency", "policy", "seal", "chain"]:
+        for failure in ["submit", "fault", "waiting", "idempotency", "policy", "seal", "chain", "public-leak"]:
             with self.subTest(failure=failure):
                 fake = self.run_fake(failure)
                 self.assertLessEqual(sum(c[0] == "POST" for c in fake.calls), 2)

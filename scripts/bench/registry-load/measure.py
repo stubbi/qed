@@ -226,9 +226,11 @@ def check_chain(before, head, entries, targets):
         prev = entry["entry_sha256"]
         key = entry["attestation_sha256"]
         if key in targets:
-            expected = targets[key]
-            require(key not in matches and entry.get("verification_id") == expected["verification_id"]
-                    and entry.get("result") == expected["result"], "signed log target identity differs")
+            # The public log deliberately redacts private run identity and verdict.
+            # Owner-scoped exact evidence already bound those before this check.
+            require(key not in matches and "verification_id" in entry and entry["verification_id"] is None
+                    and entry.get("result") == "private" and entry.get("fixture") is False,
+                    "signed log target is missing its private redaction")
             matches[key] = entry
     require(seq == head["seq"] and prev == head["head"], "signed log suffix incomplete")
     return matches

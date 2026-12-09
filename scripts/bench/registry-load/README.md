@@ -149,8 +149,10 @@ Expected passes require the ordinary source subject and exact input bytes, gener
 standalone Lake files, pinned core profile and release, QED-operated v3 sealed record,
 sandboxed build/export and all six counted kernels, trusted analysis and seal. The
 intentional type error must be an ordinary build rejection, not a kernel or infrastructure
-fault. The independent log check reconstructs each entry hash, checks the exact verification
-ID and result, and verifies Ed25519 signatures with the operator-supplied key. A service
+fault. The owner-scoped evidence binds the exact verification ID and result. The independent
+log check reconstructs each entry hash, requires the matching private attestation digest
+with a redacted verification ID and result, and verifies Ed25519 signatures with the
+operator-supplied key. A service
 claim such as `signature_valid` alone does not suffice.
 
 The new private output directory retains receipts, status observations, exact attempt
