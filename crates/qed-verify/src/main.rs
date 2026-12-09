@@ -433,6 +433,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 stage: qed_verify::local::Stage::Replay,
                 scratch: vec![],
                 prestage: None,
+                prestage_source_export_dirs: false,
                 memory: None,
                 replay_memory_canary: false,
                 replay_retry_deadline: None,

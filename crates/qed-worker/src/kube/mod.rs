@@ -747,6 +747,7 @@ impl KubeExecutor {
                 &paths,
                 &fresh_dirs,
                 preparation == Prestage::PairExportReaders,
+                false,
                 seed,
                 warm_evidence,
                 measurement,
@@ -772,6 +773,7 @@ impl KubeExecutor {
         paths: &[String],
         fresh_dirs: &[String],
         reader_batch: bool,
+        source_export_prestage: bool,
         seed: Option<&early_reader_seed::Seed>,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
@@ -796,11 +798,20 @@ impl KubeExecutor {
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                let (send, removed) = if reader_batch {
+                let (mut send, removed) = if reader_batch {
                     prestage::reader_diff(&now, &vol.on_volume, paths)
                 } else {
                     transfer::diff(&now, &vol.on_volume, paths)
                 };
+                // Never start a separate copy for the optional directory metadata or consume
+                // the remaining archive entry allowance of the ordinary copy.
+                if source_export_prestage
+                    && (!send.is_empty() || !removed.is_empty())
+                    && (send.len() + removed.len() + 2) as u64 <= Limits::default().max_entries
+                    && let Some(dirs) = prestage::source_export_dirs(dir, &vol.on_volume)
+                {
+                    send.extend(dirs);
+                }
                 let additions = seed.and_then(|s| s.additions(dir, &vol.on_volume));
                 (send, removed, additions)
             };
@@ -1206,8 +1217,23 @@ impl KubeExecutor {
                 }
             }
         }
+        // Only the trusted standalone build can opportunistically prepare this separate
+        // output tree. The extra write claim covers copying and is not a sandbox mount;
+        // the normal step mounts and copy-back paths are unchanged.
+        let source_export_prestage = cmd.prestage_source_export_dirs
+            && cmd.stage == Stage::Build
+            && !cmd.network
+            && !cmd.strict_dependency_readback
+            && cmd.prestage.is_none()
+            && cmd.stdout_to.is_none()
+            && reads == [prestage::SOURCE_PROJECT]
+            && writes == [prestage::SOURCE_BUILD];
+        let mut claim_writes = writes.clone();
+        if source_export_prestage {
+            claim_writes.push(prestage::SOURCE_EXPORT_ROOT.into());
+        }
         let start = Instant::now();
-        let claimed = run.steps.claim(reads, writes.clone()).await;
+        let claimed = run.steps.claim(reads, claim_writes).await;
         timing.path_wait_ms = Some(elapsed_ms(start));
         let seq = {
             let mut vol = run.volume.lock().await;
@@ -1224,6 +1250,7 @@ impl KubeExecutor {
                 &rels,
                 &[],
                 false,
+                source_export_prestage,
                 None,
                 &mut timing.first_warm_placement,
                 &mut measurement,
