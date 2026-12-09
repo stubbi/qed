@@ -663,8 +663,9 @@ Every selected dependency library is mounted read-only and participates in the o
 module checks, export, axiom analysis and all configured kernel replays. The build step
 records every selection in `registry_dependencies`, in original lock order. Each entry names the complete original Git pin, build key, manifest, transport, verification,
 attestation, exact log entry, signed head and signing key.
-The older `registry_dependency` field remains a singleton only when exactly one package
-was selected; it is null otherwise. Resolution, staging or optional build failure takes
+The older `registry_dependency` field retains its exact six coordinates (manifest, transport,
+verification, attestation, signed head sequence and digest) when exactly one package was selected.
+It is null otherwise. It does not replace the complete typed lineage. Resolution, staging or optional build failure takes
 the untouched original checkout through ordinary dependency fetch and verification.
 A failed counting check after a successful registry build still decides the run.
 

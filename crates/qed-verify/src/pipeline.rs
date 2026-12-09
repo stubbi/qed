@@ -3780,14 +3780,22 @@ async fn run_project_input(
                         "registry_closure_sha256".into(),
                         json!(plan.closure_sha256()),
                     ),
-                    // Retain the legacy singleton field without truncating multi-package evidence.
+                    // Keep the six-field singleton wire contract for existing readers.
+                    // The complete typed, lock-ordered lineage is a separate field below.
                     (
                         "registry_dependency".into(),
-                        json!(if let [dependency] = prepared.dependencies.as_slice() {
-                            Some(dependency)
+                        if let [dependency] = prepared.dependencies.as_slice() {
+                            json!({
+                                "manifest_sha256": dependency.manifest_sha256,
+                                "transport_sha256": dependency.transport_sha256,
+                                "verification_id": dependency.verification_id,
+                                "attestation_sha256": dependency.attestation_sha256,
+                                "signed_head_seq": dependency.signed_head_seq,
+                                "signed_head_sha256": dependency.signed_head_sha256,
+                            })
                         } else {
-                            None
-                        }),
+                            serde_json::Value::Null
+                        },
                     ),
                     ("registry_dependencies".into(), json!(prepared.dependencies)),
                     (

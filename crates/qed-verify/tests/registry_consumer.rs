@@ -977,7 +977,17 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
                 json!(selected.as_slice())
             );
             if shape == Shape::Single {
-                assert_eq!(s.outputs["registry_dependency"], selected[0]);
+                assert_eq!(
+                    s.outputs["registry_dependency"],
+                    json!({
+                        "manifest_sha256": selected[0]["manifest_sha256"],
+                        "transport_sha256": selected[0]["transport_sha256"],
+                        "verification_id": selected[0]["verification_id"],
+                        "attestation_sha256": selected[0]["attestation_sha256"],
+                        "signed_head_seq": selected[0]["signed_head_seq"],
+                        "signed_head_sha256": selected[0]["signed_head_sha256"],
+                    })
+                );
             } else {
                 assert!(s.outputs["registry_dependency"].is_null());
             }
