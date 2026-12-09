@@ -388,7 +388,11 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         output(build, "registry_build_key")? == version.build_key
             && output(build, "registry_source_tree_sha256")? == tree.sha256()
             && output(build, "registry_source_lock_sha256")? == lock.sha256
-            && build.outputs.get("registry_override_sha256") == Some(&Value::Null),
+            && build.outputs.get("registry_override_sha256") == Some(&Value::Null)
+            && build
+                .outputs
+                .get("registry_dependencies")
+                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)),
         "sealed package build identity differs"
     );
     ensure!(

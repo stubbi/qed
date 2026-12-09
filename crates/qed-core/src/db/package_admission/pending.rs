@@ -435,7 +435,7 @@ impl PendingPackageIndex {
         } else {
             (None, None)
         };
-        Ok(sqlx::query_as("select p.verification_id,p.attestation_sha256 from registry_package_current_pending p where p.scope_id=$1 and p.source_policy_sha256=$2 and p.source_review_sha256=any($3) and p.store_id=$4 and not exists(select 1 from registry_package_admissions a where a.verification_id=p.verification_id) and exists(select 1 from log_heads h where h.seq>=p.log_entry_seq and h.seq-p.log_entry_seq<$5) and ($7::bigint is null or (p.log_entry_seq,p.verification_id)>($7,$8::uuid)) order by p.log_entry_seq,p.verification_id limit $6").bind(Uuid::nil()).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(MAX_INCLUSION_SUFFIX as i64).bind(limit).bind(seq).bind(id).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("select p.verification_id,p.attestation_sha256 from registry_package_current_pending p where p.scope_id=$1 and p.source_policy_sha256=$2 and p.source_review_sha256=any($3) and p.store_id=$4 and registry_package_lineage_allowed(p.verification_id,true,p.dependency_count,$2,$3,$4,(select signing_key_sha256 from registry_package_active_policy where singleton and enabled)) and not exists(select 1 from registry_package_admissions a where a.verification_id=p.verification_id) and exists(select 1 from log_heads h where h.seq>=p.log_entry_seq and h.seq-p.log_entry_seq<$5) and ($7::bigint is null or (p.log_entry_seq,p.verification_id)>($7,$8::uuid)) order by p.log_entry_seq,p.verification_id limit $6").bind(Uuid::nil()).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(MAX_INCLUSION_SUFFIX as i64).bind(limit).bind(seq).bind(id).fetch_all(&self.pool).await?)
     }
 
     /// Read exact immutable pending locators and the current eligibility state in one read
@@ -459,7 +459,7 @@ impl PendingPackageIndex {
         } else if row.store_id != self.store.digest() {
             PendingCaptureState::StoreChanged
         } else {
-            let eligible:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_pending where scope_id=$1 and verification_id=$2 and attestation_sha256=$3)").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).fetch_one(&mut *tx).await?;
+            let eligible:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_pending where scope_id=$1 and verification_id=$2 and attestation_sha256=$3 and registry_package_lineage_allowed(verification_id,true,dependency_count,$4,$5,$6,(select signing_key_sha256 from registry_package_active_policy where singleton and enabled)))").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&mut *tx).await?;
             if !eligible {
                 PendingCaptureState::Ineligible
             } else {

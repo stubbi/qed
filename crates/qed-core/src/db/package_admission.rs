@@ -341,7 +341,7 @@ impl PublicPackageIndex {
         if ![build_key, manifest, transport].into_iter().all(is_sha256) {
             return Ok(false);
         }
-        Ok(sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions a join registry_package_versions p using(scope_id,manifest_sha256) where a.scope_id=$1 and p.build_key=$2 and a.manifest_sha256=$3 and a.transport_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and exists(select 1 from registry_artifact_selections s where s.scope_id=a.scope_id and s.sha256=a.manifest_sha256 and s.store_id=$7))").bind(Uuid::nil()).bind(build_key).bind(manifest).bind(transport).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&self.pool).await?)
+        Ok(sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions a join registry_package_versions p using(scope_id,manifest_sha256) where a.scope_id=$1 and p.build_key=$2 and a.manifest_sha256=$3 and a.transport_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and registry_package_lineage_allowed(a.verification_id,false,a.dependency_count,$5,$6,$7,a.signing_key_sha256) and exists(select 1 from registry_artifact_selections s where s.scope_id=a.scope_id and s.sha256=a.manifest_sha256 and s.store_id=$7))").bind(Uuid::nil()).bind(build_key).bind(manifest).bind(transport).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&self.pool).await?)
     }
 
     /// Resolve the already authorized exact immutable selection for one logical artifact. The
@@ -370,6 +370,7 @@ impl PublicPackageIndex {
             .bind(arg3)
             .bind(arg4)
             .bind(self.policy.reviewed_evidence_sha256())
+            .bind(self.store.digest())
             .fetch_optional(&self.pool)
             .await?;
         row.map(
@@ -485,7 +486,7 @@ async fn insert_links(
     Ok(())
 }
 const RESOLVE_SQL:&str="with eligible as materialized (
- select * from registry_package_current_admissions where scope_id=$1 and manifest_sha256=$2 and transport_sha256=$3 and source_policy_sha256=$7 and source_review_sha256=any($10)
+ select * from registry_package_current_admissions where scope_id=$1 and manifest_sha256=$2 and transport_sha256=$3 and source_policy_sha256=$7 and source_review_sha256=any($10) and registry_package_lineage_allowed(verification_id,false,dependency_count,$7,$10,$11,signing_key_sha256)
 ), logical as (
  select manifest_sha256 as sha256,manifest_bytes as bytes from registry_package_versions where scope_id=$1 and manifest_sha256=$2 and $4='manifest'
  union all select source_tree_sha256,source_tree_bytes from registry_package_versions where scope_id=$1 and manifest_sha256=$2 and $4='source'

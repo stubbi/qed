@@ -159,7 +159,7 @@ pub fn validate_registry_lineage(
                 by_name.get(edge.name.as_str()).is_some_and(|child| {
                     edge.build_key == child.evidence.build_key
                         && edge.manifest_sha256 == child.evidence.manifest_sha256
-                        && child.evidence.log_entry_seq < selection.evidence.log_entry_seq
+                        && child.evidence.signed_head_seq < selection.evidence.log_entry_seq
                 }),
                 "lineage.edges",
                 "edge differs from selected admission or is not earlier in the log",
