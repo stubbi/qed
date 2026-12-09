@@ -66,6 +66,21 @@ pub struct PairVerdict {
     pub comparator_applicable: bool,
 }
 
+/// A target must be in the checked part of the challenge export.
+fn checked_challenge_index(challenge: &Export, target: &str) -> Result<usize, Finding> {
+    let ti = challenge.index_of(target).ok_or_else(|| {
+        Finding::Fault(format!(
+            "the challenge does not declare the target {target}"
+        ))
+    })?;
+    if challenge.is_unchecked(ti) {
+        return Err(Finding::Fault(format!(
+            "the challenge target {target} is not checked by the kernels"
+        )));
+    }
+    Ok(ti)
+}
+
 /// Check a statement-style pair: the solution declares one of `candidates` as a theorem whose type
 /// is the target's type (or its negation; for a `def … : Prop` target, the target itself or its
 /// unfolding), every constant that type mentions is the challenge's own or the toolchain's own,
@@ -77,11 +92,7 @@ pub fn check_pair(
     candidates: &[String],
     reference: &Reference,
 ) -> Result<PairVerdict, Finding> {
-    let Some(ti) = challenge.index_of(target) else {
-        return Err(Finding::Fault(format!(
-            "the challenge does not declare the target {target}"
-        )));
-    };
+    let ti = checked_challenge_index(challenge, target)?;
     let t = &challenge.consts[ti];
     let t_type = challenge.type_hash(t);
     // What a proof may state, and what a disproof may state.
@@ -286,9 +297,7 @@ fn same_name_one(
     name: &str,
     reference: &Reference,
 ) -> Result<PairVerdict, Finding> {
-    let ti = challenge
-        .index_of(name)
-        .ok_or_else(|| Finding::Fault(format!("the challenge does not declare {name}")))?;
+    let ti = checked_challenge_index(challenge, name)?;
     let ci = solution
         .index_of(name)
         .ok_or_else(|| Finding::Rejected(format!("the solution does not declare {name}")))?;
@@ -708,6 +717,18 @@ mod tests {
 {"ie":2,"const":{"name":2,"us":[]}}
 {"thm":{"name":3,"levelParams":[],"type":1,"value":2,"all":[3]}}
 "#;
+
+    #[test]
+    fn unchecked_inventory_is_ineligible_as_a_target() {
+        let mut export = Export::parse(TINY.as_bytes(), crate::export::Limits::default()).unwrap();
+        let i = export.index_of("P").unwrap();
+        assert_eq!(checked_challenge_index(&export, "P"), Ok(i));
+        export.consts[i].is_unsafe = true;
+        assert!(matches!(
+            checked_challenge_index(&export, "P"),
+            Err(Finding::Fault(m)) if m.contains("not checked by the kernels")
+        ));
+    }
 
     /// A project lists only declarations of the modules the run built, whatever the describe
     /// lines say: a constant of a dependency or of `Init` is never listed as the project's.
