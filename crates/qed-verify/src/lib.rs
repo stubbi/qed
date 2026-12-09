@@ -15,6 +15,7 @@ pub mod local;
 pub mod pipeline;
 pub mod pretty;
 pub mod reuse;
+pub mod source_inventory;
 pub mod spec;
 pub mod telemetry;
 pub mod transfer;

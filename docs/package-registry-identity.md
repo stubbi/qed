@@ -43,6 +43,36 @@ initial in-memory path also bounds metadata conservatively before canonical enco
 The large-package route needs a separate paged implementation and qualification. These
 limits are not changes to the running service or evidence of capacity.
 
+## Source tree identity
+
+`qed.source-tree/v1` names the staged source mount used by `BuildInputs.source_tree_sha256`.
+The root is an implicit directory of mode 0755. Every other directory, including an empty
+one, has an explicit entry of that mode. Each regular file records its relative UTF-8 path,
+normalized mode 0644 or 0755, byte length and SHA-256 of its exact bytes. Entries are sorted
+by their path bytes and every parent is a listed directory. The portable path syntax rejects
+empty and dot components, controls, backslashes and whiteout names. The source profile also
+refuses `.git` and `.lake` components at any depth, paths over 4096 bytes, components over
+255 bytes and paths deeper than 128 components. The staged source must omit Git and Lake
+working metadata before it is mounted; the inventory never silently skips it.
+
+The held verifier helper `source_inventory::capture_source_tree` reads every entry of a
+frozen trusted-side source copy and enforces the normalized modes. It does not follow links
+or accept hard-linked files or special files. Each file is read to its reserved byte length
+and its path and descriptor identities are compared before and after reading. The shared
+budget caps a tree at 65,536 entries, 64 MiB per file, 512 MiB of file bytes in all and
+32 MiB of descriptor metadata. `verify_source_tree` compares a new measurement of the
+entire frozen tree to the selected descriptor. Neither operation creates or modifies files.
+The caller must stop all writers and keep that exact tree frozen for the build, using a
+blocking task for capture. These helpers do not identify a repository, establish that a
+commit names those bytes, or establish source entitlement.
+
+The native two-module Base fixture at Git commit `9213b7890f0b4b2a7bc6d97dc2ebb54cc2ea743b`
+contains a directory and four source files, with 256 file bytes. After staging that commit
+without Git or Lake metadata, the separately computed descriptor digest is
+`d7d2e0450e7672545dc38a40b586be6378b664b8b701f83beefa0d43f4e7709c`. The verifier test
+uses the exact staged fixture and checks this identity. It establishes no verification or
+redistribution right.
+
 ## Resolve an exact selected closure
 
 `package::resolve_closure` is a held, pure graph planner for the resolved selection

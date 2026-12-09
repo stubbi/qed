@@ -11,6 +11,7 @@ mod check;
 mod closure;
 mod manifest;
 mod module;
+mod source_tree;
 
 use serde::Serialize;
 
@@ -28,6 +29,8 @@ pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,
 };
+
+pub use source_tree::{SOURCE_TREE_SCHEMA, SourceTree, SourceTreeBudget, SourceTreeEntry};
 
 pub const PACKAGE_BUILD_SCHEMA: &str = "qed.package-build/v2";
 pub const PACKAGE_VERSION_SCHEMA: &str = "qed.package-version/v2";
