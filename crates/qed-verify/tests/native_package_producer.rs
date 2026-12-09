@@ -525,3 +525,545 @@ fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, i64, i64)> {
     walk(root, root, &mut result);
     result
 }
+
+struct NativePackage {
+    assembled: qed_verify::package_producer::AssembledPackage,
+    source: qed_core::package::SourceTree,
+    mapping: Vec<u8>,
+    transport_sha256: String,
+}
+
+struct NativeProfile<'a> {
+    work: &'a Path,
+    toolchain: &'a Path,
+    tc_manifest: &'a ToolchainManifest,
+    build_profile: &'a RegistryBuildProfile,
+    observers: [&'a Path; 2],
+    modcheck: &'a Path,
+    store: &'a Path,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn native_package(
+    profile: &NativeProfile<'_>,
+    package: &str,
+    lib_name: &str,
+    members: &[(&str, &str)],
+    selected: &[(&NativePackage, bool)],
+) -> NativePackage {
+    use qed_core::package::{LakeSourcePins, PackageVersion};
+    use qed_verify::{
+        import_coverage::{
+            check_dependent_package_ordinary_coverage, check_package_ordinary_coverage,
+        },
+        package_producer::assemble_dependent,
+        package_view::{
+            DependencyViewRoot, DependentPackageViewBindings, check_dependent_package_fresh,
+            project_dependent_package_module,
+        },
+    };
+    let work = profile.work.join(package);
+    let project = work.join("source");
+    for child in [
+        "source",
+        "dependencies",
+        "lake-cache",
+        "control",
+        "home",
+        "tmp",
+        "root",
+    ] {
+        fs::create_dir_all(work.join(child)).unwrap();
+    }
+    let mut config = format!("name = \"{package}\"\ndefaultTargets = [\"{lib_name}\"]\n");
+    let mut pins = Vec::new();
+    let mut edges = Vec::new();
+    for (dep, inherited) in selected {
+        let manifest = &dep.assembled.manifest;
+        let b = &manifest.build;
+        let url = format!("https://{}", b.repository);
+        if !inherited {
+            config.push_str(&format!(
+                "[[require]]\nname = \"{}\"\ngit = \"{url}\"\nrev = \"{}\"\n",
+                b.package, b.commit
+            ));
+            edges.push(DependencyEdge {
+                name: b.package.clone(),
+                build_key: manifest.build_key.clone(),
+                manifest_sha256: dep.assembled.manifest_sha256.clone(),
+                role: "lean".into(),
+                options: BTreeMap::new(),
+            });
+        }
+        pins.push(serde_json::json!({"type":"git","url":url,"scope":"","name":b.package,"rev":b.commit,"inputRev":b.commit,"subDir":null,"inherited":inherited,"configFile":"lakefile.toml","manifestFile":"lake-manifest.json"}));
+    }
+    config.push_str(&format!(
+        "[[lean_lib]]\nname = \"{lib_name}\"\nglobs = [\"{lib_name}.+\"]\n"
+    ));
+    write(&project, "lakefile.toml", config.as_bytes());
+    write(&project, "lean-toolchain", b"leanprover/lean4:v4.33.1\n");
+    let lock=serde_json::to_vec(&serde_json::json!({"version":"1.2.0","packagesDir":".lake/packages","packages":pins,"name":package,"lakeDir":".lake","fixedToolchain":false})).unwrap();
+    assert_eq!(
+        LakeSourcePins::parse(&lock).unwrap().pins().len(),
+        selected.len()
+    );
+    write(&project, "lake-manifest.json", &lock);
+    let mut names = Vec::new();
+    for (name, source) in members {
+        write(
+            &project,
+            &format!("{}.lean", name.replace('.', "/")),
+            source.as_bytes(),
+        );
+        names.push((*name).to_owned());
+    }
+    names.sort();
+    let source = capture_source_tree(&project).unwrap();
+    let tc_sha = profile.tc_manifest.digest().unwrap();
+    let build = BuildInputs {
+        schema: PACKAGE_BUILD_SCHEMA.into(),
+        package: package.into(),
+        repository: format!("github.com/example/{package}"),
+        commit: "1".repeat(40),
+        subdirectory: String::new(),
+        source_tree_sha256: source.digest().unwrap(),
+        toolchain_manifest_sha256: tc_sha.clone(),
+        platform: profile.tc_manifest.platform().clone(),
+        build_profile_sha256: profile.build_profile.digest().unwrap(),
+        dependency_edges: edges.clone(),
+        declared_inputs: vec![],
+    };
+    let request = ClosureRequest {
+        scope: Scope::Public,
+        toolchain_manifest_sha256: tc_sha.clone(),
+        build_profile_sha256: build.build_profile_sha256.clone(),
+        platform: build.platform.clone(),
+        layout_version: "registry-v1".into(),
+        dependencies: edges,
+    };
+    let tc_roots = profile
+        .tc_manifest
+        .roots()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let chosen = selected
+        .iter()
+        .map(|(d, _)| SelectedPackage {
+            manifest_sha256: &d.assembled.manifest_sha256,
+            scoped_build: d.assembled.manifest.build.scoped(Scope::Public).unwrap(),
+            manifest: &d.assembled.manifest,
+            authorized_for: Scope::Public,
+            admitted_and_redistributable: true,
+        })
+        .collect::<Vec<_>>();
+    let closure = resolve_closure(
+        &request,
+        &ToolchainSelection {
+            manifest_sha256: &tc_sha,
+            platform: profile.tc_manifest.platform(),
+            roots: &tc_roots,
+            modules: profile.tc_manifest.modules(),
+            authorized_for: Scope::Public,
+            qualified: true,
+        },
+        &chosen,
+    )
+    .unwrap();
+    if !selected.is_empty() {
+        let delivery = selected
+            .iter()
+            .map(|(d, _)| SelectedDelivery {
+                manifest_sha256: &d.assembled.manifest_sha256,
+                manifest: &d.assembled.manifest,
+                source_tree: &d.source,
+                transport_sha256: &d.transport_sha256,
+                transport: &d.assembled.capture.transport,
+                raw_mapping: &d.mapping,
+            })
+            .collect::<Vec<_>>();
+        stage(
+            &work,
+            &delivery,
+            &FrozenArtifactDirectory::new(profile.store).unwrap(),
+        )
+        .unwrap();
+    }
+    let manifests: Vec<&PackageVersion> = chosen.iter().map(|d| d.manifest).collect();
+    let plan = RegistryBuildPlan::prepare(RegistryBuildSpec {
+        work: &work,
+        toolchain: profile.toolchain,
+        toolchain_manifest: profile.tc_manifest,
+        build_profile: profile.build_profile,
+        inputs: &build,
+        source_tree: &source,
+        closure: &closure,
+        selected_packages: &manifests,
+        timeout: Duration::from_secs(120),
+    })
+    .unwrap();
+    let output = String::from_utf8(run(plan.command()).await).unwrap();
+    for (d, _) in selected {
+        for m in &d.assembled.manifest.modules {
+            assert!(
+                !output.contains(&format!("Built {}", m.identity.module)),
+                "dependency rebuilt"
+            );
+        }
+    }
+    let mapping = fs::read(plan.mapping_path()).unwrap();
+    let measured = measure(
+        &project,
+        &work.join("lake-cache"),
+        plan.mapping_path(),
+        &names,
+    )
+    .unwrap();
+    assert_eq!(measured.modules().len(), names.len(), "own archives only");
+    let hash_dir = work.join("hash");
+    fs::create_dir(&hash_dir).unwrap();
+    let hash_plan =
+        StockHashPlan::prepare(&hash_dir, &project, profile.toolchain, &measured).unwrap();
+    run(hash_plan.command()).await;
+    let hashes = hash_plan
+        .finish(
+            &Outcome {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            &measured,
+        )
+        .unwrap();
+    let local = project.join(".lake/build/lib/lean");
+    let mut roots = vec![
+        Root {
+            path: profile.toolchain.join("lib/lean"),
+            role: RootRole::Toolchain,
+        },
+        Root {
+            path: local,
+            role: RootRole::Solution,
+        },
+    ];
+    roots.extend(selected.iter().map(|(d, _)| {
+        Root {
+            path: work
+                .join("dependencies")
+                .join(&d.assembled.manifest_sha256)
+                .join(".lake/build/lib/lean"),
+            role: RootRole::Dependency,
+        }
+    }));
+    let mut replay = names.clone();
+    for manifest in &manifests {
+        replay.extend(manifest.modules.iter().map(|m| m.identity.module.clone()));
+    }
+    replay.sort();
+    let mk_env = |roots: &[Root]| {
+        vec![
+            (
+                "LEAN_SYSROOT".into(),
+                profile.toolchain.display().to_string(),
+            ),
+            (
+                "LEAN_PATH".into(),
+                roots
+                    .iter()
+                    .map(|r| r.path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            ),
+            ("HOME".into(), work.join("home").display().to_string()),
+            ("TMPDIR".into(), work.join("tmp").display().to_string()),
+        ]
+    };
+    let root_dir = work.join("root");
+    let mut args = vec![
+        profile.modcheck.display().to_string(),
+        "--root".into(),
+        root_dir.join("QedRoot.olean").display().to_string(),
+    ];
+    args.extend(replay.clone());
+    run(&Command {
+        argv: args,
+        env: mk_env(&roots),
+        cwd: work.clone(),
+        rw: vec![root_dir.clone()],
+        timeout: Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await;
+    let mut fresh_roots = roots.clone();
+    fresh_roots.push(Root {
+        path: root_dir,
+        role: RootRole::Synthetic,
+    });
+    let new_cache = |roots: &[Root]| {
+        if selected.is_empty() {
+            FrozenImportHashes::new(profile.toolchain, profile.tc_manifest, &tc_sha, roots)
+        } else {
+            FrozenImportHashes::new_package(
+                profile.toolchain,
+                profile.tc_manifest,
+                &tc_sha,
+                roots,
+                selected.len(),
+            )
+        }
+        .unwrap()
+    };
+    let mut module_cache = new_cache(&roots);
+    let mut fresh_cache = new_cache(&fresh_roots);
+    let dep_roots = selected
+        .iter()
+        .enumerate()
+        .map(|(i, (d, _))| DependencyViewRoot {
+            root_index: 2 + i,
+            manifest_sha256: &d.assembled.manifest_sha256,
+            manifest: &d.assembled.manifest,
+        })
+        .collect::<Vec<_>>();
+    let bindings = DependentPackageViewBindings {
+        toolchain_manifest_sha256: &tc_sha,
+        toolchain_modules: profile.tc_manifest.modules(),
+        dependencies: &dep_roots,
+    };
+    let mut projections = Vec::new();
+    let mut exact_fresh = None;
+    for (reader, observer) in profile
+        .observers
+        .iter()
+        .zip([Observer::Lean, Observer::Lean4Lean])
+    {
+        let cmd = |mode: Mode, target: &str, roots: &[Root]| {
+            let mut argv = vec![
+                reader.display().to_string(),
+                if mode == Mode::Fresh {
+                    "--fresh"
+                } else {
+                    "--module"
+                }
+                .into(),
+                target.into(),
+            ];
+            for r in roots {
+                argv.extend(["--root".into(), r.path.display().to_string()]);
+            }
+            Command {
+                argv,
+                env: mk_env(roots),
+                cwd: work.clone(),
+                timeout: Duration::from_secs(120),
+                ..Default::default()
+            }
+        };
+        let fresh = fresh_cache
+            .bind(
+                serde_json::from_slice(&run(&cmd(Mode::Fresh, "QedRoot", &fresh_roots)).await)
+                    .unwrap(),
+                Mode::Fresh,
+                "QedRoot",
+                observer,
+            )
+            .unwrap();
+        if observer == Observer::Lean {
+            if !selected.is_empty() {
+                check_dependent_package_fresh(&fresh, &names, &bindings).unwrap();
+            }
+            exact_fresh = Some(fresh.clone());
+        } else {
+            let mut normalized = fresh.clone();
+            normalized.observation.schema = qed_verify::import_observation::SCHEMA.into();
+            normalized.observation.lean4lean_commit = None;
+            normalized.observation.finalized_main_module = None;
+            assert_eq!(exact_fresh.as_ref(), Some(&normalized));
+        }
+        for name in &names {
+            let standalone = module_cache
+                .bind(
+                    serde_json::from_slice(&run(&cmd(Mode::Module, name, &roots)).await).unwrap(),
+                    Mode::Module,
+                    name,
+                    observer,
+                )
+                .unwrap();
+            if selected.len() > 1 {
+                let order = |b: &qed_verify::import_observation::BoundObservation| {
+                    b.observation
+                        .modules
+                        .iter()
+                        .filter(|m| m.oleans[0].root_index > 0)
+                        .map(|m| format!("{}@{}", m.module, m.oleans[0].root_index))
+                        .collect::<Vec<_>>()
+                };
+                println!(
+                    "{observer:?} exact fresh {:?}, standalone {:?}",
+                    order(&fresh),
+                    order(&standalone)
+                );
+            }
+            if selected.is_empty() {
+                check_package_ordinary_coverage(&fresh, &standalone, observer).unwrap();
+            } else {
+                check_dependent_package_ordinary_coverage(
+                    &fresh,
+                    &standalone,
+                    observer,
+                    selected.len(),
+                )
+                .unwrap();
+            }
+            if observer == Observer::Lean {
+                let source_sha = sha(&project.join(format!("{}.lean", name.replace('.', "/"))));
+                projections.push(if selected.is_empty() {
+                    project_ordinary_module(
+                        &standalone,
+                        name,
+                        &source_sha,
+                        &OrdinaryPackageViewBindings {
+                            toolchain_manifest_sha256: &tc_sha,
+                            toolchain_modules: profile.tc_manifest.modules(),
+                            local_root_index: 1,
+                            dependency: None,
+                        },
+                    )
+                    .unwrap()
+                } else {
+                    project_dependent_package_module(&standalone, name, &source_sha, &bindings)
+                        .unwrap()
+                });
+            }
+        }
+    }
+    let layout = Layout {
+        version: "registry-v1".into(),
+        module_roots: vec![lib_name.into()],
+    };
+    let assembled = if selected.is_empty() {
+        assemble(build, &source, layout, projections, measured, hashes).unwrap()
+    } else {
+        assemble_dependent(
+            build,
+            &source,
+            layout,
+            projections,
+            measured,
+            hashes,
+            &closure,
+            &manifests,
+        )
+        .unwrap()
+    };
+    assert_eq!(assembled.capture.mapping.rows().len(), names.len());
+    assert_eq!(assembled.manifest.modules.len(), names.len());
+    let store = |digest: &str, bytes: &[u8]| {
+        let p = profile.store.join(digest);
+        if p.exists() {
+            assert_eq!(fs::read(&p).unwrap(), bytes);
+        } else {
+            write(profile.store, digest, bytes);
+        }
+    };
+    for f in &assembled.manifest.files {
+        store(&f.sha256, &fs::read(project.join(&f.path)).unwrap());
+    }
+    for a in &assembled.capture.transport.archives {
+        store(
+            &a.sha256,
+            &fs::read(
+                work.join("lake-cache/artifacts")
+                    .join(format!("{}.ltar", a.lake_hash)),
+            )
+            .unwrap(),
+        );
+    }
+    let transport_sha256 = assembled
+        .capture
+        .transport
+        .digest(&assembled.manifest_sha256, &assembled.capture.mapping)
+        .unwrap();
+    println!(
+        "native {package}: own {}, flattened dependencies {}, full replay {}, own map {}",
+        names.len(),
+        selected.len(),
+        replay.len(),
+        assembled.capture.mapping.rows().len()
+    );
+    NativePackage {
+        assembled,
+        source,
+        mapping,
+        transport_sha256,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires native pinned Lean, both observers, modcheck and toolchain manifest"]
+async fn dependent_package_full_fresh_views_and_own_stock_maps() {
+    let env = |name: &str| {
+        PathBuf::from(std::env::var_os(name).unwrap())
+            .canonicalize()
+            .unwrap()
+    };
+    let tc = env("QED_TEST_LEAN_4331");
+    let lean = env("QED_TEST_VIEW_REPORT");
+    let l4 = env("QED_TEST_LEAN4LEAN_VIEW_REPORT");
+    let modcheck = env("QED_TEST_MODCHECK");
+    let manifest =
+        ToolchainManifest::from_canonical(&fs::read(env("QED_TEST_TOOLCHAIN_MANIFEST")).unwrap())
+            .unwrap();
+    let build = RegistryBuildProfile::new(manifest.release(), &"a".repeat(64)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = root.join("objects");
+    fs::create_dir(&store).unwrap();
+    let profile = NativeProfile {
+        work: &root,
+        toolchain: &tc,
+        tc_manifest: &manifest,
+        build_profile: &build,
+        observers: [&lean, &l4],
+        modcheck: &modcheck,
+        store: &store,
+    };
+    let base = native_package(
+        &profile,
+        "base",
+        "Base",
+        &[
+            ("Base.Core", "theorem base_id (n : Nat) : n = n := rfl\n"),
+            ("Base.Unused", "theorem base_unused : True := True.intro\n"),
+        ],
+        &[],
+    )
+    .await;
+    let alt = native_package(
+        &profile,
+        "alt",
+        "Alt",
+        &[
+            ("Alt.Core", "theorem alt_id (n : Nat) : n = n := rfl\n"),
+            ("Alt.Unused", "theorem alt_unused : True := True.intro\n"),
+        ],
+        &[],
+    )
+    .await;
+    let mid = native_package(
+        &profile,
+        "mid",
+        "Mid",
+        &[(
+            "Mid.Core",
+            "import Base.Core\ntheorem mid_id (n : Nat) : n = n := base_id n\n",
+        )],
+        &[(&base, false)],
+    )
+    .await;
+    let final_pkg=native_package(&profile,"final","Final",&[("Final.Core","import Alt.Core\nimport Base.Core\nimport Base.Core\nimport Mid.Core\ntheorem final_id (n : Nat) : n = n := (mid_id n).trans ((alt_id n).trans (base_id n))\n")],&[(&alt,false),(&mid,false),(&base,true)]).await;
+    assert_eq!(final_pkg.assembled.manifest.build.dependency_edges.len(), 2);
+    let imports = &final_pkg.assembled.manifest.modules[0].imports;
+    assert_eq!(
+        imports.iter().filter(|m| m.module == "Base.Core").count(),
+        2
+    );
+}

@@ -9,12 +9,13 @@ use super::{
     CurrentSourcePolicy, PackageObserver, PendingCaptureInput, PublicSourceEntitlement,
     RedistributionLicense,
     identity::{ValidatedCapture, validate_capture},
+    read_dependency_lineage,
 };
 use crate::{
     log::MAX_INCLUSION_SUFFIX,
     module::is_sha256,
     package::{
-        Scope,
+        RegistryDependencyEvidence, Scope,
         artifacts::{
             ArtifactDigest, StoreId, Version,
             allocated::{AllocationKey, AllocationVersion},
@@ -80,6 +81,7 @@ pub struct PendingCapture {
     pub state: PendingCaptureState,
     row: PendingRow,
     objects: Option<Vec<PendingObjectSelection>>,
+    dependencies: Option<Vec<RegistryDependencyEvidence>>,
 }
 impl PendingCapture {
     pub fn manifest_sha256(&self) -> &str {
@@ -100,6 +102,9 @@ impl PendingCapture {
     /// Exact internal allocation versions for readback after a covering-head observation.
     /// The pending record itself never authorizes a public delivery. Check signed evidence and
     /// revalidate all descriptors before the separate public admission transaction.
+    pub fn dependencies(&self) -> Option<&[RegistryDependencyEvidence]> {
+        self.dependencies.as_deref()
+    }
     pub fn objects(&self) -> Option<&[PendingObjectSelection]> {
         self.objects.as_deref()
     }
@@ -169,6 +174,7 @@ struct PendingRow {
     source_review_sha256: String,
     file_count: i32,
     module_count: i32,
+    dependency_count: i32,
 }
 impl PendingRow {
     fn from_capture(c: &ValidatedCapture, store: &StoreId, log: (i64, String)) -> Self {
@@ -211,6 +217,7 @@ impl PendingRow {
             source_review_sha256: r.source_review_sha256.clone(),
             file_count: v.file_count,
             module_count: v.view_count,
+            dependency_count: c.dependencies.len() as i32,
         }
     }
     fn key(&self) -> PendingCaptureKey {
@@ -400,11 +407,27 @@ impl PendingPackageIndex {
             ensure!(old == row, "immutable pending package differs");
         } else {
             insert_objects(&mut tx, &row, &objects).await?;
+            for (ordinal, child) in c.dependencies.iter().enumerate() {
+                sqlx::query("insert into registry_package_pending_dependencies(scope_id,verification_id,attestation_sha256,ordinal,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence) values($1,$2,$3,$4,$5,$6,$7,$8)")
+                    .bind(scope).bind(row.verification_id).bind(&row.attestation_sha256).bind(ordinal as i32).bind(&child.manifest_sha256).bind(&child.transport_sha256).bind(child.verification_id).bind(serde_json::to_value(child)?).execute(&mut *tx).await?;
+            }
             insert_pending(&mut tx, &row).await?;
         }
         let mut stored:Vec<ObjectRow>=sqlx::query_as("select kind,slot,qualifier,sha256,bytes from registry_package_pending_objects where scope_id=$1 and verification_id=$2 and attestation_sha256=$3").bind(scope).bind(row.verification_id).bind(&row.attestation_sha256).fetch_all(&mut *tx).await?;
         stored.sort_by(|a, b| a.logical_key().cmp(&b.logical_key()));
         ensure!(stored == objects, "immutable pending object index differs");
+        ensure!(
+            read_dependency_lineage(&mut tx, row.verification_id, true, row.dependency_count)
+                .await?
+                == c.dependencies,
+            "immutable pending dependency roster differs"
+        );
+        let current:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_pending p where p.scope_id=$1 and p.verification_id=$2 and registry_package_lineage_allowed(p.verification_id,true,p.dependency_count,$3,$4,$5,(select signing_key_sha256 from registry_package_active_policy where singleton and enabled)))")
+            .bind(scope).bind(row.verification_id).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&mut *tx).await?;
+        ensure!(
+            current,
+            "pending package or child admission no longer current"
+        );
         tx.commit().await?;
         Ok(row.key())
     }
@@ -435,7 +458,7 @@ impl PendingPackageIndex {
         } else {
             (None, None)
         };
-        Ok(sqlx::query_as("select p.verification_id,p.attestation_sha256 from registry_package_current_pending p where p.scope_id=$1 and p.source_policy_sha256=$2 and p.source_review_sha256=any($3) and p.store_id=$4 and not exists(select 1 from registry_package_admissions a where a.verification_id=p.verification_id) and exists(select 1 from log_heads h where h.seq>=p.log_entry_seq and h.seq-p.log_entry_seq<$5) and ($7::bigint is null or (p.log_entry_seq,p.verification_id)>($7,$8::uuid)) order by p.log_entry_seq,p.verification_id limit $6").bind(Uuid::nil()).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(MAX_INCLUSION_SUFFIX as i64).bind(limit).bind(seq).bind(id).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("select p.verification_id,p.attestation_sha256 from registry_package_current_pending p where p.scope_id=$1 and p.source_policy_sha256=$2 and p.source_review_sha256=any($3) and p.store_id=$4 and registry_package_lineage_allowed(p.verification_id,true,p.dependency_count,$2,$3,$4,(select signing_key_sha256 from registry_package_active_policy where singleton and enabled)) and not exists(select 1 from registry_package_admissions a where a.verification_id=p.verification_id) and exists(select 1 from log_heads h where h.seq>=p.log_entry_seq and h.seq-p.log_entry_seq<$5) and ($7::bigint is null or (p.log_entry_seq,p.verification_id)>($7,$8::uuid)) order by p.log_entry_seq,p.verification_id limit $6").bind(Uuid::nil()).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(MAX_INCLUSION_SUFFIX as i64).bind(limit).bind(seq).bind(id).fetch_all(&self.pool).await?)
     }
 
     /// Read exact immutable pending locators and the current eligibility state in one read
@@ -459,11 +482,11 @@ impl PendingPackageIndex {
         } else if row.store_id != self.store.digest() {
             PendingCaptureState::StoreChanged
         } else {
-            let eligible:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_pending where scope_id=$1 and verification_id=$2 and attestation_sha256=$3)").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).fetch_one(&mut *tx).await?;
+            let eligible:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_pending where scope_id=$1 and verification_id=$2 and attestation_sha256=$3 and registry_package_lineage_allowed(verification_id,true,dependency_count,$4,$5,$6,(select signing_key_sha256 from registry_package_active_policy where singleton and enabled)))").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&mut *tx).await?;
             if !eligible {
                 PendingCaptureState::Ineligible
             } else {
-                let admitted:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions where scope_id=$1 and verification_id=$2 and attestation_sha256=$3 and manifest_sha256=$4 and transport_sha256=$5 and coverage_sha256=$6 and source_policy_sha256=$7 and source_review_sha256=$8 and run_id=$9 and log_entry_seq=$10 and log_entry_sha256=$11 and coverage_bytes=$12 and root_olean_sha256=$13 and root_olean_bytes=$14 and closure_sha256=$15 and spdx_id=$16)").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).bind(&row.manifest_sha256).bind(&row.transport_sha256).bind(&row.coverage_sha256).bind(&row.source_policy_sha256).bind(&row.source_review_sha256).bind(row.run_id).bind(row.log_entry_seq).bind(&row.log_entry_sha256).bind(row.coverage_bytes).bind(&row.root_olean_sha256).bind(row.root_olean_bytes).bind(&row.closure_sha256).bind(&row.spdx_id).fetch_one(&mut *tx).await?;
+                let admitted:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions where scope_id=$1 and verification_id=$2 and attestation_sha256=$3 and manifest_sha256=$4 and transport_sha256=$5 and coverage_sha256=$6 and source_policy_sha256=$7 and source_review_sha256=$8 and run_id=$9 and log_entry_seq=$10 and log_entry_sha256=$11 and coverage_bytes=$12 and root_olean_sha256=$13 and root_olean_bytes=$14 and closure_sha256=$15 and spdx_id=$16 and dependency_count=$17)").bind(Uuid::nil()).bind(row.verification_id).bind(&row.attestation_sha256).bind(&row.manifest_sha256).bind(&row.transport_sha256).bind(&row.coverage_sha256).bind(&row.source_policy_sha256).bind(&row.source_review_sha256).bind(row.run_id).bind(row.log_entry_seq).bind(&row.log_entry_sha256).bind(row.coverage_bytes).bind(&row.root_olean_sha256).bind(row.root_olean_bytes).bind(&row.closure_sha256).bind(&row.spdx_id).bind(row.dependency_count).fetch_one(&mut *tx).await?;
                 let any_admission:bool=sqlx::query_scalar("select exists(select 1 from registry_package_admissions where verification_id=$1)").bind(row.verification_id).fetch_one(&mut *tx).await?;
                 if admitted {
                     PendingCaptureState::Admitted
@@ -491,12 +514,21 @@ impl PendingPackageIndex {
         } else {
             None
         };
+        let dependencies = if state == PendingCaptureState::ReadyForSignedCheck {
+            Some(
+                read_dependency_lineage(&mut tx, row.verification_id, true, row.dependency_count)
+                    .await?,
+            )
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(Some(PendingCapture {
             key: row.key(),
             state,
             row,
             objects,
+            dependencies,
         }))
     }
     async fn read_objects(
@@ -564,7 +596,7 @@ async fn insert_objects(
     Ok(())
 }
 async fn insert_pending(tx: &mut Transaction<'_, Postgres>, r: &PendingRow) -> anyhow::Result<()> {
-    sqlx::query("insert into registry_package_pending(scope_id,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,store_id,build_key,manifest_sha256,manifest_bytes,transport_sha256,transport_bytes,source_tree_sha256,source_tree_bytes,toolchain_manifest_sha256,toolchain_manifest_bytes,build_profile_sha256,build_profile_bytes,mapping_sha256,mapping_bytes,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,repository,subdirectory,project_key,commit,toolchain,source_lock_sha256,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,file_count,module_count) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36)")
-        .bind(Uuid::nil()).bind(r.verification_id).bind(r.run_id).bind(&r.attestation_sha256).bind(r.log_entry_seq).bind(&r.log_entry_sha256).bind(&r.store_id).bind(&r.build_key).bind(&r.manifest_sha256).bind(r.manifest_bytes).bind(&r.transport_sha256).bind(r.transport_bytes).bind(&r.source_tree_sha256).bind(r.source_tree_bytes).bind(&r.toolchain_manifest_sha256).bind(r.toolchain_manifest_bytes).bind(&r.build_profile_sha256).bind(r.build_profile_bytes).bind(&r.mapping_sha256).bind(r.mapping_bytes).bind(&r.coverage_sha256).bind(r.coverage_bytes).bind(&r.root_olean_sha256).bind(r.root_olean_bytes).bind(&r.repository).bind(&r.subdirectory).bind(&r.project_key).bind(&r.commit).bind(&r.toolchain).bind(&r.source_lock_sha256).bind(&r.closure_sha256).bind(&r.spdx_id).bind(&r.source_policy_sha256).bind(&r.source_review_sha256).bind(r.file_count).bind(r.module_count).execute(&mut **tx).await?;
+    sqlx::query("insert into registry_package_pending(scope_id,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,store_id,build_key,manifest_sha256,manifest_bytes,transport_sha256,transport_bytes,source_tree_sha256,source_tree_bytes,toolchain_manifest_sha256,toolchain_manifest_bytes,build_profile_sha256,build_profile_bytes,mapping_sha256,mapping_bytes,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,repository,subdirectory,project_key,commit,toolchain,source_lock_sha256,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,file_count,module_count,dependency_count) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)")
+        .bind(Uuid::nil()).bind(r.verification_id).bind(r.run_id).bind(&r.attestation_sha256).bind(r.log_entry_seq).bind(&r.log_entry_sha256).bind(&r.store_id).bind(&r.build_key).bind(&r.manifest_sha256).bind(r.manifest_bytes).bind(&r.transport_sha256).bind(r.transport_bytes).bind(&r.source_tree_sha256).bind(r.source_tree_bytes).bind(&r.toolchain_manifest_sha256).bind(r.toolchain_manifest_bytes).bind(&r.build_profile_sha256).bind(r.build_profile_bytes).bind(&r.mapping_sha256).bind(r.mapping_bytes).bind(&r.coverage_sha256).bind(r.coverage_bytes).bind(&r.root_olean_sha256).bind(r.root_olean_bytes).bind(&r.repository).bind(&r.subdirectory).bind(&r.project_key).bind(&r.commit).bind(&r.toolchain).bind(&r.source_lock_sha256).bind(&r.closure_sha256).bind(&r.spdx_id).bind(&r.source_policy_sha256).bind(&r.source_review_sha256).bind(r.file_count).bind(r.module_count).bind(r.dependency_count).execute(&mut **tx).await?;
     Ok(())
 }

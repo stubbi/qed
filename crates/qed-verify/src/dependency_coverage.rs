@@ -48,7 +48,7 @@ pub fn checked_base_declarations(
     expected_modules: &[String],
     observed: &[ObservedModuleDeclarations],
 ) -> Result<BaseAxiomEvidence, String> {
-    checked_declarations(export, expected_modules, observed, true)
+    checked_declarations(export, expected_modules, observed, true, 16)
 }
 
 /// Ordinary package libraries may include aggregator modules containing only imports.
@@ -58,7 +58,24 @@ pub fn checked_package_declarations(
     expected_modules: &[String],
     observed: &[ObservedModuleDeclarations],
 ) -> Result<BaseAxiomEvidence, String> {
-    checked_declarations(export, expected_modules, observed, false)
+    checked_declarations(export, expected_modules, observed, false, 16)
+}
+
+/// The dependent package profile checks the entire flattened module roster. Each of
+/// the at most five admitted dependencies and the own package has at most 16 modules.
+/// Declaration count and axiom policy are unchanged from the leaf profile.
+pub fn checked_dependent_package_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+) -> Result<BaseAxiomEvidence, String> {
+    checked_declarations(
+        export,
+        expected_modules,
+        observed,
+        false,
+        16 * (1 + crate::import_observation::MAX_PACKAGE_DEPENDENCIES),
+    )
 }
 
 fn checked_declarations(
@@ -66,12 +83,12 @@ fn checked_declarations(
     expected_modules: &[String],
     observed: &[ObservedModuleDeclarations],
     require_nonempty: bool,
+    max_modules: usize,
 ) -> Result<BaseAxiomEvidence, String> {
-    const MAX_MODULES: usize = 16;
     const MAX_DECLARATIONS: usize = 4096;
     const MAX_NAME_BYTES: usize = 512;
     if expected_modules.is_empty()
-        || expected_modules.len() > MAX_MODULES
+        || expected_modules.len() > max_modules
         || expected_modules.len() != observed.len()
     {
         return Err("base module observation does not match selected modules".into());

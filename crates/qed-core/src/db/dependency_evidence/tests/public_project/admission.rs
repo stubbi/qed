@@ -21,11 +21,13 @@ struct PackageFixture {
     profile: RegistryBuildProfile,
     coverage_inputs: Vec<Vec<u8>>,
     raw_map: Vec<u8>,
+    raw_lock: Vec<u8>,
     transport: LakeTransport,
     views: BTreeMap<String, Vec<u8>>,
     coverage: Vec<u8>,
     proof: ProjectFixture,
     store: StoreId,
+    review: String,
 }
 fn hash(b: &[u8]) -> String {
     sha256_hex(b)
@@ -60,8 +62,28 @@ impl PackageFixture {
         signed: bool,
         image_digest: &str,
     ) -> anyhow::Result<Self> {
+        Self::with_label(
+            pool,
+            registry_build,
+            signed,
+            image_digest,
+            "registry-base",
+            &"6".repeat(64),
+        )
+        .await
+    }
+    async fn with_label(
+        pool: &PgPool,
+        registry_build: bool,
+        signed: bool,
+        image_digest: &str,
+        label: &str,
+        review: &str,
+    ) -> anyhow::Result<Self> {
         let source = b"theorem t : True := True.intro\n";
-        let lock = b"{\"lock\":\"fixture\"}";
+        let lock = serde_json::to_vec(
+            &serde_json::json!({"version":"1.2.0","packagesDir":".lake/packages","packages":[],"name":if label=="registry-base"{"base"}else{label},"lakeDir":".lake","fixedToolchain":false}),
+        )?;
         let tree = SourceTree::new(vec![
             SourceTreeEntry::Directory {
                 path: "Base".into(),
@@ -77,7 +99,7 @@ impl PackageFixture {
                 path: "lake-manifest.json".into(),
                 mode: 0o644,
                 bytes: lock.len() as u64,
-                sha256: hash(lock),
+                sha256: hash(&lock),
             },
         ])?;
         let views = BTreeMap::from([("Base.Core".into(), b"{\"fixture_view\":true}".to_vec())]);
@@ -103,8 +125,13 @@ impl PackageFixture {
         let profile = RegistryBuildProfile::new(toolchain.release(), image_digest)?;
         let build = BuildInputs {
             schema: PACKAGE_BUILD_SCHEMA.into(),
-            package: "base".into(),
-            repository: "github.com/example/registry-base".into(),
+            package: if label == "registry-base" {
+                "base"
+            } else {
+                label
+            }
+            .into(),
+            repository: format!("github.com/example/{label}"),
             commit: "a".repeat(40),
             subdirectory: String::new(),
             source_tree_sha256: tree.digest()?,
@@ -148,7 +175,7 @@ impl PackageFixture {
                     ArtifactRole::Lake,
                 ),
                 artifact("Base/Core.lean", source, ArtifactRole::Source),
-                artifact("lake-manifest.json", lock, ArtifactRole::Source),
+                artifact("lake-manifest.json", &lock, ArtifactRole::Source),
             ],
             modules: vec![ModuleRecord {
                 key: identity.key()?,
@@ -201,12 +228,12 @@ impl PackageFixture {
         ]
         .map(|b| b.to_vec())
         .to_vec();
-        let proof=project_fixture_for_candidate(pool,"registry-base",&Uuid::new_v4().to_string(),None,Some(toolchain.release()),|att| {
+        let proof=project_fixture_for_candidate(pool,label,&Uuid::new_v4().to_string(),None,Some(toolchain.release()),|att| {
             let image=format!("ghcr.io/stubbi/qed-verify@sha256:{image_digest}");
             att.environment.images.insert("verify".into(),image.clone());
             att.environment.lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6".into();att.environment.kernel_profile="v4.33-fresh+v4.36-advisory".into();
-            let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(lock);
-            att.steps[0].outputs.insert("manifest_sha256".into(),serde_json::json!(hash(lock)));
+            let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(&lock);
+            att.steps[0].outputs.insert("manifest_sha256".into(),serde_json::json!(hash(&lock)));
             let strict = serde_json::json!({"attempts":[{"job_elapsed_ms":1,"job_exit_code":0,"job_signal":null,"job_timed_out":false,"pod_timing":{"strict_dependency_readback":{
                 "schema":StrictDependencyReadback::SCHEMA,
                 "submitted_job_spec_sha256":"1".repeat(64),"admitted_job_spec_sha256":"1".repeat(64),"final_job_spec_sha256":"1".repeat(64),
@@ -214,7 +241,7 @@ impl PackageFixture {
                 "terminal_status_sha256":"5".repeat(64),"image":image,"image_id":image,"exit_code":0,"signal":null
             }}}]});
             let mut build_step=att.steps[1].clone(); build_step.idx=1; build_step.kind=StepKind::Build;build_step.name=if registry_build{"build:registry-project"}else{"build:project"}.into();build_step.counts=true;build_step.verdict=StepVerdict::Ok;build_step.image=image.clone();build_step.sandbox="job:gvisor-qed".into();
-            build_step.outputs=BTreeMap::from([("registry_build_key".into(),serde_json::json!(version.build_key)),("registry_source_tree_sha256".into(),serde_json::json!(version.build.source_tree_sha256)),("registry_source_lock_sha256".into(),serde_json::json!(hash(lock))),("registry_closure_sha256".into(),serde_json::json!("4".repeat(64))),("registry_override_sha256".into(),serde_json::Value::Null)]);
+            build_step.outputs=BTreeMap::from([("registry_build_key".into(),serde_json::json!(version.build_key)),("registry_source_tree_sha256".into(),serde_json::json!(version.build.source_tree_sha256)),("registry_source_lock_sha256".into(),serde_json::json!(hash(&lock))),("registry_closure_sha256".into(),serde_json::json!("4".repeat(64))),("registry_override_sha256".into(),serde_json::Value::Null)]);
             build_step.outputs.insert("kubernetes_timing".into(),strict.clone());
             att.steps.truncate(1);att.steps.push(build_step);
             let mut check=att.steps[1].clone();check.idx=2;check.name="check:modules".into();check.kind=StepKind::Analyze;check.outputs=BTreeMap::from([("root_imports".into(),serde_json::json!(["Base.Core"])),("root_olean_sha256".into(),serde_json::json!(hash(&coverage_inputs[0]))),("root_olean_bytes".into(),serde_json::json!(coverage_inputs[0].len()))]);check.outputs.insert("kubernetes_timing".into(),strict.clone());att.steps.push(check);
@@ -236,7 +263,7 @@ impl PackageFixture {
             let mut stock=att.steps[2].clone();stock.idx=att.steps.len() as u32;stock.name="measure:registry-lake-file-hashes".into();stock.counts=false;stock.outputs=BTreeMap::from([("kubernetes_timing".into(),strict.clone())]);att.steps.push(stock);
             let mut restore=att.steps[2].clone();restore.idx=att.steps.len() as u32;restore.name="measure:registry-lake-archive-readback".into();restore.counts=false;restore.outputs=BTreeMap::from([("kubernetes_timing".into(),strict.clone()),("archive_readback_sha256".into(),serde_json::json!(archive_readback.digest().unwrap())),("binary_sha256".into(),serde_json::json!("9".repeat(64)))]);att.steps.push(restore);
             let prefix:Vec<_>=att.steps.iter().map(|s|canonical::sha256_of_serializable(s).unwrap()).collect();
-            coverage=canonical::to_vec_of(&serde_json::json!({"schema":"qed.registry-package-coverage/v2","package_manifest_sha256":digest,"lake_transport_sha256":transport_sha,"build_key":version.build_key,"source_lock_sha256":hash(lock),"toolchain_manifest_sha256":version.build.toolchain_manifest_sha256,"build_profile_sha256":version.build.build_profile_sha256,"run_id":att.run.run_id,"image":att.environment.images.get("verify").cloned().unwrap_or_default(),"preceding_step_sha256":prefix,"root_olean_sha256":hash(&coverage_inputs[0]),"root_olean_bytes":coverage_inputs[0].len(),"views":entries,"archive_readback":archive_readback,"axioms":{"export_sha256":"7".repeat(64),"modules":[{"module":"Base.Core","declarations":[]}]}})).unwrap();
+            coverage=canonical::to_vec_of(&serde_json::json!({"schema":"qed.registry-package-coverage/v2","package_manifest_sha256":digest,"lake_transport_sha256":transport_sha,"build_key":version.build_key,"source_lock_sha256":hash(&lock),"toolchain_manifest_sha256":version.build.toolchain_manifest_sha256,"build_profile_sha256":version.build.build_profile_sha256,"run_id":att.run.run_id,"image":att.environment.images.get("verify").cloned().unwrap_or_default(),"preceding_step_sha256":prefix,"root_olean_sha256":hash(&coverage_inputs[0]),"root_olean_bytes":coverage_inputs[0].len(),"views":entries,"archive_readback":archive_readback,"axioms":{"export_sha256":"7".repeat(64),"modules":[{"module":"Base.Core","declarations":[]}]}})).unwrap();
             let mut capture=att.steps[1].clone();capture.idx=att.steps.len() as u32;capture.name="capture:registry-package".into();capture.kind=StepKind::Analyze;capture.counts=false;capture.sandbox="trusted".into();capture.outputs=BTreeMap::from([("package_manifest_sha256".into(),serde_json::json!(digest)),("coverage_sha256".into(),serde_json::json!(hash(&coverage))),("coverage_bytes".into(),serde_json::json!(coverage.len())),("lake_transport_sha256".into(),serde_json::json!(transport_sha))]);att.steps.push(capture);
             let mut seal=att.steps[att.steps.len()-1].clone();seal.idx=att.steps.len() as u32;seal.name="seal".into();seal.kind=StepKind::Seal;seal.counts=true;seal.outputs=BTreeMap::new();att.steps.push(seal);
         }).await?;
@@ -255,11 +282,13 @@ impl PackageFixture {
             profile,
             coverage_inputs,
             raw_map,
+            raw_lock: lock,
             transport,
             views,
             coverage,
             proof,
             store: StoreId::new("d".repeat(64))?,
+            review: review.into(),
         })
     }
     fn entitlement(&self) -> PublicSourceEntitlement<'_> {
@@ -270,7 +299,7 @@ impl PackageFixture {
             source_tree_sha256: &self.version.build.source_tree_sha256,
             license: RedistributionLicense::Mit,
             policy_sha256: "5555555555555555555555555555555555555555555555555555555555555555",
-            review_evidence_sha256: "6666666666666666666666666666666666666666666666666666666666666666",
+            review_evidence_sha256: &self.review,
         }
     }
     fn input<'a>(&'a self, evidence: &'a PublicProjectLogEvidence) -> AdmissionInput<'a> {
@@ -284,6 +313,7 @@ impl PackageFixture {
             raw_mapping: &self.raw_map,
             coverage: &self.coverage,
             module_views: &self.views,
+            dependent: None,
             entitlement: self.entitlement(),
         }
     }
@@ -306,6 +336,7 @@ impl PackageFixture {
             raw_mapping: &self.raw_map,
             coverage: &self.coverage,
             module_views: &self.views,
+            dependent: None,
             entitlement: self.entitlement(),
         }
     }
@@ -1505,3 +1536,5 @@ async fn exact_public_profile_filters_before_limit() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+mod lineage;

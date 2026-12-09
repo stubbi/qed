@@ -14,7 +14,12 @@ use std::{
 use anyhow::{Context as _, ensure};
 use qed_core::{
     canonical,
-    package::{ArchiveReadback, Layout, REGISTRY_LAYOUT_V1, SourceTreeEntry},
+    package::{
+        ArchiveReadback, DEPENDENT_COVERAGE_SCHEMA, LakeSourcePins, Layout, PackageVersion,
+        REGISTRY_DEPENDENT_MODCHECK, REGISTRY_LAYOUT_V1, RegistryCoverageRoot,
+        RegistryDependencyEvidence, RegistryDependentCoverage, SourceTreeEntry,
+        project_lake_overrides,
+    },
     run::{RunResult, StepKind, StepRecord, StepVerdict},
 };
 use serde::Serialize;
@@ -26,7 +31,8 @@ use super::{
 };
 use crate::{
     dependency_coverage::{
-        BaseAxiomEvidence, ObservedModuleDeclarations, checked_package_declarations,
+        BaseAxiomEvidence, ObservedModuleDeclarations, checked_dependent_package_declarations,
+        checked_package_declarations,
     },
     env::{KernelInput, ROOT_MODULE},
     import_observation::{self, BoundObservation, Mode, Observer, Root, RootRole},
@@ -34,7 +40,9 @@ use crate::{
     lake_capture,
     package_producer::{self, AssembledPackage, StockHashPlan},
     package_view::{
-        OrdinaryModuleProjection, OrdinaryPackageViewBindings, project_ordinary_module,
+        DependencyViewRoot, DependentPackageViewBindings, OrdinaryModuleProjection,
+        OrdinaryPackageViewBindings, check_dependent_package_fresh,
+        project_dependent_package_module, project_ordinary_module,
     },
     registry_build::{RegistryBuildPlan, RegistryBuildSpec},
 };
@@ -81,6 +89,8 @@ struct CoverageReport {
     axioms: BaseAxiomEvidence,
     archive_readback: ArchiveReadback,
     preceding_step_sha256: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependent: Option<RegistryDependentCoverage>,
 }
 
 /// Separate from the ordinary proof verdict. This is a candidate for exact
@@ -96,6 +106,7 @@ pub struct RegistryPackageCapture {
     pub coverage: RegistryEvidenceFile,
     pub transport_sha256: String,
     pub view_files: Vec<RegistryEvidenceFile>,
+    pub dependencies: Vec<RegistryDependencyEvidence>,
 }
 
 fn observer_label(observer: Observer) -> &'static str {
@@ -105,12 +116,19 @@ fn observer_label(observer: Observer) -> &'static str {
     }
 }
 
-fn completed(ctx: &Context<'_>, modules: &[String], steps: &[StepRecord]) -> anyhow::Result<()> {
+fn completed(
+    ctx: &Context<'_>,
+    modules: &[String],
+    replay: &[String],
+    steps: &[StepRecord],
+) -> anyhow::Result<()> {
     validate_core_env(ctx.env)?;
     ensure!(
         RunResult::of_steps(steps) == RunResult::Pass
             && !modules.is_empty()
-            && modules.len() <= MAX_MODULES,
+            && modules.len() <= MAX_MODULES
+            && !replay.is_empty()
+            && replay.len() <= 2048,
         "registry capture requires a passing bounded ordinary package"
     );
     let image = ctx.executor.image();
@@ -131,10 +149,10 @@ fn completed(ctx: &Context<'_>, modules: &[String], steps: &[StepRecord]) -> any
         "/work/root/QedRoot.olean".into(),
     ]
     .into_iter()
-    .chain(modules.iter().cloned())
+    .chain(replay.iter().cloned())
     .collect();
     ensure!(
-        check.command == expected && check.outputs.get("root_imports") == Some(&json!(modules)),
+        check.command == expected && check.outputs.get("root_imports") == Some(&json!(replay)),
         "synthetic root did not check the complete package module roster"
     );
     digest_output(check, "root_olean_sha256")?;
@@ -202,6 +220,7 @@ fn observer_batch(
     lib: &Path,
     root: &Path,
     modules: &[String],
+    deps: &[PathBuf],
     observer: Observer,
 ) -> anyhow::Result<(crate::local::Command, PathBuf, String)> {
     let (_, reader) = dependency_capture::reader_path(ctx.env, observer)?;
@@ -218,18 +237,50 @@ fn observer_batch(
         .work
         .join(format!("registry-capture/raw-{}", observer_label(observer)));
     fs::create_dir(&out)?;
-    let mut argv = vec!["/bin/sh".into(), "-c".into(),
-        "set -eu; reader=$1; tc=$2; lib=$3; root=$4; out=$5; shift 5; \
-         export LEAN_PATH=\"$tc:$lib\"; i=0; for target in \"$@\"; do \
-         \"$reader\" --module \"$target\" --root \"$tc\" --root \"$lib\" > \"$out/$i.json\"; i=$((i+1)); done; \
-         export LEAN_PATH=\"$tc:$lib:$root\"; \"$reader\" --fresh QedRoot --root \"$tc\" --root \"$lib\" --root \"$root\" > \"$out/fresh.json\"".into(),
-        "registry-observe".into(), reader.display().to_string(), tc.display().to_string(), lib.display().to_string(), root.display().to_string(), out.display().to_string()];
+    // Generate only fixed variable names from the bounded selected root count. All
+    // actual paths and module names remain separate positional arguments.
+    ensure!(
+        deps.len() <= import_observation::MAX_PACKAGE_DEPENDENCIES,
+        "too many observer dependency roots"
+    );
+    let mut script = "set -eu; reader=$1; tc=$2; lib=$3; root=$4; out=$5; shift 5; ".to_string();
+    for i in 0..deps.len() {
+        script.push_str(&format!("dep{i}=$1; shift; "));
+    }
+    let mut lean_path = "$tc:$lib".to_string();
+    let mut root_args = "--root \"$tc\" --root \"$lib\"".to_string();
+    for i in 0..deps.len() {
+        lean_path.push_str(&format!(":$dep{i}"));
+        root_args.push_str(&format!(" --root \"$dep{i}\""));
+    }
+    script.push_str(&format!("export LEAN_PATH=\"{lean_path}\"; i=0; for target in \"$@\"; do \"$reader\" --module \"$target\" {root_args} > \"$out/$i.json\"; i=$((i+1)); done; export LEAN_PATH=\"{lean_path}:$root\"; \"$reader\" --fresh QedRoot {root_args} --root \"$root\" > \"$out/fresh.json\""));
+    let mut argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        script,
+        "registry-observe".into(),
+        reader.display().to_string(),
+        tc.display().to_string(),
+        lib.display().to_string(),
+        root.display().to_string(),
+        out.display().to_string(),
+    ];
+    argv.extend(deps.iter().map(|p| p.display().to_string()));
     argv.extend(modules.iter().cloned());
     let mut command = ctx.base_cmd(argv, Path::new("/tmp"));
-    command.env = ctx.lean_env(&format!("{}:{}", tc.display(), lib.display()));
+    let mut path = vec![tc.clone(), lib.to_path_buf()];
+    path.extend(deps.iter().cloned());
+    command.env = ctx.lean_env(
+        &path
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
     command
         .ro
         .extend([tc, lib.to_path_buf(), root.to_path_buf()]);
+    command.ro.extend(deps.iter().cloned());
     command.rw.push(out.clone());
     command.max_file_bytes = 16 << 20;
     Ok((command, out, binary_sha256))
@@ -346,6 +397,9 @@ struct ViewInputs<'a> {
     toolchain_manifest: &'a qed_core::package::ToolchainManifest,
     toolchain_manifest_sha256: &'a str,
     source_tree: &'a qed_core::package::SourceTree,
+    dependencies: &'a [PackageVersion],
+    lineage: &'a [RegistryDependencyEvidence],
+    dep_libs: &'a [PathBuf],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,6 +408,7 @@ fn read_views(
     lib: &Path,
     root: &Path,
     modules: &[String],
+    replay: &[String],
     outputs: &[BatchOutput],
     steps: &[StepRecord],
     writer: &mut EvidenceWriter,
@@ -364,7 +419,7 @@ fn read_views(
     let mut projections = Vec::new();
     let mut declarations = Vec::new();
     let tc = spec.toolchain.join("lib/lean");
-    let module_roots = [
+    let mut module_roots = vec![
         Root {
             path: tc.clone(),
             role: RootRole::Toolchain,
@@ -374,27 +429,57 @@ fn read_views(
             role: RootRole::Solution,
         },
     ];
-    let fresh_roots = [
-        module_roots[0].clone(),
-        module_roots[1].clone(),
-        Root {
-            path: root.to_path_buf(),
-            role: RootRole::Synthetic,
-        },
-    ];
+    ensure!(
+        spec.dependencies.len() == spec.lineage.len()
+            && spec.dependencies.len() == spec.dep_libs.len(),
+        "selected observer root count differs"
+    );
+    module_roots.extend(spec.dep_libs.iter().map(|path| Root {
+        path: path.clone(),
+        role: RootRole::Dependency,
+    }));
+    let mut fresh_roots = module_roots.clone();
+    fresh_roots.push(Root {
+        path: root.to_path_buf(),
+        role: RootRole::Synthetic,
+    });
+    let dep_roots = spec
+        .dependencies
+        .iter()
+        .zip(spec.lineage)
+        .enumerate()
+        .map(|(i, (manifest, evidence))| DependencyViewRoot {
+            root_index: i + 2,
+            manifest_sha256: &evidence.manifest_sha256,
+            manifest,
+        })
+        .collect::<Vec<_>>();
+    let bindings = DependentPackageViewBindings {
+        toolchain_manifest_sha256: spec.toolchain_manifest_sha256,
+        toolchain_modules: spec.toolchain_manifest.modules(),
+        dependencies: &dep_roots,
+    };
     let mut lean_fresh = None;
-    let mut fresh_hashes = import_observation::FrozenImportHashes::new(
-        spec.toolchain,
-        spec.toolchain_manifest,
-        spec.toolchain_manifest_sha256,
-        &fresh_roots,
-    )?;
-    let mut module_hashes = import_observation::FrozenImportHashes::new(
-        spec.toolchain,
-        spec.toolchain_manifest,
-        spec.toolchain_manifest_sha256,
-        &module_roots,
-    )?;
+    let new_hashes = |roots: &[Root]| {
+        if dep_roots.is_empty() {
+            import_observation::FrozenImportHashes::new(
+                spec.toolchain,
+                spec.toolchain_manifest,
+                spec.toolchain_manifest_sha256,
+                roots,
+            )
+        } else {
+            import_observation::FrozenImportHashes::new_package(
+                spec.toolchain,
+                spec.toolchain_manifest,
+                spec.toolchain_manifest_sha256,
+                roots,
+                dep_roots.len(),
+            )
+        }
+    };
+    let mut fresh_hashes = new_hashes(&fresh_roots)?;
+    let mut module_hashes = new_hashes(&module_roots)?;
     for output in outputs {
         check_batch_roster(&output.root, modules.len())?;
         let fresh = fresh_hashes.bind(
@@ -403,7 +488,7 @@ fn read_views(
             ROOT_MODULE,
             output.observer,
         )?;
-        dependency_capture::check_fresh_targets(&fresh, modules, steps)?;
+        dependency_capture::check_fresh_targets(&fresh, replay, steps)?;
         writer.save_view(
             &fresh,
             output.observer,
@@ -413,6 +498,9 @@ fn read_views(
             modules.len(),
         )?;
         if output.observer == Observer::Lean {
+            if !dep_roots.is_empty() {
+                check_dependent_package_fresh(&fresh, modules, &bindings)?;
+            }
             let observed: BTreeSet<_> = fresh
                 .observation
                 .modules
@@ -432,7 +520,7 @@ fn read_views(
                     .eq(modules.iter().map(String::as_str)),
                 "fresh package view has a different own module roster"
             );
-            for module in modules {
+            for module in replay {
                 let row = fresh
                     .observation
                     .modules
@@ -465,11 +553,20 @@ fn read_views(
                 module,
                 output.observer,
             )?;
-            crate::import_coverage::check_package_ordinary_coverage(
-                &fresh,
-                &bound,
-                output.observer,
-            )
+            if dep_roots.is_empty() {
+                crate::import_coverage::check_package_ordinary_coverage(
+                    &fresh,
+                    &bound,
+                    output.observer,
+                )
+            } else {
+                crate::import_coverage::check_dependent_package_ordinary_coverage(
+                    &fresh,
+                    &bound,
+                    output.observer,
+                    dep_roots.len(),
+                )
+            }
             .map_err(anyhow::Error::msg)?;
             writer.save_view(
                 &bound,
@@ -492,17 +589,21 @@ fn read_views(
                         _ => None,
                     })
                     .context("module has no root-relative selected source")?;
-                let projection = project_ordinary_module(
-                    &bound,
-                    module,
-                    source_sha256,
-                    &OrdinaryPackageViewBindings {
-                        toolchain_manifest_sha256: spec.toolchain_manifest_sha256,
-                        toolchain_modules: spec.toolchain_manifest.modules(),
-                        local_root_index: 1,
-                        dependency: None,
-                    },
-                )?;
+                let projection = if dep_roots.is_empty() {
+                    project_ordinary_module(
+                        &bound,
+                        module,
+                        source_sha256,
+                        &OrdinaryPackageViewBindings {
+                            toolchain_manifest_sha256: spec.toolchain_manifest_sha256,
+                            toolchain_modules: spec.toolchain_manifest.modules(),
+                            local_root_index: 1,
+                            dependency: None,
+                        },
+                    )
+                } else {
+                    project_dependent_package_module(&bound, module, source_sha256, &bindings)
+                }?;
                 let bytes = projection.normalized_view().len();
                 ensure!(
                     bytes <= MAX_EVIDENCE.saturating_sub(writer.used),
@@ -592,20 +693,74 @@ pub(super) async fn capture(
     plan: &RegistryBuildPlan,
     project: &Path,
     modules: &[String],
+    replay: &[String],
+    lineage: &[RegistryDependencyEvidence],
     root: &Path,
     export: &Path,
 ) -> anyhow::Result<RegistryPackageCapture> {
-    completed(ctx, modules, &rec.steps)?;
+    if !lineage.is_empty() {
+        ensure!(
+            ctx.env.module_check.as_deref() == Some(Path::new(REGISTRY_DEPENDENT_MODCHECK)),
+            "dependent capture requires the exact qualified module-check helper"
+        );
+    }
+    completed(ctx, modules, replay, &rec.steps)?;
     ensure!(
         root == ctx.work.join("root") && project == ctx.work.join("source"),
         "registry capture roots differ from the verified build"
     );
+    ensure!(
+        spec.selected_packages.len() == lineage.len()
+            && lineage.len() <= import_observation::MAX_PACKAGE_DEPENDENCIES,
+        "unsupported dependent package capture count"
+    );
+    let mut expected_replay = modules.to_vec();
+    for (manifest, evidence) in spec.selected_packages.iter().zip(lineage) {
+        ensure!(
+            manifest.digest()? == evidence.manifest_sha256,
+            "capture dependency manifest differs"
+        );
+        expected_replay.extend(manifest.modules.iter().map(|m| m.identity.module.clone()));
+    }
+    expected_replay.sort();
+    ensure!(
+        expected_replay == replay && expected_replay.windows(2).all(|w| w[0] < w[1]),
+        "capture replay roster differs from complete own and dependency closure"
+    );
+    let raw_lock = crate::package_build::file_bytes(&project.join("lake-manifest.json"))?;
+    let pins = LakeSourcePins::parse(&raw_lock)?;
+    let projection = project_lake_overrides(
+        &pins,
+        spec.closure,
+        spec.selected_packages,
+        spec.build_profile.override_version(),
+    )?;
+    ensure!(
+        pins.sha256() == plan.source_lock_sha256()
+            && spec.closure.digest()? == plan.closure_sha256()
+            && if lineage.is_empty() {
+                plan.override_sha256().is_none()
+            } else {
+                plan.override_sha256() == Some(projection.stock_json_sha256())
+            },
+        "capture source lock or override differs from checked build"
+    );
+    let dep_libs = lineage
+        .iter()
+        .map(|d| {
+            ctx.work
+                .join("dependencies")
+                .join(&d.manifest_sha256)
+                .join(".lake/build/lib/lean")
+        })
+        .collect::<Vec<_>>();
     let area = ctx.work.join("registry-capture");
     fs::create_dir(&area)?;
     let lib = project.join(".lake/build/lib/lean");
     let mut outputs = Vec::new();
     for observer in [Observer::Lean, Observer::Lean4Lean] {
-        let (command, path, binary_sha256) = observer_batch(ctx, &lib, root, modules, observer)?;
+        let (command, path, binary_sha256) =
+            observer_batch(ctx, &lib, root, modules, &dep_libs, observer)?;
         let (_, idx) = rec
             .exec(
                 &format!("observe:registry-package:{}", observer_label(observer)),
@@ -668,6 +823,13 @@ pub(super) async fn capture(
         let source = spec.source_tree.clone();
         let root = root.to_path_buf();
         let modules = modules.to_vec();
+        let replay = replay.to_vec();
+        let dependencies = spec
+            .selected_packages
+            .iter()
+            .map(|m| (*m).clone())
+            .collect::<Vec<_>>();
+        let lineage = lineage.to_vec();
         let steps = rec.steps.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let inputs = ViewInputs {
@@ -675,9 +837,20 @@ pub(super) async fn capture(
                 toolchain_manifest: &manifest,
                 toolchain_manifest_sha256: &manifest_sha256,
                 source_tree: &source,
+                dependencies: &dependencies,
+                lineage: &lineage,
+                dep_libs: &dep_libs,
             };
-            let (projections, observed) =
-                read_views(inputs, &lib, &root, &modules, &outputs, &steps, &mut writer)?;
+            let (projections, observed) = read_views(
+                inputs,
+                &lib,
+                &root,
+                &modules,
+                &replay,
+                &outputs,
+                &steps,
+                &mut writer,
+            )?;
             Ok((projections, observed, writer))
         })
         .await??
@@ -693,7 +866,12 @@ pub(super) async fn capture(
             parsed.sha256 == digest_output(step(&rec.steps, "analyze")?, "project_export_sha256")?,
             "package axiom evidence differs from the analyzed and replayed export"
         );
-        checked_package_declarations(&parsed, modules, &observed).map_err(anyhow::Error::msg)?
+        if lineage.is_empty() {
+            checked_package_declarations(&parsed, replay, &observed)
+        } else {
+            checked_dependent_package_declarations(&parsed, replay, &observed)
+        }
+        .map_err(anyhow::Error::msg)?
     };
     let layout = Layout {
         version: REGISTRY_LAYOUT_V1.into(),
@@ -704,28 +882,75 @@ pub(super) async fn capture(
             .into_iter()
             .collect(),
     };
-    let assembled = package_producer::assemble(
-        spec.inputs.clone(),
-        spec.source_tree,
-        layout,
-        projections,
-        measured,
-        stock,
-    )?;
+    let assembled = if lineage.is_empty() {
+        package_producer::assemble(
+            spec.inputs.clone(),
+            spec.source_tree,
+            layout,
+            projections,
+            measured,
+            stock,
+        )?
+    } else {
+        package_producer::assemble_dependent(
+            spec.inputs.clone(),
+            spec.source_tree,
+            layout,
+            projections,
+            measured,
+            stock,
+            spec.closure,
+            spec.selected_packages,
+        )?
+    };
     let transport_sha256 = assembled
         .capture
         .transport
         .digest(&assembled.manifest_sha256, &assembled.capture.mapping)?;
     let archive_readback = check_archive_restoration(rec, ctx, &area, &assembled).await?;
+    let root_sha = digest_output(step(&rec.steps, "check:modules")?, "root_olean_sha256")?;
+    let dependent = if lineage.is_empty() {
+        None
+    } else {
+        let mut roots = vec![
+            RegistryCoverageRoot::Toolchain {
+                manifest_sha256: spec.inputs.toolchain_manifest_sha256.clone(),
+            },
+            RegistryCoverageRoot::Local {
+                source_tree_sha256: spec.inputs.source_tree_sha256.clone(),
+            },
+        ];
+        roots.extend(lineage.iter().map(|d| RegistryCoverageRoot::Dependency {
+            manifest_sha256: d.manifest_sha256.clone(),
+        }));
+        roots.push(RegistryCoverageRoot::Synthetic {
+            olean_sha256: root_sha.clone(),
+        });
+        Some(RegistryDependentCoverage {
+            dependencies: lineage.to_vec(),
+            closure_sha256: plan.closure_sha256().into(),
+            override_sha256: plan
+                .override_sha256()
+                .context("dependent capture override missing")?
+                .into(),
+            own_modules: modules.to_vec(),
+            replay_modules: replay.to_vec(),
+            roots,
+        })
+    };
     let report = CoverageReport {
-        schema: "qed.registry-package-coverage/v2",
+        schema: if dependent.is_some() {
+            DEPENDENT_COVERAGE_SCHEMA
+        } else {
+            "qed.registry-package-coverage/v2"
+        },
         package_manifest_sha256: assembled.manifest_sha256.clone(),
         lake_transport_sha256: transport_sha256.clone(),
         build_key: plan.build_key().into(),
         source_lock_sha256: plan.source_lock_sha256().into(),
         toolchain_manifest_sha256: spec.inputs.toolchain_manifest_sha256.clone(),
         build_profile_sha256: spec.inputs.build_profile_sha256.clone(),
-        root_olean_sha256: digest_output(step(&rec.steps, "check:modules")?, "root_olean_sha256")?,
+        root_olean_sha256: root_sha,
         root_olean_bytes: step(&rec.steps, "check:modules")?
             .outputs
             .get("root_olean_bytes")
@@ -736,6 +961,7 @@ pub(super) async fn capture(
         views: std::mem::take(&mut writer.views),
         axioms,
         archive_readback,
+        dependent,
         preceding_step_sha256: rec
             .steps
             .iter()
@@ -759,6 +985,7 @@ pub(super) async fn capture(
         coverage,
         transport_sha256,
         view_files,
+        dependencies: lineage.to_vec(),
     })
 }
 

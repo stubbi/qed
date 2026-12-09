@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -139,10 +140,10 @@ def ci_job_names():
     return names
 
 
-# The images of a release, each with a publish job and a hand-off job of its own.
+# The images are built independently but handed off as one compatible release.
 IMAGES = WORKFLOWS["images.yaml"]["env"]["IMAGES"].split()
 PUBLISH = {name: WORKFLOWS["images.yaml"]["jobs"][f"publish-{name}"] for name in IMAGES}
-HAND_OFF = {name: WORKFLOWS["images.yaml"]["jobs"][f"hand-off-{name}"] for name in IMAGES}
+HAND_OFF = WORKFLOWS["images.yaml"]["jobs"].get("hand-off-release")
 
 
 def gate_steps():
@@ -282,7 +283,7 @@ class Secrets(unittest.TestCase):
                 env = job["environment"]
                 users.setdefault(env if isinstance(env, str) else env["name"], []).append((file, name))
         self.assertEqual(users, {"production": [("images.yaml", "preflight"),
-                                                *(("images.yaml", f"hand-off-{n}") for n in IMAGES)],
+                                                ("images.yaml", "hand-off-release")],
                                  "merge-train": [("merge-train.yaml", "train")]})
 
     def test_the_production_environment_is_reached_only_from_main(self):
@@ -293,15 +294,21 @@ class Secrets(unittest.TestCase):
 
 
 class HandOff(unittest.TestCase):
-    def test_each_image_has_a_hand_off_identical_but_for_its_name(self):
-        def shape(name, job):
-            text = yaml.safe_dump(job, width=1 << 20)
-            return text.replace(f"publish-{name}", "publish-X").replace(f"Hand {name} ", "Hand X ")
-        shapes = {name: shape(name, job) for name, job in HAND_OFF.items()}
-        self.assertEqual(len(set(shapes.values())), 1, "the hand-off jobs differ in more than the image")
+    def test_only_one_compatible_pin_handoff(self):
+        self.assertIsNotNone(HAND_OFF)
+        jobs = WORKFLOWS["images.yaml"]["jobs"]
+        self.assertEqual([name for name in jobs if name.startswith("hand-off-")], ["hand-off-release"])
+        self.assertEqual(set(HAND_OFF["needs"]), {"release", *(f"publish-{n}" for n in IMAGES)})
+        self.assertTrue(only_on_main(HAND_OFF["if"]))
+        self.assertIn("always()", HAND_OFF["if"])
+        self.assertIn("needs.release.result == 'success'", HAND_OFF["if"])
+        self.assertIn("!contains(needs.*.result, 'failure')", HAND_OFF["if"])
+        self.assertIn("!contains(needs.*.result, 'cancelled')", HAND_OFF["if"])
+        self.assertEqual(HAND_OFF["concurrency"], {"group": "images-handoff-qed", "cancel-in-progress": False})
+        self.assertEqual(HAND_OFF["outputs"], {"confirmed": "${{ steps.handoff.outputs.confirmed }}"})
 
     def test_runs_nothing_from_the_repository(self):
-        for job in (*HAND_OFF.values(), WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+        for job in (HAND_OFF, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
             uses = [s["uses"].split("@")[0] for s in steps(job) if "uses" in s]
             self.assertEqual(uses, ["actions/create-github-app-token"])
             for step in steps(job):
@@ -309,74 +316,100 @@ class HandOff(unittest.TestCase):
             self.assertEqual(job["permissions"], {})
 
     def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
-        for job in (*HAND_OFF.values(), WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+        for job in (HAND_OFF, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
             token = steps(job)[0]["with"]
             self.assertEqual(token["owner"], "stubbi")
             self.assertEqual(token["repositories"], "cloud")
             self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
             self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
-    def test_hands_off_exactly_the_images_its_publish_job_published(self):
-        for name, job in HAND_OFF.items():
-            run = steps(job)[1]["run"]
-            self.assertIn("jq -r 'keys[]' <<<\"$DIGESTS\"", run)
-            self.assertNotIn("$IMAGES", run)
-            self.assertEqual(steps(job)[1]["env"]["DIGESTS"], f"${{{{ needs.publish-{name}.outputs.digests }}}}")
-            self.assertEqual(steps(job)[1]["env"]["TAG"], "${{ needs.release.outputs.tag }}")
-
     def test_dispatches_the_cloud_workflow_on_main_with_its_required_inputs(self):
-        for job in HAND_OFF.values():
-            run = steps(job)[1]["run"]
-            self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
-            self.assertIn("-f ref=main ", run)
-            self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
-            for field, value in {
-                "app": "qed",
-                "image": "ghcr.io/stubbi/qed-$name",
-                "digest": "$digest",
-                "tag": "$TAG",
-            }.items():
-                self.assertIn(f"inputs[{field}]={value}", run)
+        step = steps(HAND_OFF)[1]
+        run = step["run"]
+        self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/qed-release-handoff.yaml/dispatches", run)
+        self.assertIn("-f ref=main ", run)
+        self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"tag", "images_json"})
+        self.assertEqual(step["env"]["PLANNED"], "${{ needs.release.outputs.images }}")
+        self.assertEqual(step["env"]["TAG"], "${{ needs.release.outputs.tag }}")
+        for name in IMAGES:
+            self.assertEqual(step["env"][f"{name.upper()}_DIGESTS"], f"${{{{ needs.publish-{name}.outputs.digests }}}}")
+            self.assertEqual(step["env"][f"{name.upper()}_RESULT"], f"${{{{ needs.publish-{name}.result }}}}")
 
-    def test_waits_for_its_publish_job_to_succeed(self):
-        for name, job in HAND_OFF.items():
-            self.assertEqual(job["needs"], ["release", f"publish-{name}"])
-            self.assertTrue(only_on_main(job["if"]))
-            self.assertIn(f"needs.publish-{name}.outputs.digests != ''", job["if"])
-            for word in ("always()", "failure()", "cancelled()"):
-                self.assertNotIn(word, job["if"])
-
-    def test_requires_success_from_the_exact_cloud_handoff_run(self):
+    def execute(self, plan, payloads, results=None, conclusion="success"):
         fake = """\
 gh() {
   case "$*" in
-    *'/dispatches '*'-F return_run_details=true'*) echo 817 ;;
+    *'/dispatches '*'-F return_run_details=true'*)
+      printf '%s\n' "$@" >>"$FAKE_RECEIPT"
+      echo 817 ;;
     'api repos/stubbi/cloud/actions/runs/817')
-      printf '{"status":"completed","conclusion":"%s"}\\n' "$CLOUD_CONCLUSION" ;;
+      printf '{"status":"completed","conclusion":"%s"}\n' "$CLOUD_CONCLUSION" ;;
     *) return 1 ;;
   esac
 }
 sleep() { exit 73; }
 """
-        for name, job in HAND_OFF.items():
-            for conclusion, status in [("success", 0), ("failure", 1), ("cancelled", 1)]:
-                with self.subTest(image=name, conclusion=conclusion):
-                    result = subprocess.run(
-                        ["bash", "-c", fake + steps(job)[1]["run"]],
-                        env={
-                            **os.environ,
-                            "CLOUD_CONCLUSION": conclusion,
-                            "DIGESTS": json.dumps({name: "sha256:" + "a" * 64}),
-                            "GITHUB_STEP_SUMMARY": os.devnull,
-                            "TAG": "main-20261204000000-abcdef0",
-                        },
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                    if status:
-                        self.assertIn(f"Cloud hand-off 817 for {name} ended with {conclusion}", result.stdout)
+        with tempfile.TemporaryDirectory() as root:
+            dispatch = Path(root) / "dispatch"
+            confirmed = Path(root) / "confirmed"
+            env = {**os.environ, "PLANNED": plan, "TAG": "main-20261204000000-abcdef0",
+                   "CLOUD_CONCLUSION": conclusion, "GITHUB_STEP_SUMMARY": os.devnull,
+                   "GITHUB_OUTPUT": str(confirmed), "FAKE_RECEIPT": str(dispatch)}
+            for name in IMAGES:
+                value = payloads.get(name, "")
+                env[f"{name.upper()}_DIGESTS"] = json.dumps(value) if isinstance(value, dict) else value
+                env[f"{name.upper()}_RESULT"] = (results or {}).get(name, "success" if name in plan.split() else "skipped")
+            result = subprocess.run(["bash", "-c", fake + steps(HAND_OFF)[1]["run"]],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            lines = dispatch.read_text().splitlines() if dispatch.exists() else []
+            confirmation = confirmed.read_text() if confirmed.exists() else ""
+            return result, lines, confirmation
+
+    def test_dispatches_one_complete_exact_set_and_confirms_only_success(self):
+        for names in (["web"], ["web", "worker"], IMAGES):
+            digests = {n: "sha256:" + str(i) * 64 for i, n in enumerate(names, 1)}
+            payloads = {n: {n: d} for n, d in digests.items()}
+            for conclusion in ("success", "failure", "cancelled"):
+                with self.subTest(names=names, conclusion=conclusion):
+                    result, args, confirmation = self.execute(" ".join(names), payloads, conclusion=conclusion)
+                    self.assertEqual(result.returncode, 0 if conclusion == "success" else 1, result.stdout + result.stderr)
+                    self.assertEqual(args.count("ref=main"), 1)
+                    self.assertEqual(args.count("inputs[tag]=main-20261204000000-abcdef0"), 1)
+                    groups = [json.loads(a.split("=",1)[1]) for a in args if a.startswith("inputs[images_json]=")]
+                    self.assertEqual(groups, [digests])
+                    self.assertEqual(confirmation, "confirmed=true\n" if conclusion == "success" else "")
+
+    def test_never_dispatches_partial_unplanned_mismatched_or_failed_release(self):
+        valid = {"web": "sha256:" + "a"*64}
+        worker = {"worker": "sha256:" + "b"*64}
+        verify = {"verify": "sha256:" + "c"*64}
+        cases = [
+            ("web worker", {"web":valid}, None),
+            ("web worker", {"web":valid,"worker":valid}, None),
+            ("web", {"web":valid,"worker":worker}, None),
+            ("web worker verify", {"web":valid,"worker":worker,"verify":verify}, {"verify":"failure"}),
+            ("web worker", {"web":valid,"worker":worker}, {"worker":"cancelled"}),
+            ("web", {"web":{"web":"sha256:"+"A"*64}}, None),
+            ("web", {"web":{"web":"sha256:"+"a"*64,"worker":"sha256:"+"b"*64}}, None),
+            ("worker", {"worker":worker}, None),
+            ("web verify", {"web":valid,"verify":verify}, None),
+            ("web web", {"web":valid}, None),
+            ("web", {"web":"[]"}, None),
+            ("web", {"web":'{"web":"sha256:' + "a"*64 + '","web":"sha256:' + "b"*64 + '"}'}, None),
+        ]
+        for plan, payloads, results in cases:
+            with self.subTest(plan=plan, payloads=list(payloads), results=results):
+                result, args, confirmation = self.execute(plan, payloads, results)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(args, [])
+                self.assertEqual(confirmation, "")
+
+    def test_obsolete_all_empty_outputs_neither_dispatch_nor_confirm(self):
+        for plan in ("web","web worker","web worker verify"):
+            result, args, confirmation = self.execute(plan, {})
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            self.assertEqual(args, [])
+            self.assertEqual(confirmation, "")
 
 
 class Publishing(unittest.TestCase):
@@ -529,9 +562,9 @@ class Publishing(unittest.TestCase):
 
     def test_the_record_says_success_only_when_every_job_of_the_release_succeeded_or_skipped(self):
         record = self.workflow["jobs"]["record"]
-        self.assertEqual(set(record["needs"]), {"release", *(f"publish-{n}" for n in IMAGES), *(f"hand-off-{n}" for n in IMAGES)})
+        self.assertEqual(set(record["needs"]), {"release", *(f"publish-{n}" for n in IMAGES), "hand-off-release"})
         state = next(s for s in steps(record) if "record-deploy.sh" in s.get("run", ""))["env"]["STATE"]
-        self.assertEqual(state, "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && 'success' || 'failure' }}")
+        self.assertEqual(state, "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.release.outputs.images == '' || (needs.hand-off-release.result == 'success' && needs.hand-off-release.outputs.confirmed == 'true')) && 'success' || 'failure' }}")
         self.assertIn("needs.release.outputs.images == ''", record["if"], "a release that chose nothing is recorded")
         for name in IMAGES:
             self.assertIn(f"needs.publish-{name}.outputs.digests != '{{}}'", record["if"])

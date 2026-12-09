@@ -6,7 +6,7 @@
 //! A parse failure is never an empty dependency list.
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{IdentityError, MAX_NAME_BYTES, Result, lowercase_hex, require, token};
 use crate::{project, sha256_hex};
@@ -16,7 +16,8 @@ const MAX_PACKAGES: usize = 256;
 
 /// A pin in the package's lockfile, in its original order. The repository key
 /// names the source; it does not grant a fetch, build or redistribution right.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LakeGitPin {
     pub name: String,
     pub scope: String,

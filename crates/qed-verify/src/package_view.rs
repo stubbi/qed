@@ -11,8 +11,9 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use qed_core::package::{
-    ArtifactRole, ImportOrigin, ImportPart, MODULE_KEY_SCHEMA, ModuleIdentity, ModuleImport,
-    ModulePart, ModuleRecord, PackageVersion, PartKind, ToolchainModuleParts,
+    ArtifactRole, DEPENDENT_VIEW_SCHEMA, ImportOrigin, ImportPart, MODULE_KEY_SCHEMA,
+    ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PackageVersion, PartKind,
+    ToolchainModuleParts,
 };
 use serde::Serialize;
 
@@ -50,6 +51,35 @@ pub struct OrdinaryPackageViewBindings<'a> {
     pub toolchain_modules: &'a [ToolchainModuleParts],
     pub local_root_index: usize,
     pub dependency: Option<DependencyViewRoot<'a>>,
+}
+
+/// The separately qualified dependent profile binds every distinct immutable root,
+/// including inherited pins, in the exact mounted search order (toolchain, own,
+/// dependencies). Repeated Dependency roles do not collapse root identities.
+#[derive(Debug, Clone, Copy)]
+pub struct DependentPackageViewBindings<'a> {
+    pub toolchain_manifest_sha256: &'a str,
+    pub toolchain_modules: &'a [ToolchainModuleParts],
+    pub dependencies: &'a [DependencyViewRoot<'a>],
+}
+
+struct ProjectionBindings<'a> {
+    toolchain_manifest_sha256: &'a str,
+    toolchain_modules: &'a [ToolchainModuleParts],
+    local_root_index: usize,
+    dependencies: &'a [DependencyViewRoot<'a>],
+    dependent: bool,
+}
+impl<'a> From<&DependentPackageViewBindings<'a>> for ProjectionBindings<'a> {
+    fn from(b: &DependentPackageViewBindings<'a>) -> Self {
+        Self {
+            toolchain_manifest_sha256: b.toolchain_manifest_sha256,
+            toolchain_modules: b.toolchain_modules,
+            local_root_index: 1,
+            dependencies: b.dependencies,
+            dependent: true,
+        }
+    }
 }
 
 /// One indivisible result of the bound observer projection. Its record and full normalized
@@ -157,10 +187,11 @@ fn view_bytes(
     bound: &BoundObservation,
     roots: &[ImportOrigin],
     toolchain: &str,
+    schema: &'static str,
 ) -> anyhow::Result<Vec<u8>> {
     let r = &bound.observation;
     let view = NormalizedView {
-        schema: SCHEMA,
+        schema,
         observer_schema: &r.schema,
         lean_githash: &r.lean_githash,
         mode: r.mode,
@@ -317,25 +348,47 @@ pub fn project_ordinary_module(
     source_sha256: &str,
     bindings: &OrdinaryPackageViewBindings<'_>,
 ) -> anyhow::Result<OrdinaryModuleProjection> {
+    project_module(
+        bound,
+        target,
+        source_sha256,
+        &ProjectionBindings {
+            toolchain_manifest_sha256: bindings.toolchain_manifest_sha256,
+            toolchain_modules: bindings.toolchain_modules,
+            local_root_index: bindings.local_root_index,
+            dependencies: bindings.dependency.as_slice(),
+            dependent: false,
+        },
+    )
+}
+
+/// Project an own ordinary module in the separately qualified dependent profile.
+pub fn project_dependent_package_module(
+    bound: &BoundObservation,
+    target: &str,
+    source_sha256: &str,
+    bindings: &DependentPackageViewBindings<'_>,
+) -> anyhow::Result<OrdinaryModuleProjection> {
+    project_module(
+        bound,
+        target,
+        source_sha256,
+        &ProjectionBindings::from(bindings),
+    )
+}
+
+fn root_bindings(
+    bound: &BoundObservation,
+    mode: Mode,
+    bindings: &ProjectionBindings<'_>,
+) -> anyhow::Result<Vec<(ImportOrigin, RootRole)>> {
     let r = &bound.observation;
     ensure!(
-        r.target == target
-            && qed_core::module::is_sha256(source_sha256)
-            && qed_core::module::is_sha256(bindings.toolchain_manifest_sha256),
-        "ordinary package target or source/toolchain identity differs"
-    );
-    let view = View::new(bound, Mode::Module, Observer::Lean).map_err(anyhow::Error::msg)?;
-    let target_part = view.target_part().map_err(anyhow::Error::msg)?;
-    ensure!(
-        target_part.role == RootRole::Solution
-            && target_part.region.root_index == bindings.local_root_index,
-        "ordinary package target is not in the selected local root"
-    );
-    ensure!(
-        r.roots.len() == 2 + usize::from(bindings.dependency.is_some()),
+        r.roots.len() == 2 + bindings.dependencies.len() + usize::from(mode == Mode::Fresh),
         "ordinary package view has unsupported root layout"
     );
-    let mut roots = vec![None; r.roots.len()];
+    let mut roots = vec![None; 2 + bindings.dependencies.len()];
+    let mut unique = std::collections::BTreeSet::new();
     for (index, origin, role) in [
         (
             r.toolchain_root_index,
@@ -356,9 +409,11 @@ pub fn project_ordinary_module(
             "selected ordinary package roots overlap"
         );
     }
-    if let Some(dep) = bindings.dependency {
+    for (index, dep) in bindings.dependencies.iter().enumerate() {
         ensure!(
-            dep.manifest.digest()? == dep.manifest_sha256
+            (!bindings.dependent || dep.root_index == index + 2)
+                && unique.insert(dep.manifest_sha256)
+                && dep.manifest.digest()? == dep.manifest_sha256
                 && dep.manifest.build.toolchain_manifest_sha256
                     == bindings.toolchain_manifest_sha256,
             "ordinary package dependency manifest or toolchain identity differs"
@@ -377,16 +432,29 @@ pub fn project_ordinary_module(
             "selected ordinary package roots overlap"
         );
     }
-    let roots = roots
+    roots
         .into_iter()
         .collect::<Option<Vec<_>>>()
-        .context("unbound ordinary package root")?;
+        .context("unbound ordinary package root")
+}
+
+fn resolve_modules<'a>(
+    bound: &'a BoundObservation,
+    view: &View<'a>,
+    roots: &[(ImportOrigin, RootRole)],
+    mode: Mode,
+    bindings: &ProjectionBindings<'_>,
+) -> anyhow::Result<BTreeMap<&'a str, ResolvedModule>> {
+    let r = &bound.observation;
     let mut total = 0u64;
     for part in &bound.parts {
         ensure!(
             roots
                 .get(part.region.root_index)
-                .is_some_and(|(_, role)| *role == part.role),
+                .is_some_and(|(_, role)| *role == part.role)
+                || (mode == Mode::Fresh
+                    && part.region.root_index == roots.len()
+                    && part.role == RootRole::Synthetic),
             "observed part has a different root ownership"
         );
         ensure!(
@@ -415,14 +483,24 @@ pub fn project_ordinary_module(
             .oleans
             .first()
             .context("ordinary package imported module has no olean")?;
-        let origin = &roots[first.root_index].0;
         let parts = m
             .oleans
             .iter()
             .chain(&m.ir_parts)
-            .map(|part| part_identity(&view, &m.module, part))
+            .map(|part| part_identity(view, &m.module, part))
             .collect::<anyhow::Result<Vec<_>>>()?;
         ambiguity |= check_candidates(m, parts.len())?;
+        if mode == Mode::Fresh && first.root_index == roots.len() {
+            ensure!(
+                m.module == crate::env::ROOT_MODULE,
+                "unexpected synthetic package module"
+            );
+            continue;
+        }
+        let origin = &roots
+            .get(first.root_index)
+            .context("missing ordinary package root slot")?
+            .0;
         match origin {
             ImportOrigin::Toolchain => {
                 let kinds = || parts.iter().map(|part| part.kind);
@@ -454,17 +532,22 @@ pub fn project_ordinary_module(
                     "local package module is not ordinary"
                 );
             }
-            ImportOrigin::Package { .. } => {
+            ImportOrigin::Package { manifest_sha256 } => {
                 ensure!(
                     parts.len() == 1 && parts[0].kind == PartKind::Olean,
                     "dependency package module is not ordinary"
                 );
                 let dep = bindings
-                    .dependency
+                    .dependencies
+                    .iter()
+                    .find(|dep| {
+                        dep.root_index == first.root_index && dep.manifest_sha256 == manifest_sha256
+                    })
                     .context("observed dependency has no selected manifest")?;
                 dep_records.push((
                     m,
                     dependency_record(dep.manifest, &m.module, &parts[0], first)?,
+                    manifest_sha256.as_str(),
                 ));
             }
         }
@@ -485,17 +568,19 @@ pub fn project_ordinary_module(
         ambiguity == r.ambiguous_loaded_data_choices,
         "ordinary package view ambiguity summary differs"
     );
-    for (m, record) in dep_records {
+    for (m, record, owner) in dep_records {
         let mut observed = resolved_imports(&m.declared_imports, &modules)?;
         for import in &mut observed {
             // The selected dependency owns this module; its local edges refer to the same
             // package now mounted as a dependency. Its edges must not refer to its consumer.
-            match import.origin {
+            match &import.origin {
                 ImportOrigin::Local => {
                     anyhow::bail!("selected dependency imports its consumer's local module")
                 }
-                ImportOrigin::Package { .. } => import.origin = ImportOrigin::Local,
-                ImportOrigin::Toolchain => {}
+                ImportOrigin::Package { manifest_sha256 } if manifest_sha256 == owner => {
+                    import.origin = ImportOrigin::Local
+                }
+                ImportOrigin::Package { .. } | ImportOrigin::Toolchain => {}
             }
         }
         ensure!(
@@ -503,6 +588,87 @@ pub fn project_ordinary_module(
             "observed dependency imports differ from exact manifest"
         );
     }
+    Ok(modules)
+}
+
+/// Check the full independently measured fresh roster, not merely modules imported
+/// by own source. Each selected package must contribute every manifest module in
+/// its exact immutable root slot, with ordered import modes/parts/identities.
+pub fn check_dependent_package_fresh(
+    bound: &BoundObservation,
+    own: &[String],
+    bindings: &DependentPackageViewBindings<'_>,
+) -> anyhow::Result<()> {
+    let bindings = ProjectionBindings::from(bindings);
+    let view = View::new_package(
+        bound,
+        Mode::Fresh,
+        Observer::Lean,
+        bindings.dependencies.len(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let roots = root_bindings(bound, Mode::Fresh, &bindings)?;
+    let modules = resolve_modules(bound, &view, &roots, Mode::Fresh, &bindings)?;
+    ensure!(
+        modules
+            .iter()
+            .filter(|(_, m)| m.origin == ImportOrigin::Local)
+            .map(|(name, _)| *name)
+            .eq(own.iter().map(String::as_str)),
+        "fresh own module roster differs"
+    );
+    for dep in bindings.dependencies {
+        let origin = ImportOrigin::Package {
+            manifest_sha256: dep.manifest_sha256.into(),
+        };
+        ensure!(
+            modules
+                .iter()
+                .filter(|(_, m)| m.origin == origin)
+                .map(|(name, _)| *name)
+                .eq(dep
+                    .manifest
+                    .modules
+                    .iter()
+                    .map(|m| m.identity.module.as_str())),
+            "fresh dependency module roster differs from exact manifest"
+        );
+    }
+    Ok(())
+}
+
+fn project_module(
+    bound: &BoundObservation,
+    target: &str,
+    source_sha256: &str,
+    bindings: &ProjectionBindings<'_>,
+) -> anyhow::Result<OrdinaryModuleProjection> {
+    let r = &bound.observation;
+    ensure!(
+        r.target == target
+            && qed_core::module::is_sha256(source_sha256)
+            && qed_core::module::is_sha256(bindings.toolchain_manifest_sha256),
+        "ordinary package target or source/toolchain identity differs"
+    );
+    let view = if bindings.dependent {
+        View::new_package(
+            bound,
+            Mode::Module,
+            Observer::Lean,
+            bindings.dependencies.len(),
+        )
+    } else {
+        View::new(bound, Mode::Module, Observer::Lean)
+    }
+    .map_err(anyhow::Error::msg)?;
+    let target_part = view.target_part().map_err(anyhow::Error::msg)?;
+    ensure!(
+        target_part.role == RootRole::Solution
+            && target_part.region.root_index == bindings.local_root_index,
+        "ordinary package target is not in the selected local root"
+    );
+    let roots = root_bindings(bound, Mode::Module, bindings)?;
+    let modules = resolve_modules(bound, &view, &roots, Mode::Module, bindings)?;
     let target_identity = part_identity(&view, target, &target_part.region)?;
     ensure!(
         target_identity.kind == PartKind::Olean,
@@ -510,7 +676,16 @@ pub fn project_ordinary_module(
     );
     let imports = resolved_imports(&r.direct_imports, &modules)?;
     let origins: Vec<_> = roots.into_iter().map(|(origin, _)| origin).collect();
-    let normalized_view = view_bytes(bound, &origins, bindings.toolchain_manifest_sha256)?;
+    let normalized_view = view_bytes(
+        bound,
+        &origins,
+        bindings.toolchain_manifest_sha256,
+        if bindings.dependent {
+            DEPENDENT_VIEW_SCHEMA
+        } else {
+            SCHEMA
+        },
+    )?;
     let identity = ModuleIdentity {
         schema: MODULE_KEY_SCHEMA.into(),
         module: target.into(),

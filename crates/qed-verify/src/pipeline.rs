@@ -44,12 +44,14 @@ pub use dependency_capture::{
 mod dependency_trial;
 pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
 mod registry_capture;
+mod registry_dependencies;
 mod registry_project;
 pub use registry_capture::{RegistryEvidenceFile, RegistryPackageCapture};
-pub use registry_project::{
-    RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
-    RegistryProducerProfile,
+pub use registry_dependencies::{
+    RegistryDependencyBudget, RegistryDependencyEvidence, RegistryDependencyResolver,
+    RegistryDependencySelection,
 };
+pub use registry_project::RegistryProducerProfile;
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -3778,7 +3780,24 @@ async fn run_project_input(
                         "registry_closure_sha256".into(),
                         json!(plan.closure_sha256()),
                     ),
-                    ("registry_dependency".into(), json!(prepared.dependency)),
+                    // Keep the six-field singleton wire contract for existing readers.
+                    // The complete typed, lock-ordered lineage is a separate field below.
+                    (
+                        "registry_dependency".into(),
+                        if let [dependency] = prepared.dependencies.as_slice() {
+                            json!({
+                                "manifest_sha256": dependency.manifest_sha256,
+                                "transport_sha256": dependency.transport_sha256,
+                                "verification_id": dependency.verification_id,
+                                "attestation_sha256": dependency.attestation_sha256,
+                                "signed_head_seq": dependency.signed_head_seq,
+                                "signed_head_sha256": dependency.signed_head_sha256,
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        },
+                    ),
+                    ("registry_dependencies".into(), json!(prepared.dependencies)),
                     (
                         "registry_override_sha256".into(),
                         json!(plan.override_sha256()),
@@ -4278,22 +4297,38 @@ async fn run_project_input(
     // An independent package artifact eligibility finding does not change the
     // ordinary proof verdict. Only a passing captured package can be admitted.
     let registry_package = if let (Some(prepared), Some(root)) = (
-        registry_plan.as_ref().filter(|p| p.dependency.is_none()),
+        registry_plan.as_ref().filter(|p| {
+            p.dependencies.len() <= crate::import_observation::MAX_PACKAGE_DEPENDENCIES
+        }),
         root.as_deref(),
     ) {
         if rec.decided() {
             None
         } else {
-            let result = registry_capture::capture(
-                &mut rec,
-                ctx,
-                prepared.spec(ctx),
-                &prepared.plan,
-                &project_dir,
-                &modules,
-                root,
-                &export,
-            )
+            let result = async {
+                if !prepared.dependencies.is_empty() {
+                    let request = registry.ok_or_else(|| {
+                        anyhow::anyhow!("registry dependency capture lost its resolver")
+                    })?;
+                    prepared
+                        .confirm_capture(request.resolver, request.profile)
+                        .await?;
+                }
+                let selected = prepared.selected_packages.iter().collect::<Vec<_>>();
+                registry_capture::capture(
+                    &mut rec,
+                    ctx,
+                    prepared.spec(ctx, &selected),
+                    &prepared.plan,
+                    &project_dir,
+                    &modules,
+                    &solution_modules,
+                    &prepared.dependencies,
+                    root,
+                    &export,
+                )
+                .await
+            }
             .await;
             let status = rec
                 .trusted_at_counted(

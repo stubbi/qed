@@ -1,18 +1,22 @@
 //! Validate the exact sealed producer identities before entering the database transaction.
 use super::{AdmissionInput, PendingCaptureInput, PublicPackageAdmission};
+mod lineage;
 use crate::{
     attestation::Subject,
     canonical,
     module::is_sha256,
     package::{
-        ArchiveReadback, ArtifactRole, LakeMapping, REGISTRY_LAYOUT_V1, SourceTreeEntry,
-        artifacts::ArtifactDigest, sealed_strict_execution,
+        ArchiveReadback, ArtifactRole, DEPENDENT_COVERAGE_SCHEMA, LakeMapping,
+        REGISTRY_DEPENDENT_MODCHECK, REGISTRY_LAYOUT_V1, RegistryDependencyEvidence,
+        RegistryDependentCoverage, SourceTreeEntry, artifacts::ArtifactDigest,
+        sealed_strict_execution,
     },
     project::{ProjectClaim, RepoId},
     run::{RunResult, StepKind, StepRecord, StepVerdict},
     sha256_hex,
 };
 use anyhow::{Context as _, ensure};
+use lineage::{validate_dependent_lineage, validate_dependent_view};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::FromRow;
@@ -71,6 +75,7 @@ pub(super) struct AdmissionRow {
     pub(super) spdx_id: String,
     pub(super) source_policy_sha256: String,
     pub(super) source_review_sha256: String,
+    pub(super) dependency_count: i32,
 }
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub(super) struct Link {
@@ -103,6 +108,7 @@ pub(super) struct Validated {
     pub(super) archives: Vec<ArchiveLink>,
     pub(super) coverage_views: Vec<CoverageLink>,
     pub(super) selection: BTreeMap<String, i64>,
+    pub(super) dependencies: Vec<RegistryDependencyEvidence>,
 }
 
 /// Identity of the complete captured object set, independent of signed log inclusion.
@@ -134,6 +140,7 @@ pub(super) struct ValidatedCapture {
     pub(super) archives: Vec<ArchiveLink>,
     pub(super) coverage_views: Vec<CoverageLink>,
     pub(super) selection: BTreeMap<String, i64>,
+    pub(super) dependencies: Vec<RegistryDependencyEvidence>,
 }
 
 fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<(usize, &'a StepRecord)> {
@@ -188,6 +195,7 @@ struct CoverageIdentity {
     views: Vec<CoverageViewIdentity>,
     axioms: CoverageAxiomIdentity,
     archive_readback: ArchiveReadback,
+    dependent: Option<RegistryDependentCoverage>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +222,63 @@ struct CoverageAxiomIdentity {
 #[derive(Deserialize)]
 struct CoverageAxiomModule {
     module: String,
+    declarations: Option<Vec<CoverageDeclaration>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageDeclaration {
+    name: String,
+    kind: String,
+    type_sha256: String,
+    statement_sha256: String,
+    value_sha256: Option<String>,
+    local_sha256: String,
+    axioms: Vec<String>,
+}
+impl CoverageAxiomIdentity {
+    fn validate_dependent(&self) -> anyhow::Result<()> {
+        let mut names = std::collections::BTreeSet::new();
+        for module in &self.modules {
+            let declarations = module
+                .declarations
+                .as_ref()
+                .context("dependent module declaration evidence missing")?;
+            for d in declarations {
+                ensure!(
+                    !d.name.is_empty()
+                        && d.name.len() <= 512
+                        && names.len() < 4096
+                        && names.insert(d.name.as_str())
+                        && matches!(
+                            d.kind.as_str(),
+                            "def"
+                                | "theorem"
+                                | "opaque"
+                                | "quot"
+                                | "inductive"
+                                | "constructor"
+                                | "recursor"
+                        )
+                        && [
+                            d.type_sha256.as_str(),
+                            d.statement_sha256.as_str(),
+                            d.local_sha256.as_str()
+                        ]
+                        .into_iter()
+                        .all(is_sha256)
+                        && d.value_sha256.as_deref().is_none_or(is_sha256)
+                        && (!matches!(d.kind.as_str(), "def" | "theorem" | "opaque")
+                            || d.value_sha256.is_some())
+                        && d.axioms.iter().all(|a| matches!(
+                            a.as_str(),
+                            "propext" | "Classical.choice" | "Quot.sound"
+                        )),
+                    "dependent declaration axiom evidence differs"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result<ValidatedCapture> {
@@ -228,6 +293,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         raw_mapping,
         coverage,
         module_views,
+        dependent,
         entitlement,
     } = input;
     ensure!(
@@ -263,7 +329,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         "sealed package subject or toolchain differs from build inputs"
     );
     ensure!(
-        version.build.dependency_edges.is_empty()
+        (version.build.dependency_edges.is_empty() == dependent.is_none())
             && version.build.declared_inputs.is_empty()
             && version.mount_layout.version == REGISTRY_LAYOUT_V1
             && !version.modules.is_empty()
@@ -387,8 +453,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
     ensure!(
         output(build, "registry_build_key")? == version.build_key
             && output(build, "registry_source_tree_sha256")? == tree.sha256()
-            && output(build, "registry_source_lock_sha256")? == lock.sha256
-            && build.outputs.get("registry_override_sha256") == Some(&Value::Null),
+            && output(build, "registry_source_lock_sha256")? == lock.sha256,
         "sealed package build identity differs"
     );
     ensure!(
@@ -418,7 +483,12 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         .map(canonical::sha256_of_serializable)
         .collect::<Result<Vec<_>, _>>()?;
     ensure!(
-        header.schema == "qed.registry-package-coverage/v2"
+        header.schema
+            == (if dependent.is_some() {
+                DEPENDENT_COVERAGE_SCHEMA
+            } else {
+                "qed.registry-package-coverage/v2"
+            })
             && header.package_manifest_sha256 == manifest.sha256()
             && header.lake_transport_sha256 == transport_artifact.sha256()
             && header.build_key == version.build_key
@@ -465,6 +535,35 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         .iter()
         .map(|m| m.identity.module.as_str())
         .collect();
+    let dependencies = match (dependent, header.dependent.as_ref()) {
+        (Some(input), Some(coverage)) => validate_dependent_lineage(
+            input,
+            coverage,
+            version,
+            toolchain_manifest,
+            build_profile,
+            build,
+            &header.root_olean_sha256,
+            &lock.sha256,
+            lock.size,
+        )?,
+        (None, None) => {
+            ensure!(
+                build.outputs.get("registry_override_sha256") == Some(&Value::Null)
+                    && build
+                        .outputs
+                        .get("registry_dependencies")
+                        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)),
+                "leaf capture has dependent build evidence"
+            );
+            Vec::new()
+        }
+        _ => anyhow::bail!("dependent capture schema or independent selection differs"),
+    };
+    let replay_names = header.dependent.as_ref().map_or_else(
+        || names.clone(),
+        |d| d.replay_modules.iter().map(String::as_str).collect(),
+    );
     ensure!(
         build_idx < check_idx
             && check_idx < analyze_idx
@@ -476,7 +575,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
             && check.signal.is_none()
             && check.counts
             && check.verdict == StepVerdict::Ok
-            && check.outputs.get("root_imports") == Some(&serde_json::json!(names))
+            && check.outputs.get("root_imports") == Some(&serde_json::json!(replay_names))
             && output(check, "root_olean_sha256")? == header.root_olean_sha256
             && check
                 .outputs
@@ -500,9 +599,25 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
                 .modules
                 .iter()
                 .map(|m| m.module.as_str())
-                .eq(names.iter().copied()),
+                .eq(replay_names.iter().copied()),
         "coverage axiom evidence differs from checked project export or module roster"
     );
+    if dependent.is_some() {
+        ensure!(
+            check.command.len() == 3 + replay_names.len()
+                && check.command[0] == REGISTRY_DEPENDENT_MODCHECK
+                && check.command[1] == "--root"
+                && check.command[2] == "/work/root/QedRoot.olean"
+                && check.command[3..]
+                    .iter()
+                    .map(String::as_str)
+                    .eq(replay_names.iter().copied()),
+            "dependent synthetic root command differs from complete replay roster"
+        );
+    }
+    if dependent.is_some() {
+        header.axioms.validate_dependent()?;
+    }
     // The first registry profile requires both counted fresh kernels and every
     // configured advisory export reader. A sealed Pass alone is not this roster.
     let kernels = [
@@ -678,6 +793,16 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
                 && sha256_hex(raw) == module.identity.closure_sha256,
             "module view digest or bound differs"
         );
+        if let (Some(input), Some(coverage)) = (dependent, header.dependent.as_ref()) {
+            validate_dependent_view(
+                raw,
+                module,
+                version,
+                coverage,
+                input.children,
+                toolchain_manifest,
+            )?;
+        }
         add_selection(
             &mut selection,
             &module.identity.closure_sha256,
@@ -753,6 +878,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         archives,
         coverage_views,
         selection,
+        dependencies,
     })
 }
 
@@ -767,6 +893,7 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         raw_mapping,
         coverage,
         module_views,
+        dependent,
         entitlement,
     } = input;
     let captured = validate_capture(PendingCaptureInput {
@@ -780,6 +907,7 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         raw_mapping,
         coverage,
         module_views,
+        dependent,
         entitlement,
     })?;
     let inclusion = evidence.inclusion();
@@ -790,7 +918,12 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         target.attestation_sha256 == c.attestation_sha256
             && target.seq > 0
             && target.seq <= head.seq
-            && head.seq <= i64::MAX as u64,
+            && head.seq <= i64::MAX as u64
+            && captured
+                .dependencies
+                .iter()
+                .all(|d| d.signed_head_seq < target.seq
+                    && d.signing_key_sha256 == inclusion.trusted_key_sha256()),
         "signed inclusion differs from selected package proof"
     );
     let record = PublicPackageAdmission {
@@ -829,6 +962,7 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         spdx_id: c.spdx_id,
         source_policy_sha256: c.source_policy_sha256,
         source_review_sha256: c.source_review_sha256,
+        dependency_count: captured.dependencies.len() as i32,
     };
     Ok(Validated {
         record,
@@ -840,5 +974,6 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         archives: captured.archives,
         coverage_views: captured.coverage_views,
         selection: captured.selection,
+        dependencies: captured.dependencies,
     })
 }

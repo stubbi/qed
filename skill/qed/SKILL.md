@@ -85,12 +85,22 @@ by a key over its environment, its source and the modules compiled before it.
 ## Checked Lean dependencies
 
 Call `resolve_package` with the exact canonical repository key, 40-digit Git commit, project
-subdirectory (empty for root) and toolchain manifest SHA-256. Use the returned signed admission's
-exact manifest and transport identity. If more than one admission matches, select one explicitly.
-Read the attestation, signed log evidence, coverage, manifest and transport. Check their hashes.
-Stock Lake can use the returned service prefixes with the package name as scope; Lake's cache
-hash is only an index. Build the pinned source when the registry cannot offer the exact package.
-A dependency record is not a verdict for a new proof.
+subdirectory (empty for root) and toolchain manifest SHA-256. Pass the exact
+`build_profile_sha256` when you know it. An empty result means the registry does not have that
+eligible package. If more than one admission matches, resolve the ambiguity before fetching.
+
+Use each signed admission's exact manifest and transport identity. Read the attestation, signed
+log evidence, coverage, manifest and transport. Check their hashes. For a dependent package,
+coverage v3 names the exact earlier signed admissions and original source pins of its complete
+dependency graph. Preserve the flattened Lake lock, including inherited pins. A different
+admission of the same source is not a substitute for one named by that lineage.
+
+Stock Lake can use the returned service prefixes with the package name as scope. Lake's cache
+hash is only an index; check the exact archive SHA-256 and length. Build the pinned source if
+the exact qualified package is unavailable. Lean still imports compiled modules and checks the
+new proof in its local environment. A dependency record or API lookup is not a verdict for a
+new proof. QED independently replays the complete imported closure in its qualified registry
+worker profile.
 
 ## Verify and publish a draft
 

@@ -1,6 +1,6 @@
 //! Proposed registry package identities (ADR 0028 and ADR 0031). These descriptors name inputs
 //! and output bytes. Shape validation is not evidence of source entitlement, a build, an
-//! import-view check, an artifact's presence, admission or a verdict. No live route uses them.
+//! import-view check, an artifact's presence, admission or a verdict.
 //!
 //! The first bounded profile is public pure Lean. Scope is an independent lookup identity, not
 //! part of the build digest and not authorization. Private publication and lookup need their own
@@ -15,6 +15,7 @@ mod closure;
 mod lake;
 mod lake_override;
 mod lake_source;
+mod lineage;
 mod manifest;
 mod module;
 mod public_policy;
@@ -43,6 +44,12 @@ pub use lake_override::{
     LakeOverrideProjection, LakeOverrideVersion, REGISTRY_LAYOUT_V1, project_lake_overrides,
 };
 pub use lake_source::{LakeGitPin, LakeSourcePins};
+pub use lineage::{
+    DEPENDENT_COVERAGE_SCHEMA, DEPENDENT_VIEW_SCHEMA, MAX_REGISTRY_CAPTURE_DEPENDENCIES,
+    MAX_REGISTRY_DEPENDENCIES, REGISTRY_DEPENDENT_MODCHECK, RegistryCoverageRoot,
+    RegistryDependencyEvidence, RegistryDependentCoverage, SelectedDependencyLineage,
+    validate_registry_lineage,
+};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,
