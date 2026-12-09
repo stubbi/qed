@@ -312,7 +312,9 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let artifact = ARTIFACT_LEDGER.contains(&table.as_str());
         let artifact_writer = table == "registry_artifact_writers";
         let library_request = table == "registry_library_requests";
-        let ordinary = writable && !evidence && !migrations && !artifact && !library_request;
+        let package_index = table.starts_with("registry_package_");
+        let ordinary =
+            writable && !evidence && !migrations && !artifact && !library_request && !package_index;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -332,10 +334,13 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, "select") => SIGNER_READS.contains(&table.as_str()),
                     (SIGNER, "insert") => SIGNER_APPENDS.contains(&table.as_str()),
                     (SIGNER, _) => false,
-                    (WEB, "select") => !artifact && !library_request,
+                    (WEB, "select") => !artifact && !library_request && !package_index,
                     (_, "select") => true,
                     (WORKER, "insert") => {
-                        ordinary || artifact || WORKER_APPENDS.contains(&table.as_str())
+                        ordinary
+                            || artifact
+                            || (package_index && writable)
+                            || WORKER_APPENDS.contains(&table.as_str())
                     }
                     (WORKER, "update") => ordinary || artifact_writer,
                     (WORKER, "delete") => ordinary,

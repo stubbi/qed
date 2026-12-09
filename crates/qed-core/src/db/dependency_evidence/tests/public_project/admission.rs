@@ -1,0 +1,536 @@
+use super::*;
+use crate::{
+    canonical,
+    db::package_admission::{
+        AdmissionInput, PackageObserver, PublicArtifact, PublicPackageIndex,
+        PublicSourceEntitlement, RedistributionLicense,
+    },
+    package::{
+        artifacts::{ArtifactDigest, StoreId},
+        *,
+    },
+    sha256_hex,
+};
+use std::{collections::BTreeMap, time::Duration};
+
+struct PackageFixture {
+    version: PackageVersion,
+    tree: SourceTree,
+    toolchain: ToolchainManifest,
+    profile: RegistryBuildProfile,
+    coverage_inputs: Vec<Vec<u8>>,
+    raw_map: Vec<u8>,
+    transport: LakeTransport,
+    views: BTreeMap<String, Vec<u8>>,
+    coverage: Vec<u8>,
+    proof: ProjectFixture,
+    store: StoreId,
+}
+fn hash(b: &[u8]) -> String {
+    sha256_hex(b)
+}
+fn artifact(path: &str, raw: &[u8], role: ArtifactRole) -> Artifact {
+    Artifact {
+        path: path.into(),
+        mode: 0o644,
+        size: raw.len() as u64,
+        sha256: hash(raw),
+        lake_hash: (role != ArtifactRole::Source).then(|| "1234567890abcdef".into()),
+        role,
+    }
+}
+impl PackageFixture {
+    async fn new(pool: &PgPool) -> anyhow::Result<Self> {
+        Self::with_registry_build(pool, true).await
+    }
+    async fn with_registry_build(pool: &PgPool, registry_build: bool) -> anyhow::Result<Self> {
+        let source = b"theorem t : True := True.intro\n";
+        let lock = b"{\"lock\":\"fixture\"}";
+        let tree = SourceTree::new(vec![
+            SourceTreeEntry::Directory {
+                path: "Base".into(),
+                mode: 0o755,
+            },
+            SourceTreeEntry::File {
+                path: "Base/Core.lean".into(),
+                mode: 0o644,
+                bytes: source.len() as u64,
+                sha256: hash(source),
+            },
+            SourceTreeEntry::File {
+                path: "lake-manifest.json".into(),
+                mode: 0o644,
+                bytes: lock.len() as u64,
+                sha256: hash(lock),
+            },
+        ])?;
+        let views = BTreeMap::from([("Base.Core".into(), b"{\"fixture_view\":true}".to_vec())]);
+        let platform = Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: String::new(),
+        };
+        let toolchain = ToolchainManifest::new(
+            "leanprover/lean4:v4.33.1".into(),
+            platform.clone(),
+            "2".repeat(64),
+            "3".repeat(64),
+            "4".repeat(64),
+            vec![ToolchainModuleParts {
+                module: "Init".into(),
+                parts: vec![ImportPart {
+                    kind: PartKind::Olean,
+                    sha256: hash(b"fixture init"),
+                }],
+            }],
+        )?;
+        let profile = RegistryBuildProfile::new(toolchain.release(), &"a".repeat(64))?;
+        let build = BuildInputs {
+            schema: PACKAGE_BUILD_SCHEMA.into(),
+            package: "base".into(),
+            repository: "github.com/example/registry-base".into(),
+            commit: "a".repeat(40),
+            subdirectory: String::new(),
+            source_tree_sha256: tree.digest()?,
+            toolchain_manifest_sha256: toolchain.digest()?,
+            platform,
+            build_profile_sha256: profile.digest()?,
+            dependency_edges: vec![],
+            declared_inputs: vec![],
+        };
+        let part = artifact(
+            ".lake/build/lib/lean/Base/Core.olean",
+            b"ordinary",
+            ArtifactRole::Module,
+        );
+        let identity = ModuleIdentity {
+            schema: MODULE_KEY_SCHEMA.into(),
+            module: "Base.Core".into(),
+            source_sha256: hash(source),
+            toolchain_manifest_sha256: build.toolchain_manifest_sha256.clone(),
+            closure_sha256: hash(&views["Base.Core"]),
+        };
+        let version = PackageVersion {
+            schema: PACKAGE_VERSION_SCHEMA.into(),
+            build_key: build.key()?,
+            build,
+            mount_layout: Layout {
+                version: REGISTRY_LAYOUT_V1.into(),
+                module_roots: vec!["Base".into()],
+            },
+            files: vec![
+                part.clone(),
+                artifact("Base/Core.lean", source, ArtifactRole::Source),
+                artifact("lake-manifest.json", lock, ArtifactRole::Source),
+            ],
+            modules: vec![ModuleRecord {
+                key: identity.key()?,
+                identity,
+                parts: vec![ModulePart {
+                    kind: PartKind::Olean,
+                    path: part.path,
+                    sha256: part.sha256,
+                }],
+                imports: vec![],
+            }],
+        };
+        let digest = version.digest()?;
+        let raw_map =
+            b"\"2026-03-17\"\n[\"801e5b1d352b3449\",\"f3895c3972c02ecd.ltar\"]\n".to_vec();
+        let mapping = LakeMapping::parse(&raw_map)?;
+        let transport = LakeTransport::new(
+            &digest,
+            &mapping,
+            vec![LakeArchive {
+                input_hash: "801e5b1d352b3449".into(),
+                lake_hash: "f3895c3972c02ecd".into(),
+                sha256: hash(b"archive"),
+                bytes: 7,
+            }],
+        )?;
+        let transport_sha = transport.digest(&digest, &mapping)?;
+        let mut coverage = Vec::new();
+        let coverage_inputs: Vec<Vec<u8>> = [
+            b"synthetic root".as_slice(),
+            b"lean standalone",
+            b"lean fresh",
+            b"lean4lean standalone",
+            b"lean4lean fresh",
+        ]
+        .map(|b| b.to_vec())
+        .to_vec();
+        let proof=project_fixture_with_release(pool,"registry-base",None,Some(toolchain.release()),|att| {
+            let image=format!("ghcr.io/stubbi/qed-verify@sha256:{}","a".repeat(64));
+            att.environment.images.insert("verify".into(),image.clone());
+            att.environment.lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6".into();att.environment.kernel_profile="v4.33-fresh+v4.36-advisory".into();
+            let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(lock);
+            att.steps[0].outputs.insert("manifest_sha256".into(),serde_json::json!(hash(lock)));
+            let mut build_step=att.steps[1].clone(); build_step.idx=1; build_step.kind=StepKind::Build;build_step.name=if registry_build{"build:registry-project"}else{"build:project"}.into();build_step.counts=true;build_step.verdict=StepVerdict::Ok;build_step.image=image.clone();build_step.sandbox="job:gvisor-qed".into();
+            build_step.outputs=BTreeMap::from([("registry_build_key".into(),serde_json::json!(version.build_key)),("registry_source_tree_sha256".into(),serde_json::json!(version.build.source_tree_sha256)),("registry_source_lock_sha256".into(),serde_json::json!(hash(lock))),("registry_closure_sha256".into(),serde_json::json!("4".repeat(64))),("registry_override_sha256".into(),serde_json::Value::Null)]);
+            att.steps.truncate(1);att.steps.push(build_step);
+            let mut check=att.steps[1].clone();check.idx=2;check.name="check:modules".into();check.kind=StepKind::Analyze;check.outputs=BTreeMap::from([("root_imports".into(),serde_json::json!(["Base.Core"])),("root_olean_sha256".into(),serde_json::json!(hash(&coverage_inputs[0]))),("root_olean_bytes".into(),serde_json::json!(coverage_inputs[0].len()))]);att.steps.push(check);
+            let mut analyze=att.steps[2].clone();analyze.idx=3;analyze.name="analyze".into();analyze.sandbox="trusted".into();analyze.outputs=BTreeMap::from([("project_export_sha256".into(),serde_json::json!("7".repeat(64)))]);att.steps.push(analyze);
+            let mut entries=Vec::new();
+            for (n,(observer,label)) in [("lean","lean"),("lean4_lean","lean4lean")].into_iter().enumerate(){
+                let mut observe=att.steps[2].clone();observe.idx=(4+n) as u32;observe.name=format!("observe:registry-package:{label}");observe.counts=false;observe.outputs=BTreeMap::from([("modules".into(),serde_json::json!(["Base.Core"])),("binary_sha256".into(),serde_json::json!("8".repeat(64)))]);att.steps.push(observe);
+                for (index,target) in ["Base.Core","QedRoot"].into_iter().enumerate(){let bytes=&coverage_inputs[1+n*2+index];entries.push(serde_json::json!({"target":target,"mode":if index==0{"module"}else{"fresh"},"observer":observer,"step":4+n,"file":{"path":format!("registry-capture/evidence/{label}-{index}.json"),"sha256":hash(bytes),"bytes":bytes.len()}}));}
+            }
+            let prefix:Vec<_>=att.steps.iter().map(|s|canonical::sha256_of_serializable(s).unwrap()).collect();
+            coverage=canonical::to_vec_of(&serde_json::json!({"schema":"qed.registry-package-coverage/v1","package_manifest_sha256":digest,"lake_transport_sha256":transport_sha,"build_key":version.build_key,"source_lock_sha256":hash(lock),"toolchain_manifest_sha256":version.build.toolchain_manifest_sha256,"build_profile_sha256":version.build.build_profile_sha256,"run_id":att.run.run_id,"image":att.environment.images.get("verify").cloned().unwrap_or_default(),"preceding_step_sha256":prefix,"root_olean_sha256":hash(&coverage_inputs[0]),"root_olean_bytes":coverage_inputs[0].len(),"views":entries,"axioms":{"export_sha256":"7".repeat(64),"modules":[{"module":"Base.Core","declarations":[]}]}})).unwrap();
+            let mut capture=att.steps[1].clone();capture.idx=6;capture.name="capture:registry-package".into();capture.kind=StepKind::Analyze;capture.counts=false;capture.sandbox="trusted".into();capture.outputs=BTreeMap::from([("package_manifest_sha256".into(),serde_json::json!(digest)),("coverage_sha256".into(),serde_json::json!(hash(&coverage))),("coverage_bytes".into(),serde_json::json!(coverage.len())),("lake_transport_sha256".into(),serde_json::json!(transport_sha))]);att.steps.push(capture);
+            let mut seal=att.steps[6].clone();seal.idx=7;seal.name="seal".into();seal.kind=StepKind::Seal;seal.counts=true;seal.outputs=BTreeMap::new();att.steps.push(seal);
+        }).await?;
+        let (signer, _) = signer(1);
+        insert_head(
+            pool,
+            &signer.sign_head(proof.entry.seq, &proof.entry.entry_sha256),
+        )
+        .await?;
+        Ok(Self {
+            version,
+            tree,
+            toolchain,
+            profile,
+            coverage_inputs,
+            raw_map,
+            transport,
+            views,
+            coverage,
+            proof,
+            store: StoreId::new("d".repeat(64))?,
+        })
+    }
+    fn entitlement(&self) -> PublicSourceEntitlement<'_> {
+        PublicSourceEntitlement {
+            repository: &self.version.build.repository,
+            commit: &self.version.build.commit,
+            subdirectory: &self.version.build.subdirectory,
+            source_tree_sha256: &self.version.build.source_tree_sha256,
+            license: RedistributionLicense::Mit,
+            policy_sha256: "5555555555555555555555555555555555555555555555555555555555555555",
+            review_evidence_sha256: "6666666666666666666666666666666666666666666666666666666666666666",
+        }
+    }
+    fn input<'a>(&'a self, evidence: &'a PublicProjectLogEvidence) -> AdmissionInput<'a> {
+        AdmissionInput {
+            evidence,
+            version: &self.version,
+            source_tree: &self.tree,
+            toolchain_manifest: &self.toolchain,
+            build_profile: &self.profile,
+            transport: &self.transport,
+            raw_mapping: &self.raw_map,
+            coverage: &self.coverage,
+            module_views: &self.views,
+            entitlement: self.entitlement(),
+        }
+    }
+    fn digests(&self) -> anyhow::Result<Vec<ArtifactDigest>> {
+        let raw_version = self.version.canonical_bytes()?;
+        let raw_tree = self.tree.canonical_bytes()?;
+        let raw_transport = self
+            .transport
+            .canonical_bytes(&self.version.digest()?, &LakeMapping::parse(&self.raw_map)?)?;
+        let mut out = vec![
+            raw_version,
+            raw_tree,
+            raw_transport,
+            self.raw_map.clone(),
+            self.coverage.clone(),
+            b"archive".to_vec(),
+        ];
+        out.extend(self.views.values().cloned());
+        out.extend(self.coverage_inputs.iter().cloned());
+        out.push(self.toolchain.canonical_bytes()?);
+        out.push(self.profile.canonical_bytes()?);
+        let mut d = out
+            .iter()
+            .map(|raw| ArtifactDigest::new(hash(raw), raw.len() as u64))
+            .collect::<Result<Vec<_>, _>>()?;
+        for f in &self.version.files {
+            d.push(ArtifactDigest::new(f.sha256.clone(), f.size)?);
+        }
+        Ok(d)
+    }
+    async fn select_all(&self, pool: &PgPool, skip: Option<&str>) -> anyhow::Result<()> {
+        use crate::db::package_artifacts::PgAllocationRecords;
+        let db = PgAllocationRecords::new(pool.clone(), Scope::Public, self.store.clone())?;
+        let writer = db
+            .acquire_writer(Uuid::new_v4(), Duration::from_secs(60))
+            .await?;
+        for artifact in self.digests()? {
+            if skip == Some(artifact.sha256()) {
+                continue;
+            }
+            let generation = Uuid::new_v4();
+            let object_key = format!("allocations/{generation}/{}", artifact.sha256());
+            sqlx::query("insert into registry_artifact_allocations(generation,scope_id,store_id,sha256,bytes,object_key,writer_run,writer_fence) values($1,$2,$3,$4,$5,$6,$7,$8)").bind(generation).bind(Uuid::nil()).bind(self.store.digest()).bind(artifact.sha256()).bind(artifact.bytes() as i64).bind(object_key).bind(writer.run_id()).bind(writer.fence() as i64).execute(pool).await?;
+            sqlx::query("insert into registry_artifact_receipts(generation,version_id,writer_fence) values($1,'fixture-version',$2)").bind(generation).bind(writer.fence() as i64).execute(pool).await?;
+            sqlx::query("insert into registry_artifact_byte_checks(generation,version_id,sha256,bytes,writer_fence) values($1,'fixture-version',$2,$3,$4)").bind(generation).bind(artifact.sha256()).bind(artifact.bytes() as i64).bind(writer.fence() as i64).execute(pool).await?;
+            sqlx::query("insert into registry_artifact_selections(scope_id,sha256,bytes,store_id,generation,version_id) values($1,$2,$3,$4,$5,'fixture-version') on conflict do nothing").bind(Uuid::nil()).bind(artifact.sha256()).bind(artifact.bytes() as i64).bind(self.store.digest()).bind(generation).execute(pool).await?;
+        }
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn exact_public_package_admission_and_delivery() -> anyhow::Result<()> {
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::new(&admin).await?;
+    let (_, key) = signer(1);
+    let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
+    f.select_all(&admin, None).await?;
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let index = PublicPackageIndex::new(
+        worker,
+        f.store.clone(),
+        f.entitlement().policy_sha256.into(),
+    )?;
+    let admission = index.admit(f.input(&evidence)).await?;
+    let version = f.version.digest()?;
+    let transport = f
+        .transport
+        .digest(&version, &LakeMapping::parse(&f.raw_map)?)?;
+    assert_eq!(admission.manifest_sha256, version);
+    assert_eq!(admission.transport_sha256, transport);
+    assert_eq!(index.admit(f.input(&evidence)).await?, admission);
+    let selected = index
+        .resolve(
+            &version,
+            &transport,
+            PublicArtifact::File(".lake/build/lib/lean/Base/Core.olean"),
+        )
+        .await?
+        .unwrap();
+    assert_eq!(selected.key().artifact().sha256(), hash(b"ordinary"));
+    assert!(
+        index
+            .resolve(
+                &version,
+                &transport,
+                PublicArtifact::Archive {
+                    input_hash: "801e5b1d352b3449",
+                    lake_hash: "f3895c3972c02ecd"
+                }
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        index
+            .resolve(
+                &version,
+                &transport,
+                PublicArtifact::Archive {
+                    input_hash: "801e5b1d352b3449",
+                    lake_hash: "aaaaaaaaaaaaaaaa"
+                }
+            )
+            .await?
+            .is_none()
+    );
+    assert!(
+        index
+            .resolve(
+                &version,
+                &transport,
+                PublicArtifact::ModuleView("Base.Core")
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        index
+            .resolve(&version, &"9".repeat(64), PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    assert!(
+        index
+            .contains_exact(&f.version.build_key, &version, &transport)
+            .await?
+    );
+    assert!(
+        index
+            .resolve(&version, &transport, PublicArtifact::ToolchainManifest)
+            .await?
+            .is_some()
+    );
+    assert!(
+        index
+            .resolve(&version, &transport, PublicArtifact::BuildProfile)
+            .await?
+            .is_some()
+    );
+    assert!(
+        index
+            .resolve(&version, &transport, PublicArtifact::SourceTree)
+            .await?
+            .is_some()
+    );
+    let root = index
+        .resolve(
+            &version,
+            &transport,
+            PublicArtifact::SyntheticRoot {
+                verification_id: admission.verification_id,
+                attestation_sha256: &admission.attestation_sha256,
+            },
+        )
+        .await?
+        .unwrap();
+    assert_eq!(root.key().artifact().sha256(), hash(&f.coverage_inputs[0]));
+    let observed = index
+        .resolve(
+            &version,
+            &transport,
+            PublicArtifact::CoverageView {
+                verification_id: admission.verification_id,
+                attestation_sha256: &admission.attestation_sha256,
+                observer: PackageObserver::Lean4Lean,
+                target: "Base.Core",
+            },
+        )
+        .await?
+        .unwrap();
+    assert_eq!(
+        observed.key().artifact().sha256(),
+        hash(&f.coverage_inputs[3])
+    );
+    let stale = PublicPackageIndex::new(admin.clone(), f.store.clone(), "9".repeat(64))?;
+    assert!(
+        !stale
+            .contains_exact(&f.version.build_key, &version, &transport)
+            .await?
+    );
+    assert!(
+        stale
+            .resolve(&version, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let late=sqlx::query("insert into registry_package_files(scope_id,manifest_sha256,path,sha256,bytes) values($1,$2,'unlisted.lean',$3,$4)").bind(Uuid::nil()).bind(&version).bind(hash(b"ordinary")).bind(8i64).execute(&worker).await;
+    assert!(
+        late.is_err(),
+        "admitted manifest index must refuse late links"
+    );
+    let web = crate::db::roles::as_role(&admin, "qed_web_access").await;
+    assert!(
+        sqlx::query("select * from registry_package_files")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("update registry_package_admissions set spdx_id='BSD-2-Clause'")
+            .execute(&worker)
+            .await
+            .is_err()
+    );
+    sqlx::query("update projects set visibility='private' where id=$1")
+        .bind(f.proof.project)
+        .execute(&admin)
+        .await?;
+    assert!(
+        index
+            .resolve(&version, &transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    assert!(index.admit(f.input(&evidence)).await.is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn missing_selection_or_inexact_policy_never_admits() -> anyhow::Result<()> {
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::new(&admin).await?;
+    let (_, key) = signer(1);
+    let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
+    f.select_all(&admin, Some(&hash(b"archive"))).await?;
+    let index = PublicPackageIndex::new(
+        admin.clone(),
+        f.store.clone(),
+        f.entitlement().policy_sha256.into(),
+    )?;
+    assert!(index.admit(f.input(&evidence)).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from registry_package_admissions")
+            .fetch_one(&admin)
+            .await?,
+        0
+    );
+    f.select_all(&admin, None).await?;
+    let mut input = f.input(&evidence);
+    input.entitlement.commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(index.admit(input).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from registry_package_admissions")
+            .fetch_one(&admin)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_raw_view_root_or_descriptor_refuses_public_admission() -> anyhow::Result<()> {
+    for which in 0..3 {
+        let Some(admin) = testdb::pool().await else {
+            return Ok(());
+        };
+        let f = PackageFixture::new(&admin).await?;
+        let (_, key) = signer(1);
+        let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
+        let omit = match which {
+            0 => hash(&f.coverage_inputs[4]),
+            1 => hash(&f.coverage_inputs[0]),
+            _ => f.toolchain.digest()?,
+        };
+        f.select_all(&admin, Some(&omit)).await?;
+        let index = PublicPackageIndex::new(
+            admin.clone(),
+            f.store.clone(),
+            f.entitlement().policy_sha256.into(),
+        )?;
+        assert!(index.admit(f.input(&evidence)).await.is_err());
+        let version = f.version.digest()?;
+        let transport = f
+            .transport
+            .digest(&version, &LakeMapping::parse(&f.raw_map)?)?;
+        assert!(
+            index
+                .resolve(&version, &transport, PublicArtifact::Manifest)
+                .await?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_build_does_not_entitle_registry_capture_admission() -> anyhow::Result<()> {
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::with_registry_build(&admin, false).await?;
+    let (_, key) = signer(1);
+    let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
+    f.select_all(&admin, None).await?;
+    let index = PublicPackageIndex::new(
+        admin.clone(),
+        f.store.clone(),
+        f.entitlement().policy_sha256.into(),
+    )?;
+    assert!(index.admit(f.input(&evidence)).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from registry_package_admissions")
+            .fetch_one(&admin)
+            .await?,
+        0
+    );
+    Ok(())
+}

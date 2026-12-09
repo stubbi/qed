@@ -18,6 +18,7 @@ pub mod lookup;
 pub mod modules;
 pub mod native;
 pub mod native_graph;
+pub mod package_admission;
 pub mod package_artifacts;
 pub mod private_dependencies;
 pub mod record;

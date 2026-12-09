@@ -36,7 +36,20 @@ async fn project_fixture_with(
     path: Option<&str>,
     change: impl FnOnce(&mut Attestation),
 ) -> anyhow::Result<ProjectFixture> {
+    project_fixture_with_release(pool, name, path, None, change).await
+}
+
+async fn project_fixture_with_release(
+    pool: &PgPool,
+    name: &str,
+    path: Option<&str>,
+    release: Option<&str>,
+    change: impl FnOnce(&mut Attestation),
+) -> anyhow::Result<ProjectFixture> {
     let mut attestation = sample();
+    if let Some(release) = release {
+        attestation.environment.toolchain = release.into();
+    }
     let repo = format!("https://github.com/example/{name}");
     let toolchain = attestation.environment.toolchain.clone();
     attestation.environment.id = "test-public".into();
@@ -589,3 +602,5 @@ async fn sealed_project_identity_requires_matching_actual_fetch_outputs() -> any
     }
     Ok(())
 }
+
+mod admission;

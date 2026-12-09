@@ -461,3 +461,54 @@ directory through `QED_PACKAGE_ORDINARY_COVERAGE_SAMPLE` with the four reports
 `lean-fresh.json`, `lean-module.json`, `lean4lean-fresh.json` and
 `lean4lean-module.json`. The fixture's original measured roots must remain
 available. It does not test production sandbox admission or checker outcomes.
+
+## Durable public package admission and exact delivery index
+
+Migration 0406 adds an append-only public package index. A scoped build key can
+name several immutable package manifests, and each manifest can name several
+exact Lake transport descriptors. Neither is a preferred or latest pointer.
+Admission is unique for an exact signed verification. It records the run,
+attestation, log entry, selected signed head and trusted key identity, coverage
+record and reviewed source policy. No row edits a verification or verdict.
+
+The trusted coordinator passes `PublicProjectLogEvidence` from the exact signed
+public project reader, the candidate's canonical manifest, source tree,
+toolchain and build profile, raw map and its exact transport descriptor, the
+coverage bytes, and every normalized module view. `PublicSourceEntitlement`
+binds the canonical repository, commit, subdirectory and exact source-tree hash
+to an explicit reviewed redistribution decision. The first permitted SPDX
+identifiers are MIT, Apache-2.0, BSD-2-Clause and BSD-3-Clause. A licence string
+or repository URL does not establish rights. The independently reviewed policy
+and review evidence must exist in the coordinator's trusted store. The adapter
+uses the configured current policy digest; an older policy's admission cannot
+authorize delivery under a different policy. Individual revocation requires
+advancing that reviewed policy or refusing the request in the coordinator.
+
+The initial admission profile is dependency-free ordinary Lean 4.33.1. It
+requires the exact successful counted `build:registry-project` step and the
+successful noncounting `capture:registry-package` step of the same sealed
+passing project run. An ordinary fallback build cannot authorize admission.
+The source lock, build and closure identities, canonical descriptor digests,
+coverage report's preceding step hashes, checked export identity, both observer
+steps and their complete module/fresh view roster, and synthetic root bytes are
+bound. The source tree's regular file listing must exactly match the manifest.
+Every delivery/evidence object, including the descriptor bytes, normalized module
+views, raw observation files, synthetic root, coverage bytes, exact map and all
+archives, must have an existing public immutable artifact selection with its
+exact SHA-256 and length in the configured storage namespace. Composite foreign
+keys enforce those identities. Late logical links cannot be inserted into a
+sealed manifest, transport or coverage index. A failed admission leaves no
+partial logical index.
+
+Both insertion and reads check the current public verification, candidate,
+build, project and finished run intersection; private batch associations are
+excluded. Exact signed entry/head coordinates remain part of the admission.
+`PublicPackageIndex` resolves only a selected build key, package/transport
+manifest identity or exact logical object within those identities. An archive
+lookup must name both Lake map hashes and the exact package and transport
+SHA-256 values. Evidence lookups also name the exact verification and attestation.
+The returned allocation version is internal; it is not an arbitrary storage
+path or a delivery URL. The actual allocated-artifact reader must still verify
+the exact version's bytes. The web and log signer roles have no raw access to
+these tables. There is no route, pending-capture promotion or worker selection
+in this migration. Admission before a signed head is unavailable.
