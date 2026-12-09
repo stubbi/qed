@@ -128,6 +128,25 @@ original trace bytes. The archive-to-module association, member identities, trac
 semantics and checked import views remain separate capture gates. A valid mapping and
 transport descriptor cannot authorize a read, prove a theorem or admit artifacts.
 
+The held `qed_verify::lake_capture::capture` helper reads a frozen trusted-side producer
+copy. The caller selects the canonical project and isolated cache roots, the exact raw
+mapping file and the qualified list of the project's own modules. It compares every
+mapped cache archive to its per-module producer archive using independent SHA-256 and
+length measurements. Each mapping row matches exactly one module; duplicate or missing
+matches fail. The helper measures the ordinary `.olean` or all five split module parts
+and the `.ilean`, `.c` and original `.trace` bytes in separate lists. It does not extract
+archives or establish that the producer files are their members. It checks file identities
+before and after reading and does not follow links. The initial limits are 8192 modules,
+16 MiB per map and archive, 64 MiB per other file, and 512 MiB across all reads.
+
+On the native 4.36.0 Batteries fixture, this helper associated 187 mapped archives
+(9,728,138 bytes) to the 187 producer modules and measured 144,540,176 bytes in all,
+including both archive copies and the split parts and metadata. Three unoptimized macOS
+unit-test runs took 4.3, 4.4 and 5.1 seconds. The two-module ordinary Base fixture also passed. These
+were read-only local measurements with a placeholder package version digest; no record
+was admitted or published. Integration must supply the exact immutable package digest,
+freeze the producer copy, and run the synchronous helper off the asynchronous job loop.
+
 ## Next implementation gate
 
 The next data adapter must use the same scoped build key and immutable manifest digest
