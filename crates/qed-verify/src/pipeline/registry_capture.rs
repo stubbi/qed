@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 use qed_core::{
     canonical,
-    package::{Layout, REGISTRY_LAYOUT_V1, SourceTreeEntry},
+    package::{ArchiveReadback, Layout, REGISTRY_LAYOUT_V1, SourceTreeEntry},
     run::{RunResult, StepKind, StepRecord, StepVerdict},
 };
 use serde::Serialize;
@@ -30,6 +30,7 @@ use crate::{
     },
     env::{KernelInput, ROOT_MODULE},
     import_observation::{self, BoundObservation, Mode, Observer, Root, RootRole},
+    lake_archive_readback::{RestorePlan, measure_restored},
     lake_capture,
     package_producer::{self, AssembledPackage, StockHashPlan},
     package_view::{
@@ -78,6 +79,7 @@ struct CoverageReport {
     image: String,
     views: Vec<ViewEvidence>,
     axioms: BaseAxiomEvidence,
+    archive_readback: ArchiveReadback,
     preceding_step_sha256: Vec<String>,
 }
 
@@ -518,6 +520,68 @@ fn read_views(
     Ok((projections, declarations))
 }
 
+/// The stock transport is not proof evidence until an independently isolated
+/// restoration has produced precisely the bytes the ordinary kernels checked.
+async fn check_archive_restoration(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    area: &Path,
+    assembled: &AssembledPackage,
+) -> anyhow::Result<ArchiveReadback> {
+    let plan = {
+        let area = area.to_owned();
+        let cache = ctx.work.join("lake-cache");
+        let tc = ctx.env.toolchain_dir.clone();
+        let transport = assembled.capture.transport.clone();
+        tokio::task::spawn_blocking(move || RestorePlan::prepare(&area, &cache, &tc, &transport))
+            .await??
+    };
+    let binary_sha256 = super::tool_sha256(&plan.leantar);
+    ensure!(
+        qed_core::module::is_sha256(&binary_sha256),
+        "pinned leantar digest missing"
+    );
+    let command = plan.bind_command(ctx.base_cmd(vec![], Path::new("/tmp")));
+    let mut ran = rec
+        .run(
+            rec.next_idx(),
+            "measure:registry-lake-archive-readback",
+            StepKind::Analyze,
+            command,
+            false,
+            classify_export,
+            BTreeMap::from([("binary_sha256".into(), json!(binary_sha256))]),
+        )
+        .await;
+    let result = async {
+        isolated_ok(&ran.record, &ctx.executor.image())?;
+        let transport = assembled.capture.transport.clone();
+        let modules = assembled.capture.modules.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            measure_restored(&plan.root, &plan.cache, &transport, &modules)
+        })
+        .await??;
+        report.validate(&assembled.manifest, &assembled.capture.transport)?;
+        Ok::<_, anyhow::Error>(report)
+    }
+    .await;
+    match &result {
+        Ok(report) => {
+            ran.record
+                .outputs
+                .insert("archive_readback_sha256".into(), json!(report.digest()?));
+        }
+        Err(error) => {
+            ran.record.verdict = StepVerdict::Fault;
+            ran.record.reason = format!("archive restoration was not eligible: {error:#}")
+                .replace(&ctx.work.display().to_string(), "/work");
+        }
+    }
+    rec.announce(&ran.record).await;
+    rec.record(ran.record);
+    result
+}
+
 /// Called only after all ordinary project kernels completed. Run the two measured
 /// observer batches and pinned native Lake hash helper in read-only steps.
 #[allow(clippy::too_many_arguments)]
@@ -652,8 +716,9 @@ pub(super) async fn capture(
         .capture
         .transport
         .digest(&assembled.manifest_sha256, &assembled.capture.mapping)?;
+    let archive_readback = check_archive_restoration(rec, ctx, &area, &assembled).await?;
     let report = CoverageReport {
-        schema: "qed.registry-package-coverage/v1",
+        schema: "qed.registry-package-coverage/v2",
         package_manifest_sha256: assembled.manifest_sha256.clone(),
         lake_transport_sha256: transport_sha256.clone(),
         build_key: plan.build_key().into(),
@@ -670,6 +735,7 @@ pub(super) async fn capture(
         image: ctx.executor.image(),
         views: std::mem::take(&mut writer.views),
         axioms,
+        archive_readback,
         preceding_step_sha256: rec
             .steps
             .iter()

@@ -493,6 +493,20 @@ The source lock, build and closure identities, canonical descriptor digests,
 coverage report's preceding step hashes, checked export identity, both observer
 steps and their complete module/fresh view roster, and synthetic root bytes are
 bound. The source tree's regular file listing must exactly match the manifest.
+The required transport check is a separate offline stock leantar Job. It reads
+the exact retained archive files and a code-owned input map on read-only mounts.
+Each archive restores into its own fresh output directory with the exact Lake
+input hash. The trusted verifier measures the complete returned file and directory
+roster, length and SHA-256 of each restored OLean, ILean and C file. These must
+match the independently measured producer files, including the OLean already
+checked by the counted fresh kernels. The reconstructed trace is intentionally
+different from the original producer trace because Lake removes its diagnostics
+and reinjects the input hash. Its schema, exact input hash and every referenced
+Lake output identity must match. The sealed coverage v2 report embeds the exact
+archive readback records; admission revalidates them and the measured terminal
+Job/Pod evidence of both counted kernels, five advisory export readers, the
+build, module check, exporter, two observers and stock hash/readback steps.
+
 Every delivery/evidence object, including the descriptor bytes, normalized module
 views, raw observation files, synthetic root, coverage bytes, exact map and all
 archives, must have an existing public immutable artifact selection with its

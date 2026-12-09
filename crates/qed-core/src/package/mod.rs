@@ -6,6 +6,7 @@
 //! part of the build digest and not authorization. Private publication and lookup need their own
 //! storage policy. Existing module-key/v1 records keep their meaning.
 
+mod archive_readback;
 pub mod artifacts;
 mod build;
 mod build_profile;
@@ -18,12 +19,16 @@ mod manifest;
 mod module;
 mod public_policy;
 mod source_tree;
+mod strict_execution;
 mod toolchain;
 
 use serde::Serialize;
 
 use crate::canonical;
 
+pub use archive_readback::{
+    ARCHIVE_READBACK_SCHEMA, ArchiveReadback, ArchiveReadbackRecord, RestoredFile,
+};
 pub use build::{BuildInputs, DeclaredInput, DependencyEdge, Platform, Scope, ScopedBuildKey};
 pub use build_profile::RegistryBuildProfile;
 pub use check::{
@@ -45,6 +50,7 @@ pub use module::{
 
 pub use public_policy::{RegistryPolicy, RegistrySourceRule};
 pub use source_tree::{SOURCE_TREE_SCHEMA, SourceTree, SourceTreeBudget, SourceTreeEntry};
+pub use strict_execution::{StrictDependencyReadback, sealed_strict_execution};
 
 pub use toolchain::ToolchainManifest;
 

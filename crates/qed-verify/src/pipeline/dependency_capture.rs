@@ -470,45 +470,7 @@ pub(super) fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String>
 }
 
 pub(super) fn isolated_ok(s: &StepRecord, image: &str) -> anyhow::Result<()> {
-    ensure!(
-        s.image == image
-            && s.sandbox == SANDBOX
-            && s.exit_code == Some(0)
-            && s.signal.is_none()
-            && s.verdict == StepVerdict::Ok,
-        "required isolated step {} did not succeed in the exact image",
-        s.name
-    );
-    // The selected executor must bind the actual admitted Job, owned terminal Pod and
-    // runtime immutable image for every dispatched attempt. Intended command metadata alone
-    // does not establish this evidence.
-    let timing: crate::telemetry::KubernetesStepTiming = serde_json::from_value(
-        s.outputs
-            .get("kubernetes_timing")
-            .cloned()
-            .context("required actual Kubernetes timing is missing")?,
-    )?;
-    let attempts: Vec<_> = timing
-        .attempts
-        .iter()
-        .filter(|a| a.job_elapsed_ms.is_some())
-        .collect();
-    let last = attempts
-        .last()
-        .context("required isolated step has no actual dispatched Job")?;
-    ensure!(
-        last.job_exit_code == s.exit_code
-            && last.job_signal == s.signal
-            && last.job_timed_out == Some(false)
-            && attempts.iter().all(|a| a
-                .pod_timing
-                .as_ref()
-                .and_then(|p| p.strict_dependency_readback.as_ref())
-                .is_some_and(|r| r.matches(image, a.job_exit_code, a.job_signal))),
-        "required isolated step {} has no matching actual strict Job/Pod evidence",
-        s.name
-    );
-    Ok(())
+    qed_core::package::sealed_strict_execution(s, image)
 }
 
 fn check_build(s: &StepRecord, image: &str) -> anyhow::Result<()> {

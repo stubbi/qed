@@ -5,7 +5,8 @@ use crate::{
     canonical,
     module::is_sha256,
     package::{
-        ArtifactRole, LakeMapping, REGISTRY_LAYOUT_V1, SourceTreeEntry, artifacts::ArtifactDigest,
+        ArchiveReadback, ArtifactRole, LakeMapping, REGISTRY_LAYOUT_V1, SourceTreeEntry,
+        artifacts::ArtifactDigest, sealed_strict_execution,
     },
     project::{ProjectClaim, RepoId},
     run::{RunResult, StepKind, StepRecord, StepVerdict},
@@ -186,6 +187,7 @@ struct CoverageIdentity {
     root_olean_bytes: u64,
     views: Vec<CoverageViewIdentity>,
     axioms: CoverageAxiomIdentity,
+    archive_readback: ArchiveReadback,
 }
 
 #[derive(Deserialize)]
@@ -380,6 +382,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
             && seal.verdict == StepVerdict::Ok,
         "sealed registry capture or build step differs"
     );
+    sealed_strict_execution(build, image)?;
     let closure = output(build, "registry_closure_sha256")?;
     ensure!(
         output(build, "registry_build_key")? == version.build_key
@@ -415,7 +418,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         .map(canonical::sha256_of_serializable)
         .collect::<Result<Vec<_>, _>>()?;
     ensure!(
-        header.schema == "qed.registry-package-coverage/v1"
+        header.schema == "qed.registry-package-coverage/v2"
             && header.package_manifest_sha256 == manifest.sha256()
             && header.lake_transport_sha256 == transport_artifact.sha256()
             && header.build_key == version.build_key
@@ -427,8 +430,36 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
             && header.preceding_step_sha256 == preceding,
         "coverage report differs from sealed producer run"
     );
+    header.archive_readback.validate(version, transport)?;
+    let (archive_idx, archive_step) = step(&att.steps, "measure:registry-lake-archive-readback")?;
+    let (hash_idx, hash_step) = step(&att.steps, "measure:registry-lake-file-hashes")?;
+    for s in [hash_step, archive_step] {
+        sealed_strict_execution(s, image)?;
+        ensure!(
+            s.kind == StepKind::Analyze && !s.counts,
+            "sealed transport observation differs"
+        );
+    }
+    ensure!(
+        hash_idx < archive_idx
+            && archive_idx < capture_idx
+            && output(archive_step, "archive_readback_sha256")?
+                == header.archive_readback.digest()?,
+        "sealed archive restoration differs from transport coverage"
+    );
+    output(archive_step, "binary_sha256")?;
     let (check_idx, check) = step(&att.steps, "check:modules")?;
+    let (export_idx, export) = step(&att.steps, "export:project")?;
     let (analyze_idx, analyze) = step(&att.steps, "analyze")?;
+    sealed_strict_execution(check, image)?;
+    sealed_strict_execution(export, image)?;
+    ensure!(
+        check_idx < export_idx
+            && export_idx < analyze_idx
+            && export.kind == StepKind::Export
+            && export.counts,
+        "sealed project export differs"
+    );
     let names: Vec<_> = version
         .modules
         .iter()
@@ -472,6 +503,67 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
                 .eq(names.iter().copied()),
         "coverage axiom evidence differs from checked project export or module roster"
     );
+    // The first registry profile requires both counted fresh kernels and every
+    // configured advisory export reader. A sealed Pass alone is not this roster.
+    let kernels = [
+        ("lean-4.33.1", true),
+        ("lean4lean-4.33.1", true),
+        ("lean-default-4.36", false),
+        ("lean-paranoid-4.36", false),
+        ("nanoda-4.36", false),
+        ("con-leche-4.36", false),
+        ("con-ron-4.36", false),
+    ];
+    let mut last_kernel = analyze_idx;
+    let mut verdicts = BTreeMap::new();
+    for (name, fresh) in kernels {
+        let name = format!("kernel:{name}");
+        let (idx, kernel) = step(&att.steps, &name)?;
+        sealed_strict_execution(kernel, image)?;
+        ensure!(
+            analyze_idx < idx
+                && idx < hash_idx
+                && kernel.kind == StepKind::Kernel
+                && kernel.counts == fresh
+                && kernel.outputs.get("input").and_then(Value::as_str)
+                    == Some(if fresh { "fresh" } else { "export" }),
+            "sealed kernel roster differs from the qualified ordinary profile"
+        );
+        output(kernel, "binary_sha256")?;
+        if fresh {
+            ensure!(
+                kernel
+                    .command
+                    .ends_with(&["--fresh".into(), "QedRoot".into()]),
+                "sealed fresh kernel target differs"
+            );
+        } else {
+            ensure!(
+                output(kernel, "export_sha256")? == header.axioms.export_sha256
+                    && ![
+                        "checked_export_sha256",
+                        "left_out_unsafe",
+                        "left_out_partial",
+                        "left_out"
+                    ]
+                    .iter()
+                    .any(|key| kernel.outputs.contains_key(*key)),
+                "sealed export kernel did not check the exact complete export"
+            );
+        }
+        verdicts.insert(name, StepVerdict::Ok);
+        last_kernel = last_kernel.max(idx);
+    }
+    ensure!(
+        att.claim.kernels == verdicts
+            && att
+                .steps
+                .iter()
+                .filter(|s| s.kind == StepKind::Kernel)
+                .count()
+                == verdicts.len(),
+        "sealed kernel summary differs from admitted roster"
+    );
     ensure!(
         header.views.len() == 2 * (names.len() + 1),
         "sealed coverage view roster differs"
@@ -482,8 +574,8 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
         let (observe_index, observe) =
             step(&att.steps, &format!("observe:registry-package:{label}"))?;
         ensure!(
-            analyze_idx < observe_index
-                && observe_index < capture_idx
+            last_kernel < observe_index
+                && observe_index < hash_idx
                 && observe.kind == StepKind::Analyze
                 && !observe.counts
                 && observe.verdict == StepVerdict::Ok
@@ -494,6 +586,7 @@ pub(super) fn validate_capture(input: PendingCaptureInput<'_>) -> anyhow::Result
                 && observe.outputs.get("modules") == Some(&serde_json::json!(names)),
             "sealed registry observer step differs"
         );
+        sealed_strict_execution(observe, image)?;
         output(observe, "binary_sha256")?;
         for (index, target) in names.iter().copied().chain(["QedRoot"]).enumerate() {
             let mut rows = header
