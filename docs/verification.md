@@ -879,7 +879,13 @@ did not finish within a step's 30 minutes.
 
 ## Mathlib cache safety
 
-No run fetches a build cache: fetched packages are built from source ([Dependencies](#a-project-at-a-commit)).
+Ordinary runs build fetched packages from source ([Dependencies](#a-project-at-a-commit)).
+A separately qualified public package profile can mount exact QED-admitted dependency artifacts
+and seed a run-private stock Lake cache from their independently measured archives. It uses the
+original Git lock, an exact build profile, immutable current signed admissions and a full counted
+replay of all own and selected dependency modules. An unqualified dependency, unavailable archive
+or failed registry build uses the ordinary source-build path. An upstream cache claim is never a
+QED admission.
 Environment images are built from source too (ADR 0005). In the export profile a forged `.olean`
 would be caught anyway: the export contains the closure, and every kernel re-checks every
 declaration in it from the export, so a forged proof in the library is rejected like one in the

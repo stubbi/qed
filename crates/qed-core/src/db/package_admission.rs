@@ -10,7 +10,8 @@ use crate::{
     db::dependency_evidence::PublicProjectLogEvidence,
     module::is_sha256,
     package::{
-        LakeTransport, PackageVersion, RegistryBuildProfile, Scope, SourceTree, ToolchainManifest,
+        LakeTransport, PackageVersion, RegistryBuildProfile, RegistryDependencyEvidence, Scope,
+        SourceTree, ToolchainManifest,
         artifacts::{
             ArtifactDigest, StoreId, Version,
             allocated::{AllocationKey, AllocationVersion},
@@ -35,7 +36,7 @@ pub use reader::{PublicPackageReader, reconcile_public_package_policy};
 
 /// Deliberately narrow, explicitly reviewed redistribution policies. A licence name alone is
 /// not evidence of rights. The trusted coordinator establishes the current source policy for
-/// the exact source, dependencies (none in this profile) and redistribution of all outputs.
+/// the exact source, all independently admitted dependencies, and redistribution of its own outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedistributionLicense {
     Mit,
@@ -68,6 +69,21 @@ pub struct PublicSourceEntitlement<'a> {
     pub review_evidence_sha256: &'a str,
 }
 
+/// Independently authenticated child evidence and immutable descriptor bytes. Only the
+/// bounded trusted worker admission adapter obtains PublicProjectLogEvidence; a caller
+/// cannot substitute a boolean or an upstream build claim for it.
+pub struct RegistryAdmissionDependency {
+    pub evidence: RegistryDependencyEvidence,
+    pub proof: PublicProjectLogEvidence,
+    pub version: PackageVersion,
+    pub raw_lock: Vec<u8>,
+}
+#[derive(Clone, Copy)]
+pub struct DependentAdmissionInput<'a> {
+    pub raw_lock: &'a [u8],
+    pub children: &'a [RegistryAdmissionDependency],
+}
+
 pub struct AdmissionInput<'a> {
     pub evidence: &'a PublicProjectLogEvidence,
     pub version: &'a PackageVersion,
@@ -78,6 +94,7 @@ pub struct AdmissionInput<'a> {
     pub raw_mapping: &'a [u8],
     pub coverage: &'a [u8],
     pub module_views: &'a BTreeMap<String, Vec<u8>>,
+    pub dependent: Option<DependentAdmissionInput<'a>>,
     pub entitlement: PublicSourceEntitlement<'a>,
 }
 
@@ -138,6 +155,7 @@ pub struct PendingCaptureInput<'a> {
     pub raw_mapping: &'a [u8],
     pub coverage: &'a [u8],
     pub module_views: &'a BTreeMap<String, Vec<u8>>,
+    pub dependent: Option<DependentAdmissionInput<'a>>,
     pub entitlement: PublicSourceEntitlement<'a>,
 }
 
@@ -299,7 +317,7 @@ impl PublicPackageIndex {
             old == expected,
             "immutable package transport archive index differs"
         );
-        let old:Option<AdmissionRow>=sqlx::query_as("select manifest_sha256,transport_sha256,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,signed_head_seq,signed_head_sha256,signing_key_sha256,head_key_id,head_signature,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256 from registry_package_admissions where verification_id=$1").bind(v.record.verification_id).fetch_optional(&mut *tx).await?;
+        let old:Option<AdmissionRow>=sqlx::query_as("select manifest_sha256,transport_sha256,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,signed_head_seq,signed_head_sha256,signing_key_sha256,head_key_id,head_signature,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,dependency_count from registry_package_admissions where verification_id=$1").bind(v.record.verification_id).fetch_optional(&mut *tx).await?;
         if let Some(old) = old {
             ensure!(old == v.admission, "immutable package admission differs");
         } else {
@@ -317,14 +335,35 @@ impl PublicPackageIndex {
                     .push_bind(link.bytes);
             });
             q.build().execute(&mut *tx).await?;
+            for (ordinal, child) in v.dependencies.iter().enumerate() {
+                sqlx::query("insert into registry_package_admission_dependencies(scope_id,manifest_sha256,transport_sha256,verification_id,ordinal,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence) values($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                    .bind(scope).bind(manifest).bind(transport).bind(v.record.verification_id).bind(ordinal as i32).bind(&child.manifest_sha256).bind(&child.transport_sha256).bind(child.verification_id).bind(serde_json::to_value(child)?).execute(&mut *tx).await?;
+            }
             let r = &v.admission;
-            sqlx::query("insert into registry_package_admissions(scope_id,manifest_sha256,transport_sha256,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,signed_head_seq,signed_head_sha256,signing_key_sha256,head_key_id,head_signature,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)").bind(scope).bind(manifest).bind(transport).bind(v.record.verification_id).bind(r.run_id).bind(&r.attestation_sha256).bind(r.log_entry_seq).bind(&r.log_entry_sha256).bind(r.signed_head_seq).bind(&r.signed_head_sha256).bind(&r.signing_key_sha256).bind(&r.head_key_id).bind(&r.head_signature).bind(&r.coverage_sha256).bind(r.coverage_bytes).bind(&r.root_olean_sha256).bind(r.root_olean_bytes).bind(&r.closure_sha256).bind(&r.spdx_id).bind(&r.source_policy_sha256).bind(&r.source_review_sha256).execute(&mut *tx).await?;
+            sqlx::query("insert into registry_package_admissions(scope_id,manifest_sha256,transport_sha256,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,signed_head_seq,signed_head_sha256,signing_key_sha256,head_key_id,head_signature,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,dependency_count) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)").bind(scope).bind(manifest).bind(transport).bind(v.record.verification_id).bind(r.run_id).bind(&r.attestation_sha256).bind(r.log_entry_seq).bind(&r.log_entry_sha256).bind(r.signed_head_seq).bind(&r.signed_head_sha256).bind(&r.signing_key_sha256).bind(&r.head_key_id).bind(&r.head_signature).bind(&r.coverage_sha256).bind(r.coverage_bytes).bind(&r.root_olean_sha256).bind(r.root_olean_bytes).bind(&r.closure_sha256).bind(&r.spdx_id).bind(&r.source_policy_sha256).bind(&r.source_review_sha256).bind(r.dependency_count).execute(&mut *tx).await?;
         }
         let mut stored_views:Vec<CoverageLink>=sqlx::query_as("select observer,target,sha256,bytes from registry_package_coverage_views where scope_id=$1 and manifest_sha256=$2 and transport_sha256=$3 and verification_id=$4").bind(scope).bind(manifest).bind(transport).bind(v.record.verification_id).fetch_all(&mut *tx).await?;
         stored_views.sort_by(|a, b| (&a.observer, &a.target).cmp(&(&b.observer, &b.target)));
         ensure!(
             stored_views == v.coverage_views,
             "immutable package coverage view index differs"
+        );
+        ensure!(
+            read_dependency_lineage(
+                &mut tx,
+                v.record.verification_id,
+                false,
+                v.admission.dependency_count
+            )
+            .await?
+                == v.dependencies,
+            "immutable admitted dependency roster differs"
+        );
+        let current:bool=sqlx::query_scalar("select exists(select 1 from registry_package_current_admissions a where a.scope_id=$1 and a.verification_id=$2 and registry_package_lineage_allowed(a.verification_id,false,a.dependency_count,$3,$4,$5,a.signing_key_sha256))")
+            .bind(scope).bind(v.record.verification_id).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).fetch_one(&mut *tx).await?;
+        ensure!(
+            current,
+            "package or exact child admission no longer current"
         );
         tx.commit().await?;
         Ok(v.record)
@@ -393,6 +432,28 @@ impl PublicPackageIndex {
         .transpose()
     }
 }
+async fn read_dependency_lineage(
+    tx: &mut Transaction<'_, Postgres>,
+    verification_id: Uuid,
+    pending: bool,
+    count: i32,
+) -> anyhow::Result<Vec<RegistryDependencyEvidence>> {
+    let rows:Vec<(i32,serde_json::Value)>=sqlx::query_as("select ordinal,evidence from registry_package_dependency_links where scope_id=$1 and verification_id=$2 and pending=$3 order by ordinal")
+        .bind(Uuid::nil()).bind(verification_id).bind(pending).fetch_all(&mut **tx).await?;
+    ensure!(
+        (0..=5).contains(&count)
+            && rows.len() == count as usize
+            && rows
+                .iter()
+                .enumerate()
+                .all(|(i, (ordinal, _))| *ordinal == i as i32),
+        "immutable dependency lineage roster incomplete"
+    );
+    rows.into_iter()
+        .map(|(_, v)| Ok(serde_json::from_value(v)?))
+        .collect()
+}
+
 fn artifact_args(
     artifact: PublicArtifact<'_>,
 ) -> Option<(&'static str, String, String, String, String)> {

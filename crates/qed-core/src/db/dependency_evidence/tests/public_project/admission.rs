@@ -21,6 +21,7 @@ struct PackageFixture {
     profile: RegistryBuildProfile,
     coverage_inputs: Vec<Vec<u8>>,
     raw_map: Vec<u8>,
+    raw_lock: Vec<u8>,
     transport: LakeTransport,
     views: BTreeMap<String, Vec<u8>>,
     coverage: Vec<u8>,
@@ -80,7 +81,9 @@ impl PackageFixture {
         review: &str,
     ) -> anyhow::Result<Self> {
         let source = b"theorem t : True := True.intro\n";
-        let lock = b"{\"lock\":\"fixture\"}";
+        let lock = serde_json::to_vec(
+            &serde_json::json!({"version":"1.2.0","packagesDir":".lake/packages","packages":[],"name":if label=="registry-base"{"base"}else{label},"lakeDir":".lake","fixedToolchain":false}),
+        )?;
         let tree = SourceTree::new(vec![
             SourceTreeEntry::Directory {
                 path: "Base".into(),
@@ -96,7 +99,7 @@ impl PackageFixture {
                 path: "lake-manifest.json".into(),
                 mode: 0o644,
                 bytes: lock.len() as u64,
-                sha256: hash(lock),
+                sha256: hash(&lock),
             },
         ])?;
         let views = BTreeMap::from([("Base.Core".into(), b"{\"fixture_view\":true}".to_vec())]);
@@ -172,7 +175,7 @@ impl PackageFixture {
                     ArtifactRole::Lake,
                 ),
                 artifact("Base/Core.lean", source, ArtifactRole::Source),
-                artifact("lake-manifest.json", lock, ArtifactRole::Source),
+                artifact("lake-manifest.json", &lock, ArtifactRole::Source),
             ],
             modules: vec![ModuleRecord {
                 key: identity.key()?,
@@ -229,8 +232,8 @@ impl PackageFixture {
             let image=format!("ghcr.io/stubbi/qed-verify@sha256:{image_digest}");
             att.environment.images.insert("verify".into(),image.clone());
             att.environment.lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6".into();att.environment.kernel_profile="v4.33-fresh+v4.36-advisory".into();
-            let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(lock);
-            att.steps[0].outputs.insert("manifest_sha256".into(),serde_json::json!(hash(lock)));
+            let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(&lock);
+            att.steps[0].outputs.insert("manifest_sha256".into(),serde_json::json!(hash(&lock)));
             let strict = serde_json::json!({"attempts":[{"job_elapsed_ms":1,"job_exit_code":0,"job_signal":null,"job_timed_out":false,"pod_timing":{"strict_dependency_readback":{
                 "schema":StrictDependencyReadback::SCHEMA,
                 "submitted_job_spec_sha256":"1".repeat(64),"admitted_job_spec_sha256":"1".repeat(64),"final_job_spec_sha256":"1".repeat(64),
@@ -238,7 +241,7 @@ impl PackageFixture {
                 "terminal_status_sha256":"5".repeat(64),"image":image,"image_id":image,"exit_code":0,"signal":null
             }}}]});
             let mut build_step=att.steps[1].clone(); build_step.idx=1; build_step.kind=StepKind::Build;build_step.name=if registry_build{"build:registry-project"}else{"build:project"}.into();build_step.counts=true;build_step.verdict=StepVerdict::Ok;build_step.image=image.clone();build_step.sandbox="job:gvisor-qed".into();
-            build_step.outputs=BTreeMap::from([("registry_build_key".into(),serde_json::json!(version.build_key)),("registry_source_tree_sha256".into(),serde_json::json!(version.build.source_tree_sha256)),("registry_source_lock_sha256".into(),serde_json::json!(hash(lock))),("registry_closure_sha256".into(),serde_json::json!("4".repeat(64))),("registry_override_sha256".into(),serde_json::Value::Null)]);
+            build_step.outputs=BTreeMap::from([("registry_build_key".into(),serde_json::json!(version.build_key)),("registry_source_tree_sha256".into(),serde_json::json!(version.build.source_tree_sha256)),("registry_source_lock_sha256".into(),serde_json::json!(hash(&lock))),("registry_closure_sha256".into(),serde_json::json!("4".repeat(64))),("registry_override_sha256".into(),serde_json::Value::Null)]);
             build_step.outputs.insert("kubernetes_timing".into(),strict.clone());
             att.steps.truncate(1);att.steps.push(build_step);
             let mut check=att.steps[1].clone();check.idx=2;check.name="check:modules".into();check.kind=StepKind::Analyze;check.outputs=BTreeMap::from([("root_imports".into(),serde_json::json!(["Base.Core"])),("root_olean_sha256".into(),serde_json::json!(hash(&coverage_inputs[0]))),("root_olean_bytes".into(),serde_json::json!(coverage_inputs[0].len()))]);check.outputs.insert("kubernetes_timing".into(),strict.clone());att.steps.push(check);
@@ -260,7 +263,7 @@ impl PackageFixture {
             let mut stock=att.steps[2].clone();stock.idx=att.steps.len() as u32;stock.name="measure:registry-lake-file-hashes".into();stock.counts=false;stock.outputs=BTreeMap::from([("kubernetes_timing".into(),strict.clone())]);att.steps.push(stock);
             let mut restore=att.steps[2].clone();restore.idx=att.steps.len() as u32;restore.name="measure:registry-lake-archive-readback".into();restore.counts=false;restore.outputs=BTreeMap::from([("kubernetes_timing".into(),strict.clone()),("archive_readback_sha256".into(),serde_json::json!(archive_readback.digest().unwrap())),("binary_sha256".into(),serde_json::json!("9".repeat(64)))]);att.steps.push(restore);
             let prefix:Vec<_>=att.steps.iter().map(|s|canonical::sha256_of_serializable(s).unwrap()).collect();
-            coverage=canonical::to_vec_of(&serde_json::json!({"schema":"qed.registry-package-coverage/v2","package_manifest_sha256":digest,"lake_transport_sha256":transport_sha,"build_key":version.build_key,"source_lock_sha256":hash(lock),"toolchain_manifest_sha256":version.build.toolchain_manifest_sha256,"build_profile_sha256":version.build.build_profile_sha256,"run_id":att.run.run_id,"image":att.environment.images.get("verify").cloned().unwrap_or_default(),"preceding_step_sha256":prefix,"root_olean_sha256":hash(&coverage_inputs[0]),"root_olean_bytes":coverage_inputs[0].len(),"views":entries,"archive_readback":archive_readback,"axioms":{"export_sha256":"7".repeat(64),"modules":[{"module":"Base.Core","declarations":[]}]}})).unwrap();
+            coverage=canonical::to_vec_of(&serde_json::json!({"schema":"qed.registry-package-coverage/v2","package_manifest_sha256":digest,"lake_transport_sha256":transport_sha,"build_key":version.build_key,"source_lock_sha256":hash(&lock),"toolchain_manifest_sha256":version.build.toolchain_manifest_sha256,"build_profile_sha256":version.build.build_profile_sha256,"run_id":att.run.run_id,"image":att.environment.images.get("verify").cloned().unwrap_or_default(),"preceding_step_sha256":prefix,"root_olean_sha256":hash(&coverage_inputs[0]),"root_olean_bytes":coverage_inputs[0].len(),"views":entries,"archive_readback":archive_readback,"axioms":{"export_sha256":"7".repeat(64),"modules":[{"module":"Base.Core","declarations":[]}]}})).unwrap();
             let mut capture=att.steps[1].clone();capture.idx=att.steps.len() as u32;capture.name="capture:registry-package".into();capture.kind=StepKind::Analyze;capture.counts=false;capture.sandbox="trusted".into();capture.outputs=BTreeMap::from([("package_manifest_sha256".into(),serde_json::json!(digest)),("coverage_sha256".into(),serde_json::json!(hash(&coverage))),("coverage_bytes".into(),serde_json::json!(coverage.len())),("lake_transport_sha256".into(),serde_json::json!(transport_sha))]);att.steps.push(capture);
             let mut seal=att.steps[att.steps.len()-1].clone();seal.idx=att.steps.len() as u32;seal.name="seal".into();seal.kind=StepKind::Seal;seal.counts=true;seal.outputs=BTreeMap::new();att.steps.push(seal);
         }).await?;
@@ -279,6 +282,7 @@ impl PackageFixture {
             profile,
             coverage_inputs,
             raw_map,
+            raw_lock: lock,
             transport,
             views,
             coverage,
@@ -309,6 +313,7 @@ impl PackageFixture {
             raw_mapping: &self.raw_map,
             coverage: &self.coverage,
             module_views: &self.views,
+            dependent: None,
             entitlement: self.entitlement(),
         }
     }
@@ -331,6 +336,7 @@ impl PackageFixture {
             raw_mapping: &self.raw_map,
             coverage: &self.coverage,
             module_views: &self.views,
+            dependent: None,
             entitlement: self.entitlement(),
         }
     }
@@ -1531,406 +1537,4 @@ async fn exact_public_profile_filters_before_limit() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Database-only signed fixtures of the flattened index. The isolated fixture stores
-// fake export/view bytes, as the existing v2 tests do. These do not qualify executable
-// dependent capture or create a production path that bypasses Rust validation.
-async fn fixture_with_lineage(
-    admin: &PgPool,
-    worker: &PgPool,
-    label: &str,
-    review: &str,
-    children: &[RegistryDependencyEvidence],
-    policy: &RegistryPolicy,
-) -> anyhow::Result<(PackageFixture, RegistryDependencyEvidence)> {
-    let mut f =
-        PackageFixture::with_label(admin, true, true, &"a".repeat(64), label, review).await?;
-    f.select_all(admin, None).await?;
-    let (signer, key) = signer(1);
-    let index = PublicPackageIndex::new(worker.clone(), f.store.clone(), f.policy())?;
-    let evidence = read_project(admin, &f.proof, &key).await?.unwrap();
-    let pending = PendingPackageIndex::new(worker.clone(), f.store.clone(), f.policy())?;
-    pending.record(f.pending_input()).await?;
-    let mut admission = index.admit(f.input(&evidence)).await?;
-    if !children.is_empty() {
-        let template = &f.proof;
-        let proof = project_fixture_for_candidate(
-            admin,
-            label,
-            &Uuid::new_v4().to_string(),
-            None,
-            Some(f.toolchain.release()),
-            |att| {
-                att.environment = template.attestation.environment.clone();
-                att.steps = template.attestation.steps.clone();
-                att.claim = template.attestation.claim.clone();
-                let Subject::Project(subject) = &mut att.subject else {
-                    panic!()
-                };
-                let Subject::Project(old) = &template.attestation.subject else {
-                    panic!()
-                };
-                subject.manifest_sha256 = old.manifest_sha256.clone();
-                att.steps[1]
-                    .outputs
-                    .insert("registry_dependencies".into(), serde_json::json!(children));
-            },
-        )
-        .await?;
-        let head = signer.sign_head(proof.entry.seq, &proof.entry.entry_sha256);
-        insert_head(admin, &head).await?;
-        let checked = read_project(admin, &proof, &key).await?.unwrap();
-        // v2 Rust admission deliberately rejects this fixture shape. Once actual dependent
-        // v3 coverage is implemented, it must pass its own complete independent tests.
-        assert!(index.admit(f.input(&checked)).await.is_err());
-        let manifest = &admission.manifest_sha256;
-        let transport = &admission.transport_sha256;
-        let mut tx = worker.begin().await?;
-        for (ordinal, child) in children.iter().enumerate() {
-            sqlx::query("insert into registry_package_pending_dependencies(scope_id,verification_id,attestation_sha256,ordinal,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence) values($1,$2,$3,$4,$5,$6,$7,$8)")
-                .bind(Uuid::nil()).bind(proof.verification).bind(&proof.attestation.attestation_sha256).bind(ordinal as i32).bind(&child.manifest_sha256).bind(&child.transport_sha256).bind(child.verification_id).bind(serde_json::to_value(child)?).execute(&mut *tx).await?;
-            sqlx::query("insert into registry_package_admission_dependencies(scope_id,manifest_sha256,transport_sha256,verification_id,ordinal,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence) values($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-                .bind(Uuid::nil()).bind(manifest).bind(transport).bind(proof.verification).bind(ordinal as i32).bind(&child.manifest_sha256).bind(&child.transport_sha256).bind(child.verification_id).bind(serde_json::to_value(child)?).execute(&mut *tx).await?;
-        }
-        sqlx::query("insert into registry_package_pending_objects(scope_id,verification_id,attestation_sha256,kind,slot,qualifier,sha256,bytes) select scope_id,$1,$2,kind,slot,qualifier,sha256,bytes from registry_package_pending_objects where verification_id=$3")
-            .bind(proof.verification).bind(&proof.attestation.attestation_sha256).bind(template.verification).execute(&mut *tx).await?;
-        sqlx::query("insert into registry_package_pending(scope_id,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,store_id,build_key,manifest_sha256,manifest_bytes,transport_sha256,transport_bytes,source_tree_sha256,source_tree_bytes,toolchain_manifest_sha256,toolchain_manifest_bytes,build_profile_sha256,build_profile_bytes,mapping_sha256,mapping_bytes,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,repository,subdirectory,project_key,commit,toolchain,source_lock_sha256,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,file_count,module_count,dependency_count) select scope_id,$1,$2,$3,$4,$5,store_id,build_key,manifest_sha256,manifest_bytes,transport_sha256,transport_bytes,source_tree_sha256,source_tree_bytes,toolchain_manifest_sha256,toolchain_manifest_bytes,build_profile_sha256,build_profile_bytes,mapping_sha256,mapping_bytes,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,repository,subdirectory,project_key,commit,toolchain,source_lock_sha256,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,file_count,module_count,$6 from registry_package_pending where verification_id=$7")
-            .bind(proof.verification).bind(Uuid::parse_str(&proof.attestation.run.run_id)?).bind(&proof.attestation.attestation_sha256).bind(proof.entry.seq as i64).bind(&proof.entry.entry_sha256).bind(children.len() as i32).bind(template.verification).execute(&mut *tx).await?;
-        sqlx::query("insert into registry_package_coverage_views(scope_id,manifest_sha256,transport_sha256,verification_id,observer,target,sha256,bytes) select scope_id,manifest_sha256,transport_sha256,$1,observer,target,sha256,bytes from registry_package_coverage_views where verification_id=$2")
-            .bind(proof.verification).bind(template.verification).execute(&mut *tx).await?;
-        sqlx::query("insert into registry_package_admissions(scope_id,manifest_sha256,transport_sha256,verification_id,run_id,attestation_sha256,log_entry_seq,log_entry_sha256,signed_head_seq,signed_head_sha256,signing_key_sha256,head_key_id,head_signature,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,dependency_count) select scope_id,manifest_sha256,transport_sha256,$1,$2,$3,$4,$5,$6,$7,signing_key_sha256,$8,$9,coverage_sha256,coverage_bytes,root_olean_sha256,root_olean_bytes,closure_sha256,spdx_id,source_policy_sha256,source_review_sha256,$10 from registry_package_admissions where verification_id=$11")
-            .bind(proof.verification).bind(Uuid::parse_str(&proof.attestation.run.run_id)?).bind(&proof.attestation.attestation_sha256).bind(proof.entry.seq as i64).bind(&proof.entry.entry_sha256).bind(head.seq as i64).bind(&head.head).bind(&head.key_id).bind(&head.signature).bind(children.len() as i32).bind(template.verification).execute(&mut *tx).await?;
-        tx.commit().await?;
-        // Only the linked signed run can now authorize this particular output and transport.
-        sqlx::query("update candidates set visibility='private' where id=$1")
-            .bind(template.candidate)
-            .execute(admin)
-            .await?;
-        f.proof = proof;
-        let current =
-            crate::db::package_admission::PublicPackageReader::new(worker.clone(), policy)?;
-        let b = &f.version.build;
-        let rows = current
-            .discover_source(
-                &b.repository,
-                &b.commit,
-                "",
-                &b.toolchain_manifest_sha256,
-                2,
-            )
-            .await?;
-        assert_eq!(rows.admissions.len(), 1);
-        admission = rows.admissions.into_iter().next().unwrap();
-        assert_eq!(admission.verification_id, f.proof.verification);
-    }
-    let dep = RegistryDependencyEvidence {
-        pin: LakeGitPin {
-            name: f.version.build.package.clone(),
-            scope: String::new(),
-            repository: f.version.build.repository.clone(),
-            commit: f.version.build.commit.clone(),
-            subdirectory: String::new(),
-            input_revision: None,
-            inherited: false,
-        },
-        build_key: admission.build_key,
-        manifest_sha256: admission.manifest_sha256,
-        transport_sha256: admission.transport_sha256,
-        verification_id: admission.verification_id,
-        attestation_sha256: admission.attestation_sha256,
-        log_entry_seq: admission.log_entry_seq,
-        log_entry_sha256: admission.log_entry_sha256,
-        signed_head_seq: admission.signed_head_seq,
-        signed_head_sha256: admission.signed_head_sha256,
-        signing_key_sha256: admission.signing_key_sha256,
-    };
-    Ok((f, dep))
-}
-
-#[tokio::test]
-async fn exact_flattened_lineage_revokes_every_descendant_delivery() -> anyhow::Result<()> {
-    use crate::db::package_admission::{PublicPackageReader, reconcile_public_package_policy};
-    let Some(admin) = testdb::pool().await else {
-        return Ok(());
-    };
-    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
-    let web = crate::db::roles::as_role(&admin, "qed_web_access").await;
-    let signer_pool = crate::db::roles::as_role(&admin, "qed_signer_access").await;
-    let (_, key) = signer(1);
-    let policy = RegistryPolicy {
-        store_sha256: "d".repeat(64),
-        policy_sha256: "5".repeat(64),
-        review_digests: vec![
-            "6".repeat(64),
-            "7".repeat(64),
-            "8".repeat(64),
-            "9".repeat(64),
-        ],
-        log_key: key,
-        sources: vec![],
-    };
-    reconcile_public_package_policy(&worker, Some(&policy)).await?;
-    let (base, a) = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-base",
-        &"6".repeat(64),
-        &[],
-        &policy,
-    )
-    .await?;
-    let (_, alt) = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-alt",
-        &"7".repeat(64),
-        &[],
-        &policy,
-    )
-    .await?;
-    let (mid, b) = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-mid",
-        &"8".repeat(64),
-        std::slice::from_ref(&a),
-        &policy,
-    )
-    .await?;
-    let mut inherited = a.clone();
-    inherited.pin.inherited = true;
-    let (final_pkg, c) = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-final",
-        &"9".repeat(64),
-        &[alt.clone(), b.clone(), inherited],
-        &policy,
-    )
-    .await?;
-    // The schema rejects a signed fixture whose flattened roster omits Mid's Base.
-    let missing = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-missing",
-        &"9".repeat(64),
-        std::slice::from_ref(&b),
-        &policy,
-    )
-    .await;
-    assert!(missing.is_err_and(|e| {
-        format!("{e:#}").contains("registry flattened dependency identities differ")
-    }));
-    let mut changed = a.clone();
-    changed.attestation_sha256 = "0".repeat(64);
-    let changed = fixture_with_lineage(
-        &admin,
-        &worker,
-        "registry-changed",
-        &"9".repeat(64),
-        &[changed],
-        &policy,
-    )
-    .await;
-    assert!(changed.is_err_and(|e| {
-        format!("{e:#}").contains("registry flattened dependency identities differ")
-    }));
-    let late=sqlx::query("insert into registry_package_admission_dependencies(scope_id,manifest_sha256,transport_sha256,verification_id,ordinal,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence) select scope_id,manifest_sha256,transport_sha256,verification_id,4,child_manifest_sha256,child_transport_sha256,child_verification_id,evidence from registry_package_admission_dependencies where verification_id=$1 and ordinal=0").bind(c.verification_id).execute(&worker).await;
-    assert!(late.is_err_and(|e| {
-        format!("{e:#}").contains("registry package admission dependency roster is sealed")
-    }));
-    let reader = PublicPackageReader::new(web.clone(), &policy)?;
-    let minus_base = RegistryPolicy {
-        review_digests: policy.review_digests[1..].to_vec(),
-        ..policy.clone()
-    };
-    let process_reader = PublicPackageReader::new(web.clone(), &minus_base)?;
-    async fn check(
-        reader: &PublicPackageReader,
-        f: &PackageFixture,
-        d: &RegistryDependencyEvidence,
-        allowed: bool,
-    ) -> anyhow::Result<()> {
-        let m = &d.manifest_sha256;
-        let t = &d.transport_sha256;
-        for artifact in [
-            PublicArtifact::Manifest,
-            PublicArtifact::SourceTree,
-            PublicArtifact::ToolchainManifest,
-            PublicArtifact::BuildProfile,
-            PublicArtifact::File(".lake/build/lib/lean/Base/Core.olean"),
-            PublicArtifact::ModuleView("Base.Core"),
-            PublicArtifact::Transport,
-            PublicArtifact::Mapping,
-            PublicArtifact::Archive {
-                input_hash: "801e5b1d352b3449",
-                lake_hash: "f3895c3972c02ecd",
-            },
-            PublicArtifact::Coverage {
-                verification_id: d.verification_id,
-                attestation_sha256: &d.attestation_sha256,
-            },
-            PublicArtifact::SyntheticRoot {
-                verification_id: d.verification_id,
-                attestation_sha256: &d.attestation_sha256,
-            },
-            PublicArtifact::CoverageView {
-                verification_id: d.verification_id,
-                attestation_sha256: &d.attestation_sha256,
-                observer: PackageObserver::Lean4Lean,
-                target: "QedRoot",
-            },
-        ] {
-            assert_eq!(
-                reader.resolve(m, t, artifact).await?.is_some(),
-                allowed,
-                "{artifact:?}"
-            );
-        }
-        assert_eq!(
-            reader
-                .find_archive(m, t, "f3895c3972c02ecd")
-                .await?
-                .is_some(),
-            allowed
-        );
-        assert_eq!(reader.contains_exact(&d.build_key, m, t).await?, allowed);
-        let b = &f.version.build;
-        assert_eq!(
-            !reader
-                .discover_source_with_profile(
-                    &b.repository,
-                    &b.commit,
-                    "",
-                    &b.toolchain_manifest_sha256,
-                    Some(&b.build_profile_sha256),
-                    2
-                )
-                .await?
-                .admissions
-                .is_empty(),
-            allowed
-        );
-        Ok(())
-    }
-    for (f, d) in [(&mid, &b), (&final_pkg, &c)] {
-        check(&reader, f, d, true).await?;
-        check(&process_reader, f, d, false).await?;
-    }
-    // A rolling older web binary uses the pre-profile selector. It must also deny.
-    for (f, d) in [(&mid, &b), (&final_pkg, &c)] {
-        let key_sha = sha256_hex(policy.log_key.as_bytes());
-        for (configured, expected) in [(&policy, 1_usize), (&minus_base, 0_usize)] {
-            let rows: Vec<Uuid> = sqlx::query_scalar(
-                "select verification_id from registry_package_read_source($1,$2,$3,$4,$5,$6,$7,$8)",
-            )
-            .bind(&f.version.build.repository)
-            .bind(&f.version.build.commit)
-            .bind(&f.version.build.toolchain_manifest_sha256)
-            .bind(&configured.policy_sha256)
-            .bind(&configured.review_digests)
-            .bind(&configured.store_sha256)
-            .bind(&key_sha)
-            .bind(2_i64)
-            .fetch_all(&web)
-            .await?;
-            assert_eq!(rows.len(), expected);
-            if expected == 1 {
-                assert_eq!(rows[0], d.verification_id);
-            }
-        }
-    }
-    for role in [&web, &signer_pool] {
-        assert!(
-            sqlx::query("select * from registry_package_admission_dependencies")
-                .execute(role)
-                .await
-                .is_err()
-        );
-        assert!(
-            sqlx::query("select * from registry_package_pending_dependencies")
-                .execute(role)
-                .await
-                .is_err()
-        );
-        assert!(
-            sqlx::query("select * from registry_package_base_current_admissions")
-                .execute(role)
-                .await
-                .is_err()
-        );
-    }
-    let internal = PublicPackageIndex::new(
-        worker.clone(),
-        base.store.clone(),
-        CurrentSourcePolicy::new(
-            policy.policy_sha256.clone(),
-            minus_base.review_digests.clone(),
-        )?,
-    )?;
-    assert!(
-        !internal
-            .contains_exact(&c.build_key, &c.manifest_sha256, &c.transport_sha256)
-            .await?
-    );
-    assert!(
-        internal
-            .resolve(
-                &c.manifest_sha256,
-                &c.transport_sha256,
-                PublicArtifact::Manifest
-            )
-            .await?
-            .is_none()
-    );
-    let pending = PendingPackageIndex::new(
-        worker.clone(),
-        base.store.clone(),
-        CurrentSourcePolicy::new(
-            policy.policy_sha256.clone(),
-            minus_base.review_digests.clone(),
-        )?,
-    )?;
-    let capture = pending
-        .fetch(&crate::db::package_admission::PendingCaptureKey {
-            verification_id: c.verification_id,
-            attestation_sha256: c.attestation_sha256.clone(),
-        })
-        .await?
-        .unwrap();
-    assert_eq!(capture.state, PendingCaptureState::Ineligible);
-    reconcile_public_package_policy(&worker, Some(&minus_base)).await?;
-    for (f, d) in [(&mid, &b), (&final_pkg, &c)] {
-        check(&reader, f, d, false).await?;
-    }
-    assert!(
-        reader
-            .contains_exact(&alt.build_key, &alt.manifest_sha256, &alt.transport_sha256)
-            .await?
-    );
-    reconcile_public_package_policy(&worker, Some(&policy)).await?;
-    sqlx::query("update projects set visibility='private' where id=$1")
-        .bind(base.proof.project)
-        .execute(&admin)
-        .await?;
-    for (f, d) in [(&mid, &b), (&final_pkg, &c)] {
-        check(&reader, f, d, false).await?;
-    }
-    assert!(
-        reader
-            .contains_exact(&alt.build_key, &alt.manifest_sha256, &alt.transport_sha256)
-            .await?
-    );
-    assert!(
-        sqlx::query("update registry_package_admission_dependencies set ordinal=ordinal")
-            .execute(&worker)
-            .await
-            .is_err()
-    );
-    assert!(
-        sqlx::query("delete from registry_package_pending_dependencies")
-            .execute(&worker)
-            .await
-            .is_err()
-    );
-    Ok(())
-}
+mod lineage;
