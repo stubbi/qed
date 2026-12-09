@@ -377,3 +377,35 @@ root and `QED_TEST_VIEW_REPORT` to the separately built pinned observer executab
 ```sh
 cargo test -p qed-verify --test native_package_producer -- --ignored --nocapture
 ```
+
+## Compare ordinary package module views to the full-fresh view
+
+`import_coverage::check_package_ordinary_coverage` compares independently bound
+ordinary module and full-fresh reports from the same pinned observer. The first
+profile permits only the toolchain and one local package root, with the fresh
+report's separate synthetic replay root. The target is itself measured in the
+full-fresh graph and must have the same ordinary `.olean` identity, declarations
+and ordered direct import entries. Each imported module is compared to the
+corresponding full-fresh row by role, exact part identities, measured flags and
+ordered declarations. The relative order of matched rows and root search order
+must agree. The full ordered toolchain roster must be equal. Unused local rows
+are permitted; the caller compares every package target independently. A changed
+roster or unsupported profile must use ordinary verification without package
+admission.
+
+The initial comparison supports both pinned observer profiles. Lean4Lean's
+standalone finalizer does not report IR/server selection; the comparison does
+not infer such selection from loaded bytes. This is evidence about the measured
+views, not a checker result or authority to omit a replay. Later admission binds
+actual checker exits, tools, full-fresh root, module targets and checked scope.
+
+The native qualification generated `QedRoot` with pinned `QedModcheck` over
+`Base.Core` and `Base.Unused`, observed independently with both pinned readers,
+and bound the actual files before comparing `Base.Core`. Each full-fresh report
+contained 634 modules; the standalone report contained 631 imported modules and
+3,156 measured loaded parts including the target. Both comparisons passed. The
+opt-in `package_ordinary_coverage_native_base` test accepts the absolute fixture
+directory through `QED_PACKAGE_ORDINARY_COVERAGE_SAMPLE` with the four reports
+`lean-fresh.json`, `lean-module.json`, `lean4lean-fresh.json` and
+`lean4lean-module.json`. The fixture's original measured roots must remain
+available. It does not test production sandbox admission or checker outcomes.
