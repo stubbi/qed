@@ -3,8 +3,8 @@
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 use qed_core::{
     db::{jobs, log},
@@ -80,6 +80,30 @@ static JOBS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static ELASTIC_BORROWED_CLAIMS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::new(
+            "qed_elastic_borrowed_claims_total",
+            "Small verify leases that borrowed an idle class slot on this worker",
+        )
+        .expect("valid metric"),
+    )
+});
+static ELASTIC_BORROWED_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
+    let gauge = register(
+        IntGauge::new(
+            "qed_elastic_borrowed_slots",
+            "Running small jobs above their reservation across workers; -1 if not measured or disabled",
+        ).expect("valid metric"),
+    );
+    gauge.set(-1);
+    gauge
+});
+
+pub fn elastic_borrowed_claim() {
+    ELASTIC_BORROWED_CLAIMS.inc();
+}
+
 static OLDEST_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -276,6 +300,8 @@ pub fn init() {
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&KUBERNETES_PHASE_SECONDS);
     LazyLock::force(&JOBS);
+    LazyLock::force(&ELASTIC_BORROWED_CLAIMS);
+    LazyLock::force(&ELASTIC_BORROWED_SLOTS);
     LazyLock::force(&OLDEST_QUEUED);
     LazyLock::force(&SNAPSHOT_AT);
     LazyLock::force(&HEAD);
@@ -410,19 +436,31 @@ fn set_room_waits(waits: &jobs::RoomWaits) {
     LONGEST_WAIT_FOR_ROOM.set(waits.longest_seconds);
 }
 
-pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
+pub async fn refresh(
+    pool: &sqlx::PgPool,
+    classes: &[String],
+    elastic: Option<&jobs::ElasticClasses>,
+) -> Result<(), sqlx::Error> {
     // Use the start of the successful read so a slow query never makes old data look newer.
     let snapshot_at = chrono::Utc::now().timestamp();
-    let (groups, head, waits) = tokio::try_join!(
+    let borrowed = async {
+        match elastic {
+            Some(policy) => policy.borrowed_slots(pool).await,
+            None => Ok(-1),
+        }
+    };
+    let (groups, head, waits, borrowed) = tokio::try_join!(
         jobs::metric_groups(pool, classes),
         log::head_metrics(pool),
-        jobs::room_waits(pool, classes)
+        jobs::room_waits(pool, classes),
+        borrowed,
     )?;
     // Scrapes see either the previous snapshot or the replacement, including removed labels.
     let _guard = lock_snapshot();
     set_queue(&groups, snapshot_at);
     set_head(&head);
     set_room_waits(&waits);
+    ELASTIC_BORROWED_SLOTS.set(borrowed);
     Ok(())
 }
 
@@ -609,7 +647,7 @@ mod tests {
 
         let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/qed").unwrap();
         pool.close().await;
-        assert!(super::refresh(&pool, &["S".into()]).await.is_err());
+        assert!(super::refresh(&pool, &["S".into()], None).await.is_err());
         let text = super::render();
         assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
         assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));

@@ -69,6 +69,9 @@ pub struct Config {
     pub work_root: PathBuf,
     /// Concurrent verify jobs per cost class; a class with 0 is parked.
     pub classes: BTreeMap<String, usize>,
+    /// Reserved class counts plus an opt-in small verify borrower of idle slots.
+    /// The exact same reservations must be configured on every claiming worker.
+    pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
@@ -255,7 +258,10 @@ pub fn parse_classes(s: &str) -> anyhow::Result<BTreeMap<String, usize>> {
             ["S", "M", "L", "XL"].contains(&k.as_str()),
             "QED_CLASSES: unknown class {k}"
         );
-        m.insert(k, v.trim().parse()?);
+        anyhow::ensure!(
+            m.insert(k.clone(), v.trim().parse()?).is_none(),
+            "QED_CLASSES: repeated class {k}"
+        );
     }
     Ok(m)
 }
@@ -521,6 +527,13 @@ impl Config {
             }
             Some(_) => anyhow::bail!("QED_EARLY_READER_SEED_CANARY must be unset or on"),
         };
+        let classes =
+            parse_classes(&var("QED_CLASSES").unwrap_or_else(|| "S=2,M=1,L=1,XL=0".into()))?;
+        let elastic_classes = match var("QED_ELASTIC_SMALL_CLASSES").as_deref() {
+            None | Some("off") => None,
+            Some("on") => Some(qed_core::db::jobs::ElasticClasses::new(&classes)?),
+            Some(_) => anyhow::bail!("QED_ELASTIC_SMALL_CLASSES must be unset, off, or on"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -564,9 +577,8 @@ impl Config {
             executor,
             sandbox: var("QED_SANDBOX").unwrap_or_else(|| "bwrap".into()),
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
-            classes: parse_classes(
-                &var("QED_CLASSES").unwrap_or_else(|| "S=2,M=1,L=1,XL=0".into()),
-            )?,
+            classes,
+            elastic_classes,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -808,6 +820,24 @@ mod tests {
         assert_eq!(m.get("XL"), Some(&0));
         assert!(parse_classes("Q=1").is_err());
         assert!(parse_classes("S").is_err());
+        assert!(parse_classes("S=1,S=2").is_err());
+    }
+
+    #[test]
+    fn elastic_classes_are_explicit_and_same_total() {
+        let config = |setting: Option<&str>| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_CLASSES" => Some("S=1,M=6,L=1,XL=0".into()),
+                "QED_ELASTIC_SMALL_CLASSES" => setting.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert!(config(None).unwrap().elastic_classes.is_none());
+        assert!(config(Some("off")).unwrap().elastic_classes.is_none());
+        let enabled = config(Some("on")).unwrap();
+        assert_eq!(enabled.elastic_classes.unwrap().total_slots(), 8);
+        assert!(config(Some("true")).is_err());
     }
 
     #[test]

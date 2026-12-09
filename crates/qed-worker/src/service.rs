@@ -187,19 +187,19 @@ async fn release(app: &app::App) {
 }
 
 async fn drain_queue(app: &app::App) -> anyhow::Result<()> {
-    let parked: Vec<_> = app
+    let enabled: Vec<_> = app
         .config
         .classes
         .iter()
-        .filter(|(_, slots)| **slots == 0)
+        .filter(|(_, slots)| **slots > 0)
         .map(|(class, _)| class.clone())
         .collect();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let left: i64 = sqlx::query_scalar(
-            "select count(*) from jobs where state in ('queued', 'running') and not (cost_class = any($1) and state = 'queued')",
+            "select count(*) from jobs where state in ('queued', 'running') and (state = 'running' or cost_class = any($1))",
         )
-        .bind(&parked)
+        .bind(&enabled)
         .fetch_one(&app.pool)
         .await?;
         if left == 0 {

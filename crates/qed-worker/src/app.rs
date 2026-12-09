@@ -144,17 +144,25 @@ pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn Transp
     })
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time, and verify jobs only within the
-/// latest `room` (`crate::room::Lease`). Wait for the jobs already claimed
-/// before returning, or abort them once `cancel` is set: the caller then puts them back.
-pub async fn job_loop(
+enum ClaimPolicy {
+    Fixed { class: String, slots: usize },
+    Elastic(jobs::ElasticClasses),
+}
+
+/// Take and run jobs within the configured local slot count and the latest
+/// global verify room. Wait for already claimed tasks before returning, or
+/// abort them on cancel: the caller then puts their leases back.
+async fn job_loop(
     app: Arc<App>,
-    class: String,
-    slots: usize,
+    policy: ClaimPolicy,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
 ) {
+    let slots = match &policy {
+        ClaimPolicy::Fixed { slots, .. } => *slots,
+        ClaimPolicy::Elastic(classes) => classes.total_slots(),
+    };
     let mut running = JoinSet::new();
     let kinds = vec![
         "verify".to_string(),
@@ -178,17 +186,34 @@ pub async fn job_loop(
         }
         let budget = room.borrow().budget();
         // Let a claim already sent to Postgres return its result. It may have set a lease.
-        let delay = match jobs::claim_within(
-            &app.pool,
-            &app.config.worker_id,
-            &kinds,
-            std::slice::from_ref(&class),
-            app.config.lease_secs,
-            budget,
-        )
-        .await
-        {
-            Ok(Some(job)) => {
+        let claimed = match &policy {
+            ClaimPolicy::Fixed { class, .. } => jobs::claim_within(
+                &app.pool,
+                &app.config.worker_id,
+                &kinds,
+                std::slice::from_ref(class),
+                app.config.lease_secs,
+                budget,
+            )
+            .await
+            .map(|job| job.map(|job| (job, false))),
+            ClaimPolicy::Elastic(classes) => jobs::claim_elastic(
+                &app.pool,
+                &app.config.worker_id,
+                &kinds,
+                classes,
+                app.config.lease_secs,
+                budget,
+            )
+            .await
+            .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
+        };
+        let delay = match claimed {
+            Ok(Some((job, borrowed))) => {
+                if borrowed {
+                    crate::metrics::elastic_borrowed_claim();
+                    tracing::debug!(job = %job.id, "small verification borrowed an idle class slot");
+                }
                 running.spawn(run_job(app.clone(), job));
                 continue;
             }
@@ -206,8 +231,10 @@ pub async fn job_loop(
             }
         };
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = room_changed => {}
+            Some(result) = running.join_next(), if matches!(policy, ClaimPolicy::Elastic(_)) && !running.is_empty() => report_job_exit(result),
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -268,7 +295,8 @@ pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<us
 /// How long one read of the quotas may take; a read that takes longer counts as failed.
 const ROOM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Start taking jobs: one job loop per class with slots, and the room's measurement every ten
+/// Start taking jobs: one loop per fixed class with slots, or one elastic loop over the same
+/// total slots, and the room's measurement every ten
 /// seconds until `stop`. The loops start at once and take every kind of job, but no verify job
 /// until the first measurement has ended: a worker that starts while an earlier one's runs still
 /// hold the quota leases only what is left, and one whose API server does not answer leases verify
@@ -310,19 +338,33 @@ fn take_jobs_reading(
             stop.clone(),
         ));
     }
-    for (class, slots) in &app.config.classes {
-        if *slots > 0 {
+    if let Some(classes) = &app.config.elastic_classes {
+        if classes.total_slots() > 0 {
             loops.spawn(job_loop(
                 app.clone(),
-                class.clone(),
-                *slots,
+                ClaimPolicy::Elastic(classes.clone()),
                 stop.clone(),
                 cancel.clone(),
                 rooms.clone(),
             ));
         }
+    } else {
+        for (class, slots) in &app.config.classes {
+            if *slots > 0 {
+                loops.spawn(job_loop(
+                    app.clone(),
+                    ClaimPolicy::Fixed {
+                        class: class.clone(),
+                        slots: *slots,
+                    },
+                    stop.clone(),
+                    cancel.clone(),
+                    rooms.clone(),
+                ));
+            }
+        }
     }
-    tracing::info!(classes = ?app.config.classes, "taking jobs");
+    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
     loops
 }
 
@@ -457,7 +499,7 @@ pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<
     while !*stop.borrow() {
         tokio::select! {
             _ = poll.tick() => {
-                if let Err(error) = crate::metrics::refresh(&app.pool, &classes).await {
+                if let Err(error) = crate::metrics::refresh(&app.pool, &classes, app.config.elastic_classes.as_ref()).await {
                     tracing::warn!(%error, "refreshing metrics failed");
                 }
             }
@@ -734,6 +776,90 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(states, ["queued", "queued", "running"]);
+    }
+
+    /// The actual worker loop borrows idle slots, but the same quota still
+    /// bounds verify claims and stopped jobs retain the existing lease path.
+    #[tokio::test]
+    async fn elastic_job_loop_uses_the_same_room_and_local_slot_cap() {
+        let Some(pool) = crate::testing::pool().await else {
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-elastic-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let quota = Quota {
+            hard: [("persistentvolumeclaims".into(), 5)].into(),
+            used: [("persistentvolumeclaims".into(), 1)].into(),
+        };
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        let mut app = crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "S=1,M=6,L=1,XL=0",
+        );
+        app.config.elastic_classes = Some(jobs::ElasticClasses::new(&app.config.classes).unwrap());
+        let app = Arc::new(app);
+        for client in 0..4 {
+            for request in 0..2 {
+                let (_, job) =
+                    crate::testing::pair(&pool, &format!("elastic:{client}:{request}")).await;
+                sqlx::query("update jobs set cost_class='S' where id=$1")
+                    .bind(job)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let mut loops = take_jobs(&app, stopped, cancelled);
+        let running = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from jobs where kind='verify' and state='running'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running(pool.clone()).await < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(running(pool.clone()).await, 4);
+        assert_eq!(
+            app.config
+                .elastic_classes
+                .as_ref()
+                .unwrap()
+                .borrowed_slots(&pool)
+                .await
+                .unwrap(),
+            3
+        );
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        assert_eq!(
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped")
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(running(pool.clone()).await, 0);
+        let attempts: Vec<i32> = sqlx::query_scalar("select attempts from jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(attempts.iter().all(|n| *n == 0));
     }
 
     /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
