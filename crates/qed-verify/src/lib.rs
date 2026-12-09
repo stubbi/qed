@@ -13,6 +13,7 @@ pub mod export;
 pub mod lake_capture;
 pub mod libraries;
 pub mod local;
+pub mod package_build;
 pub mod pipeline;
 pub mod pretty;
 pub mod reuse;
