@@ -2,8 +2,8 @@
 # commit, pushes
 #   ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>
 # smoke tests the pushed digest, signs it keylessly with this workflow's identity, attests its
-# SBOM, and sends `image-published` to stubbi/cloud. Its Image hand-off workflow pins each digest
-# through a pull request, and its Deploy workflow and Flux take it to the cluster
+# SBOM, then sends the complete compatible release to stubbi/cloud. Its QED release hand-off
+# pins the selected digests in one pull request; Deploy and Flux take them to the cluster
 # (docs/deployment.md). stubbi/cloud pins only digests that this file signed on main: its
 # scripts/image-handoff.json names `.github/workflows/images.yaml@refs/heads/main`, so keep the
 # file name. There is no `latest` tag. To roll back, revert the commit on main.
@@ -141,9 +141,8 @@ jobs:
           repositories: cloud
           permission-actions: write
 
-  # Names the release once, so every image of it carries the same tag, and chooses its images. Each
-  # image is then built, signed and handed off on its own, so a small image does not wait for the
-  # verifier. Each publish job chooses again inside its concurrency group.
+  # Names the release once and chooses its images. Builds can run independently; the selected
+  # set is handed off together. Each publish job chooses again inside its concurrency group.
   release:
     name: Name the release and choose its images
     needs: gate
@@ -514,17 +513,25 @@ jobs:
           done
           echo "digests=$digests" >>"$GITHUB_OUTPUT"
 
-  # The environment `production` admits main only and holds the key of the dispatch App, installed
-  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
-  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
-  hand-off-web:
-    name: Hand web to stubbi/cloud
-    needs: [release, publish-web]
-    if: github.ref == 'refs/heads/main' && needs.publish-web.outputs.digests != '' && needs.publish-web.outputs.digests != '{}'
+  # The production environment holds only the dispatch App's Actions write grant on Cloud.
+  # All selected images must be published and signed before sending one compatible pin set.
+  # Nothing from the repository runs in this secret-bearing job.
+  hand-off-release:
+    name: Hand the compatible QED release to stubbi/cloud
+    needs: [release, publish-web, publish-worker, publish-verify]
+    if: >-
+      github.ref == 'refs/heads/main' && always() && needs.release.result == 'success' &&
+      needs.release.outputs.images != '' && !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
+    concurrency:
+      group: images-handoff-qed
+      cancel-in-progress: false
     environment: production
     permissions: {}
+    outputs:
+      confirmed: ${{ steps.handoff.outputs.confirmed }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: token
@@ -535,178 +542,86 @@ jobs:
           repositories: cloud
           permission-actions: write
 
-      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
-      # this workflow signed it on main.
-      - name: Confirm Cloud Image hand-off
+      - name: Confirm one exact Cloud release hand-off
+        id: handoff
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           TAG: ${{ needs.release.outputs.tag }}
-          DIGESTS: ${{ needs.publish-web.outputs.digests }}
+          PLANNED: ${{ needs.release.outputs.images }}
+          WEB_DIGESTS: ${{ needs.publish-web.outputs.digests }}
+          WEB_RESULT: ${{ needs.publish-web.result }}
+          WORKER_DIGESTS: ${{ needs.publish-worker.outputs.digests }}
+          WORKER_RESULT: ${{ needs.publish-worker.result }}
+          VERIFY_DIGESTS: ${{ needs.publish-verify.outputs.digests }}
+          VERIFY_RESULT: ${{ needs.publish-verify.result }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
-          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
-            [[ "$name" =~ ^[a-z]+$ ]]
-            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
-              -f ref=main \
-              -F return_run_details=true \
-              -f 'inputs[app]=qed' \
-              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
-              -f "inputs[digest]=$digest" \
-              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
-            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
-            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
-
-            # Cloud serializes hand-offs. Wait for this run before starting the next one.
-            deadline=$((SECONDS + 960))
-            result=timed-out
-            while (( SECONDS < deadline )); do
-              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
-                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
-                result="$(jq -er '.conclusion' <<<"$run")"
-                break
-              fi
-              sleep 15
-            done
-            if [[ "$result" != success ]]; then
-              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
-              exit 1
+          case "$PLANNED" in
+            'web'|'web worker'|'web worker verify') ;;
+            *) echo "::error::Invalid compatible release image set"; exit 1 ;;
+          esac
+          group='{}'
+          missing=0
+          for name in web worker verify; do
+            case "$name" in
+              web) digests="$WEB_DIGESTS"; result="$WEB_RESULT" ;;
+              worker) digests="$WORKER_DIGESTS"; result="$WORKER_RESULT" ;;
+              verify) digests="$VERIFY_DIGESTS"; result="$VERIFY_RESULT" ;;
+            esac
+            if [[ " $PLANNED " != *" $name "* ]]; then
+              [[ "$result" == skipped && ( -z "$digests" || "$digests" == '{}' ) ]]
+              continue
             fi
-          done
-
-  # The environment `production` admits main only and holds the key of the dispatch App, installed
-  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
-  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
-  hand-off-worker:
-    name: Hand worker to stubbi/cloud
-    needs: [release, publish-worker]
-    if: github.ref == 'refs/heads/main' && needs.publish-worker.outputs.digests != '' && needs.publish-worker.outputs.digests != '{}'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    environment: production
-    permissions: {}
-    steps:
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: token
-        with:
-          app-id: ${{ vars.DISPATCH_APP_ID }}
-          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
-          owner: stubbi
-          repositories: cloud
-          permission-actions: write
-
-      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
-      # this workflow signed it on main.
-      - name: Confirm Cloud Image hand-off
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-          DIGESTS: ${{ needs.publish-worker.outputs.digests }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
-          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
-            [[ "$name" =~ ^[a-z]+$ ]]
-            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
-              -f ref=main \
-              -F return_run_details=true \
-              -f 'inputs[app]=qed' \
-              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
-              -f "inputs[digest]=$digest" \
-              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
-            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
-            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
-
-            # Cloud serializes hand-offs. Wait for this run before starting the next one.
-            deadline=$((SECONDS + 960))
-            result=timed-out
-            while (( SECONDS < deadline )); do
-              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
-                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
-                result="$(jq -er '.conclusion' <<<"$run")"
-                break
-              fi
-              sleep 15
-            done
-            if [[ "$result" != success ]]; then
-              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
-              exit 1
+            [[ "$result" == success ]]
+            if [[ -z "$digests" || "$digests" == '{}' ]]; then
+              missing=$((missing + 1))
+              continue
             fi
+            jq -e --arg name "$name" 'type == "object" and keys == [$name] and (.[$name] | type == "string" and test("^sha256:[0-9a-f]{64}$"))' <<<"$digests" >/dev/null
+            group="$(jq -ce --argjson next "$digests" '. + $next' <<<"$group")"
           done
+          # Every selected publication may have become obsolete at its individual gate.
+          # A partial publication must fail, and never open a partially compatible pin PR.
+          if [[ "$group" == '{}' ]]; then
+            echo "No new images were published."
+            exit 0
+          fi
+          if (( missing != 0 )); then
+            echo "::error::Incomplete compatible release; no Cloud hand-off sent"
+            exit 1
+          fi
 
-  # The environment `production` admits main only and holds the key of the dispatch App, installed
-  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
-  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
-  hand-off-verify:
-    name: Hand verify to stubbi/cloud
-    needs: [release, publish-verify]
-    if: github.ref == 'refs/heads/main' && needs.publish-verify.outputs.digests != '' && needs.publish-verify.outputs.digests != '{}'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    environment: production
-    permissions: {}
-    steps:
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: token
-        with:
-          app-id: ${{ vars.DISPATCH_APP_ID }}
-          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
-          owner: stubbi
-          repositories: cloud
-          permission-actions: write
-
-      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
-      # this workflow signed it on main.
-      - name: Confirm Cloud Image hand-off
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-          DIGESTS: ${{ needs.publish-verify.outputs.digests }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
-          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
-            [[ "$name" =~ ^[a-z]+$ ]]
-            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
-              -f ref=main \
-              -F return_run_details=true \
-              -f 'inputs[app]=qed' \
-              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
-              -f "inputs[digest]=$digest" \
-              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
-            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
-            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
-
-            # Cloud serializes hand-offs. Wait for this run before starting the next one.
-            deadline=$((SECONDS + 960))
-            result=timed-out
-            while (( SECONDS < deadline )); do
-              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
-                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
-                result="$(jq -er '.conclusion' <<<"$run")"
-                break
-              fi
-              sleep 15
-            done
-            if [[ "$result" != success ]]; then
-              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
-              exit 1
+          # Cloud independently verifies every signature and ancestry before opening one PR.
+          # Its successful conclusion means the complete exact requested pin set merged.
+          run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/qed-release-handoff.yaml/dispatches \
+            -f ref=main \
+            -F return_run_details=true \
+            -f "inputs[tag]=$TAG" \
+            -f "inputs[images_json]=$group" --jq .workflow_run_id)"
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+          run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
+          printf 'Cloud compatible release %s [%s](%s).\n' "$TAG" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
+          deadline=$((SECONDS + 1800))
+          result=timed-out
+          while (( SECONDS < deadline )); do
+            if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
+              [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
+              result="$(jq -er '.conclusion' <<<"$run")"
+              break
             fi
+            sleep 15
           done
+          if [[ "$result" != success ]]; then
+            echo "::error::Cloud compatible release hand-off $run_id ended with $result: $run_url"
+            exit 1
+          fi
+          echo "confirmed=true" >>"$GITHUB_OUTPUT"
 
   # Read by the next run's gate and by the Production check (scripts/record-deploy.sh).
   record:
     name: Record the release
-    needs: [release, publish-web, publish-worker, publish-verify, hand-off-web, hand-off-worker, hand-off-verify]
+    needs: [release, publish-web, publish-worker, publish-verify, hand-off-release]
     # A release that published or tried to, or that chose no image. A publish job whose second gate
     # found the release done already, or main moved on, publishes nothing and records nothing.
     if: >-
@@ -732,7 +647,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_ENVIRONMENT: image-handoff
           SHA: ${{ github.sha }}
-          # Every image the release chose was published and handed off; an image it did not choose
-          # skipped both.
-          STATE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && 'success' || 'failure' }}
+          # An image-bearing release records success only after the complete merged pin set
+          # was confirmed. An empty release can still record success.
+          STATE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.release.outputs.images == '' || (needs.hand-off-release.result == 'success' && needs.hand-off-release.outputs.confirmed == 'true')) && 'success' || 'failure' }}
         run: scripts/record-deploy.sh "$SHA" "$STATE"

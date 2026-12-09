@@ -18,18 +18,22 @@ The deployment repository pins each image by digest.
    on the exact `main` commit. Either way it checks the dispatch installation's
    permission. It names the release once, chooses its images, and builds, tests and
    signs each image in a job of its own, in parallel. Each image has its own queue,
-   `images-publish-<image>`, so a web release does not wait for a verifier build.
-4. Each signed image goes to the deployment repository as soon as its job ends. The
-   receiving workflow checks the signature, tag, and digest before opening a pin pull
-   request. QED waits for every receiving workflow to succeed before it records the
-   release as complete. The release summary links the receiver runs.
-5. CI checks the proposed pins, and the deployment repository applies approved pins.
-   The production check compares the live version with the completed release.
+   `images-publish-<image>`. A web-only release still builds only web.
+4. The hand-off waits for all selected images, then sends one exact release set to the
+   deployment repository. Missing or mismatched images stop the set. The QED receiver
+   checks each signature, tag and digest, checks retained images against the release,
+   then opens one pin pull request. Schema and verifier changes therefore cannot split
+   into separately published deployment revisions. The receiver confirms success only
+   when that exact set is merged. QED records a complete image-bearing release only
+   after that confirmation. The release summary links the receiver run.
+5. CI checks the proposed pins, and the deployment repository publishes the merged
+   pin set through Flux. The production check compares live versions with the completed
+   release. A merged pin set is not evidence of live readiness.
 
-If a receiving run fails after an image was published, use the existing signed tag
-and digest when retrying its handoff. The release summary records the image references.
-Retry only the failed hand-off job with `gh run rerun --job <job-id>`. Successful
-builds remain in the run, and the receiver treats an already-pinned digest as success.
+If a receiving run fails after images were published, retry the complete signed set at
+the same tag. Do not create a partial pin pull request. Retry the failed hand-off job
+with `gh run rerun --job <job-id>`. Successful builds remain in the run. The receiver
+checks exact already-pinned sets idempotently and refuses stale or conflicting releases.
 
 ## Routine web changes
 
