@@ -347,8 +347,13 @@ def validate_attestation(evidence, status, item, pins):
             step(f"kernel:{name}", "kernel", "skipped", "job:gvisor-qed")
         require(claim.get("kernels") == {f"kernel:{name}": "skipped" for name in KERNELS},
                 "ordinary type error kernel summary differs")
-        require("type mismatch" in by_name["build:project"].get("reason", "").lower(),
-                "expected ordinary compiler type mismatch")
+        # The fixed source is independently preflighted as a type error. QED's
+        # trusted summary may be only Lake's final "error: build failed" line.
+        # Require the exact ordinary build rejection, not a diagnostic substring.
+        reason = by_name["build:project"].get("reason", "")
+        require(isinstance(reason, str) and reason.startswith("the project does not build:")
+                and claim.get("reason") == f"build:project: {reason}",
+                "expected ordinary source build rejection")
         require(all(s["verdict"] in ("ok", "skipped", "not_applicable")
                     for s in steps if s["name"] != "build:project"),
                 "ordinary type error has another unexpected result")
@@ -387,7 +392,75 @@ def wave_metrics(records):
             "maximum_observed_job_overlap": peak}
 
 
-def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
+def resume_wave_one(prior, plan, requests, bodies, pins, public_key_hex, head_check):
+    """Read the one supported interrupted-prefix shape; never issue a request here."""
+    require(prior.is_dir() and not prior.is_symlink()
+            and {p.name for p in prior.glob("wave-*")} == {"wave-1"}
+            and not (prior / "complete.json").exists(),
+            "resume requires only the interrupted first wave")
+    hashes = {}
+    def read(relative, cap=MAX_STATUS_RESPONSE):
+        raw = raw_file(prior / relative, cap)
+        hashes[relative] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw)
+    require(read("plan.json", 1 << 20) == plan and read("pins.json") == pins
+            and public_key_hex is not None
+            and read("log-key.json") == {"raw_ed25519_hex": public_key_hex},
+            "resume plan, image or pinned key differs")
+    prefix = "wave-1/"
+    wave = prior / "wave-1"
+    require(wave.is_dir() and not wave.is_symlink() and not (wave / "sealed-summary.json").exists(),
+            "resume is only for the interrupted first-wave evidence collection")
+    group = plan["waves"][0]["batches"][0]
+    name = group["client"]
+    require(read(prefix + "version.json").get("images") == pins,
+            "original wave image pins differ")
+    anchor_record = read(prefix + "head-before.json")
+    anchor = anchor_record["head"]
+    head_check(anchor)
+    stamp(anchor_record["observed_at"])
+    checkpoint = read(prefix + "signed-checkpoint.json", MAX_LOG_PAGE_RESPONSE)
+    require(checkpoint == {"head": anchor, "entries": []},
+            "original initial checkpoint differs")
+    receipt = read(prefix + f"{name}-receipt.json")
+    idem = read(prefix + f"{name}-idempotency.json")
+    require(receipt["http_status"] == 202 and idem["http_status"] == 200
+            and receipt["request_id"] == group["request_id"]
+            and receipt["request_sha256"] == hashlib.sha256(bodies[group["file"]]).hexdigest(),
+            "original fresh or idempotent receipt differs")
+    require(stamp(receipt["sent_at"]) <= stamp(receipt["received_at"]) <= stamp(idem["received_at"]),
+            "original receipt chronology differs")
+    validate_status(receipt["status"], group)
+    validate_status(idem["status"], group, receipt["status"])
+    latest = idem["status"]
+    observed_at = idem["received_at"]
+    polls = sorted(wave.glob(f"{name}-poll-*.json"))
+    require(len(polls) <= WAVE_SECONDS // POLL_SECONDS, "original poll count exceeds bound")
+    for index, path in enumerate(polls, 1):
+        require(path.name == f"{name}-poll-{index:04d}.json", "original poll sequence is incomplete")
+        row = read(prefix + path.name)
+        require(stamp(row["observed_at"]) >= stamp(observed_at), "original poll chronology differs")
+        validate_status(row["status"], group, latest)
+        latest = row["status"]
+        observed_at = row["observed_at"]
+    require(all(row["state"] == "finished" for row in latest["items"]),
+            "original first wave must be entirely terminal")
+    saved = {}
+    expected_names = {f"{name}-{case['key']}-attestation.json" for case in group["cases"] if case["key"] != "duplicate"}
+    require({p.name for p in wave.glob("*-attestation.json")} == expected_names,
+            "resume requires exactly the seven original captured attestations")
+    for status, item in zip(latest["items"], requests[group["file"]]["items"]):
+        if item["key"] == "duplicate":
+            continue
+        evidence = read(prefix + f"{name}-{item['key']}-attestation.json", MAX_ATTESTATION_RESPONSE)
+        validate_attestation(evidence, status, item, pins)
+        saved[item["key"]] = evidence
+    return {"receipt": receipt, "idempotency": idem, "status": latest,
+            "terminal_observed_at": observed_at, "head_before": anchor_record,
+            "attestations": saved, "file_sha256": hashes}
+
+
+def run(root, out, tokens, pins, transport, head_check, public_key_hex=None, resume_from=None):
     plan = exact_plan(root)
     validate_pins(pins)
     require(set(tokens) == set(CLIENTS) and len(set(tokens.values())) == 4,
@@ -395,6 +468,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
     # Regenerate and retain exact bytes before first request. Never reread mutable request files.
     _, requests = prepare.build_plan(UUID(plan["plan_id"]))
     bodies = {name: expected_bytes(batch) for name, batch in requests.items()}
+    resumed = resume_wave_one(resume_from, plan, requests, bodies, pins, public_key_hex, head_check) if resume_from is not None else None
     out.mkdir(mode=0o700)
     save(out / "plan.json", plan)
     save(out / "pins.json", pins)
@@ -402,7 +476,12 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         require(sha256(public_key_hex), "independently pinned raw Ed25519 key required")
         save(out / "log-key.json", {"raw_ed25519_hex": public_key_hex})
     report = {"schema": "qed.registry-load-measurement/v1", "plan_id": plan["plan_id"],
-              "total_items": 24, "waves": []}
+              "total_items": 24, "resumed_terminal_items": 8 if resumed else 0,
+              "newly_requested_items": 16 if resumed else 24, "waves": []}
+    if resumed:
+        save(out / "resume.json", {"previous_measurement": str(resume_from),
+             "original_file_sha256": resumed["file_sha256"], "original_terminal_items": 8,
+             "new_request_items": 16, "original_request_id": resumed["receipt"]["request_id"]})
     def call(method, path, expected, token=None, body=None):
         result = transport.call(method, path, expected, token, body)
         encoded = json.dumps(result, ensure_ascii=False)
@@ -435,8 +514,10 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         require(status["database"] == "ok" and status["queue"]["oldest_queued"] is None
                 and not any(j["state"] in ("queued", "running") and j["count"] > 0
                             for j in status["queue"]["jobs"]), "ordinary capacity is not idle")
-    initial_head = None
-    checkpoints = {}
+    initial_head = resumed["head_before"]["head"] if resumed else None
+    checkpoints = {initial_head["seq"]: initial_head["head"]} if initial_head is not None else {}
+    if resumed:
+        save(out / "resume-anchor.json", resumed["head_before"])
     first_inclusion = {}
     targets = {}
     all_run_ids, all_item_ids, all_batch_ids, all_verification_ids = set(), set(), set(), set()
@@ -471,55 +552,77 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         directory.mkdir()
         healthy(directory)
         before, _, observed_at = observe_head(directory, time.monotonic() + 60)
-        save(directory / "head-before.json", {"observed_at": observed_at, "head": before})
+        resume_this_wave = resumed is not None and wave["clients"] == 1
+        if resume_this_wave:
+            save(directory / "head-before.json", resumed["head_before"])
+            save(directory / "resume-head-readback.json", {"observed_at": observed_at, "head": before})
+        else:
+            save(directory / "head-before.json", {"observed_at": observed_at, "head": before})
         save(directory / "signed-checkpoint.json", {"head": before, "entries": checked_entries})
         deadline = time.monotonic() + WAVE_SECONDS
         known = {}
         first_at = now()
-        # Only the fixed wave is issued concurrently. On any failure, join these
-        # already dispatched calls and never start another wave or new request ID.
-        def submit(group):
+        if resume_this_wave:
+            # Read the exact accepted batch with the replacement owner
+            # credential. No POST (fresh or idempotent) for this wave.
+            group = wave["batches"][0]
             name = group["client"]
-            body = bodies[group["file"]]
-            sent_at = now()
-            start = time.monotonic()
-            result = call("POST", "verification-batches", 202, tokens[name], body)
-            receipt = {"sent_at": sent_at, "received_at": now(), "elapsed_ms": round((time.monotonic() - start) * 1000),
-                       "http_status": 202, "request_id": group["request_id"],
-                       "request_sha256": hashlib.sha256(body).hexdigest(), "status": result}
-            save(directory / f"{name}-receipt.json", receipt)
-            validate_status(result, group)
-            return name, result
-        with ThreadPoolExecutor(max_workers=wave["clients"]) as pool:
-            for name, result in pool.map(submit, wave["batches"]):
-                known[name] = result
-        for status in known.values():
-            require(status["id"] not in all_batch_ids, "unexpected shared batch identity")
+            old = resumed["status"]
+            status = call("GET", f"verification-batches/{old['id']}", 200, tokens[name])
+            validate_status(status, group, old)
+            require(status == old, "resumed terminal batch differs from original evidence")
+            known[name] = status
             all_batch_ids.add(status["id"])
-        for group in wave["batches"]:
-            require(time.monotonic() < deadline, "wave deadline expired before idempotency control")
-            name = group["client"]
-            original = known[name]
-            identical = call("POST", "verification-batches", 200, tokens[name], bodies[group["file"]])
-            save(directory / f"{name}-idempotency.json", {"http_status": 200, "received_at": now(), "status": identical})
-            validate_status(identical, group, original)
-            known[name] = identical
-        observations = 0
-        while not all(i["state"] == "finished" for s in known.values() for i in s["items"]):
-            require(time.monotonic() < deadline and observations < WAVE_SECONDS // POLL_SECONDS,
-                    "wave polling bound expired; no new requests")
-            time.sleep(POLL_SECONDS)
-            observations += 1
-            for group in wave["batches"]:
-                require(time.monotonic() < deadline, "wave deadline expired during poll")
+            save(directory / f"{name}-receipt.json", resumed["receipt"])
+            save(directory / f"{name}-idempotency.json", resumed["idempotency"])
+            save(directory / f"{name}-terminal-readback.json", {"observed_at": now(), "status": status})
+            first_at = resumed["receipt"]["sent_at"]
+            finished_at = resumed["terminal_observed_at"]
+        else:
+            # Only the fixed wave is issued concurrently. On any failure, join these
+            # already dispatched calls and never start another wave or new request ID.
+            def submit(group):
                 name = group["client"]
-                prior = known[name]
-                status = call("GET", f"verification-batches/{prior['id']}", 200, tokens[name])
-                save(directory / f"{name}-poll-{observations:04d}.json", {"observed_at": now(), "status": status})
-                validate_status(status, group, prior)
-                known[name] = status
-        require(time.monotonic() < deadline, "wave deadline expired")
-        finished_at = now()
+                body = bodies[group["file"]]
+                sent_at = now()
+                start = time.monotonic()
+                result = call("POST", "verification-batches", 202, tokens[name], body)
+                receipt = {"sent_at": sent_at, "received_at": now(), "elapsed_ms": round((time.monotonic() - start) * 1000),
+                           "http_status": 202, "request_id": group["request_id"],
+                           "request_sha256": hashlib.sha256(body).hexdigest(), "status": result}
+                save(directory / f"{name}-receipt.json", receipt)
+                validate_status(result, group)
+                return name, result
+            with ThreadPoolExecutor(max_workers=wave["clients"]) as pool:
+                for name, result in pool.map(submit, wave["batches"]):
+                    known[name] = result
+            for status in known.values():
+                require(status["id"] not in all_batch_ids, "unexpected shared batch identity")
+                all_batch_ids.add(status["id"])
+            for group in wave["batches"]:
+                require(time.monotonic() < deadline, "wave deadline expired before idempotency control")
+                name = group["client"]
+                original = known[name]
+                identical = call("POST", "verification-batches", 200, tokens[name], bodies[group["file"]])
+                save(directory / f"{name}-idempotency.json", {"http_status": 200, "received_at": now(), "status": identical})
+                validate_status(identical, group, original)
+                known[name] = identical
+            observations = 0
+            while not all(i["state"] == "finished" for s in known.values() for i in s["items"]):
+                require(time.monotonic() < deadline and observations < WAVE_SECONDS // POLL_SECONDS,
+                        "wave polling bound expired; no new requests")
+                time.sleep(POLL_SECONDS)
+                observations += 1
+                for group in wave["batches"]:
+                    require(time.monotonic() < deadline, "wave deadline expired during poll")
+                    name = group["client"]
+                    prior = known[name]
+                    status = call("GET", f"verification-batches/{prior['id']}", 200, tokens[name])
+                    save(directory / f"{name}-poll-{observations:04d}.json", {"observed_at": now(), "status": status})
+                    validate_status(status, group, prior)
+                    known[name] = status
+            require(time.monotonic() < deadline, "wave deadline expired")
+            finished_at = now()
         evidence_deadline = time.monotonic() + 8 * 30
         records = []
         for group in wave["batches"]:
@@ -535,6 +638,9 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 require(time.monotonic() < evidence_deadline, "evidence collection deadline expired")
                 evidence = call("GET", path, 200, tokens[name])
                 observed_at = now()
+                if resume_this_wave and row["key"] in resumed["attestations"]:
+                    require(evidence == resumed["attestations"][row["key"]],
+                            "resumed attestation differs from original exact evidence")
                 save(directory / f"{name}-{row['key']}-attestation.json", evidence)
                 sha = validate_attestation(evidence, row, item, pins)
                 run_id = evidence["attestation"]["run"]["run_id"]
@@ -543,12 +649,15 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 require(sha not in targets, "unexpected duplicate attestation identity")
                 targets[sha] = {"verification_id": vid, "result": row["verdict"]}
                 records.append({"client": name, "case": case, "item": row, "attestation_sha256": sha,
-                                "attestation_observed_at": observed_at, "attested_run": evidence["attestation"]["run"]})
+                                "attestation_observed_at": observed_at,
+                                "original_capture_previously_saved": bool(resume_this_wave and row["key"] in resumed["attestations"]),
+                                "attested_run": evidence["attestation"]["run"]})
         final_version = public("version")
         save(directory / "version-after.json", final_version)
         require(final_version.get("images") == pins, "live image pins changed during measurement")
         summary = {"clients": wave["clients"], "first_request_at": first_at,
                    "all_terminal_observed_at": finished_at, "all_seals_validated_at": now(),
+                   "resumed_existing_wave": resume_this_wave,
                    "items": records, "metrics": wave_metrics(records)}
         # Do not wait for the hourly signer before the next wave. Its health,
         # starting signed checkpoint and all previous seals are still checked.
@@ -595,9 +704,15 @@ def main():
     parser.add_argument("--openssl", type=Path, required=True, help="Absolute trusted local OpenSSL binary")
     parser.add_argument("--confirm-reviewed-24-private-jobs", action="store_true",
                         help="Confirm reviewed execution, distinct authorized owners and sufficient existing grants")
+    parser.add_argument("--resume-from", type=Path, help="Read-only exact interrupted first-wave measurement")
+    parser.add_argument("--confirm-reviewed-resume-remaining-16", action="store_true",
+                        help="Confirm exact original owner readback and only the remaining 16 planned items")
     args = parser.parse_args()
-    if not args.confirm_reviewed_24_private_jobs:
-        parser.error("explicit reviewed execution confirmation required")
+    if args.resume_from is None:
+        if not args.confirm_reviewed_24_private_jobs or args.confirm_reviewed_resume_remaining_16:
+            parser.error("explicit reviewed execution confirmation required")
+    elif args.confirm_reviewed_24_private_jobs or not args.confirm_reviewed_resume_remaining_16:
+        parser.error("explicit reviewed resume confirmation required, not a new 24-item execution")
     os.umask(0o077)
     try:
         require(args.openssl.is_absolute() and args.openssl.is_file() and sha256(args.log_key_hex),
@@ -605,11 +720,16 @@ def main():
         pins = json.loads(raw_file(args.pins, 4096))
         tokens = read_tokens(args.token_file)
         run(args.plan, args.out, tokens, pins, Transport(),
-            lambda head: verify_head(head, args.log_key_hex, args.openssl), args.log_key_hex)
-    except (MeasurementError, OSError, ValueError, KeyError, TypeError) as error:
+            lambda head: verify_head(head, args.log_key_hex, args.openssl), args.log_key_hex, args.resume_from)
+    except Exception as error:
         # Never reflect server bodies, malformed local input, credentials or filesystem names.
-        parser.exit(1, (str(error) if isinstance(error, MeasurementError) else "measurement input or response failed")
-                    + "; stopped, retain any partial receipts; do not rerun a new ID for a failure\n")
+        reason = str(error) if isinstance(error, MeasurementError) else "measurement input or response failed"
+        next_steps = ("; stopped. Preserve original and new results; reconcile the exact submitted IDs with "
+                      "the operator. Do not restart the earlier wave or make a new plan. Revoke the temporary "
+                      "credentials after stopping the runner.\n"
+                      if args.resume_from is not None else
+                      "; stopped, retain any partial receipts; do not rerun a new ID for a failure\n")
+        parser.exit(1, reason + next_steps)
     print("Completed 24 planned private items with signed inclusion")
 
 

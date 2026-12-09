@@ -156,7 +156,9 @@ Expected passes require the ordinary source subject and exact input bytes, gener
 standalone Lake files, pinned core profile and release, QED-operated v3 sealed record,
 sandboxed build/export and all six counted kernels, trusted analysis and seal. The
 intentional type error must be an ordinary build rejection, with skipped export, analysis
-and all six kernels. The empty Lean commit field is permitted only on that pre-export
+and all six kernels. The exact source was preflighted locally as a type mismatch.
+QED's trusted summary for the rejection may name only Lake's final build failure; the
+runner does not infer an exact compiler diagnostic from that summary. The empty Lean commit field is permitted only on that pre-export
 rejection under the exact pinned image and profile; an accepted run must report the
 pinned Lean commit. The owner-scoped evidence binds the exact verification ID and result. The independent
 log check reconstructs each entry hash, requires the matching private attestation digest
@@ -184,3 +186,46 @@ The fake service checks the 1/2/4 wave progression, exact idempotency, early sto
 and chain binding without sending requests. A delayed-signer fixture requires all three
 waves to complete before the single signing wait. A generated local Ed25519 fixture exercises
 signature and key verification. No production measurement has been run by these tests.
+
+
+## Resume only the observed interrupted first wave
+
+The first actual execution on 9 December 2026 accepted all eight items of wave 1. All
+ended in their expected ordinary verdicts (seven passes, one build rejection), each in
+one attempt. The measurement stopped during evidence collection because the trusted
+build rejection summary was generic rather than the local compiler diagnostic text.
+Seven exact sealed attestations were already saved. No second-wave request was issued.
+The four original temporary credentials were revoked.
+
+A separately reviewed and authorized resume may use replacement credentials for the
+same four already scoped owners. Do not run a new 24-item execution. It accepts only
+this interrupted-prefix shape: the exact original plan/pins/key, a prior directory
+containing only wave 1, an authentic original signed starting anchor, exact 202 and
+200 receipts, a complete bounded terminal poll history, and exactly the seven
+originally captured attestations (the duplicate control's attestation is the missing
+one). The old evidence directory is read-only and remains unchanged.
+
+Use a **new** output directory, the same plan directory and reviewed image/key pins,
+and supply the previous measurement results directory via `--resume-from`, replacing
+the normal execution confirmation with `--confirm-reviewed-resume-remaining-16`.
+This opt-in first reads the same owner-authorized wave-1 batch for exact identity and
+terminal status, then reads all eight exact attempt attestations. The prior seven must
+match their original contents and independently recomputed seals. It never issues
+a wave-1 POST, including an idempotency POST. Only after those checks does it send the
+six original, previously unissued batch identities for waves 2 and 4 (16 new items).
+Any later wave directory in the previous measurement, a different receipt or
+unverifiable old evidence refuses resume before submitting additional work. This
+is not a generic automatic retry or restart mechanism.
+
+The combined report retains the original receipt and terminal times for wave 1.
+Its fresh private evidence readback time is recorded as such, and the earlier seven
+captured records are marked separately. It binds the original files by SHA-256 and
+uses the original signed anchor for the final chain proof of all 24 digests. The script
+does not issue or extend credentials; explicit owner authorization and revocation
+remain the operator's responsibility.
+
+If the resume stops, preserve both output directories and the exact accepted
+receipt identities. Reconcile the server's actual terminal or in-flight work
+before deciding what remains; do not repeat the original wave, submit a new
+plan or automatically resume again. Revoke the temporary credentials after the
+runner has stopped.

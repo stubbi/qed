@@ -23,6 +23,7 @@ class Fake:
     def __init__(self, failure=None):
         self.batches = {}
         self.entries = []
+        self.evidence = {}
         self.calls = []
         self.failure = failure
 
@@ -83,8 +84,15 @@ class Fake:
         batch, request, owner = self.batches[parts[1]]
         assert owner == token
         if len(parts) == 2:
+            if self.failure == "resume-status-changed":
+                return dict(batch, items=[dict(batch["items"][0], reason="changed terminal evidence")] + batch["items"][1:])
             return batch
         record = next(r for r in batch["items"] if r["id"] == parts[3])
+        if record["verification_id"] in self.evidence:
+            saved = self.evidence[record["verification_id"]]
+            if self.failure == "resume-evidence-changed":
+                return dict(saved, attestation_sha256="f" * 64)
+            return saved
         item = next(i for i in request["items"] if i["key"] == record["key"])
         rev = item["input"]["revision"]
         raw = rev["source"]["lean"].encode()
@@ -96,7 +104,7 @@ class Fake:
             steps += [{"name": f"kernel:{name}", "kind": "kernel", "counts": True, "verdict": "ok", "sandbox": "job:gvisor-qed"} for name in measure.KERNELS]
         else:
             steps[0]["verdict"] = "rejected"
-            steps[0]["reason"] = "the project does not build: type mismatch"
+            steps[0]["reason"] = "the project does not build: error: build failed"
             steps += [{"name": "export:project", "kind": "export", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"},
                       {"name": "analyze", "kind": "analyze", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"}]
             steps += [{"name": f"kernel:{name}", "kind": "kernel", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"} for name in measure.KERNELS]
@@ -113,7 +121,9 @@ class Fake:
                "environment": {"id": prepare.ENVIRONMENT, "toolchain": prepare.TOOLCHAIN,
                "lean_githash": prepare.LEAN_COMMIT if record["verdict"] == "pass" else "", "packages": {}, "images": {"verify": PINS["verify"]},
                "kernel_profile": "v4.36-six"},
-               "claim": {"result": record["verdict"], "conditional": False, "kernels": {s["name"]: s["verdict"] for s in steps if s["kind"] == "kernel"}},
+               "claim": {"result": record["verdict"], "conditional": False,
+                         "reason": "" if record["verdict"] == "pass" else "build:project: " + steps[0]["reason"],
+                         "kernels": {s["name"]: s["verdict"] for s in steps if s["kind"] == "kernel"}},
                "run": {"runner": "qed", "operated_by": "qed", "run_id": str(uuid5(UUID(record["verification_id"]), "run")), "started_at": TIME, "finished_at": TIME},
                "evidence": {"exports": ([{"role": "project", "sha256": "a" * 64, "bytes": 1024}]
                                         if record["verdict"] == "pass" else []),
@@ -140,7 +150,9 @@ class Fake:
         if self.failure == "chain":
             entry["prev"] = "f" * 64
         self.entries.append(entry)
-        return {"attestation": att, "attestation_sha256": att["attestation_sha256"], "verification_id": vid}
+        result = {"attestation": att, "attestation_sha256": att["attestation_sha256"], "verification_id": vid}
+        self.evidence[vid] = result
+        return result
 
     @staticmethod
     def assert_status(actual, expected):
@@ -207,6 +219,52 @@ class MeasurementTests(unittest.TestCase):
             self.assertTrue((out / "signed-inclusion.json").is_file())
             self.assertTrue(all(r["signed_inclusion_observed_at"] == report["signed_inclusion_observed_at"]
                                 for w in report["waves"] for r in w["items"]))
+
+    def test_resume_reads_exact_terminal_wave_without_resubmitting_it(self):
+        fake = Fake()
+        tokens = {f"client-{i:02d}": f"fixture-{i}" for i in range(1, 5)}
+        with tempfile.TemporaryDirectory() as temp:
+            root = prepare.write_plan(Path(temp) / "plan", PLAN)
+            prior = Path(temp) / "prior"
+            validator = measure.validate_attestation
+            def old_assertion(evidence, status, item, pins):
+                if item["key"] == "type-error":
+                    raise measure.MeasurementError("old diagnostic string assertion")
+                return validator(evidence, status, item, pins)
+            with patch.object(measure, "validate_attestation", side_effect=old_assertion):
+                with self.assertRaises(measure.MeasurementError):
+                    measure.run(root, prior, tokens, PINS, fake, lambda h: None, "a" * 64)
+            self.assertEqual(len(list((prior / "wave-1").glob("*-attestation.json"))), 7)
+            self.assertEqual(len(fake.batches), 1)
+            for failure in ("resume-status-changed", "resume-evidence-changed"):
+                fake.failure = failure
+                before = len(fake.calls)
+                with self.assertRaises(measure.MeasurementError):
+                    measure.run(root, Path(temp) / failure, tokens, PINS, fake, lambda h: None,
+                                "a" * 64, resume_from=prior)
+                self.assertFalse(any(c[0] == "POST" for c in fake.calls[before:]))
+            fake.failure = None
+            before = len(fake.calls)
+            out = Path(temp) / "continued"
+            report = measure.run(root, out, tokens, PINS, fake, lambda h: None, "a" * 64, resume_from=prior)
+            new_posts = [c for c in fake.calls[before:] if c[0] == "POST"]
+            self.assertEqual(sum(c[2] == 202 for c in new_posts), 6)
+            self.assertEqual(sum(c[2] == 200 for c in new_posts), 6)
+            self.assertEqual(len(fake.batches), 7)
+            self.assertEqual(len(fake.entries), 24)
+            self.assertEqual(report["resumed_terminal_items"], 8)
+            self.assertEqual(report["newly_requested_items"], 16)
+            self.assertEqual(len(list((prior / "wave-1").glob("*-attestation.json"))), 7)
+            self.assertFalse((prior / "complete.json").exists())
+            self.assertTrue((out / "complete.json").is_file())
+
+            # A started second wave, even without a receipt, is ambiguous.
+            (prior / "wave-2").mkdir()
+            before = len(fake.calls)
+            with self.assertRaises(measure.MeasurementError):
+                measure.run(root, Path(temp) / "refused", tokens, PINS, fake,
+                            lambda h: None, "a" * 64, resume_from=prior)
+            self.assertEqual(len(fake.calls), before)
 
     def test_poll_timeout_does_not_create_new_request_ids(self):
         with patch.object(measure, "WAVE_SECONDS", 0):
