@@ -578,6 +578,10 @@ jobs:
               missing=$((missing + 1))
               continue
             fi
+            # Accept one literal role and digest before parsing; JSON duplicate keys
+            # are ambiguous and jq would otherwise discard the first one.
+            pattern='^[[:space:]]*\{[[:space:]]*"'$name'"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"[[:space:]]*\}[[:space:]]*$'
+            [[ "$digests" =~ $pattern ]]
             jq -e --arg name "$name" 'type == "object" and keys == [$name] and (.[$name] | type == "string" and test("^sha256:[0-9a-f]{64}$"))' <<<"$digests" >/dev/null
             group="$(jq -ce --argjson next "$digests" '. + $next' <<<"$group")"
           done

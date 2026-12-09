@@ -395,6 +395,7 @@ sleep() { exit 73; }
             ("web verify", {"web":valid,"verify":verify}, None),
             ("web web", {"web":valid}, None),
             ("web", {"web":"[]"}, None),
+            ("web", {"web":'{"web":"sha256:' + "a"*64 + '","web":"sha256:' + "b"*64 + '"}'}, None),
         ]
         for plan, payloads, results in cases:
             with self.subTest(plan=plan, payloads=list(payloads), results=results):

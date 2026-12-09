@@ -248,6 +248,8 @@ MUTATIONS = [
      'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
     ("the choice of images compares with a failed release", RELEASE,
      '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
+    ("the hand-off normalizes ambiguous duplicate digest keys", IMAGES,
+     '            [[ "$digests" =~ $pattern ]]\n', "", "test_pipeline"),
     ("the hand-off sends an incomplete release", IMAGES,
      "          if (( missing != 0 )); then\n", "          if false; then\n", "test_pipeline"),
     # Production secrets
