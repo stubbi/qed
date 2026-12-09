@@ -16,6 +16,7 @@ mod lake_override;
 mod lake_source;
 mod manifest;
 mod module;
+mod public_policy;
 mod source_tree;
 mod toolchain;
 
@@ -42,6 +43,7 @@ pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,
 };
 
+pub use public_policy::{RegistryPolicy, RegistrySourceRule};
 pub use source_tree::{SOURCE_TREE_SCHEMA, SourceTree, SourceTreeBudget, SourceTreeEntry};
 
 pub use toolchain::ToolchainManifest;

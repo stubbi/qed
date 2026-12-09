@@ -41,6 +41,35 @@ pub trait AllocationPort: Send + Sync {
     ) -> ArtifactResult<ExactRead<AllocationVersion>>;
 }
 
+/// Read the exact version returned by the current trusted entitlement adapter.
+/// This does not authorize a lookup: never construct a version from a request URL.
+pub async fn read_verified_bytes(
+    port: &dyn AllocationPort,
+    version: &AllocationVersion,
+    limit: u64,
+    timeout: std::time::Duration,
+) -> ArtifactResult<Vec<u8>> {
+    use super::ArtifactError;
+    if version.store_id() != port.store_id() {
+        return Err(ArtifactError::VersionMismatch);
+    }
+    if version.key().artifact().bytes() > limit {
+        return Err(ArtifactError::TransportLimit);
+    }
+    if timeout.is_zero() || timeout > std::time::Duration::from_secs(3600) {
+        return Err(ArtifactError::InvalidIdentity("allocation read timeout"));
+    }
+    tokio::time::timeout(timeout, async {
+        let read = port.read_exact(version).await?;
+        if &read.version != version {
+            return Err(ArtifactError::VersionMismatch);
+        }
+        super::stream::collect_verified(read.chunks, version.key().artifact(), limit).await
+    })
+    .await
+    .map_err(|_| ArtifactError::Timeout("read exact allocation bytes"))?
+}
+
 /// A trusted scoped record adapter. Entitlement is established before calls; no arbitrary
 /// visibility or writer credential is authorized here. The transaction and fence semantics
 /// are required contracts to qualify against the eventual database.

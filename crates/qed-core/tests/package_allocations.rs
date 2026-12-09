@@ -4,7 +4,50 @@ use qed_core::package::Scope;
 use qed_core::package::artifacts::allocated::{
     AllocationKey, AllocationPort, AllocationRecords, AllocationReservation, AllocationVersion,
     Allocations, SelectionKey, UploadReceipt, VerifiedCandidate, WritePermit, WriterFence,
+    read_verified_bytes,
 };
+
+#[tokio::test]
+async fn exact_read_delivery_never_returns_unverified_bytes() {
+    let fake = Fake::default();
+    let coordinator = fake.coordinator();
+    let raw = b"public package artifact";
+    let expected = digest(raw);
+    let receipt = coordinator
+        .begin_upload(Scope::Public, writer(1), expected.clone(), input(raw))
+        .await
+        .unwrap();
+    let selected = coordinator.verify_and_select(&receipt).await.unwrap();
+    let version = selected.version();
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        read_verified_bytes(&fake, version, 1024, timeout)
+            .await
+            .unwrap(),
+        raw
+    );
+    assert_eq!(
+        read_verified_bytes(&fake, version, 1, timeout)
+            .await
+            .unwrap_err(),
+        ArtifactError::TransportLimit
+    );
+    fake.inner.lock().unwrap().corrupt_read = true;
+    assert_eq!(
+        read_verified_bytes(&fake, version, 1024, timeout)
+            .await
+            .unwrap_err(),
+        ArtifactError::DigestMismatch
+    );
+    fake.inner.lock().unwrap().corrupt_read = false;
+    fake.inner.lock().unwrap().wrong_read_version = true;
+    assert_eq!(
+        read_verified_bytes(&fake, version, 1024, timeout)
+            .await
+            .unwrap_err(),
+        ArtifactError::VersionMismatch
+    );
+}
 use qed_core::package::artifacts::{
     ArtifactDigest, ArtifactError, ArtifactResult, ArtifactStream, ExactRead, StoreId, Version,
 };

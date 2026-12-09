@@ -65,6 +65,27 @@ pub(super) async fn verify(
     verification.finish()
 }
 
+/// Bounded complete read for small immutable artifacts before HTTP delivery or
+/// canonical descriptor decoding. Never return a partial or unverified prefix.
+pub(super) async fn collect_verified(
+    mut source: ArtifactStream,
+    expected: &ArtifactDigest,
+    limit: u64,
+) -> ArtifactResult<Vec<u8>> {
+    if expected.bytes() > limit {
+        return Err(ArtifactError::TransportLimit);
+    }
+    let mut out = Vec::with_capacity(expected.bytes() as usize);
+    let mut verification = Verification::new(expected.clone());
+    while let Some(chunk) = source.next().await {
+        let chunk = chunk?;
+        verification.push(&chunk)?;
+        out.extend_from_slice(&chunk);
+    }
+    verification.finish()?;
+    Ok(out)
+}
+
 struct Input {
     source: ArtifactStream,
     verification: Verification,
@@ -131,6 +152,35 @@ mod tests {
         assert_eq!(checked.next().await, Some(Err(ArtifactError::ChunkBounds)));
         assert!(checked.next().await.is_none());
         assert!(!complete.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn delivery_returns_only_complete_verified_bounded_bytes() {
+        let expected = digest(b"abc");
+        assert_eq!(
+            collect_verified(input(vec![b"a".to_vec(), b"bc".to_vec()]), &expected, 3)
+                .await
+                .unwrap(),
+            b"abc"
+        );
+        assert_eq!(
+            collect_verified(input(vec![b"abc".to_vec()]), &expected, 2)
+                .await
+                .unwrap_err(),
+            ArtifactError::TransportLimit
+        );
+        assert_eq!(
+            collect_verified(input(vec![b"ab".to_vec()]), &expected, 3)
+                .await
+                .unwrap_err(),
+            ArtifactError::LengthMismatch
+        );
+        assert_eq!(
+            collect_verified(input(vec![b"xyz".to_vec()]), &expected, 3)
+                .await
+                .unwrap_err(),
+            ArtifactError::DigestMismatch
+        );
     }
 
     #[tokio::test]
