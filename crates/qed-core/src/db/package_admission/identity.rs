@@ -706,6 +706,7 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
         transport_sha256: c.transport_sha256.clone(),
         verification_id: c.verification_id,
         run_id: c.run_id,
+        finished_at: evidence.attestation().run.finished_at.clone(),
         attestation_sha256: c.attestation_sha256.clone(),
         coverage_sha256: c.coverage_sha256.clone(),
         log_entry_seq: target.seq,

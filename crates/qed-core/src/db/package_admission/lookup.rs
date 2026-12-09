@@ -37,12 +37,13 @@ pub struct PublicArchiveSelection {
 }
 
 #[derive(FromRow)]
-struct DiscoveryRow {
+pub(super) struct DiscoveryRow {
     build_key: String,
     manifest_sha256: String,
     transport_sha256: String,
     verification_id: Uuid,
     run_id: Uuid,
+    finished_at: String,
     attestation_sha256: String,
     coverage_sha256: String,
     log_entry_seq: i64,
@@ -52,7 +53,7 @@ struct DiscoveryRow {
     signing_key_sha256: String,
 }
 impl DiscoveryRow {
-    fn admission(self) -> anyhow::Result<PublicPackageAdmission> {
+    pub(super) fn admission(self) -> anyhow::Result<PublicPackageAdmission> {
         ensure!(
             self.log_entry_seq > 0 && self.signed_head_seq >= self.log_entry_seq,
             "public package signed coordinates differ"
@@ -63,6 +64,7 @@ impl DiscoveryRow {
             transport_sha256: self.transport_sha256,
             verification_id: self.verification_id,
             run_id: self.run_id,
+            finished_at: self.finished_at,
             attestation_sha256: self.attestation_sha256,
             coverage_sha256: self.coverage_sha256,
             log_entry_seq: self.log_entry_seq as u64,
@@ -74,6 +76,57 @@ impl DiscoveryRow {
     }
 }
 
+pub(super) fn source_project_key(
+    repository_key: &str,
+    commit: &str,
+    subdirectory: &str,
+    toolchain_manifest_sha256: &str,
+    limit: i64,
+) -> anyhow::Result<String> {
+    ensure!(
+        (1..=MAX_DISCOVERY).contains(&limit)
+            && repository_key.len() <= 512
+            && subdirectory.len() <= crate::project::MAX_PROJECT_PATH
+            && commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && is_sha256(toolchain_manifest_sha256),
+        "invalid exact public package discovery identity or bound"
+    );
+    let url = format!("https://{repository_key}");
+    ensure!(
+        RepoId::parse(&url).is_ok_and(|r| r.key() == repository_key),
+        "expected a canonical HTTPS repository key"
+    );
+    let claim =
+        ProjectClaim::repository_at(&url, (!subdirectory.is_empty()).then_some(subdirectory))?;
+    Ok(claim
+        .key()
+        .context("canonical project key missing")?
+        .to_owned())
+}
+pub(super) fn discovery(
+    mut rows: Vec<DiscoveryRow>,
+    limit: i64,
+) -> anyhow::Result<PublicPackageDiscovery> {
+    rows.sort_by(|a, b| {
+        (&a.manifest_sha256, &a.transport_sha256, a.verification_id).cmp(&(
+            &b.manifest_sha256,
+            &b.transport_sha256,
+            b.verification_id,
+        ))
+    });
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    Ok(PublicPackageDiscovery {
+        admissions: rows
+            .into_iter()
+            .map(DiscoveryRow::admission)
+            .collect::<anyhow::Result<_>>()?,
+        has_more,
+    })
+}
 impl PublicPackageIndex {
     /// Find bounded ordered signed admissions by the complete source identity. The repository
     /// is the canonical HTTPS key without a scheme, the commit is an exact lower-case Git
@@ -88,35 +141,15 @@ impl PublicPackageIndex {
         toolchain_manifest_sha256: &str,
         limit: i64,
     ) -> anyhow::Result<PublicPackageDiscovery> {
-        ensure!(
-            (1..=MAX_DISCOVERY).contains(&limit)
-                && repository_key.len() <= 512
-                && subdirectory.len() <= crate::project::MAX_PROJECT_PATH
-                && commit.len() == 40
-                && commit
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && is_sha256(toolchain_manifest_sha256),
-            "invalid exact public package discovery identity or bound"
-        );
-        let url = format!("https://{repository_key}");
-        ensure!(
-            RepoId::parse(&url).is_ok_and(|r| r.key() == repository_key),
-            "expected a canonical HTTPS repository key"
-        );
-        let claim =
-            ProjectClaim::repository_at(&url, (!subdirectory.is_empty()).then_some(subdirectory))?;
-        let project_key = claim.key().context("canonical project key missing")?;
-        let mut rows:Vec<DiscoveryRow>=sqlx::query_as("select p.build_key,a.manifest_sha256,a.transport_sha256,a.verification_id,a.run_id,a.attestation_sha256,a.coverage_sha256,a.log_entry_seq,a.log_entry_sha256,a.signed_head_seq,a.signed_head_sha256,a.signing_key_sha256 from registry_package_versions p join registry_package_current_admissions a using(scope_id,manifest_sha256) join registry_artifact_selections s on s.scope_id=p.scope_id and s.sha256=p.manifest_sha256 and s.bytes=p.manifest_bytes where p.scope_id=$1 and p.project_key=$2 and p.commit=$3 and p.toolchain_manifest_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and s.store_id=$7 order by a.manifest_sha256,a.transport_sha256,a.verification_id limit $8").bind(Uuid::nil()).bind(project_key).bind(commit).bind(toolchain_manifest_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(limit+1).fetch_all(&self.pool).await?;
-        let has_more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        Ok(PublicPackageDiscovery {
-            admissions: rows
-                .into_iter()
-                .map(DiscoveryRow::admission)
-                .collect::<anyhow::Result<_>>()?,
-            has_more,
-        })
+        let project_key = source_project_key(
+            repository_key,
+            commit,
+            subdirectory,
+            toolchain_manifest_sha256,
+            limit,
+        )?;
+        let rows:Vec<DiscoveryRow>=sqlx::query_as("select p.build_key,a.manifest_sha256,a.transport_sha256,a.verification_id,a.run_id,v.attestation->'run'->>'finished_at' as finished_at,a.attestation_sha256,a.coverage_sha256,a.log_entry_seq,a.log_entry_sha256,a.signed_head_seq,a.signed_head_sha256,a.signing_key_sha256 from registry_package_versions p join registry_package_current_admissions a using(scope_id,manifest_sha256) join verifications v on v.id=a.verification_id join registry_artifact_selections s on s.scope_id=p.scope_id and s.sha256=p.manifest_sha256 and s.bytes=p.manifest_bytes where p.scope_id=$1 and p.project_key=$2 and p.commit=$3 and p.toolchain_manifest_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and s.store_id=$7 order by a.manifest_sha256,a.transport_sha256,a.verification_id limit $8").bind(Uuid::nil()).bind(project_key).bind(commit).bind(toolchain_manifest_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(limit+1).fetch_all(&self.pool).await?;
+        discovery(rows, limit)
     }
 
     /// Resolve a stock Lake archive key within one exact package and transport. The unique

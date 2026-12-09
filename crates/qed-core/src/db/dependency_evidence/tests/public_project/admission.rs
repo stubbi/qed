@@ -966,3 +966,202 @@ async fn discover_exact_source_and_archive_requires_current_signed_admission() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn public_reader_role_requires_current_database_and_process_policy() -> anyhow::Result<()> {
+    use crate::db::package_admission::{PublicPackageReader, reconcile_public_package_policy};
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::new(&admin).await?;
+    f.select_all(&admin, None).await?;
+    let (_, key) = signer(1);
+    let evidence = read_project(&admin, &f.proof, &key).await?.unwrap();
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let web = crate::db::roles::as_role(&admin, "qed_web_access").await;
+    let signer_pool = crate::db::roles::as_role(&admin, "qed_signer_access").await;
+    let writer = PublicPackageIndex::new(worker.clone(), f.store.clone(), f.policy())?;
+    let admission = writer.admit(f.input(&evidence)).await?;
+    let policy = crate::package::RegistryPolicy {
+        store_sha256: f.store.digest().into(),
+        policy_sha256: f.entitlement().policy_sha256.into(),
+        review_digests: vec![f.entitlement().review_evidence_sha256.into()],
+        log_key: key,
+        sources: vec![],
+    };
+    let reader = PublicPackageReader::new(web.clone(), &policy)?;
+    let manifest = &admission.manifest_sha256;
+    let transport = &admission.transport_sha256;
+    let build = &f.version.build;
+    async fn find(
+        reader: &PublicPackageReader,
+        build: &BuildInputs,
+    ) -> anyhow::Result<crate::db::package_admission::PublicPackageDiscovery> {
+        reader
+            .discover_source(
+                &build.repository,
+                &build.commit,
+                "",
+                &build.toolchain_manifest_sha256,
+                10,
+            )
+            .await
+    }
+    assert!(
+        reader
+            .resolve(manifest, transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    assert!(find(&reader, build).await?.admissions.is_empty());
+    assert!(
+        reconcile_public_package_policy(&web, Some(&policy))
+            .await
+            .is_err()
+    );
+    reconcile_public_package_policy(&worker, Some(&policy)).await?;
+    assert_eq!(
+        find(&reader, build).await?.admissions.as_slice(),
+        std::slice::from_ref(&admission)
+    );
+    assert!(
+        reader
+            .contains_exact(&admission.build_key, manifest, transport)
+            .await?
+    );
+    assert_eq!(
+        reader
+            .resolve(manifest, transport, PublicArtifact::Mapping)
+            .await?
+            .unwrap()
+            .key()
+            .artifact()
+            .sha256(),
+        hash(&f.raw_map)
+    );
+    assert_eq!(
+        reader
+            .find_archive(manifest, transport, "f3895c3972c02ecd")
+            .await?
+            .unwrap()
+            .artifact
+            .key()
+            .artifact()
+            .sha256(),
+        hash(b"archive")
+    );
+    assert!(
+        reader
+            .resolve(
+                manifest,
+                transport,
+                PublicArtifact::Coverage {
+                    verification_id: admission.verification_id,
+                    attestation_sha256: &admission.attestation_sha256
+                }
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        sqlx::query("select * from registry_package_pending_objects")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("select * from registry_package_versions")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("select * from registry_artifact_selections")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("select * from registry_package_active_policy")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+    let wrong_store = crate::package::RegistryPolicy {
+        store_sha256: "8".repeat(64),
+        ..policy.clone()
+    };
+    let wrong_store_reader = PublicPackageReader::new(web.clone(), &wrong_store)?;
+    assert!(
+        find(&wrong_store_reader, build)
+            .await?
+            .admissions
+            .is_empty()
+    );
+    assert!(
+        wrong_store_reader
+            .resolve(manifest, transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    let (_, different_key) = signer(2);
+    let wrong_key = crate::package::RegistryPolicy {
+        log_key: different_key,
+        ..policy.clone()
+    };
+    let wrong_key_reader = PublicPackageReader::new(web.clone(), &wrong_key)?;
+    assert!(find(&wrong_key_reader, build).await?.admissions.is_empty());
+    assert!(
+        wrong_key_reader
+            .find_archive(manifest, transport, "f3895c3972c02ecd")
+            .await?
+            .is_none()
+    );
+    let signer_reader = PublicPackageReader::new(signer_pool, &policy)?;
+    assert!(find(&signer_reader, build).await.is_err());
+    let removed = crate::package::RegistryPolicy {
+        review_digests: vec![],
+        ..policy.clone()
+    };
+    let stale_process = PublicPackageReader::new(web.clone(), &removed)?;
+    assert!(find(&stale_process, build).await?.admissions.is_empty());
+    reconcile_public_package_policy(&worker, Some(&removed)).await?;
+    assert!(find(&reader, build).await?.admissions.is_empty());
+    assert!(
+        reader
+            .resolve(manifest, transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    assert!(
+        reader
+            .find_archive(manifest, transport, "f3895c3972c02ecd")
+            .await?
+            .is_none()
+    );
+    reconcile_public_package_policy(&worker, Some(&policy)).await?;
+    assert!(
+        reader
+            .contains_exact(&admission.build_key, manifest, transport)
+            .await?
+    );
+    reconcile_public_package_policy(&worker, None).await?;
+    assert!(
+        !reader
+            .contains_exact(&admission.build_key, manifest, transport)
+            .await?
+    );
+    reconcile_public_package_policy(&worker, Some(&policy)).await?;
+    sqlx::query("update projects set visibility='private' where id=$1")
+        .bind(f.proof.project)
+        .execute(&admin)
+        .await?;
+    assert!(find(&reader, build).await?.admissions.is_empty());
+    assert!(
+        reader
+            .resolve(manifest, transport, PublicArtifact::Manifest)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}

@@ -313,6 +313,7 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let artifact_writer = table == "registry_artifact_writers";
         let library_request = table == "registry_library_requests";
         let package_index = table.starts_with("registry_package_");
+        let package_policy = table == "registry_package_active_policy";
         let ordinary =
             writable && !evidence && !migrations && !artifact && !library_request && !package_index;
         for role in [WEB, WORKER, SIGNER] {
@@ -342,7 +343,7 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                             || (package_index && writable)
                             || WORKER_APPENDS.contains(&table.as_str())
                     }
-                    (WORKER, "update") => ordinary || artifact_writer,
+                    (WORKER, "update") => ordinary || artifact_writer || package_policy,
                     (WORKER, "delete") => ordinary,
                     (WEB, "insert" | "update" | "delete") => web_writes(table, privilege),
                     // Only the summary views it refreshes: MAINTAIN on a table allows LOCK TABLE.

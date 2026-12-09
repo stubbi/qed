@@ -24,12 +24,14 @@ use uuid::Uuid;
 mod identity;
 mod lookup;
 mod pending;
+mod reader;
 use identity::{AdmissionRow, ArchiveLink, CoverageLink, Link, TransportRow, VersionRow, validate};
 pub use lookup::{PublicArchiveSelection, PublicPackageDiscovery};
 pub use pending::{
     PendingCapture, PendingCaptureKey, PendingCaptureState, PendingObject, PendingObjectSelection,
     PendingPackageIndex,
 };
+pub use reader::{PublicPackageReader, reconcile_public_package_policy};
 
 /// Deliberately narrow, explicitly reviewed redistribution policies. A licence name alone is
 /// not evidence of rights. The trusted coordinator establishes the current source policy for
@@ -146,6 +148,8 @@ pub struct PublicPackageAdmission {
     pub transport_sha256: String,
     pub verification_id: Uuid,
     pub run_id: Uuid,
+    /// Exact sealed run completion time. The admitted verification had result Pass.
+    pub finished_at: String,
     pub attestation_sha256: String,
     pub coverage_sha256: String,
     pub log_entry_seq: u64,
@@ -350,63 +354,8 @@ impl PublicPackageIndex {
         if !is_sha256(manifest) || !is_sha256(transport) {
             return Ok(None);
         }
-        let empty = String::new;
-        let (kind, arg1, arg2, arg3, arg4) = match artifact {
-            PublicArtifact::Manifest => ("manifest", empty(), empty(), empty(), empty()),
-            PublicArtifact::SourceTree => ("source", empty(), empty(), empty(), empty()),
-            PublicArtifact::ToolchainManifest => ("toolchain", empty(), empty(), empty(), empty()),
-            PublicArtifact::BuildProfile => ("profile", empty(), empty(), empty(), empty()),
-            PublicArtifact::File(path) if path.len() <= 4096 => {
-                ("file", path.into(), empty(), empty(), empty())
-            }
-            PublicArtifact::ModuleView(module) if module.len() <= 512 => {
-                ("view", module.into(), empty(), empty(), empty())
-            }
-            PublicArtifact::Transport => ("transport", empty(), empty(), empty(), empty()),
-            PublicArtifact::Mapping => ("mapping", empty(), empty(), empty(), empty()),
-            PublicArtifact::Archive {
-                input_hash,
-                lake_hash,
-            } if hex64(input_hash) && hex64(lake_hash) => (
-                "archive",
-                input_hash.into(),
-                lake_hash.into(),
-                empty(),
-                empty(),
-            ),
-            PublicArtifact::Coverage {
-                verification_id,
-                attestation_sha256,
-            } if is_sha256(attestation_sha256) => (
-                "coverage",
-                verification_id.to_string(),
-                attestation_sha256.into(),
-                empty(),
-                empty(),
-            ),
-            PublicArtifact::SyntheticRoot {
-                verification_id,
-                attestation_sha256,
-            } if is_sha256(attestation_sha256) => (
-                "root",
-                verification_id.to_string(),
-                attestation_sha256.into(),
-                empty(),
-                empty(),
-            ),
-            PublicArtifact::CoverageView {
-                verification_id,
-                attestation_sha256,
-                observer,
-                target,
-            } if is_sha256(attestation_sha256) && target.len() <= 512 => (
-                "coverage-view",
-                verification_id.to_string(),
-                attestation_sha256.into(),
-                observer.as_str().into(),
-                target.into(),
-            ),
-            _ => return Ok(None),
+        let Some((kind, arg1, arg2, arg3, arg4)) = artifact_args(artifact) else {
+            return Ok(None);
         };
         let row: Option<(Uuid, String, String, i64, String)> = sqlx::query_as(RESOLVE_SQL)
             .bind(Uuid::nil())
@@ -440,6 +389,68 @@ impl PublicPackageIndex {
         )
         .transpose()
     }
+}
+fn artifact_args(
+    artifact: PublicArtifact<'_>,
+) -> Option<(&'static str, String, String, String, String)> {
+    let empty = String::new;
+    Some(match artifact {
+        PublicArtifact::Manifest => ("manifest", empty(), empty(), empty(), empty()),
+        PublicArtifact::SourceTree => ("source", empty(), empty(), empty(), empty()),
+        PublicArtifact::ToolchainManifest => ("toolchain", empty(), empty(), empty(), empty()),
+        PublicArtifact::BuildProfile => ("profile", empty(), empty(), empty(), empty()),
+        PublicArtifact::File(path) if path.len() <= 4096 => {
+            ("file", path.into(), empty(), empty(), empty())
+        }
+        PublicArtifact::ModuleView(module) if module.len() <= 512 => {
+            ("view", module.into(), empty(), empty(), empty())
+        }
+        PublicArtifact::Transport => ("transport", empty(), empty(), empty(), empty()),
+        PublicArtifact::Mapping => ("mapping", empty(), empty(), empty(), empty()),
+        PublicArtifact::Archive {
+            input_hash,
+            lake_hash,
+        } if hex64(input_hash) && hex64(lake_hash) => (
+            "archive",
+            input_hash.into(),
+            lake_hash.into(),
+            empty(),
+            empty(),
+        ),
+        PublicArtifact::Coverage {
+            verification_id,
+            attestation_sha256,
+        } if is_sha256(attestation_sha256) => (
+            "coverage",
+            verification_id.to_string(),
+            attestation_sha256.into(),
+            empty(),
+            empty(),
+        ),
+        PublicArtifact::SyntheticRoot {
+            verification_id,
+            attestation_sha256,
+        } if is_sha256(attestation_sha256) => (
+            "root",
+            verification_id.to_string(),
+            attestation_sha256.into(),
+            empty(),
+            empty(),
+        ),
+        PublicArtifact::CoverageView {
+            verification_id,
+            attestation_sha256,
+            observer,
+            target,
+        } if is_sha256(attestation_sha256) && target.len() <= 512 => (
+            "coverage-view",
+            verification_id.to_string(),
+            attestation_sha256.into(),
+            observer.as_str().into(),
+            target.into(),
+        ),
+        _ => return None,
+    })
 }
 fn hex64(s: &str) -> bool {
     s.len() == 16

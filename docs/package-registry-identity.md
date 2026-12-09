@@ -553,3 +553,24 @@ and a stock Lake archive hash. The unique transport-local mapping supplies the
 input hash, then the exact artifact lookup rechecks admission and policy. The
 internal allocation version is not a download URL. Its bytes still require the
 independent SHA-256 and length check. There is no global 64-bit lookup.
+
+## Public delivery read boundary
+
+Migration 0410 retains the current independently reviewed source policy,
+configured immutable store and trusted log key in one worker-reconciled row.
+An absent or disabled row permits no public delivery. The web process must
+also supply its own matching configured policy, review digests, store and log
+key. The two policies are intersected for each lookup. Adding a reviewed source
+preserves the existing rules; removing its digest refuses further delivery.
+
+The web role cannot read the artifact ledger, pending captures, admissions or
+raw logical links, and cannot write the current policy. It can call only fixed
+read-only public selectors, which enforce current signed public eligibility and
+the exact requested logical artifact. The log signer has no access to these
+selectors. The selectors are confined to the migration schema and public scope.
+The authorized worker reconciles this policy from the current trusted deployment
+configuration. Coordinate policy changes through that reconciler; do not run
+conflicting policy configurations concurrently. A disabled configuration must
+reconcile to a disabled row. The independent web pins remain necessary during
+an update. The internal selected allocation version still needs exact-byte
+verification before it is sent to a client.
