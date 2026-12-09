@@ -101,7 +101,8 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
 # produce. The worker reads them, with the toolchains, from this image's /opt
-# (docs/decisions/0008-environment-images.md).
+# (docs/decisions/0008-environment-images.md). Measure the pinned installed import parts once
+# during the image build rather than hashing the entire toolchain for every proof.
 FROM lean AS environments
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
@@ -109,7 +110,10 @@ COPY deploy/verify/environments /opt/qed/environments
 RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
-    done
+    done; \
+    qed-verify toolchain-manifest --root /opt/lean/v4.33.1 \
+      --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
+      --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
 
 FROM debian
 # git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.

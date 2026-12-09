@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::db::registry::CandidateInput;
-use qed_core::db::{jobs, record, registry, runs};
-use qed_core::run::{StepKind, StepRecord};
+use qed_core::db::{jobs, package_capture_retry, record, registry, runs};
+use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
 use qed_verify::reuse;
 use qed_verify::spec::Spec;
@@ -172,6 +172,10 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         ),
     };
     let Some((env, reference, reference_sha256)) = chosen else {
+        if job.payload.get("registry_capture_retry").is_some() {
+            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            return Ok(());
+        }
         let have: Vec<&str> = app
             .environments
             .by_id
@@ -193,6 +197,14 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
+    if let Some(retry) = job.payload.get("registry_capture_retry") {
+        let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
+        if !allowed {
+            tracing::info!(job=%job.id, "registry recapture no longer authorized");
+            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            return Ok(());
+        }
+    }
     registry::upsert_environment(
         &app.pool,
         &registry::EnvironmentRow {
@@ -412,18 +424,47 @@ async fn run_created(
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
+    let registry_source = match (app.registry_packages.as_ref(), spec) {
+        (Some(runtime), Spec::Project(project)) => {
+            match runtime.select(&app.pool, input, project, env).await {
+                Ok(Some(rule)) => Some((runtime, rule)),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(run=%run_id, %error, "registry source selection unavailable; using ordinary verification");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let out = match spec {
         Spec::Pair(p) => {
             if let Some(admitted) = &admitted_trial {
-                pipeline::run_pair_verified_dependencies(&ctx, p, &admitted.policy()).await
+                Box::pin(pipeline::run_pair_verified_dependencies(
+                    &ctx,
+                    p,
+                    &admitted.policy(),
+                ))
+                .await
             } else if base_capture.is_some() {
-                pipeline::run_pair_capture_dependency_base(&ctx, p).await
+                Box::pin(pipeline::run_pair_capture_dependency_base(&ctx, p)).await
             } else {
-                pipeline::run_pair(&ctx, p).await
+                Box::pin(pipeline::run_pair(&ctx, p)).await
             }
         }
-        Spec::Project(p) => pipeline::run_project(&ctx, p).await,
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+        Spec::Project(p) => match registry_source {
+            Some((runtime, _)) => {
+                Box::pin(pipeline::run_registry_project(
+                    &ctx,
+                    p,
+                    runtime.profile(),
+                    runtime,
+                ))
+                .await
+            }
+            None => Box::pin(pipeline::run_project(&ctx, p)).await,
+        },
+        Spec::Source(s) => Box::pin(pipeline::run_source(&ctx, s)).await,
     };
     hb.abort();
     app.executor.finish(&work).await;
@@ -472,7 +513,41 @@ async fn run_created(
         record_intent,
     )
     .await?;
-    let finished = if att.claim.result == qed_core::run::RunResult::Fault {
+    // A durable marker commits with the ordinary proof. A savepoint isolates
+    // any capture bookkeeping error from the proof verdict itself.
+    let marker = match registry_source {
+        Some((runtime, rule)) if att.claim.result == RunResult::Pass && !att.claim.conditional => {
+            let materializing = out.registry_package.is_some();
+            let expected = if materializing {
+                StepVerdict::Ok
+            } else {
+                StepVerdict::Fault
+            };
+            if att
+                .steps
+                .iter()
+                .any(|s| s.name == "capture:registry-package" && !s.counts && s.verdict == expected)
+            {
+                crate::registry_retry::record_marker(
+                    &mut tx,
+                    runtime,
+                    package_capture_retry::CaptureAttempt {
+                        input,
+                        verification_id: recorded.verification_id,
+                        job_id: job.id,
+                        environment: &env.id,
+                        rule,
+                        materializing,
+                    },
+                )
+                .await
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let finished = if att.claim.result == RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {
         jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
@@ -489,6 +564,34 @@ async fn run_created(
     crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
+    // The immutable registry capture is a separate post-verdict operation. No
+    // storage or admission error changes a project's ordinary recorded result.
+    if let (Some((runtime, rule)), Some(capture)) = (registry_source, &out.registry_package) {
+        let stored = runtime
+            .store_verified_capture(
+                &app.pool,
+                input,
+                recorded.verification_id,
+                run_id,
+                att,
+                rule,
+                capture,
+                &work,
+            )
+            .await;
+        if let Err(error) = &stored {
+            tracing::warn!(run=%run_id, %error, "public registry package capture could not be stored");
+        }
+        if let Some(marker) = marker {
+            crate::registry_retry::finish_marker(
+                app,
+                marker,
+                recorded.verification_id,
+                stored.is_ok(),
+            )
+            .await;
+        }
+    }
     // Only now, with the verdict recorded and the job done, the compiled modules a later run may
     // reuse: storing them can neither delay the verdict nor cost the job its lease.
     let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {

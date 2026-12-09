@@ -474,3 +474,5 @@ async fn the_sealed_subject_kind_must_match_the_run_kind() -> anyhow::Result<()>
     ));
     Ok(())
 }
+
+mod public_project;

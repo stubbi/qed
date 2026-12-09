@@ -43,6 +43,13 @@ pub use dependency_capture::{
 };
 mod dependency_trial;
 pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
+mod registry_capture;
+mod registry_project;
+pub use registry_capture::{RegistryEvidenceFile, RegistryPackageCapture};
+pub use registry_project::{
+    RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
+    RegistryProducerProfile,
+};
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -181,6 +188,7 @@ impl Observer for PrintObserver {
 }
 
 /// Everything a run needs besides its subject.
+#[derive(Clone)]
 pub struct Context<'a> {
     pub env: &'a Environment,
     pub reference: &'a Reference,
@@ -220,6 +228,8 @@ pub struct RunOutput {
     /// Trusted pipeline result, separate from the attestation marker. The worker must still
     /// match the independently selected dependency recording intent.
     pub dependency_record: Option<qed_core::attestation::ResearchDependencyEvidence>,
+    /// Exact captured registry artifacts, separately admitted by the worker.
+    pub registry_package: Option<RegistryPackageCapture>,
     pub declarations: Vec<Listed>,
     pub pair: Option<PairVerdict>,
     /// For a project: the commit and up to [`MAX_ANCESTRY`] of its ancestors, newest first, as git
@@ -636,6 +646,19 @@ impl<'a> Recorder<'a> {
         command: Vec<String>,
         f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
     ) -> StepRecord {
+        self.trusted_at_counted(idx, name, kind, command, true, f)
+            .await
+    }
+
+    async fn trusted_at_counted(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        command: Vec<String>,
+        counts: bool,
+        f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
+    ) -> StepRecord {
         self.ctx
             .observer
             .step_started(idx, name, kind, &command)
@@ -667,7 +690,7 @@ impl<'a> Recorder<'a> {
             exit_code: Some(if verdict == StepVerdict::Ok { 0 } else { 1 }),
             signal: None,
             verdict,
-            counts: true,
+            counts,
             reason,
             log: logref,
             outputs,
@@ -1904,7 +1927,9 @@ async fn check_modules_at(
         .await;
     if bind_root && fresh && ran.outcome.ok() {
         let path = dir.join(format!("{}.olean", crate::env::ROOT_MODULE));
-        match file_sha256(&path).and_then(|sha| Ok((sha, std::fs::metadata(&path)?.len()))) {
+        match crate::lake_capture::read_frozen_report(&path, &dir, 32 << 20)
+            .map(|bytes| (qed_core::sha256_hex(&bytes), bytes.len() as u64))
+        {
             Ok((sha, bytes)) => {
                 ran.record
                     .outputs
@@ -2421,7 +2446,7 @@ fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, false, None).await
+    Box::pin(run_pair_inner(ctx, spec, false, None)).await
 }
 
 /// The worker's exact private base-capture selection. Never selected by a submitted spec.
@@ -2429,7 +2454,7 @@ pub async fn run_pair_capture_dependency_base(
     ctx: &Context<'_>,
     spec: &PairSpec,
 ) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, true, None).await
+    Box::pin(run_pair_inner(ctx, spec, true, None)).await
 }
 
 /// Run a selected, already authorized immutable-dependency trial. All existing proof checks
@@ -2440,7 +2465,7 @@ pub async fn run_pair_verified_dependencies(
     trial: &DependencyTrial<'_>,
 ) -> anyhow::Result<RunOutput> {
     trial.check_context(ctx, spec)?;
-    run_pair_inner(ctx, spec, false, Some(trial)).await
+    Box::pin(run_pair_inner(ctx, spec, false, Some(trial))).await
 }
 
 async fn run_pair_inner(
@@ -3194,6 +3219,7 @@ async fn run_pair_inner(
     Ok(RunOutput {
         attestation,
         dependency_record,
+        registry_package: None,
         declarations,
         pair,
         ancestry: vec![],
@@ -3337,12 +3363,62 @@ enum ProjectInput<'a> {
 
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Repository(spec)).await
+    Box::pin(run_project_input(ctx, ProjectInput::Repository(spec), None)).await
 }
 
 /// Verify a standalone file from an immutable QED revision.
 pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Standalone(&spec.revision)).await
+    Box::pin(run_project_input(
+        ctx,
+        ProjectInput::Standalone(&spec.revision),
+        None,
+    ))
+    .await
+}
+
+/// Verify an exact registry producer through the same export, reference, axiom
+/// and kernel steps as an ordinary repository. The successful source and build
+/// steps alone are not package admission. The worker must separately bind and
+/// sign the actual frozen package outputs and checked import coverage.
+pub async fn run_registry_project(
+    ctx: &Context<'_>,
+    spec: &ProjectSpec,
+    profile: RegistryProducerProfile<'_>,
+    resolver: &dyn RegistryDependencyResolver,
+) -> anyhow::Result<RunOutput> {
+    if registry_project::validate_entry(ctx, spec, profile).is_err() {
+        return run_project(ctx, spec).await;
+    }
+    let active = AtomicBool::new(false);
+    let image = ctx.executor.image();
+    let executor = registry_project::RegistryExecutor {
+        inner: ctx.executor,
+        image: &image,
+        active: &active,
+    };
+    // Keep ordinary verification policy; no distribution/cache canary or module reuse is
+    // selected inside this fresh producer. The same kernel profile decides the run.
+    let strict_ctx = Context {
+        executor: &executor,
+        modules: None,
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        warm_placement_canary: false,
+        comparator_derive_canary: false,
+        pair_readers_prestage_canary: false,
+        ..ctx.clone()
+    };
+    Box::pin(run_project_input(
+        &strict_ctx,
+        ProjectInput::Repository(spec),
+        Some(registry_project::RegistryProducerRequest {
+            profile,
+            active: &active,
+            resolver,
+        }),
+    ))
+    .await
 }
 
 struct PreparedProject {
@@ -3596,6 +3672,7 @@ async fn prepare_source(
 async fn run_project_input(
     ctx: &Context<'_>,
     input: ProjectInput<'_>,
+    registry: Option<registry_project::RegistryProducerRequest<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
@@ -3609,7 +3686,7 @@ async fn run_project_input(
     let PreparedProject {
         subject,
         ancestry,
-        project_dir,
+        mut project_dir,
         configs,
     } = match input {
         ProjectInput::Repository(spec) => {
@@ -3618,10 +3695,119 @@ async fn run_project_input(
         ProjectInput::Standalone(revision) => PreparedProject {
             subject: prepare_source(ctx, &mut rec, revision, &fetched).await,
             ancestry: Vec::new(),
-            project_dir: fetched,
+            project_dir: fetched.clone(),
             configs: Vec::new(),
         },
     };
+    let ordinary_project_dir = project_dir.clone();
+    let mut registry_plan = if let Some(request) = registry.filter(|_| !rec.decided()) {
+        let result = if let Subject::Project(subject) = &subject {
+            if configs.is_empty() {
+                registry_project::prepare(
+                    ctx,
+                    subject,
+                    &fetched,
+                    &project_dir,
+                    request.profile,
+                    request.resolver,
+                )
+                .await
+            } else {
+                Err(anyhow::anyhow!(
+                    "comparator projects use ordinary verification"
+                ))
+            }
+        } else {
+            Err(anyhow::anyhow!(
+                "standalone sources use ordinary verification"
+            ))
+        };
+        match result {
+            Ok(prepared) => {
+                // The original checkout remains unchanged. Only this separately prepared source
+                // copy and its generated output mounts are visible to the registry build.
+                project_dir = w.join("source");
+                request.active.store(true, Ordering::Release);
+                Some(prepared)
+            }
+            Err(error) => {
+                let reason = format!("ordinary verification selected: {error:#}")
+                    .replace(&w.display().to_string(), "/work");
+                let status = rec
+                    .trusted_at_counted(
+                        rec.next_idx(),
+                        "prepare:registry-package",
+                        StepKind::Analyze,
+                        vec!["qed-verify".into(), "prepare-registry-package".into()],
+                        false,
+                        |_| (StepVerdict::NotApplicable, reason, BTreeMap::new()),
+                    )
+                    .await;
+                rec.record(status);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // 2. Build with Lake, without a network.
+    let mut build_idx = None;
+    if let Some(prepared) = &registry_plan {
+        let plan = &prepared.plan;
+        let mut ran = rec
+            .run(
+                rec.next_idx(),
+                "build:registry-project",
+                StepKind::Build,
+                plan.command().clone(),
+                true,
+                |o, head, work| {
+                    classify_build("the registry package does not build", false, o, head, work)
+                },
+                BTreeMap::from([
+                    ("registry_build_key".into(), json!(plan.build_key())),
+                    (
+                        "registry_source_tree_sha256".into(),
+                        json!(plan.source_tree_sha256()),
+                    ),
+                    (
+                        "registry_source_lock_sha256".into(),
+                        json!(plan.source_lock_sha256()),
+                    ),
+                    (
+                        "registry_closure_sha256".into(),
+                        json!(plan.closure_sha256()),
+                    ),
+                    ("registry_dependency".into(), json!(prepared.dependency)),
+                    (
+                        "registry_override_sha256".into(),
+                        json!(plan.override_sha256()),
+                    ),
+                ]),
+            )
+            .await;
+        if let Err(error) = plan.check_execution(&ctx.executor.image(), &ran.outcome) {
+            ran.record.verdict = StepVerdict::Fault;
+            ran.record.reason = error.to_string();
+        }
+        if ran.record.verdict == StepVerdict::Ok && ran.outcome.ok() {
+            build_idx = Some(ran.record.idx);
+        } else {
+            // The optional registry recipe failed. Its private source copy and
+            // outputs are never mounted in the ordinary fallback. Only the
+            // independent ordinary build may decide the verdict.
+            ran.record.counts = false;
+            project_dir = ordinary_project_dir.clone();
+            registry_plan = None;
+            if let Some(request) = registry {
+                request.active.store(false, Ordering::Release);
+            }
+        }
+        rec.announce(&ran.record).await;
+        rec.last_head = ran.head;
+        rec.record(ran.record);
+    }
+    let registry_selected = registry_plan.is_some();
     let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
     // it has the same revision, otherwise fetched with network access (git hosts only, by
@@ -3631,10 +3817,22 @@ async fn run_project_input(
     // modules when they are missing, so an environment must be complete (`lake build --no-build`
     // succeeds in it); otherwise the build faults on the read-only file system. Mirroring the build
     // tree as links instead costs a 4 KiB block per link (500 MB for Mathlib, measured).
-    let deps = if rec.decided() {
+    let deps = if rec.decided() || registry_selected {
         Vec::new()
     } else {
-        manifest_packages(&project_dir)
+        match manifest_packages(&project_dir) {
+            Ok(deps) => deps,
+            Err(why) => {
+                rec.trusted(
+                    "fetch:dependencies",
+                    StepKind::Fetch,
+                    vec!["qed-verify".into(), "dependencies".into()],
+                    |_| (StepVerdict::Fault, why, BTreeMap::new()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
     };
     // A package of the environment at another revision would be built under the environment's
     // module roots, which a run may not use; say so before anything is fetched or built.
@@ -3656,7 +3854,7 @@ async fn run_project_input(
     let gitconfig = wtmp.join("gitconfig");
     let provided: Vec<(String, PathBuf)> = deps
         .iter()
-        .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
+        .filter(|d| d.subdirectory.is_none() && ctx.env.packages.get(&d.name) == Some(&d.rev))
         .filter_map(|d| {
             ctx.env
                 .packages_dir
@@ -3722,8 +3920,13 @@ async fn run_project_input(
             )
             .await;
         // The fetch step ran the packages' lakefiles with write access to the project's directory.
+        let subdirs: BTreeMap<_, _> = deps
+            .iter()
+            .filter_map(|d| d.subdirectory.as_ref().map(|p| (d.name.clone(), p.clone())))
+            .collect();
         if o.ok()
-            && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
+            && let Err(why) =
+                libraries::refuse_compiled_dependencies(&project_dir, &provided, &subdirs)
         {
             let s = &mut rec.steps[idx as usize];
             s.verdict = StepVerdict::Fault;
@@ -3735,14 +3938,15 @@ async fn run_project_input(
     // run's own, and is checked like the project (`libraries::run_modules`).
     let lib_of = |p: &Path| p.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = provided.iter().map(|(_, p)| lib_of(p)).collect();
-    let run_libs: Vec<PathBuf> = deps
-        .iter()
-        .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-        .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
-        .collect();
-    // 2. Build with Lake, without a network.
-    let mut build_idx = None;
-    if rec.decided() {
+    let run_libs: Vec<PathBuf> = match &registry_plan {
+        Some(prepared) => prepared.dependency_libs(&ctx.work),
+        None => deps
+            .iter()
+            .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
+            .map(|d| lib_of(&d.checkout_project(&project_dir)))
+            .collect(),
+    };
+    if build_idx.is_none() && rec.decided() {
         rec.skip(
             "build:project",
             StepKind::Build,
@@ -3750,7 +3954,7 @@ async fn run_project_input(
             "an earlier step decided the run",
         )
         .await;
-    } else {
+    } else if build_idx.is_none() {
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
@@ -3768,7 +3972,6 @@ async fn run_project_input(
             }
         }
         if native {
-            // The mounted input stays immutable while Lake writes build artifacts.
             c.ro.push(project_dir.clone());
             c.rw.push(project_dir.join(".lake"));
         } else {
@@ -3847,7 +4050,12 @@ async fn run_project_input(
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
+        let library_root = if registry_plan.is_some() {
+            &ctx.work
+        } else {
+            &project_dir
+        };
+        match libraries::run_modules(library_root, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 built = m.own.iter().cloned().collect();
                 // A challenge module declares the same names as its solution, so the two cannot
@@ -3884,7 +4092,25 @@ async fn run_project_input(
         .filter(|module| challenges.binary_search(module).is_err())
         .cloned()
         .collect();
-    let root = check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?;
+    let root = if registry_plan.is_some() {
+        let (step, root) = check_modules_at(
+            &rec,
+            ctx,
+            rec.next_idx(),
+            rec.decided(),
+            &solution_modules,
+            &lp,
+            ModuleCheck::Replay,
+            true,
+        )
+        .await?;
+        if let Some(step) = step {
+            rec.record(step);
+        }
+        root
+    } else {
+        check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?
+    };
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
@@ -3920,6 +4146,9 @@ async fn run_project_input(
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(project_dir.clone());
+        if registry_plan.is_some() {
+            c.ro.extend(run_libs.iter().cloned());
+        }
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(export.clone());
         rec.exec(
@@ -4046,6 +4275,64 @@ async fn run_project_input(
         exports.extend(refs);
         comparisons.push(cmp);
     }
+    // An independent package artifact eligibility finding does not change the
+    // ordinary proof verdict. Only a passing captured package can be admitted.
+    let registry_package = if let (Some(prepared), Some(root)) = (
+        registry_plan.as_ref().filter(|p| p.dependency.is_none()),
+        root.as_deref(),
+    ) {
+        if rec.decided() {
+            None
+        } else {
+            let result = registry_capture::capture(
+                &mut rec,
+                ctx,
+                prepared.spec(ctx),
+                &prepared.plan,
+                &project_dir,
+                &modules,
+                root,
+                &export,
+            )
+            .await;
+            let status = rec
+                .trusted_at_counted(
+                    rec.next_idx(),
+                    registry_capture::CAPTURE_STEP,
+                    StepKind::Analyze,
+                    vec!["qed-verify".into(), "capture-registry-package".into()],
+                    false,
+                    |_| match &result {
+                        Ok(capture) => (
+                            StepVerdict::Ok,
+                            String::new(),
+                            BTreeMap::from([
+                                (
+                                    "package_manifest_sha256".into(),
+                                    json!(capture.assembled.manifest_sha256),
+                                ),
+                                ("coverage_sha256".into(), json!(capture.coverage.sha256)),
+                                ("coverage_bytes".into(), json!(capture.coverage.bytes)),
+                                (
+                                    "lake_transport_sha256".into(),
+                                    json!(capture.transport_sha256),
+                                ),
+                            ]),
+                        ),
+                        Err(error) => (
+                            StepVerdict::Fault,
+                            format!("registry package is not eligible: {error:#}"),
+                            BTreeMap::new(),
+                        ),
+                    },
+                )
+                .await;
+            rec.record(status);
+            result.ok()
+        }
+    } else {
+        None
+    };
     // 7. Seal.
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
@@ -4112,6 +4399,7 @@ async fn run_project_input(
     Ok(RunOutput {
         attestation,
         dependency_record: None,
+        registry_package,
         declarations: listed,
         pair: None,
         ancestry,
@@ -4520,6 +4808,16 @@ struct Package {
     name: String,
     rev: String,
     url: String,
+    subdirectory: Option<String>,
+}
+impl Package {
+    fn checkout_project(&self, project: &Path) -> PathBuf {
+        let root = project.join(".lake/packages").join(&self.name);
+        self.subdirectory
+            .as_ref()
+            .map(|path| root.join(path))
+            .unwrap_or(root)
+    }
 }
 
 /// The packages the manifest pins at another revision than the environment has.
@@ -4527,8 +4825,19 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
     deps.iter()
         .filter_map(|d| {
             let have = env.get(&d.name)?;
-            (*have != d.rev)
-                .then(|| format!("{} at {} (the environment has {have})", d.name, d.rev))
+            if *have != d.rev {
+                Some(format!(
+                    "{} at {} (the environment has {have})",
+                    d.name, d.rev
+                ))
+            } else {
+                d.subdirectory.as_ref().map(|path| {
+                    format!(
+                        "{} at {} in {path} (the environment provides its root)",
+                        d.name, d.rev
+                    )
+                })
+            }
         })
         .collect()
 }
@@ -4536,32 +4845,44 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
 /// The packages `lake-manifest.json` pins, read with a size cap. The manifest is untrusted: what is
 /// read here only decides which of the environment's packages to mount; Lake does the fetching in
 /// the sandbox. Names are restricted so that they stay single path segments.
-fn manifest_packages(project: &Path) -> Vec<Package> {
+fn manifest_packages(project: &Path) -> Result<Vec<Package>, String> {
     let Ok(bytes) = local::read_capped(&project.join("lake-manifest.json"), 1 << 20) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    v["packages"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let name = p["name"].as_str()?;
-                    let ok = !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                    ok.then(|| Package {
-                        name: name.to_string(),
-                        rev: p["rev"].as_str().unwrap_or_default().to_string(),
-                        url: p["url"].as_str().unwrap_or_default().to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(packages) = v["packages"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut output = Vec::new();
+    for p in packages {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let subdirectory = match p.get("subDir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(
+                crate::spec::project_path(path)
+                    .map_err(|e| format!("invalid dependency directory for {name}: {e}"))?,
+            ),
+            _ => return Err(format!("invalid dependency directory for {name}")),
+        };
+        output.push(Package {
+            name: name.to_string(),
+            rev: p["rev"].as_str().unwrap_or_default().to_string(),
+            url: p["url"].as_str().unwrap_or_default().to_string(),
+            subdirectory,
+        });
+    }
+    Ok(output)
 }
 
 /// For local runs behind an HTTP proxy: `QED_FETCH_PROXY` is passed to fetch steps, and the CA
@@ -4939,6 +5260,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_git_package_uses_its_exact_project_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let lock = project.join("lake-manifest.json");
+        std::fs::write(&lock, br#"{"packages":[{"name":"base","rev":"abc","subDir":"lean/base"},{"name":"other","rev":"def","subDir":null}]}"#).unwrap();
+        let deps = manifest_packages(project).unwrap();
+        assert_eq!(
+            deps[0]
+                .checkout_project(project)
+                .join(".lake/build/lib/lean"),
+            project.join(".lake/packages/base/lean/base/.lake/build/lib/lean")
+        );
+        assert_eq!(
+            deps[1].checkout_project(project),
+            project.join(".lake/packages/other")
+        );
+        assert_eq!(
+            replaced_packages(&deps, &BTreeMap::from([("base".into(), "abc".into())])).len(),
+            1
+        );
+        std::fs::write(
+            &lock,
+            br#"{"packages":[{"name":"base","subDir":"../other"}]}"#,
+        )
+        .unwrap();
+        assert!(manifest_packages(project).is_err());
+    }
+
+    #[test]
     fn a_package_the_environment_has_at_another_revision_is_refused() {
         let env = BTreeMap::from([
             ("mathlib".to_string(), "aaa".to_string()),
@@ -4948,6 +5298,7 @@ mod tests {
             name: name.into(),
             rev: rev.into(),
             url: String::new(),
+            subdirectory: None,
         };
         assert!(replaced_packages(&[p("mathlib", "aaa"), p("dep", "x")], &env).is_empty());
         assert_eq!(

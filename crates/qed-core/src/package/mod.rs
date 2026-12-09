@@ -6,17 +6,31 @@
 //! part of the build digest and not authorization. Private publication and lookup need their own
 //! storage policy. Existing module-key/v1 records keep their meaning.
 
+mod archive_readback;
+pub mod artifacts;
 mod build;
+mod build_profile;
 mod check;
 mod closure;
+mod lake;
+mod lake_override;
+mod lake_source;
 mod manifest;
 mod module;
+mod public_policy;
+mod source_tree;
+mod strict_execution;
+mod toolchain;
 
 use serde::Serialize;
 
 use crate::canonical;
 
+pub use archive_readback::{
+    ARCHIVE_READBACK_SCHEMA, ArchiveReadback, ArchiveReadbackRecord, RestoredFile,
+};
 pub use build::{BuildInputs, DeclaredInput, DependencyEdge, Platform, Scope, ScopedBuildKey};
+pub use build_profile::RegistryBuildProfile;
 pub use check::{
     CheckEvidenceLocator, CheckIdentity, CheckProfile, CheckRole, EffectiveArg, ModuleViewIdentity,
 };
@@ -24,10 +38,21 @@ pub use closure::{
     ClosureError, ClosurePlan, ClosureRequest, PlannedPackage, SelectedPackage,
     ToolchainModuleParts, ToolchainSelection, resolve_closure,
 };
+pub use lake::{LAKE_TRANSPORT_SCHEMA, LakeArchive, LakeMapRow, LakeMapping, LakeTransport};
+pub use lake_override::{
+    LakeOverrideProjection, LakeOverrideVersion, REGISTRY_LAYOUT_V1, project_lake_overrides,
+};
+pub use lake_source::{LakeGitPin, LakeSourcePins};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,
 };
+
+pub use public_policy::{RegistryPolicy, RegistrySourceRule};
+pub use source_tree::{SOURCE_TREE_SCHEMA, SourceTree, SourceTreeBudget, SourceTreeEntry};
+pub use strict_execution::{StrictDependencyReadback, sealed_strict_execution};
+
+pub use toolchain::ToolchainManifest;
 
 pub const PACKAGE_BUILD_SCHEMA: &str = "qed.package-build/v2";
 pub const PACKAGE_VERSION_SCHEMA: &str = "qed.package-version/v2";

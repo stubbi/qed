@@ -28,6 +28,19 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/modules/{key}"),
     ("get", "/api/v1/modules/{key}/compiled"),
     ("post", "/api/v1/modules/find"),
+    ("get", "/api/v1/packages/resolve"),
+    (
+        "get",
+        "/api/v1/packages/{manifest}/{transport}/objects/{kind}",
+    ),
+    (
+        "get",
+        "/api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}",
+    ),
+    (
+        "get",
+        "/api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}",
+    ),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
     ("post", "/api/v1/verification-batches"),
@@ -115,6 +128,16 @@ fn query(name: &str, desc: &str, schema: Value) -> Value {
     json!({"name": name, "in": "query", "required": false, "description": desc, "schema": schema})
 }
 
+/// Query schemas are inferred from the same types as the handler and MCP.
+fn query_params<T: JsonSchema>() -> Vec<Value> {
+    let schema = standalone::<T>(Contract::Deserialize);
+    let required = schema["required"].as_array();
+    schema["properties"].as_object().into_iter().flatten().map(|(name, field)| {
+        json!({"name": name, "in": "query", "required": required.is_some_and(|r| r.iter().any(|v| v == name)),
+               "description": field["description"].as_str().unwrap_or(""), "schema": field})
+    }).collect()
+}
+
 fn request(schema: Value) -> Value {
     json!({"required": true, "content": {"application/json": {"schema": schema}}})
 }
@@ -170,6 +193,32 @@ pub fn document(origin: &str) -> Value {
     let native_release = s.out::<qed_core::db::native::Release>();
     let native_search = s.out::<crate::native_discovery::Page>();
     let native_proof_graph = s.out::<qed_core::db::native_graph::Graph>();
+    let package_result = s.out::<crate::packages::ResolvePackageResponse>();
+    let package_hash = |name, desc| {
+        let mut param = path_param(name, desc);
+        param["schema"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+        param
+    };
+    let package_params = |extra: Vec<Value>| {
+        [
+            package_hash("manifest", "Exact package manifest SHA-256"),
+            package_hash("transport", "Exact Lake transport SHA-256"),
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect::<Vec<_>>()
+    };
+    let package_bytes = || {
+        with(json!({
+            "200": {"description": "Exact currently authorized artifact bytes, fully checked before sending",
+                "headers": {"X-QED-SHA256": {"schema": {"type":"string","pattern":"^[0-9a-f]{64}$"}},
+                            "ETag": {"schema":{"type":"string"}},
+                            "Content-Length": {"schema":{"type":"integer"}}},
+                "content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
+            "404": err("No current public admission covers these exact coordinates."),
+            "503": err("Delivery is disabled, the provider did not return the exact bytes, or the bounded download slots are busy. Build from source or retry.")
+        }))
+    };
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
@@ -292,6 +341,34 @@ pub fn document(origin: &str) -> Value {
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
             "responses": with(json!({"201": json_body("Stored, with the agreement", witness), "409": err("This run was received before (code duplicate)."), "422": err("The key is not registered (unknown_witness; next says how to register it) or the signature or seal does not hold (refused).")}))
         }},
+        "/api/v1/packages/resolve": {"get": {
+            "tags": ["packages"], "operationId": "resolvePackage", "summary": "Resolve an exact checked Lean package",
+            "description": "Lookup uses the exact repository key, Git commit, project directory and toolchain manifest SHA-256. A missing result says nothing about the source's validity. More than one admission requires an explicit choice. Private and pending artifacts are never included.",
+            "parameters": query_params::<crate::packages::ResolvePackage>(),
+            "responses": with(json!({"200": ok("Current signed public admissions", package_result)}))
+        }},
+        "/api/v1/packages/{manifest}/{transport}/objects/{kind}": {"get": {
+            "tags": ["packages"], "operationId": "getPackageObject", "summary": "Download one immutable package object",
+            "description": "Choose manifest, source_tree, toolchain_manifest, build_profile, transport or mapping with no query fields; file with path; module_view with module; archive with input_hash and lake_hash; coverage or synthetic_root with verification_id and attestation_sha256; coverage_view with verification_id, attestation_sha256, observer and target. All bytes are checked for exact version, SHA-256 and length before sending. No range, redirect or provider URL. The separate signed admission identifies the check.",
+            "parameters": package_params(std::iter::once({
+                let mut p = path_param("kind", "Object role");
+                p["schema"] = json!({"type":"string","enum":["manifest","source_tree","toolchain_manifest","build_profile","transport","mapping","file","module_view","archive","coverage","synthetic_root","coverage_view"]});
+                p
+            }).chain(query_params::<crate::packages::ObjectQuery>()).collect()),
+            "responses": package_bytes()
+        }},
+        "/api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}": {"get": {
+            "tags": ["packages"], "operationId": "getLakeRevision", "summary": "Download the stock Lake revision mapping",
+            "description": "The scope is the exact package name in the manifest. The file is the exact full Git commit followed by .jsonl. The manifest and transport must be selected first. Exact mapping bytes, never a latest mapping.",
+            "parameters": package_params(vec![path_param("scope", "Exact package name"), path_param("file", "40 lowercase hexadecimal Git commit followed by .jsonl")]),
+            "responses": package_bytes()
+        }},
+        "/api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}": {"get": {
+            "tags": ["packages"], "operationId": "getLakeArtifact", "summary": "Download one stock Lake archive",
+            "description": "The scope is the exact package name. The file is the 16-digit Lake content hash followed by .art. The hash selects one exact SHA-256 archive only within the current signed manifest and transport. Lake hashes alone are not proof identities.",
+            "parameters": package_params(vec![path_param("scope", "Exact package name"), path_param("file", "16 lowercase hexadecimal Lake content hash followed by .art")]),
+            "responses": package_bytes()
+        }},
         "/api/v1/verification-batches": {"post": {
             "tags": ["submissions"], "operationId": "submitVerificationBatch",
             "summary": "Queue an authenticated private batch of verification requests",
@@ -405,7 +482,7 @@ pub fn document(origin: &str) -> Value {
         },
         "servers": [{"url": origin}],
         "tags": [
-            {"name": "theorems"}, {"name": "modules"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
+            {"name": "theorems"}, {"name": "modules"}, {"name": "packages"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
         ],
         "paths": paths,
         "components": {

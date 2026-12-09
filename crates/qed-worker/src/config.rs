@@ -25,6 +25,7 @@ pub struct Config {
     pub database_url: String,
     pub worker_id: String,
     pub environments_dir: PathBuf,
+    pub registry_policy: Option<qed_core::package::RegistryPolicy>,
     /// Qualified library images, named by environment ID and immutable OCI digest.
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
@@ -541,6 +542,7 @@ impl Config {
             environments_dir: PathBuf::from(
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
+            registry_policy: qed_core::package::RegistryPolicy::from_values(&var)?,
             environment_images: parse_environment_images(
                 &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
             )?,

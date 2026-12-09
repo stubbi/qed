@@ -450,7 +450,7 @@ impl BaseReport {
     }
 }
 
-fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecord> {
+pub(super) fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecord> {
     let mut matches = steps.iter().filter(|s| s.name == name);
     let found = matches
         .next()
@@ -459,7 +459,7 @@ fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecor
     Ok(found)
 }
 
-fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
+pub(super) fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
     let value = s
         .outputs
         .get(key)
@@ -470,45 +470,7 @@ fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
 }
 
 pub(super) fn isolated_ok(s: &StepRecord, image: &str) -> anyhow::Result<()> {
-    ensure!(
-        s.image == image
-            && s.sandbox == SANDBOX
-            && s.exit_code == Some(0)
-            && s.signal.is_none()
-            && s.verdict == StepVerdict::Ok,
-        "required isolated step {} did not succeed in the exact image",
-        s.name
-    );
-    // The selected executor must bind the actual admitted Job, owned terminal Pod and
-    // runtime immutable image for every dispatched attempt. Intended command metadata alone
-    // does not establish this evidence.
-    let timing: crate::telemetry::KubernetesStepTiming = serde_json::from_value(
-        s.outputs
-            .get("kubernetes_timing")
-            .cloned()
-            .context("required actual Kubernetes timing is missing")?,
-    )?;
-    let attempts: Vec<_> = timing
-        .attempts
-        .iter()
-        .filter(|a| a.job_elapsed_ms.is_some())
-        .collect();
-    let last = attempts
-        .last()
-        .context("required isolated step has no actual dispatched Job")?;
-    ensure!(
-        last.job_exit_code == s.exit_code
-            && last.job_signal == s.signal
-            && last.job_timed_out == Some(false)
-            && attempts.iter().all(|a| a
-                .pod_timing
-                .as_ref()
-                .and_then(|p| p.strict_dependency_readback.as_ref())
-                .is_some_and(|r| r.matches(image, a.job_exit_code, a.job_signal))),
-        "required isolated step {} has no matching actual strict Job/Pod evidence",
-        s.name
-    );
-    Ok(())
+    qed_core::package::sealed_strict_execution(s, image)
 }
 
 fn check_build(s: &StepRecord, image: &str) -> anyhow::Result<()> {
@@ -557,7 +519,7 @@ fn profile(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<String> {
     Ok(image.clone())
 }
 
-fn validate_core_env(env: &crate::env::Environment) -> anyhow::Result<()> {
+pub(super) fn validate_core_env(env: &crate::env::Environment) -> anyhow::Result<()> {
     ensure!(
         env.id == "v4.33.1-core"
             && env.toolchain == "leanprover/lean4:v4.33.1"
@@ -734,7 +696,7 @@ fn view_name(observer: Observer, target: &str) -> String {
     )
 }
 
-fn reader_path(
+pub(super) fn reader_path(
     env: &crate::env::Environment,
     observer: Observer,
 ) -> anyhow::Result<(&'static str, std::path::PathBuf)> {
@@ -899,17 +861,25 @@ fn check_fresh_root(
     modules: &[String],
     steps: &[StepRecord],
 ) -> anyhow::Result<()> {
+    let names = modules
+        .iter()
+        .cloned()
+        .chain(std::iter::once(SUBMISSION.into()))
+        .collect::<Vec<_>>();
+    check_fresh_targets(view, &names, steps)
+}
+
+pub(super) fn check_fresh_targets(
+    view: &BoundObservation,
+    names: &[String],
+    steps: &[StepRecord],
+) -> anyhow::Result<()> {
     let root = view
         .observation
         .modules
         .iter()
         .find(|m| m.module == ROOT_MODULE)
         .context("full fresh synthetic root missing")?;
-    let names = modules
-        .iter()
-        .cloned()
-        .chain(std::iter::once(SUBMISSION.into()))
-        .collect::<Vec<_>>();
     let imports = names
         .iter()
         .map(|module| import_observation::Import {

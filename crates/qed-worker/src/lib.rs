@@ -12,6 +12,8 @@ pub mod metrics;
 pub mod modules;
 pub mod pisa;
 pub mod private_dependencies;
+pub mod registry_packages;
+pub mod registry_retry;
 pub mod room;
 pub mod signer;
 pub mod sweep;

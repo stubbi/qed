@@ -82,6 +82,16 @@ by a key over its environment, its source and the modules compiled before it.
   Its own export and replay steps use the reused module if they run. Read each step's result
   before saying it checked the module.
 
+## Checked Lean dependencies
+
+Call `resolve_package` with the exact canonical repository key, 40-digit Git commit, project
+subdirectory (empty for root) and toolchain manifest SHA-256. Use the returned signed admission's
+exact manifest and transport identity. If more than one admission matches, select one explicitly.
+Read the attestation, signed log evidence, coverage, manifest and transport. Check their hashes.
+Stock Lake can use the returned service prefixes with the package name as scope; Lake's cache
+hash is only an index. Build the pinned source when the registry cannot offer the exact package.
+A dependency record is not a verdict for a new proof.
+
 ## Verify and publish a draft
 
 Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token
@@ -169,6 +179,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
+| `resolve_package` | Find an exact signed public Lean package and Lake endpoints |
 | `find_module`, `get_module` | Has QED compiled this module already, and its module record |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |

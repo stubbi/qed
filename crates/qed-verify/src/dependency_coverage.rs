@@ -48,6 +48,25 @@ pub fn checked_base_declarations(
     expected_modules: &[String],
     observed: &[ObservedModuleDeclarations],
 ) -> Result<BaseAxiomEvidence, String> {
+    checked_declarations(export, expected_modules, observed, true)
+}
+
+/// Ordinary package libraries may include aggregator modules containing only imports.
+/// Their independently observed empty declaration inventory is retained, not inferred.
+pub fn checked_package_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+) -> Result<BaseAxiomEvidence, String> {
+    checked_declarations(export, expected_modules, observed, false)
+}
+
+fn checked_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+    require_nonempty: bool,
+) -> Result<BaseAxiomEvidence, String> {
     const MAX_MODULES: usize = 16;
     const MAX_DECLARATIONS: usize = 4096;
     const MAX_NAME_BYTES: usize = 512;
@@ -65,7 +84,7 @@ pub fn checked_base_declarations(
             || expected.is_empty()
             || expected.len() > MAX_NAME_BYTES
             || !seen_modules.insert(expected)
-            || observed.names.is_empty()
+            || (require_nonempty && observed.names.is_empty())
         {
             return Err("base module observation is missing, repeated or out of order".into());
         }
@@ -203,6 +222,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native registry example reports and toolchain manifest"]
+    fn actual_registry_example_is_eligible_for_ordinary_coverage() {
+        use crate::import_observation::{FrozenImportHashes, Mode, Observer, Root, RootRole, read};
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("QED_REGISTRY_EXAMPLE_FIXTURE").unwrap());
+        let toolchain = qed_core::package::ToolchainManifest::from_canonical(
+            &std::fs::read(std::env::var_os("QED_FROZEN_TOOLCHAIN_MANIFEST").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let names =
+            ["QedRegistryBase", "QedRegistryListSum", "QedRegistryScalar"].map(str::to_owned);
+        let mut observed = Vec::new();
+        for (kind, observer) in [("lean", Observer::Lean), ("lean4lean", Observer::Lean4Lean)] {
+            let raw = dir.join(format!("raw-{kind}"));
+            let report = read(&raw.join("fresh.json")).unwrap();
+            let roots = report
+                .roots
+                .iter()
+                .cloned()
+                .zip([RootRole::Toolchain, RootRole::Solution, RootRole::Synthetic])
+                .map(|(path, role)| Root { path, role })
+                .collect::<Vec<_>>();
+            let release = roots[0].path.parent().unwrap().parent().unwrap();
+            let mut fresh_hashes =
+                FrozenImportHashes::new(release, &toolchain, &toolchain.digest().unwrap(), &roots)
+                    .unwrap();
+            let fresh = fresh_hashes
+                .bind(report, Mode::Fresh, "QedRoot", observer)
+                .unwrap();
+            let mut module_hashes = FrozenImportHashes::new(
+                release,
+                &toolchain,
+                &toolchain.digest().unwrap(),
+                &roots[..2],
+            )
+            .unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let bound = module_hashes
+                    .bind(
+                        read(&raw.join(format!("{i}.json"))).unwrap(),
+                        Mode::Module,
+                        name,
+                        observer,
+                    )
+                    .unwrap();
+                crate::import_coverage::check_package_ordinary_coverage(&fresh, &bound, observer)
+                    .unwrap();
+                let current = ObservedModuleDeclarations {
+                    module: name.clone(),
+                    names: bound.observation.target_run_declared_names.unwrap(),
+                };
+                if observer == Observer::Lean {
+                    observed.push(current);
+                } else {
+                    assert_eq!(observed[i], current);
+                }
+            }
+        }
+        let export = Export::parse(
+            std::fs::File::open(dir.join("project.ndjson")).unwrap(),
+            Limits::default(),
+        )
+        .unwrap();
+        let coverage = checked_package_declarations(&export, &names, &observed).unwrap();
+        assert_eq!(
+            coverage
+                .modules
+                .iter()
+                .map(|m| m.declarations.len())
+                .collect::<Vec<_>>(),
+            [0, 3, 2]
+        );
+        println!(
+            "{} independently observed declarations in {} modules",
+            5,
+            coverage.modules.len()
+        );
+    }
+
+    #[test]
     fn exact_observed_base_declarations_bind_values_and_axioms() {
         let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
         let evidence =
@@ -216,6 +315,20 @@ mod tests {
         assert!(actual.axioms.is_empty());
         assert_eq!(actual.value_sha256.as_ref().unwrap().len(), 64);
         assert_eq!(actual.local_sha256.len(), 64);
+    }
+
+    #[test]
+    fn ordinary_package_retains_empty_observed_aggregator() {
+        let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
+        let empty = module(&[]);
+        let selected = ["Base".into()];
+        assert!(
+            checked_base_declarations(&export, &selected, std::slice::from_ref(&empty)).is_err()
+        );
+        let evidence = checked_package_declarations(&export, &selected, &[empty]).unwrap();
+        assert_eq!(evidence.modules.len(), 1);
+        assert!(evidence.modules[0].declarations.is_empty());
+        assert_eq!(evidence.export_sha256, export.sha256);
     }
 
     #[test]

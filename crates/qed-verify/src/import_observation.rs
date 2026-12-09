@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+mod frozen;
+pub use frozen::{FrozenImportHashStats, FrozenImportHashes};
+
 pub const SCHEMA: &str = "qed.module-import-observation/v2";
 pub const LEAN4LEAN_SCHEMA: &str = "qed.lean4lean-module-import-observation/v2";
 pub const LEAN4LEAN_PIN: &str = "61ff34ddcc852e9cec61a73f3e688b6b2011b78e";
@@ -166,13 +169,18 @@ pub fn read(path: &Path) -> anyhow::Result<Observation> {
     std::fs::File::open(path)?
         .take(MAX_REPORT + 1)
         .read_to_end(&mut bytes)?;
+    parse(&bytes)
+}
+
+/// Parse measured bytes from a bounded, independently frozen output file.
+pub fn parse(bytes: &[u8]) -> anyhow::Result<Observation> {
     ensure!(
         (bytes.len() as u64) <= MAX_REPORT,
         "import observation exceeds its size bound"
     );
     let report: Observation =
-        serde_json::from_slice(&bytes).context("read the bounded import observation")?;
-    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        serde_json::from_slice(bytes).context("read the bounded import observation")?;
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
     let has_lean4lean_fields =
         raw.get("lean4lean_commit").is_some() && raw.get("finalized_main_module").is_some();
     let no_lean4lean_fields =
@@ -256,25 +264,44 @@ fn ordinary_part(module: &str, r: &Region, roots: &[Root]) -> anyhow::Result<()>
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    nlink: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl From<&std::fs::Metadata> for FileIdentity {
+    fn from(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            nlink: m.nlink(),
+            mode: m.mode(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
 fn hash_exact(path: &Path, expected: &std::fs::Metadata, bytes: u64) -> anyhow::Result<String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let identity = |m: &std::fs::Metadata| {
-        (
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    };
     let before = file.metadata()?;
+    let identity = FileIdentity::from(expected);
     ensure!(
-        identity(expected) == identity(&before) && before.is_file(),
+        identity == FileIdentity::from(&before) && before.is_file(),
         "observed file changed before read"
     );
     let mut reader = (&file).take(bytes + 1);
@@ -293,8 +320,8 @@ fn hash_exact(path: &Path, expected: &std::fs::Metadata, bytes: u64) -> anyhow::
     let path_after = path.symlink_metadata()?;
     ensure!(
         total == bytes
-            && identity(&before) == identity(&after)
-            && identity(&before) == identity(&path_after)
+            && identity == FileIdentity::from(&after)
+            && identity == FileIdentity::from(&path_after)
             && path_after.is_file(),
         "observed file changed during read"
     );
@@ -319,6 +346,24 @@ pub fn bind_with(
     mode: Mode,
     target: &str,
     observer: Observer,
+) -> anyhow::Result<BoundObservation> {
+    bind_using(
+        report,
+        roots,
+        mode,
+        target,
+        observer,
+        |_, region, path, metadata| hash_exact(path, metadata, region.bytes),
+    )
+}
+
+fn bind_using(
+    report: Observation,
+    roots: &[Root],
+    mode: Mode,
+    target: &str,
+    observer: Observer,
+    mut resolve: impl FnMut(&Root, &Region, &Path, &std::fs::Metadata) -> anyhow::Result<String>,
 ) -> anyhow::Result<BoundObservation> {
     let l4_module = observer == Observer::Lean4Lean && mode == Mode::Module;
     let schema_ok = match observer {
@@ -604,7 +649,7 @@ pub fn bind_with(
             "observed file does not match the independently inspected slot"
         );
         parts.push(BoundPart {
-            sha256: hash_exact(&path, &meta, region.bytes)?,
+            sha256: resolve(root, &region, &path, &meta)?,
             region,
             role: root.role,
         });
@@ -783,5 +828,225 @@ mod tests {
         assert!(bind(order, &roots, Mode::Module, "Base").is_err());
         std::fs::write(roots[1].path.join("Base.olean"), b"changed").unwrap();
         assert!(bind(r, &roots, Mode::Module, "Base").is_err());
+    }
+
+    fn frozen_fixture(
+        root: &Path,
+    ) -> (
+        Observation,
+        Vec<Root>,
+        PathBuf,
+        qed_core::package::ToolchainManifest,
+    ) {
+        use qed_core::package::{
+            ImportPart, PartKind, Platform, ToolchainManifest, ToolchainModuleParts,
+        };
+        let (mut report, mut roots) = fixture(root);
+        let release = root.join("release");
+        std::fs::create_dir_all(release.join("lib")).unwrap();
+        let lib = release.join("lib/lean");
+        std::fs::rename(&roots[0].path, &lib).unwrap();
+        roots[0].path = lib.clone();
+        report.roots[0] = lib;
+        let manifest = ToolchainManifest::new(
+            "leanprover/lean4:v4.33.1".into(),
+            Platform {
+                os: "linux".into(),
+                architecture: "amd64".into(),
+                variant: String::new(),
+            },
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            vec![ToolchainModuleParts {
+                module: "Init".into(),
+                parts: vec![ImportPart {
+                    kind: PartKind::Olean,
+                    sha256: qed_core::sha256_hex(b"init"),
+                }],
+            }],
+        )
+        .unwrap();
+        (report, roots, release, manifest)
+    }
+
+    #[test]
+    fn frozen_binding_preserves_full_observation_and_hashes_each_run_file_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (report, roots, release, manifest) =
+            frozen_fixture(&temp.path().canonicalize().unwrap());
+        let exact = bind(report.clone(), &roots, Mode::Module, "Base").unwrap();
+        let mut cached =
+            FrozenImportHashes::new(&release, &manifest, &manifest.digest().unwrap(), &roots)
+                .unwrap();
+        assert_eq!(
+            cached
+                .bind(report.clone(), Mode::Module, "Base", Observer::Lean)
+                .unwrap(),
+            exact
+        );
+        let first = cached.stats();
+        assert_eq!(first.toolchain_files, 1);
+        assert_eq!(first.run_files_hashed, 1);
+        assert_eq!(first.run_bytes_hashed, 4);
+        assert_eq!(first.cache_hits, 0);
+        assert_eq!(
+            cached
+                .bind(report, Mode::Module, "Base", Observer::Lean)
+                .unwrap(),
+            exact
+        );
+        assert_eq!(cached.stats().run_bytes_hashed, 4);
+        assert_eq!(cached.stats().run_files_hashed, 1);
+        assert_eq!(cached.stats().cache_hits, 2);
+    }
+
+    #[test]
+    fn frozen_binding_rejects_wrong_root_manifest_unknown_slot_and_report_size() {
+        use qed_core::package::{ImportPart, PartKind, ToolchainManifest, ToolchainModuleParts};
+        let temp = tempfile::tempdir().unwrap();
+        let (report, roots, release, manifest) =
+            frozen_fixture(&temp.path().canonicalize().unwrap());
+        assert!(FrozenImportHashes::new(&release, &manifest, &"d".repeat(64), &roots).is_err());
+        assert!(
+            FrozenImportHashes::new(
+                &roots[1].path,
+                &manifest,
+                &manifest.digest().unwrap(),
+                &roots
+            )
+            .is_err()
+        );
+        let unknown = ToolchainManifest::new(
+            manifest.release().into(),
+            manifest.platform().clone(),
+            manifest.distribution_sha256().into(),
+            manifest.lean_sha256().into(),
+            manifest.lake_sha256().into(),
+            vec![ToolchainModuleParts {
+                module: "Other".into(),
+                parts: vec![ImportPart {
+                    kind: PartKind::Olean,
+                    sha256: "a".repeat(64),
+                }],
+            }],
+        )
+        .unwrap();
+        let mut cached =
+            FrozenImportHashes::new(&release, &unknown, &unknown.digest().unwrap(), &roots)
+                .unwrap();
+        assert!(
+            cached
+                .bind(report.clone(), Mode::Module, "Base", Observer::Lean)
+                .is_err()
+        );
+        let mut cached =
+            FrozenImportHashes::new(&release, &manifest, &manifest.digest().unwrap(), &roots)
+                .unwrap();
+        let mut wrong = report;
+        wrong.finalized_regions[0].bytes = 3;
+        wrong.modules[0].oleans[0].bytes = 3;
+        assert!(
+            cached
+                .bind(wrong, Mode::Module, "Base", Observer::Lean)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn frozen_binding_refuses_changed_file_identity_and_poisoned_run() {
+        for path_kind in ["run", "toolchain", "alias", "root"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (report, roots, release, manifest) =
+                frozen_fixture(&temp.path().canonicalize().unwrap());
+            let mut cached =
+                FrozenImportHashes::new(&release, &manifest, &manifest.digest().unwrap(), &roots)
+                    .unwrap();
+            cached
+                .bind(report.clone(), Mode::Module, "Base", Observer::Lean)
+                .unwrap();
+            match path_kind {
+                "run" => std::fs::write(roots[1].path.join("Base.olean"), b"BASE").unwrap(),
+                "toolchain" => std::fs::write(roots[0].path.join("Init.olean"), b"INIT").unwrap(),
+                "alias" => {
+                    std::fs::hard_link(roots[1].path.join("Base.olean"), release.join("alias"))
+                        .unwrap()
+                }
+                "root" => std::fs::create_dir(roots[1].path.join("new-dir")).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(
+                cached
+                    .bind(report.clone(), Mode::Module, "Base", Observer::Lean)
+                    .is_err(),
+                "{path_kind}"
+            );
+            // No retry with a stale or partially populated cache after any failed bind.
+            assert!(
+                cached
+                    .bind(report, Mode::Module, "Base", Observer::Lean)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires exact native frozen Base/Mid reports and qualified toolchain manifest"]
+    fn frozen_native_bind_matches_independent_full_hashing() {
+        use std::time::Instant;
+        let dir = PathBuf::from(std::env::var_os("QED_FROZEN_IMPORT_SAMPLE").unwrap());
+        let manifest_path =
+            PathBuf::from(std::env::var_os("QED_FROZEN_TOOLCHAIN_MANIFEST").unwrap());
+        let manifest = qed_core::package::ToolchainManifest::from_canonical(
+            &std::fs::read(manifest_path).unwrap(),
+        )
+        .unwrap();
+        let expected = "8a55754f8d5db29f07a0f2ecc5b468b7f601ef5a3e3ae424fa99837c218e3a9a";
+        assert_eq!(manifest.digest().unwrap(), expected);
+        let reports = [
+            read(&dir.join("base.json")).unwrap(),
+            read(&dir.join("mid.json")).unwrap(),
+        ];
+        assert_eq!(reports[0].roots, reports[1].roots);
+        let roles = [
+            RootRole::Toolchain,
+            RootRole::Dependency,
+            RootRole::Solution,
+        ];
+        let roots: Vec<_> = reports[0]
+            .roots
+            .iter()
+            .cloned()
+            .zip(roles)
+            .map(|(path, role)| Root { path, role })
+            .collect();
+        let release = roots[0].path.parent().unwrap().parent().unwrap();
+        let mut full = Vec::new();
+        let start = Instant::now();
+        for report in &reports {
+            full.push(bind(report.clone(), &roots, Mode::Module, &report.target).unwrap());
+        }
+        let baseline = start.elapsed();
+        let start = Instant::now();
+        let mut cache = FrozenImportHashes::new(release, &manifest, expected, &roots).unwrap();
+        for (report, uncached) in reports.iter().zip(&full) {
+            assert_eq!(
+                &cache
+                    .bind(report.clone(), Mode::Module, &report.target, Observer::Lean)
+                    .unwrap(),
+                uncached
+            );
+        }
+        let elapsed = start.elapsed();
+        let stats = cache.stats();
+        assert_eq!(stats.run_files_hashed, 2);
+        assert!(stats.toolchain_files > 3000 && stats.cache_hits > 3000);
+        assert_eq!(stats.run_bytes_hashed, 10816);
+        eprintln!(
+            "native exact two-view comparison: full {:.3}s, frozen {:.3}s, {:?}",
+            baseline.as_secs_f64(),
+            elapsed.as_secs_f64(),
+            stats
+        );
     }
 }

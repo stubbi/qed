@@ -176,6 +176,29 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/modules/not-a-key"),
         get(&format!("/api/v1/modules/{}", "0".repeat(64))),
         get(&format!("/api/v1/modules/{module_key}/compiled")),
+        get(&format!(
+            "/api/v1/packages/resolve?repository=github.com%2Fexample%2Fbase&commit={}&toolchain_manifest_sha256={}",
+            "a".repeat(40),
+            "b".repeat(64)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/objects/manifest",
+            "a".repeat(64),
+            "b".repeat(64)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/lake/revisions/base/{}.jsonl",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(40)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/lake/artifacts/base/{}.art",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(16)
+        )),
+        get("/api/v1/packages/resolve?repository=example&wrong=1"),
         post(
             "/api/v1/modules/find",
             json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source}),
@@ -238,6 +261,19 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
+        ("get", "/api/v1/packages/resolve"),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/objects/{kind}",
+        ),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}",
+        ),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}",
+        ),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
@@ -312,6 +348,10 @@ async fn answers_match_the_generated_schemas() {
         ("get_theorem", json!({"project": project, "name": name})),
         ("get_module", json!({"key": module_key})),
         (
+            "resolve_package",
+            json!({"repository":"github.com/example/base", "commit": "a".repeat(40), "toolchain_manifest_sha256": "b".repeat(64)}),
+        ),
+        (
             "find_module",
             json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source, "imports": []}),
         ),
@@ -370,6 +410,7 @@ async fn answers_match_the_generated_schemas() {
                 assert_eq!(out["error"]["code"], "not_found");
             }
             "get_run_file" => {}
+            "resolve_package" => assert_eq!(out["error"]["code"], "unavailable"),
             _ => assert_ne!(res["isError"], true, "{tool} failed: {out}"),
         }
     }
