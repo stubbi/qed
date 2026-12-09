@@ -79,6 +79,46 @@ The credential ID (not the token) is written to stderr; revoke it with
 Issue credentials only once every replica and the worker have converged on the compatible
 admission release and its migrations, including during rollbacks.
 
+## Checked Lean packages
+
+Public dependency lookup requires a pinned source commit and toolchain manifest digest.
+`GET /api/v1/packages/resolve`
+takes `repository` (canonical HTTPS repository key without the scheme), `commit` (40 lowercase
+hexadecimal digits), `subdirectory` (empty for the root), `toolchain_manifest_sha256` and optional
+`limit` (1 to 64). Each admission names the exact manifest, Lake transport, finished run,
+attestation and signed log inclusion. An empty `admissions` array is a registry miss. When
+`ambiguous` is true, choose exact coordinates before fetching. `has_more` means the limit was reached.
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /api/v1/packages/{manifest}/{transport}/objects/{kind}` | Exact immutable object bytes |
+| `GET /api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}` | Stock Lake revision mapping (`file` is the full Git commit plus `.jsonl`) |
+| `GET /api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}` | Stock Lake archive (`file` is its 16-digit lowercase Lake content hash plus `.art`) |
+
+Use the manifest's package name for Lake's scope, and the returned `revision_endpoint` and
+`artifact_endpoint` as service prefixes. They are bound to the exact manifest and transport.
+The Lake hash is an index inside these coordinates. It does not replace the independently checked
+SHA-256 identity or the signed verification.
+
+Object kinds and the exact query fields each accepts:
+
+| Kind | Query fields |
+| --- | --- |
+| `manifest`, `source_tree`, `toolchain_manifest`, `build_profile`, `transport`, `mapping` | none |
+| `file` | `path` from the manifest |
+| `module_view` | `module` |
+| `archive` | `input_hash`, `lake_hash` (16 lowercase hexadecimal digits each) |
+| `coverage`, `synthetic_root` | `verification_id`, `attestation_sha256` |
+| `coverage_view` | `verification_id`, `attestation_sha256`, `observer` (lean or lean4lean), `target` |
+
+The service checks the full object's immutable provider version, length and SHA-256 before sending.
+Every successful object answer carries `X-QED-SHA256` and `Content-Length`. There is no range or
+provider redirect. Delivery is available only while the exact signed public admission and current
+source policy permit it; responses are marked `no-store`. A missing, disabled or busy service
+does not establish a proof verdict. Rebuild the pinned dependency from source on a miss.
+Verify the manifest, transport, coverage and public log evidence independently for use as checked
+dependencies. Stock Lake by itself does not do that verification.
+
 ## Drafts and published revisions
 
 Draft endpoints use a QED access token, made in `/settings`, in the Authorization header.

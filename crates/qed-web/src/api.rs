@@ -201,6 +201,29 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
+    (
+        "/packages/resolve",
+        &[
+            "repository",
+            "commit",
+            "subdirectory",
+            "toolchain_manifest_sha256",
+            "limit",
+        ],
+    ),
+    (
+        "/packages/{manifest}/{transport}/objects/{kind}",
+        &[
+            "path",
+            "module",
+            "input_hash",
+            "lake_hash",
+            "verification_id",
+            "attestation_sha256",
+            "observer",
+            "target",
+        ],
+    ),
     ("/modules/{key}", &["verification_id"]),
     ("/modules/{key}/compiled", &["verification_id"]),
     (

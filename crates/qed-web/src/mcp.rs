@@ -269,6 +269,14 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::ModuleMatch>())
         .with_annotations(read_only("Has QED compiled this module?")),
         Tool::new(
+            "resolve_package",
+            "Find currently admitted public Lean dependency packages by exact repository key, Git commit, source directory and toolchain manifest SHA-256. The results give verified status and date, signed evidence coordinates, exact immutable manifests and stock Lake endpoint prefixes. If ambiguous, select the exact result; a cache hit is not itself proof verification. No matches does not mean the source is invalid.",
+            input::<crate::packages::ResolvePackage>(),
+        )
+        .with_title("Resolve a checked Lean package")
+        .with_raw_output_schema(output::<crate::packages::ResolvePackageResponse>())
+        .with_annotations(read_only("Resolve a checked Lean package")),
+        Tool::new(
             "get_module",
             "One module record by its key: the compiled module's SHA-256, size and download URL, its status, the date of the run behind it, and the verification and attestation whose build step compiled it. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
             input::<ModuleArgs>(),
@@ -559,6 +567,10 @@ impl QedMcp {
                 let viewer = crate::modules::viewer(st, headers).await?;
                 let a: crate::modules::FindModuleBody = read_args(name, args)?;
                 done(crate::modules::find_json(st, &a, viewer).await?)
+            }
+            "resolve_package" => {
+                let a: crate::packages::ResolvePackage = read_args(name, args)?;
+                done(crate::packages::resolve_json(st, &a).await?)
             }
             "get_module" => {
                 let viewer = crate::modules::viewer(st, headers).await?;

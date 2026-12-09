@@ -23,6 +23,7 @@ mod native_discovery;
 pub mod net;
 pub mod og;
 pub mod openapi;
+pub mod packages;
 pub mod pages;
 pub mod passkey;
 mod proof_graph;
@@ -76,6 +77,19 @@ pub fn app(st: Shared) -> Router {
         .route("/modules/find", post(modules::find))
         .route("/modules/{key}", get(modules::get))
         .route("/modules/{key}/compiled", get(modules::compiled))
+        .route("/packages/resolve", get(packages::resolve))
+        .route(
+            "/packages/{manifest}/{transport}/objects/{kind}",
+            get(packages::object),
+        )
+        .route(
+            "/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}",
+            get(packages::revision),
+        )
+        .route(
+            "/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}",
+            get(packages::archive),
+        )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
         .route(
@@ -110,6 +124,8 @@ pub fn app(st: Shared) -> Router {
                     header::HeaderName::from_static("ratelimit-limit"),
                     header::HeaderName::from_static("ratelimit-remaining"),
                     header::HeaderName::from_static("ratelimit-reset"),
+                    header::HeaderName::from_static("x-qed-sha256"),
+                    header::ETAG,
                 ])
                 .max_age(Duration::from_secs(86400)),
         );

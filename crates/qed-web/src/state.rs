@@ -26,6 +26,8 @@ pub struct AppState {
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
     /// and the attestation hold.
     pub blobs: Option<Arc<dyn BlobStore>>,
+    /// The separately pinned, public exact-version package reader.
+    pub registry_packages: Option<crate::packages::RegistryServing>,
     /// The compiled-module downloads under way, and their bounds.
     pub downloads: Arc<crate::downloads::Downloads>,
     /// One verified, bounded private dependency report at a time, including its response bytes.
@@ -74,6 +76,7 @@ impl AppState {
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
+            registry_packages: None,
             downloads: Arc::default(),
             dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             course: Arc::new(crate::course::Course::builtin()),

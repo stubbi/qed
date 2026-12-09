@@ -574,3 +574,28 @@ conflicting policy configurations concurrently. A disabled configuration must
 reconcile to a disabled row. The independent web pins remain necessary during
 an update. The internal selected allocation version still needs exact-byte
 verification before it is sent to a client.
+
+## Public read surface
+
+The web service uses the public reader role to discover exact signed admissions and resolve
+logical objects. Configure the same `QED_REGISTRY_STORE_SHA256`,
+`QED_REGISTRY_PUBLIC_SOURCES` and `QED_REGISTRY_LOG_KEY_HEX` as the authoritative worker.
+The worker reconciles the current source policy into the database; every public lookup requires
+both the worker's current policy and the web process's pins. With no configured pins, the
+package delivery service is disabled.
+
+Set `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_ENDPOINT` (HTTPS) and
+`QED_ARTIFACTS_REGION` to the selected store namespace, without a prefix. The web reader
+requires a separate explicitly supplied credential in `QED_REGISTRY_READ_ACCESS_KEY_ID` and
+`QED_REGISTRY_READ_SECRET_ACCESS_KEY` (optional `QED_REGISTRY_READ_SESSION_TOKEN`). Its
+provider policy allows exact-version reads only under the public `allocations/` namespace.
+There is no implicit worker credential fallback. Qualify the concrete credential and provider
+policy before enabling delivery.
+
+The REST and MCP contracts are in [api.md](api.md) and [mcp.md](mcp.md). Every object read
+selects an exact immutable provider version, verifies the whole bounded object and checks current
+policy a second time before returning bytes. Each web process holds at most eight simultaneous
+package responses of at most 16 MiB each. Each provider read has a 30-second deadline. Only
+checked immutable package-name and revision metadata are cached, with a 256-entry bound;
+cached metadata grants no permission to fetch bytes. Stock Lake uses the package name as scope
+and the exact manifest and transport endpoint prefixes.

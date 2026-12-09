@@ -40,6 +40,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words; without `query`, newest first. `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash. `exact` holds hash matches only. From text, candidates: `similar` (`match: same_shape` once the name, bound variable names and notation are set aside, binder types included; `similar_statement` with a score from 0 to 1) and `negations` (`match: negated_shape`, statements that read as its negation). A candidate can state something else; read it before relying on it. `parsed: false` says the text does not read as Lean |
 | `find_module` | Has QED compiled this module? | true | A Lean module by `environment`, `module`, `source_sha256`, `imports` (the compiled SHA-256 of each module compiled before it in the same run) and optional `lean_sha256` and `environment_image`. `module` holds the record when QED has one: a compiled module that a QED run built and every counted kernel of that run replayed, with its status (`kernels_accepted` or `unchecked`: what the kernels did), the date of that run in `verification.finished_at`, its attestation and `compiled.url`. A module may declare axioms or contain `sorry`, whatever its status. A verification client's credential (`Bearer qedv_…`) also finds its own private modules |
+| `resolve_package` | Resolve a checked Lean package | true | Exact public repository key, commit, subdirectory and toolchain manifest SHA-256; each result gives signed evidence, exact manifest and transport and stock Lake endpoint prefixes. Ambiguity requires a choice |
 | `get_module` | Get a module record | true | The same record by its `key` |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
@@ -84,6 +85,7 @@ search_theorems	true	Search verified theorems
 search_native_proofs	true	Search published QED proofs
 find_statement	true	Has this been proved already?
 find_module	true	Has QED compiled this module?
+resolve_package	true	Resolve a checked Lean package
 get_module	true	Get a module record
 get_theorem	true	Get a theorem
 list_fields	true	List fields
