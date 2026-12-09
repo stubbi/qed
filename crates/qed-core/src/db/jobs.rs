@@ -17,6 +17,9 @@ use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+mod elastic;
+pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
+
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
 macro_rules! room_reading {
@@ -135,17 +138,25 @@ pub async fn claim(
 /// last place.
 pub const CLAIM_LOCK: &str = "qed:claim-verify";
 
+async fn lock_claim(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(CLAIM_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 // Choose the eligible queue before scanning it. When verify jobs cannot be claimed, the extra
 // predicate uses the partial index on other ready work, regardless of the verify backlog.
 macro_rules! claim_sql {
     ($extra:literal) => {
         concat!(
-            "update jobs set state = 'running', locked_by = $1, locked_at = now(),
-                    lease_expires_at = now() + make_interval(secs => $3), attempts = attempts + 1,
-                    waiting_since = null, updated_at = now()
+            "update jobs set state = 'running', locked_by = $1, locked_at = statement_timestamp(),
+                    lease_expires_at = statement_timestamp() + make_interval(secs => $3), attempts = attempts + 1,
+                    waiting_since = null, updated_at = statement_timestamp()
              where id = (
                  select id from jobs
-                 where state = 'queued' and run_after <= now()
+                 where state = 'queued' and run_after <= statement_timestamp()
                    and kind = any($2) and cost_class = any($4) ",
             $extra,
             " order by priority, cost_class, run_after
@@ -171,11 +182,9 @@ pub async fn claim_within(
     verify_budget: Option<i64>,
 ) -> anyhow::Result<Option<Job>> {
     let mut tx = pool.begin().await?;
+    // An unbounded fixed-class claim also participates in the shared lock.
+    lock_claim(&mut tx).await?;
     let statement = if let Some(budget) = verify_budget {
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(CLAIM_LOCK)
-            .execute(&mut *tx)
-            .await?;
         // Read the count after the lock, so it sees every claim committed under it.
         let within: bool = sqlx::query_scalar(
             "select count(*) < $1 from jobs where state = 'running' and kind = 'verify'",
@@ -199,6 +208,10 @@ pub async fn claim_within(
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
+    claimed_job(row)
+}
+
+fn claimed_job(row: Option<sqlx::postgres::PgRow>) -> anyhow::Result<Option<Job>> {
     row.map(|r| {
         Ok(Job {
             id: r.try_get("id")?,
@@ -1816,3 +1829,6 @@ mod tests {
         assert_eq!((a, again), (b, false));
     }
 }
+
+#[cfg(test)]
+mod elastic_tests;
