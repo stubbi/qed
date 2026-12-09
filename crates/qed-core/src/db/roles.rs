@@ -311,7 +311,8 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let writable = kind == "r" || kind == "p";
         let artifact = ARTIFACT_LEDGER.contains(&table.as_str());
         let artifact_writer = table == "registry_artifact_writers";
-        let ordinary = writable && !evidence && !migrations && !artifact;
+        let library_request = table == "registry_library_requests";
+        let ordinary = writable && !evidence && !migrations && !artifact && !library_request;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -331,7 +332,7 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, "select") => SIGNER_READS.contains(&table.as_str()),
                     (SIGNER, "insert") => SIGNER_APPENDS.contains(&table.as_str()),
                     (SIGNER, _) => false,
-                    (WEB, "select") => !artifact,
+                    (WEB, "select") => !artifact && !library_request,
                     (_, "select") => true,
                     (WORKER, "insert") => {
                         ordinary || artifact || WORKER_APPENDS.contains(&table.as_str())
@@ -362,4 +363,32 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         }
     }
     assert!(wrong.is_empty(), "privileges that differ: {wrong:#?}");
+    // The pending library ledger grants the worker only inserts of the four
+    // prospective input columns. No current runtime role may attach a job.
+    for column in [
+        "request_id",
+        "scope_id",
+        "build_key",
+        "build_inputs",
+        "pending_slot",
+        "job_id",
+        "requested_at",
+    ] {
+        let permitted: bool = sqlx::query_scalar(
+            "select has_column_privilege($1, 'registry_library_requests', $2, 'insert')",
+        )
+        .bind(WORKER)
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            permitted,
+            matches!(
+                column,
+                "scope_id" | "build_key" | "build_inputs" | "pending_slot"
+            ),
+            "library request insert: {column}"
+        );
+    }
 }

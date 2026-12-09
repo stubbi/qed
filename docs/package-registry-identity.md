@@ -257,3 +257,35 @@ and cache bytes, use a private writable cache rather than a shared mutable one, 
 bind the qualified restore behavior and actual effective import paths and hashes to
 readback evidence. The emitted paths are logical destinations, not authority to mount
 or read them. A Lake cache hit or successful build alone cannot establish these checks.
+
+## Pending library builds
+
+A resolved scoped build key selects one durable library request. The
+`registry_library_requests` ledger stores exact canonical `BuildInputs` bytes.
+Postgres independently binds their SHA-256 to the key. The request adapter
+validates the canonical encoding and compares the stored bytes before returning
+an existing ID. Public and owner scopes are separate. The caller must resolve
+and authorize the scope before calling the adapter.
+
+Pending requests have no job ID. There are at most 256 pending requests across
+scopes, with a unique bounded pending slot per request. At the limit an existing
+exact request still returns its original ID. Selecting a free slot is
+serialized in one database transaction. SQL constraints enforce the bound.
+This limit is an initial policy for requests awaiting a scheduler, not a count
+of running verifications or provisioned workers.
+
+When the library scheduler is qualified it must insert one ordinary `library`
+job into `jobs`, associate that ID and free the pending slot atomically. Jobs
+remain the sole runnable queue. This cut does not create that job, claim leases,
+assign capacity or authorize an artifact write. No existing worker or API calls
+the adapter. The worker role may read and append pending records, but may not
+attach a job, replace an input or delete a request. The site and signer have no
+access to these records.
+
+Before any library job is enqueued, the library scheduler must qualify its
+capacity gate, lease fencing, durable step allocations, adoption and readback.
+The existing claim path treats non-`verify` kinds as outside the verify budget;
+its expired lease release and worker shutdown update every matching running
+job, including future library jobs. The ordinary worker must exclude library
+jobs from those operations and from its reaper once the dedicated library
+scheduler owns them. The initial ledger changes none of that ordinary behavior.
