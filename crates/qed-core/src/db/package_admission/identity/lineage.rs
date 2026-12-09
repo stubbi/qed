@@ -266,8 +266,18 @@ pub(super) fn validate_dependent_lineage(
 #[derive(Deserialize)]
 struct ViewHeader {
     schema: String,
+    observer_schema: String,
+    lean_githash: String,
     target: String,
     mode: String,
+    global_level: String,
+    import_state: String,
+    finalizer: String,
+    load_ir_sig: bool,
+    finalized_is_module: bool,
+    trust_level: u32,
+    ordinary_names_disjoint: bool,
+    ordinary_selected_constants_match: bool,
     toolchain_manifest_sha256: String,
     roots: Vec<ImportOrigin>,
     toolchain_root_index: usize,
@@ -327,7 +337,20 @@ pub(super) fn validate_dependent_view(
         .collect::<Vec<_>>();
     ensure!(
         v.schema == DEPENDENT_VIEW_SCHEMA
-            && v.target == module.identity.module
+            && v.observer_schema == "qed.module-import-observation/v2"
+            && v.lean_githash == "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
+            && v.global_level == "private"
+            && v.import_state == "isolated-core"
+            && v.finalizer == "Lean.Environment.finalizeImport"
+            && !v.load_ir_sig
+            && v.finalized_is_module
+            && v.trust_level == 0
+            && v.ordinary_names_disjoint
+            && v.ordinary_selected_constants_match,
+        "dependent normalized observer profile differs"
+    );
+    ensure!(
+        v.target == module.identity.module
             && v.mode == "module"
             && v.toolchain_manifest_sha256 == module.identity.toolchain_manifest_sha256
             && v.roots == roots

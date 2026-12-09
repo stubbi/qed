@@ -413,7 +413,7 @@ async fn v3_fixture(
     review: &str,
     children: &[crate::db::package_admission::RegistryAdmissionDependency],
 ) -> anyhow::Result<PackageFixture> {
-    v3_fixture_mutated(admin, label, root, review, children, |_| {}).await
+    v3_fixture_mutated(admin, label, root, review, children, |_| {}, |_| {}).await
 }
 
 async fn v3_fixture_mutated(
@@ -423,6 +423,7 @@ async fn v3_fixture_mutated(
     review: &str,
     children: &[crate::db::package_admission::RegistryAdmissionDependency],
     mutate: impl FnOnce(&mut serde_json::Value),
+    mutate_view: impl FnOnce(&mut serde_json::Value),
 ) -> anyhow::Result<PackageFixture> {
     let mut f =
         PackageFixture::with_label(admin, true, false, &"a".repeat(64), label, review).await?;
@@ -519,9 +520,9 @@ async fn v3_fixture_mutated(
     let raw_view = if children.is_empty() {
         b"{\"fixture_view\":true}".to_vec()
     } else {
-        canonical::to_vec_of(
-            &serde_json::json!({"schema":DEPENDENT_VIEW_SCHEMA,"target":module,"mode":"module","toolchain_manifest_sha256":f.version.build.toolchain_manifest_sha256,"roots":roots,"toolchain_root_index":0,"effective_search_order":(0..roots.len()).chain([0]).collect::<Vec<_>>(),"direct_imports":view_imports,"modules":view_modules,"parts":view_parts,"target_loaded_oleans":[own_part]}),
-        )?
+        let mut view = serde_json::json!({"schema":DEPENDENT_VIEW_SCHEMA,"observer_schema":"qed.module-import-observation/v2","lean_githash":"819816b2e0a3bf405af45ae5c7af2491d8f5bee6","global_level":"private","import_state":"isolated-core","finalizer":"Lean.Environment.finalizeImport","load_ir_sig":false,"finalized_is_module":true,"trust_level":0,"ordinary_names_disjoint":true,"ordinary_selected_constants_match":true,"target":module,"mode":"module","toolchain_manifest_sha256":f.version.build.toolchain_manifest_sha256,"roots":roots,"toolchain_root_index":0,"effective_search_order":(0..roots.len()).chain([0]).collect::<Vec<_>>(),"direct_imports":view_imports,"modules":view_modules,"parts":view_parts,"target_loaded_oleans":[own_part]});
+        mutate_view(&mut view);
+        canonical::to_vec(&view)?
     };
     m.identity.closure_sha256 = hash(&raw_view);
     m.key = m.identity.key()?;
@@ -923,6 +924,7 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
             &"8".repeat(64),
             std::slice::from_ref(&a),
             mutate,
+            |_| {},
         )
         .await?;
         let mut input = bad.pending_input();
@@ -934,6 +936,39 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
         assert!(
             format!("{err:#}").contains(expected),
             "unexpected refusal: {err:#}"
+        );
+    }
+    // Rebind malformed normalized bytes into the module, manifest, coverage and
+    // newly sealed parent; admission must independently refuse the measured profile.
+    let bad_views = [
+        ("lean_githash", serde_json::json!("0".repeat(40))),
+        ("trust_level", serde_json::json!(1)),
+        ("ordinary_names_disjoint", serde_json::json!(false)),
+        (
+            "ordinary_selected_constants_match",
+            serde_json::json!(false),
+        ),
+    ];
+    for (i, (field, value)) in bad_views.into_iter().enumerate() {
+        let bad = v3_fixture_mutated(
+            &admin,
+            &format!("registry-view-bad-{i}"),
+            &format!("ViewBad{i}"),
+            &"8".repeat(64),
+            std::slice::from_ref(&a),
+            |_| {},
+            |view| view[field] = value,
+        )
+        .await?;
+        let mut input = bad.pending_input();
+        input.dependent = Some(DependentAdmissionInput {
+            raw_lock: &bad.raw_lock,
+            children: std::slice::from_ref(&a),
+        });
+        let error = pending.record(input).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("dependent normalized observer profile differs"),
+            "unexpected view refusal: {error:#}"
         );
     }
     // A sealed parent cannot select a child head that includes the parent or later
