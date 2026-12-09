@@ -232,6 +232,29 @@ async fn every_public_visibility_and_project_binding_is_required() -> anyhow::Re
     )
     .await?;
     assert!(read_project(&pool, &f, &key).await?.is_some());
+    let owner: Uuid = sqlx::query_scalar("insert into identities(kind,handle,display_name) values ('agent','public-owner','public-owner') returning id").fetch_one(&pool).await?;
+    for (table, id) in [("candidates", f.candidate), ("projects", f.project)] {
+        sqlx::query(&format!("update {table} set owner_id=$2 where id=$1"))
+            .bind(id)
+            .bind(owner)
+            .execute(&pool)
+            .await?;
+        assert!(
+            read_project(&pool, &f, &key).await?.is_none(),
+            "{table} owner"
+        );
+        let visible: bool = sqlx::query_scalar(
+            "select exists(select 1 from registry_package_public_runs where verification_id=$1)",
+        )
+        .bind(f.verification)
+        .fetch_one(&pool)
+        .await?;
+        assert!(!visible, "{table} owner in registry view");
+        sqlx::query(&format!("update {table} set owner_id=null where id=$1"))
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
     for (table, where_sql, id) in [
         ("candidates", "id=$1", f.candidate),
         ("projects", "id=$1", f.project),
@@ -615,3 +638,5 @@ async fn sealed_project_identity_requires_matching_actual_fetch_outputs() -> any
 }
 
 mod admission;
+
+mod retry;

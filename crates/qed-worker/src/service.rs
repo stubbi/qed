@@ -90,6 +90,12 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
             stopped.clone(),
         ));
     }
+    if serve && app.registry_packages.is_some() {
+        background.spawn(qed_worker::registry_retry::retry_loop(
+            app.clone(),
+            stopped.clone(),
+        ));
+    }
     tracing::info!(
         dois = trust.dois.is_some(),
         reviews = trust.reviews.is_some(),

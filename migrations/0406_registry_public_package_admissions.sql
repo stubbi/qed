@@ -141,9 +141,9 @@ join runs r on r.id=v.run_id and r.verification_id=v.id and r.state='finished'
     and r.runner='qed' and r.result='pass' and r.visibility='public' and r.owner_id is null
     and r.candidate_id is not distinct from v.candidate_id and r.environment_id=v.environment_id
     and r.subject_sha256=v.subject_sha256 and r.kind=v.kind and r.finished_at is not null
-join candidates c on c.id=v.candidate_id and c.kind='build' and c.visibility='public'
+join candidates c on c.id=v.candidate_id and c.kind='build' and c.visibility='public' and c.owner_id is null
 join builds b on b.id=v.build_id and b.visibility='public' and b.project_id=c.project_id and b.environment_id=v.environment_id
-join projects p on p.id=b.project_id and p.visibility='public'
+join projects p on p.id=b.project_id and p.visibility='public' and p.owner_id is null
 join environments e on e.id=v.environment_id
 where v.kind='project' and v.runner='qed' and v.result='pass' and v.visibility='public' and v.owner_id is null
     and c.source_id not in ('native','verification-requests')

@@ -283,10 +283,10 @@ const PROJECT_EXACT_SQL: &str = concat!(
             case when octet_length(e.packages::text) <= 1048576 then e.packages end as environment_packages
        from verifications v ",
     matching_run!(),
-    " join candidates c on c.id = v.candidate_id and c.kind = 'build' and c.visibility = 'public'
+    " join candidates c on c.id = v.candidate_id and c.kind = 'build' and c.visibility = 'public' and c.owner_id is null
        join builds build on build.id = v.build_id and build.visibility = 'public'
             and build.project_id = c.project_id and build.environment_id = v.environment_id
-       join projects p on p.id = build.project_id and p.visibility = 'public'
+       join projects p on p.id = build.project_id and p.visibility = 'public' and p.owner_id is null
        join environments e on e.id = v.environment_id
        left join log_entries le on le.verification_id = v.id
        where v.id = $1 and v.attestation_sha256 = $2

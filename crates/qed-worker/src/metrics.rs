@@ -454,8 +454,53 @@ pub async fn serve_health(addr: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+static REGISTRY_CAPTURE_OUTCOMES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_registry_capture_outcomes_total",
+                "Public registry capture recovery outcomes",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    );
+    for outcome in [
+        "ledger_fault",
+        "capture_fault",
+        "storage_fault",
+        "captured",
+        "recapture_queued",
+        "recovered",
+        "exhausted",
+        "ineligible",
+    ] {
+        counter.with_label_values(&[outcome]);
+    }
+    counter
+});
+
+pub(crate) fn registry_capture_outcome(outcome: &'static str, n: u32) {
+    REGISTRY_CAPTURE_OUTCOMES
+        .with_label_values(&[outcome])
+        .inc_by(u64::from(n));
+}
+
+pub(crate) fn init_registry_capture_outcomes() {
+    LazyLock::force(&REGISTRY_CAPTURE_OUTCOMES);
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_outcomes_are_exposed_from_startup() {
+        super::init_registry_capture_outcomes();
+        super::registry_capture_outcome("storage_fault", 1);
+        let text = super::render();
+        assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"storage_fault\"} 1"));
+        assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"exhausted\"} 0"));
+    }
+
     #[test]
     fn kubernetes_phase_histogram_observes_attempts_but_not_missing_samples() {
         use qed_verify::telemetry::{KubernetesAttemptTiming, KubernetesStepTiming};

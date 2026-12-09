@@ -1264,3 +1264,86 @@ async fn archive_readback_requires_exact_files_trace_and_actual_terminal_evidenc
     assert!(sealed_strict_execution(&step, &image).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn durable_pending_capture_recovers_interrupted_marker_without_rebuild() -> anyhow::Result<()>
+{
+    use crate::db::package_capture_retry::{self as retry, CaptureAttempt, RetryProfile};
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::with_options(&admin, true, false).await?;
+    sqlx::query("update projects set licence='MIT' where id=$1")
+        .bind(f.proof.project)
+        .execute(&admin)
+        .await?;
+    let rule = RegistrySourceRule {
+        repository: f.version.build.repository.clone(),
+        commit: f.version.build.commit.clone(),
+        subdirectory: f.version.build.subdirectory.clone(),
+        licence: "MIT".into(),
+        licence_sha256: "b".repeat(64),
+    };
+    let policy = RegistryPolicy::from_values(&|name| match name {
+        "QED_REGISTRY_STORE_SHA256" => Some(f.store.digest().into()),
+        "QED_REGISTRY_PUBLIC_SOURCES" => Some(serde_json::to_string(&[&rule]).unwrap()),
+        "QED_REGISTRY_LOG_KEY_HEX" => Some(hex::encode(signer(1).1.as_bytes())),
+        _ => None,
+    })?
+    .unwrap();
+    crate::db::package_admission::reconcile_public_package_policy(&admin, Some(&policy)).await?;
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let profile = RetryProfile {
+        policy: &policy,
+        profile_sha256: &f.profile.digest()?,
+    };
+    let mut conn = worker.acquire().await?;
+    let marker = retry::record_attempt(
+        &mut conn,
+        profile,
+        CaptureAttempt {
+            input: CandidateInput::initial(f.proof.candidate),
+            verification_id: f.proof.verification,
+            job_id: f.proof.job,
+            environment: "test-public",
+            rule: &rule,
+            materializing: true,
+        },
+    )
+    .await?
+    .unwrap();
+    drop(conn);
+    // The independently validated capture has reached the durable queue, then
+    // the uploader stopped before acknowledging completion of the marker.
+    f.select_all(&admin, None).await?;
+    let pending = PendingPackageIndex::new(
+        worker.clone(),
+        f.store.clone(),
+        CurrentSourcePolicy::new(policy.policy_sha256.clone(), policy.review_digests.clone())?,
+    )?;
+    let mut input = f.pending_input();
+    input.entitlement.policy_sha256 = &policy.policy_sha256;
+    input.entitlement.review_evidence_sha256 = &policy.review_digests[0];
+    pending.record(input).await?;
+    sqlx::query(
+        "update registry_package_capture_retries set due_at=now()-interval '1 minute' where id=$1",
+    )
+    .bind(marker)
+    .execute(&admin)
+    .await?;
+    assert_eq!(
+        retry::schedule(&worker, profile).await?,
+        retry::RetryTick {
+            recovered: 1,
+            ..Default::default()
+        }
+    );
+    let ledger: (String, i32, Option<Uuid>) = sqlx::query_as(
+        "select state,retries,retry_job_id from registry_package_capture_retries where id=$1",
+    )
+    .bind(marker)
+    .fetch_one(&admin)
+    .await?;
+    assert_eq!(ledger, ("captured".into(), 0, None));
+    Ok(())
+}
