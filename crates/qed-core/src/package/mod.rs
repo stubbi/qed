@@ -10,6 +10,7 @@ mod build;
 mod check;
 mod closure;
 mod lake;
+mod lake_source;
 mod manifest;
 mod module;
 
@@ -26,6 +27,7 @@ pub use closure::{
     ToolchainModuleParts, ToolchainSelection, resolve_closure,
 };
 pub use lake::{LAKE_TRANSPORT_SCHEMA, LakeArchive, LakeMapRow, LakeMapping, LakeTransport};
+pub use lake_source::{LakeGitPin, LakeSourcePins};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,
