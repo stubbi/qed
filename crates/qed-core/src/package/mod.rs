@@ -15,6 +15,7 @@ mod closure;
 mod lake;
 mod lake_override;
 mod lake_source;
+mod lineage;
 mod manifest;
 mod module;
 mod public_policy;
@@ -43,6 +44,10 @@ pub use lake_override::{
     LakeOverrideProjection, LakeOverrideVersion, REGISTRY_LAYOUT_V1, project_lake_overrides,
 };
 pub use lake_source::{LakeGitPin, LakeSourcePins};
+pub use lineage::{
+    MAX_REGISTRY_DEPENDENCIES, RegistryDependencyEvidence, SelectedDependencyLineage,
+    validate_registry_lineage,
+};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,

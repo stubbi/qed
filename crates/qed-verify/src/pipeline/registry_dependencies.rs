@@ -4,36 +4,28 @@
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
 use qed_core::package::{
-    LakeGitPin, LakeSourcePins, LakeTransport, PackageVersion, SourceTree,
-    artifacts::ArtifactDigest,
+    LakeGitPin, LakeSourcePins, LakeTransport, MAX_REGISTRY_DEPENDENCIES, PackageVersion,
+    SelectedDependencyLineage, SourceTree, artifacts::ArtifactDigest, validate_registry_lineage,
 };
 use std::{collections::BTreeMap, io::Write, path::Path, time::Duration};
 
 use super::registry_project::RegistryProducerProfile;
 use crate::registry_delivery::{ArtifactSource, FrozenArtifactDirectory};
 
-const MAX_PACKAGES: usize = 8;
 const MAX_PACKAGE_OBJECTS: usize = 1024;
 const MAX_PACKAGE_BYTES: u64 = 128 << 20;
 const MAX_CLOSURE_OBJECTS: usize = 2048;
 const MAX_CLOSURE_BYTES: u64 = 256 << 20;
 pub(super) const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A separately admitted dependency from the trusted registry reader. The producer
-/// never accepts these coordinates from a project or from a cache hit alone.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct RegistryDependencyEvidence {
-    pub manifest_sha256: String,
-    pub transport_sha256: String,
-    pub verification_id: uuid::Uuid,
-    pub attestation_sha256: String,
-    pub signed_head_seq: u64,
-    pub signed_head_sha256: String,
-}
+// Reexport the shared typed contract for downstream resolver adapters.
+pub use qed_core::package::RegistryDependencyEvidence;
 
 pub struct RegistryDependencySelection {
     pub evidence: RegistryDependencyEvidence,
     pub manifest: PackageVersion,
+    pub source_pins: LakeSourcePins,
+    pub dependencies: Vec<RegistryDependencyEvidence>,
     pub source_tree: SourceTree,
     pub transport: LakeTransport,
     pub raw_mapping: Vec<u8>,
@@ -119,7 +111,7 @@ pub(super) async fn resolve_lock(
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RegistryDependencySelection>> {
     ensure!(
-        pins.pins().len() <= MAX_PACKAGES,
+        pins.pins().len() <= MAX_REGISTRY_DEPENDENCIES,
         "registry dependency closure exceeds the qualified package count"
     );
     tokio::time::timeout_at(deadline, async {
@@ -144,6 +136,16 @@ pub(super) async fn resolve_lock(
             );
             selected.push(d);
         }
+        let lineage = selected
+            .iter()
+            .map(|d| SelectedDependencyLineage {
+                manifest: &d.manifest,
+                evidence: &d.evidence,
+                source_pins: &d.source_pins,
+                dependencies: &d.dependencies,
+            })
+            .collect::<Vec<_>>();
+        validate_registry_lineage(pins, &lineage)?;
         Ok(selected)
     })
     .await?

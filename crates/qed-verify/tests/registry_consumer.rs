@@ -16,10 +16,10 @@ use qed_core::{
     blob::LocalBlobStore,
     package::{
         Artifact, ArtifactRole, BuildInputs, DependencyEdge, ImportOrigin, ImportPart, LakeArchive,
-        LakeGitPin, LakeMapping, LakeTransport, Layout, MODULE_KEY_SCHEMA, ModuleIdentity,
-        ModuleImport, ModulePart, ModuleRecord, PACKAGE_BUILD_SCHEMA, PACKAGE_VERSION_SCHEMA,
-        PackageVersion, PartKind, Platform, RegistryBuildProfile, SourceTree, SourceTreeEntry,
-        ToolchainManifest, ToolchainModuleParts,
+        LakeGitPin, LakeMapping, LakeSourcePins, LakeTransport, Layout, MODULE_KEY_SCHEMA,
+        ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PACKAGE_BUILD_SCHEMA,
+        PACKAGE_VERSION_SCHEMA, PackageVersion, PartKind, Platform, RegistryBuildProfile,
+        SourceTree, SourceTreeEntry, ToolchainManifest, ToolchainModuleParts,
     },
     run::{RunResult, StepRecord, StepVerdict},
     sha256_hex,
@@ -208,15 +208,14 @@ fn selection(
     } else {
         json!([])
     };
+    let raw_lock = manifest_json(dep.package, inherited_pins);
+    let source_pins = LakeSourcePins::parse(&raw_lock)?;
     let input = dep.input;
     let archive_hash = dep.archive;
     let (oh, ih, ch) = (dep.olean_hash, dep.ilean_hash, dep.c_hash);
     for (path, bytes) in [
         (dep.source().as_str(), source.as_bytes()),
-        (
-            "lake-manifest.json",
-            manifest_json(dep.package, inherited_pins).as_slice(),
-        ),
+        ("lake-manifest.json", raw_lock.as_slice()),
         ("lakefile.toml", config.as_bytes()),
         ("lean-toolchain", b"leanprover/lean4:v4.33.1\n"),
     ] {
@@ -349,17 +348,33 @@ fn selection(
             bytes: archive.len() as u64,
         }],
     )?;
+    let pin = LakeSourcePins::parse(&manifest_json(
+        "fixture",
+        json!([dep.pin(false, DEP_COMMIT)]),
+    ))?
+    .pins()[0]
+        .clone();
+    let seq = if dep.package == "base" { 8 } else { 4 };
     let evidence = RegistryDependencyEvidence {
+        pin,
+        build_key: manifest.build_key.clone(),
         transport_sha256: transport.digest(&manifest_sha256, &mapping)?,
         manifest_sha256,
         verification_id: Uuid::from_u128(if dep.package == "base" { 1 } else { 2 }),
         attestation_sha256: "5".repeat(64),
-        signed_head_seq: 10,
+        log_entry_seq: seq,
+        log_entry_sha256: "3".repeat(64),
+        signed_head_seq: seq + 1,
         signed_head_sha256: "6".repeat(64),
+        signing_key_sha256: "a".repeat(64),
     };
     Ok(RegistryDependencySelection {
         evidence,
         manifest,
+        source_pins,
+        dependencies: inherited
+            .map(|d| vec![d.evidence.clone()])
+            .unwrap_or_default(),
         source_tree,
         transport,
         raw_mapping,
@@ -375,6 +390,15 @@ enum Mode {
     MissingSecond,
     RevokedAfterFetch,
     ReplayRejected,
+    MissingCommittedChild,
+    DifferentChildTransport,
+    DifferentChildVerification,
+    DifferentChildEntry,
+    DifferentChildHead,
+    DifferentChildKey,
+    WrongChildFlag,
+    DifferentChildLock,
+    WrongRootPin,
 }
 impl Mode {
     fn builds_from_registry(self) -> bool {
@@ -418,7 +442,34 @@ impl RegistryDependencyResolver for Resolver {
             None
         };
         // ChangedRevision deliberately returns another commit's manifest.
-        let selected = selection(profile, work.parent().unwrap(), dep, inherited.as_ref())?;
+        let mut selected = selection(profile, work.parent().unwrap(), dep, inherited.as_ref())?;
+        selected.evidence.pin = pin.clone();
+        if dep.package == "base" && self.shape == Shape::Transitive {
+            match self.mode {
+                Mode::MissingCommittedChild => selected.dependencies.clear(),
+                Mode::DifferentChildTransport => {
+                    selected.dependencies[0].transport_sha256 = "9".repeat(64)
+                }
+                Mode::DifferentChildVerification => {
+                    selected.dependencies[0].verification_id = Uuid::from_u128(9)
+                }
+                Mode::DifferentChildEntry => {
+                    selected.dependencies[0].log_entry_sha256 = "9".repeat(64)
+                }
+                Mode::DifferentChildHead => {
+                    selected.dependencies[0].signed_head_sha256 = "9".repeat(64)
+                }
+                Mode::DifferentChildKey => {
+                    selected.dependencies[0].signing_key_sha256 = "9".repeat(64)
+                }
+                Mode::WrongChildFlag => selected.dependencies[0].pin.inherited = true,
+                Mode::DifferentChildLock => {
+                    selected.source_pins = LakeSourcePins::parse(&manifest_json("base", json!([])))?
+                }
+                Mode::WrongRootPin => selected.evidence.pin.inherited = true,
+                _ => {}
+            }
+        }
         budget.reserve(&selected.manifest, &selected.transport)?;
         self.evidence
             .lock()
@@ -924,6 +975,23 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
                 assert!(s.outputs["registry_dependency"].is_null());
             }
             for (evidence, dep) in selected.iter().zip(shape.deps()) {
+                // The sealed coordinates include the exact source lock pin, build identity,
+                // and independently checked log entry/key, not only a transport digest.
+                assert_eq!(evidence["pin"]["name"], dep.package);
+                assert_eq!(evidence["pin"]["repository"], "github.com/example/registry");
+                assert_eq!(evidence["pin"]["commit"], DEP_COMMIT);
+                assert_eq!(evidence["pin"]["subdirectory"], dep.subdir);
+                assert_eq!(
+                    evidence["pin"]["inherited"],
+                    shape == Shape::Transitive && dep.package == "other"
+                );
+                assert_eq!(evidence["build_key"].as_str().unwrap().len(), 64);
+                assert_eq!(evidence["log_entry_sha256"].as_str().unwrap().len(), 64);
+                assert_eq!(evidence["signing_key_sha256"].as_str().unwrap().len(), 64);
+                assert!(
+                    evidence["log_entry_seq"].as_u64().unwrap()
+                        <= evidence["signed_head_seq"].as_u64().unwrap()
+                );
                 let library = executor
                     .work
                     .join("dependencies")
@@ -998,6 +1066,23 @@ async fn two_independently_selected_direct_pins_are_fully_replayed() -> Result<(
 #[tokio::test]
 async fn direct_and_inherited_pins_are_fully_replayed() -> Result<()> {
     run(Mode::Selected, Shape::Transitive).await
+}
+#[tokio::test]
+async fn committed_child_lineage_cannot_be_replaced_or_omitted() -> Result<()> {
+    for mode in [
+        Mode::MissingCommittedChild,
+        Mode::DifferentChildTransport,
+        Mode::DifferentChildVerification,
+        Mode::DifferentChildEntry,
+        Mode::DifferentChildHead,
+        Mode::DifferentChildKey,
+        Mode::WrongChildFlag,
+        Mode::DifferentChildLock,
+        Mode::WrongRootPin,
+    ] {
+        run(mode, Shape::Transitive).await?;
+    }
+    Ok(())
 }
 #[tokio::test]
 async fn changed_second_pin_rejects_old_selection_and_falls_back() -> Result<()> {

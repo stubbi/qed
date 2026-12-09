@@ -19,8 +19,9 @@ use qed_core::{
         registry::CandidateInput,
     },
     package::{
-        LakeGitPin, LakeMapping, LakeTransport, PackageVersion, RegistryBuildProfile,
-        RegistryPolicy, RegistrySourceRule, Scope, SourceTree, SourceTreeEntry, ToolchainManifest,
+        ArtifactRole, LakeGitPin, LakeMapping, LakeSourcePins, LakeTransport,
+        MAX_REGISTRY_DEPENDENCIES, PackageVersion, RegistryBuildProfile, RegistryPolicy,
+        RegistrySourceRule, Scope, SourceTree, SourceTreeEntry, ToolchainManifest,
         artifacts::{
             ArtifactDigest, ArtifactStream,
             allocated::{
@@ -561,12 +562,7 @@ impl RegistryDependencyResolver for RegistryRuntime {
     ) -> anyhow::Result<()> {
         let admission = self.exact_dependency_admission(pin, profile).await?;
         ensure!(
-            admission.manifest_sha256 == evidence.manifest_sha256
-                && admission.transport_sha256 == evidence.transport_sha256
-                && admission.verification_id == evidence.verification_id
-                && admission.attestation_sha256 == evidence.attestation_sha256
-                && admission.signed_head_seq == evidence.signed_head_seq
-                && admission.signed_head_sha256 == evidence.signed_head_sha256,
+            dependency_evidence(pin, &admission) == *evidence,
             "dependency admission changed during closure resolution"
         );
         self.confirm_public_coverage(&admission).await
@@ -694,6 +690,49 @@ impl RegistryRuntime {
                 && manifest.build.build_profile_sha256 == profile.build.digest()?,
             "the selected dependency differs from its exact source and environment"
         );
+        let mut builds = att
+            .steps
+            .iter()
+            .filter(|s| s.name == "build:registry-project");
+        let build = builds
+            .next()
+            .context("signed dependency build step missing")?;
+        let lock = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "lake-manifest.json")
+            .context("selected dependency source lock missing")?;
+        ensure!(
+            builds.next().is_none()
+                && build.kind == qed_core::run::StepKind::Build
+                && build.counts
+                && build.verdict == qed_core::run::StepVerdict::Ok
+                && build.exit_code == Some(0)
+                && build.signal.is_none()
+                && build
+                    .outputs
+                    .get("registry_build_key")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&manifest.build_key)
+                && lock.role == ArtifactRole::Source
+                && lock.size <= 1 << 20
+                && build
+                    .outputs
+                    .get("registry_source_lock_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&lock.sha256),
+            "selected dependency differs from its signed build and source lock"
+        );
+        let dependencies = match build.outputs.get("registry_dependencies") {
+            Some(serde_json::Value::Array(list)) if list.len() < MAX_REGISTRY_DEPENDENCIES => {
+                serde_json::from_value::<Vec<RegistryDependencyEvidence>>(
+                    serde_json::Value::Array(list.clone()),
+                )?
+            }
+            // Previously admitted v2 leaves precede the flattened lineage contract.
+            None if manifest.build.dependency_edges.is_empty() => Vec::new(),
+            _ => anyhow::bail!("selected dependency lacks a bounded committed lineage"),
+        };
         let source_tree = SourceTree::from_canonical(
             &self
                 .read_public(&admission, PublicArtifact::SourceTree, None)
@@ -773,22 +812,42 @@ impl RegistryRuntime {
         }
         // Do not reuse permission after a visibility or policy change during delivery.
         self.confirm_public_coverage(&admission).await?;
-        let evidence = RegistryDependencyEvidence {
-            manifest_sha256: admission.manifest_sha256,
-            transport_sha256: admission.transport_sha256,
-            verification_id: admission.verification_id,
-            attestation_sha256: admission.attestation_sha256,
-            signed_head_seq: admission.signed_head_seq,
-            signed_head_sha256: admission.signed_head_sha256,
-        };
+        let raw_lock = tokio::fs::read(artifacts.path().join(&lock.sha256)).await?;
+        let source_pins = LakeSourcePins::parse(&raw_lock)?;
+        ensure!(
+            source_pins.sha256() == lock.sha256 && source_pins.bytes() == lock.size,
+            "dependency source lock differs from selected manifest"
+        );
+        let evidence = dependency_evidence(pin, &admission);
         Ok(RegistryDependencySelection {
             evidence,
             manifest,
+            source_pins,
+            dependencies,
             source_tree,
             transport,
             raw_mapping,
             artifacts,
         })
+    }
+}
+
+fn dependency_evidence(
+    pin: &LakeGitPin,
+    admission: &PublicPackageAdmission,
+) -> RegistryDependencyEvidence {
+    RegistryDependencyEvidence {
+        pin: pin.clone(),
+        build_key: admission.build_key.clone(),
+        manifest_sha256: admission.manifest_sha256.clone(),
+        transport_sha256: admission.transport_sha256.clone(),
+        verification_id: admission.verification_id,
+        attestation_sha256: admission.attestation_sha256.clone(),
+        log_entry_seq: admission.log_entry_seq,
+        log_entry_sha256: admission.log_entry_sha256.clone(),
+        signed_head_seq: admission.signed_head_seq,
+        signed_head_sha256: admission.signed_head_sha256.clone(),
+        signing_key_sha256: admission.signing_key_sha256.clone(),
     }
 }
 
