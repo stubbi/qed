@@ -1,0 +1,6 @@
+FormalConjecturesUtil
+FormalConjecturesForMathlib
+FormalConjectures.ErdosProblems.«101»
+FormalConjectures.ErdosProblems.«1052»
+FormalConjectures.ErdosProblems.«142»
+FormalConjectures.Wikipedia.AlspachConjecture

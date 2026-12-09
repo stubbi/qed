@@ -11,6 +11,11 @@ RUN mkdir -p /opt/qed-build-node \
  && tar -xzf /tmp/qed-node.tar.gz -C /opt/qed-build-node --strip-components=1 \
  && rm /tmp/qed-node.tar.gz
 ENV PATH=/opt/qed-build-node/bin:$PATH
+# curl for `lake exe cache get` in recipes that take Mathlib's published build
+# cache (ADR 0020). Build stage only: not in the final library image.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
 ARG ENVIRONMENT_ID
 COPY deploy/environments/${ENVIRONMENT_ID}/ /recipe/
 COPY deploy/environments/merge-libraries.sh /recipe/merge-libraries.sh

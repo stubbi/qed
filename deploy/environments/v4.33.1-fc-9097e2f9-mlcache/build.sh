@@ -1,0 +1,48 @@
+#!/bin/sh
+# No network. Check that fetch.sh left a complete build and write library.json.
+set -eu
+# shellcheck source=deploy/environments/v4.33.1-fc-9097e2f9-mlcache/inputs.sh
+. /recipe/inputs.sh
+mkdir -p "$HOME"
+cd "$WORKSPACE"
+printf '%s  %s\n' "$MANIFEST_SHA256" lake-manifest.json "$TOOLCHAIN_SHA256" lean-toolchain "$LAKEFILE_SHA256" lakefile.toml | sha256sum -c -
+test "$(git rev-parse HEAD)" = "$FC_COMMIT"
+# shellcheck disable=SC2046
+lake --no-build build $(cat /recipe/targets.txt)
+lean_hash="$(lean --githash)"
+printf '%s' "$lean_hash" | grep -Eq '^[0-9a-f]{40}$'
+# Use Lake's actual ordered import path, omitting the core toolchain paths
+# (the verifier prepends those itself). Refuse unexpected or escaping paths.
+paths="$(lake --no-cache env printenv LEAN_PATH)"
+printf '%s\n' "$paths" | tr ':' '\n' > /tmp/qed-library-paths
+{
+    printf '{"schema":"qed.library/v1","id":"%s","toolchain":"%s","lean_githash":"%s","packages":{"formal_conjectures":"%s"' "$ID" "$TOOLCHAIN" "$lean_hash" "$FC_COMMIT"
+    while read -r name rev; do
+        test "$(git -C ".lake/packages/$name" rev-parse HEAD)" = "$rev"
+        printf ',"%s":"%s"' "$name" "$rev"
+    done < /recipe/pins.tsv
+    printf '},"lean_path":['
+    sep=''
+    while IFS= read -r path; do
+        case "$path" in
+            "$TOOLCHAIN_DIR/lib/lean"|'') continue ;;
+            "$ROOT/"*) ;;
+            *) echo "unexpected Lake library directory: $path" >&2; exit 1 ;;
+        esac
+        # Some dependency packages have no Lean library; only built directories
+        # are useful. If it exists, it must resolve within this environment.
+        [ -d "$path" ] || continue
+        resolved="$(realpath "$path")"
+        case "$resolved" in "$ROOT/"*) ;; *) exit 1 ;; esac
+        relative="${path#"$ROOT/"}"
+        printf '%s' "$relative" | grep -Eq '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$'
+        printf '%s"%s"' "$sep" "$relative"
+        sep=','
+    done < /tmp/qed-library-paths
+    [ -n "$sep" ]
+    printf '],"packages_dir":"workspace/.lake/packages"}\n'
+} > "$ROOT/library.json"
+test -d "$WORKSPACE/.lake/build/lib/lean/FormalConjectures"
+test -d "$WORKSPACE/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib"
+cat "$ROOT/library.json"
+du -sh "$ROOT"

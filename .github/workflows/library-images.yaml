@@ -9,7 +9,7 @@ on:
         description: Reviewed library recipe
         required: true
         type: choice
-        options: [v4.33.1-fc-9097e2f9]
+        options: [v4.33.1-fc-9097e2f9, v4.33.1-fc-9097e2f9-mlcache]
       verify_image:
         description: Signed QED verifier image by immutable digest
         required: true
@@ -28,7 +28,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: qed-library-images
+  group: qed-library-images-${{ inputs.environment_id }}
   cancel-in-progress: false
 
 jobs:
