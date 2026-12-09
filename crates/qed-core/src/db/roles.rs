@@ -32,11 +32,12 @@ const WORKER_APPENDS: [&str; 5] = [
     "module_records",
 ];
 /// What the signer reads, and what it appends.
-const SIGNER_READS: [&str; 5] = [
+const SIGNER_READS: [&str; 6] = [
     "_sqlx_migrations",
     "log_entries",
     "log_heads",
     "log_head_anchors",
+    "log_rekor_attempts",
     "signing_keys",
 ];
 const SIGNER_APPENDS: [&str; 3] = ["log_heads", "log_head_anchors", "signing_keys"];
@@ -312,13 +313,19 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let artifact = ARTIFACT_LEDGER.contains(&table.as_str());
         let artifact_writer = table == "registry_artifact_writers";
         let library_request = table == "registry_library_requests";
+        let signer_attempts = table == "log_rekor_attempts";
         let package_index = table.starts_with("registry_package_");
         let package_policy = matches!(
             table.as_str(),
             "registry_package_active_policy" | "registry_package_capture_retries"
         );
-        let ordinary =
-            writable && !evidence && !migrations && !artifact && !library_request && !package_index;
+        let ordinary = writable
+            && !evidence
+            && !migrations
+            && !artifact
+            && !library_request
+            && !package_index
+            && !signer_attempts;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -338,8 +345,10 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, "select") => SIGNER_READS.contains(&table.as_str()),
                     (SIGNER, "insert") => SIGNER_APPENDS.contains(&table.as_str()),
                     (SIGNER, _) => false,
-                    (WEB, "select") => !artifact && !library_request && !package_index,
-                    (_, "select") => true,
+                    (WEB, "select") => {
+                        !artifact && !library_request && !package_index && !signer_attempts
+                    }
+                    (_, "select") => !signer_attempts,
                     (WORKER, "insert") => {
                         ordinary
                             || artifact

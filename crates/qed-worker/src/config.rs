@@ -80,6 +80,8 @@ pub struct Config {
     /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
     pub head_interval_secs: u64,
+    /// Explicit 300-second signing cadence, at most one anchor attempt per pass.
+    pub fast_signing_cadence: bool,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
     /// `/metrics` and `/healthz` (`QED_METRICS`).
@@ -172,12 +174,25 @@ impl SharedModuleReplay {
 
 /// Independent placement-only selector. No other canary uses this allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpreadAllowlist(BTreeSet<(String, String, String)>);
+pub enum SpreadAllowlist {
+    #[default]
+    Off,
+    Pairs(BTreeSet<(String, String, String)>),
+    CoreSources {
+        verify_image_sha256: String,
+        revisions: BTreeSet<String>,
+    },
+}
 
 impl SpreadAllowlist {
+    const CORE_SOURCE_PREFIX: &str = "source-core:v4.36.0-core:";
+
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         if value.is_empty() || value == "off" {
             return Ok(Self::default());
+        }
+        if value.starts_with(Self::CORE_SOURCE_PREFIX) {
+            return Self::parse_core_sources(value);
         }
         let mut entries = BTreeSet::new();
         for entry in value.split(',') {
@@ -187,7 +202,7 @@ impl SpreadAllowlist {
             );
             let invalid = || {
                 anyhow::anyhow!(
-                    "QED_FIRST_PLACEMENT_SPREAD_CANARY expects environment-id:library-image-sha256:pair-input-sha256[,tuple]"
+                    "QED_FIRST_PLACEMENT_SPREAD_CANARY expects pair tuples or exact v4.36.0-core source tuples, never both"
                 )
             };
             let (environment, rest) = entry.split_once(':').ok_or_else(invalid)?;
@@ -211,34 +226,121 @@ impl SpreadAllowlist {
                 "QED_FIRST_PLACEMENT_SPREAD_CANARY: duplicate exact tuple"
             );
         }
-        Ok(Self(entries))
+        Ok(Self::Pairs(entries))
+    }
+
+    fn parse_core_sources(value: &str) -> anyhow::Result<Self> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY expects source-core:v4.36.0-core:verifier-image-sha256:source-revision-sha256[,tuple]"
+            )
+        };
+        let mut pin = None;
+        let mut revisions = BTreeSet::new();
+        for entry in value.split(',') {
+            anyhow::ensure!(
+                revisions.len() < 3,
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY accepts at most three distinct exact tuples"
+            );
+            let (digest, revision) = entry
+                .strip_prefix(Self::CORE_SOURCE_PREFIX)
+                .and_then(|rest| rest.split_once(':'))
+                .ok_or_else(invalid)?;
+            anyhow::ensure!(
+                qed_core::module::is_sha256(digest) && qed_core::module::is_sha256(revision),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: source image and revision must be lowercase SHA-256"
+            );
+            anyhow::ensure!(
+                pin.get_or_insert(digest) == &digest,
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: source tuples must use one verifier image"
+            );
+            anyhow::ensure!(
+                revisions.insert(revision.to_string()),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: duplicate exact tuple"
+            );
+        }
+        let digest = pin.ok_or_else(invalid)?;
+        Ok(Self::CoreSources {
+            verify_image_sha256: digest.to_owned(),
+            revisions,
+        })
+    }
+
+    /// Bind the immutable digest in the exact approved repository. The loaded environment
+    /// records either the bare pin or the full canonical signed main-release reference.
+    fn core_verify_digest(image: &str) -> Option<&str> {
+        let digest = qed_verify::telemetry::StrictDependencyReadback::pinned_digest(image)?;
+        if let Some((_, release)) = image.split_once(":main-") {
+            let (stamp, _) = release.split_once('-')?;
+            // The shared digest parser checks the tag shape. Require a real UTC release
+            // timestamp as well, just as the operator's dependency-capture parser does.
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M%S").ok()?;
+        }
+        Some(digest)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        match self {
+            Self::Off => true,
+            Self::Pairs(entries) => entries.is_empty(),
+            Self::CoreSources { revisions, .. } => revisions.is_empty(),
+        }
     }
 
-    /// Select only after matching the trusted resolved environment and canonical pair fingerprint.
+    /// Select only after matching the resolved identities. Pair and source modes cannot share
+    /// the trial label in a worker epoch. Native revisions are validated when decoded.
     pub fn allows(&self, env: &Environment, spec: &Spec) -> bool {
-        if self.0.is_empty() {
-            return false;
+        match (self, spec) {
+            (Self::Pairs(entries), Spec::Pair(pair)) => {
+                let Some(image) = env.images.get("environment") else {
+                    return false;
+                };
+                if !entries
+                    .iter()
+                    .any(|(id, pin, _)| id == &env.id && pin == image)
+                {
+                    return false;
+                }
+                pair.replay_input_sha256().is_ok_and(|sha| {
+                    entries
+                        .iter()
+                        .any(|(id, pin, input)| id == &env.id && pin == image && input == &sha)
+                })
+            }
+            (
+                Self::CoreSources {
+                    verify_image_sha256,
+                    revisions,
+                },
+                Spec::Source(source),
+            ) => {
+                use qed_verify::env::KernelInput;
+                // The measured profile is specific to standalone class S sources. Do not
+                // allow an environment with the same toolchain but different libraries or
+                // kernel coverage to enter the trial. Neither source request fields nor the
+                // environment ID alone establish the trusted image pin.
+                env.id == "v4.36.0-core"
+                    && env.toolchain == "leanprover/lean4:v4.36.0"
+                    && source.revision.toolchain() == env.toolchain
+                    && env.kernel_profile == "v4.36-six"
+                    && env
+                        .images
+                        .get("verify")
+                        .and_then(|image| Self::core_verify_digest(image))
+                        == Some(verify_image_sha256.as_str())
+                    && !env.images.contains_key("environment")
+                    && env.lean_path.is_empty()
+                    && env.packages.is_empty()
+                    && env.packages_dir.is_none()
+                    && env.kernels.len() == 6
+                    && env
+                        .kernels
+                        .iter()
+                        .all(|k| k.counts && k.input == KernelInput::Export)
+                    && revisions.contains(source.revision.id())
+            }
+            _ => false,
         }
-        let Spec::Pair(pair) = spec else { return false };
-        let Some(image) = env.images.get("environment") else {
-            return false;
-        };
-        if !self
-            .0
-            .iter()
-            .any(|(id, pin, _)| id == &env.id && pin == image)
-        {
-            return false;
-        }
-        pair.replay_input_sha256().is_ok_and(|sha| {
-            self.0
-                .iter()
-                .any(|(id, pin, input)| id == &env.id && pin == image && input == &sha)
-        })
     }
 }
 
@@ -534,6 +636,26 @@ impl Config {
             Some("on") => Some(qed_core::db::jobs::ElasticClasses::new(&classes)?),
             Some(_) => anyhow::bail!("QED_ELASTIC_SMALL_CLASSES must be unset, off, or on"),
         };
+        let head_interval_secs: u64 = var("QED_HEAD_INTERVAL_SECS")
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(3600);
+        let rekor = var("QED_REKOR_URL");
+        let fast_signing_cadence = match var("QED_FAST_SIGNING_CADENCE").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            _ => anyhow::bail!("QED_FAST_SIGNING_CADENCE must be unset, off or on"),
+        };
+        anyhow::ensure!(
+            !fast_signing_cadence || (head_interval_secs == 300 && rekor.is_some()),
+            "QED_FAST_SIGNING_CADENCE=on requires QED_HEAD_INTERVAL_SECS=300 and a Rekor log"
+        );
+        anyhow::ensure!(
+            rekor.as_deref().is_none_or(|url| url == "memory")
+                || head_interval_secs >= 3600
+                || fast_signing_cadence,
+            "a real Rekor log requires an interval of at least 3600 seconds or explicit QED_FAST_SIGNING_CADENCE=on"
+        );
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -571,7 +693,7 @@ impl Config {
             log_key: var("QED_LOG_SIGNING_KEY_FILE")
                 .map(|p| LogKey::PemFile(PathBuf::from(p)))
                 .or_else(|| var("QED_LOG_KEY").map(LogKey::SeedBase64)),
-            rekor: var("QED_REKOR_URL"),
+            rekor,
             // Inside a cluster the steps run as pods; a local sandbox there would run submitted
             // code in the worker's own pod.
             executor,
@@ -591,10 +713,8 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(6 * 3600),
-            head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(3600),
+            head_interval_secs,
+            fast_signing_cadence,
             http_addr: var("QED_HTTP"),
             metrics_addr: var("QED_METRICS"),
             keep_exports_up_to: var("QED_KEEP_EXPORTS_UP_TO")
@@ -1408,6 +1528,151 @@ mod tests {
                 .allows(&env, &Spec::Pair(pair))
         );
         assert!(config(Some(&keys[0]), "off", "local").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_spread_selects_only_the_exact_qualified_core_source() -> anyhow::Result<()> {
+        use qed_verify::env::KernelInput;
+        let mut env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))?;
+        let digest = "c6d1ebe95d9621fb40f359f02f52d70541361959ec3a2c814bc184073de4b995".to_string();
+        let image = format!("ghcr.io/stubbi/qed-verify@sha256:{digest}");
+        let release =
+            format!("ghcr.io/stubbi/qed-verify:main-20261209034830-799bc92@sha256:{digest}");
+        let source = |text: &str| -> anyhow::Result<Spec> {
+            // Native revisions include the exact source and citation, in schema order.
+            let source = format!(
+                r#"{{"schema":"qed.source/v1","toolchain":"leanprover/lean4:v4.36.0","lean":{},"citation":null}}"#,
+                serde_json::to_string(text)?
+            );
+            let revision = qed_core::sha256_hex(source.as_bytes());
+            Ok(serde_json::from_value(serde_json::json!({
+                "kind":"source", "revision":{"revision":revision,
+                "source":serde_json::from_str::<serde_json::Value>(&source)?}
+            }))?)
+        };
+        let specs = (0..4)
+            .map(|n| source(&format!("theorem T{n} : True := by trivial")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let keys = specs
+            .iter()
+            .map(|spec| {
+                let Spec::Source(s) = spec else {
+                    unreachable!()
+                };
+                format!("source-core:v4.36.0-core:{digest}:{}", s.revision.id())
+            })
+            .collect::<Vec<_>>();
+        let list = SpreadAllowlist::parse(&keys[..3].join(","))?;
+        assert!(!list.allows(&env, &specs[0])); // no immutable verifier pin
+        env.images.insert("verify".into(), image);
+        for spec in &specs[..3] {
+            assert!(list.allows(&env, spec));
+        }
+        assert!(!list.allows(&env, &specs[3]));
+        // Production's admitted environment records the full signed release tag and digest.
+        env.images.insert("verify".into(), release.clone());
+        for spec in &specs[..3] {
+            assert!(list.allows(&env, spec));
+        }
+        for rejected in [
+            format!("ghcr.io/other/qed-verify@sha256:{digest}"),
+            "ghcr.io/stubbi/qed-verify:main-20261209034830-799bc92".into(),
+            format!("ghcr.io/stubbi/qed-verify:latest@sha256:{digest}"),
+            release.replace("20261209034830", "20269999034830"),
+            release.replace("799bc92", "799BC92"),
+            release.replace("799bc92", "799bc92-extra"),
+            release.replace(&digest, &digest.to_ascii_uppercase()),
+            release.replace(&digest, &"a".repeat(64)),
+            format!("docker-pullable://{release}"),
+            format!("{release}@sha256:{digest}"),
+        ] {
+            let mut invalid = env.clone();
+            invalid.images.insert("verify".into(), rejected);
+            assert!(!list.allows(&invalid, &specs[0]));
+        }
+        for off in ["", "off"] {
+            assert!(!SpreadAllowlist::parse(off)?.allows(&env, &specs[0]));
+        }
+        let mut other = env.clone();
+        other.id = "v4.36.0-other".into();
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.kernel_profile = "other".into();
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.toolchain = "leanprover/lean4:v4.33.1".into();
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.images.insert(
+            "verify".into(),
+            format!("ghcr.io/stubbi/qed-verify@sha256:{}", "d".repeat(64)),
+        );
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.packages.insert("other".into(), "a".repeat(40));
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.lean_path.push(PathBuf::from("/library"));
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.packages_dir = Some(PathBuf::from("/library"));
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.kernels[0].input = KernelInput::Module;
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.kernels[0].counts = false;
+        assert!(!list.allows(&other, &specs[0]));
+        other = env.clone();
+        other.kernels.pop();
+        assert!(!list.allows(&other, &specs[0]));
+
+        let pair_key = format!("qualification-env:{}:{}", "a".repeat(64), "b".repeat(64));
+        // Never place the core source and pair trials in the same labelled cohort.
+        assert!(SpreadAllowlist::parse(&format!("{pair_key},{}", keys[0])).is_err());
+        assert!(SpreadAllowlist::parse(&format!("{},{pair_key}", keys[0])).is_err());
+        assert!(!SpreadAllowlist::parse(&pair_key)?.allows(&env, &specs[0]));
+        let project: Spec = serde_json::from_value(serde_json::json!({
+            "kind":"project", "source":"requests", "external_id":"other",
+            "repo":"https://github.com/example/project", "commit":"a".repeat(40),
+            "path":null, "comparators":[]
+        }))?;
+        assert!(!list.allows(&env, &project));
+        for malformed in [
+            keys.join(","),
+            format!("{pair_key},{}", keys[..3].join(",")),
+            format!("{},{}", keys[0], keys[0]),
+            format!("{},{}", keys[0], keys[1].replace(&digest, &"d".repeat(64))),
+            keys[0].replace("v4.36.0-core", "v4.33.1-core"),
+            keys[0].replace(&digest, &digest.to_ascii_uppercase()),
+            keys[0].replace("source-core:", "other:"),
+            format!("{}:extra", keys[0]),
+        ] {
+            assert!(SpreadAllowlist::parse(&malformed).is_err());
+        }
+        let config = |placement: &str, executor: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".to_string()),
+                "QED_EXECUTOR" => Some(executor.into()),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY" => Some(placement.into()),
+                _ => None,
+            })
+        };
+        let selected = config(&keys[0], "kube")?;
+        assert!(selected.first_placement_spread.allows(&env, &specs[0]));
+        assert_eq!(selected.shared_module_replay, SharedModuleReplay::Off);
+        assert!(!selected.fast_terminal_poll_canary);
+        assert!(!selected.warm_placement_canary);
+        assert!(config(&keys[0], "local").is_err());
         Ok(())
     }
 

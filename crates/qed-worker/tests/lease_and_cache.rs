@@ -252,6 +252,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         shutdown_grace_secs: 1,
         room_wait_secs: 21_600,
         head_interval_secs: 3_600,
+        fast_signing_cadence: false,
         http_addr: None,
         metrics_addr: None,
         keep_exports_up_to: 0,
