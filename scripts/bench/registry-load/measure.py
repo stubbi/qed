@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Execute one explicitly authorized, bounded private QED measurement."""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
+import hashlib
+import http.client
+import json
+import math
+import statistics
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from uuid import UUID
+
+import prepare
+
+HOST = "qedsquare.com"
+KERNELS = ("lean-default", "lean-paranoid", "nanoda", "lean4lean", "con-leche", "con-ron")
+MAX_ATTESTATION_RESPONSE = 4 << 20
+MAX_LOG_PAGE_RESPONSE = 1 << 20
+MAX_STATUS_RESPONSE = 256 << 10
+MAX_SUFFIX = 4096
+WAVE_SECONDS = 1200
+HEAD_SECONDS = 3900
+POLL_SECONDS = 5
+HEAD_POLL_SECONDS = 30
+# Exact code-owned standalone source project, from pipeline.rs SOURCE_LAKEFILE/MANIFEST.
+SOURCE_LAKEFILE_SHA256 = hashlib.sha256(b'name = "qed_standalone"\ndefaultTargets = ["Proof"]\n\n[[lean_lib]]\nname = "Proof"\n').hexdigest()
+SOURCE_MANIFEST_SHA256 = hashlib.sha256(b'{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"qed_standalone","lakeDir":".lake"}').hexdigest()
+CLIENTS = tuple(f"client-{i:02d}" for i in range(1, 5))
+
+
+class MeasurementError(RuntimeError):
+    """A sanitized reason to stop issuing requests."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise MeasurementError(reason)
+
+
+def canonical(value):
+    # QED's canonical JSON subset: exact integer numbers and UTF-16 key order.
+    if isinstance(value, dict):
+        return "{" + ",".join(canonical(key) + ":" + canonical(value[key])
+                              for key in sorted(value, key=lambda k: k.encode("utf-16-be"))) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(canonical(v) for v in value) + "]"
+    if isinstance(value, int) and not isinstance(value, bool):
+        require(-(1 << 63) <= value < (1 << 64), "invalid canonical integer")
+    require(not isinstance(value, float), "invalid canonical number")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def sha256(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def stamp(value):
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        require(parsed.tzinfo is not None, "timestamp is missing timezone")
+        return parsed.timestamp()
+    except (TypeError, AttributeError, ValueError):
+        raise MeasurementError("invalid evidence timestamp") from None
+
+
+def save(path, value):
+    prepare.write_json(path, value)
+
+
+def raw_file(path, cap):
+    # Only trusted operator inputs are read; refuse symlinks and oversized input.
+    md = path.lstat()
+    require(stat.S_ISREG(md.st_mode) and md.st_size <= cap, "invalid local input file")
+    with path.open("rb") as stream:
+        raw = stream.read(cap + 1)
+    require(len(raw) <= cap and len(raw) == md.st_size, "local input length changed")
+    return raw
+
+
+def expected_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def exact_plan(root):
+    raw = raw_file(root / "plan.json", 1 << 20)
+    manifest = json.loads(raw)
+    require(uuid(manifest.get("plan_id")), "invalid plan identity")
+    fixed, batches = prepare.build_plan(UUID(manifest["plan_id"]))
+    require(raw == expected_bytes(fixed), "plan differs from fixed workload")
+    for path, batch in batches.items():
+        require(raw_file(root / path, 1 << 20) == expected_bytes(batch),
+                "request differs from fixed workload")
+    return fixed
+
+
+def read_tokens(files):
+    require(len(files) == 4, "four existing authorized client token files required")
+    result = {}
+    for client, path in zip(CLIENTS, files):
+        md = path.lstat()
+        require(stat.S_ISREG(md.st_mode) and (md.st_mode & 0o077) == 0,
+                "token files must be private regular files")
+        token = raw_file(path, 1024).decode("ascii").strip()
+        require(re.fullmatch(r"qedv_[0-9A-Fa-f]{64}", token) is not None,
+                "invalid verification client credential format")
+        result[client] = token
+    require(len(set(result.values())) == 4, "client credentials must be distinct")
+    return result
+
+
+def validate_pins(pins):
+    require(isinstance(pins, dict) and set(pins) == {"web", "worker", "verify"},
+            "three exact image pins are required")
+    for role, image in pins.items():
+        require(isinstance(image, str) and re.fullmatch(
+            rf"ghcr\.io/stubbi/qed-{role}(?::[A-Za-z0-9_.-]{{1,128}})?@sha256:[0-9a-f]{{64}}", image),
+            "invalid exact image pin")
+
+
+class Transport:
+    """Fixed TLS origin, no redirect, proxy, retry or auth on public reads."""
+
+    @staticmethod
+    def call(method, path, expected, token=None, body=None):
+        require(method in ("GET", "POST") and not path.startswith("/") and "://" not in path,
+                "invalid fixed API path")
+        headers = {"Accept": "application/json"}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection = http.client.HTTPSConnection(HOST, timeout=15)
+        deadline = time.monotonic() + 30
+        try:
+            connection.request(method, "/api/v1/" + path, body=body, headers=headers)
+            response = connection.getresponse()
+            require(response.status == expected, f"unexpected HTTP status {response.status}")
+            cap = (MAX_ATTESTATION_RESPONSE if "/verification?" in path
+                   else MAX_LOG_PAGE_RESPONSE if path.startswith("log/entries?")
+                   else MAX_STATUS_RESPONSE)
+            chunks = bytearray()
+            while True:
+                require(time.monotonic() < deadline, "HTTP response deadline exceeded")
+                chunk = response.read(min(65536, cap + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                require(len(chunks) <= cap, "HTTP response exceeded byte limit")
+            result = json.loads(chunks)
+            require(isinstance(result, dict), "invalid API JSON response")
+            require(token is None or token not in json.dumps(result, ensure_ascii=False),
+                    "refuse response containing the submitted credential")
+            return result
+        except (OSError, http.client.HTTPException, ValueError):
+            raise MeasurementError("bounded API request failed; no retry") from None
+        finally:
+            connection.close()
+
+
+def verify_head(head, public_key_hex, openssl):
+    require(sha256(public_key_hex), "expected independently pinned raw Ed25519 key")
+    raw = bytes.fromhex(public_key_hex)
+    key_id = "ed25519:" + hashlib.sha256(raw).hexdigest()[:16]
+    seq, value = head.get("seq"), head.get("head")
+    require(type(seq) is int and seq >= 0 and sha256(value) and head.get("key_id") == key_id,
+            "signed head identity differs from pinned key")
+    message = f"qed-log-head/v1\n{seq}\n{value}".encode()
+    require(head.get("signed_message") == message.decode(), "signed head message differs")
+    try:
+        signature = base64.b64decode(head["signature_base64"], validate=True)
+    except (KeyError, ValueError, TypeError):
+        raise MeasurementError("invalid signed head signature") from None
+    require(len(signature) == 64, "invalid Ed25519 signature length")
+    # RFC 8410 Ed25519 SubjectPublicKeyInfo, never fetch or trust a replacement key.
+    der = bytes.fromhex("302a300506032b6570032100") + raw
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        key, msg, sig = (root / f for f in ("public.der", "message", "signature"))
+        key.write_bytes(der)
+        msg.write_bytes(message)
+        sig.write_bytes(signature)
+        try:
+            result = subprocess.run([str(openssl), "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
+                                     "-inkey", str(key), "-rawin", "-in", str(msg), "-sigfile", str(sig)],
+                                    capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise MeasurementError("local Ed25519 verification failed") from None
+        require(result.returncode == 0, "signed head failed independent Ed25519 verification")
+
+
+def check_chain(before, head, entries, targets):
+    seq, prev = before["seq"], before["head"]
+    require(type(seq) is int and sha256(prev) and type(head["seq"]) is int
+            and seq <= head["seq"] <= seq + MAX_SUFFIX and sha256(head["head"]),
+            "invalid or overlarge signed log range")
+    matches = {}
+    for entry in entries:
+        seq += 1
+        require(entry.get("seq") == seq and entry.get("prev") == prev
+                and sha256(entry.get("attestation_sha256"))
+                and digest({k: entry[k] for k in ("attestation_sha256", "prev", "seq")}) == entry.get("entry_sha256"),
+                "signed log chain differs")
+        prev = entry["entry_sha256"]
+        key = entry["attestation_sha256"]
+        if key in targets:
+            expected = targets[key]
+            require(key not in matches and entry.get("verification_id") == expected["verification_id"]
+                    and entry.get("result") == expected["result"], "signed log target identity differs")
+            matches[key] = entry
+    require(seq == head["seq"] and prev == head["head"], "signed log suffix incomplete")
+    return matches
+
+
+def validate_status(status, group, previous=None):
+    require(uuid(status.get("id")) and isinstance(status.get("items"), list), "invalid batch receipt")
+    require(len(status["items"]) == len(group["cases"]), "batch item count differs")
+    ids = set()
+    for item, case in zip(status["items"], group["cases"]):
+        require(item.get("key") == case["key"] and item.get("environment") == prepare.ENVIRONMENT
+                and uuid(item.get("id")) and item["id"] not in ids, "batch identity differs")
+        ids.add(item["id"])
+        require(item.get("waiting_for_room_since") is None, "capacity refusal; stop measurement")
+        require(item.get("state") in ("queued", "running", "finished") and type(item.get("attempts")) is int
+                and 0 <= item["attempts"] <= 1, "unexpected work state or attempts")
+        stamp(item.get("accepted_at"))
+        if item["state"] == "finished":
+            verdict = "fail" if case["expected_native"] == "reject" else "pass"
+            require(item["verdict"] == verdict and uuid(item.get("verification_id"))
+                    and item["attempts"] == 1, "unexpected terminal verdict or verification identity")
+            require(stamp(item["accepted_at"]) <= stamp(item["started_at"]) <= stamp(item["finished_at"]),
+                    "receipt timestamps differ")
+            require(item["started_at"] == item["latest_started_at"], "unexpected later attempt")
+    if previous:
+        require(status["id"] == previous["id"] and ids == {i["id"] for i in previous["items"]}
+                and [(i["key"], i["id"], i["accepted_at"]) for i in status["items"]]
+                    == [(i["key"], i["id"], i["accepted_at"]) for i in previous["items"]],
+                "idempotency or poll changed accepted batch identity")
+        transitions = {"queued": ("queued", "running", "finished"), "running": ("running", "finished"),
+                       "finished": ("finished",)}
+        for old, new in zip(previous["items"], status["items"]):
+            require(new["state"] in transitions[old["state"]] and new["attempts"] >= old["attempts"],
+                    "work state regressed")
+            if old["state"] == "finished":
+                require(new == old, "terminal item changed")
+
+
+
+def validate_attestation(evidence, status, item, pins):
+    rev = item["input"]["revision"]
+    att = evidence["attestation"]
+    actual = evidence["attestation_sha256"]
+    require(evidence["verification_id"] == status["verification_id"]
+            and sha256(actual) and actual == att.get("attestation_sha256")
+            and actual == digest({k: v for k, v in att.items() if k != "attestation_sha256"}),
+            "attestation seal or verification identity differs")
+    src, env, claim, run = (att[k] for k in ("subject", "environment", "claim", "run"))
+    raw = rev["source"]["lean"].encode("utf-8")
+    require(att.get("schema") == "qed.attestation/v3" and "research_dependency" not in att
+            and src.get("kind") == "source" and src.get("revision_sha256") == rev["revision"]
+            and src.get("toolchain") == prepare.TOOLCHAIN
+            and src.get("lakefile_sha256") == SOURCE_LAKEFILE_SHA256
+            and src.get("manifest_sha256") == SOURCE_MANIFEST_SHA256
+            and src["input"] == {"role": "source", "module": "Proof", "path": "Proof.lean",
+                                 "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+            and env.get("id") == prepare.ENVIRONMENT and env.get("toolchain") == prepare.TOOLCHAIN
+            and env.get("lean_githash") == prepare.LEAN_COMMIT and env.get("packages") == {}
+            and env.get("images", {}).get("verify") == pins["verify"]
+            and env.get("kernel_profile") == "v4.36-six"
+            and run.get("runner") == run.get("operated_by") == "qed"
+            and isinstance(run.get("run_id"), str) and bool(run["run_id"])
+            and claim.get("conditional") is False and claim.get("result") == status["verdict"],
+            "attestation source, verifier or policy differs")
+    require(stamp(run["started_at"]) <= stamp(run["finished_at"]), "invalid attested run interval")
+    steps = att["steps"]
+    by_name = {s["name"]: s for s in steps}
+    require(len(by_name) == len(steps), "ambiguous attested steps")
+    def step(name, kind, verdict, sandbox):
+        s = by_name.get(name, {})
+        require(s.get("kind") == kind and s.get("counts") is True and s.get("verdict") == verdict
+                and s.get("sandbox") == sandbox, "required attested step differs")
+    step("prepare:source", "fetch", "ok", "trusted")
+    step("seal", "seal", "ok", "trusted")
+    verdict = status["verdict"]
+    step("build:project", "build", "ok" if verdict == "pass" else "rejected", "job:gvisor-qed")
+    if verdict == "pass":
+        step("export:project", "export", "ok", "job:gvisor-qed")
+        step("analyze", "analyze", "ok", "trusted")
+        for name in KERNELS:
+            step(f"kernel:{name}", "kernel", "ok", "job:gvisor-qed")
+        require(claim.get("kernels") == {f"kernel:{name}": "ok" for name in KERNELS},
+                "attested kernel summary differs")
+        require(all(s["verdict"] == "ok" for s in steps if s["counts"]),
+                "counted step not accepted")
+    else:
+        require("type mismatch" in by_name["build:project"].get("reason", "").lower(),
+                "expected ordinary compiler type mismatch")
+        require(all(s["verdict"] in ("ok", "skipped", "not_applicable")
+                    for s in steps if s["name"] != "build:project"),
+                "ordinary type error has another unexpected result")
+    return actual
+
+
+def wave_metrics(records):
+    # Server timestamps describe jobs, not simultaneous kernel pods. The small
+    # cohort yields descriptive quantiles only. Exact duplicates and rejection
+    # controls do not enter the fresh-proof rate or duration distribution.
+    fresh = [r for r in records if r["case"]["treatment"] == "fresh"
+             and r["item"]["verdict"] == "pass"]
+    def intervals(rows, start, end):
+        return sorted(stamp(r["item"][end]) - stamp(r["item"][start]) for r in rows)
+    def distribution(values):
+        return {"sample_size": len(values), "p50": statistics.median(values),
+                "p95_descriptive": values[math.ceil(len(values) * 0.95) - 1]}
+    require(len(fresh) == 6 and len(records) == 8, "unexpected fresh proof cohort")
+    total = max(stamp(r["item"]["finished_at"]) for r in fresh) - min(
+        stamp(r["item"]["accepted_at"]) for r in fresh)
+    events = []
+    for row in records:
+        a, b = stamp(row["item"]["started_at"]), stamp(row["item"]["finished_at"])
+        if a < b:
+            events += [(a, 1), (b, -1)]
+    active = peak = 0
+    for _, delta in sorted(events):
+        active += delta
+        peak = max(peak, active)
+    return {"fresh_passes": len(fresh), "duplicate_controls": 1, "ordinary_rejections": 1,
+            "fresh_accepted_to_last_finished_seconds": total,
+            "fresh_proofs_per_second": len(fresh) / total if total > 0 else None,
+            "fresh_accepted_to_finished_seconds": distribution(intervals(fresh, "accepted_at", "finished_at")),
+            "fresh_queue_seconds": distribution(intervals(fresh, "accepted_at", "started_at")),
+            "fresh_job_seconds": distribution(intervals(fresh, "started_at", "finished_at")),
+            "maximum_observed_job_overlap": peak}
+
+
+def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
+    plan = exact_plan(root)
+    validate_pins(pins)
+    require(set(tokens) == set(CLIENTS) and len(set(tokens.values())) == 4,
+            "distinct client credentials required")
+    # Regenerate and retain exact bytes before first request. Never reread mutable request files.
+    _, requests = prepare.build_plan(UUID(plan["plan_id"]))
+    bodies = {name: expected_bytes(batch) for name, batch in requests.items()}
+    out.mkdir(mode=0o700)
+    save(out / "plan.json", plan)
+    save(out / "pins.json", pins)
+    if public_key_hex is not None:
+        require(sha256(public_key_hex), "independently pinned raw Ed25519 key required")
+        save(out / "log-key.json", {"raw_ed25519_hex": public_key_hex})
+    report = {"schema": "qed.registry-load-measurement/v1", "plan_id": plan["plan_id"],
+              "total_items": 24, "waves": []}
+    def public(path):
+        return transport.call("GET", path, 200)
+    def healthy(directory):
+        version = public("version")
+        save(directory / "version.json", version)
+        require(version.get("images") == pins, "live image pins differ; stop measurement")
+        status = public("status")
+        save(directory / "before-status.json", status)
+        require(status["database"] == "ok" and status["queue"]["oldest_queued"] is None
+                and not any(j["state"] in ("queued", "running") and j["count"] > 0
+                            for j in status["queue"]["jobs"]), "ordinary capacity is not idle")
+    for wave in plan["waves"]:
+        directory = out / f"wave-{wave['clients']}"
+        directory.mkdir()
+        healthy(directory)
+        before = public("log/head")
+        head_check(before)
+        save(directory / "head-before.json", before)
+        deadline = time.monotonic() + WAVE_SECONDS
+        known = {}
+        first_at = now()
+        # Only the fixed wave is issued concurrently. On any failure, join these
+        # already dispatched calls and never start another wave or new request ID.
+        def submit(group):
+            name = group["client"]
+            body = bodies[group["file"]]
+            sent_at = now()
+            start = time.monotonic()
+            result = transport.call("POST", "verification-batches", 202, tokens[name], body)
+            receipt = {"sent_at": sent_at, "received_at": now(), "elapsed_ms": round((time.monotonic() - start) * 1000),
+                       "http_status": 202, "request_id": group["request_id"],
+                       "request_sha256": hashlib.sha256(body).hexdigest(), "status": result}
+            save(directory / f"{name}-receipt.json", receipt)
+            validate_status(result, group)
+            return name, result
+        with ThreadPoolExecutor(max_workers=wave["clients"]) as pool:
+            for name, result in pool.map(submit, wave["batches"]):
+                known[name] = result
+        for group in wave["batches"]:
+            require(time.monotonic() < deadline, "wave deadline expired before idempotency control")
+            name = group["client"]
+            original = known[name]
+            identical = transport.call("POST", "verification-batches", 200, tokens[name], bodies[group["file"]])
+            save(directory / f"{name}-idempotency.json", {"http_status": 200, "received_at": now(), "status": identical})
+            validate_status(identical, group, original)
+            known[name] = identical
+        observations = 0
+        while not all(i["state"] == "finished" for s in known.values() for i in s["items"]):
+            require(time.monotonic() < deadline and observations < WAVE_SECONDS // POLL_SECONDS,
+                    "wave polling bound expired; no new requests")
+            time.sleep(POLL_SECONDS)
+            observations += 1
+            for group in wave["batches"]:
+                require(time.monotonic() < deadline, "wave deadline expired during poll")
+                name = group["client"]
+                prior = known[name]
+                status = transport.call("GET", f"verification-batches/{prior['id']}", 200, tokens[name])
+                save(directory / f"{name}-poll-{observations:04d}.json", {"observed_at": now(), "status": status})
+                validate_status(status, group, prior)
+                known[name] = status
+        require(time.monotonic() < deadline, "wave deadline expired")
+        finished_at = now()
+        evidence_deadline = time.monotonic() + 8 * 30
+        targets = {}
+        records = []
+        all_item_ids = set()
+        for group in wave["batches"]:
+            name = group["client"]
+            status = known[name]
+            for row, item, case in zip(status["items"], requests[group["file"]]["items"], group["cases"]):
+                require(row["id"] not in all_item_ids, "unexpected shared candidate identity")
+                all_item_ids.add(row["id"])
+                vid = row["verification_id"]
+                path = f"verification-batches/{status['id']}/items/{row['id']}/verification?verification_id={vid}"
+                require(time.monotonic() < evidence_deadline, "evidence collection deadline expired")
+                evidence = transport.call("GET", path, 200, tokens[name])
+                observed_at = now()
+                save(directory / f"{name}-{row['key']}-attestation.json", evidence)
+                sha = validate_attestation(evidence, row, item, pins)
+                require(sha not in targets, "unexpected duplicate attestation identity")
+                targets[sha] = {"verification_id": vid, "result": row["verdict"]}
+                records.append({"client": name, "case": case, "item": row, "attestation_sha256": sha,
+                                "attestation_observed_at": observed_at, "attested_run": evidence["attestation"]["run"]})
+        after = time.monotonic() + HEAD_SECONDS
+        seen = before["seq"] - 1
+        matches = {}
+        head_polls = 0
+        while time.monotonic() < after and head_polls < HEAD_SECONDS // HEAD_POLL_SECONDS + 1:
+            head_polls += 1
+            head = public("log/head")
+            head_check(head)
+            require(head["seq"] >= max(before["seq"], seen), "signed head regressed")
+            if head["seq"] != seen:
+                require(head["seq"] <= before["seq"] + MAX_SUFFIX, "signed suffix exceeded bound")
+                entries, position = [], before["seq"]
+                while position < head["seq"]:
+                    require(time.monotonic() < after, "signed suffix collection deadline expired")
+                    page = public(f"log/entries?after={position}&limit=256")
+                    new = [e for e in page["entries"] if e["seq"] <= head["seq"]]
+                    require(new and len(new) <= 256 and new[-1]["seq"] > position,
+                            "signed log page failed to advance")
+                    entries.extend(new)
+                    require(len(entries) <= MAX_SUFFIX, "signed suffix exceeded bound")
+                    position = new[-1]["seq"]
+                matches = check_chain(before, head, entries, targets)
+                seen = head["seq"]
+                if len(matches) == len(targets):
+                    inclusion_at = now()
+                    save(directory / "signed-inclusion.json", {"observed_at": inclusion_at, "head": head, "entries": entries})
+                    break
+            time.sleep(HEAD_POLL_SECONDS)
+        require(len(matches) == len(targets), "signed inclusion deadline expired")
+        for row in records:
+            row["log_entry"] = matches[row["attestation_sha256"]]
+            row["signed_inclusion_observed_at"] = inclusion_at
+        final_version = public("version")
+        save(directory / "version-after.json", final_version)
+        require(final_version.get("images") == pins, "live image pins changed during measurement")
+        summary = {"clients": wave["clients"], "first_request_at": first_at,
+                   "all_terminal_observed_at": finished_at, "signed_inclusion_observed_at": inclusion_at,
+                   "items": records, "metrics": wave_metrics(records)}
+        save(directory / "summary.json", summary)
+        report["waves"].append(summary)
+    save(out / "complete.json", report)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--token-file", type=Path, action="append", required=True,
+                        help="Four existing distinct owner credentials, in client-01..04 order")
+    parser.add_argument("--pins", type=Path, required=True, help="Exact approved web/worker/verify image map")
+    parser.add_argument("--log-key-hex", required=True, help="Independently pinned raw Ed25519 public key")
+    parser.add_argument("--openssl", type=Path, required=True, help="Absolute trusted local OpenSSL binary")
+    parser.add_argument("--confirm-reviewed-24-private-jobs", action="store_true",
+                        help="Confirm reviewed execution, distinct authorized owners and sufficient existing grants")
+    args = parser.parse_args()
+    if not args.confirm_reviewed_24_private_jobs:
+        parser.error("explicit reviewed execution confirmation required")
+    os.umask(0o077)
+    try:
+        require(args.openssl.is_absolute() and args.openssl.is_file() and sha256(args.log_key_hex),
+                "trusted OpenSSL and exact pinned public key required")
+        pins = json.loads(raw_file(args.pins, 4096))
+        tokens = read_tokens(args.token_file)
+        run(args.plan, args.out, tokens, pins, Transport(),
+            lambda head: verify_head(head, args.log_key_hex, args.openssl), args.log_key_hex)
+    except (MeasurementError, OSError, ValueError, KeyError, TypeError) as error:
+        # Never reflect server bodies, malformed local input, credentials or filesystem names.
+        parser.exit(1, (str(error) if isinstance(error, MeasurementError) else "measurement input or response failed")
+                    + "; stopped, retain any partial receipts; do not rerun a new ID for a failure\n")
+    print("Completed 24 planned private items with signed inclusion")
+
+
+if __name__ == "__main__":
+    main()

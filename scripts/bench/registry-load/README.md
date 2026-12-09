@@ -67,8 +67,8 @@ build-rejection path; a QED fault, timeout or queue refusal remains a different 
 
 ## A later authorized measurement
 
-The plan does not contain an uploader, a ramp, credentials, or a loop that submits or retries
-requests. A production measurement needs a separate approved execution plan, qualified current
+Preparation never sends requests. The separate measurement command below requires a reviewed
+execution and existing credentials. A production measurement needs a separate approved execution plan, qualified current
 verifier release, available existing capacity and individual authorized client identities. Review
 the wave bounds against each client's existing grant before submitting anything. Wait for the
 previous wave to finish before starting the next and stop on an unexpected mistake, capacity
@@ -87,3 +87,87 @@ The manifest also names two held, unscheduled workloads: a public Batteries pack
 source commit and a future advanced-mathematics cohort. They are not among the 24 items. Qualify
 source revision, dependency graph, checker profile and resource budget separately before planning
 any such run. No Mathlib package or environment is assumed for the core workload.
+
+
+## Execute a reviewed production measurement
+
+The separate `measure.py` runner is available for a later approved execution. Its offline
+tests do not use the service. Do not run it until the exact production verifier release is
+qualified and ordinary capacity is idle. Review the actual grants for **four distinct existing
+owners**; four token files alone do not prove owner independence. Client 01 submits 14 items
+across all waves, client 02 submits six, and clients 03 and 04 submit two each. The first
+wave needs eight allowed in-flight items for client 01. The script does not issue credentials,
+change grants, increase capacity, publish proofs or provision infrastructure.
+
+The operator supplies an exact image map from the reviewed deployed release
+(`{"web":"…@sha256:…","worker":"…@sha256:…","verify":"…@sha256:…"}`), the independently pinned
+32-byte Ed25519 public key as 64 lowercase hexadecimal digits, an absolute trusted OpenSSL
+binary and four private regular token files in client-01 through client-04 order. The files
+must have no group or world access. Do not copy credentials into command-line arguments,
+source control or the evidence directory.
+
+After explicit review, the command is:
+
+```sh
+python3 scripts/bench/registry-load/measure.py \
+  --plan /path/to/new-prepared-plan \
+  --out /path/to/new-private-result-directory \
+  --pins /path/to/reviewed-image-pins.json \
+  --log-key-hex "$PINNED_ED25519_PUBLIC_KEY" \
+  --openssl /absolute/path/to/openssl \
+  --token-file /private/client-01.token \
+  --token-file /private/client-02.token \
+  --token-file /private/client-03.token \
+  --token-file /private/client-04.token \
+  --confirm-reviewed-24-private-jobs
+```
+
+The runner regenerates the entire plan and verifies the exact bytes of every batch before
+the first call. It uses the fixed HTTPS origin `qedsquare.com`, no proxy, no redirects and
+no retries. Only the existing private verification-batch API calls carry a token. There are
+exactly seven fresh POSTs (expect 202), at most four in one wave, and seven deliberate
+byte-identical idempotency controls (expect 200 and the same accepted batch and item
+identities). This is never a retry of an ambiguous request. Each wave checks the current
+deployment image pins and idle queue before starting. It waits for terminal receipts, checks
+one exact sealed attestation per item, and verifies its signed inclusion before issuing the
+next wave. The old signed head, complete bounded chain suffix and new signed head must
+agree with the independently pinned key. The default hourly signing cadence can make this
+wait much longer than verification. It is recorded separately.
+
+Polling uses a five-second interval and a 20-minute per-wave submission/poll budget;
+the signed-head phase polls every 30 seconds with a 65-minute budget. Suffixes are limited
+to 4,096 entries in pages of at most 256. Network operations use finite socket timeouts,
+deadline checks and response caps (256 KiB for ordinary status/receipt/head responses,
+1 MiB for log pages, 4 MiB for attestation responses). The runner stops without starting
+another wave on an unexpected response, refusal, observed room wait, attempt count,
+verdict, identity, policy, timeout or evidence mismatch. Active calls already issued in
+the same wave may have been accepted. No new request ID is generated and no server-side
+work is cancelled. Preserve partial receipts and reconcile ambiguous requests manually
+using the original identities; do not launch a new plan to hide a failed measurement.
+
+Expected passes require the ordinary source subject and exact input bytes, generated
+standalone Lake files, pinned core profile and release, QED-operated v3 sealed record,
+sandboxed build/export and all six counted kernels, trusted analysis and seal. The
+intentional type error must be an ordinary build rejection, not a kernel or infrastructure
+fault. The independent log check reconstructs each entry hash, checks the exact verification
+ID and result, and verifies Ed25519 signatures with the operator-supplied key. A service
+claim such as `signature_valid` alone does not suffice.
+
+The new private output directory retains receipts, status observations, exact attempt
+attestations, checked log evidence, pins and timestamps. It does not contain token
+values. `complete.json` is written only after all 24 items and all three signed-inclusion
+gates pass. Descriptive metrics exclude the type rejection and exact duplicate from
+the six fresh successful proof timings in each level. Queue, job, receipt and signed-ready
+times remain separate, and the timestamp-derived maximum job overlap is not a measure
+of simultaneous sandbox execution. There is no claim of a stable p95 or general capacity
+from this small cohort.
+
+Run the offline tests with:
+
+```sh
+python3 -m unittest discover -s scripts/bench/registry-load -v
+```
+
+The fake service checks the entire 1/2/4 wave progression, exact idempotency, early stops,
+and chain binding without sending requests. A generated local Ed25519 fixture exercises
+signature and key verification. No production measurement has been run by these tests.
