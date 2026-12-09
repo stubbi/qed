@@ -56,7 +56,7 @@ took about 0.23 s. These are measurements of one proof, not additive p50 statist
 
 The near-identical service times and observed overlap of one explain why adding clients
 never materially increased throughput. The class scheduler reserved a single slot for
-this class while other configured small-class slots remained idle. The capacity-sharing
+this class while other configured class slots remained idle. The capacity-sharing
 change should be evaluated against this fixed baseline with a separately authorized
 fresh cohort. The other latency opportunities are trusted staging and scheduling delay.
 Keep the independent replay profile and per-step isolation fixed when measuring them.
