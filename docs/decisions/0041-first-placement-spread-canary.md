@@ -17,14 +17,55 @@ A full run-level node reservation still requires the durable writer fence,
 immutable Job grants and reconciliation in proposed ADR 0040. A narrower
 scheduler trial can test initial spread without depending on that lifecycle.
 
+The 9 Dec 2026 elastic canary on 799bc92 provides direct worker-local
+assignment evidence for eight native Lean v4.36.0-core runs. All eight
+passed on their first attempt. The 64 main step attempts and 40 collector
+Jobs each had a known terminal assignment. Of the eight first observed
+collectors, all had an early assigned-node readback with other tracked
+runs; five saw at least one other run on their node, one saw an exact
+zero, and four had incomplete peer assignments. The maximum observed
+lower bound was two other runs. Across all 104 Job operations, 94 had
+other tracked runs at terminal observation, 65 saw a positive same-node
+lower bound, 14 saw an exact zero with peers, and 40 had incomplete peer
+assignments. The positive and incomplete counts can overlap. These are
+readbacks, not intervals of simultaneous execution or a namespace census.
+
+The 48 counted kernel attempts all requested 10 GiB. Their median memory
+admission wait was 19.587 seconds (maximum 288.863), and maximum Pod
+creation-to-scheduled time was 181 seconds. Across all 104 operations,
+median scheduling time was zero seconds and median Pod start to container
+start was seven seconds (maximum 121). The latter is not a measurement of
+any single pull or mount operation. With elastic admission, the six
+matched core cases had 10.1% higher throughput but 134.3% higher median
+execution time than the earlier fixed-class cohort. One verifier node was
+ready initially, a second after roughly six minutes, and a third later in
+the wave. Different releases and node conditions prevent a causal
+comparison. Observed co-placement supports testing the first-placement
+hypothesis for native core sources as well as pairs. It does not identify
+how much latency the rule can remove or prove the need for a reservation.
+
 ## Decision
 
 Leave `QED_FIRST_PLACEMENT_SPREAD_CANARY` unset. This is a trusted
 Kubernetes-only allowlist of at most three distinct exact tuples:
 `environment-id:library-image-sha256:pair-input-sha256`, separated by commas.
-Resolve the admitted environment and canonical pair fingerprint before
-selecting a run. Reject duplicate or malformed settings. An unset value
-or `off` selects none. There is no submission flag or global enablement.
+Alternatively, allow at most three distinct native source tuples of the
+form `source-core:v4.36.0-core:verifier-image-sha256:source-revision-sha256`,
+separated by commas, all with one verifier image. Do not mix the source
+and pair modes: they share the trial label, and a mixed cohort could
+directly constrain the other class. Resolve the admitted environment and canonical pair fingerprint
+or native revision digest before selecting a run. In source mode require
+the immutable `ghcr.io/stubbi/qed-verify` image, the exact v4.36.0-core
+toolchain and six-counted-export profile, with no library image, package
+directory, packages or library paths. The native source revision validates
+its own SHA-256 over the source, toolchain and optional citation. Both
+ordinary source intake paths enqueue it as class S. This setting does
+not select projects, other toolchains or other inputs within the core
+profile. Use only operator-prepared synthetic source revisions for this
+trial, not fingerprints of private users' research. Reject duplicate or
+malformed settings. An unset value or `off` selects none. There is no
+submission flag or global enablement. Dependency capture and guarded
+private dependency trials remain excluded.
 Shared replay, memory, wire codec, terminal polling, and other existing
 selectors remain independent.
 
@@ -95,3 +136,28 @@ Keep failed attempts and unavailable observations in the record. Test
 unselected traffic separately. Remove the setting if latency, fairness
 or room behavior regresses. This canary does not qualify a global
 placement rule or the durable reservation.
+
+For the source extension, the 799bc92 observations above justify a
+bounded trial, not activation or a throughput claim. Obtain explicit
+approval for the number of new jobs first. Before switching modes, leave
+the selector unset and confirm no earlier trial-labelled Jobs or Pods
+remain. Do not use a process restart as evidence that they drained.
+On the new reviewed worker release, keep the verifier digest, class
+reservations, run and step
+limits, staging codec and existing pool limits fixed. Compare identical
+native revision inputs under ordinary and opt-in settings, including
+isolated runs and three distinct concurrent source workloads. Include
+unselected traffic and ordinary class behavior in the qualification;
+report the effects of existing and newly ready nodes. Compare observed
+assignment lower bounds with their unknown coverage, memory admission,
+Pod scheduling and startup, natural autoscaler target-to-ready timings,
+accepted-to-terminal time and throughput. Keep failed or retried jobs and
+require first-attempt verdicts, counted kernels, axiom checks and signed
+evidence to remain complete. The 1.8-times matched serial throughput and
+1.5-times isolated execution bounds above are goals for repeated samples,
+not results of the eight-job observation. Hold on any unselected or
+isolated regression, unexplained affinity faults or incomplete evidence;
+remove the selector rather than raising quotas or weakening a check.
+If first spread does not sustain lower overlap through subsequent steps,
+return to ADR 0040's exact readback and durable lifecycle work. Do not
+interpret this trial as a durable reservation.
