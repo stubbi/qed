@@ -153,7 +153,7 @@ impl PlannedPackage {
 /// profile has only integers and strings. Count the full descriptors, including file records,
 /// rather than just their digest strings. Input data is already typed by the trusted caller.
 #[derive(Default)]
-struct MetadataBudget(usize);
+pub(super) struct MetadataBudget(usize);
 
 impl Write for MetadataBudget {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -170,7 +170,7 @@ impl Write for MetadataBudget {
 }
 
 impl MetadataBudget {
-    fn add(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
+    pub(super) fn add(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
         serde_json::to_writer(&mut *self, value).map_err(|_| ClosureError::Budget("metadata bytes"))
     }
 }

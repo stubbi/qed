@@ -185,3 +185,44 @@ resolver must inspect and verify those facts before constructing
 a package, checks code or establishes redistribution rights. The previous
 legacy project mounting logic remains unchanged until this strict resolver
 path is qualified.
+
+## Stock Lake package override
+
+`package::project_lake_overrides` is the held pure projection from the original strict
+Git lock and the separately resolved `ClosurePlan` to a stock Lake `--packages` JSON
+file. The caller provides the exact `PackageVersion` descriptors selected by that plan.
+Every flattened lock pin must match one manifest's package name, canonical repository,
+commit and subdirectory. The manifest digest and build key must be the exact plan's
+selection, even when another build of the same inputs exists. The flattened inherited
+flags must match the direct edges of the plan. Every edge, including a transitive one,
+must name its selected package exactly; aliases, missing, repeated and extra selections
+are refused. The projection uses the closure's metadata budget and does not resolve
+or admit packages.
+
+The override preserves the lock's package name, order, scope, inherited flags,
+`fixedToolchain`, config and manifest names and standard Lake layout. Each Git source entry becomes a
+path entry of the form `../dependencies/<manifest_sha256>`; the Git-specific fields
+remain in the original lock.
+The caller selects the path-entry format from the qualified Lake binary: 1.2 omits
+`copy`, 1.3 sets `copy: false`. A newer source lock is refused by an older reader.
+The deterministic JSON has no extra QED fields. The projection separately retains the
+exact raw source-lock digest and length, closure-plan digest and generated JSON digest.
+The original lock's bytes stay on the source mount and are never rewritten. Private
+request associations remain scoped as in the underlying closure plan.
+
+The native Lean 4.33.1 Base/Mid experiment with read-only dependency files failed when
+its private Lake cache was empty: Lake tried to change permissions on the dependency's
+files. With a private copy of the exact preseeded dependency cache and
+`LAKE_RESTORE_ARTIFACTS=true`, it built only Mid, and the actual `Mid/Core.setup.json`
+`importArts` entry named Base's read-only local `.olean`. The native Lean 4.36.0
+Git-pinned Batteries client also built only the client theorem with the original
+Git lock unchanged, the source checkout without `.git`, a stock `--packages` path
+entry, private preseeded cache and restore enabled. Its actual setup `importArts`
+entry named all five local read-only parts of `Batteries.Data.AssocList.Basic`.
+These are native transport observations, not verified delivery or replay evidence.
+
+A worker adapter still needs to stage and independently check the exact mounted package
+and cache bytes, use a private writable cache rather than a shared mutable one, and
+bind the qualified restore behavior and actual effective import paths and hashes to
+readback evidence. The emitted paths are logical destinations, not authority to mount
+or read them. A Lake cache hit or successful build alone cannot establish these checks.
