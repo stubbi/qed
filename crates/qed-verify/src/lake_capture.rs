@@ -58,6 +58,72 @@ pub struct CapturedLakeTransport {
     pub modules: Vec<CapturedModule>,
 }
 
+/// Frozen producer measurement, made before the package output manifest exists. Only capture
+/// constructs this value, which retains the exact ordered map/archives. `bind_transport` adds
+/// the manifest identity after its file and module records have been assembled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasuredLakeBuild {
+    mapping: LakeMapping,
+    archives: Vec<LakeArchive>,
+    modules: Vec<CapturedModule>,
+}
+
+impl MeasuredLakeBuild {
+    pub fn modules(&self) -> &[CapturedModule] {
+        &self.modules
+    }
+
+    pub fn mapping(&self) -> &LakeMapping {
+        &self.mapping
+    }
+
+    pub fn bind_transport(
+        self,
+        package_version_sha256: &str,
+    ) -> anyhow::Result<CapturedLakeTransport> {
+        let transport = LakeTransport::new(package_version_sha256, &self.mapping, self.archives)?;
+        Ok(CapturedLakeTransport {
+            mapping: self.mapping,
+            transport,
+            modules: self.modules,
+        })
+    }
+
+    /// Return all manifest-eligible producer files in portable path order. Archives are
+    /// transport objects, not mounted manifest files.
+    pub(super) fn files(&self) -> anyhow::Result<BTreeMap<&str, &MeasuredFile>> {
+        let mut files = BTreeMap::new();
+        for module in &self.modules {
+            for file in module
+                .parts
+                .iter()
+                .map(|p| &p.file)
+                .chain(&module.transport_files)
+            {
+                ensure!(
+                    files.insert(file.path.as_str(), file).is_none(),
+                    "repeated measured producer file"
+                );
+            }
+        }
+        Ok(files)
+    }
+
+    /// Re-read every file of the same frozen producer after the independent native Lake hash
+    /// measurement. The caller still establishes the absence of writers throughout both reads.
+    pub(super) fn verify_files(&self, project: &Path) -> anyhow::Result<()> {
+        canonical_dir(project)?;
+        let mut budget = Budget::new(MAX_TOTAL_BYTES);
+        for (path, measured) in self.files()? {
+            ensure!(
+                producer_file(project, path, &mut budget)? == *measured,
+                "producer file differs from earlier frozen measurement: {path}"
+            );
+        }
+        Ok(())
+    }
+}
+
 struct Budget {
     remaining: u64,
 }
@@ -181,6 +247,14 @@ fn read_exact(
     })
 }
 
+/// Read the code-owned observer's frozen output from the explicitly selected report directory.
+pub(super) fn read_frozen_report(path: &Path, root: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    canonical_dir(root)?;
+    let mut raw = Vec::new();
+    read_exact(path, root, limit, &mut Budget::new(limit), Some(&mut raw))?;
+    Ok(raw)
+}
+
 fn producer_file(
     project: &Path,
     relative: &str,
@@ -242,28 +316,37 @@ pub fn capture(
     own_modules: &[String],
     package_version_sha256: &str,
 ) -> anyhow::Result<CapturedLakeTransport> {
-    capture_with_budget(
-        project,
-        cache,
-        mapping_path,
-        own_modules,
-        package_version_sha256,
-        &mut Budget::new(MAX_TOTAL_BYTES),
-    )
-}
-
-fn capture_with_budget(
-    project: &Path,
-    cache: &Path,
-    mapping_path: &Path,
-    own_modules: &[String],
-    package_version_sha256: &str,
-    budget: &mut Budget,
-) -> anyhow::Result<CapturedLakeTransport> {
     ensure!(
         qed_core::module::is_sha256(package_version_sha256),
         "Lake capture needs the exact package version SHA-256"
     );
+    measure(project, cache, mapping_path, own_modules)?.bind_transport(package_version_sha256)
+}
+
+/// Measure independently of the eventual package manifest digest; same bounds and frozen
+/// input contract as `capture`. The manifest assembler binds transport only after validation.
+pub fn measure(
+    project: &Path,
+    cache: &Path,
+    mapping_path: &Path,
+    own_modules: &[String],
+) -> anyhow::Result<MeasuredLakeBuild> {
+    measure_with_budget(
+        project,
+        cache,
+        mapping_path,
+        own_modules,
+        &mut Budget::new(MAX_TOTAL_BYTES),
+    )
+}
+
+fn measure_with_budget(
+    project: &Path,
+    cache: &Path,
+    mapping_path: &Path,
+    own_modules: &[String],
+    budget: &mut Budget,
+) -> anyhow::Result<MeasuredLakeBuild> {
     canonical_dir(project)?;
     canonical_dir(cache)?;
     ensure!(
@@ -362,10 +445,9 @@ fn capture_with_budget(
         by_identity.is_empty(),
         "Lake producer includes an unmatched own module archive"
     );
-    let transport = LakeTransport::new(package_version_sha256, &mapping, archives)?;
-    Ok(CapturedLakeTransport {
+    Ok(MeasuredLakeBuild {
         mapping,
-        transport,
+        archives,
         modules,
     })
 }

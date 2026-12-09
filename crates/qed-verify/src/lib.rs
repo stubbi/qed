@@ -14,6 +14,7 @@ pub mod lake_capture;
 pub mod libraries;
 pub mod local;
 pub mod package_build;
+pub mod package_producer;
 pub mod package_view;
 pub mod pipeline;
 pub mod pretty;

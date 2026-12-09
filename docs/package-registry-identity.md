@@ -320,3 +320,58 @@ bytes, which the caller must retain. This profile bounds measured regions to
 512 MiB in total, with a 32 MiB per-part limit and 32 MiB normalized metadata
 limit. It does not support split or ambiguous non-toolchain data views, actual
 source entitlement, delivery admission, checking equivalence or proof coverage.
+
+## Assemble the frozen ordinary package output
+
+`lake_capture::measure` first measures the complete selected map, cache archives,
+producer archives, module parts and associated Lake output files without a package
+manifest digest. The previous `capture` entry point still makes that measurement
+and binds transport to a supplied manifest identity. The new producer assembly
+measures first and binds transport with the newly computed manifest digest.
+
+`package_producer::StockHashPlan` prepares a separate offline read-only step with
+code-owned `LakeFileHash.lean`, a sorted exact producer file list, pinned Lean
+4.33.1 and only the selected toolchain's library on `LEAN_PATH`. It requires the
+trusted executor's successful terminal readback and matches the report to the exact
+measured files. It independently re-hashes the frozen files after the native step.
+The helper computes `Lake.Hash.ofByteArray`, the operation used by stock Lake's
+`computeBinFileHash`. A `.trace` hash names the original producer trace bytes. It
+is not an archive member, the normalized restored trace, a Lake output index, or
+an inferred `depHash`. The archive hash comes from the measured map association;
+it is not substituted for a module part's file hash.
+
+The assembler accepts the exact frozen pre-scaffold source tree, selected build
+identity and independently bound ordinary module projections. It requires all
+captured modules to match one projection, its source `<module>.lean` SHA-256 and
+its exact ordinary producer `.olean`. The normalized view bytes match the record's
+closure digest, target, toolchain and selected dependency root. Source regular
+files are listed with the separate source role and no inferred Lake hash. The
+initial mounted file profile uses normalized mode 0644 and refuses executable
+source files and other unsupported output paths. The source tree still names
+all directories. The manifest lists producer `.olean`, `.ilean`, `.c` and `.trace`
+identities; the last three are Lake transport/build metadata, not checked replay
+parts. It includes no archives or generated `.hash` sidecars. The result retains
+all normalized view records with a total 512 MiB metadata bound, the exact package
+manifest, and the separately bound transport measurement.
+
+This held assembly requires immutable source during build and no producer writers
+throughout capture, observations and native hashing. Later admission must check
+the actual mounted delivery, cache restoration and archive member readback against
+these measurements, as well as source entitlement and all required check evidence.
+No production job, registry entry, delivery or verdict uses this code yet.
+
+The opt-in `native_package_producer` test prepares and builds a fresh local
+fixture with stock Lean 4.33.1. It captures both `Base.Core` and `Base.Unused`,
+measures the producer files, runs the pinned native Lake hash step, independently
+binds both module observations and assembles the manifest. It compares every
+manifest file SHA-256 to the actual file, the compiled `.olean`, `.ilean` and `.c`
+Lake hash to the native `.hash` sidecar, and the transport descriptor to its map.
+The local run produced two modules, thirteen files, two archive rows and
+3,299,812 bytes of normalized view metadata. It used a fixture toolchain
+inventory subset and fixture build provenance; it did not run production
+sandbox admission. Run it with `QED_TEST_LEAN_4331` set to the exact toolchain
+root and `QED_TEST_VIEW_REPORT` to the separately built pinned observer executable:
+
+```sh
+cargo test -p qed-verify --test native_package_producer -- --ignored --nocapture
+```

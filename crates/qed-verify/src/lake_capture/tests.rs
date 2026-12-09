@@ -38,10 +38,8 @@ fn capture_has_one_budget_for_mapping_both_archive_copies_and_all_producer_files
         std::fs::write(path, b"x").unwrap();
     }
     let modules = vec!["Base".into()];
-    let digest = "1".repeat(64);
-    let capture = |budget: &mut Budget| {
-        capture_with_budget(&project, &cache, &mapping, &modules, &digest, budget)
-    };
+    let capture =
+        |budget: &mut Budget| measure_with_budget(&project, &cache, &mapping, &modules, budget);
     let mut exact = Budget::new(raw.len() as u64 + 6);
     assert!(capture(&mut exact).is_ok());
     assert_eq!(exact.remaining, 0);
