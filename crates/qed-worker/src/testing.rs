@@ -82,6 +82,7 @@ pub fn app(
         blobs: Arc::new(qed_core::blob::LocalBlobStore::new(root.join("blobs"))),
         signer: None,
         rekor: None,
+        registry_packages: None,
     }
 }
 

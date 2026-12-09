@@ -52,6 +52,8 @@ enum Cmd {
     },
     /// Revoke a verification-only credential by its identifier.
     RevokeVerificationToken { id: uuid::Uuid },
+    /// Qualify one non-sensitive exact immutable allocation on the configured artifact store.
+    QualifyRegistryStore,
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
@@ -354,6 +356,13 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = config::Config::from_env()?;
     match &cli.cmd {
+        Cmd::QualifyRegistryStore => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let storage = qed_worker::registry_packages::RegistryStorage::new(&config, pool)?;
+            storage.qualify().await?;
+            println!("qualified registry store {}", storage.store_id());
+            return Ok(());
+        }
         Cmd::IssueVerificationToken {
             owner,
             environment,
@@ -697,6 +706,7 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueVerificationToken { .. }
         | Cmd::RevokeVerificationToken { .. }
+        | Cmd::QualifyRegistryStore
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
     }

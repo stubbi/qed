@@ -412,6 +412,19 @@ async fn run_created(
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
+    let registry_source = match (app.registry_packages.as_ref(), spec) {
+        (Some(runtime), Spec::Project(project)) => {
+            match runtime.select(&app.pool, input, project, env).await {
+                Ok(Some(rule)) => Some((runtime, rule)),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(run=%run_id, %error, "registry source selection unavailable; using ordinary verification");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let out = match spec {
         Spec::Pair(p) => {
             if let Some(admitted) = &admitted_trial {
@@ -422,7 +435,10 @@ async fn run_created(
                 pipeline::run_pair(&ctx, p).await
             }
         }
-        Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+        Spec::Project(p) => match registry_source {
+            Some((runtime, _)) => pipeline::run_registry_project(&ctx, p, runtime.profile()).await,
+            None => pipeline::run_project(&ctx, p).await,
+        },
         Spec::Source(s) => pipeline::run_source(&ctx, s).await,
     };
     hb.abort();
@@ -489,6 +505,24 @@ async fn run_created(
     crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
+    // The immutable registry capture is a separate post-verdict operation. No
+    // storage or admission error changes a project's ordinary recorded result.
+    if let (Some((runtime, rule)), Some(capture)) = (registry_source, &out.registry_package)
+        && let Err(error) = runtime
+            .store_verified_capture(
+                &app.pool,
+                input,
+                recorded.verification_id,
+                run_id,
+                att,
+                rule,
+                capture,
+                &work,
+            )
+            .await
+    {
+        tracing::warn!(run=%run_id, %error, "public registry package capture could not be stored");
+    }
     // Only now, with the verdict recorded and the job done, the compiled modules a later run may
     // reuse: storing them can neither delay the verdict nor cost the job its lease.
     let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {

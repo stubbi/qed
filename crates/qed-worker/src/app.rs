@@ -26,6 +26,8 @@ pub struct App {
     pub blobs: Arc<dyn BlobStore>,
     pub signer: Option<LogSigner>,
     pub rekor: Option<Arc<dyn TransparencyLog>>,
+    /// Qualified immutable public package storage and exact source policy.
+    pub registry_packages: Option<crate::registry_packages::RegistryRuntime>,
 }
 
 impl App {
@@ -97,6 +99,15 @@ impl App {
         };
         let signer = log_signer(&config)?;
         let rekor = transparency_log(&config)?;
+        let registry_packages = config.registry_policy.clone().and_then(|policy| {
+            match crate::registry_packages::RegistryRuntime::load(&config, pool.clone(), &environments, policy) {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    tracing::warn!(%error, "registry package capture unavailable; ordinary verification remains enabled");
+                    None
+                }
+            }
+        });
         Ok(App {
             pool,
             config,
@@ -106,6 +117,7 @@ impl App {
             blobs,
             signer,
             rekor,
+            registry_packages,
         })
     }
 }

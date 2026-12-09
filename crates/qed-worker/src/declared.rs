@@ -3,7 +3,7 @@
 //! candidate of the source `repositories` and queues a run for those that are new or changed;
 //! storing is idempotent, so a restart queues nothing twice.
 //!
-//! One project per line: `<https repository URL> <commit> <environment> [<cost class>]`. Blank
+//! One project per line: `<https repository URL> <commit> <environment> [<cost class>] [path=...] [licence=...]`. Blank
 //! lines and lines starting with `#` are skipped.
 
 use async_trait::async_trait;
@@ -19,6 +19,8 @@ pub struct Declared {
     pub commit: String,
     pub environment: String,
     pub cost_class: &'static str,
+    pub path: Option<String>,
+    pub licence: Option<String>,
 }
 
 /// Read `QED_PROJECTS`. A malformed line is an error: a typo must not silently drop a project.
@@ -31,8 +33,8 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Declared>> {
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
         anyhow::ensure!(
-            (3..=4).contains(&parts.len()),
-            "QED_PROJECTS line {}: expected `<repository> <commit> <environment> [<cost class>]`",
+            (3..=6).contains(&parts.len()),
+            "QED_PROJECTS line {}: expected `<repository> <commit> <environment> [<cost class>] [path=...] [licence=...]`",
             i + 1
         );
         anyhow::ensure!(
@@ -40,18 +42,52 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Declared>> {
             "QED_PROJECTS line {}: the commit must be a full 40-character SHA-1",
             i + 1
         );
-        let cost_class = match parts.get(3).copied().unwrap_or("M") {
+        let mut rest = &parts[3..];
+        let cost = if rest.first().is_some_and(|part| !part.contains('=')) {
+            let cost = rest[0];
+            rest = &rest[1..];
+            cost
+        } else {
+            "M"
+        };
+        let cost_class = match cost {
             "S" => "S",
             "M" => "M",
             "L" => "L",
             "XL" => "XL",
             other => anyhow::bail!("QED_PROJECTS line {}: unknown cost class {other:?}", i + 1),
         };
+        let mut path = None;
+        let mut licence = None;
+        for option in rest {
+            let (name, value) = option.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!("QED_PROJECTS line {}: expected a named option", i + 1)
+            })?;
+            match name {
+                "path" if path.is_none() => path = Some(qed_verify::spec::project_path(value)?),
+                "licence"
+                    if licence.is_none()
+                        && !value.is_empty()
+                        && value.len() <= 64
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) =>
+                {
+                    licence = Some(value.to_owned())
+                }
+                _ => anyhow::bail!(
+                    "QED_PROJECTS line {}: invalid or repeated option {name:?}",
+                    i + 1
+                ),
+            }
+        }
         out.push(Declared {
             repo: parts[0].to_string(),
             commit: parts[1].to_ascii_lowercase(),
             environment: parts[2].to_string(),
             cost_class,
+            path,
+            licence,
         });
     }
     Ok(out)
@@ -89,15 +125,16 @@ pub async fn enqueue(app: &App, projects: &[Declared]) -> anyhow::Result<usize> 
     }
     let mut found = Vec::new();
     for p in projects {
-        let provenance = json!({"repository": p.repo, "commit": p.commit, "declared": true});
+        let provenance = json!({"repository": p.repo, "commit": p.commit, "declared": true, "licence":p.licence});
         let mut f = ingest::git_repo::project_candidate_at(
             "repositories",
             &p.repo,
             &p.commit,
-            None,
+            p.path.as_deref(),
             &[],
             provenance,
         )?;
+        f.licence = p.licence.clone();
         f.environment = Some(p.environment.clone());
         f.cost_class = Some(p.cost_class);
         found.push(f);
@@ -131,5 +168,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn declared_package_subdirectory_and_licence_are_exact() {
+        let base = "https://github.com/stubbi/qed-examples 5590527ece326b8ad83b75fe76768a0252543bcc v4.33.1-core";
+        let p = parse(&format!("{base} S path=registry-base licence=MIT")).unwrap();
+        assert_eq!(p[0].cost_class, "S");
+        assert_eq!(p[0].path.as_deref(), Some("registry-base"));
+        assert_eq!(p[0].licence.as_deref(), Some("MIT"));
+        let p = parse(&format!("{base} licence=MIT path=registry-base")).unwrap();
+        assert_eq!(p[0].cost_class, "M");
+        for invalid in [
+            "path=../outside",
+            "path=a path=b",
+            "licence=MIT licence=BSD-2-Clause",
+            "unknown=value",
+        ] {
+            assert!(parse(&format!("{base} {invalid}")).is_err());
+        }
     }
 }
