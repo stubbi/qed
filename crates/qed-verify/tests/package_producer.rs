@@ -1,11 +1,16 @@
 use qed_core::package::{
-    ArtifactRole, BuildInputs, Layout, MODULE_KEY_SCHEMA, ModuleIdentity, ModulePart, ModuleRecord,
-    PACKAGE_BUILD_SCHEMA, PartKind, Platform, SourceTree, SourceTreeEntry,
+    ArtifactRole, BuildInputs, ImportPart, Layout, PACKAGE_BUILD_SCHEMA, PartKind, Platform,
+    SourceTree, SourceTreeEntry, ToolchainModuleParts,
 };
 use qed_verify::{
+    import_observation::{
+        self as obs, EffectiveModule, Import, Mode, Observation, Region, Root, RootRole,
+    },
     lake_capture::measure,
     package_producer::{StockHashPlan, assemble, bind_stock_hashes, stock_hash_request},
-    package_view::OrdinaryModuleProjection,
+    package_view::{
+        OrdinaryModuleProjection, OrdinaryPackageViewBindings, project_ordinary_module,
+    },
 };
 use std::{
     fs,
@@ -22,6 +27,112 @@ fn write(root: &Path, path: &str, bytes: &[u8]) {
 }
 const LIB: &str = ".lake/build/lib/lean/Base/Core";
 const IR: &str = ".lake/build/ir/Base/Core";
+// The fixture uses the actual binder and projection constructor rather than an arbitrary
+// ModuleRecord paired with invented normalized view bytes. Native qualification is separate.
+fn fixture_projection(
+    root: &Path,
+    project: &Path,
+    build: &BuildInputs,
+    source_sha256: &str,
+) -> OrdinaryModuleProjection {
+    let tc = root.join("observer-toolchain");
+    write(&tc, "Init.olean", b"fixture init");
+    let lib = project.join(".lake/build/lib/lean");
+    let roots = [
+        Root {
+            path: tc,
+            role: RootRole::Toolchain,
+        },
+        Root {
+            path: lib,
+            role: RootRole::Solution,
+        },
+    ];
+    let init = Region {
+        root_index: 0,
+        path: "Init.olean".into(),
+        part: "olean".into(),
+        bytes: 12,
+    };
+    let target = Region {
+        root_index: 1,
+        path: "Base/Core.olean".into(),
+        part: "olean".into(),
+        bytes: fs::metadata(project.join(format!("{LIB}.olean")))
+            .unwrap()
+            .len(),
+    };
+    let report = Observation {
+        schema: obs::SCHEMA.into(),
+        lean_githash: obs::LEAN_PIN.into(),
+        lean4lean_commit: None,
+        finalized_main_module: None,
+        mode: Mode::Module,
+        target: "Base.Core".into(),
+        roots: roots.iter().map(|r| r.path.clone()).collect(),
+        toolchain_root_index: 0,
+        effective_search_order: vec![0, 1, 0],
+        global_level: "private".into(),
+        import_state: "isolated-core".into(),
+        finalizer: "Lean.Environment.finalizeImport".into(),
+        load_ir_sig: false,
+        finalized_is_module: true,
+        trust_level: 0,
+        direct_imports: [false, true]
+            .map(|is_meta| Import {
+                module: "Init".into(),
+                import_all: false,
+                is_exported: true,
+                is_meta,
+            })
+            .to_vec(),
+        target_loaded_oleans: vec![target],
+        target_replay_part_index: Some(0),
+        target_run_declared_names: Some(vec!["Base.t".into()]),
+        modules: vec![EffectiveModule {
+            module: "Init".into(),
+            import_all: true,
+            is_exported: false,
+            is_meta: false,
+            has_data: true,
+            ir_phases: "all".into(),
+            needs_ir_trans: false,
+            data_is_module: false,
+            declared_imports: vec![],
+            oleans: vec![init.clone()],
+            ir_parts: vec![],
+            main_data_candidates: vec![0],
+            ir_data_candidates: Some(vec![0]),
+            server_data_candidates: Some(vec![0]),
+            run_declared_names: None,
+        }],
+        finalized_regions: vec![init],
+        ambiguous_loaded_data_choices: false,
+        ordinary_names_disjoint: true,
+        ordinary_selected_constants_match: true,
+    };
+    let bound = obs::bind(report, &roots, Mode::Module, "Base.Core").unwrap();
+    let inventory = [ToolchainModuleParts {
+        module: "Init".into(),
+        parts: vec![ImportPart {
+            kind: PartKind::Olean,
+            sha256: sha(b"fixture init"),
+        }],
+    }];
+    project_ordinary_module(
+        &bound,
+        "Base.Core",
+        source_sha256,
+        &OrdinaryPackageViewBindings {
+            toolchain_manifest_sha256: &build.toolchain_manifest_sha256,
+            toolchain_modules: &inventory,
+            local_root_index: 1,
+            dependency: None,
+        },
+    )
+    .unwrap()
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     project: PathBuf,
@@ -89,27 +200,7 @@ impl Fixture {
             dependency_edges: vec![],
             declared_inputs: vec![],
         };
-        let normalized_view = serde_json::to_vec(&serde_json::json!({"schema":"qed.ordinary-package-import-view/v1","target":"Base.Core","toolchain_manifest_sha256":build.toolchain_manifest_sha256,"roots":[{"kind":"toolchain"},{"kind":"local"}]})).unwrap();
-        let identity = ModuleIdentity {
-            schema: MODULE_KEY_SCHEMA.into(),
-            module: "Base.Core".into(),
-            source_sha256: sha(&source_bytes),
-            toolchain_manifest_sha256: build.toolchain_manifest_sha256.clone(),
-            closure_sha256: sha(&normalized_view),
-        };
-        let projection = OrdinaryModuleProjection {
-            record: ModuleRecord {
-                key: identity.key().unwrap(),
-                identity,
-                parts: vec![ModulePart {
-                    kind: PartKind::Olean,
-                    path: format!("{LIB}.olean"),
-                    sha256: sha(b"olean"),
-                }],
-                imports: vec![],
-            },
-            normalized_view,
-        };
+        let projection = fixture_projection(&root, &project, &build, &sha(&source_bytes));
         Self {
             _temp: temp,
             project,
@@ -170,7 +261,16 @@ fn measures_before_manifest_and_binds_exact_artifacts_and_transport() {
         .unwrap();
     assert_eq!(o.sha256, sha(b"olean"));
     assert_eq!(o.lake_hash.as_deref(), Some("0000000000000003"));
-    assert_eq!(result.manifest.modules, [f.projection.record]);
+    assert_eq!(result.manifest.modules, [f.projection.record().clone()]);
+    assert_eq!(result.manifest.modules[0].imports.len(), 2);
+    assert_eq!(
+        result.manifest.modules[0].imports[0].mode,
+        "lean4331-a0-e1-m0"
+    );
+    assert_eq!(
+        result.manifest.modules[0].imports[1].mode,
+        "lean4331-a0-e1-m1"
+    );
     assert_eq!(result.manifest_sha256, result.manifest.digest().unwrap());
     result
         .capture
@@ -180,7 +280,7 @@ fn measures_before_manifest_and_binds_exact_artifacts_and_transport() {
     assert_eq!(result.capture.transport.archives[0].sha256, sha(b"archive"));
     assert_eq!(
         result.normalized_views["Base.Core"],
-        f.projection.normalized_view
+        f.projection.normalized_view()
     );
     assert!(
         !result
@@ -223,8 +323,16 @@ fn refuses_missing_extra_or_mismatched_native_hashes() {
 }
 #[test]
 fn refuses_different_source_part_view_or_module_sets() {
-    for case in 0..5 {
+    for case in 0..6 {
         let mut f = Fixture::new();
+        if case == 1 {
+            // A separately measured producer target differs from the earlier projected bytes.
+            write(
+                &f.project,
+                &format!("{LIB}.olean"),
+                b"different ordinary olean",
+            );
+        }
         let measured = measure(&f.project, &f.cache, &f.map, &["Base.Core".into()]).unwrap();
         let hashes = bind_stock_hashes(
             &f.project,
@@ -235,14 +343,18 @@ fn refuses_different_source_part_view_or_module_sets() {
         let mut projections = vec![f.projection.clone()];
         match case {
             0 => f.build.source_tree_sha256 = "4".repeat(64),
-            1 => projections[0].record.parts[0].sha256 = "4".repeat(64),
+            1 => {}
             2 => {
-                projections[0].normalized_view.push(b' ');
+                projections[0] = fixture_projection(
+                    f.project.parent().unwrap(),
+                    &f.project,
+                    &f.build,
+                    &"4".repeat(64),
+                )
             }
             3 => projections.clear(),
-            4 => {
-                projections.push(f.projection.clone());
-            }
+            4 => projections.push(f.projection.clone()),
+            5 => f.build.toolchain_manifest_sha256 = "4".repeat(64),
             _ => unreachable!(),
         }
         assert!(

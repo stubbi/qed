@@ -309,11 +309,8 @@ pub fn assemble(
     let mut normalized_views = BTreeMap::new();
     let mut modules = Vec::<ModuleRecord>::new();
     let mut total_views = 0usize;
-    for OrdinaryModuleProjection {
-        record,
-        normalized_view,
-    } in projections
-    {
+    for projection in projections {
+        let (record, normalized_view) = projection.into_parts();
         let id = &record.identity;
         let own = captured
             .get(id.module.as_str())

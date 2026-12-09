@@ -257,7 +257,7 @@ impl Fixture {
             },
         )
         .unwrap();
-        let record = projected.record;
+        let record = projected.record().clone();
         let build = BuildInputs {
             schema: PACKAGE_BUILD_SCHEMA.into(),
             package: "base".into(),
@@ -312,10 +312,10 @@ fn projects_ordered_flags_origins_and_exact_loaded_part_identities() {
         }),
     };
     let projected = project_ordinary_module(&bound, "Mid.Core", SRC, &bindings).unwrap();
-    let r = &projected.record;
+    let r = projected.record();
     assert_eq!(r.identity.source_sha256, SRC);
     assert_eq!(r.identity.toolchain_manifest_sha256, TC);
-    assert_eq!(r.identity.closure_sha256, h(&projected.normalized_view));
+    assert_eq!(r.identity.closure_sha256, h(projected.normalized_view()));
     assert_eq!(r.parts[0].kind, PartKind::Olean);
     assert_eq!(r.parts[0].path, ".lake/build/lib/lean/Mid/Core.olean");
     assert_eq!(r.parts[0].sha256, h(b"mid"));
@@ -340,7 +340,7 @@ fn projects_ordered_flags_origins_and_exact_loaded_part_identities() {
     assert_eq!(r.imports[3].origin, ImportOrigin::Local);
     assert_eq!(r.imports[3].parts[0].sha256, h(b"helper"));
     ModuleViewIdentity::from_record(r, &[PartKind::Olean]).unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&projected.normalized_view).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(projected.normalized_view()).unwrap();
     assert_eq!(json["roots"][0]["kind"], "toolchain");
     assert_eq!(json["roots"][1]["manifest_sha256"], digest);
     assert_eq!(
@@ -349,7 +349,7 @@ fn projects_ordered_flags_origins_and_exact_loaded_part_identities() {
     );
     for root in &bound.observation.roots {
         assert!(
-            !String::from_utf8_lossy(&projected.normalized_view).contains(root.to_str().unwrap())
+            !String::from_utf8_lossy(projected.normalized_view()).contains(root.to_str().unwrap())
         );
     }
 }
@@ -383,14 +383,14 @@ fn relocation_does_not_change_view_but_measured_flags_or_candidate_sets_do() {
     let mut changed = bound.clone();
     changed.observation.direct_imports[1].is_meta = false;
     assert_ne!(
-        original.record.identity.closure_sha256,
-        project(&first, &changed).record.identity.closure_sha256
+        original.record().identity.closure_sha256,
+        project(&first, &changed).record().identity.closure_sha256
     );
     let mut changed = bound;
     changed.observation.modules[0].main_data_candidates = vec![0, 1];
     assert_ne!(
-        original.record.identity.closure_sha256,
-        project(&first, &changed).record.identity.closure_sha256
+        original.record().identity.closure_sha256,
+        project(&first, &changed).record().identity.closure_sha256
     );
 }
 #[test]

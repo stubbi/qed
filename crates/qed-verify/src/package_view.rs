@@ -52,12 +52,51 @@ pub struct OrdinaryPackageViewBindings<'a> {
     pub dependency: Option<DependencyViewRoot<'a>>,
 }
 
+/// One indivisible result of the bound observer projection. Its record and full normalized
+/// measurement are derived together; callers may inspect them but cannot replace either.
+///
+/// ```compile_fail
+/// # use qed_verify::package_view::OrdinaryModuleProjection;
+/// fn clear_imports(mut projection: OrdinaryModuleProjection) {
+///     projection.record.imports.clear();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # use qed_verify::package_view::OrdinaryModuleProjection;
+/// fn change_measurement(mut projection: OrdinaryModuleProjection) {
+///     projection.normalized_view.clear();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # use qed_core::package::ModuleRecord;
+/// # use qed_verify::package_view::OrdinaryModuleProjection;
+/// fn replace_record(projection: &OrdinaryModuleProjection, record: ModuleRecord) -> OrdinaryModuleProjection {
+///     OrdinaryModuleProjection { record, normalized_view: projection.normalized_view().to_vec() }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrdinaryModuleProjection {
-    pub record: ModuleRecord,
+    record: ModuleRecord,
+    normalized_view: Vec<u8>,
+}
+
+impl OrdinaryModuleProjection {
+    pub fn record(&self) -> &ModuleRecord {
+        &self.record
+    }
+
     /// Canonical complete measurement, with root slots named by immutable origins instead
     /// of ephemeral absolute paths. Retain these bytes with the record's closure digest.
-    pub normalized_view: Vec<u8>,
+    pub fn normalized_view(&self) -> &[u8] {
+        &self.normalized_view
+    }
+
+    /// Only trusted in-crate assembly may consume the two identities together.
+    pub(super) fn into_parts(self) -> (ModuleRecord, Vec<u8>) {
+        (self.record, self.normalized_view)
+    }
 }
 
 /// The exact loaded region slots in the pinned toolchain may share a data object. Preserve

@@ -341,7 +341,9 @@ an inferred `depHash`. The archive hash comes from the measured map association;
 it is not substituted for a module part's file hash.
 
 The assembler accepts the exact frozen pre-scaffold source tree, selected build
-identity and independently bound ordinary module projections. It requires all
+identity and independently bound ordinary module projections. Each projection
+is opaque: the record and normalized view are derived and consumed together.
+Callers can read either without replacing it. It requires all
 captured modules to match one projection, its source `<module>.lean` SHA-256 and
 its exact ordinary producer `.olean`. The normalized view bytes match the record's
 closure digest, target, toolchain and selected dependency root. Source regular
