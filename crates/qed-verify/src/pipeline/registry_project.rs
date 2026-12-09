@@ -1,10 +1,15 @@
 //! Registry producer entry into the ordinary project verification pipeline.
 //!
-//! This first profile builds dependency-free repositories, and requires exact run
-//! isolation. The resolver supplies the selected source/build identities. This
-//! path is not selected by the worker until package artifact admission is wired.
+//! The consumer builds against independently admitted public packages using exact
+//! lock pins and full ordinary replay. Package capture remains dependency-free.
 
-use super::{Context, Executor, Outcome, ProjectSpec};
+use super::{
+    Context, Executor, Outcome, ProjectSpec,
+    registry_dependencies::{
+        FrozenClosureArtifacts, RESOLUTION_TIMEOUT, RegistryDependencyEvidence,
+        RegistryDependencyResolver, confirm_lock, resolve_lock,
+    },
+};
 use crate::{
     local::Command,
     registry_build::{RegistryBuildPlan, RegistryBuildSpec},
@@ -15,10 +20,9 @@ use async_trait::async_trait;
 use qed_core::{
     attestation::ProjectSubject,
     package::{
-        BuildInputs, ClosurePlan, ClosureRequest, DependencyEdge, LakeGitPin, LakeSourcePins,
-        LakeTransport, PACKAGE_BUILD_SCHEMA, PackageVersion, REGISTRY_LAYOUT_V1,
-        RegistryBuildProfile, Scope, SelectedPackage, SourceTree, ToolchainManifest,
-        ToolchainSelection, resolve_closure,
+        BuildInputs, ClosurePlan, ClosureRequest, DependencyEdge, LakeSourcePins,
+        PACKAGE_BUILD_SCHEMA, REGISTRY_LAYOUT_V1, RegistryBuildProfile, Scope, SelectedPackage,
+        SourceTree, ToolchainManifest, ToolchainSelection, resolve_closure,
     },
     project::RepoId,
 };
@@ -37,37 +41,6 @@ pub struct RegistryProducerProfile<'a> {
     pub build: &'a RegistryBuildProfile,
 }
 
-/// A separately admitted dependency from the trusted registry reader. The producer
-/// never accepts these coordinates from a project or from a cache hit alone.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RegistryDependencyEvidence {
-    pub manifest_sha256: String,
-    pub transport_sha256: String,
-    pub verification_id: uuid::Uuid,
-    pub attestation_sha256: String,
-    pub signed_head_seq: u64,
-    pub signed_head_sha256: String,
-}
-pub struct RegistryDependencySelection {
-    pub evidence: RegistryDependencyEvidence,
-    pub manifest: PackageVersion,
-    pub source_tree: SourceTree,
-    pub transport: LakeTransport,
-    pub raw_mapping: Vec<u8>,
-    /// Frozen, run-private SHA-addressed files; the stager independently checks every byte.
-    pub artifacts: tempfile::TempDir,
-}
-
-#[async_trait]
-pub trait RegistryDependencyResolver: Send + Sync {
-    async fn resolve_one(
-        &self,
-        pin: &LakeGitPin,
-        profile: RegistryProducerProfile<'_>,
-        work: &Path,
-    ) -> anyhow::Result<RegistryDependencySelection>;
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct RegistryProducerRequest<'a> {
     pub profile: RegistryProducerProfile<'a>,
@@ -82,12 +55,12 @@ pub(super) struct PreparedRegistryProducer {
     source: SourceTree,
     closure: ClosurePlan,
     pub plan: RegistryBuildPlan,
-    pub dependency: Option<RegistryDependencyEvidence>,
+    pub dependencies: Vec<RegistryDependencyEvidence>,
 }
 
 impl PreparedRegistryProducer {
     pub fn dependency_libs(&self, work: &Path) -> Vec<PathBuf> {
-        self.dependency
+        self.dependencies
             .iter()
             .map(|d| {
                 work.join("dependencies")
@@ -166,13 +139,9 @@ pub(super) async fn prepare(
         pins.sha256() == subject.manifest_sha256,
         "the registry source lock differs from the fetched project"
     );
-    let dependency = match pins.pins() {
-        [] => None,
-        [pin] if !pin.inherited => Some(resolver.resolve_one(pin, profile, &ctx.work).await?),
-        _ => anyhow::bail!(
-            "the current registry consumer profile supports one direct, dependency-free package"
-        ),
-    };
+    let deadline = tokio::time::Instant::now() + RESOLUTION_TIMEOUT;
+    let dependencies = resolve_lock(&pins, profile, &ctx.work, resolver, deadline).await?;
+    let selected_pins = pins.clone();
 
     let work = ctx.work.clone();
     let toolchain = ctx.env.toolchain_dir.clone();
@@ -182,7 +151,7 @@ pub(super) async fn prepare(
     let subject = subject.clone();
     let fetched = fetched.to_owned();
     let project = project.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let prepared = tokio::task::spawn_blocking(move || {
         let profile = RegistryProducerProfile {
             toolchain: &selected_toolchain,
             build: &selected_build,
@@ -198,38 +167,29 @@ pub(super) async fn prepare(
         );
         let lock = crate::package_build::file_bytes(&project.join("lake-manifest.json"))?;
         ensure!(
-            LakeSourcePins::parse(&lock)? == pins,
+            LakeSourcePins::parse(&lock)? == selected_pins,
             "the source lock changed after registry resolution"
         );
-        let selected = dependency
-            .as_ref()
+        let selected = dependencies
+            .iter()
             .map(|d| -> anyhow::Result<_> {
-                let pin = &pins.pins()[0];
-                let build = &d.manifest.build;
-                ensure!(
-                    d.manifest.digest()? == d.evidence.manifest_sha256
-                        && build.package == pin.name
-                        && build.repository == pin.repository
-                        && build.commit == pin.commit
-                        && build.subdirectory == pin.subdirectory
-                        && build.dependency_edges.is_empty()
-                        && build.toolchain_manifest_sha256 == profile.toolchain.digest()?
-                        && build.build_profile_sha256 == profile.build.digest()?,
-                    "resolved dependency differs from exact source lock and build profile"
-                );
                 Ok(SelectedPackage {
                     manifest_sha256: &d.evidence.manifest_sha256,
-                    scoped_build: build.scoped(Scope::Public)?,
+                    scoped_build: d.manifest.build.scoped(Scope::Public)?,
                     manifest: &d.manifest,
                     authorized_for: Scope::Public,
                     admitted_and_redistributable: true,
                 })
             })
-            .transpose()?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let edges = selected
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // The root has edges only to direct pins. Every inherited pin must be reached
+        // through a selected manifest's independently admitted edge graph.
+        let edges = selected_pins
+            .pins()
             .iter()
+            .zip(&selected)
+            .filter(|(pin, _)| !pin.inherited)
+            .map(|(_, d)| d)
             .map(|d| DependencyEdge {
                 name: d.manifest.build.package.clone(),
                 build_key: d.manifest.build_key.clone(),
@@ -242,7 +202,7 @@ pub(super) async fn prepare(
         let source = crate::source_inventory::capture_checkout_source(project, project == fetched)?;
         let inputs = BuildInputs {
             schema: PACKAGE_BUILD_SCHEMA.into(),
-            package: pins.package().into(),
+            package: selected_pins.package().into(),
             repository: RepoId::parse(&subject.repo)?.key().into(),
             commit: subject.commit.clone(),
             subdirectory: subject.path.clone().unwrap_or_default(),
@@ -284,21 +244,20 @@ pub(super) async fn prepare(
         for directory in ["dependencies", "lake-cache", "control", "home", "tmp"] {
             std::fs::create_dir(work.join(directory))?;
         }
-        if let Some(d) = &dependency {
-            let artifact_source =
-                crate::registry_delivery::FrozenArtifactDirectory::new(d.artifacts.path())?;
-            crate::registry_delivery::stage(
-                &work,
-                &[crate::registry_delivery::SelectedDelivery {
+        if !dependencies.is_empty() {
+            let artifact_source = FrozenClosureArtifacts::new(&dependencies)?;
+            let delivery = dependencies
+                .iter()
+                .map(|d| crate::registry_delivery::SelectedDelivery {
                     manifest_sha256: &d.evidence.manifest_sha256,
                     manifest: &d.manifest,
                     source_tree: &d.source_tree,
                     transport_sha256: &d.evidence.transport_sha256,
                     transport: &d.transport,
                     raw_mapping: &d.raw_mapping,
-                }],
-                &artifact_source,
-            )?;
+                })
+                .collect::<Vec<_>>();
+            crate::registry_delivery::stage(&work, &delivery, &artifact_source)?;
         }
         let manifests = selected.iter().map(|d| d.manifest).collect::<Vec<_>>();
         let plan = RegistryBuildPlan::prepare(RegistryBuildSpec {
@@ -312,18 +271,20 @@ pub(super) async fn prepare(
             selected_packages: &manifests,
             timeout,
         })?;
-        let dependency = dependency.map(|d| d.evidence);
-        Ok(PreparedRegistryProducer {
+        let dependencies = dependencies.into_iter().map(|d| d.evidence).collect();
+        Ok::<_, anyhow::Error>(PreparedRegistryProducer {
             toolchain: selected_toolchain,
             build: selected_build,
             inputs,
             source,
             closure,
             plan,
-            dependency,
+            dependencies,
         })
     })
-    .await?
+    .await??;
+    confirm_lock(&pins, profile, resolver, &prepared.dependencies, deadline).await?;
+    Ok(prepared)
 }
 
 /// Apply strict terminal readback to every offline command in this project run,

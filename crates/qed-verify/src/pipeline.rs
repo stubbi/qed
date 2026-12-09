@@ -44,12 +44,14 @@ pub use dependency_capture::{
 mod dependency_trial;
 pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
 mod registry_capture;
+mod registry_dependencies;
 mod registry_project;
 pub use registry_capture::{RegistryEvidenceFile, RegistryPackageCapture};
-pub use registry_project::{
-    RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
-    RegistryProducerProfile,
+pub use registry_dependencies::{
+    RegistryDependencyBudget, RegistryDependencyEvidence, RegistryDependencyResolver,
+    RegistryDependencySelection,
 };
+pub use registry_project::RegistryProducerProfile;
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -3778,7 +3780,16 @@ async fn run_project_input(
                         "registry_closure_sha256".into(),
                         json!(plan.closure_sha256()),
                     ),
-                    ("registry_dependency".into(), json!(prepared.dependency)),
+                    // Retain the legacy singleton field without truncating multi-package evidence.
+                    (
+                        "registry_dependency".into(),
+                        json!(if let [dependency] = prepared.dependencies.as_slice() {
+                            Some(dependency)
+                        } else {
+                            None
+                        }),
+                    ),
+                    ("registry_dependencies".into(), json!(prepared.dependencies)),
                     (
                         "registry_override_sha256".into(),
                         json!(plan.override_sha256()),
@@ -4278,7 +4289,7 @@ async fn run_project_input(
     // An independent package artifact eligibility finding does not change the
     // ordinary proof verdict. Only a passing captured package can be admitted.
     let registry_package = if let (Some(prepared), Some(root)) = (
-        registry_plan.as_ref().filter(|p| p.dependency.is_none()),
+        registry_plan.as_ref().filter(|p| p.dependencies.is_empty()),
         root.as_deref(),
     ) {
         if rec.decided() {

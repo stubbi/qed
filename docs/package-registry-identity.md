@@ -613,3 +613,36 @@ package responses of at most 16 MiB each. Each provider read has a 30-second dea
 checked immutable package-name and revision metadata are cached, with a 256-entry bound;
 cached metadata grants no permission to fetch bytes. Stock Lake uses the package name as scope
 and the exact manifest and transport endpoint prefixes.
+
+## Full-replay worker consumer
+
+The worker selects every exact Git pin in the root's flattened Lake lock. Each pin
+requires exactly one currently deliverable, independently signed public admission
+for the repository, commit, subdirectory and selected toolchain. The package name,
+build profile and manifest digest must also match. The consumer has no latest-version
+selector. After staging it repeats the exact public discovery and eligibility checks for
+every selected admission.
+
+The root's direct edges come from non-inherited pins. Inherited pins must be reachable
+through the exact dependency edges of those selected manifests. The closure planner
+validates the graph, the selected builds, and the imported module identities. The
+stock Lake override projection checks the original lock against the entire selection.
+The existing producer still admits only dependency-free packages. A dependent package
+can use this consumer path for an ordinary verdict, but is not yet eligible for capture.
+
+This profile limits each run to eight selected packages, 2,048 logical payload objects
+and 256 MiB of payload bytes. Each package is further limited to 1,024 objects and 128 MiB.
+Repeated digests count separately toward the budget. The worker checks the remaining
+budget before downloading payload objects. Descriptors and individual payload reads
+retain their existing provider read limit of 16 MiB. Resolution has a single 120-second
+deadline and fetches one package and one object at a time per run. The stager separately
+bounds the expanded run tree and checks every copied object's SHA-256 and byte length.
+
+Every selected dependency library is mounted read-only and participates in the ordinary
+module checks, export, axiom analysis and all configured kernel replays. The build step
+records every selection in `registry_dependencies`, in original lock order. Each entry
+names the exact manifest, transport, verification, attestation and signed log head.
+The older `registry_dependency` field remains a singleton only when exactly one package
+was selected; it is null otherwise. Resolution, staging or optional build failure takes
+the untouched original checkout through ordinary dependency fetch and verification.
+A failed counting check after a successful registry build still decides the run.
