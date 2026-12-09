@@ -1,6 +1,6 @@
 //! Proposed registry package identities (ADR 0028 and ADR 0031). These descriptors name inputs
 //! and output bytes. Shape validation is not evidence of source entitlement, a build, an
-//! import-view check, an artifact's presence, admission or a verdict. No live route uses them.
+//! import-view check, an artifact's presence, admission or a verdict.
 //!
 //! The first bounded profile is public pure Lean. Scope is an independent lookup identity, not
 //! part of the build digest and not authorization. Private publication and lookup need their own

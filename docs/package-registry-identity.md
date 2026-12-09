@@ -252,10 +252,9 @@ entry, private preseeded cache and restore enabled. Its actual setup `importArts
 entry named all five local read-only parts of `Batteries.Data.AssocList.Basic`.
 These are native transport observations, not verified delivery or replay evidence.
 
-A worker adapter still needs to stage and independently check the exact mounted package
-and cache bytes, use a private writable cache rather than a shared mutable one, and
-bind the qualified restore behavior and actual effective import paths and hashes to
-readback evidence. The emitted paths are logical destinations, not authority to mount
+The full-replay worker stages and independently checks the exact mounted package and cache
+bytes. It uses a private writable cache, binds the qualified restore behavior, and retains the
+measured import paths and hashes as readback evidence. The emitted paths are logical destinations, not authority to mount
 or read them. A Lake cache hit or successful build alone cannot establish these checks.
 
 ## Pending library builds
@@ -291,13 +290,15 @@ jobs from those operations and from its reaper once the dedicated library
 scheduler owns them. The initial ledger changes none of that ordinary behavior.
 ## Project an ordinary measured import view
 
-The held verifier projection `package_view::project_ordinary_module` consumes an
+The v1 verifier projection `package_view::project_ordinary_module` consumes an
 independently bound Lean 4.33.1 ordinary module observation. Its caller supplies
 the source file SHA-256 from the frozen source tree, the authorized root binding,
 the pinned toolchain manifest and exact module-part inventory, and the exact
 selected dependency manifest. It accepts one local root, one toolchain root, and
-at most one dependency root. The current observer binds roots by unique role;
-a multi-dependency projection needs a separately qualified root identity profile.
+at most one dependency root. It retains the unique-role profile. The separate dependent
+`project_dependent_package_module` projection uses v2 normalized views. It fixes one distinct
+root slot per selected immutable manifest in exact original lock order and supports at most
+five flattened dependencies.
 
 The record names the actual single selected target `.olean`, exact source digest,
 and ordered direct import entries. The `lean4331-aN-eN-mN` mode encodes the
@@ -356,11 +357,12 @@ parts. It includes no archives or generated `.hash` sidecars. The result retains
 all normalized view records with a total 512 MiB metadata bound, the exact package
 manifest, and the separately bound transport measurement.
 
-This held assembly requires immutable source during build and no producer writers
-throughout capture, observations and native hashing. Later admission must check
-the actual mounted delivery, cache restoration and archive member readback against
-these measurements, as well as source entitlement and all required check evidence.
-No production job, registry entry, delivery or verdict uses this code yet.
+Assembly requires immutable source during build and no producer writers throughout capture,
+observations and native hashing. The trusted admission adapter checks mounted delivery, cache
+restoration and archive member readback against these measurements, as well as source
+entitlement and required check evidence. Assembly alone establishes no admission or verdict.
+Dependent assembly lists only own-package artifacts and validates the normalized root roster
+against the exact complete selected closure.
 
 ## Deliver immutable dependencies and seed a private Lake cache
 
@@ -485,7 +487,7 @@ evidence digest allowlist. An older policy cannot authorize delivery under
 different semantics. Adding an unrelated reviewed source does not remove prior
 permission. Removing a review digest refuses subsequent delivery.
 
-The initial admission profile is dependency-free ordinary Lean 4.33.1. It
+The leaf admission profile is dependency-free ordinary Lean 4.33.1. It
 requires the exact successful counted `build:registry-project` step and the
 successful noncounting `capture:registry-package` step of the same sealed
 passing project run. An ordinary fallback build cannot authorize admission.
@@ -633,8 +635,18 @@ The root's direct edges come from non-inherited pins. Inherited pins must be rea
 through the exact dependency edges of those selected manifests. The closure planner
 validates the graph, the selected builds, and the imported module identities. The
 stock Lake override projection checks the original lock against the entire selection.
-The existing producer still admits only dependency-free packages. A dependent package
-can use this consumer path for an ordinary verdict, but is not yet eligible for capture.
+A passing dependent package is eligible for separately measured v3 capture with at most five
+flattened pins and 16 own modules. Both pinned observers must agree on the complete fresh
+replay, including unused dependency modules, and match every own standalone view in strict
+relative import order. A different order or unsupported shape keeps the ordinary verdict but
+withholds package admission. Own artifacts alone enter its manifest and transport. The capture
+binds the exact original lock, closure and override identities, ordered per-child signed
+admission coordinates, own and full replay rosters, and immutable root slots. It independently
+checks each selected child, including its original committed flattened roster. A child head
+must precede the parent's log entry. Pending capture retains this lineage across signature wait
+and restart. Migration 0414 and the read selectors recheck the entire flattened roster under
+both the active policy and the calling reader's independent pins. Withdrawing any selected
+child refuses descendant delivery. See [dependent capture evidence](research/registry-dependent-capture.md).
 
 This profile limits each run to eight selected packages, 2,048 logical payload objects
 and 256 MiB of payload bytes. Each package is further limited to 1,024 objects and 128 MiB.
@@ -649,8 +661,8 @@ build.
 
 Every selected dependency library is mounted read-only and participates in the ordinary
 module checks, export, axiom analysis and all configured kernel replays. The build step
-records every selection in `registry_dependencies`, in original lock order. Each entry
-names the exact manifest, transport, verification, attestation and signed log head.
+records every selection in `registry_dependencies`, in original lock order. Each entry names the complete original Git pin, build key, manifest, transport, verification,
+attestation, exact log entry, signed head and signing key.
 The older `registry_dependency` field remains a singleton only when exactly one package
 was selected; it is null otherwise. Resolution, staging or optional build failure takes
 the untouched original checkout through ordinary dependency fetch and verification.

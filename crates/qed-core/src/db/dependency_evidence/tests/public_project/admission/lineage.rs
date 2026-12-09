@@ -936,6 +936,36 @@ async fn actual_v3_writer_recovers_exact_flattened_admission_after_signature() -
             "unexpected refusal: {err:#}"
         );
     }
+    // A sealed parent cannot select a child head that includes the parent or later
+    // entries. Re-seal the build and coverage with equal/future coordinates while
+    // keeping the actual independently authenticated child proof unchanged.
+    let actual_head = a.evidence.signed_head_seq;
+    for offset in [0_u64, 1] {
+        let next_parent: i64 = sqlx::query_scalar("select coalesce(max(seq),0)+2 from log_entries")
+            .fetch_one(&admin)
+            .await?;
+        a.evidence.signed_head_seq = next_parent as u64 + offset;
+        let bad = v3_fixture(
+            &admin,
+            &format!("registry-chronology-{offset}"),
+            &format!("Chronology{offset}"),
+            &"8".repeat(64),
+            std::slice::from_ref(&a),
+        )
+        .await?;
+        assert_eq!(bad.proof.entry.seq, next_parent as u64);
+        let mut input = bad.pending_input();
+        input.dependent = Some(DependentAdmissionInput {
+            raw_lock: &bad.raw_lock,
+            children: std::slice::from_ref(&a),
+        });
+        let error = pending.record(input).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("independently signed dependency differs"),
+            "unexpected chronology refusal: {error:#}"
+        );
+    }
+    a.evidence.signed_head_seq = actual_head;
     let mid_dep =
         v3_admit_fixture(&admin, &worker, &mid, std::slice::from_ref(&a), &policy).await?;
     a.evidence.pin.inherited = true;

@@ -1,7 +1,7 @@
 //! Public package admission and exact delivery metadata. The trusted coordinator supplies
 //! independently signed public project evidence and reviewed redistribution entitlement.
 //! This append-only index cannot create a verification, confer a verdict, issue a public
-//! URL, or infer admission from an artifact's presence. The live worker/web remain held.
+//! URL, or infer admission from an artifact's presence.
 
 use std::collections::BTreeMap;
 

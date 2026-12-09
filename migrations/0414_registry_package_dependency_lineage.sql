@@ -96,6 +96,9 @@ select p_count between 0 and 5 and p_count=(
             where a.scope_id=d.scope_id and a.manifest_sha256=d.child_manifest_sha256 and a.transport_sha256=d.child_transport_sha256
               and a.verification_id=d.child_verification_id and a.source_policy_sha256=p_policy and a.source_review_sha256=any(p_reviews)
               and a.signing_key_sha256=p_key
+              -- The retained child head must already have existed before the parent
+              -- verification's log entry. The exact parent entry is independently indexed.
+              and a.signed_head_seq < (select l.seq from log_entries l where l.verification_id=p_verification)
         )
     )
 ))
