@@ -1305,6 +1305,14 @@ fn a_projects_comparison_records_each_name() {
         out.declarations.iter().all(|d| d.module != "Challenge"),
         "the challenge's sorry statements are never listed"
     );
+    assert!(
+        out.declarations
+            .iter()
+            .any(|d| d.hashes.name == "Cmp.extra")
+    );
+    assert!(out.declarations.iter().all(|d| {
+        d.hashes.name != "Cmp.runtimeOnly" && d.hashes.name != "Cmp.InventoryChoice.ctorIdx._impl"
+    }));
 }
 
 /// A harmless test kernel declines the challenge input alone. Structural acceptance of
