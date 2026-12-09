@@ -15,14 +15,16 @@ use async_trait::async_trait;
 use qed_core::{
     attestation::ProjectSubject,
     package::{
-        BuildInputs, ClosurePlan, ClosureRequest, LakeSourcePins, PACKAGE_BUILD_SCHEMA,
-        REGISTRY_LAYOUT_V1, RegistryBuildProfile, Scope, SourceTree, ToolchainManifest,
+        BuildInputs, ClosurePlan, ClosureRequest, DependencyEdge, LakeGitPin, LakeSourcePins,
+        LakeTransport, PACKAGE_BUILD_SCHEMA, PackageVersion, REGISTRY_LAYOUT_V1,
+        RegistryBuildProfile, Scope, SelectedPackage, SourceTree, ToolchainManifest,
         ToolchainSelection, resolve_closure,
     },
     project::RepoId,
 };
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -35,10 +37,42 @@ pub struct RegistryProducerProfile<'a> {
     pub build: &'a RegistryBuildProfile,
 }
 
+/// A separately admitted dependency from the trusted registry reader. The producer
+/// never accepts these coordinates from a project or from a cache hit alone.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RegistryDependencyEvidence {
+    pub manifest_sha256: String,
+    pub transport_sha256: String,
+    pub verification_id: uuid::Uuid,
+    pub attestation_sha256: String,
+    pub signed_head_seq: u64,
+    pub signed_head_sha256: String,
+}
+pub struct RegistryDependencySelection {
+    pub evidence: RegistryDependencyEvidence,
+    pub manifest: PackageVersion,
+    pub source_tree: SourceTree,
+    pub transport: LakeTransport,
+    pub raw_mapping: Vec<u8>,
+    /// Frozen, run-private SHA-addressed files; the stager independently checks every byte.
+    pub artifacts: tempfile::TempDir,
+}
+
+#[async_trait]
+pub trait RegistryDependencyResolver: Send + Sync {
+    async fn resolve_one(
+        &self,
+        pin: &LakeGitPin,
+        profile: RegistryProducerProfile<'_>,
+        work: &Path,
+    ) -> anyhow::Result<RegistryDependencySelection>;
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct RegistryProducerRequest<'a> {
     pub profile: RegistryProducerProfile<'a>,
     pub active: &'a AtomicBool,
+    pub resolver: &'a dyn RegistryDependencyResolver,
 }
 
 pub(super) struct PreparedRegistryProducer {
@@ -48,44 +82,32 @@ pub(super) struct PreparedRegistryProducer {
     source: SourceTree,
     closure: ClosurePlan,
     pub plan: RegistryBuildPlan,
+    pub dependency: Option<RegistryDependencyEvidence>,
 }
 
 impl PreparedRegistryProducer {
-    pub fn spec<'b>(&'b self, ctx: &'b Context<'b>) -> RegistryBuildSpec<'b> {
-        producer_spec(
-            &ctx.work,
-            &ctx.env.toolchain_dir,
-            Duration::from_secs(ctx.env.step_timeout_secs),
-            RegistryProducerProfile {
-                toolchain: &self.toolchain,
-                build: &self.build,
-            },
-            &self.inputs,
-            &self.source,
-            &self.closure,
-        )
+    pub fn dependency_libs(&self, work: &Path) -> Vec<PathBuf> {
+        self.dependency
+            .iter()
+            .map(|d| {
+                work.join("dependencies")
+                    .join(&d.manifest_sha256)
+                    .join(".lake/build/lib/lean")
+            })
+            .collect()
     }
-}
-
-fn producer_spec<'a>(
-    work: &'a Path,
-    toolchain: &'a Path,
-    timeout: Duration,
-    profile: RegistryProducerProfile<'a>,
-    inputs: &'a BuildInputs,
-    source: &'a SourceTree,
-    closure: &'a ClosurePlan,
-) -> RegistryBuildSpec<'a> {
-    RegistryBuildSpec {
-        work,
-        toolchain,
-        toolchain_manifest: profile.toolchain,
-        build_profile: profile.build,
-        inputs,
-        source_tree: source,
-        closure,
-        selected_packages: &[],
-        timeout,
+    pub fn spec<'b>(&'b self, ctx: &'b Context<'b>) -> RegistryBuildSpec<'b> {
+        RegistryBuildSpec {
+            work: &ctx.work,
+            toolchain: &ctx.env.toolchain_dir,
+            toolchain_manifest: &self.toolchain,
+            build_profile: &self.build,
+            inputs: &self.inputs,
+            source_tree: &self.source,
+            closure: &self.closure,
+            selected_packages: &[],
+            timeout: Duration::from_secs(ctx.env.step_timeout_secs),
+        }
     }
 }
 
@@ -136,7 +158,22 @@ pub(super) async fn prepare(
     fetched: &Path,
     project: &Path,
     profile: RegistryProducerProfile<'_>,
+    resolver: &dyn RegistryDependencyResolver,
 ) -> anyhow::Result<PreparedRegistryProducer> {
+    let lock = crate::package_build::file_bytes(&project.join("lake-manifest.json"))?;
+    let pins = LakeSourcePins::parse(&lock)?;
+    ensure!(
+        pins.sha256() == subject.manifest_sha256,
+        "the registry source lock differs from the fetched project"
+    );
+    let dependency = match pins.pins() {
+        [] => None,
+        [pin] if !pin.inherited => Some(resolver.resolve_one(pin, profile, &ctx.work).await?),
+        _ => anyhow::bail!(
+            "the current registry consumer profile supports one direct, dependency-free package"
+        ),
+    };
+
     let work = ctx.work.clone();
     let toolchain = ctx.env.toolchain_dir.clone();
     let timeout = Duration::from_secs(ctx.env.step_timeout_secs);
@@ -160,11 +197,47 @@ pub(super) async fn prepare(
             "fetched project is outside its run"
         );
         let lock = crate::package_build::file_bytes(&project.join("lake-manifest.json"))?;
-        let pins = LakeSourcePins::parse(&lock)?;
         ensure!(
-            pins.pins().is_empty() && pins.sha256() == subject.manifest_sha256,
-            "the first registry producer profile requires an exact dependency-free source lock"
+            LakeSourcePins::parse(&lock)? == pins,
+            "the source lock changed after registry resolution"
         );
+        let selected = dependency
+            .as_ref()
+            .map(|d| -> anyhow::Result<_> {
+                let pin = &pins.pins()[0];
+                let build = &d.manifest.build;
+                ensure!(
+                    d.manifest.digest()? == d.evidence.manifest_sha256
+                        && build.package == pin.name
+                        && build.repository == pin.repository
+                        && build.commit == pin.commit
+                        && build.subdirectory == pin.subdirectory
+                        && build.dependency_edges.is_empty()
+                        && build.toolchain_manifest_sha256 == profile.toolchain.digest()?
+                        && build.build_profile_sha256 == profile.build.digest()?,
+                    "resolved dependency differs from exact source lock and build profile"
+                );
+                Ok(SelectedPackage {
+                    manifest_sha256: &d.evidence.manifest_sha256,
+                    scoped_build: build.scoped(Scope::Public)?,
+                    manifest: &d.manifest,
+                    authorized_for: Scope::Public,
+                    admitted_and_redistributable: true,
+                })
+            })
+            .transpose()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let edges = selected
+            .iter()
+            .map(|d| DependencyEdge {
+                name: d.manifest.build.package.clone(),
+                build_key: d.manifest.build_key.clone(),
+                manifest_sha256: d.manifest_sha256.to_owned(),
+                role: "lean".into(),
+                options: BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
         // Only the repository checkout's own Git metadata is left out.
         let source = crate::source_inventory::capture_checkout_source(project, project == fetched)?;
         let inputs = BuildInputs {
@@ -177,7 +250,7 @@ pub(super) async fn prepare(
             toolchain_manifest_sha256: profile.toolchain.digest()?,
             platform: profile.toolchain.platform().clone(),
             build_profile_sha256: profile.build.digest()?,
-            dependency_edges: vec![],
+            dependency_edges: edges.clone(),
             declared_inputs: vec![],
         };
         inputs.key()?;
@@ -187,7 +260,7 @@ pub(super) async fn prepare(
             build_profile_sha256: inputs.build_profile_sha256.clone(),
             platform: inputs.platform.clone(),
             layout_version: REGISTRY_LAYOUT_V1.into(),
-            dependencies: vec![],
+            dependencies: edges,
         };
         let roots = profile
             .toolchain
@@ -205,15 +278,41 @@ pub(super) async fn prepare(
                 authorized_for: Scope::Public,
                 qualified: true,
             },
-            &[],
+            &selected,
         )?;
         crate::source_inventory::copy_selected_source(project, &work.join("source"), &source)?;
         for directory in ["dependencies", "lake-cache", "control", "home", "tmp"] {
             std::fs::create_dir(work.join(directory))?;
         }
-        let plan = RegistryBuildPlan::prepare(producer_spec(
-            &work, &toolchain, timeout, profile, &inputs, &source, &closure,
-        ))?;
+        if let Some(d) = &dependency {
+            let artifact_source =
+                crate::registry_delivery::FrozenArtifactDirectory::new(d.artifacts.path())?;
+            crate::registry_delivery::stage(
+                &work,
+                &[crate::registry_delivery::SelectedDelivery {
+                    manifest_sha256: &d.evidence.manifest_sha256,
+                    manifest: &d.manifest,
+                    source_tree: &d.source_tree,
+                    transport_sha256: &d.evidence.transport_sha256,
+                    transport: &d.transport,
+                    raw_mapping: &d.raw_mapping,
+                }],
+                &artifact_source,
+            )?;
+        }
+        let manifests = selected.iter().map(|d| d.manifest).collect::<Vec<_>>();
+        let plan = RegistryBuildPlan::prepare(RegistryBuildSpec {
+            work: &work,
+            toolchain: &toolchain,
+            toolchain_manifest: profile.toolchain,
+            build_profile: profile.build,
+            inputs: &inputs,
+            source_tree: &source,
+            closure: &closure,
+            selected_packages: &manifests,
+            timeout,
+        })?;
+        let dependency = dependency.map(|d| d.evidence);
         Ok(PreparedRegistryProducer {
             toolchain: selected_toolchain,
             build: selected_build,
@@ -221,6 +320,7 @@ pub(super) async fn prepare(
             source,
             closure,
             plan,
+            dependency,
         })
     })
     .await?

@@ -46,7 +46,10 @@ pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_ST
 mod registry_capture;
 mod registry_project;
 pub use registry_capture::{RegistryEvidenceFile, RegistryPackageCapture};
-pub use registry_project::RegistryProducerProfile;
+pub use registry_project::{
+    RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
+    RegistryProducerProfile,
+};
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -3376,6 +3379,7 @@ pub async fn run_registry_project(
     ctx: &Context<'_>,
     spec: &ProjectSpec,
     profile: RegistryProducerProfile<'_>,
+    resolver: &dyn RegistryDependencyResolver,
 ) -> anyhow::Result<RunOutput> {
     if registry_project::validate_entry(ctx, spec, profile).is_err() {
         return run_project(ctx, spec).await;
@@ -3406,6 +3410,7 @@ pub async fn run_registry_project(
         Some(registry_project::RegistryProducerRequest {
             profile,
             active: &active,
+            resolver,
         }),
     )
     .await
@@ -3693,8 +3698,15 @@ async fn run_project_input(
     let mut registry_plan = if let Some(request) = registry.filter(|_| !rec.decided()) {
         let result = if let Subject::Project(subject) = &subject {
             if configs.is_empty() {
-                registry_project::prepare(ctx, subject, &fetched, &project_dir, request.profile)
-                    .await
+                registry_project::prepare(
+                    ctx,
+                    subject,
+                    &fetched,
+                    &project_dir,
+                    request.profile,
+                    request.resolver,
+                )
+                .await
             } else {
                 Err(anyhow::anyhow!(
                     "comparator projects use ordinary verification"
@@ -3733,6 +3745,63 @@ async fn run_project_input(
     } else {
         None
     };
+    // 2. Build with Lake, without a network.
+    let mut build_idx = None;
+    if let Some(prepared) = &registry_plan {
+        let plan = &prepared.plan;
+        let mut ran = rec
+            .run(
+                rec.next_idx(),
+                "build:registry-project",
+                StepKind::Build,
+                plan.command().clone(),
+                true,
+                |o, head, work| {
+                    classify_build("the registry package does not build", false, o, head, work)
+                },
+                BTreeMap::from([
+                    ("registry_build_key".into(), json!(plan.build_key())),
+                    (
+                        "registry_source_tree_sha256".into(),
+                        json!(plan.source_tree_sha256()),
+                    ),
+                    (
+                        "registry_source_lock_sha256".into(),
+                        json!(plan.source_lock_sha256()),
+                    ),
+                    (
+                        "registry_closure_sha256".into(),
+                        json!(plan.closure_sha256()),
+                    ),
+                    ("registry_dependency".into(), json!(prepared.dependency)),
+                    (
+                        "registry_override_sha256".into(),
+                        json!(plan.override_sha256()),
+                    ),
+                ]),
+            )
+            .await;
+        if let Err(error) = plan.check_execution(&ctx.executor.image(), &ran.outcome) {
+            ran.record.verdict = StepVerdict::Fault;
+            ran.record.reason = error.to_string();
+        }
+        if ran.record.verdict == StepVerdict::Ok && ran.outcome.ok() {
+            build_idx = Some(ran.record.idx);
+        } else {
+            // The optional registry recipe failed. Its private source copy and
+            // outputs are never mounted in the ordinary fallback. Only the
+            // independent ordinary build may decide the verdict.
+            ran.record.counts = false;
+            project_dir = ordinary_project_dir.clone();
+            registry_plan = None;
+            if let Some(request) = registry {
+                request.active.store(false, Ordering::Release);
+            }
+        }
+        rec.announce(&ran.record).await;
+        rec.last_head = ran.head;
+        rec.record(ran.record);
+    }
     let registry_selected = registry_plan.is_some();
     let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
@@ -3847,67 +3916,14 @@ async fn run_project_input(
     // run's own, and is checked like the project (`libraries::run_modules`).
     let lib_of = |p: &Path| p.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = provided.iter().map(|(_, p)| lib_of(p)).collect();
-    let run_libs: Vec<PathBuf> = deps
-        .iter()
-        .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-        .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
-        .collect();
-    // 2. Build with Lake, without a network.
-    let mut build_idx = None;
-    if let Some(prepared) = &registry_plan {
-        let plan = &prepared.plan;
-        let mut ran = rec
-            .run(
-                rec.next_idx(),
-                "build:registry-project",
-                StepKind::Build,
-                plan.command().clone(),
-                true,
-                |o, head, work| {
-                    classify_build("the registry package does not build", false, o, head, work)
-                },
-                BTreeMap::from([
-                    ("registry_build_key".into(), json!(plan.build_key())),
-                    (
-                        "registry_source_tree_sha256".into(),
-                        json!(plan.source_tree_sha256()),
-                    ),
-                    (
-                        "registry_source_lock_sha256".into(),
-                        json!(plan.source_lock_sha256()),
-                    ),
-                    (
-                        "registry_closure_sha256".into(),
-                        json!(plan.closure_sha256()),
-                    ),
-                    (
-                        "registry_override_sha256".into(),
-                        json!(plan.override_sha256()),
-                    ),
-                ]),
-            )
-            .await;
-        if let Err(error) = plan.check_execution(&ctx.executor.image(), &ran.outcome) {
-            ran.record.verdict = StepVerdict::Fault;
-            ran.record.reason = error.to_string();
-        }
-        if ran.record.verdict == StepVerdict::Ok && ran.outcome.ok() {
-            build_idx = Some(ran.record.idx);
-        } else {
-            // The optional registry recipe failed. Its private source copy and
-            // outputs are never mounted in the ordinary fallback. Only the
-            // independent ordinary build may decide the verdict.
-            ran.record.counts = false;
-            project_dir = ordinary_project_dir.clone();
-            registry_plan = None;
-            if let Some(request) = registry {
-                request.active.store(false, Ordering::Release);
-            }
-        }
-        rec.announce(&ran.record).await;
-        rec.last_head = ran.head;
-        rec.record(ran.record);
-    }
+    let run_libs: Vec<PathBuf> = match &registry_plan {
+        Some(prepared) => prepared.dependency_libs(&ctx.work),
+        None => deps
+            .iter()
+            .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
+            .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
+            .collect(),
+    };
     if build_idx.is_none() && rec.decided() {
         rec.skip(
             "build:project",
@@ -4012,7 +4028,12 @@ async fn run_project_input(
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
+        let library_root = if registry_plan.is_some() {
+            &ctx.work
+        } else {
+            &project_dir
+        };
+        match libraries::run_modules(library_root, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 built = m.own.iter().cloned().collect();
                 // A challenge module declares the same names as its solution, so the two cannot
@@ -4103,6 +4124,9 @@ async fn run_project_input(
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(project_dir.clone());
+        if registry_plan.is_some() {
+            c.ro.extend(run_libs.iter().cloned());
+        }
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(export.clone());
         rec.exec(
@@ -4231,60 +4255,62 @@ async fn run_project_input(
     }
     // An independent package artifact eligibility finding does not change the
     // ordinary proof verdict. Only a passing captured package can be admitted.
-    let registry_package =
-        if let (Some(prepared), Some(root)) = (registry_plan.as_ref(), root.as_deref()) {
-            if rec.decided() {
-                None
-            } else {
-                let result = registry_capture::capture(
-                    &mut rec,
-                    ctx,
-                    prepared.spec(ctx),
-                    &prepared.plan,
-                    &project_dir,
-                    &modules,
-                    root,
-                    &export,
+    let registry_package = if let (Some(prepared), Some(root)) = (
+        registry_plan.as_ref().filter(|p| p.dependency.is_none()),
+        root.as_deref(),
+    ) {
+        if rec.decided() {
+            None
+        } else {
+            let result = registry_capture::capture(
+                &mut rec,
+                ctx,
+                prepared.spec(ctx),
+                &prepared.plan,
+                &project_dir,
+                &modules,
+                root,
+                &export,
+            )
+            .await;
+            let status = rec
+                .trusted_at_counted(
+                    rec.next_idx(),
+                    registry_capture::CAPTURE_STEP,
+                    StepKind::Analyze,
+                    vec!["qed-verify".into(), "capture-registry-package".into()],
+                    false,
+                    |_| match &result {
+                        Ok(capture) => (
+                            StepVerdict::Ok,
+                            String::new(),
+                            BTreeMap::from([
+                                (
+                                    "package_manifest_sha256".into(),
+                                    json!(capture.assembled.manifest_sha256),
+                                ),
+                                ("coverage_sha256".into(), json!(capture.coverage.sha256)),
+                                ("coverage_bytes".into(), json!(capture.coverage.bytes)),
+                                (
+                                    "lake_transport_sha256".into(),
+                                    json!(capture.transport_sha256),
+                                ),
+                            ]),
+                        ),
+                        Err(error) => (
+                            StepVerdict::Fault,
+                            format!("registry package is not eligible: {error:#}"),
+                            BTreeMap::new(),
+                        ),
+                    },
                 )
                 .await;
-                let status = rec
-                    .trusted_at_counted(
-                        rec.next_idx(),
-                        registry_capture::CAPTURE_STEP,
-                        StepKind::Analyze,
-                        vec!["qed-verify".into(), "capture-registry-package".into()],
-                        false,
-                        |_| match &result {
-                            Ok(capture) => (
-                                StepVerdict::Ok,
-                                String::new(),
-                                BTreeMap::from([
-                                    (
-                                        "package_manifest_sha256".into(),
-                                        json!(capture.assembled.manifest_sha256),
-                                    ),
-                                    ("coverage_sha256".into(), json!(capture.coverage.sha256)),
-                                    ("coverage_bytes".into(), json!(capture.coverage.bytes)),
-                                    (
-                                        "lake_transport_sha256".into(),
-                                        json!(capture.transport_sha256),
-                                    ),
-                                ]),
-                            ),
-                            Err(error) => (
-                                StepVerdict::Fault,
-                                format!("registry package is not eligible: {error:#}"),
-                                BTreeMap::new(),
-                            ),
-                        },
-                    )
-                    .await;
-                rec.record(status);
-                result.ok()
-            }
-        } else {
-            None
-        };
+            rec.record(status);
+            result.ok()
+        }
+    } else {
+        None
+    };
     // 7. Seal.
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;

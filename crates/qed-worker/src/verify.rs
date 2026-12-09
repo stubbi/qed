@@ -436,7 +436,9 @@ async fn run_created(
             }
         }
         Spec::Project(p) => match registry_source {
-            Some((runtime, _)) => pipeline::run_registry_project(&ctx, p, runtime.profile()).await,
+            Some((runtime, _)) => {
+                pipeline::run_registry_project(&ctx, p, runtime.profile(), runtime).await
+            }
             None => pipeline::run_project(&ctx, p).await,
         },
         Spec::Source(s) => pipeline::run_source(&ctx, s).await,

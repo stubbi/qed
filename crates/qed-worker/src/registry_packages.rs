@@ -12,14 +12,15 @@ use qed_core::{
         package_admission::{
             AdmissionInput, CurrentSourcePolicy, PendingCapture, PendingCaptureInput,
             PendingCaptureKey, PendingCaptureState, PendingObject, PendingPackageIndex,
-            PublicPackageIndex, PublicSourceEntitlement, RedistributionLicense,
+            PublicArtifact, PublicPackageAdmission, PublicPackageIndex, PublicSourceEntitlement,
+            RedistributionLicense,
         },
         package_artifacts::PgAllocationRecords,
         registry::CandidateInput,
     },
     package::{
-        LakeMapping, LakeTransport, PackageVersion, RegistryBuildProfile, RegistryPolicy,
-        RegistrySourceRule, Scope, SourceTree, SourceTreeEntry, ToolchainManifest,
+        LakeGitPin, LakeMapping, LakeTransport, PackageVersion, RegistryBuildProfile,
+        RegistryPolicy, RegistrySourceRule, Scope, SourceTree, SourceTreeEntry, ToolchainManifest,
         artifacts::{
             ArtifactDigest, ArtifactStream,
             allocated::{
@@ -34,7 +35,10 @@ use qed_core::{
 };
 use qed_verify::{
     env::Environment,
-    pipeline::{RegistryPackageCapture, RegistryProducerProfile},
+    pipeline::{
+        RegistryDependencyEvidence, RegistryDependencyResolver, RegistryDependencySelection,
+        RegistryPackageCapture, RegistryProducerProfile,
+    },
     registry_artifacts::RegistryArtifact,
     spec::ProjectSpec,
     telemetry::StrictDependencyReadback,
@@ -221,6 +225,7 @@ pub struct RegistryRuntime {
     build: RegistryBuildProfile,
     pending: PendingPackageIndex,
     public: PublicPackageIndex,
+    pool: PgPool,
 }
 
 impl RegistryRuntime {
@@ -272,7 +277,8 @@ impl RegistryRuntime {
             storage.port.store_id().clone(),
             source_policy.clone(),
         )?;
-        let public = PublicPackageIndex::new(pool, storage.port.store_id().clone(), source_policy)?;
+        let public =
+            PublicPackageIndex::new(pool.clone(), storage.port.store_id().clone(), source_policy)?;
         Ok(Self {
             policy,
             storage,
@@ -280,6 +286,7 @@ impl RegistryRuntime {
             build,
             pending,
             public,
+            pool,
         })
     }
     pub fn profile(&self) -> RegistryProducerProfile<'_> {
@@ -384,6 +391,33 @@ impl RegistryRuntime {
         tracing::info!(verification=%verification_id, manifest=%capture.assembled.manifest_sha256, "immutable registry package capture pending signed admission");
         Ok(())
     }
+    async fn read_public(
+        &self,
+        admission: &PublicPackageAdmission,
+        artifact: PublicArtifact<'_>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let version = self
+            .public
+            .resolve(
+                &admission.manifest_sha256,
+                &admission.transport_sha256,
+                artifact,
+            )
+            .await?
+            .context("the selected public registry artifact is no longer available")?;
+        ensure!(
+            version.key().scope() == Scope::Public,
+            "public package selection has a non-public scope"
+        );
+        Ok(read_verified_bytes(
+            &self.storage.port,
+            &version,
+            MAX_SINGLE_PUT_BYTES,
+            Duration::from_secs(30),
+        )
+        .await?)
+    }
+
     async fn publish_one(&self, pool: &PgPool, key: &PendingCaptureKey) -> anyhow::Result<()> {
         let Some(capture) = self.pending.fetch(key).await? else {
             return Ok(());
@@ -493,6 +527,195 @@ impl RegistryRuntime {
         let public:bool=sqlx::query_scalar("select exists(select 1 from candidates c join projects p on p.id=c.project_id where c.id=$1 and c.input_generation=$2 and c.kind='build' and c.visibility='public' and c.owner_id is null and p.visibility='public' and p.owner_id is null and c.source_id not in ('native','verification-requests') and p.licence=$3 and not exists(select 1 from verification_batch_items i where i.candidate_id=c.id))")
             .bind(input.id).bind(input.generation).bind(&rule.licence).fetch_one(pool).await?;
         Ok(public.then_some(rule))
+    }
+}
+
+// The first full replay consumer admits no new package evidence. It uses only one
+// exact public, independently verified dependency, then checks all loaded modules
+// in the ordinary full verification. Failure in resolution/staging falls back.
+#[async_trait::async_trait]
+impl RegistryDependencyResolver for RegistryRuntime {
+    async fn resolve_one(
+        &self,
+        pin: &LakeGitPin,
+        profile: RegistryProducerProfile<'_>,
+        work: &Path,
+    ) -> anyhow::Result<RegistryDependencySelection> {
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            self.resolve_dependency(pin, profile, work),
+        )
+        .await?
+    }
+}
+
+impl RegistryRuntime {
+    async fn resolve_dependency(
+        &self,
+        pin: &LakeGitPin,
+        profile: RegistryProducerProfile<'_>,
+        work: &Path,
+    ) -> anyhow::Result<RegistryDependencySelection> {
+        let tc = profile.toolchain.digest()?;
+        let discovery = self
+            .public
+            .discover_source(&pin.repository, &pin.commit, &pin.subdirectory, &tc, 2)
+            .await?;
+        ensure!(
+            !discovery.is_ambiguous(),
+            "the exact registry dependency has multiple signed admissions"
+        );
+        let admission = discovery
+            .admissions
+            .into_iter()
+            .next()
+            .context("the exact registry dependency is not admitted")?;
+        let signed = public_project_log_evidence(
+            &self.pool,
+            &PublicProjectEvidenceRequest {
+                verification_id: admission.verification_id,
+                attestation_sha256: &admission.attestation_sha256,
+            },
+            &self.policy.log_key,
+        )
+        .await?
+        .context("the exact dependency has no current signed evidence")?;
+        let inclusion = signed.inclusion();
+        ensure!(
+            inclusion.target().seq == admission.log_entry_seq
+                && inclusion.target().entry_sha256 == admission.log_entry_sha256
+                && inclusion.target().attestation_sha256 == admission.attestation_sha256
+                && inclusion.trusted_key_sha256() == admission.signing_key_sha256
+                && inclusion.head().seq == admission.signed_head_seq
+                && inclusion.head().head == admission.signed_head_sha256,
+            "the selected dependency admission differs from its independently checked inclusion"
+        );
+        let manifest = PackageVersion::from_canonical(
+            &self
+                .read_public(&admission, PublicArtifact::Manifest)
+                .await?,
+        )?;
+        ensure!(
+            manifest.digest()? == admission.manifest_sha256
+                && manifest.build_key == admission.build_key
+                && manifest.build.repository == pin.repository
+                && manifest.build.package == pin.name
+                && manifest.build.commit == pin.commit
+                && manifest.build.subdirectory == pin.subdirectory
+                && manifest.build.toolchain_manifest_sha256 == tc
+                && manifest.build.build_profile_sha256 == profile.build.digest()?
+                && manifest.build.dependency_edges.is_empty(),
+            "the selected dependency differs from its exact source and environment"
+        );
+        let source_tree = SourceTree::from_canonical(
+            &self
+                .read_public(&admission, PublicArtifact::SourceTree)
+                .await?,
+        )?;
+        let raw_mapping = self
+            .read_public(&admission, PublicArtifact::Mapping)
+            .await?;
+        let mapping = LakeMapping::parse(&raw_mapping)?;
+        let transport = LakeTransport::from_canonical(
+            &self
+                .read_public(&admission, PublicArtifact::Transport)
+                .await?,
+            &admission.manifest_sha256,
+            &mapping,
+        )?;
+        ensure!(
+            transport.digest(&admission.manifest_sha256, &mapping)? == admission.transport_sha256,
+            "dependency transport differs from signed admission"
+        );
+        // Each input was selected by its logical role and current signed admission.
+        // Freeze exact bytes outside the run tree. Do not mount this spool into a job.
+        let mut roster = BTreeMap::new();
+        for file in &manifest.files {
+            let digest = ArtifactDigest::new(file.sha256.clone(), file.size)?;
+            if let Some((old, _)) = roster.insert(
+                file.sha256.clone(),
+                (digest.clone(), PublicArtifact::File(&file.path)),
+            ) {
+                ensure!(
+                    old == digest,
+                    "same dependency digest has inconsistent length"
+                );
+            }
+        }
+        for archive in &transport.archives {
+            let digest = ArtifactDigest::new(archive.sha256.clone(), archive.bytes)?;
+            if let Some((old, _)) = roster.insert(
+                archive.sha256.clone(),
+                (
+                    digest.clone(),
+                    PublicArtifact::Archive {
+                        input_hash: &archive.input_hash,
+                        lake_hash: &archive.lake_hash,
+                    },
+                ),
+            ) {
+                ensure!(
+                    old == digest,
+                    "same dependency digest has inconsistent length"
+                );
+            }
+        }
+        ensure!(
+            roster.len() <= 1024
+                && roster
+                    .values()
+                    .try_fold(0u64, |total, (digest, _)| total.checked_add(digest.bytes()))
+                    .is_some_and(|total| total <= 128 << 20),
+            "dependency delivery exceeds the qualified spool budget"
+        );
+        let parent = work.parent().context("run work parent missing")?;
+        let artifacts = tempfile::Builder::new()
+            .prefix("registry-delivery-")
+            .tempdir_in(parent)?;
+        for (expected, selector) in roster.into_values() {
+            let bytes = self.read_public(&admission, selector).await?;
+            ensure!(
+                bytes.len() as u64 == expected.bytes()
+                    && qed_core::sha256_hex(&bytes) == expected.sha256(),
+                "logical dependency artifact differs from its package manifest"
+            );
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(artifacts.path().join(expected.sha256()))
+                .await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+        }
+        // Do not reuse permission after a visibility or policy change during delivery.
+        ensure!(
+            self.public
+                .resolve(
+                    &admission.manifest_sha256,
+                    &admission.transport_sha256,
+                    PublicArtifact::Manifest
+                )
+                .await?
+                .is_some(),
+            "dependency admission changed during staging"
+        );
+        let evidence = RegistryDependencyEvidence {
+            manifest_sha256: admission.manifest_sha256,
+            transport_sha256: admission.transport_sha256,
+            verification_id: admission.verification_id,
+            attestation_sha256: admission.attestation_sha256,
+            signed_head_seq: admission.signed_head_seq,
+            signed_head_sha256: admission.signed_head_sha256,
+        };
+        Ok(RegistryDependencySelection {
+            evidence,
+            manifest,
+            source_tree,
+            transport,
+            raw_mapping,
+            artifacts,
+        })
     }
 }
 
