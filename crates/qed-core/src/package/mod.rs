@@ -15,6 +15,7 @@ mod lake_source;
 mod manifest;
 mod module;
 mod source_tree;
+mod toolchain;
 
 use serde::Serialize;
 
@@ -37,6 +38,8 @@ pub use module::{
 };
 
 pub use source_tree::{SOURCE_TREE_SCHEMA, SourceTree, SourceTreeBudget, SourceTreeEntry};
+
+pub use toolchain::ToolchainManifest;
 
 pub const PACKAGE_BUILD_SCHEMA: &str = "qed.package-build/v2";
 pub const PACKAGE_VERSION_SCHEMA: &str = "qed.package-version/v2";

@@ -6,7 +6,7 @@ use super::{
     Scope, ScopedBuildKey, digest, module::ALL_PARTS, module_name, path, platform_token, token,
 };
 use crate::canonical;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
@@ -63,7 +63,8 @@ pub struct SelectedPackage<'a> {
 }
 
 /// The exact toolchain parts named by its independently qualified immutable manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolchainModuleParts {
     pub module: String,
     pub parts: Vec<ImportPart>,
