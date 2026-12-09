@@ -9,6 +9,7 @@
 mod build;
 mod check;
 mod closure;
+mod lake;
 mod manifest;
 mod module;
 
@@ -24,6 +25,7 @@ pub use closure::{
     ClosureError, ClosurePlan, ClosureRequest, PlannedPackage, SelectedPackage,
     ToolchainModuleParts, ToolchainSelection, resolve_closure,
 };
+pub use lake::{LAKE_TRANSPORT_SCHEMA, LakeArchive, LakeMapRow, LakeMapping, LakeTransport};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{
     ImportOrigin, ImportPart, ModuleIdentity, ModuleImport, ModulePart, ModuleRecord, PartKind,

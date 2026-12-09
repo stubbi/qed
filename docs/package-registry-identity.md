@@ -106,6 +106,28 @@ signature is issued and no verdict or public entry is written. The held plan is 
 ADR 0031's final signed `qed.closure/v1` delivery record. Both future internal and external
 paths must use the same authorized selection and plan rather than separate resolution rules.
 
+## Lake transport identity
+
+`qed.lake-transport/v1` is a separate held descriptor for stock Lake mapping and archive
+bytes. It references an exact package version digest and the raw mapping's SHA-256 and
+length. Each archive record binds the ordered mapping's input hash and Lake archive hash
+to an independently measured archive SHA-256 and length. The 64-bit Lake hashes are cache
+indexes, not module identities or cryptographic digests. The parser accepts the observed
+`2026-03-17` mapping header and distinct input-to-`.ltar` pairs. Other facets and repeated
+input or archive hashes are outside the first profile. No `.ltar` is a mounted package
+file. This layer neither reads an archive nor establishes what went into it.
+
+The initial parser bounds a mapping to 16 MiB, 65,536 rows and 128 bytes per row, and a
+transport descriptor to 16 MiB with individual archive lengths at most 1 GiB. The test
+fixtures contain the actual native 4.36.0 two-module and 187-module Batteries mappings.
+A separate Batteries readback matched all 187 mapped archive SHA-256s to the per-module
+archives. The extracted `.olean`, `.olean.private`, `.olean.server`, `.ir`, `.ir.sig`,
+`.ilean` and `.c` files matched their respective build files byte for byte. Each of the
+187 extracted build traces preserved `depHash` and `outputs`, but none matched the full
+original trace bytes. The archive-to-module association, member identities, trace
+semantics and checked import views remain separate capture gates. A valid mapping and
+transport descriptor cannot authorize a read, prove a theorem or admit artifacts.
+
 ## Next implementation gate
 
 The next data adapter must use the same scoped build key and immutable manifest digest
