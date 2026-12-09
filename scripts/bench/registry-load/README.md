@@ -136,9 +136,12 @@ wait much longer than verification. It is recorded separately.
 
 Polling uses a five-second interval and a 20-minute per-wave submission/poll budget;
 the signed-head phase polls every 30 seconds with a 65-minute budget. Suffixes are limited
-to 4,096 entries in pages of at most 256. Network operations use finite socket timeouts,
-deadline checks and response caps (256 KiB for ordinary status/receipt/head responses,
-1 MiB for log pages, 4 MiB for attestation responses). The runner stops without starting
+to 4,096 entries in pages of at most 256. Every observed signed checkpoint must agree with
+all later suffixes, including between waves. Network operations use a 15-second socket
+timeout, a 30-second elapsed check between response chunks, no retry, and response caps (256 KiB for ordinary status/receipt/head responses,
+1 MiB for log pages, 4 MiB for attestation responses). The socket and elapsed response
+checks are not a process-level hard deadline on DNS or a blocked socket call. The runner
+checks the wave deadlines before dispatching subsequent requests. It stops without starting
 another wave on an unexpected response, refusal, observed room wait, attempt count,
 verdict, identity, policy, timeout or evidence mismatch. Active calls already issued in
 the same wave may have been accepted. No new request ID is generated and no server-side
@@ -148,8 +151,10 @@ using the original identities; do not launch a new plan to hide a failed measure
 Expected passes require the ordinary source subject and exact input bytes, generated
 standalone Lake files, pinned core profile and release, QED-operated v3 sealed record,
 sandboxed build/export and all six counted kernels, trusted analysis and seal. The
-intentional type error must be an ordinary build rejection, not a kernel or infrastructure
-fault. The owner-scoped evidence binds the exact verification ID and result. The independent
+intentional type error must be an ordinary build rejection, with skipped export, analysis
+and all six kernels. The empty Lean commit field is permitted only on that pre-export
+rejection under the exact pinned image and profile; an accepted run must report the
+pinned Lean commit. The owner-scoped evidence binds the exact verification ID and result. The independent
 log check reconstructs each entry hash, requires the matching private attestation digest
 with a redacted verification ID and result, and verifies Ed25519 signatures with the
 operator-supplied key. A service

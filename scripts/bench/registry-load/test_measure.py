@@ -33,6 +33,8 @@ class Fake:
         if path == "status":
             return {"database": "ok", "queue": {"jobs": [], "oldest_queued": None}}
         if path == "log/head":
+            if self.failure == "head-conflict" and self.entries:
+                return {"seq": 0, "head": "f" * 64}
             return {"seq": len(self.entries), "head": self.entries[-1]["entry_sha256"] if self.entries else "0" * 64}
         if path.startswith("log/entries?"):
             after = int(path.split("after=")[1].split("&")[0])
@@ -70,7 +72,10 @@ class Fake:
                 if self.failure == "idempotency":
                     raise measure.MeasurementError("idempotency mismatch")
                 assert token == self.batches[rid][2]
-            return self.batches[rid][0]
+            result = self.batches[rid][0]
+            if self.failure == "cross-credential":
+                return dict(result, credential="fixture-2")
+            return result
         path, _, query = path.partition("?")
         parts = path.split("/")
         batch, request, owner = self.batches[parts[1]]
@@ -90,18 +95,32 @@ class Fake:
         else:
             steps[0]["verdict"] = "rejected"
             steps[0]["reason"] = "the project does not build: type mismatch"
+            steps += [{"name": "export:project", "kind": "export", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"},
+                      {"name": "analyze", "kind": "analyze", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"}]
+            steps += [{"name": f"kernel:{name}", "kind": "kernel", "counts": True, "verdict": "skipped", "sandbox": "job:gvisor-qed"} for name in measure.KERNELS]
         steps += [{"name": "prepare:source", "kind": "fetch", "counts": True, "verdict": "ok", "sandbox": "trusted"},
                   {"name": "seal", "kind": "seal", "counts": True, "verdict": "ok", "sandbox": "trusted"}]
+        for step in steps:
+            step["image"] = PINS["verify"]
+            step["exit_code"] = 0 if step["verdict"] == "ok" else 1 if step["verdict"] == "rejected" else None
+            step["signal"] = None
         att = {"schema": "qed.attestation/v3", "subject": {"kind": "source",
                "revision_sha256": rev["revision"], "toolchain": prepare.TOOLCHAIN,
                "lakefile_sha256": measure.SOURCE_LAKEFILE_SHA256, "manifest_sha256": measure.SOURCE_MANIFEST_SHA256, "input": {
                "role": "source", "module": "Proof", "path": "Proof.lean", "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}},
                "environment": {"id": prepare.ENVIRONMENT, "toolchain": prepare.TOOLCHAIN,
-               "lean_githash": prepare.LEAN_COMMIT, "packages": {}, "images": {"verify": PINS["verify"]},
+               "lean_githash": prepare.LEAN_COMMIT if record["verdict"] == "pass" else "", "packages": {}, "images": {"verify": PINS["verify"]},
                "kernel_profile": "v4.36-six"},
                "claim": {"result": record["verdict"], "conditional": False, "kernels": {s["name"]: s["verdict"] for s in steps if s["kind"] == "kernel"}},
-               "run": {"runner": "qed", "operated_by": "qed", "run_id": record["verification_id"], "started_at": TIME, "finished_at": TIME},
+               "run": {"runner": "qed", "operated_by": "qed", "run_id": str(uuid5(UUID(record["verification_id"]), "run")), "started_at": TIME, "finished_at": TIME},
+               "evidence": {"exports": ([{"role": "project", "sha256": "a" * 64, "bytes": 1024}]
+                                        if record["verdict"] == "pass" else []),
+                            "declarations": {"count": 1 if record["verdict"] == "pass" else 0, "sha256": "b" * 64}},
                "steps": steps}
+        if self.failure == "no-pass-githash":
+            att["environment"]["lean_githash"] = ""
+        if self.failure == "wrong-reject-githash" and record["verdict"] == "fail":
+            att["environment"]["lean_githash"] = "0" * 40
         if self.failure == "policy":
             att["environment"]["kernel_profile"] = "unexpected"
         att["attestation_sha256"] = measure.digest(att)
@@ -148,6 +167,8 @@ class MeasurementTests(unittest.TestCase):
                     measure.run(root, out, tokens, PINS, fake, lambda h: None)
                 self.assertTrue(out.exists())
                 self.assertFalse((out / "complete.json").exists())
+                for path in out.rglob("*.json"):
+                    self.assertFalse(any(token.encode() in path.read_bytes() for token in tokens.values()))
             else:
                 report = measure.run(root, out, tokens, PINS, fake, lambda h: None)
                 self.assertEqual(report["total_items"], 24)
@@ -166,7 +187,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(fake.batches), 7)
 
     def test_stop_on_first_wave_fault_refusal_policy_seal_or_chain(self):
-        for failure in ["submit", "fault", "waiting", "idempotency", "policy", "seal", "chain", "public-leak"]:
+        for failure in ["submit", "fault", "waiting", "idempotency", "policy", "seal", "chain", "public-leak", "no-pass-githash", "wrong-reject-githash", "head-conflict", "cross-credential"]:
             with self.subTest(failure=failure):
                 fake = self.run_fake(failure)
                 self.assertLessEqual(sum(c[0] == "POST" for c in fake.calls), 2)
@@ -223,6 +244,15 @@ class MeasurementTests(unittest.TestCase):
             head["signature_base64"] = base64.b64encode(b"0" * 64).decode()
             with self.assertRaises(measure.MeasurementError):
                 measure.verify_head(head, raw.hex(), openssl)
+
+    def test_prior_signed_checkpoint_is_bound_by_final_suffix(self):
+        before = {"seq": 0, "head": "0" * 64}
+        e = {"seq": 1, "prev": before["head"], "attestation_sha256": "e" * 64}
+        e["entry_sha256"] = measure.digest(e)
+        head = {"seq": 1, "head": e["entry_sha256"]}
+        self.assertEqual(measure.check_chain(before, head, [e], {}, {1: e["entry_sha256"]}), {})
+        with self.assertRaises(measure.MeasurementError):
+            measure.check_chain(before, head, [e], {}, {1: "f" * 64})
 
     def test_bad_log_identity_is_rejected(self):
         with self.assertRaises(measure.MeasurementError):

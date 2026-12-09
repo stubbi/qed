@@ -211,11 +211,16 @@ def verify_head(head, public_key_hex, openssl):
         require(result.returncode == 0, "signed head failed independent Ed25519 verification")
 
 
-def check_chain(before, head, entries, targets):
+def check_chain(before, head, entries, targets, checkpoints=None):
     seq, prev = before["seq"], before["head"]
     require(type(seq) is int and sha256(prev) and type(head["seq"]) is int
             and seq <= head["seq"] <= seq + MAX_SUFFIX and sha256(head["head"]),
             "invalid or overlarge signed log range")
+    checkpoints = checkpoints or {}
+    require(all(seq <= position <= head["seq"] and sha256(value)
+                for position, value in checkpoints.items()),
+            "checkpoint outside signed range")
+    require(checkpoints.get(seq, prev) == prev, "signed starting checkpoint differs")
     matches = {}
     for entry in entries:
         seq += 1
@@ -224,6 +229,7 @@ def check_chain(before, head, entries, targets):
                 and digest({k: entry[k] for k in ("attestation_sha256", "prev", "seq")}) == entry.get("entry_sha256"),
                 "signed log chain differs")
         prev = entry["entry_sha256"]
+        require(checkpoints.get(seq, prev) == prev, "signed checkpoint differs from suffix")
         key = entry["attestation_sha256"]
         if key in targets:
             # The public log deliberately redacts private run identity and verdict.
@@ -288,11 +294,13 @@ def validate_attestation(evidence, status, item, pins):
             and src["input"] == {"role": "source", "module": "Proof", "path": "Proof.lean",
                                  "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
             and env.get("id") == prepare.ENVIRONMENT and env.get("toolchain") == prepare.TOOLCHAIN
-            and env.get("lean_githash") == prepare.LEAN_COMMIT and env.get("packages") == {}
+            and (env.get("lean_githash") == prepare.LEAN_COMMIT or
+                 (status["verdict"] == "fail" and env.get("lean_githash") == ""))
+            and env.get("packages") == {}
             and env.get("images", {}).get("verify") == pins["verify"]
             and env.get("kernel_profile") == "v4.36-six"
             and run.get("runner") == run.get("operated_by") == "qed"
-            and isinstance(run.get("run_id"), str) and bool(run["run_id"])
+            and uuid(run.get("run_id")) and run["run_id"] != evidence["verification_id"]
             and claim.get("conditional") is False and claim.get("result") == status["verdict"],
             "attestation source, verifier or policy differs")
     require(stamp(run["started_at"]) <= stamp(run["finished_at"]), "invalid attested run interval")
@@ -302,12 +310,26 @@ def validate_attestation(evidence, status, item, pins):
     def step(name, kind, verdict, sandbox):
         s = by_name.get(name, {})
         require(s.get("kind") == kind and s.get("counts") is True and s.get("verdict") == verdict
-                and s.get("sandbox") == sandbox, "required attested step differs")
+                and s.get("sandbox") == sandbox and s.get("image") == pins["verify"]
+                and s.get("signal") is None,
+                "required attested step differs")
+        code = s.get("exit_code")
+        require((verdict == "ok" and type(code) is int and code == 0)
+                or (verdict == "rejected" and type(code) is int and code > 0)
+                or (verdict == "skipped" and code is None), "required step exit differs")
     step("prepare:source", "fetch", "ok", "trusted")
     step("seal", "seal", "ok", "trusted")
     verdict = status["verdict"]
     step("build:project", "build", "ok" if verdict == "pass" else "rejected", "job:gvisor-qed")
+    exports = att["evidence"]["exports"]
+    declarations = att["evidence"]["declarations"]
+    require(sha256(declarations.get("sha256")) and type(declarations.get("count")) is int,
+            "invalid declaration inventory identity")
     if verdict == "pass":
+        require(isinstance(exports, list) and len(exports) == 1 and exports[0]["role"] == "project"
+                and sha256(exports[0].get("sha256")) and type(exports[0].get("bytes")) is int
+                and exports[0]["bytes"] > 0 and declarations["count"] > 0,
+                "accepted proof has no exact export/declarations")
         step("export:project", "export", "ok", "job:gvisor-qed")
         step("analyze", "analyze", "ok", "trusted")
         for name in KERNELS:
@@ -317,6 +339,14 @@ def validate_attestation(evidence, status, item, pins):
         require(all(s["verdict"] == "ok" for s in steps if s["counts"]),
                 "counted step not accepted")
     else:
+        require(exports == [] and declarations["count"] == 0,
+                "ordinary type error unexpectedly has exported declarations")
+        step("export:project", "export", "skipped", "job:gvisor-qed")
+        step("analyze", "analyze", "skipped", "job:gvisor-qed")
+        for name in KERNELS:
+            step(f"kernel:{name}", "kernel", "skipped", "job:gvisor-qed")
+        require(claim.get("kernels") == {f"kernel:{name}": "skipped" for name in KERNELS},
+                "ordinary type error kernel summary differs")
         require("type mismatch" in by_name["build:project"].get("reason", "").lower(),
                 "expected ordinary compiler type mismatch")
         require(all(s["verdict"] in ("ok", "skipped", "not_applicable")
@@ -373,8 +403,29 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         save(out / "log-key.json", {"raw_ed25519_hex": public_key_hex})
     report = {"schema": "qed.registry-load-measurement/v1", "plan_id": plan["plan_id"],
               "total_items": 24, "waves": []}
+    def call(method, path, expected, token=None, body=None):
+        result = transport.call(method, path, expected, token, body)
+        encoded = json.dumps(result, ensure_ascii=False)
+        require(not any(value in encoded for value in tokens.values()),
+                "refuse any response containing a supplied credential")
+        return result
     def public(path):
-        return transport.call("GET", path, 200)
+        return call("GET", path, 200)
+    def suffix(before, head, deadline):
+        require(before["seq"] <= head["seq"] <= before["seq"] + MAX_SUFFIX,
+                "signed suffix exceeded bound")
+        entries, position = [], before["seq"]
+        while position < head["seq"]:
+            require(time.monotonic() < deadline, "signed suffix collection deadline expired")
+            page = public(f"log/entries?after={position}&limit=256")
+            require(isinstance(page.get("entries"), list) and len(page["entries"]) <= 256,
+                    "invalid bounded log page")
+            new = [e for e in page["entries"] if e["seq"] <= head["seq"]]
+            require(new and new[-1]["seq"] > position, "signed log page failed to advance")
+            entries.extend(new)
+            require(len(entries) <= MAX_SUFFIX, "signed suffix exceeded bound")
+            position = new[-1]["seq"]
+        return entries
     def healthy(directory):
         version = public("version")
         save(directory / "version.json", version)
@@ -384,6 +435,8 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         require(status["database"] == "ok" and status["queue"]["oldest_queued"] is None
                 and not any(j["state"] in ("queued", "running") and j["count"] > 0
                             for j in status["queue"]["jobs"]), "ordinary capacity is not idle")
+    previous_head = None
+    all_run_ids = set()
     for wave in plan["waves"]:
         directory = out / f"wave-{wave['clients']}"
         directory.mkdir()
@@ -391,6 +444,10 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         before = public("log/head")
         head_check(before)
         save(directory / "head-before.json", before)
+        if previous_head is not None:
+            between = suffix(previous_head, before, time.monotonic() + 60)
+            check_chain(previous_head, before, between, {})
+            save(directory / "head-advance.json", {"before": previous_head, "after": before, "entries": between})
         deadline = time.monotonic() + WAVE_SECONDS
         known = {}
         first_at = now()
@@ -401,7 +458,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
             body = bodies[group["file"]]
             sent_at = now()
             start = time.monotonic()
-            result = transport.call("POST", "verification-batches", 202, tokens[name], body)
+            result = call("POST", "verification-batches", 202, tokens[name], body)
             receipt = {"sent_at": sent_at, "received_at": now(), "elapsed_ms": round((time.monotonic() - start) * 1000),
                        "http_status": 202, "request_id": group["request_id"],
                        "request_sha256": hashlib.sha256(body).hexdigest(), "status": result}
@@ -415,7 +472,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
             require(time.monotonic() < deadline, "wave deadline expired before idempotency control")
             name = group["client"]
             original = known[name]
-            identical = transport.call("POST", "verification-batches", 200, tokens[name], bodies[group["file"]])
+            identical = call("POST", "verification-batches", 200, tokens[name], bodies[group["file"]])
             save(directory / f"{name}-idempotency.json", {"http_status": 200, "received_at": now(), "status": identical})
             validate_status(identical, group, original)
             known[name] = identical
@@ -429,7 +486,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 require(time.monotonic() < deadline, "wave deadline expired during poll")
                 name = group["client"]
                 prior = known[name]
-                status = transport.call("GET", f"verification-batches/{prior['id']}", 200, tokens[name])
+                status = call("GET", f"verification-batches/{prior['id']}", 200, tokens[name])
                 save(directory / f"{name}-poll-{observations:04d}.json", {"observed_at": now(), "status": status})
                 validate_status(status, group, prior)
                 known[name] = status
@@ -448,16 +505,20 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 vid = row["verification_id"]
                 path = f"verification-batches/{status['id']}/items/{row['id']}/verification?verification_id={vid}"
                 require(time.monotonic() < evidence_deadline, "evidence collection deadline expired")
-                evidence = transport.call("GET", path, 200, tokens[name])
+                evidence = call("GET", path, 200, tokens[name])
                 observed_at = now()
                 save(directory / f"{name}-{row['key']}-attestation.json", evidence)
                 sha = validate_attestation(evidence, row, item, pins)
+                run_id = evidence["attestation"]["run"]["run_id"]
+                require(run_id not in all_run_ids, "unexpected duplicate run identity")
+                all_run_ids.add(run_id)
                 require(sha not in targets, "unexpected duplicate attestation identity")
                 targets[sha] = {"verification_id": vid, "result": row["verdict"]}
                 records.append({"client": name, "case": case, "item": row, "attestation_sha256": sha,
                                 "attestation_observed_at": observed_at, "attested_run": evidence["attestation"]["run"]})
         after = time.monotonic() + HEAD_SECONDS
         seen = before["seq"] - 1
+        checkpoints = {before["seq"]: before["head"]}
         matches = {}
         head_polls = 0
         while time.monotonic() < after and head_polls < HEAD_SECONDS // HEAD_POLL_SECONDS + 1:
@@ -465,19 +526,13 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
             head = public("log/head")
             head_check(head)
             require(head["seq"] >= max(before["seq"], seen), "signed head regressed")
+            require(checkpoints.get(head["seq"], head["head"]) == head["head"],
+                    "same signed position names another digest")
             if head["seq"] != seen:
-                require(head["seq"] <= before["seq"] + MAX_SUFFIX, "signed suffix exceeded bound")
-                entries, position = [], before["seq"]
-                while position < head["seq"]:
-                    require(time.monotonic() < after, "signed suffix collection deadline expired")
-                    page = public(f"log/entries?after={position}&limit=256")
-                    new = [e for e in page["entries"] if e["seq"] <= head["seq"]]
-                    require(new and len(new) <= 256 and new[-1]["seq"] > position,
-                            "signed log page failed to advance")
-                    entries.extend(new)
-                    require(len(entries) <= MAX_SUFFIX, "signed suffix exceeded bound")
-                    position = new[-1]["seq"]
-                matches = check_chain(before, head, entries, targets)
+                checkpoints[head["seq"]] = head["head"]
+                save(directory / f"head-{head['seq']}.json", head)
+                entries = suffix(before, head, after)
+                matches = check_chain(before, head, entries, targets, checkpoints)
                 seen = head["seq"]
                 if len(matches) == len(targets):
                     inclusion_at = now()
@@ -485,6 +540,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                     break
             time.sleep(HEAD_POLL_SECONDS)
         require(len(matches) == len(targets), "signed inclusion deadline expired")
+        previous_head = head
         for row in records:
             row["log_entry"] = matches[row["attestation_sha256"]]
             row["signed_inclusion_observed_at"] = inclusion_at
