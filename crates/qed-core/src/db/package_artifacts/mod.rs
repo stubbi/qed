@@ -242,6 +242,11 @@ impl PgAllocationRecords {
 
 fn db_error(error: sqlx::Error) -> ArtifactError {
     // Do not expose private record values or raw SQL errors to a caller.
+    #[cfg(test)]
+    eprintln!(
+        "artifact ledger test SQLSTATE: {:?}",
+        error.as_database_error().and_then(|e| e.code())
+    );
     tracing::warn!(
         sqlstate = ?error.as_database_error().and_then(|e| e.code()),
         "artifact ledger operation failed"
@@ -316,6 +321,12 @@ impl AllocationRecords for PgAllocationRecords {
         let key = version.key();
         let writer = reservation.writer();
         let mut tx = self.pool.begin().await.map_err(db_error)?;
+        // Serialize contenders for the same scoped content address before taking a
+        // writer row lock. Distinct artifact identities do not share the lock
+        // (a hash collision only serializes two transactions). Test the lease
+        // after waiting, and always keep the first authorized selection.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('registry-artifact-selection:' || $1::uuid::text || ':' || $2, 0))")
+            .bind(self.scope_id).bind(key.artifact().sha256()).execute(&mut *tx).await.map_err(db_error)?;
         self.require_current(&mut tx, writer).await?;
         self.require_dispatched(&mut tx, reservation).await?;
         self.require_receipt(&mut tx, reservation, version).await?;

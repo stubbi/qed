@@ -147,6 +147,44 @@ async fn concurrent_allocations_select_one_checked_exact_version_and_never_repla
 }
 
 #[tokio::test]
+async fn eight_writers_converge_on_one_selected_version() {
+    let Some(admin) = testdb::pool().await else {
+        return;
+    };
+    let pool = as_role(&admin, "qed_worker_access").await;
+    let provider = Provider::new();
+    let db = PgAllocationRecords::new(pool, Scope::Public, provider.store.clone()).unwrap();
+    let c = Allocations::new(&provider, &db, TTL).unwrap();
+    let writers =
+        futures::future::join_all((0..8).map(|_| db.acquire_writer(Uuid::new_v4(), TTL))).await;
+    let receipts = futures::future::join_all(
+        writers
+            .into_iter()
+            .map(|w| c.begin_upload(Scope::Public, w.unwrap(), digest(), input())),
+    )
+    .await
+    .into_iter()
+    .collect::<ArtifactResult<Vec<_>>>()
+    .unwrap();
+    let winners = futures::future::join_all(receipts.iter().map(|r| c.verify_and_select(r)))
+        .await
+        .into_iter()
+        .collect::<ArtifactResult<Vec<_>>>()
+        .unwrap();
+    assert_eq!(winners.len(), 8);
+    assert!(winners.iter().all(|v| v == &winners[0]));
+    let n: i64 = sqlx::query_scalar("select count(*) from registry_artifact_byte_checks")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert_eq!(n, 8);
+    assert_eq!(
+        c.lookup(Scope::Public, digest()).await.unwrap(),
+        Some(winners.into_iter().next().unwrap())
+    );
+}
+
+#[tokio::test]
 async fn scope_store_and_writer_are_bound_before_write_or_read() {
     let Some(admin) = testdb::pool().await else {
         eprintln!("DATABASE_URL not set; skipped");

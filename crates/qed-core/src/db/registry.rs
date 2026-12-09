@@ -623,17 +623,21 @@ mod tests {
     /// existed takes 0004 on the next start.
     #[tokio::test]
     async fn a_database_migrated_before_0004_takes_it() {
-        let Some(pool) = crate::db::testdb::pool().await else {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
         };
-        sqlx::raw_sql(
-            "drop index projects_repo_key; alter table projects drop column repo_key;
-             delete from _sqlx_migrations where version = 4;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let pool = crate::db::testdb::bare_pool_at(&url).await;
+        // Reproduce the actual old migration set instead of removing a column
+        // from today's schema (later migrations may legitimately depend on it).
+        let mut old = sqlx::migrate!("../../migrations");
+        old.migrations = std::borrow::Cow::Owned(
+            old.iter()
+                .filter(|m| m.version <= 202 && m.version != 4)
+                .cloned()
+                .collect(),
+        );
+        old.run(&pool).await.unwrap();
         crate::db::migrate(&pool).await.unwrap();
         let n: i64 = sqlx::query_scalar(
             "select count(*) from information_schema.columns where table_name = 'projects' and column_name = 'repo_key' and table_schema = current_schema()",
