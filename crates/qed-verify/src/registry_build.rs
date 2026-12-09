@@ -16,7 +16,10 @@ use qed_core::package::{
 };
 
 use crate::{
-    local::Command, package_build::PackageBuildPlan, source_inventory::verify_source_tree,
+    local::{Command, Outcome},
+    package_build::PackageBuildPlan,
+    source_inventory::verify_source_tree,
+    telemetry::StrictDependencyReadback,
 };
 
 /// Inputs selected by the trusted source/closure staging adapter. The actual
@@ -42,6 +45,7 @@ pub struct RegistryBuildPlan {
     source_lock_sha256: String,
     closure_sha256: String,
     override_sha256: Option<String>,
+    image_sha256: String,
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -183,7 +187,28 @@ impl RegistryBuildPlan {
             source_lock_sha256: pins.sha256().to_owned(),
             closure_sha256,
             override_sha256,
+            image_sha256: build_profile.verifier_image_sha256().to_owned(),
         })
+    }
+
+    /// Match the actual terminal executor evidence to the immutable build profile.
+    /// This is an execution identity check, independent of whether Lean succeeded.
+    pub fn check_execution(&self, image: &str, outcome: &Outcome) -> anyhow::Result<()> {
+        ensure!(
+            StrictDependencyReadback::pinned_digest(image) == Some(self.image_sha256.as_str()),
+            "the actual executor image differs from the selected build profile"
+        );
+        ensure!(
+            !outcome.timed_out
+                && outcome.sandbox_error.is_none()
+                && outcome
+                    .kubernetes_pod_timing
+                    .as_ref()
+                    .and_then(|x| x.strict_dependency_readback.as_ref())
+                    .is_some_and(|r| r.matches(image, outcome.exit_code, outcome.signal)),
+            "the package build has no matching strict terminal execution evidence"
+        );
+        Ok(())
     }
 
     pub fn build_key(&self) -> &str {

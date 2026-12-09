@@ -221,3 +221,62 @@ fn exact_toolchain_binary_is_required() {
     );
     assert!(!work.join("source/.lake").exists());
 }
+
+#[test]
+fn exact_build_image_and_terminal_readback_are_required() {
+    use qed_verify::{
+        local::Outcome,
+        telemetry::{KubernetesPodTiming, StrictDependencyReadback},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (work, tc, source, inputs, closure, tc_manifest, profile) =
+        setup(&temp.path().canonicalize().unwrap());
+    let bound = RegistryBuildPlan::prepare(spec(
+        &work,
+        &tc,
+        &inputs,
+        &source,
+        &closure,
+        &tc_manifest,
+        &profile,
+    ))
+    .unwrap();
+    let image = format!(
+        "ghcr.io/stubbi/qed-verify@sha256:{}",
+        profile.verifier_image_sha256()
+    );
+    let mut outcome = Outcome {
+        exit_code: Some(0),
+        ..Outcome::default()
+    };
+    assert!(bound.check_execution(&image, &outcome).is_err());
+    outcome.kubernetes_pod_timing = Some(KubernetesPodTiming {
+        strict_dependency_readback: Some(StrictDependencyReadback {
+            schema: StrictDependencyReadback::SCHEMA.into(),
+            submitted_job_spec_sha256: "a".repeat(64),
+            admitted_job_spec_sha256: "a".repeat(64),
+            final_job_spec_sha256: "a".repeat(64),
+            pod_spec_sha256: "b".repeat(64),
+            pod_labels_sha256: "b".repeat(64),
+            job_uid_sha256: "c".repeat(64),
+            pod_uid_sha256: "d".repeat(64),
+            terminal_status_sha256: "e".repeat(64),
+            image: image.clone(),
+            image_id: image.clone(),
+            exit_code: Some(0),
+            signal: None,
+        }),
+        ..KubernetesPodTiming::default()
+    });
+    bound.check_execution(&image, &outcome).unwrap();
+    assert!(
+        bound
+            .check_execution(
+                &format!("ghcr.io/stubbi/qed-verify@sha256:{}", "f".repeat(64)),
+                &outcome
+            )
+            .is_err()
+    );
+    outcome.exit_code = Some(1);
+    assert!(bound.check_execution(&image, &outcome).is_err());
+}
