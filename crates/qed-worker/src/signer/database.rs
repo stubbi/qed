@@ -249,3 +249,33 @@ pub(super) async fn needs_anchor(
     .fetch_optional(connection).await?;
     eligible.context("validated signed head or published key changed before anchoring")
 }
+
+/// Commit one conservative attempt reservation before any external submit. The
+/// dedicated session closes on cancellation; an unclear commit never leads to
+/// a call. The database caps reservations across all sessions and restarts.
+pub(super) async fn reserve_attempt(
+    connection: &mut PgConnection,
+    seq: u64,
+) -> anyhow::Result<(bool, i64)> {
+    let mut tx = connection.begin().await?;
+    sqlx::query("set transaction isolation level read committed")
+        .execute(&mut *tx)
+        .await?;
+    let decision = sqlx::query_as::<_, (bool, i64)>(
+        "select allowed,recent_attempts from log_rekor_reserve_attempt($1)",
+    )
+    .bind(i64::try_from(seq)?)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(
+        (0..=12).contains(&decision.1)
+            && if decision.0 {
+                decision.1 > 0
+            } else {
+                decision.1 == 12
+            },
+        "invalid Rekor reservation decision"
+    );
+    tx.commit().await?;
+    Ok(decision)
+}

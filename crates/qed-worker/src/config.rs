@@ -80,6 +80,8 @@ pub struct Config {
     /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
     pub head_interval_secs: u64,
+    /// Explicit 300-second signing cadence, at most one anchor attempt per pass.
+    pub fast_signing_cadence: bool,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
     /// `/metrics` and `/healthz` (`QED_METRICS`).
@@ -634,6 +636,26 @@ impl Config {
             Some("on") => Some(qed_core::db::jobs::ElasticClasses::new(&classes)?),
             Some(_) => anyhow::bail!("QED_ELASTIC_SMALL_CLASSES must be unset, off, or on"),
         };
+        let head_interval_secs: u64 = var("QED_HEAD_INTERVAL_SECS")
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(3600);
+        let rekor = var("QED_REKOR_URL");
+        let fast_signing_cadence = match var("QED_FAST_SIGNING_CADENCE").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            _ => anyhow::bail!("QED_FAST_SIGNING_CADENCE must be unset, off or on"),
+        };
+        anyhow::ensure!(
+            !fast_signing_cadence || (head_interval_secs == 300 && rekor.is_some()),
+            "QED_FAST_SIGNING_CADENCE=on requires QED_HEAD_INTERVAL_SECS=300 and a Rekor log"
+        );
+        anyhow::ensure!(
+            rekor.as_deref().is_none_or(|url| url == "memory")
+                || head_interval_secs >= 3600
+                || fast_signing_cadence,
+            "a real Rekor log requires an interval of at least 3600 seconds or explicit QED_FAST_SIGNING_CADENCE=on"
+        );
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -671,7 +693,7 @@ impl Config {
             log_key: var("QED_LOG_SIGNING_KEY_FILE")
                 .map(|p| LogKey::PemFile(PathBuf::from(p)))
                 .or_else(|| var("QED_LOG_KEY").map(LogKey::SeedBase64)),
-            rekor: var("QED_REKOR_URL"),
+            rekor,
             // Inside a cluster the steps run as pods; a local sandbox there would run submitted
             // code in the worker's own pod.
             executor,
@@ -691,10 +713,8 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(6 * 3600),
-            head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(3600),
+            head_interval_secs,
+            fast_signing_cadence,
             http_addr: var("QED_HTTP"),
             metrics_addr: var("QED_METRICS"),
             keep_exports_up_to: var("QED_KEEP_EXPORTS_UP_TO")

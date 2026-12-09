@@ -1060,7 +1060,21 @@ it stores it. When anchoring is enabled, every unanchored stored head is first c
 the full validated snapshot and current key. Each pass submits at most eight of the oldest
 unanchored heads, sequentially, with a 60-second deadline per request. Each checked anchor
 commits separately; a failure preserves both the signed heads and earlier anchors for the next
-pass. Existing anchors are not submitted again. The client is behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
+pass. Existing anchors are not submitted again. Before each external submit the signer commits an append-only attempt reservation in
+`log_rekor_attempts`. The database confines its reservation function to the signer role,
+serializes the rolling-hour count across database sessions and refuses a thirteenth attempt.
+Failure, duplicate, timeout or cancellation still spends the reservation. A refused or uncertain
+reservation never reaches Rekor. The existing anchor submission may fetch the checked existing
+entry after a duplicate response; that read is part of the same logical attempt. The budget
+relies on the synchronized database clock; future timestamps after a clock regression still
+count. No worker or web role can reserve, write or erase attempts. Historic reservations are
+kept for operations and audit. Every signed head remains pending until its exact checked anchor
+is stored. The default one-hour interval and eight-attempt pass bound remain; the explicit
+300-second cadence attempts at most one anchor per pass, with no catch-up tick queue. Only
+activate after at least an hour of ledger coverage by the new unique signer and approved public
+submission rate. Roll back the cadence by retaining the capped signer binary at the one-hour
+setting. An older binary lacks the attempt gate and must not be run alongside it or used for
+rollback with Rekor egress enabled. The client is behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
 submitted to Rekor in this work.
 
 **Public mirror (design).** A static, append-only copy of the log in object storage: one file per

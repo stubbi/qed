@@ -119,7 +119,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, and deletes their runs' Jobs and volumes, which takes at most 20 seconds more. Keep this 20 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
-| `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries, then anchors at most eight pending heads |
+| `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
+| `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |

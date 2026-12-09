@@ -393,6 +393,10 @@ async fn cancelled_anchor_pass_releases_session_lock_and_remaining_work() -> any
     append(&pool, 1).await?;
     assert!(sign_and_anchor_with(&signer, &key, None).await.is_err());
     assert_eq!(head_seqs(&pool).await?, vec![2]);
+    let reserved: i64 = sqlx::query_scalar("select count(*) from log_rekor_attempts")
+        .fetch_one(&signer)
+        .await?;
+    assert_eq!(reserved, 1); // committed before the fake provider began waiting
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     let memory = MemoryLog::default();
@@ -415,6 +419,10 @@ async fn cancelled_anchor_pass_releases_session_lock_and_remaining_work() -> any
     .await?;
     assert_eq!(head_seqs(&pool).await?, vec![2, 3]);
     assert_eq!(anchor_seqs(&pool).await?, vec![2, 3]);
+    let reserved: i64 = sqlx::query_scalar("select count(*) from log_rekor_attempts")
+        .fetch_one(&signer)
+        .await?;
+    assert_eq!(reserved, 3); // abandoned attempt remains counted across restart
     Ok(())
 }
 
@@ -514,6 +522,13 @@ async fn benchmark_bounded_signer_100k() -> anyhow::Result<()> {
     let mut expected = 1_000;
     let mut head_count = 1;
     for pass in 1..=4 {
+        // This disposable fixture simulates the ordinary hour between passes.
+        // The timed operation still uses the actual durable reservation gate.
+        sqlx::query(
+            "update log_rekor_attempts set attempted_at=clock_timestamp()-interval '2 hours'",
+        )
+        .execute(&pool)
+        .await?;
         expected =
             (expected + (plan::CHECKPOINTS_PER_PASS * MAX_INCLUSION_SUFFIX) as u64).min(100_000);
         let time = Instant::now();
@@ -564,3 +579,6 @@ async fn benchmark_bounded_signer_100k() -> anyhow::Result<()> {
     assert!(verify_head(&key.verifying_key(), &latest));
     Ok(())
 }
+
+#[path = "rate_tests.rs"]
+mod rate_tests;

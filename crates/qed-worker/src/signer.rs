@@ -27,7 +27,13 @@ pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
     let Some(signer) = &app.signer else {
         return Ok(None);
     };
-    sign_and_anchor_with(&app.pool, signer, app.rekor.as_deref()).await
+    sign_and_anchor_with_cadence(
+        &app.pool,
+        signer,
+        app.rekor.as_deref(),
+        app.config.fast_signing_cadence,
+    )
+    .await
 }
 
 /// Sign bounded checkpoints if the chain moved, then anchor a bounded oldest-head batch. The chain is
@@ -39,8 +45,17 @@ pub async fn sign_and_anchor_with(
     signer: &LogSigner,
     rekor: Option<&dyn TransparencyLog>,
 ) -> anyhow::Result<Option<u64>> {
+    sign_and_anchor_with_cadence(pool, signer, rekor, false).await
+}
+
+async fn sign_and_anchor_with_cadence(
+    pool: &PgPool,
+    signer: &LogSigner,
+    rekor: Option<&dyn TransparencyLog>,
+    fast_cadence: bool,
+) -> anyhow::Result<Option<u64>> {
     let mut connection = database::lock(pool).await?;
-    let result = sign_locked(&mut connection, signer, rekor).await;
+    let result = sign_locked(&mut connection, signer, rekor, fast_cadence).await;
     // Release explicitly on normal return and error. Cancellation still closes
     // the dedicated session rather than putting a held lock into the pool.
     let unlocked = database::unlock(&mut connection).await;
@@ -62,6 +77,7 @@ async fn sign_locked(
     connection: &mut sqlx::PgConnection,
     signer: &LogSigner,
     rekor: Option<&dyn TransparencyLog>,
+    fast_cadence: bool,
 ) -> anyhow::Result<Option<u64>> {
     let pass = database::sign_snapshot(connection, signer, rekor.is_some()).await?;
     if let Some(seq) = pass.signed {
@@ -70,24 +86,44 @@ async fn sign_locked(
     if let Some(rekor) = rekor {
         let key = signer.verifying_key();
         let published = publish_key(&key)?;
+        let max_attempts = if fast_cadence {
+            1
+        } else {
+            plan::ANCHORS_PER_PASS
+        };
+        let mut remaining = pass.remaining_unanchored + pass.anchors.len() as u64;
+        let mut attempts = 0;
         for h in pass.anchors {
+            if attempts >= max_attempts {
+                break;
+            }
             anyhow::ensure!(verify_head(&key, &h), "anchor candidate signature differs");
             if !database::needs_anchor(connection, &h, &published).await? {
+                remaining -= 1;
                 continue;
             }
             let proposed = hashedrekord_for_head(signer, &h)?;
+            let (allowed, recent_attempts) = database::reserve_attempt(connection, h.seq).await?;
+            if !allowed {
+                tracing::warn!(
+                    recent_attempts,
+                    remaining,
+                    "Rekor rolling attempt budget exhausted"
+                );
+                break;
+            }
+            attempts += 1;
+            tracing::info!(recent_attempts, remaining, "reserved Rekor attempt");
             let entry =
                 tokio::time::timeout(Duration::from_secs(60), rekor.submit(&proposed)).await??;
             check_entry(&proposed, &entry)?;
             check_head_entry(&key, &h, &entry)?;
             dblog::insert_anchor(&mut *connection, h.seq, &entry).await?;
+            remaining -= 1;
             tracing::info!(seq = h.seq, rekor_index = entry.log_index, uuid = %entry.uuid, "anchored the head in Rekor");
         }
-        if pass.remaining_unanchored > 0 {
-            tracing::info!(
-                remaining = pass.remaining_unanchored,
-                "signed heads remain queued for Rekor"
-            );
+        if remaining > 0 {
+            tracing::info!(remaining, attempts, "signed heads remain queued for Rekor");
         }
     }
     Ok(pass.signed)
@@ -103,7 +139,24 @@ pub async fn sign_once(config: Config) -> anyhow::Result<Option<u64>> {
     })?;
     let rekor = crate::app::transparency_log(&config)?;
     let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
-    sign_and_anchor_with(&pool, &signer, rekor.as_deref()).await
+    sign_and_anchor_with_cadence(
+        &pool,
+        &signer,
+        rekor.as_deref(),
+        config.fast_signing_cadence,
+    )
+    .await
+}
+
+/// The opt-in interval is measured from one pass start to the next. A long pass
+/// never queues missed ticks; after it finishes, at most one further pass starts.
+/// The durable attempt budget still applies to all modes and every invocation.
+fn next_pass_delay(interval: Duration, elapsed: Duration, fast_cadence: bool) -> Duration {
+    if fast_cadence {
+        interval.saturating_sub(elapsed)
+    } else {
+        interval
+    }
 }
 
 /// `qed-worker sign`: sign and anchor the head every `QED_HEAD_INTERVAL_SECS` until stopped. It
@@ -140,10 +193,19 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         key = %publish_key(&signer.verifying_key())?.key_id,
         rekor = rekor.is_some(),
         interval_secs = interval.as_secs(),
+        fast_cadence = config.fast_signing_cadence,
         "signing the log head"
     );
     loop {
-        if let Err(e) = sign_and_anchor_with(&pool, &signer, rekor.as_deref()).await {
+        let started = std::time::Instant::now();
+        if let Err(e) = sign_and_anchor_with_cadence(
+            &pool,
+            &signer,
+            rekor.as_deref(),
+            config.fast_signing_cadence,
+        )
+        .await
+        {
             tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
         }
         tokio::select! {
@@ -152,7 +214,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
                 tracing::info!(signal, "stopping");
                 return Ok(());
             }
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(next_pass_delay(interval, started.elapsed(), config.fast_signing_cadence)) => {}
         }
     }
 }
