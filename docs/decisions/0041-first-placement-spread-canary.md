@@ -55,15 +55,18 @@ separated by commas, all with one verifier image. Do not mix the source
 and pair modes: they share the trial label, and a mixed cohort could
 directly constrain the other class. Resolve the admitted environment and canonical pair fingerprint
 or native revision digest before selecting a run. In source mode require
-the immutable `ghcr.io/stubbi/qed-verify` image, the exact v4.36.0-core
-toolchain and six-counted-export profile, with no library image, package
+the exact immutable digest of the `ghcr.io/stubbi/qed-verify` image
+(the bare pin or its canonical dated main-release tag and digest), the exact
+v4.36.0-core toolchain and six-counted-export profile, with no library image, package
 directory, packages or library paths. The native source revision validates
 its own SHA-256 over the source, toolchain and optional citation. Both
 ordinary source intake paths enqueue it as class S. This setting does
 not select projects, other toolchains or other inputs within the core
-profile. Use only operator-prepared synthetic source revisions for this
-trial, not fingerprints of private users' research. Reject duplicate or
-malformed settings. An unset value or `off` selects none. There is no
+profile. Prepare new synthetic revisions explicitly approved for public
+fixture use, or use exact public source revisions with publication rights.
+Do not put earlier private benchmark revision digests, candidate IDs,
+proof hashes or other private research fingerprints in GitOps settings.
+Reject duplicate or malformed settings. An unset value or `off` selects none. There is no
 submission flag or global enablement. Dependency capture and guarded
 private dependency trials remain excluded.
 Shared replay, memory, wire codec, terminal polling, and other existing

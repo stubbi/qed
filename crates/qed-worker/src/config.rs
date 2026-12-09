@@ -177,7 +177,7 @@ pub enum SpreadAllowlist {
     Off,
     Pairs(BTreeSet<(String, String, String)>),
     CoreSources {
-        verify_image: String,
+        verify_image_sha256: String,
         revisions: BTreeSet<String>,
     },
 }
@@ -259,9 +259,22 @@ impl SpreadAllowlist {
         }
         let digest = pin.ok_or_else(invalid)?;
         Ok(Self::CoreSources {
-            verify_image: format!("ghcr.io/stubbi/qed-verify@sha256:{digest}"),
+            verify_image_sha256: digest.to_owned(),
             revisions,
         })
+    }
+
+    /// Bind the immutable digest in the exact approved repository. The loaded environment
+    /// records either the bare pin or the full canonical signed main-release reference.
+    fn core_verify_digest(image: &str) -> Option<&str> {
+        let digest = qed_verify::telemetry::StrictDependencyReadback::pinned_digest(image)?;
+        if let Some((_, release)) = image.split_once(":main-") {
+            let (stamp, _) = release.split_once('-')?;
+            // The shared digest parser checks the tag shape. Require a real UTC release
+            // timestamp as well, just as the operator's dependency-capture parser does.
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M%S").ok()?;
+        }
+        Some(digest)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -294,7 +307,7 @@ impl SpreadAllowlist {
             }
             (
                 Self::CoreSources {
-                    verify_image,
+                    verify_image_sha256,
                     revisions,
                 },
                 Spec::Source(source),
@@ -308,7 +321,11 @@ impl SpreadAllowlist {
                     && env.toolchain == "leanprover/lean4:v4.36.0"
                     && source.revision.toolchain() == env.toolchain
                     && env.kernel_profile == "v4.36-six"
-                    && env.images.get("verify") == Some(verify_image)
+                    && env
+                        .images
+                        .get("verify")
+                        .and_then(|image| Self::core_verify_digest(image))
+                        == Some(verify_image_sha256.as_str())
                     && !env.images.contains_key("environment")
                     && env.lean_path.is_empty()
                     && env.packages.is_empty()
@@ -1500,8 +1517,10 @@ mod tests {
         let mut env: Environment = serde_json::from_str(include_str!(
             "../../../deploy/verify/environments/env-v4.36.0-core.json"
         ))?;
-        let digest = "c".repeat(64);
+        let digest = "c6d1ebe95d9621fb40f359f02f52d70541361959ec3a2c814bc184073de4b995".to_string();
         let image = format!("ghcr.io/stubbi/qed-verify@sha256:{digest}");
+        let release =
+            format!("ghcr.io/stubbi/qed-verify:main-20261209034830-799bc92@sha256:{digest}");
         let source = |text: &str| -> anyhow::Result<Spec> {
             // Native revisions include the exact source and citation, in schema order.
             let source = format!(
@@ -1533,6 +1552,27 @@ mod tests {
             assert!(list.allows(&env, spec));
         }
         assert!(!list.allows(&env, &specs[3]));
+        // Production's admitted environment records the full signed release tag and digest.
+        env.images.insert("verify".into(), release.clone());
+        for spec in &specs[..3] {
+            assert!(list.allows(&env, spec));
+        }
+        for rejected in [
+            format!("ghcr.io/other/qed-verify@sha256:{digest}"),
+            "ghcr.io/stubbi/qed-verify:main-20261209034830-799bc92".into(),
+            format!("ghcr.io/stubbi/qed-verify:latest@sha256:{digest}"),
+            release.replace("20261209034830", "20269999034830"),
+            release.replace("799bc92", "799BC92"),
+            release.replace("799bc92", "799bc92-extra"),
+            release.replace(&digest, &digest.to_ascii_uppercase()),
+            release.replace(&digest, &"a".repeat(64)),
+            format!("docker-pullable://{release}"),
+            format!("{release}@sha256:{digest}"),
+        ] {
+            let mut invalid = env.clone();
+            invalid.images.insert("verify".into(), rejected);
+            assert!(!list.allows(&invalid, &specs[0]));
+        }
         for off in ["", "off"] {
             assert!(!SpreadAllowlist::parse(off)?.allows(&env, &specs[0]));
         }
