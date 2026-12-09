@@ -22,8 +22,10 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 mod identity;
+mod lookup;
 mod pending;
 use identity::{AdmissionRow, ArchiveLink, CoverageLink, Link, TransportRow, VersionRow, validate};
+pub use lookup::{PublicArchiveSelection, PublicPackageDiscovery};
 pub use pending::{
     PendingCapture, PendingCaptureKey, PendingCaptureState, PendingObject, PendingObjectSelection,
     PendingPackageIndex,

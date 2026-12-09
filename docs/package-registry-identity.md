@@ -536,3 +536,20 @@ only a signed admission. Successful admission is derived from that immutable
 index rather than a pending-record update. The pending fetch distinguishes a
 missing covering head from a head beyond the supported proof bound, revoked
 source policy, changed store, ineligible current run or conflicting admission.
+
+## Exact source and stock Lake lookup
+
+Migration 0409 indexes the canonical repository and subdirectory, full Git
+commit and exact toolchain manifest digest. The digest includes the toolchain
+platform. `PublicPackageIndex::discover_source` returns up to 64 current signed
+admission records in deterministic manifest, transport and verification order.
+It reports truncation and ambiguity. Even two independent admissions of the
+same output remain separate records. There is no preferred result or latest
+pointer. The current reviewed source policy and configured store constrain the
+lookup. It does not fetch a repository or expose pending captures.
+
+`find_archive` takes both the exact package manifest and exact transport digest
+and a stock Lake archive hash. The unique transport-local mapping supplies the
+input hash, then the exact artifact lookup rechecks admission and policy. The
+internal allocation version is not a download URL. Its bytes still require the
+independent SHA-256 and length check. There is no global 64-bit lookup.

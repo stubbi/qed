@@ -46,6 +46,17 @@ async fn project_fixture_with_release(
     release: Option<&str>,
     change: impl FnOnce(&mut Attestation),
 ) -> anyhow::Result<ProjectFixture> {
+    project_fixture_for_candidate(pool, name, name, path, release, change).await
+}
+
+async fn project_fixture_for_candidate(
+    pool: &PgPool,
+    name: &str,
+    external_id: &str,
+    path: Option<&str>,
+    release: Option<&str>,
+    change: impl FnOnce(&mut Attestation),
+) -> anyhow::Result<ProjectFixture> {
     let mut attestation = sample();
     if let Some(release) = release {
         attestation.environment.toolchain = release.into();
@@ -55,7 +66,7 @@ async fn project_fixture_with_release(
     attestation.environment.id = "test-public".into();
     attestation.subject = Subject::Project(ProjectSubject {
         source: "s".into(),
-        external_id: name.into(),
+        external_id: external_id.into(),
         repo: repo.clone(),
         commit: "a".repeat(40),
         path: path.map(str::to_owned),
@@ -76,7 +87,7 @@ async fn project_fixture_with_release(
             .await?;
     drop(conn);
     let candidate: Uuid = sqlx::query_scalar("insert into candidates(source_id,external_id,kind,project_id,visibility) values('s',$1,'build',$2,'public') returning id")
-        .bind(name).bind(project).fetch_one(pool).await?;
+        .bind(external_id).bind(project).fetch_one(pool).await?;
     let job: Uuid =
         sqlx::query_scalar("insert into jobs(kind,state) values('verify','done') returning id")
             .fetch_one(pool)

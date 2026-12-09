@@ -167,7 +167,7 @@ impl PackageFixture {
         ]
         .map(|b| b.to_vec())
         .to_vec();
-        let proof=project_fixture_with_release(pool,"registry-base",None,Some(toolchain.release()),|att| {
+        let proof=project_fixture_for_candidate(pool,"registry-base",&Uuid::new_v4().to_string(),None,Some(toolchain.release()),|att| {
             let image=format!("ghcr.io/stubbi/qed-verify@sha256:{}","a".repeat(64));
             att.environment.images.insert("verify".into(),image.clone());
             att.environment.lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6".into();att.environment.kernel_profile="v4.33-fresh+v4.36-advisory".into();
@@ -740,6 +740,229 @@ async fn pending_missing_selection_or_late_link_is_refused() -> anyhow::Result<(
             .execute(&web)
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discover_exact_source_and_archive_requires_current_signed_admission() -> anyhow::Result<()>
+{
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let f = PackageFixture::new(&admin).await?;
+    f.select_all(&admin, None).await?;
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let index = PublicPackageIndex::new(worker, f.store.clone(), f.policy())?;
+    let query = &f.version.build;
+    let manifest = f.version.digest()?;
+    let transport = f
+        .transport
+        .digest(&manifest, &LakeMapping::parse(&f.raw_map)?)?;
+    let lake_hash = "f3895c3972c02ecd";
+    assert!(
+        index
+            .discover_source(
+                &query.repository,
+                &query.commit,
+                "",
+                &query.toolchain_manifest_sha256,
+                10
+            )
+            .await?
+            .admissions
+            .is_empty()
+    );
+    assert!(
+        index
+            .find_archive(&manifest, &transport, lake_hash)
+            .await?
+            .is_none()
+    );
+    let (_, verify) = signer(1);
+    let evidence = read_project(&admin, &f.proof, &verify).await?.unwrap();
+    let first = index.admit(f.input(&evidence)).await?;
+    let found = index
+        .discover_source(
+            &query.repository,
+            &query.commit,
+            "",
+            &query.toolchain_manifest_sha256,
+            10,
+        )
+        .await?;
+    assert_eq!(found.admissions.as_slice(), std::slice::from_ref(&first));
+    assert!(!found.has_more && !found.is_ambiguous());
+    for (repository, commit, subdirectory, toolchain) in [
+        (
+            "github.com/example/not-base".to_string(),
+            query.commit.clone(),
+            "",
+            query.toolchain_manifest_sha256.clone(),
+        ),
+        (
+            query.repository.clone(),
+            "b".repeat(40),
+            "",
+            query.toolchain_manifest_sha256.clone(),
+        ),
+        (
+            query.repository.clone(),
+            query.commit.clone(),
+            "Subproject",
+            query.toolchain_manifest_sha256.clone(),
+        ),
+        (
+            query.repository.clone(),
+            query.commit.clone(),
+            "",
+            "c".repeat(64),
+        ),
+    ] {
+        assert!(
+            index
+                .discover_source(&repository, &commit, subdirectory, &toolchain, 10)
+                .await?
+                .admissions
+                .is_empty()
+        );
+    }
+    assert!(
+        index
+            .discover_source(
+                &query.repository,
+                &query.commit[..12],
+                "",
+                &query.toolchain_manifest_sha256,
+                10
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        index
+            .discover_source(
+                "https://github.com/example/registry-base",
+                &query.commit,
+                "",
+                &query.toolchain_manifest_sha256,
+                10
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        index
+            .discover_source(
+                &query.repository,
+                &query.commit,
+                "",
+                &query.toolchain_manifest_sha256,
+                65
+            )
+            .await
+            .is_err()
+    );
+    let archive = index
+        .find_archive(&manifest, &transport, lake_hash)
+        .await?
+        .unwrap();
+    assert_eq!(archive.input_hash, "801e5b1d352b3449");
+    assert_eq!(archive.lake_hash, lake_hash);
+    assert_eq!(archive.artifact.key().artifact().sha256(), hash(b"archive"));
+    assert!(
+        index
+            .find_archive(&manifest, &"9".repeat(64), lake_hash)
+            .await?
+            .is_none()
+    );
+    assert!(
+        index
+            .find_archive(&"9".repeat(64), &transport, lake_hash)
+            .await?
+            .is_none()
+    );
+    assert!(
+        index
+            .find_archive(&manifest, &transport, "0000000000000000")
+            .await?
+            .is_none()
+    );
+    let other = PackageFixture::new(&admin).await?;
+    other.select_all(&admin, None).await?;
+    let other_evidence = read_project(&admin, &other.proof, &verify).await?.unwrap();
+    let second = index.admit(other.input(&other_evidence)).await?;
+    assert_ne!(second.verification_id, first.verification_id);
+    let full = index
+        .discover_source(
+            &query.repository,
+            &query.commit,
+            "",
+            &query.toolchain_manifest_sha256,
+            10,
+        )
+        .await?;
+    let mut expected = vec![first, second];
+    expected.sort_by_key(|a| a.verification_id);
+    assert_eq!(full.admissions, expected);
+    assert!(full.is_ambiguous() && !full.has_more);
+    let limited = index
+        .discover_source(
+            &query.repository,
+            &query.commit,
+            "",
+            &query.toolchain_manifest_sha256,
+            1,
+        )
+        .await?;
+    assert_eq!(limited.admissions, expected[..1]);
+    assert!(limited.is_ambiguous() && limited.has_more);
+    let removed = PublicPackageIndex::new(
+        admin.clone(),
+        f.store.clone(),
+        CurrentSourcePolicy::new(f.entitlement().policy_sha256.into(), vec![])?,
+    )?;
+    assert!(
+        removed
+            .discover_source(
+                &query.repository,
+                &query.commit,
+                "",
+                &query.toolchain_manifest_sha256,
+                10
+            )
+            .await?
+            .admissions
+            .is_empty()
+    );
+    assert!(
+        removed
+            .find_archive(&manifest, &transport, lake_hash)
+            .await?
+            .is_none()
+    );
+    sqlx::query("update projects set visibility='private' where id=$1")
+        .bind(f.proof.project)
+        .execute(&admin)
+        .await?;
+    assert!(
+        index
+            .discover_source(
+                &query.repository,
+                &query.commit,
+                "",
+                &query.toolchain_manifest_sha256,
+                10
+            )
+            .await?
+            .admissions
+            .is_empty()
+    );
+    assert!(
+        index
+            .find_archive(&manifest, &transport, lake_hash)
+            .await?
+            .is_none()
     );
     Ok(())
 }
