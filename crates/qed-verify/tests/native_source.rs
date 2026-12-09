@@ -142,6 +142,14 @@ async fn native_build_receives_exact_read_only_source_and_no_network() -> Result
     assert!(!build.network);
     assert!(build.ro.contains(&build.cwd));
     assert_eq!(build.rw, [build.cwd.join(".lake")]);
+    assert!(build.prestage_source_export_dirs);
+    assert!(directory.path().join("exports/describe").is_dir());
+    assert!(
+        !build
+            .ro
+            .iter()
+            .any(|p| p.starts_with(directory.path().join("exports")))
+    );
     assert_eq!(std::fs::read_to_string(build.cwd.join(SOURCE_FILE))?, PROOF);
     assert!(!build.cwd.join(".git").exists());
     assert_eq!(result.attestation.claim.result, RunResult::Fail);

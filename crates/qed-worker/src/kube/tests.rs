@@ -6,6 +6,7 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod project_export_prestage;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -83,6 +84,8 @@ impl Http for UrlHttp {
     }
 }
 
+type StepFixture = fn(&Path, &Value) -> (i32, String);
+
 struct FakeCluster {
     volumes: PathBuf,
     staging: Arc<MemoryStaging>,
@@ -90,6 +93,7 @@ struct FakeCluster {
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
+    step_fixture: Option<StepFixture>,
     deleted: Mutex<Vec<String>>,
 }
 
@@ -132,6 +136,9 @@ impl FakeCluster {
     }
 
     fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
+        if let Some(fixture) = self.step_fixture {
+            return fixture(vol, pod);
+        }
         if let Some(runsc) = &self.runsc {
             return runsc.run(vol, pod);
         }
@@ -309,6 +316,7 @@ fn setup_with(
         jobs: Mutex::new(vec![]),
         read_only,
         runsc,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
     });
     let mut settings = spec::test_settings(&work);
@@ -1627,6 +1635,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
         &paths,
         &[],
         false,
+        false,
         None,
         &mut warm,
         &mut measurement,
@@ -2571,6 +2580,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
