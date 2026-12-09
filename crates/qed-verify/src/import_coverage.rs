@@ -27,7 +27,7 @@ fn covered_role(role: RootRole) -> bool {
 /// Index exact parts by observed root and slot. The input must already be
 /// independently bound by `import_observation::bind_with`; these consistency
 /// checks also reject an incomplete or reordered serialized bound inventory.
-struct View<'a> {
+pub(super) struct View<'a> {
     report: &'a Observation,
     parts: BTreeMap<(usize, &'a str), &'a BoundPart>,
     modules: BTreeMap<&'a str, (usize, &'a EffectiveModule)>,
@@ -35,7 +35,7 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn new(bound: &'a BoundObservation, mode: Mode, observer: Observer) -> Result<Self> {
+    pub(super) fn new(bound: &'a BoundObservation, mode: Mode, observer: Observer) -> Result<Self> {
         let r = &bound.observation;
         let l4 = observer == Observer::Lean4Lean;
         let independent_module = l4 && mode == Mode::Module;
@@ -196,7 +196,7 @@ impl<'a> View<'a> {
         Ok(view)
     }
 
-    fn part(&self, r: &Region) -> Result<&'a BoundPart> {
+    pub(super) fn part(&self, r: &Region) -> Result<&'a BoundPart> {
         self.parts
             .get(&(r.root_index, r.path.as_str()))
             .copied()
@@ -204,7 +204,7 @@ impl<'a> View<'a> {
             .ok_or_else(|| "import coverage part missing".into())
     }
 
-    fn target_part(&self) -> Result<&'a BoundPart> {
+    pub(super) fn target_part(&self) -> Result<&'a BoundPart> {
         self.part(
             self.report
                 .target_loaded_oleans

@@ -289,3 +289,34 @@ its expired lease release and worker shutdown update every matching running
 job, including future library jobs. The ordinary worker must exclude library
 jobs from those operations and from its reaper once the dedicated library
 scheduler owns them. The initial ledger changes none of that ordinary behavior.
+## Project an ordinary measured import view
+
+The held verifier projection `package_view::project_ordinary_module` consumes an
+independently bound Lean 4.33.1 ordinary module observation. Its caller supplies
+the source file SHA-256 from the frozen source tree, the authorized root binding,
+the pinned toolchain manifest and exact module-part inventory, and the exact
+selected dependency manifest. It accepts one local root, one toolchain root, and
+at most one dependency root. The current observer binds roots by unique role;
+a multi-dependency projection needs a separately qualified root identity profile.
+
+The record names the actual single selected target `.olean`, exact source digest,
+and ordered direct import entries. The `lean4331-aN-eN-mN` mode encodes the
+actual import-all, exported and meta booleans in that order, with `N` either
+zero or one. Repeated imports remain distinct entries. Local and dependency
+modules must have ordinary, unambiguous data views; the dependency parts and
+ordered module-relative imports must agree with its exact manifest. The pinned
+toolchain may load split parts with multiple candidate slots for one data object.
+The record lists the complete measured loaded part group, not an inferred
+unique data choice. Every observed toolchain part must match the pinned inventory.
+
+The canonical `qed.ordinary-package-import-view/v1` measurement retains the
+complete effective import graph, actual flags and candidates, part digests,
+region metadata and finalized order. Ephemeral absolute paths are replaced by
+ordered root slots named by local ownership, the toolchain, or the exact
+package manifest SHA-256. The toolchain digest is also explicit. Search order
+and every root slot remain part of the identity; adding an unused root can
+change the digest. The module's closure SHA-256 names these exact canonical
+bytes, which the caller must retain. This profile bounds measured regions to
+512 MiB in total, with a 32 MiB per-part limit and 32 MiB normalized metadata
+limit. It does not support split or ambiguous non-toolchain data views, actual
+source entitlement, delivery admission, checking equivalence or proof coverage.
