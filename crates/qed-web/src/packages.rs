@@ -82,11 +82,12 @@ impl RegistryIndex for PublicPackageReader {
         query: &ResolvePackage,
         limit: i64,
     ) -> anyhow::Result<PublicPackageDiscovery> {
-        self.discover_source(
+        self.discover_source_with_profile(
             &query.repository,
             &query.commit,
             &query.subdirectory,
             &query.toolchain_manifest_sha256,
+            query.build_profile_sha256.as_deref(),
             limit,
         )
         .await

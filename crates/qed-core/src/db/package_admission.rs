@@ -144,6 +144,8 @@ pub struct PendingCaptureInput<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicPackageAdmission {
     pub build_key: String,
+    /// Exact qualified build profile; a different digest is not interchangeable.
+    pub build_profile_sha256: String,
     pub manifest_sha256: String,
     pub transport_sha256: String,
     pub verification_id: Uuid,

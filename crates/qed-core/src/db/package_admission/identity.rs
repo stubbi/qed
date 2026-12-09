@@ -795,6 +795,7 @@ pub(super) fn validate(input: AdmissionInput<'_>) -> anyhow::Result<Validated> {
     );
     let record = PublicPackageAdmission {
         build_key: captured.version.build_key.clone(),
+        build_profile_sha256: captured.version.build_profile_sha256.clone(),
         manifest_sha256: c.manifest_sha256.clone(),
         transport_sha256: c.transport_sha256.clone(),
         verification_id: c.verification_id,

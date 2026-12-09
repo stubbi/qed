@@ -14,9 +14,18 @@ fn exact_request_coordinates_and_kind_selectors() {
         commit: REV.into(),
         subdirectory: "registry-base".into(),
         toolchain_manifest_sha256: SHA.into(),
+        build_profile_sha256: Some(SHA.into()),
         limit: Some(64),
     };
     assert!(source.validate().is_ok());
+    assert!(
+        ResolvePackage {
+            build_profile_sha256: Some("latest".into()),
+            ..source.clone()
+        }
+        .validate()
+        .is_err()
+    );
     assert!(
         ResolvePackage {
             commit: "main".into(),
@@ -216,7 +225,11 @@ impl RegistryIndex for TestIndex {
             && query.repository == "github.com/example/base"
             && query.commit == REV
             && query.subdirectory.is_empty()
-            && query.toolchain_manifest_sha256 == SHA;
+            && query.toolchain_manifest_sha256 == SHA
+            && query
+                .build_profile_sha256
+                .as_deref()
+                .is_none_or(|p| p == self.admission.build_profile_sha256);
         Ok(PublicPackageDiscovery {
             admissions: if allowed {
                 vec![self.admission.clone()]
@@ -421,6 +434,10 @@ fn fixture() -> Fixture {
     }
     let admission = PublicPackageAdmission {
         build_key: PackageVersion::from_canonical(&manifest).unwrap().build_key,
+        build_profile_sha256: PackageVersion::from_canonical(&manifest)
+            .unwrap()
+            .build
+            .build_profile_sha256,
         manifest_sha256: manifest_sha.clone(),
         transport_sha256: transport_sha.clone(),
         verification_id: Uuid::new_v4(),
@@ -502,6 +519,38 @@ async fn exact_http_discovery_stock_lake_and_recheck_policy() {
     let discovery: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(discovery["admissions"].as_array().unwrap().len(), 1);
     assert_eq!(discovery["admissions"][0]["status"], "verified");
+    let profile = discovery["admissions"][0]["build_profile_sha256"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        profile,
+        PackageVersion::from_canonical(&f.manifest)
+            .unwrap()
+            .build
+            .build_profile_sha256
+    );
+    let (status, _, same) = get(
+        &f.router,
+        &format!("{query}&build_profile_sha256={profile}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&same).unwrap(),
+        discovery
+    );
+    let (status, _, miss) = get(
+        &f.router,
+        &format!("{query}&build_profile_sha256={}", "9".repeat(64)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&miss).unwrap()["admissions"],
+        serde_json::json!([])
+    );
+    let (status, _, _) = get(&f.router, &format!("{query}&build_profile_sha256=latest")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         discovery["admissions"][0]["finished_at"],
         "2026-12-08T00:00:00Z"

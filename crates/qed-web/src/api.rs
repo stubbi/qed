@@ -208,6 +208,7 @@ const PARAMS: &[(&str, &[&str])] = &[
             "commit",
             "subdirectory",
             "toolchain_manifest_sha256",
+            "build_profile_sha256",
             "limit",
         ],
     ),

@@ -52,6 +52,14 @@ impl PackageFixture {
         registry_build: bool,
         signed: bool,
     ) -> anyhow::Result<Self> {
+        Self::with_profile(pool, registry_build, signed, &"a".repeat(64)).await
+    }
+    async fn with_profile(
+        pool: &PgPool,
+        registry_build: bool,
+        signed: bool,
+        image_digest: &str,
+    ) -> anyhow::Result<Self> {
         let source = b"theorem t : True := True.intro\n";
         let lock = b"{\"lock\":\"fixture\"}";
         let tree = SourceTree::new(vec![
@@ -92,7 +100,7 @@ impl PackageFixture {
                 }],
             }],
         )?;
-        let profile = RegistryBuildProfile::new(toolchain.release(), &"a".repeat(64))?;
+        let profile = RegistryBuildProfile::new(toolchain.release(), image_digest)?;
         let build = BuildInputs {
             schema: PACKAGE_BUILD_SCHEMA.into(),
             package: "base".into(),
@@ -194,7 +202,7 @@ impl PackageFixture {
         .map(|b| b.to_vec())
         .to_vec();
         let proof=project_fixture_for_candidate(pool,"registry-base",&Uuid::new_v4().to_string(),None,Some(toolchain.release()),|att| {
-            let image=format!("ghcr.io/stubbi/qed-verify@sha256:{}","a".repeat(64));
+            let image=format!("ghcr.io/stubbi/qed-verify@sha256:{image_digest}");
             att.environment.images.insert("verify".into(),image.clone());
             att.environment.lean_githash="819816b2e0a3bf405af45ae5c7af2491d8f5bee6".into();att.environment.kernel_profile="v4.33-fresh+v4.36-advisory".into();
             let Subject::Project(subject)=&mut att.subject else { panic!() };subject.manifest_sha256=hash(lock);
@@ -1345,5 +1353,155 @@ async fn durable_pending_capture_recovers_interrupted_marker_without_rebuild() -
     .fetch_one(&admin)
     .await?;
     assert_eq!(ledger, ("captured".into(), 0, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_public_profile_filters_before_limit() -> anyhow::Result<()> {
+    use crate::db::package_admission::{PublicPackageReader, reconcile_public_package_policy};
+    let Some(admin) = testdb::pool().await else {
+        return Ok(());
+    };
+    let first = PackageFixture::new(&admin).await?;
+    let second = PackageFixture::with_profile(&admin, true, true, &"b".repeat(64)).await?;
+    first.select_all(&admin, None).await?;
+    second.select_all(&admin, None).await?;
+    let (_, key) = signer(1);
+    let worker = crate::db::roles::as_role(&admin, "qed_worker_access").await;
+    let web = crate::db::roles::as_role(&admin, "qed_web_access").await;
+    let writer = PublicPackageIndex::new(worker.clone(), first.store.clone(), first.policy())?;
+    let a = writer
+        .admit(first.input(&read_project(&admin, &first.proof, &key).await?.unwrap()))
+        .await?;
+    let b = writer
+        .admit(second.input(&read_project(&admin, &second.proof, &key).await?.unwrap()))
+        .await?;
+    let x = &first.version.build;
+    let y = &second.version.build;
+    assert_ne!(x.build_profile_sha256, y.build_profile_sha256);
+    assert_eq!(x.repository, y.repository);
+    assert_eq!(x.commit, y.commit);
+    assert_eq!(x.toolchain_manifest_sha256, y.toolchain_manifest_sha256);
+    let policy = crate::package::RegistryPolicy {
+        store_sha256: first.store.digest().into(),
+        policy_sha256: first.entitlement().policy_sha256.into(),
+        review_digests: vec![first.entitlement().review_evidence_sha256.into()],
+        log_key: key,
+        sources: vec![],
+    };
+    reconcile_public_package_policy(&worker, Some(&policy)).await?;
+    let reader = PublicPackageReader::new(web.clone(), &policy)?;
+    assert!(
+        reader
+            .discover_source(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                1
+            )
+            .await?
+            .is_ambiguous()
+    );
+    // SQL executes as the actual restricted web role before any LIMIT is applied.
+    let project =
+        crate::project::ProjectClaim::repository_at(&format!("https://{}", x.repository), None)?;
+    let key_sha = crate::sha256_hex(key.as_bytes());
+    for (profile, wanted) in [(&x.build_profile_sha256, &a), (&y.build_profile_sha256, &b)] {
+        let rows: Vec<String> = sqlx::query_scalar("select manifest_sha256 from registry_package_read_source_profile($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(project.key().unwrap()).bind(&x.commit).bind(&x.toolchain_manifest_sha256).bind(profile)
+            .bind(&policy.policy_sha256).bind(&policy.review_digests).bind(&policy.store_sha256).bind(&key_sha).bind(2_i64)
+            .fetch_all(&web).await?;
+        assert_eq!(rows, vec![wanted.manifest_sha256.clone()]);
+        let found = reader
+            .discover_source_with_profile(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                Some(profile),
+                1,
+            )
+            .await?;
+        assert_eq!(found.admissions.as_slice(), std::slice::from_ref(wanted));
+        assert_eq!(&found.admissions[0].build_profile_sha256, profile);
+        assert!(!found.is_ambiguous());
+    }
+    assert!(
+        reader
+            .discover_source_with_profile(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                Some(&"9".repeat(64)),
+                1
+            )
+            .await?
+            .admissions
+            .is_empty()
+    );
+    assert!(
+        reader
+            .discover_source_with_profile(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                Some("latest"),
+                1
+            )
+            .await
+            .is_err()
+    );
+    let repeated = PackageFixture::new(&admin).await?;
+    repeated.select_all(&admin, None).await?;
+    let repeated_evidence = read_project(&admin, &repeated.proof, &key).await?.unwrap();
+    writer.admit(repeated.input(&repeated_evidence)).await?;
+    let same_profile = reader
+        .discover_source_with_profile(
+            &x.repository,
+            &x.commit,
+            "",
+            &x.toolchain_manifest_sha256,
+            Some(&x.build_profile_sha256),
+            1,
+        )
+        .await?;
+    assert!(same_profile.is_ambiguous() && same_profile.has_more);
+    assert_eq!(
+        same_profile.admissions[0].build_profile_sha256,
+        x.build_profile_sha256
+    );
+    let signer_pool = crate::db::roles::as_role(&admin, "qed_signer_access").await;
+    let signer_reader = PublicPackageReader::new(signer_pool, &policy)?;
+    assert!(
+        signer_reader
+            .discover_source_with_profile(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                Some(&x.build_profile_sha256),
+                1
+            )
+            .await
+            .is_err()
+    );
+    reconcile_public_package_policy(&worker, None).await?;
+    assert!(
+        reader
+            .discover_source_with_profile(
+                &x.repository,
+                &x.commit,
+                "",
+                &x.toolchain_manifest_sha256,
+                Some(&x.build_profile_sha256),
+                1
+            )
+            .await?
+            .admissions
+            .is_empty()
+    );
     Ok(())
 }

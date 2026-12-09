@@ -84,10 +84,12 @@ admission release and its migrations, including during rollbacks.
 Public dependency lookup requires a pinned source commit and toolchain manifest digest.
 `GET /api/v1/packages/resolve`
 takes `repository` (canonical HTTPS repository key without the scheme), `commit` (40 lowercase
-hexadecimal digits), `subdirectory` (empty for the root), `toolchain_manifest_sha256` and optional
-`limit` (1 to 64). Each admission names the exact manifest, Lake transport, finished run,
-attestation and signed log inclusion. An empty `admissions` array is a registry miss. When
-`ambiguous` is true, choose exact coordinates before fetching. `has_more` means the limit was reached.
+hexadecimal digits), `subdirectory` (empty for the root), `toolchain_manifest_sha256`, optional
+`build_profile_sha256` and optional `limit` (1 to 64). The profile filter is exact and applies
+before the result limit. Each admission names its exact build profile, manifest, Lake transport,
+finished run, attestation and signed log inclusion. An empty `admissions` array is a registry miss.
+When `ambiguous` is true, choose exact coordinates before fetching. `has_more` means more matching
+admissions exist than were returned.
 
 | Endpoint | Result |
 | --- | --- |

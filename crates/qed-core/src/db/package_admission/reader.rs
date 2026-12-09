@@ -150,6 +150,32 @@ impl PublicPackageReader {
         toolchain_manifest_sha256: &str,
         limit: i64,
     ) -> anyhow::Result<PublicPackageDiscovery> {
+        self.discover_source_with_profile(
+            repository,
+            commit,
+            subdirectory,
+            toolchain_manifest_sha256,
+            None,
+            limit,
+        )
+        .await
+    }
+
+    /// Filter by an exact build profile before applying the result bound. No
+    /// preference, compatibility inference or newest-build selection is made.
+    pub async fn discover_source_with_profile(
+        &self,
+        repository: &str,
+        commit: &str,
+        subdirectory: &str,
+        toolchain_manifest_sha256: &str,
+        build_profile_sha256: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<PublicPackageDiscovery> {
+        anyhow::ensure!(
+            build_profile_sha256.is_none_or(is_sha256),
+            "invalid exact build profile digest"
+        );
         let project_key = source_project_key(
             repository,
             commit,
@@ -157,19 +183,29 @@ impl PublicPackageReader {
             toolchain_manifest_sha256,
             limit,
         )?;
-        let rows: Vec<DiscoveryRow> =
-            sqlx::query_as("select * from registry_package_read_source($1,$2,$3,$4,$5,$6,$7,$8)")
-                .bind(project_key)
-                .bind(commit)
-                .bind(toolchain_manifest_sha256)
-                .bind(self.pins.policy.semantics_sha256())
-                .bind(self.pins.policy.reviewed_evidence_sha256())
-                .bind(self.pins.store.digest())
-                .bind(&self.pins.signing_key_sha256)
-                .bind(limit + 1)
-                .fetch_all(&self.pool)
-                .await?;
-        discovery(rows, limit)
+        let rows: Vec<DiscoveryRow> = sqlx::query_as(
+            "select * from registry_package_read_source_profile($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(project_key)
+        .bind(commit)
+        .bind(toolchain_manifest_sha256)
+        .bind(build_profile_sha256)
+        .bind(self.pins.policy.semantics_sha256())
+        .bind(self.pins.policy.reviewed_evidence_sha256())
+        .bind(self.pins.store.digest())
+        .bind(&self.pins.signing_key_sha256)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        let result = discovery(rows, limit)?;
+        anyhow::ensure!(
+            build_profile_sha256.is_none_or(|profile| result
+                .admissions
+                .iter()
+                .all(|a| a.build_profile_sha256 == profile)),
+            "public source result differs from the requested build profile"
+        );
+        Ok(result)
     }
 
     /// Stock Lake hash confined to the exact transport; the independently measured SHA-256

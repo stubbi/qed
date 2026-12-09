@@ -39,6 +39,7 @@ pub struct PublicArchiveSelection {
 #[derive(FromRow)]
 pub(super) struct DiscoveryRow {
     build_key: String,
+    build_profile_sha256: String,
     manifest_sha256: String,
     transport_sha256: String,
     verification_id: Uuid,
@@ -55,11 +56,14 @@ pub(super) struct DiscoveryRow {
 impl DiscoveryRow {
     pub(super) fn admission(self) -> anyhow::Result<PublicPackageAdmission> {
         ensure!(
-            self.log_entry_seq > 0 && self.signed_head_seq >= self.log_entry_seq,
-            "public package signed coordinates differ"
+            self.log_entry_seq > 0
+                && self.signed_head_seq >= self.log_entry_seq
+                && is_sha256(&self.build_profile_sha256),
+            "public package signed coordinates or build profile differ"
         );
         Ok(PublicPackageAdmission {
             build_key: self.build_key,
+            build_profile_sha256: self.build_profile_sha256,
             manifest_sha256: self.manifest_sha256,
             transport_sha256: self.transport_sha256,
             verification_id: self.verification_id,
@@ -148,7 +152,7 @@ impl PublicPackageIndex {
             toolchain_manifest_sha256,
             limit,
         )?;
-        let rows:Vec<DiscoveryRow>=sqlx::query_as("select p.build_key,a.manifest_sha256,a.transport_sha256,a.verification_id,a.run_id,v.attestation->'run'->>'finished_at' as finished_at,a.attestation_sha256,a.coverage_sha256,a.log_entry_seq,a.log_entry_sha256,a.signed_head_seq,a.signed_head_sha256,a.signing_key_sha256 from registry_package_versions p join registry_package_current_admissions a using(scope_id,manifest_sha256) join verifications v on v.id=a.verification_id join registry_artifact_selections s on s.scope_id=p.scope_id and s.sha256=p.manifest_sha256 and s.bytes=p.manifest_bytes where p.scope_id=$1 and p.project_key=$2 and p.commit=$3 and p.toolchain_manifest_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and s.store_id=$7 order by a.manifest_sha256,a.transport_sha256,a.verification_id limit $8").bind(Uuid::nil()).bind(project_key).bind(commit).bind(toolchain_manifest_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(limit+1).fetch_all(&self.pool).await?;
+        let rows:Vec<DiscoveryRow>=sqlx::query_as("select p.build_key,p.build_profile_sha256,a.manifest_sha256,a.transport_sha256,a.verification_id,a.run_id,v.attestation->'run'->>'finished_at' as finished_at,a.attestation_sha256,a.coverage_sha256,a.log_entry_seq,a.log_entry_sha256,a.signed_head_seq,a.signed_head_sha256,a.signing_key_sha256 from registry_package_versions p join registry_package_current_admissions a using(scope_id,manifest_sha256) join verifications v on v.id=a.verification_id join registry_artifact_selections s on s.scope_id=p.scope_id and s.sha256=p.manifest_sha256 and s.bytes=p.manifest_bytes where p.scope_id=$1 and p.project_key=$2 and p.commit=$3 and p.toolchain_manifest_sha256=$4 and a.source_policy_sha256=$5 and a.source_review_sha256=any($6) and s.store_id=$7 order by a.manifest_sha256,a.transport_sha256,a.verification_id limit $8").bind(Uuid::nil()).bind(project_key).bind(commit).bind(toolchain_manifest_sha256).bind(self.policy.semantics_sha256()).bind(self.policy.reviewed_evidence_sha256()).bind(self.store.digest()).bind(limit+1).fetch_all(&self.pool).await?;
         discovery(rows, limit)
     }
 

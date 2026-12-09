@@ -613,3 +613,16 @@ package responses of at most 16 MiB each. Each provider read has a 30-second dea
 checked immutable package-name and revision metadata are cached, with a 256-entry bound;
 cached metadata grants no permission to fetch bytes. Stock Lake uses the package name as scope
 and the exact manifest and transport endpoint prefixes.
+
+Exact source discovery supports a build-profile SHA-256 filter. The worker supplies its qualified
+profile; external REST and MCP clients can supply the same digest. The filter applies before the
+result bound, and every returned admission names its profile. An older verified build under a
+different image therefore cannot make a current exact profile lookup ambiguous. Two admissions
+for the same requested profile remain ambiguous. No profile compatibility or preference is inferred.
+
+The additive source-profile index keeps the exact branch indexed even with a generic prepared
+plan. The local PostgreSQL 18 experiment `scripts/bench/registry-profile-lookup.sql` puts 100,000
+synthetic profiles under one source commit. A naive optional-profile predicate removed 99,999
+rows and touched 103,099 local buffers; the split exact branch used five index buffers, with
+no other profile scanned (2,169.5 ms versus 0.438 ms on that run). This deliberately concentrated
+fixture tests source filtering only, not the complete production admission join or HTTP latency.
