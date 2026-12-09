@@ -428,20 +428,31 @@ async fn run_created(
     let out = match spec {
         Spec::Pair(p) => {
             if let Some(admitted) = &admitted_trial {
-                pipeline::run_pair_verified_dependencies(&ctx, p, &admitted.policy()).await
+                Box::pin(pipeline::run_pair_verified_dependencies(
+                    &ctx,
+                    p,
+                    &admitted.policy(),
+                ))
+                .await
             } else if base_capture.is_some() {
-                pipeline::run_pair_capture_dependency_base(&ctx, p).await
+                Box::pin(pipeline::run_pair_capture_dependency_base(&ctx, p)).await
             } else {
-                pipeline::run_pair(&ctx, p).await
+                Box::pin(pipeline::run_pair(&ctx, p)).await
             }
         }
         Spec::Project(p) => match registry_source {
             Some((runtime, _)) => {
-                pipeline::run_registry_project(&ctx, p, runtime.profile(), runtime).await
+                Box::pin(pipeline::run_registry_project(
+                    &ctx,
+                    p,
+                    runtime.profile(),
+                    runtime,
+                ))
+                .await
             }
-            None => pipeline::run_project(&ctx, p).await,
+            None => Box::pin(pipeline::run_project(&ctx, p)).await,
         },
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+        Spec::Source(s) => Box::pin(pipeline::run_source(&ctx, s)).await,
     };
     hb.abort();
     app.executor.finish(&work).await;

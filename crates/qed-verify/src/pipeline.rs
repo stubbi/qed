@@ -2446,7 +2446,7 @@ fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, false, None).await
+    Box::pin(run_pair_inner(ctx, spec, false, None)).await
 }
 
 /// The worker's exact private base-capture selection. Never selected by a submitted spec.
@@ -2454,7 +2454,7 @@ pub async fn run_pair_capture_dependency_base(
     ctx: &Context<'_>,
     spec: &PairSpec,
 ) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, true, None).await
+    Box::pin(run_pair_inner(ctx, spec, true, None)).await
 }
 
 /// Run a selected, already authorized immutable-dependency trial. All existing proof checks
@@ -2465,7 +2465,7 @@ pub async fn run_pair_verified_dependencies(
     trial: &DependencyTrial<'_>,
 ) -> anyhow::Result<RunOutput> {
     trial.check_context(ctx, spec)?;
-    run_pair_inner(ctx, spec, false, Some(trial)).await
+    Box::pin(run_pair_inner(ctx, spec, false, Some(trial))).await
 }
 
 async fn run_pair_inner(
@@ -3363,12 +3363,17 @@ enum ProjectInput<'a> {
 
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Repository(spec), None).await
+    Box::pin(run_project_input(ctx, ProjectInput::Repository(spec), None)).await
 }
 
 /// Verify a standalone file from an immutable QED revision.
 pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Standalone(&spec.revision), None).await
+    Box::pin(run_project_input(
+        ctx,
+        ProjectInput::Standalone(&spec.revision),
+        None,
+    ))
+    .await
 }
 
 /// Verify an exact registry producer through the same export, reference, axiom
@@ -3404,7 +3409,7 @@ pub async fn run_registry_project(
         pair_readers_prestage_canary: false,
         ..ctx.clone()
     };
-    run_project_input(
+    Box::pin(run_project_input(
         &strict_ctx,
         ProjectInput::Repository(spec),
         Some(registry_project::RegistryProducerRequest {
@@ -3412,7 +3417,7 @@ pub async fn run_registry_project(
             active: &active,
             resolver,
         }),
-    )
+    ))
     .await
 }
 
