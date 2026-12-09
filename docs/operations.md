@@ -114,7 +114,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_EXECUTOR` | `kube` inside a cluster, else `local` | `local` (bubblewrap) or `kube` |
 | `QED_SANDBOX` | `bwrap` | Local sandbox; `none` only for tests on machines without bubblewrap |
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
-| `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
+| `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
+| `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, and deletes their runs' Jobs and volumes, which takes at most 20 seconds more. Keep this 20 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
@@ -229,6 +230,8 @@ an evidence table revokes the worker's writes.
 | `qed_modules_recorded_total` | counter | `visibility` |
 | `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
+| `qed_elastic_borrowed_claims_total` | counter | Small verification leases that borrowed a slot on this worker |
+| `qed_elastic_borrowed_slots` | gauge | Global running S jobs above their reservation at the last queue snapshot. -1 while disabled or not yet measured; do not sum across worker replicas |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
 | `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
 | `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |

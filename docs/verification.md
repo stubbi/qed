@@ -1106,12 +1106,62 @@ trusted code path, its sandbox is not ours to audit, and its Lean side does not 
 
 Jobs carry a cost class: S (core-only files), M (one pair against a library), L (a project), XL (a
 whole library at a tag). Workers take classes by configuration (`QED_CLASSES=S=2,M=1,L=1,XL=0`),
-with one semaphore per class. XL candidates are parked with a reason until a worker is configured
-for them. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
+with one loop per positive class. A class with zero slots or omitted from the configuration
+is parked. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
 again and the run it left behind is marked abandoned in the same statement. Verify jobs are leased
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
+
+### Elastic small jobs
+
+The optional `QED_ELASTIC_SMALL_CLASSES=on` uses the same class counts as reservations and
+one task pool whose size is their sum (at most 4096 configured slots). It changes no quota, pod, resource limit, or verdict
+path. A ready job within its positive class reservation comes before any borrowed slot.
+All running jobs of that class count against the reservation, including non-verify work.
+Inside each class the order is priority, ready time, then stable job ID. Across classes the
+oldest ready class candidate goes first. This keeps newer work in another class from
+continually replacing older ready class candidates when the cluster has less room than the
+sum of reservations. Priority still governs work within a class.
+
+If no reservable job can be leased, a ready S verification may borrow an idle slot. No
+other class or job kind can borrow. Larger jobs reclaim the next available slots
+non-preemptively: a newly queued M or L job can wait for an already borrowed S
+verification to finish, but another S job cannot borrow ahead of it. The worker never
+cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
+slot. All running verify jobs across workers, including unreleased expired leases, count
+against the smaller of configured total slots and the current room budget. When room
+is unread, there are no new verify leases; when room is unknown or unbounded, the
+configured total still caps them. A room of zero permits only reservable non-verify work.
+
+The existing advisory lock serializes the global running counts and each queue lease.
+Both claim paths take it; their lease starts at the claim statement, after lock wait.
+The elastic indexed claim selects at most one candidate per eligible class and kind before
+ordering the small candidate set. It uses the ordinary heartbeat, retry, room wait,
+shutdown and lease release paths.
+
+Keep the setting off outside approved qualification. Before permanent activation,
+measure 1/2/4-client load and reserved-class reclaim under the existing cluster capacity.
+Enable only when every claim-taking
+worker uses the same exact `QED_CLASSES` and elastic mode, and all old or fixed-mode
+claimers are stopped. The existing one-replica Recreate worker deployment supports
+this transition. Do not mix policies during rollout or rollback, run an independent
+drain with a different policy, or change quota or pool size to qualify the feature.
+Restore the unset setting through the same drained replacement if qualification fails.
+The advisory lock alone cannot make unlike worker configurations share one global budget.
+
+Local Postgres 18 tests with the eight-slot 1/6/1/0 configuration and 1, 2 and 4 simulated
+clients lease eight distinct S jobs under twelve competing claimers, seven borrowed.
+The actual worker loop with a room of four leases four S jobs and releases all four
+on shutdown without charging attempts. A worker process using the worker database role
+drains enabled work and leaves an omitted class queued. The fixed-class production observation saw one
+running S verification despite available configured slots. A local query test on 100,000
+same-ready-time queued jobs plus 100,000 ended jobs read 14 candidate blocks for a verify
+claim and 26 for a non-verify claim, with 6 for the running count. A second local plan
+measurement used the same query and fixture with the new combined index removed inside
+a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verify and
+26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
+they are not a production throughput result.
 
 ## Attacks
 
