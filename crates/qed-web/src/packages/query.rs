@@ -28,6 +28,9 @@ pub struct ResolvePackage {
     /// Exact toolchain manifest SHA-256, including the platform.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub toolchain_manifest_sha256: String,
+    /// Optional exact build profile SHA-256. Other profiles do not count toward the result limit.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub build_profile_sha256: Option<String>,
     /// Admissions to return, from 1 to 64. Defaults to 16.
     #[schemars(range(min = 1, max = 64))]
     pub limit: Option<i64>,
@@ -46,9 +49,13 @@ impl ResolvePackage {
                     .is_ok_and(|path| path == self.subdirectory))
             || !hex_len(&self.commit, 40)
             || !is_sha256(&self.toolchain_manifest_sha256)
+            || self
+                .build_profile_sha256
+                .as_deref()
+                .is_some_and(|p| !is_sha256(p))
         {
             return Err(invalid(
-                "Repository, commit, project directory, toolchain manifest or limit is not an exact supported identity.",
+                "Repository, commit, project directory, toolchain manifest, build profile or limit is not an exact supported identity.",
             ));
         }
         Ok(limit)
@@ -64,6 +71,7 @@ pub struct ResolvePackageResponse {
 #[derive(Serialize, JsonSchema)]
 pub struct AdmissionResponse {
     pub build_key: String,
+    pub build_profile_sha256: String,
     pub manifest_sha256: String,
     pub transport_sha256: String,
     pub verification_id: Uuid,
@@ -108,6 +116,7 @@ impl AdmissionResponse {
             revision_endpoint: format!("{base}/lake/revisions"),
             artifact_endpoint: format!("{base}/lake/artifacts"),
             build_key: admission.build_key,
+            build_profile_sha256: admission.build_profile_sha256,
             manifest_sha256: admission.manifest_sha256,
             transport_sha256: admission.transport_sha256,
             verification_id: admission.verification_id,

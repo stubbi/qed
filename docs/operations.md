@@ -275,6 +275,43 @@ which means records that runs could not use or a registry they could not read.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
+### Public package byte reads
+
+The web process may retain checked immutable public allocation bytes. It uses
+one exact key: scope, store, allocation generation, provider version, SHA-256
+and byte length. It never caches admission or authorization. Each request
+checks the current signed public admission and exact selected allocation before
+and after reading, including a cache hit or a wait for another read. It
+rechecks length and SHA-256 on each hit. Public responses remain `Cache-Control:
+no-store`.
+
+The per-process cache retains at most 8 MiB of payload and 128 entries. An
+object above 1 MiB bypasses the cache. Entries expire 60 seconds after insertion
+using a monotonic clock, with no renewal on reads. A cacheable miss may share
+one provider read with other requests for the same exact version. At most eight
+keys may have live read locks. Wait and provider read together have the existing
+30-second limit. Cancellation releases the lock without a detached read.
+The eight existing download slots remain held through response body lifetime;
+bytes evicted while a response holds them count against those slots. The
+additional resident cache budget is separate from the existing 8 × 16 MiB
+request payload bound. Metadata and provider streaming overhead are separate.
+
+The current QED public admission is the authority for delivery. Withdrawing a
+storage ACL alone does not revoke an already checked resident value while QED's
+signed admission is still current. Withdraw the QED source entitlement or
+selection first if the public response must stop immediately. Old cache entries
+cannot grant delivery, and no expired entry is used. The web process does not
+fall back to a writer credential for registry bytes.
+
+Metrics have no package, digest or owner labels. `qed_registry_byte_reads_total`
+labels `treatment` as `hit`, `load` or `bypass`; a load or bypass counts a
+provider read attempt, and a hit counts checked resident bytes. All treatments
+precede the request's final entitlement check and cannot be interpreted as
+successful deliveries. The gauges `qed_registry_byte_cache_entries`,
+`qed_registry_byte_cache_resident_bytes` and
+`qed_registry_byte_cache_flight_keys` show current cache pressure.
+
+
 ## Runbook
 
 - **The log does not verify.** `qed-worker verify-log` names the first broken entry or the stored

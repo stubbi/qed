@@ -562,7 +562,14 @@ impl RegistryRuntime {
         let tc = profile.toolchain.digest()?;
         let discovery = self
             .reader
-            .discover_source(&pin.repository, &pin.commit, &pin.subdirectory, &tc, 2)
+            .discover_source_with_profile(
+                &pin.repository,
+                &pin.commit,
+                &pin.subdirectory,
+                &tc,
+                Some(&profile.build.digest()?),
+                2,
+            )
             .await?;
         ensure!(
             !discovery.is_ambiguous(),
