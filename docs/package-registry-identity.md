@@ -121,3 +121,23 @@ scoped build keys, exact artifact versions and admission evidence separately. Th
 worker and web must use one shared authorized lookup, never a direct public lookup by
 unentitled digest. Until that path is reviewed and qualified, the descriptors remain
 unused by verification and listing.
+
+## Strict source pins
+
+`LakeSourcePins` accepts the observed 1.1.0, 1.2.0 and 1.3.0 lockfile formats
+in the initial public pure-Lean Git profile. It preserves the raw SHA-256
+and length, package metadata and ordered exact HTTPS Git commit pins,
+including subdirectories and the inherited flag. The recorded author ref
+is metadata. An unknown layout, unsupported source or config kind, missing
+pin, repeated name, malformed file or exhausted limit is an error, never
+an empty dependency list. The initial reader is bounded to 1 MiB and 256
+pins.
+
+A lockfile is a flattened assertion of one workspace's selection. Direct
+pins do not establish the complete DAG or guarantee that the separately
+fetched child packages match their own configuration. The isolated source
+resolver must inspect and verify those facts before constructing
+`BuildInputs`. This parser neither authorizes a repository fetch nor chooses
+a package, checks code or establishes redistribution rights. The previous
+legacy project mounting logic remains unchanged until this strict resolver
+path is qualified.
