@@ -54,6 +54,7 @@ fn package_build_uses_only_generated_writable_paths_and_disables_remote_fetch() 
     assert!(cmd.ro.contains(&work.join("control")));
     assert!(cmd.ro.contains(&toolchain));
     assert!(cmd.argv.iter().any(|arg| arg == "--no-cache"));
+    assert!(cmd.argv.iter().any(|arg| arg == "--file=lakefile.toml"));
     assert!(cmd.argv.iter().any(|arg| arg == "-o"));
     assert_eq!(plan.mapping_path(), work.join("lake-cache/mappings.jsonl"));
     let env: std::collections::BTreeMap<_, _> = cmd.env.iter().cloned().collect();

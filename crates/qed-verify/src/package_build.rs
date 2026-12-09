@@ -31,7 +31,7 @@ pub struct PackageBuildPlan {
     mapping_path: PathBuf,
 }
 
-fn directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn directory(path: &Path) -> anyhow::Result<()> {
     ensure!(
         path.is_absolute() && path.symlink_metadata()?.is_dir() && path.canonicalize()? == path,
         "prepared package path is not an exact canonical directory: {}",
@@ -40,7 +40,7 @@ fn directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn empty_directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn empty_directory(path: &Path) -> anyhow::Result<()> {
     directory(path)?;
     ensure!(
         fs::read_dir(path)?.next().is_none(),
@@ -50,7 +50,7 @@ fn empty_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn file_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn file_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     let metadata = path.symlink_metadata()?;
     ensure!(
         metadata.is_file()
@@ -189,7 +189,11 @@ impl PackageBuildPlan {
             absent(&mapping_path)?,
             "package mapping output already exists"
         );
-        let mut argv = vec![lake.display().to_string(), "--no-cache".into()];
+        let mut argv = vec![
+            lake.display().to_string(),
+            "--file=lakefile.toml".into(),
+            "--no-cache".into(),
+        ];
         if expected.is_empty() {
             ensure!(
                 overrides_sha256.is_none() && absent(&override_path)?,

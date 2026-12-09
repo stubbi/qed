@@ -16,6 +16,7 @@ pub mod local;
 pub mod package_build;
 pub mod pipeline;
 pub mod pretty;
+pub mod registry_build;
 pub mod reuse;
 pub mod source_inventory;
 pub mod spec;
