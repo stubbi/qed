@@ -6,6 +6,7 @@
 //! part of the build digest and not authorization. Private publication and lookup need their own
 //! storage policy. Existing module-key/v1 records keep their meaning.
 
+pub mod artifacts;
 mod build;
 mod build_profile;
 mod check;

@@ -40,6 +40,15 @@ const SIGNER_READS: [&str; 5] = [
     "signing_keys",
 ];
 const SIGNER_APPENDS: [&str; 3] = ["log_heads", "log_head_anchors", "signing_keys"];
+/// Held artifact metadata is not exposed to the site until entitlement is qualified.
+const ARTIFACT_LEDGER: [&str; 6] = [
+    "registry_artifact_scopes",
+    "registry_artifact_writers",
+    "registry_artifact_allocations",
+    "registry_artifact_receipts",
+    "registry_artifact_byte_checks",
+    "registry_artifact_selections",
+];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
 const WEB_WRITES: [(&str, &[&str]); 31] = [
@@ -300,7 +309,9 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let evidence = EVIDENCE.contains(&table.as_str());
         let migrations = table == "_sqlx_migrations";
         let writable = kind == "r" || kind == "p";
-        let ordinary = writable && !evidence && !migrations;
+        let artifact = ARTIFACT_LEDGER.contains(&table.as_str());
+        let artifact_writer = table == "registry_artifact_writers";
+        let ordinary = writable && !evidence && !migrations && !artifact;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -320,9 +331,13 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, "select") => SIGNER_READS.contains(&table.as_str()),
                     (SIGNER, "insert") => SIGNER_APPENDS.contains(&table.as_str()),
                     (SIGNER, _) => false,
+                    (WEB, "select") => !artifact,
                     (_, "select") => true,
-                    (WORKER, "insert") => ordinary || WORKER_APPENDS.contains(&table.as_str()),
-                    (WORKER, "update" | "delete") => ordinary,
+                    (WORKER, "insert") => {
+                        ordinary || artifact || WORKER_APPENDS.contains(&table.as_str())
+                    }
+                    (WORKER, "update") => ordinary || artifact_writer,
+                    (WORKER, "delete") => ordinary,
                     (WEB, "insert" | "update" | "delete") => web_writes(table, privilege),
                     // Only the summary views it refreshes: MAINTAIN on a table allows LOCK TABLE.
                     (WEB, "maintain") => crate::read::stats::VIEWS

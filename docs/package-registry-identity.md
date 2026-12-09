@@ -184,11 +184,12 @@ freeze the producer copy, and run the synchronous helper off the asynchronous jo
 
 The next data adapter must use the same scoped build key and immutable manifest digest
 on both the worker and external reads. Existing log and module blob methods do not
-establish exact object version publication. Introduce a held artifact port with exact
-staged and final object versions, checked length and SHA-256, conditional create without
-overwrite, exact-version read, and refusal of a missing or different version. Test
-ordinary publication, repeat, interruption, competing writes and reconciliation before
-qualifying the production provider. A verified byte read is not a proof verdict.
+establish exact object version publication. The held [artifact allocation protocol](package-artifact-port.md)
+selects an independently verified immutable version through a scope-bound Postgres
+transaction. It avoids conditional writes at a shared digest key, which the current
+provider does not support on versioned buckets. The real provider's exact-version,
+permission, retention and restore semantics remain qualification gates. A verified byte
+read is not a proof verdict.
 
 The database migration and lookup should be additive. Record immutable package manifests,
 scoped build keys, exact artifact versions and admission evidence separately. The
