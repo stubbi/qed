@@ -1,0 +1,68 @@
+name: Pair step profile
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/step-profile/**
+      - .github/workflows/step-profile.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    if: github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Measure the signed images with 2 CPU and 10 GiB
+        id: profile
+        timeout-minutes: 100
+        run: bash scripts/bench/step-profile/hosted-ci.sh
+
+      - name: Summarize profile evidence
+        if: ${{ always() }}
+        env:
+          PROFILE_OUTCOME: ${{ steps.profile.outcome }}
+        run: |
+          report="$RUNNER_TEMP/step-profile"
+          mkdir -p "$report"
+          {
+            printf '## Pair step profile\n\n'
+            printf 'Two repetitions per runtime, alternating control order; 2 CPU, 10 GiB, swap disabled. Matched import-only and no-description controls are separate processes, not exact phase durations. This is a Docker measurement, not a production pod qualification.\n\n'
+            if [[ -s "$report/results/steps.jsonl" ]]; then
+              printf '| Runtime | Step | Process wall (s) | Cgroup peak (bytes) | Exact peak | Export (bytes) | Exit | Successful |\n'
+              printf '| --- | --- | ---: | ---: | --- | ---: | ---: | --- |\n'
+              jq -Rr 'fromjson? | "| \(.runtime) | \(.step) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete) | \(.export.bytes // "n/a") | \(.exit // "n/a") | \(.successful) |"' "$report/results/steps.jsonl"
+              printf '\nImport/control comparisons. A matching export check is only recorded on the second of each successful full/no-description pair.\n\n'
+              printf '| Runtime | Control order | Step | Process wall (s) | Export SHA match |\n'
+              printf '| --- | --- | --- | ---: | --- |\n'
+              jq -Rr 'fromjson? | select(.control_order) | "| \(.runtime) | \(.control_order) | \(.step) | \(.process.wall_s // "n/a") | \(.export_matches | if . == null then "n/a" else tostring end) |"' "$report/results/steps.jsonl"
+              printf '\nHost gzip level 1; separate from step times.\n\n'
+              printf '| Runtime | Export step | Compressed (bytes) | Compress (s) | Decompress + SHA-256 (s) | Roundtrip verified |\n'
+              printf '| --- | --- | ---: | ---: | ---: | --- |\n'
+              jq -Rr 'fromjson? | select(.compression) | "| \(.runtime) | \(.step) | \(.compression.compressed_bytes // "n/a") | \(.compression.compression_wall_s // "n/a") | \(.compression.decompression_wall_s // "n/a") | \(.compression.roundtrip_verified) |"' "$report/results/steps.jsonl"
+            else
+              printf 'No completed step record. See the job log and the partial evidence.\n'
+            fi
+            printf '\nProfile outcome: %s. Raw evidence: step-profile artifact.\n' "$PROFILE_OUTCOME"
+          } | tee "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: step-profile
+          path: ${{ runner.temp }}/step-profile
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3
