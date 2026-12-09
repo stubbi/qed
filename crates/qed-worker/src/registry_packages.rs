@@ -7,14 +7,23 @@ use crate::config::{Blobs, Config, Environments};
 use anyhow::{Context as _, ensure};
 use futures::{StreamExt, TryStreamExt};
 use qed_core::{
-    db::{package_artifacts::PgAllocationRecords, registry::CandidateInput},
+    db::{
+        dependency_evidence::{PublicProjectEvidenceRequest, public_project_log_evidence},
+        package_admission::{
+            AdmissionInput, CurrentSourcePolicy, PendingCapture, PendingCaptureInput,
+            PendingCaptureKey, PendingCaptureState, PendingObject, PendingPackageIndex,
+            PublicPackageIndex, PublicSourceEntitlement, RedistributionLicense,
+        },
+        package_artifacts::PgAllocationRecords,
+        registry::CandidateInput,
+    },
     package::{
-        RegistryBuildProfile, RegistryPolicy, RegistrySourceRule, Scope, SourceTreeEntry,
-        ToolchainManifest,
+        LakeMapping, LakeTransport, PackageVersion, RegistryBuildProfile, RegistryPolicy,
+        RegistrySourceRule, Scope, SourceTree, SourceTreeEntry, ToolchainManifest,
         artifacts::{
             ArtifactDigest, ArtifactStream,
             allocated::{
-                AllocationPort, Allocations, WriterFence,
+                AllocationPort, Allocations, WriterFence, read_verified_bytes,
                 s3::{
                     MAX_SINGLE_PUT_BYTES, S3AllocationConfig, S3AllocationCredentials,
                     S3AllocationPort,
@@ -31,7 +40,7 @@ use qed_verify::{
     telemetry::StrictDependencyReadback,
 };
 use sqlx::PgPool;
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use uuid::Uuid;
 
 const LEAN_RELEASE: &str = "leanprover/lean4:v4.33.1";
@@ -122,6 +131,22 @@ impl RegistryStorage {
         allocations.verify_and_select(&receipt).await?;
         Ok(())
     }
+    async fn read_pending(
+        &self,
+        capture: &PendingCapture,
+        object: &PendingObject,
+    ) -> anyhow::Result<Vec<u8>> {
+        let version = capture
+            .artifact(object)
+            .context("exact pending package selection missing")?;
+        Ok(read_verified_bytes(
+            &self.port,
+            version,
+            MAX_SINGLE_PUT_BYTES,
+            Duration::from_secs(30),
+        )
+        .await?)
+    }
     pub async fn qualify(&self) -> anyhow::Result<()> {
         // No registry admission or verdict: a single non-sensitive allocation
         // establishes actual versioned write/receipt/readback/selection behavior.
@@ -194,6 +219,8 @@ pub struct RegistryRuntime {
     pub storage: RegistryStorage,
     toolchain: ToolchainManifest,
     build: RegistryBuildProfile,
+    pending: PendingPackageIndex,
+    public: PublicPackageIndex,
 }
 
 impl RegistryRuntime {
@@ -233,16 +260,26 @@ impl RegistryRuntime {
             "registry installed toolchain identity differs from the pinned release"
         );
         let build = RegistryBuildProfile::new(LEAN_RELEASE, image_sha)?;
-        let storage = RegistryStorage::new(config, pool)?;
+        let storage = RegistryStorage::new(config, pool.clone())?;
         ensure!(
             storage.store_id() == policy.store_sha256,
             "registry artifact provider differs from the qualified store pin"
         );
+        let source_policy =
+            CurrentSourcePolicy::new(policy.policy_sha256.clone(), policy.review_digests.clone())?;
+        let pending = PendingPackageIndex::new(
+            pool.clone(),
+            storage.port.store_id().clone(),
+            source_policy.clone(),
+        )?;
+        let public = PublicPackageIndex::new(pool, storage.port.store_id().clone(), source_policy)?;
         Ok(Self {
             policy,
             storage,
             toolchain: manifest,
             build,
+            pending,
+            public,
         })
     }
     pub fn profile(&self) -> RegistryProducerProfile<'_> {
@@ -312,7 +349,127 @@ impl RegistryRuntime {
             "registry source is no longer an eligible public verification"
         );
         self.storage.store_capture(run_id, capture, work).await?;
-        tracing::info!(verification=%verification_id, manifest=%capture.assembled.manifest_sha256, "immutable registry package bytes selected; awaiting signed admission");
+        let license = match rule.licence.as_str() {
+            "MIT" => RedistributionLicense::Mit,
+            "Apache-2.0" => RedistributionLicense::Apache20,
+            "BSD-2-Clause" => RedistributionLicense::Bsd2Clause,
+            "BSD-3-Clause" => RedistributionLicense::Bsd3Clause,
+            _ => anyhow::bail!("unsupported registry source licence"),
+        };
+        let raw_mapping = capture.read_mapping(work)?;
+        let coverage = capture.read_coverage(work)?;
+        self.pending
+            .record(PendingCaptureInput {
+                verification_id,
+                attestation: att,
+                version: &capture.assembled.manifest,
+                source_tree: &capture.source_tree,
+                toolchain_manifest: &capture.toolchain_manifest,
+                build_profile: &capture.build_profile,
+                transport: &capture.assembled.capture.transport,
+                raw_mapping: &raw_mapping,
+                coverage: &coverage,
+                module_views: &capture.assembled.normalized_views,
+                entitlement: PublicSourceEntitlement {
+                    repository: &rule.repository,
+                    commit: &rule.commit,
+                    subdirectory: &rule.subdirectory,
+                    source_tree_sha256: &capture.assembled.manifest.build.source_tree_sha256,
+                    license,
+                    policy_sha256: &self.policy.policy_sha256,
+                    review_evidence_sha256: &rule.review_sha256()?,
+                },
+            })
+            .await?;
+        tracing::info!(verification=%verification_id, manifest=%capture.assembled.manifest_sha256, "immutable registry package capture pending signed admission");
+        Ok(())
+    }
+    async fn publish_one(&self, pool: &PgPool, key: &PendingCaptureKey) -> anyhow::Result<()> {
+        let Some(capture) = self.pending.fetch(key).await? else {
+            return Ok(());
+        };
+        if capture.state != PendingCaptureState::ReadyForSignedCheck {
+            return Ok(());
+        }
+        let evidence = public_project_log_evidence(
+            pool,
+            &PublicProjectEvidenceRequest {
+                verification_id: key.verification_id,
+                attestation_sha256: &key.attestation_sha256,
+            },
+            &self.policy.log_key,
+        )
+        .await?
+        .context("exact signed public package evidence unavailable")?;
+        let version = PackageVersion::from_canonical(
+            &self
+                .storage
+                .read_pending(&capture, &PendingObject::Manifest)
+                .await?,
+        )?;
+        let raw_mapping = self
+            .storage
+            .read_pending(&capture, &PendingObject::Mapping)
+            .await?;
+        let mapping = LakeMapping::parse(&raw_mapping)?;
+        let transport = LakeTransport::from_canonical(
+            &self
+                .storage
+                .read_pending(&capture, &PendingObject::Transport)
+                .await?,
+            capture.manifest_sha256(),
+            &mapping,
+        )?;
+        let source_tree = SourceTree::from_canonical(
+            &self
+                .storage
+                .read_pending(&capture, &PendingObject::SourceTree)
+                .await?,
+        )?;
+        let toolchain_manifest = ToolchainManifest::from_canonical(
+            &self
+                .storage
+                .read_pending(&capture, &PendingObject::ToolchainManifest)
+                .await?,
+        )?;
+        let build_profile = RegistryBuildProfile::from_canonical(
+            &self
+                .storage
+                .read_pending(&capture, &PendingObject::BuildProfile)
+                .await?,
+        )?;
+        let coverage = self
+            .storage
+            .read_pending(&capture, &PendingObject::Coverage)
+            .await?;
+        let mut module_views = BTreeMap::new();
+        for module in &version.modules {
+            let name = &module.identity.module;
+            module_views.insert(
+                name.clone(),
+                self.storage
+                    .read_pending(&capture, &PendingObject::ModuleView(name.clone()))
+                    .await?,
+            );
+        }
+        let admission = self
+            .public
+            .admit(AdmissionInput {
+                evidence: &evidence,
+                version: &version,
+                source_tree: &source_tree,
+                toolchain_manifest: &toolchain_manifest,
+                build_profile: &build_profile,
+                transport: &transport,
+                raw_mapping: &raw_mapping,
+                coverage: &coverage,
+                module_views: &module_views,
+                entitlement: capture
+                    .entitlement()
+                    .context("pending source entitlement no longer current")?,
+            })
+            .await?;
+        tracing::info!(verification=%admission.verification_id, manifest=%admission.manifest_sha256, transport=%admission.transport_sha256, head=admission.signed_head_seq, "signed public registry package admitted");
         Ok(())
     }
     pub async fn select(
@@ -336,5 +493,51 @@ impl RegistryRuntime {
         let public:bool=sqlx::query_scalar("select exists(select 1 from candidates c join projects p on p.id=c.project_id where c.id=$1 and c.input_generation=$2 and c.kind='build' and c.visibility='public' and c.owner_id is null and p.visibility='public' and p.owner_id is null and c.source_id not in ('native','verification-requests') and p.licence=$3 and not exists(select 1 from verification_batch_items i where i.candidate_id=c.id))")
             .bind(input.id).bind(input.generation).bind(&rule.licence).fetch_one(pool).await?;
         Ok(public.then_some(rule))
+    }
+}
+
+// Publication must not delay job lease renewal, log signing, or other housekeeping.
+pub async fn publication_loop(
+    app: std::sync::Arc<crate::app::App>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some(runtime) = &app.registry_packages else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor: Option<PendingCaptureKey> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = interval.tick() => {}
+        }
+        if *stop.borrow() {
+            break;
+        }
+        match runtime.pending.ready_after(4, cursor.as_ref()).await {
+            Ok(keys) if keys.is_empty() => cursor = None,
+            Ok(keys) => {
+                for key in keys {
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        result = tokio::time::timeout(Duration::from_secs(180), runtime.publish_one(&app.pool, &key)) => result,
+                    };
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(verification=%key.verification_id, %error, "registry package publication held")
+                        }
+                        Err(_) => {
+                            tracing::warn!(verification=%key.verification_id, "registry package publication timed out")
+                        }
+                    }
+                    cursor = Some(key);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "registry pending publication query failed"),
+        }
     }
 }
