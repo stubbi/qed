@@ -1,31 +1,50 @@
 //! Opt-in native qualification for a known benign two-module package. Run with a pinned
-//! Lean 4.33.1 toolchain and its separately built `qed-view-report` binary. This runs only
-//! fixture code locally, without testing the production sandbox or admission.
+//! Lean 4.33.1 toolchain, its independently captured toolchain manifest and separately built
+//! `qed-view-report` binary. This runs only fixture code locally under macOS sandbox-exec,
+//! without testing the production sandbox or admission.
+#![cfg(target_os = "macos")]
 use std::{
+    collections::BTreeMap,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use qed_core::package::{
-    ArtifactRole, BuildInputs, ImportPart, Layout, PACKAGE_BUILD_SCHEMA, PartKind, Platform,
-    SourceTreeEntry, ToolchainModuleParts,
+    ArtifactRole, BuildInputs, ClosureRequest, DependencyEdge, Layout, PACKAGE_BUILD_SCHEMA,
+    RegistryBuildProfile, Scope, SelectedPackage, SourceTreeEntry, ToolchainManifest,
+    ToolchainSelection, resolve_closure,
 };
 use qed_verify::{
-    import_observation::{self as obs, Mode, Root, RootRole},
+    import_observation::{FrozenImportHashes, Mode, Observer, Root, RootRole},
     lake_capture::measure,
     local::{Command, Outcome},
     package_build::PackageBuildPlan,
     package_producer::{StockHashPlan, assemble},
     package_view::{OrdinaryPackageViewBindings, project_ordinary_module},
+    registry_build::{RegistryBuildPlan, RegistryBuildSpec},
+    registry_delivery::{FrozenArtifactDirectory, SelectedDelivery, stage},
     source_inventory::capture_source_tree,
 };
 
 async fn run(command: &Command) -> Vec<u8> {
+    assert!(!command.network);
+    let mut profile =
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n".to_string();
+    for dir in command.rw.iter().chain(&command.scratch) {
+        assert_eq!(dir.canonicalize().unwrap(), *dir);
+        profile.push_str(&format!(
+            "(allow file-write* (subpath {}))\n",
+            serde_json::to_string(dir.to_str().unwrap()).unwrap()
+        ));
+    }
+    let start = Instant::now();
     let output = tokio::time::timeout(
         command.timeout,
-        tokio::process::Command::new(&command.argv[0])
-            .args(&command.argv[1..])
+        tokio::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile])
+            .args(&command.argv)
             .env_clear()
             .envs(command.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&command.cwd)
@@ -35,6 +54,11 @@ async fn run(command: &Command) -> Vec<u8> {
     .await
     .unwrap()
     .unwrap();
+    println!(
+        "native {:?} {:.3}s",
+        command.stage,
+        start.elapsed().as_secs_f64()
+    );
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -56,14 +80,22 @@ fn sha(path: &Path) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires QED_TEST_LEAN_4331 and QED_TEST_VIEW_REPORT native binaries"]
-async fn ordinary_base_build_project_measure_and_assemble() {
+#[ignore = "requires QED_TEST_LEAN_4331, QED_TEST_VIEW_REPORT and QED_TEST_TOOLCHAIN_MANIFEST"]
+async fn ordinary_base_build_assemble_deliver_and_build_mid() {
     let toolchain = PathBuf::from(std::env::var_os("QED_TEST_LEAN_4331").unwrap())
         .canonicalize()
         .unwrap();
     let observer = PathBuf::from(std::env::var_os("QED_TEST_VIEW_REPORT").unwrap())
         .canonicalize()
         .unwrap();
+    let tc_manifest = ToolchainManifest::from_canonical(
+        &fs::read(std::env::var_os("QED_TEST_TOOLCHAIN_MANIFEST").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let tc_sha = tc_manifest.digest().unwrap();
+    let build_profile = RegistryBuildProfile::new(tc_manifest.release(), &"a".repeat(64)).unwrap();
+    // The image digest here is an explicit fixture identity. The native binary and
+    // distribution were measured separately; no production image receipt is claimed.
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let work = root.join("work");
@@ -99,8 +131,8 @@ async fn ordinary_base_build_project_measure_and_assemble() {
     let plan =
         PackageBuildPlan::prepare(&work, &toolchain, &[], None, Duration::from_secs(120)).unwrap();
     run(plan.command()).await;
-    // This native test does not mount a production RO filesystem. Independently confirm the
-    // source inputs did not change, while production must enforce immutability during the build.
+    // Native sandbox-exec denies writes outside the explicit writable and scratch roots.
+    // Independently confirm the source inputs did not change.
     for entry in &source.entries {
         if let SourceTreeEntry::File { path, sha256, .. } = entry {
             assert_eq!(&sha(&project.join(path)), sha256);
@@ -140,6 +172,7 @@ async fn ordinary_base_build_project_measure_and_assemble() {
             role: RootRole::Solution,
         },
     ];
+    let mut cache = FrozenImportHashes::new(&toolchain, &tc_manifest, &tc_sha, &roots).unwrap();
     let mut bound = Vec::new();
     for name in &names {
         let cmd = Command {
@@ -166,36 +199,12 @@ async fn ordinary_base_build_project_measure_and_assemble() {
             ..Command::default()
         };
         let report = serde_json::from_slice(&run(&cmd).await).unwrap();
-        bound.push(obs::bind(report, &roots, Mode::Module, name).unwrap());
+        bound.push(
+            cache
+                .bind(report, Mode::Module, name, Observer::Lean)
+                .unwrap(),
+        );
     }
-    // Qualification only: independently read the complete loaded groups of pinned toolchain
-    // files for this fixture. This subset is not a full toolchain manifest or provenance proof.
-    let mut inventory = Vec::new();
-    for module in &bound[0].observation.modules {
-        assert_eq!(module.oleans[0].root_index, 0);
-        let prefix = module.module.replace('.', "/");
-        let parts = [
-            (PartKind::Olean, "olean"),
-            (PartKind::OleanServer, "olean.server"),
-            (PartKind::OleanPrivate, "olean.private"),
-            (PartKind::IrSig, "ir.sig"),
-            (PartKind::Ir, "ir"),
-        ]
-        .into_iter()
-        .map(|(kind, ext)| ImportPart {
-            kind,
-            sha256: sha(&tc.join(format!("{prefix}.{ext}"))),
-        })
-        .collect();
-        inventory.push(ToolchainModuleParts {
-            module: module.module.clone(),
-            parts,
-        });
-    }
-    inventory.sort_by(|a, b| a.module.cmp(&b.module));
-    // The other run identities are explicit fixture placeholders; no real provenance or
-    // toolchain-wide admission is claimed by this native local qualification.
-    let tc_sha = qed_core::canonical::sha256_of_serializable(&inventory).unwrap();
     let build = BuildInputs {
         schema: PACKAGE_BUILD_SCHEMA.into(),
         package: "base".into(),
@@ -204,12 +213,8 @@ async fn ordinary_base_build_project_measure_and_assemble() {
         subdirectory: String::new(),
         source_tree_sha256: source.digest().unwrap(),
         toolchain_manifest_sha256: tc_sha.clone(),
-        platform: Platform {
-            os: std::env::consts::OS.into(),
-            architecture: std::env::consts::ARCH.into(),
-            variant: String::new(),
-        },
-        build_profile_sha256: qed_core::sha256_hex(b"ordinary native qualification fixture"),
+        platform: tc_manifest.platform().clone(),
+        build_profile_sha256: build_profile.digest().unwrap(),
         dependency_edges: vec![],
         declared_inputs: vec![],
     };
@@ -223,7 +228,7 @@ async fn ordinary_base_build_project_measure_and_assemble() {
                 &sha(&project.join(format!("{}.lean", name.replace('.', "/")))),
                 &OrdinaryPackageViewBindings {
                     toolchain_manifest_sha256: &tc_sha,
-                    toolchain_modules: &inventory,
+                    toolchain_modules: tc_manifest.modules(),
                     local_root_index: 1,
                     dependency: None,
                 },
@@ -277,4 +282,246 @@ async fn ordinary_base_build_project_measure_and_assemble() {
             .map(Vec::len)
             .sum::<usize>()
     );
+
+    // Transfer only the exact objects in the assembled descriptors to a separate
+    // frozen fixture store. No producer's working tree, sidecar or cache output
+    // record is copied into the consumer.
+    let store = root.join("store");
+    fs::create_dir(&store).unwrap();
+    for file in &result.manifest.files {
+        write(
+            &store,
+            &file.sha256,
+            &fs::read(project.join(&file.path)).unwrap(),
+        );
+    }
+    for archive in &result.capture.transport.archives {
+        write(
+            &store,
+            &archive.sha256,
+            &fs::read(
+                work.join("lake-cache/artifacts")
+                    .join(format!("{}.ltar", archive.lake_hash)),
+            )
+            .unwrap(),
+        );
+    }
+    let original_store = snapshot(&store);
+    let original_store_dirs = directory_snapshot(&store);
+    assert!(original_store.values().all(|e| e.4 == 1));
+    let mid = root.join("mid");
+    let mid_project = mid.join("source");
+    for child in [
+        "source",
+        "dependencies",
+        "lake-cache",
+        "control",
+        "home",
+        "tmp",
+    ] {
+        fs::create_dir_all(mid.join(child)).unwrap();
+    }
+    let mapping = fs::read(plan.mapping_path()).unwrap();
+    let transport_sha256 = result
+        .capture
+        .transport
+        .digest(&result.manifest_sha256, &result.capture.mapping)
+        .unwrap();
+    let delivery_start = Instant::now();
+    stage(
+        &mid,
+        &[SelectedDelivery {
+            manifest_sha256: &result.manifest_sha256,
+            manifest: &result.manifest,
+            source_tree: &source,
+            transport_sha256: &transport_sha256,
+            transport: &result.capture.transport,
+            raw_mapping: &mapping,
+        }],
+        &FrozenArtifactDirectory::new(&store).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "native delivery {:.3}s",
+        delivery_start.elapsed().as_secs_f64()
+    );
+    let dep = mid.join("dependencies").join(&result.manifest_sha256);
+    let frozen_dep = snapshot(&dep);
+    let frozen_dep_dirs = directory_snapshot(&dep);
+    assert!(frozen_dep.values().all(|e| e.4 == 1));
+    let seed_cache = snapshot(&mid.join("lake-cache"));
+    assert!(seed_cache.values().all(|e| e.4 == 1));
+    assert_eq!(seed_cache.len(), 2 * 5); // olean, ilean, c, ltar and output record per module
+    assert!(!dep.join(".lake/config").exists());
+    assert!(!dep.join(".lake/build/ir/Base/Core.ltar").exists());
+    assert!(!dep.join(".lake/build/ir/Base/Core.setup.json").exists());
+    write(
+        &mid_project,
+        "Mid/Core.lean",
+        b"import Base.Core\ntheorem mid_add (n : Nat) : 0 + n = n := Base.zero_add n\n",
+    );
+    write(
+        &mid_project,
+        "lean-toolchain",
+        b"leanprover/lean4:v4.33.1\n",
+    );
+    write(&mid_project,"lakefile.toml",format!("name = \"mid\"\ndefaultTargets = [\"Mid\"]\n[[require]]\nname = \"base\"\ngit = \"https://github.com/example/base\"\nrev = \"{}\"\n[[lean_lib]]\nname = \"Mid\"\nglobs = [\"Mid.+\"]\n",result.manifest.build.commit).as_bytes());
+    write(&mid_project,"lake-manifest.json",&serde_json::to_vec(&serde_json::json!({
+        "version":"1.2.0","packagesDir":".lake/packages","name":"mid","lakeDir":".lake","fixedToolchain":false,
+        "packages":[{"type":"git","name":"base","scope":"","inherited":false,"configFile":"lakefile.toml","manifestFile":"lake-manifest.json","url":"https://github.com/example/base","rev":result.manifest.build.commit,"inputRev":result.manifest.build.commit,"subDir":null}]
+    })).unwrap());
+    let mid_source = capture_source_tree(&mid_project).unwrap();
+    let mut mid_inputs = result.manifest.build.clone();
+    mid_inputs.package = "mid".into();
+    mid_inputs.repository = "github.com/example/mid".into();
+    mid_inputs.source_tree_sha256 = mid_source.digest().unwrap();
+    mid_inputs.dependency_edges = vec![DependencyEdge {
+        name: "base".into(),
+        build_key: result.manifest.build_key.clone(),
+        manifest_sha256: result.manifest_sha256.clone(),
+        role: "lean".into(),
+        options: BTreeMap::new(),
+    }];
+    let request = ClosureRequest {
+        scope: Scope::Public,
+        toolchain_manifest_sha256: tc_sha.clone(),
+        build_profile_sha256: mid_inputs.build_profile_sha256.clone(),
+        platform: mid_inputs.platform.clone(),
+        layout_version: "registry-v1".into(),
+        dependencies: mid_inputs.dependency_edges.clone(),
+    };
+    let tc_roots: Vec<_> = tc_manifest.roots().iter().map(|r| r.to_string()).collect();
+    // These qualification flags are local fixture assumptions only; production admission
+    // must independently establish them before selecting any artifact source.
+    let closure = resolve_closure(
+        &request,
+        &ToolchainSelection {
+            manifest_sha256: &tc_sha,
+            platform: tc_manifest.platform(),
+            roots: &tc_roots,
+            modules: tc_manifest.modules(),
+            authorized_for: Scope::Public,
+            qualified: true,
+        },
+        &[SelectedPackage {
+            manifest_sha256: &result.manifest_sha256,
+            scoped_build: result.manifest.build.scoped(Scope::Public).unwrap(),
+            manifest: &result.manifest,
+            authorized_for: Scope::Public,
+            admitted_and_redistributable: true,
+        }],
+    )
+    .unwrap();
+    let mid_plan = RegistryBuildPlan::prepare(RegistryBuildSpec {
+        work: &mid,
+        toolchain: &toolchain,
+        toolchain_manifest: &tc_manifest,
+        build_profile: &build_profile,
+        inputs: &mid_inputs,
+        source_tree: &mid_source,
+        closure: &closure,
+        selected_packages: &[&result.manifest],
+        timeout: Duration::from_secs(120),
+    })
+    .unwrap();
+    assert!(mid_plan.command().ro.contains(&mid.join("dependencies")));
+    let output = String::from_utf8(run(mid_plan.command()).await).unwrap();
+    println!("native Mid output:\n{output}");
+    assert!(output.contains("Built Mid.Core"));
+    assert!(!output.contains("Built Base"));
+    let setup: serde_json::Value = serde_json::from_slice(
+        &fs::read(mid_project.join(".lake/build/ir/Mid/Core.setup.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        setup["importArts"]["Base.Core"],
+        serde_json::json!([[dep
+            .join(".lake/build/lib/lean/Base/Core.olean")
+            .to_str()
+            .unwrap()]])
+    );
+    assert!(
+        mid_project
+            .join(".lake/build/lib/lean/Mid/Core.olean")
+            .is_file()
+    );
+    let new_map =
+        qed_core::package::LakeMapping::parse(&fs::read(mid_plan.mapping_path()).unwrap()).unwrap();
+    assert_eq!(new_map.rows().len(), 1);
+    assert!(
+        !result
+            .capture
+            .mapping
+            .rows()
+            .iter()
+            .any(|r| r.input_hash == new_map.rows()[0].input_hash)
+    );
+    assert_eq!(snapshot(&dep), frozen_dep);
+    assert_eq!(directory_snapshot(&dep), frozen_dep_dirs);
+    assert_eq!(snapshot(&store), original_store);
+    assert_eq!(directory_snapshot(&store), original_store_dirs);
+    let after = snapshot(&mid.join("lake-cache"));
+    for (path, entry) in seed_cache {
+        assert_eq!(
+            after.get(&path),
+            Some(&entry),
+            "seed changed: {}",
+            path.display()
+        );
+    }
+    println!(
+        "derived delivery: two frozen Base modules, ten exact private seed files, one new Mid mapping, no Base rebuild"
+    );
+}
+
+// Every regular file identity, including unchanged mode and mtime; directory
+// creation times are not used to compare a writable cache that gets new entries.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (String, u32, i64, i64, u64)> {
+    fn walk(
+        root: &Path,
+        path: &Path,
+        result: &mut BTreeMap<PathBuf, (String, u32, i64, i64, u64)>,
+    ) {
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                walk(root, &entry.unwrap().path(), result);
+            }
+        } else {
+            assert!(meta.is_file());
+            result.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (
+                    sha(path),
+                    meta.mode(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.nlink(),
+                ),
+            );
+        }
+    }
+    let mut result = BTreeMap::new();
+    walk(root, root, &mut result);
+    result
+}
+
+fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, i64, i64)> {
+    fn walk(root: &Path, path: &Path, result: &mut BTreeMap<PathBuf, (u32, i64, i64)>) {
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_dir() {
+            result.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (meta.mode(), meta.mtime(), meta.mtime_nsec()),
+            );
+            for entry in fs::read_dir(path).unwrap() {
+                walk(root, &entry.unwrap().path(), result);
+            }
+        } else {
+            assert!(meta.is_file());
+        }
+    }
+    let mut result = BTreeMap::new();
+    walk(root, root, &mut result);
+    result
 }
