@@ -48,6 +48,25 @@ pub fn checked_base_declarations(
     expected_modules: &[String],
     observed: &[ObservedModuleDeclarations],
 ) -> Result<BaseAxiomEvidence, String> {
+    checked_declarations(export, expected_modules, observed, true)
+}
+
+/// Ordinary package libraries may include aggregator modules containing only imports.
+/// Their independently observed empty declaration inventory is retained, not inferred.
+pub fn checked_package_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+) -> Result<BaseAxiomEvidence, String> {
+    checked_declarations(export, expected_modules, observed, false)
+}
+
+fn checked_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+    require_nonempty: bool,
+) -> Result<BaseAxiomEvidence, String> {
     const MAX_MODULES: usize = 16;
     const MAX_DECLARATIONS: usize = 4096;
     const MAX_NAME_BYTES: usize = 512;
@@ -65,7 +84,7 @@ pub fn checked_base_declarations(
             || expected.is_empty()
             || expected.len() > MAX_NAME_BYTES
             || !seen_modules.insert(expected)
-            || observed.names.is_empty()
+            || (require_nonempty && observed.names.is_empty())
         {
             return Err("base module observation is missing, repeated or out of order".into());
         }
@@ -216,6 +235,20 @@ mod tests {
         assert!(actual.axioms.is_empty());
         assert_eq!(actual.value_sha256.as_ref().unwrap().len(), 64);
         assert_eq!(actual.local_sha256.len(), 64);
+    }
+
+    #[test]
+    fn ordinary_package_retains_empty_observed_aggregator() {
+        let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
+        let empty = module(&[]);
+        let selected = ["Base".into()];
+        assert!(
+            checked_base_declarations(&export, &selected, std::slice::from_ref(&empty)).is_err()
+        );
+        let evidence = checked_package_declarations(&export, &selected, &[empty]).unwrap();
+        assert_eq!(evidence.modules.len(), 1);
+        assert!(evidence.modules[0].declarations.is_empty());
+        assert_eq!(evidence.export_sha256, export.sha256);
     }
 
     #[test]

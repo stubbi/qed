@@ -169,13 +169,18 @@ pub fn read(path: &Path) -> anyhow::Result<Observation> {
     std::fs::File::open(path)?
         .take(MAX_REPORT + 1)
         .read_to_end(&mut bytes)?;
+    parse(&bytes)
+}
+
+/// Parse measured bytes from a bounded, independently frozen output file.
+pub fn parse(bytes: &[u8]) -> anyhow::Result<Observation> {
     ensure!(
         (bytes.len() as u64) <= MAX_REPORT,
         "import observation exceeds its size bound"
     );
     let report: Observation =
-        serde_json::from_slice(&bytes).context("read the bounded import observation")?;
-    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        serde_json::from_slice(bytes).context("read the bounded import observation")?;
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
     let has_lean4lean_fields =
         raw.get("lean4lean_commit").is_some() && raw.get("finalized_main_module").is_some();
     let no_lean4lean_fields =

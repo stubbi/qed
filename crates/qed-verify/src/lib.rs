@@ -18,6 +18,7 @@ pub mod package_producer;
 pub mod package_view;
 pub mod pipeline;
 pub mod pretty;
+pub mod registry_artifacts;
 pub mod registry_build;
 pub mod registry_toolchain;
 pub mod reuse;

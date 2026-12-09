@@ -110,6 +110,11 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
     done
+# The checked release archive is immutable. Measure its installed import parts once,
+# in the image build, rather than hashing the entire toolchain for every proof.
+RUN qed-verify toolchain-manifest --root /opt/lean/v4.33.1 \
+      --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
+      --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
 
 FROM debian
 # git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.

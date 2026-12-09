@@ -24,6 +24,7 @@ use crate::{
 
 /// Inputs selected by the trusted source/closure staging adapter. The actual
 /// toolchain release and file inventory are established by that adapter.
+#[derive(Clone, Copy)]
 pub struct RegistryBuildSpec<'a> {
     pub work: &'a Path,
     pub toolchain: &'a Path,

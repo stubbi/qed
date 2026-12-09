@@ -149,6 +149,21 @@ enum Cmd {
         #[arg(long, default_value = "bwrap")]
         sandbox: String,
     },
+    /// Inventory the installed, frozen Lean release for registry use during the image build.
+    ToolchainManifest {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        release: String,
+        #[arg(long)]
+        distribution_sha256: String,
+        #[arg(long)]
+        os: String,
+        #[arg(long)]
+        architecture: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Print the deterministic input fingerprint of a pair spec without running it.
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
@@ -306,6 +321,38 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
             unreachable!("handled before the runtime starts")
+        }
+        Cmd::ToolchainManifest {
+            root,
+            release,
+            distribution_sha256,
+            os,
+            architecture,
+            out,
+        } => {
+            use std::io::Write as _;
+            let manifest = qed_verify::registry_toolchain::capture(
+                &root,
+                &release,
+                qed_core::package::Platform {
+                    os,
+                    architecture,
+                    variant: String::new(),
+                },
+                &distribution_sha256,
+            )?;
+            let bytes = manifest.canonical_bytes()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)?
+                .write_all(&bytes)?;
+            println!(
+                "{} {} modules {} bytes",
+                manifest.digest()?,
+                manifest.modules().len(),
+                bytes.len()
+            );
         }
         Cmd::Collect {
             plan,

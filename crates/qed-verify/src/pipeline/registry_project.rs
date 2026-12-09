@@ -4,112 +4,226 @@
 //! isolation. The resolver supplies the selected source/build identities. This
 //! path is not selected by the worker until package artifact admission is wired.
 
-use std::{path::Path, time::Duration};
-
-use anyhow::{Context as _, ensure};
-use async_trait::async_trait;
-use qed_core::project::RepoId;
-
 use super::{Context, Executor, Outcome, ProjectSpec};
 use crate::{
-    local::Command, registry_build::RegistryBuildSpec, telemetry::StrictDependencyReadback,
+    local::Command,
+    registry_build::{RegistryBuildPlan, RegistryBuildSpec},
+    telemetry::StrictDependencyReadback,
+};
+use anyhow::ensure;
+use async_trait::async_trait;
+use qed_core::{
+    attestation::ProjectSubject,
+    package::{
+        BuildInputs, ClosurePlan, ClosureRequest, LakeSourcePins, PACKAGE_BUILD_SCHEMA,
+        REGISTRY_LAYOUT_V1, RegistryBuildProfile, Scope, SourceTree, ToolchainManifest,
+        ToolchainSelection, resolve_closure,
+    },
+    project::RepoId,
+};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
-/// Check the exact requested project and the independently selected environment
-/// before any fetch or build. Unsupported input goes through the ordinary path in
-/// a new run, not a purported registry verification.
+/// The independently provisioned immutable build environment. Selection is a
+/// trusted worker policy, never part of the submitted verification spec.
+#[derive(Clone, Copy)]
+pub struct RegistryProducerProfile<'a> {
+    pub toolchain: &'a ToolchainManifest,
+    pub build: &'a RegistryBuildProfile,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RegistryProducerRequest<'a> {
+    pub profile: RegistryProducerProfile<'a>,
+    pub active: &'a AtomicBool,
+}
+
+pub(super) struct PreparedRegistryProducer {
+    toolchain: ToolchainManifest,
+    build: RegistryBuildProfile,
+    inputs: BuildInputs,
+    source: SourceTree,
+    closure: ClosurePlan,
+    pub plan: RegistryBuildPlan,
+}
+
+impl PreparedRegistryProducer {
+    pub fn spec<'b>(&'b self, ctx: &'b Context<'b>) -> RegistryBuildSpec<'b> {
+        producer_spec(
+            &ctx.work,
+            &ctx.env.toolchain_dir,
+            Duration::from_secs(ctx.env.step_timeout_secs),
+            RegistryProducerProfile {
+                toolchain: &self.toolchain,
+                build: &self.build,
+            },
+            &self.inputs,
+            &self.source,
+            &self.closure,
+        )
+    }
+}
+
+fn producer_spec<'a>(
+    work: &'a Path,
+    toolchain: &'a Path,
+    timeout: Duration,
+    profile: RegistryProducerProfile<'a>,
+    inputs: &'a BuildInputs,
+    source: &'a SourceTree,
+    closure: &'a ClosurePlan,
+) -> RegistryBuildSpec<'a> {
+    RegistryBuildSpec {
+        work,
+        toolchain,
+        toolchain_manifest: profile.toolchain,
+        build_profile: profile.build,
+        inputs,
+        source_tree: source,
+        closure,
+        selected_packages: &[],
+        timeout,
+    }
+}
+
+/// Check independently selected environment before any fetch or build. An
+/// unsupported repository falls back to the unmodified ordinary pipeline.
 pub(super) fn validate_entry(
     ctx: &Context<'_>,
     spec: &ProjectSpec,
-    registry: &RegistryBuildSpec<'_>,
+    profile: RegistryProducerProfile<'_>,
 ) -> anyhow::Result<()> {
-    registry.inputs.key()?;
+    super::dependency_capture::validate_core_env(ctx.env)?;
     ensure!(
         spec.repo.starts_with("https://")
-            && RepoId::parse(&spec.repo)?.key() == registry.inputs.repository
+            && RepoId::parse(&spec.repo).is_ok()
             && spec.commit.len() == 40
-            && spec.commit == registry.inputs.commit
-            && spec.path.as_deref().unwrap_or_default() == registry.inputs.subdirectory,
-        "the repository subject differs from the selected package source"
+            && spec
+                .commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && spec.comparators.is_empty(),
+        "a registry producer requires an exact repository commit and no comparator"
     );
     ensure!(
-        registry.work == ctx.work
-            && registry.toolchain == ctx.env.toolchain_dir
-            && registry.toolchain_manifest.release() == ctx.env.toolchain
-            && registry.build_profile.release() == ctx.env.toolchain,
-        "the selected package build differs from the verification environment"
-    );
-    ensure!(
-        ctx.env.lean_path.is_empty()
+        profile.toolchain.release() == ctx.env.toolchain
+            && profile.build.release() == ctx.env.toolchain
+            && ctx.env.lean_path.is_empty()
             && ctx.env.packages.is_empty()
             && ctx.env.packages_dir.is_none(),
-        "the registry producer needs a core-only verification environment"
-    );
-    // Initial admission qualifies ordinary module import modes. Package dependency
-    // consumption requires its own immutable delivery evidence before this gate is expanded.
-    ensure!(
-        registry.closure.packages().is_empty() && registry.selected_packages.is_empty(),
-        "registry dependency delivery has not been qualified for this run"
+        "the registry producer requires a core-only verification environment"
     );
     let image = ctx.executor.image();
     ensure!(
         ctx.executor.sandbox() == "job:gvisor-qed"
             && ctx.env.images.get("verify") == Some(&image)
             && StrictDependencyReadback::pinned_digest(&image)
-                == Some(registry.build_profile.verifier_image_sha256()),
+                == Some(profile.build.verifier_image_sha256()),
         "the registry producer requires the selected immutable gVisor executor image"
     );
     Ok(())
 }
 
-/// Move the already fetched private project to the code-owned source mount. The
-/// Git metadata is never part of the mounted source inventory. The next operation
-/// compares the entire frozen source to the selected exact SourceTree.
-pub(super) fn stage_fetched_source(
-    work: &Path,
+/// From the exact observed repository checkout, derive the immutable package
+/// build and prepare a separate private source copy. If qualification fails,
+/// nothing in the ordinary checkout was changed.
+pub(super) async fn prepare(
+    ctx: &Context<'_>,
+    subject: &ProjectSubject,
     fetched: &Path,
     project: &Path,
-) -> anyhow::Result<()> {
-    crate::package_build::directory(work)?;
-    crate::package_build::directory(fetched)?;
-    crate::package_build::directory(project)?;
-    ensure!(
-        fetched.starts_with(work) && project.starts_with(fetched),
-        "fetched project is outside its run"
-    );
-    let source = work.join("source");
-    ensure!(
-        source
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "the registry source mount is not fresh"
-    );
-    if project == fetched {
-        let git = fetched.join(".git");
-        match git.symlink_metadata() {
-            Ok(m) => {
-                ensure!(
-                    m.is_dir() && git.canonicalize()? == git,
-                    "fetched Git metadata is not a directory"
-                );
-                let history = fetched
-                    .parent()
-                    .context("fetched project has no parent")?
-                    .join("git-history");
-                ensure!(
-                    history
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                    "the Git history destination is not fresh"
-                );
-                std::fs::rename(git, history)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    profile: RegistryProducerProfile<'_>,
+) -> anyhow::Result<PreparedRegistryProducer> {
+    let work = ctx.work.clone();
+    let toolchain = ctx.env.toolchain_dir.clone();
+    let timeout = Duration::from_secs(ctx.env.step_timeout_secs);
+    let selected_toolchain = profile.toolchain.clone();
+    let selected_build = profile.build.clone();
+    let subject = subject.clone();
+    let fetched = fetched.to_owned();
+    let project = project.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let profile = RegistryProducerProfile {
+            toolchain: &selected_toolchain,
+            build: &selected_build,
+        };
+        let fetched = fetched.as_path();
+        let project = project.as_path();
+        crate::package_build::directory(&work)?;
+        crate::package_build::directory(fetched)?;
+        crate::package_build::directory(project)?;
+        ensure!(
+            fetched.starts_with(&work) && project.starts_with(fetched),
+            "fetched project is outside its run"
+        );
+        let lock = crate::package_build::file_bytes(&project.join("lake-manifest.json"))?;
+        let pins = LakeSourcePins::parse(&lock)?;
+        ensure!(
+            pins.pins().is_empty() && pins.sha256() == subject.manifest_sha256,
+            "the first registry producer profile requires an exact dependency-free source lock"
+        );
+        // Only the repository checkout's own Git metadata is left out.
+        let source = crate::source_inventory::capture_checkout_source(project, project == fetched)?;
+        let inputs = BuildInputs {
+            schema: PACKAGE_BUILD_SCHEMA.into(),
+            package: pins.package().into(),
+            repository: RepoId::parse(&subject.repo)?.key().into(),
+            commit: subject.commit.clone(),
+            subdirectory: subject.path.clone().unwrap_or_default(),
+            source_tree_sha256: source.digest()?,
+            toolchain_manifest_sha256: profile.toolchain.digest()?,
+            platform: profile.toolchain.platform().clone(),
+            build_profile_sha256: profile.build.digest()?,
+            dependency_edges: vec![],
+            declared_inputs: vec![],
+        };
+        inputs.key()?;
+        let request = ClosureRequest {
+            scope: Scope::Public,
+            toolchain_manifest_sha256: inputs.toolchain_manifest_sha256.clone(),
+            build_profile_sha256: inputs.build_profile_sha256.clone(),
+            platform: inputs.platform.clone(),
+            layout_version: REGISTRY_LAYOUT_V1.into(),
+            dependencies: vec![],
+        };
+        let roots = profile
+            .toolchain
+            .roots()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let closure = resolve_closure(
+            &request,
+            &ToolchainSelection {
+                manifest_sha256: &request.toolchain_manifest_sha256,
+                platform: &request.platform,
+                roots: &roots,
+                modules: profile.toolchain.modules(),
+                authorized_for: Scope::Public,
+                qualified: true,
+            },
+            &[],
+        )?;
+        crate::source_inventory::copy_selected_source(project, &work.join("source"), &source)?;
+        for directory in ["dependencies", "lake-cache", "control", "home", "tmp"] {
+            std::fs::create_dir(work.join(directory))?;
         }
-    }
-    std::fs::rename(project, source)?;
-    Ok(())
+        let plan = RegistryBuildPlan::prepare(producer_spec(
+            &work, &toolchain, timeout, profile, &inputs, &source, &closure,
+        ))?;
+        Ok(PreparedRegistryProducer {
+            toolchain: selected_toolchain,
+            build: selected_build,
+            inputs,
+            source,
+            closure,
+            plan,
+        })
+    })
+    .await?
 }
 
 /// Apply strict terminal readback to every offline command in this project run,
@@ -117,6 +231,7 @@ pub(super) fn stage_fetched_source(
 pub(super) struct RegistryExecutor<'a> {
     pub inner: &'a dyn Executor,
     pub image: &'a str,
+    pub active: &'a AtomicBool,
 }
 
 #[async_trait]
@@ -126,7 +241,7 @@ impl Executor for RegistryExecutor<'_> {
         mut cmd: Command,
         log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
-        let offline = !cmd.network;
+        let offline = self.active.load(Ordering::Acquire) && !cmd.network;
         if offline {
             cmd.strict_dependency_readback = true;
         }
@@ -185,14 +300,16 @@ mod tests {
             b"theorem here : True := True.intro\n",
         )
         .unwrap();
-        stage_fetched_source(&work, &fetched, &fetched).unwrap();
+        let tree = crate::source_inventory::capture_checkout_source(&fetched, true).unwrap();
+        crate::source_inventory::copy_selected_source(&fetched, &work.join("source"), &tree)
+            .unwrap();
         assert_eq!(
             std::fs::read(work.join("source/Main.lean")).unwrap(),
             b"theorem here : True := True.intro\n"
         );
         assert!(!work.join("source/.git").exists());
-        assert!(work.join("fetch-tmp/git-history/HEAD").is_file());
-        assert!(!fetched.exists());
+        assert!(fetched.join(".git/HEAD").is_file());
+        assert!(fetched.join("Main.lean").is_file());
 
         let temp = tempfile::tempdir().unwrap();
         let work = root(&temp);
@@ -202,14 +319,20 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join("Main.lean"), b"source").unwrap();
         std::fs::write(fetched.join("other.txt"), b"not selected").unwrap();
-        stage_fetched_source(&work, &fetched, &nested).unwrap();
+        let tree = crate::source_inventory::capture_checkout_source(&nested, false).unwrap();
+        crate::source_inventory::copy_selected_source(&nested, &work.join("source"), &tree)
+            .unwrap();
         assert_eq!(
             std::fs::read(work.join("source/Main.lean")).unwrap(),
             b"source"
         );
         assert!(!work.join("source/other.txt").exists());
         assert!(fetched.join(".git").is_dir());
-        assert!(stage_fetched_source(&work, &fetched, &fetched).is_err());
+        assert!(nested.join("Main.lean").is_file());
+        assert!(
+            crate::source_inventory::copy_selected_source(&nested, &work.join("source"), &tree)
+                .is_err()
+        );
     }
 
     struct FakeExecutor {
@@ -271,11 +394,15 @@ mod tests {
                 provide_readback,
                 calls: Mutex::new(vec![]),
             };
+            let active = AtomicBool::new(false);
             let strict = RegistryExecutor {
                 inner: &inner,
                 image: &image,
+                active: &active,
             };
             let (log, _) = tokio::sync::mpsc::channel(1);
+            assert!(strict.run(Command::default(), log.clone()).await.is_ok());
+            active.store(true, Ordering::Release);
             assert!(
                 strict
                     .run(
@@ -292,7 +419,10 @@ mod tests {
                 strict.run(Command::default(), log).await.is_ok(),
                 provide_readback
             );
-            assert_eq!(*inner.calls.lock().unwrap(), [(true, false), (false, true)]);
+            assert_eq!(
+                *inner.calls.lock().unwrap(),
+                [(false, false), (true, false), (false, true)]
+            );
         }
     }
 }

@@ -450,7 +450,7 @@ impl BaseReport {
     }
 }
 
-fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecord> {
+pub(super) fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecord> {
     let mut matches = steps.iter().filter(|s| s.name == name);
     let found = matches
         .next()
@@ -459,7 +459,7 @@ fn step<'a>(steps: &'a [StepRecord], name: &str) -> anyhow::Result<&'a StepRecor
     Ok(found)
 }
 
-fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
+pub(super) fn digest_output(s: &StepRecord, key: &str) -> anyhow::Result<String> {
     let value = s
         .outputs
         .get(key)
@@ -557,7 +557,7 @@ fn profile(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<String> {
     Ok(image.clone())
 }
 
-fn validate_core_env(env: &crate::env::Environment) -> anyhow::Result<()> {
+pub(super) fn validate_core_env(env: &crate::env::Environment) -> anyhow::Result<()> {
     ensure!(
         env.id == "v4.33.1-core"
             && env.toolchain == "leanprover/lean4:v4.33.1"
@@ -734,7 +734,7 @@ fn view_name(observer: Observer, target: &str) -> String {
     )
 }
 
-fn reader_path(
+pub(super) fn reader_path(
     env: &crate::env::Environment,
     observer: Observer,
 ) -> anyhow::Result<(&'static str, std::path::PathBuf)> {
@@ -899,17 +899,25 @@ fn check_fresh_root(
     modules: &[String],
     steps: &[StepRecord],
 ) -> anyhow::Result<()> {
+    let names = modules
+        .iter()
+        .cloned()
+        .chain(std::iter::once(SUBMISSION.into()))
+        .collect::<Vec<_>>();
+    check_fresh_targets(view, &names, steps)
+}
+
+pub(super) fn check_fresh_targets(
+    view: &BoundObservation,
+    names: &[String],
+    steps: &[StepRecord],
+) -> anyhow::Result<()> {
     let root = view
         .observation
         .modules
         .iter()
         .find(|m| m.module == ROOT_MODULE)
         .context("full fresh synthetic root missing")?;
-    let names = modules
-        .iter()
-        .cloned()
-        .chain(std::iter::once(SUBMISSION.into()))
-        .collect::<Vec<_>>();
     let imports = names
         .iter()
         .map(|module| import_observation::Import {

@@ -112,6 +112,20 @@ fn file_sha256(path: &Path, expected: &Metadata) -> anyhow::Result<String> {
 /// file bytes and retained metadata before each file read. This synchronous operation belongs on
 /// a blocking task when integrated. It reads no version-control metadata and stages nothing.
 pub fn capture_source_tree(root: &Path) -> anyhow::Result<SourceTree> {
+    capture_source(root, false)
+}
+
+/// A Git checkout has one code-owned Git metadata directory at its root. For a
+/// registry producer inventory the checked-out source without that directory;
+/// every other entry is still measured or refused by the normal inventory.
+pub(crate) fn capture_checkout_source(
+    root: &Path,
+    repository_root: bool,
+) -> anyhow::Result<SourceTree> {
+    capture_source(root, repository_root)
+}
+
+fn capture_source(root: &Path, omit_git: bool) -> anyhow::Result<SourceTree> {
     canonical_path(root)?;
     let initial = root.symlink_metadata()?;
     let mut pending = vec![(root.to_path_buf(), initial)];
@@ -127,6 +141,14 @@ pub fn capture_source_tree(root: &Path) -> anyhow::Result<SourceTree> {
                 .context("source entry is outside the root")?;
             let name = relative.to_str().context("source path is not UTF-8")?;
             let metadata = path.symlink_metadata()?;
+            if omit_git && name == ".git" {
+                ensure!(
+                    metadata.is_dir(),
+                    "checkout Git metadata is not a plain directory"
+                );
+                canonical_path(&path)?;
+                continue;
+            }
             if metadata.is_dir() {
                 budget.reserve(name, 0)?;
                 ensure!(
@@ -160,6 +182,51 @@ pub fn capture_source_tree(root: &Path) -> anyhow::Result<SourceTree> {
     }
     entries.sort_unstable_by(|a, b| a.path().cmp(b.path()));
     Ok(SourceTree::new(entries)?)
+}
+
+/// Copy only the selected canonical source inventory into a new private tree.
+/// The ordinary fetched checkout stays unchanged if registry preparation fails.
+pub(crate) fn copy_selected_source(
+    from: &Path,
+    to: &Path,
+    tree: &SourceTree,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    tree.validate()?;
+    canonical_path(from)?;
+    std::fs::create_dir(to)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    for entry in &tree.entries {
+        match entry {
+            SourceTreeEntry::Directory { path, mode } => {
+                let out = to.join(path);
+                std::fs::create_dir(&out)?;
+                std::fs::set_permissions(out, std::fs::Permissions::from_mode(*mode))?;
+            }
+            SourceTreeEntry::File {
+                path,
+                mode,
+                bytes,
+                sha256,
+            } => {
+                let original = from.join(path);
+                let raw = crate::lake_capture::read_frozen_report(&original, from, *bytes)?;
+                ensure!(
+                    raw.len() as u64 == *bytes && qed_core::sha256_hex(&raw) == *sha256,
+                    "checked-out source differs during registry staging"
+                );
+                let out = to.join(path);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out)?
+                    .write_all(&raw)?;
+                std::fs::set_permissions(out, std::fs::Permissions::from_mode(*mode))?;
+            }
+        }
+    }
+    verify_source_tree(to, tree)
 }
 
 /// Measure the frozen mount again and require exact equality to the selected descriptor.
