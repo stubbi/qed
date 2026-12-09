@@ -435,19 +435,44 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         require(status["database"] == "ok" and status["queue"]["oldest_queued"] is None
                 and not any(j["state"] in ("queued", "running") and j["count"] > 0
                             for j in status["queue"]["jobs"]), "ordinary capacity is not idle")
-    previous_head = None
-    all_run_ids = set()
+    initial_head = None
+    checkpoints = {}
+    first_inclusion = {}
+    targets = {}
+    all_run_ids, all_item_ids, all_batch_ids, all_verification_ids = set(), set(), set(), set()
+    checked_head = None
+    checked_entries = []
+
+    def observe_head(directory, deadline):
+        nonlocal initial_head, checked_head, checked_entries
+        head = public("log/head")
+        head_check(head)
+        if initial_head is None:
+            initial_head = head
+        require(head["seq"] >= initial_head["seq"] and head["seq"] <= initial_head["seq"] + MAX_SUFFIX,
+                "signed head outside the measurement range")
+        require(not checkpoints or head["seq"] >= max(checkpoints), "signed head regressed")
+        require(checkpoints.get(head["seq"], head["head"]) == head["head"],
+                "same signed position names another digest")
+        if head["seq"] not in checkpoints:
+            checkpoints[head["seq"]] = head["head"]
+            save(directory / f"head-{head['seq']}.json", head)
+        if checked_head is None or head["seq"] != checked_head["seq"]:
+            checked_entries = suffix(initial_head, head, deadline)
+            checked_head = head
+        matches = check_chain(initial_head, head, checked_entries, targets, checkpoints)
+        observed_at = now()
+        for sha, entry in matches.items():
+            first_inclusion.setdefault(sha, {"entry": entry, "observed_at": observed_at, "head_seq": head["seq"]})
+        return head, matches, observed_at
+
     for wave in plan["waves"]:
         directory = out / f"wave-{wave['clients']}"
         directory.mkdir()
         healthy(directory)
-        before = public("log/head")
-        head_check(before)
-        save(directory / "head-before.json", before)
-        if previous_head is not None:
-            between = suffix(previous_head, before, time.monotonic() + 60)
-            check_chain(previous_head, before, between, {})
-            save(directory / "head-advance.json", {"before": previous_head, "after": before, "entries": between})
+        before, _, observed_at = observe_head(directory, time.monotonic() + 60)
+        save(directory / "head-before.json", {"observed_at": observed_at, "head": before})
+        save(directory / "signed-checkpoint.json", {"head": before, "entries": checked_entries})
         deadline = time.monotonic() + WAVE_SECONDS
         known = {}
         first_at = now()
@@ -468,6 +493,9 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         with ThreadPoolExecutor(max_workers=wave["clients"]) as pool:
             for name, result in pool.map(submit, wave["batches"]):
                 known[name] = result
+        for status in known.values():
+            require(status["id"] not in all_batch_ids, "unexpected shared batch identity")
+            all_batch_ids.add(status["id"])
         for group in wave["batches"]:
             require(time.monotonic() < deadline, "wave deadline expired before idempotency control")
             name = group["client"]
@@ -493,9 +521,7 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
         require(time.monotonic() < deadline, "wave deadline expired")
         finished_at = now()
         evidence_deadline = time.monotonic() + 8 * 30
-        targets = {}
         records = []
-        all_item_ids = set()
         for group in wave["batches"]:
             name = group["client"]
             status = known[name]
@@ -503,6 +529,8 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 require(row["id"] not in all_item_ids, "unexpected shared candidate identity")
                 all_item_ids.add(row["id"])
                 vid = row["verification_id"]
+                require(vid not in all_verification_ids, "unexpected shared verification identity")
+                all_verification_ids.add(vid)
                 path = f"verification-batches/{status['id']}/items/{row['id']}/verification?verification_id={vid}"
                 require(time.monotonic() < evidence_deadline, "evidence collection deadline expired")
                 evidence = call("GET", path, 200, tokens[name])
@@ -516,42 +544,42 @@ def run(root, out, tokens, pins, transport, head_check, public_key_hex=None):
                 targets[sha] = {"verification_id": vid, "result": row["verdict"]}
                 records.append({"client": name, "case": case, "item": row, "attestation_sha256": sha,
                                 "attestation_observed_at": observed_at, "attested_run": evidence["attestation"]["run"]})
-        after = time.monotonic() + HEAD_SECONDS
-        seen = before["seq"] - 1
-        checkpoints = {before["seq"]: before["head"]}
-        matches = {}
-        head_polls = 0
-        while time.monotonic() < after and head_polls < HEAD_SECONDS // HEAD_POLL_SECONDS + 1:
-            head_polls += 1
-            head = public("log/head")
-            head_check(head)
-            require(head["seq"] >= max(before["seq"], seen), "signed head regressed")
-            require(checkpoints.get(head["seq"], head["head"]) == head["head"],
-                    "same signed position names another digest")
-            if head["seq"] != seen:
-                checkpoints[head["seq"]] = head["head"]
-                save(directory / f"head-{head['seq']}.json", head)
-                entries = suffix(before, head, after)
-                matches = check_chain(before, head, entries, targets, checkpoints)
-                seen = head["seq"]
-                if len(matches) == len(targets):
-                    inclusion_at = now()
-                    save(directory / "signed-inclusion.json", {"observed_at": inclusion_at, "head": head, "entries": entries})
-                    break
-            time.sleep(HEAD_POLL_SECONDS)
-        require(len(matches) == len(targets), "signed inclusion deadline expired")
-        previous_head = head
-        for row in records:
-            row["log_entry"] = matches[row["attestation_sha256"]]
-            row["signed_inclusion_observed_at"] = inclusion_at
         final_version = public("version")
         save(directory / "version-after.json", final_version)
         require(final_version.get("images") == pins, "live image pins changed during measurement")
         summary = {"clients": wave["clients"], "first_request_at": first_at,
-                   "all_terminal_observed_at": finished_at, "signed_inclusion_observed_at": inclusion_at,
+                   "all_terminal_observed_at": finished_at, "all_seals_validated_at": now(),
                    "items": records, "metrics": wave_metrics(records)}
-        save(directory / "summary.json", summary)
+        # Do not wait for the hourly signer before the next wave. Its health,
+        # starting signed checkpoint and all previous seals are still checked.
+        save(directory / "sealed-summary.json", summary)
         report["waves"].append(summary)
+
+    require(len(targets) == 24, "measurement did not collect all 24 seals")
+    after = time.monotonic() + HEAD_SECONDS
+    matches = {}
+    head_polls = 0
+    while time.monotonic() < after and head_polls < HEAD_SECONDS // HEAD_POLL_SECONDS + 1:
+        head_polls += 1
+        head, matches, observed_at = observe_head(out, after)
+        if len(matches) == len(targets):
+            inclusion_at = observed_at
+            save(out / "signed-inclusion.json", {"observed_at": inclusion_at, "initial_head": initial_head,
+                 "head": head, "entries": checked_entries, "first_inclusion": first_inclusion})
+            break
+        time.sleep(HEAD_POLL_SECONDS)
+    require(len(matches) == len(targets), "signed inclusion deadline expired")
+    require(public("version").get("images") == pins, "live image pins changed during measurement")
+    report["signed_inclusion_observed_at"] = inclusion_at
+    for summary in report["waves"]:
+        for row in summary["items"]:
+            matched = first_inclusion[row["attestation_sha256"]]
+            row["log_entry"] = matched["entry"]
+            row["signed_inclusion_observed_at"] = matched["observed_at"]
+            row["signed_inclusion_head_seq"] = matched["head_seq"]
+        summary["signed_inclusion_observed_at"] = max(
+            (row["signed_inclusion_observed_at"] for row in summary["items"]), key=stamp)
+        save(out / f"wave-{summary['clients']}" / "summary.json", summary)
     save(out / "complete.json", report)
     return report
 

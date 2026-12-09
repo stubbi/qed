@@ -33,6 +33,8 @@ class Fake:
         if path == "status":
             return {"database": "ok", "queue": {"jobs": [], "oldest_queued": None}}
         if path == "log/head":
+            if self.failure == "delayed-signer" and len(self.entries) < 24:
+                return {"seq": 0, "head": "0" * 64}
             if self.failure == "head-conflict" and self.entries:
                 return {"seq": 0, "head": "f" * 64}
             return {"seq": len(self.entries), "head": self.entries[-1]["entry_sha256"] if self.entries else "0" * 64}
@@ -192,6 +194,19 @@ class MeasurementTests(unittest.TestCase):
                 fake = self.run_fake(failure)
                 self.assertLessEqual(sum(c[0] == "POST" for c in fake.calls), 2)
                 self.assertLessEqual(len(fake.batches), 1)
+
+    def test_all_waves_complete_before_single_final_signed_head_wait(self):
+        fake = Fake("delayed-signer")
+        with tempfile.TemporaryDirectory() as temp, patch.object(measure.time, "sleep", side_effect=AssertionError("waited before final head")):
+            root = prepare.write_plan(Path(temp) / "plan", PLAN)
+            out = Path(temp) / "results"
+            tokens = {f"client-{i:02d}": f"fixture-{i}" for i in range(1, 5)}
+            report = measure.run(root, out, tokens, PINS, fake, lambda h: None)
+            self.assertEqual(len(fake.entries), 24)
+            self.assertEqual(len(report["waves"]), 3)
+            self.assertTrue((out / "signed-inclusion.json").is_file())
+            self.assertTrue(all(r["signed_inclusion_observed_at"] == report["signed_inclusion_observed_at"]
+                                for w in report["waves"] for r in w["items"]))
 
     def test_poll_timeout_does_not_create_new_request_ids(self):
         with patch.object(measure, "WAVE_SECONDS", 0):

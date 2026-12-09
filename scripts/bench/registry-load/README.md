@@ -128,14 +128,18 @@ no retries. Only the existing private verification-batch API calls carry a token
 exactly seven fresh POSTs (expect 202), at most four in one wave, and seven deliberate
 byte-identical idempotency controls (expect 200 and the same accepted batch and item
 identities). This is never a retry of an ambiguous request. Each wave checks the current
-deployment image pins and idle queue before starting. It waits for terminal receipts, checks
-one exact sealed attestation per item, and verifies its signed inclusion before issuing the
-next wave. The old signed head, complete bounded chain suffix and new signed head must
-agree with the independently pinned key. The default hourly signing cadence can make this
-wait much longer than verification. It is recorded separately.
+deployment image pins, idle queue and signed checkpoint before starting. It waits for all
+terminal receipts and validates one exact sealed attestation per item before the next wave.
+It does not wait for a new signature between waves. After the three waves, one bounded
+signing phase waits for a signed head covering all 24 digests. The initial signed head,
+every subsequently observed signed checkpoint, the complete bounded suffix and final
+signed head must agree with the independently pinned key. If an earlier head already
+covers a measured digest, the runner records its first validated observation. It never
+claims inclusion before an observed signed head. The hourly signing cadence is separate
+from verification latency.
 
 Polling uses a five-second interval and a 20-minute per-wave submission/poll budget;
-the signed-head phase polls every 30 seconds with a 65-minute budget. Suffixes are limited
+the final signed-head phase polls every 30 seconds with one 65-minute budget for all waves. Suffixes are limited
 to 4,096 entries in pages of at most 256. Every observed signed checkpoint must agree with
 all later suffixes, including between waves. Network operations use a 15-second socket
 timeout, a 30-second elapsed check between response chunks, no retry, and response caps (256 KiB for ordinary status/receipt/head responses,
@@ -162,8 +166,9 @@ claim such as `signature_valid` alone does not suffice.
 
 The new private output directory retains receipts, status observations, exact attempt
 attestations, checked log evidence, pins and timestamps. It does not contain token
-values. `complete.json` is written only after all 24 items and all three signed-inclusion
-gates pass. Descriptive metrics exclude the type rejection and exact duplicate from
+values. `sealed-summary.json` records each wave's completed exact attestation validation.
+`complete.json` is written only after all 24 terminal items and the single final signed
+inclusion gate pass. Descriptive metrics exclude the type rejection and exact duplicate from
 the six fresh successful proof timings in each level. Queue, job, receipt and signed-ready
 times remain separate, and the timestamp-derived maximum job overlap is not a measure
 of simultaneous sandbox execution. There is no claim of a stable p95 or general capacity
@@ -175,6 +180,7 @@ Run the offline tests with:
 python3 -m unittest discover -s scripts/bench/registry-load -v
 ```
 
-The fake service checks the entire 1/2/4 wave progression, exact idempotency, early stops,
-and chain binding without sending requests. A generated local Ed25519 fixture exercises
+The fake service checks the 1/2/4 wave progression, exact idempotency, early stops,
+and chain binding without sending requests. A delayed-signer fixture requires all three
+waves to complete before the single signing wait. A generated local Ed25519 fixture exercises
 signature and key verification. No production measurement has been run by these tests.
