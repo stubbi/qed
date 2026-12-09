@@ -43,6 +43,7 @@ pub use dependency_capture::{
 };
 mod dependency_trial;
 pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
+mod registry_project;
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -181,6 +182,7 @@ impl Observer for PrintObserver {
 }
 
 /// Everything a run needs besides its subject.
+#[derive(Clone)]
 pub struct Context<'a> {
     pub env: &'a Environment,
     pub reference: &'a Reference,
@@ -3337,12 +3339,43 @@ enum ProjectInput<'a> {
 
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Repository(spec)).await
+    run_project_input(ctx, ProjectInput::Repository(spec), None).await
 }
 
 /// Verify a standalone file from an immutable QED revision.
 pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Standalone(&spec.revision)).await
+    run_project_input(ctx, ProjectInput::Standalone(&spec.revision), None).await
+}
+
+/// Verify an exact registry producer through the same export, reference, axiom
+/// and kernel steps as an ordinary repository. The successful source and build
+/// steps alone are not package admission. The worker must separately bind and
+/// sign the actual frozen package outputs and checked import coverage.
+pub async fn run_registry_project(
+    ctx: &Context<'_>,
+    spec: &ProjectSpec,
+    registry: crate::registry_build::RegistryBuildSpec<'_>,
+) -> anyhow::Result<RunOutput> {
+    registry_project::validate_entry(ctx, spec, &registry)?;
+    let image = ctx.executor.image();
+    let executor = registry_project::RegistryExecutor {
+        inner: ctx.executor,
+        image: &image,
+    };
+    // Keep ordinary verification policy; no distribution/cache canary or module reuse is
+    // selected inside this fresh producer. The same kernel profile decides the run.
+    let strict_ctx = Context {
+        executor: &executor,
+        modules: None,
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        warm_placement_canary: false,
+        comparator_derive_canary: false,
+        pair_readers_prestage_canary: false,
+        ..ctx.clone()
+    };
+    run_project_input(&strict_ctx, ProjectInput::Repository(spec), Some(registry)).await
 }
 
 struct PreparedProject {
@@ -3596,6 +3629,7 @@ async fn prepare_source(
 async fn run_project_input(
     ctx: &Context<'_>,
     input: ProjectInput<'_>,
+    registry: Option<crate::registry_build::RegistryBuildSpec<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
@@ -3609,7 +3643,7 @@ async fn run_project_input(
     let PreparedProject {
         subject,
         ancestry,
-        project_dir,
+        mut project_dir,
         configs,
     } = match input {
         ProjectInput::Repository(spec) => {
@@ -3618,9 +3652,20 @@ async fn run_project_input(
         ProjectInput::Standalone(revision) => PreparedProject {
             subject: prepare_source(ctx, &mut rec, revision, &fetched).await,
             ancestry: Vec::new(),
-            project_dir: fetched,
+            project_dir: fetched.clone(),
             configs: Vec::new(),
         },
+    };
+    let registry_selected = registry.is_some();
+    let registry_plan = if let Some(registry) = registry.filter(|_| !rec.decided()) {
+        if !configs.is_empty() {
+            anyhow::bail!("comparator projects use ordinary verification");
+        }
+        registry_project::stage_fetched_source(w, &fetched, &project_dir)?;
+        project_dir = w.join("source");
+        Some(crate::registry_build::RegistryBuildPlan::prepare(registry)?)
+    } else {
+        None
     };
     let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
@@ -3631,7 +3676,7 @@ async fn run_project_input(
     // modules when they are missing, so an environment must be complete (`lake build --no-build`
     // succeeds in it); otherwise the build faults on the read-only file system. Mirroring the build
     // tree as links instead costs a 4 KiB block per link (500 MB for Mathlib, measured).
-    let deps = if rec.decided() {
+    let deps = if rec.decided() || registry_selected {
         Vec::new()
     } else {
         manifest_packages(&project_dir)
@@ -3751,40 +3796,73 @@ async fn run_project_input(
         )
         .await;
     } else {
-        let mut c = ctx.base_cmd(
-            vec![
-                ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
-                "build".into(),
-            ],
-            &project_dir,
-        );
-        c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
-        if !deps.is_empty() {
-            c.env
-                .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
-            c.ro.push(wtmp.clone());
-            if let Some(p) = &ctx.env.packages_dir {
-                c.ro.push(p.clone());
-            }
-        }
-        if native {
-            // The mounted input stays immutable while Lake writes build artifacts.
-            c.ro.push(project_dir.clone());
-            c.rw.push(project_dir.join(".lake"));
+        let (c, build_outputs) = if let Some(plan) = &registry_plan {
+            (
+                plan.command().clone(),
+                BTreeMap::from([
+                    ("registry_build_key".into(), json!(plan.build_key())),
+                    (
+                        "registry_source_tree_sha256".into(),
+                        json!(plan.source_tree_sha256()),
+                    ),
+                    (
+                        "registry_source_lock_sha256".into(),
+                        json!(plan.source_lock_sha256()),
+                    ),
+                    (
+                        "registry_closure_sha256".into(),
+                        json!(plan.closure_sha256()),
+                    ),
+                    (
+                        "registry_override_sha256".into(),
+                        json!(plan.override_sha256()),
+                    ),
+                ]),
+            )
         } else {
-            c.rw.push(project_dir.clone());
-        }
+            let mut c = ctx.base_cmd(
+                vec![
+                    ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
+                    "build".into(),
+                ],
+                &project_dir,
+            );
+            c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
+            if !deps.is_empty() {
+                c.env
+                    .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
+                c.ro.push(wtmp.clone());
+                if let Some(p) = &ctx.env.packages_dir {
+                    c.ro.push(p.clone());
+                }
+            }
+            if native {
+                // The mounted input stays immutable while Lake writes build artifacts.
+                c.ro.push(project_dir.clone());
+                c.rw.push(project_dir.join(".lake"));
+            } else {
+                c.rw.push(project_dir.clone());
+            }
+            (c, BTreeMap::new())
+        };
         let compared = c.clone();
-        let (_, idx) = rec
+        let (outcome, idx) = rec
             .exec(
                 "build:project",
                 StepKind::Build,
                 c,
                 true,
                 |o, head, work| classify_build("the project does not build", native, o, head, work),
-                BTreeMap::new(),
+                build_outputs,
             )
             .await;
+        if let Some(plan) = &registry_plan
+            && let Err(error) = plan.check_execution(&ctx.executor.image(), &outcome)
+        {
+            let step = &mut rec.steps[idx as usize];
+            step.verdict = StepVerdict::Fault;
+            step.reason = error.to_string();
+        }
         build_idx = Some(idx);
         // The modules the configurations compare, which are often not among the lakefile's
         // default targets. `+Module` is Lake's syntax for one module.
