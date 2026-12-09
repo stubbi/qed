@@ -1,0 +1,63 @@
+name: Generic policy research (held)
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/generic-policy/**
+      - crates/qed-verify/examples/generic_policy_profile*
+      - crates/qed-verify/examples/generic_policy_profile/**
+      - .github/workflows/generic-policy-profile.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    # One owned, reviewed research branch only. No fork, main or other PR runs.
+    if: >-
+      github.repository == 'stubbi/qed' &&
+      github.event.pull_request.head.repo.full_name == 'stubbi/qed' &&
+      github.head_ref == 'bench/generic-policy-replay-codex'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      QED_GENERIC_POLICY_RESEARCH: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Exercise actual QED policy on ordinary fixtures
+        run: bash scripts/bench/generic-policy/hosted-ci.sh
+
+      - name: Summarize research coverage
+        if: ${{ always() }}
+        run: |
+          report="$RUNNER_TEMP/generic-policy"
+          {
+            printf '## Generic immutable dependency policy experiment\n\n'
+            printf 'Held research only. No public verdict, registry admission or production latency measurement.\n\n'
+            if [[ -s "$report/completed.json" ]]; then
+              jq . "$report/completed.json"
+            else
+              printf 'Incomplete; no qualification claim.\n'
+            fi
+            for trial in "$report"/base-attestation.json "$report"/[01]-*.json; do
+              [[ -s "$trial" ]] || continue
+              jq -r '"\(.profile): \(.wall_ms) ms, policy \(.attestation.claim.result)"' "$trial"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: generic-policy-profile
+          path: ${{ runner.temp }}/generic-policy
+          retention-days: 7
+          if-no-files-found: warn
