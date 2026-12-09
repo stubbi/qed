@@ -30,7 +30,9 @@ pub use closure::{
     ToolchainModuleParts, ToolchainSelection, resolve_closure,
 };
 pub use lake::{LAKE_TRANSPORT_SCHEMA, LakeArchive, LakeMapRow, LakeMapping, LakeTransport};
-pub use lake_override::{LakeOverrideProjection, LakeOverrideVersion, project_lake_overrides};
+pub use lake_override::{
+    LakeOverrideProjection, LakeOverrideVersion, REGISTRY_LAYOUT_V1, project_lake_overrides,
+};
 pub use lake_source::{LakeGitPin, LakeSourcePins};
 pub use manifest::{Artifact, ArtifactRole, Layout, PackageVersion};
 pub use module::{

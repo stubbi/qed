@@ -112,6 +112,8 @@ fn exact_edge<'a>(
     Ok(&manifest.build.package)
 }
 
+pub const REGISTRY_LAYOUT_V1: &str = "registry-v1";
+
 /// Project a parsed flattened Git lock onto the exact selected closure. The selected descriptors
 /// must be the same manifests the plan names, not another build with the same build key. Verify
 /// all source identities and direct/inherited membership in both directions. The only emitted
@@ -123,6 +125,11 @@ pub fn project_lake_overrides(
     selected: &[&PackageVersion],
     version: LakeOverrideVersion,
 ) -> Result<LakeOverrideProjection> {
+    require(
+        plan.request().layout_version == REGISTRY_LAYOUT_V1,
+        "lake.override.layout",
+        "the fixed Lake path projection requires registry-v1",
+    )?;
     require(
         version != LakeOverrideVersion::V1_2 || source.format() != "1.3.0",
         "lake.override.version",

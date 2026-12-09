@@ -87,12 +87,20 @@ fn edge(name: &str, v: &PackageVersion) -> DependencyEdge {
     }
 }
 fn plan(roots: Vec<DependencyEdge>, packages: &[&PackageVersion]) -> ClosurePlan {
+    plan_layout(roots, packages, "registry-v1")
+}
+
+fn plan_layout(
+    roots: Vec<DependencyEdge>,
+    packages: &[&PackageVersion],
+    layout: &str,
+) -> ClosurePlan {
     let request = ClosureRequest {
         scope: Scope::Public,
         toolchain_manifest_sha256: digest('2'),
         build_profile_sha256: digest('3'),
         platform: platform(),
-        layout_version: "registry-v1".into(),
+        layout_version: layout.into(),
         dependencies: roots,
     };
     let tc_roots = ["Init".into()];
@@ -302,5 +310,20 @@ fn refuses_direct_or_transitive_aliases_even_when_the_closure_is_valid() {
             LakeOverrideVersion::V1_3
         )
         .is_err()
+    );
+}
+
+#[test]
+fn fixed_override_layout_refuses_another_qualified_plan_layout() {
+    let pins = LakeSourcePins::parse(OLD).unwrap();
+    let mut selected = manifest(&pins.pins()[0], "Batteries", vec![]);
+    selected.mount_layout.version = "other-layout".into();
+    let closure = plan_layout(
+        vec![edge(&pins.pins()[0].name, &selected)],
+        &[&selected],
+        "other-layout",
+    );
+    assert!(
+        project_lake_overrides(&pins, &closure, &[&selected], LakeOverrideVersion::V1_2).is_err()
     );
 }
