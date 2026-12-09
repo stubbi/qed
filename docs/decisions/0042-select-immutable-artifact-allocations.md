@@ -9,9 +9,9 @@ a versioned key. It changes neither the current verifier nor its existing blobs.
 ## Context
 
 The package registry needs exact bytes, immutable publication and the same
-artifact identity on the worker and external interfaces. The held conditional
-artifact port requires conditional writes without overwrite and reads by exact
-provider version.
+artifact identity on the worker and external interfaces. An earlier conditional
+publication proposal required conditional writes without overwrite and reads by
+exact provider version. That unused alternative is superseded by this decision.
 
 Hetzner's [supported actions](https://docs.hetzner.com/storage/object-storage/supported-actions/)
 state that conditional PUT and DELETE operations on versioned buckets are
@@ -23,9 +23,9 @@ version receipts, permissions or retention.
 
 ## Decision
 
-Keep the conditional-create model for a provider that independently qualifies it.
-For the existing versioned provider, use a separate held model. It has two
-identities:
+Use the versioned allocation model as the only implemented storage protocol.
+A conditional-create protocol for a different provider would need a new reviewed
+decision and qualification. The allocation model has two identities:
 
 - A logical artifact is the exact visibility scope, SHA-256 and byte length.
   Scope is resolved and authorized by the trusted side. A private digest confers
@@ -129,8 +129,8 @@ version retention cannot be established.
 
 ## Qualification
 
-The held core alternative models this coordinator and fake database and
-versioned provider ports. Tests cover competing allocations for the same
+The held core implements this coordinator and its record and versioned
+provider ports. Tests cover competing allocations for the same
 content, private scope isolation, incomplete and ambiguous responses,
 interrupted readback and selection, fencing, immutable record conflicts and
 lookup of an exact selected version. A fake port does not establish real

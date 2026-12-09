@@ -1,7 +1,5 @@
 //! Scoped logical keys and exact immutable provider references.
 
-use uuid::Uuid;
-
 use super::{ArtifactError, ArtifactResult};
 use crate::package::Scope;
 
@@ -69,88 +67,12 @@ impl ArtifactDigest {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-
-    fn content_path(&self) -> String {
-        format!("sha256/{}/{}", &self.sha256[..2], self.sha256)
-    }
 }
 
 pub(super) fn scoped_path(scope: Scope, key: &str) -> String {
     match scope {
         Scope::Public => key.into(),
         Scope::Owner { owner_id } => format!("owners/{owner_id}/{key}"),
-    }
-}
-
-/// One input object of a particular immutable writer generation. A failed or ambiguous
-/// conditional creation cannot be resumed by reading the newest staged object.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StageKey {
-    scope: Scope,
-    generation: Uuid,
-    artifact: ArtifactDigest,
-}
-
-impl StageKey {
-    pub fn new(scope: Scope, generation: Uuid, artifact: ArtifactDigest) -> ArtifactResult<Self> {
-        if !scope_valid(scope) || generation.is_nil() {
-            return Err(ArtifactError::InvalidIdentity(
-                "staging scope or generation",
-            ));
-        }
-        Ok(Self {
-            scope,
-            generation,
-            artifact,
-        })
-    }
-
-    pub fn scope(&self) -> Scope {
-        self.scope
-    }
-
-    pub fn generation(&self) -> Uuid {
-        self.generation
-    }
-
-    pub fn artifact(&self) -> &ArtifactDigest {
-        &self.artifact
-    }
-
-    pub fn storage_path(&self) -> String {
-        scoped_path(
-            self.scope,
-            &format!("tmp/{}/{}", self.generation, self.artifact.content_path()),
-        )
-    }
-}
-
-/// The immutable content address within one visibility scope. Its byte length remains part of the
-/// checked descriptor even though the storage path is selected by the digest.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FinalKey {
-    scope: Scope,
-    artifact: ArtifactDigest,
-}
-
-impl FinalKey {
-    pub fn new(scope: Scope, artifact: ArtifactDigest) -> ArtifactResult<Self> {
-        if !scope_valid(scope) {
-            return Err(ArtifactError::InvalidIdentity("final artifact scope"));
-        }
-        Ok(Self { scope, artifact })
-    }
-
-    pub fn scope(&self) -> Scope {
-        self.scope
-    }
-
-    pub fn artifact(&self) -> &ArtifactDigest {
-        &self.artifact
-    }
-
-    pub fn storage_path(&self) -> String {
-        scoped_path(self.scope, &self.artifact.content_path())
     }
 }
 
@@ -197,6 +119,3 @@ impl<K> Version<K> {
         &self.version_id
     }
 }
-
-pub type StageVersion = Version<StageKey>;
-pub type FinalVersion = Version<FinalKey>;

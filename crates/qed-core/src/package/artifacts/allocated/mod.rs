@@ -1,8 +1,8 @@
-//! Alternative held publication model for versioned providers without conditional PUT.
+//! Immutable publication for versioned providers, without conditional PUT.
 //! Physical allocation keys are never reused; an exact verified version is selected by an
-//! atomic scoped record transaction. The conditional-capable port remains separate.
+//! atomic scoped record transaction. The selected protocol is specified in ADR 0042.
 //!
-//! No real provider, database or entitlement adapter is supplied here.
+//! The provider and database adapters are held. There is no runtime construction or entitlement.
 
 mod coordinator;
 mod identity;

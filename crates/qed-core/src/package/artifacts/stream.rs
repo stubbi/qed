@@ -71,7 +71,7 @@ struct Input {
     complete: Arc<AtomicBool>,
 }
 
-/// Verify bytes while the trusted staging adapter consumes them. The completion flag is set only
+/// Verify bytes while the trusted allocation adapter consumes them. The completion flag is set only
 /// after the exact stream reaches EOF, and the independent exact read still has to succeed.
 pub(super) fn checked_input(
     source: ArtifactStream,
@@ -101,4 +101,100 @@ pub(super) fn checked_input(
         }
     });
     (Box::pin(verified), complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(bytes: &[u8]) -> ArtifactDigest {
+        ArtifactDigest::new(crate::sha256_hex(bytes), bytes.len() as u64).unwrap()
+    }
+
+    fn input(chunks: Vec<Vec<u8>>) -> ArtifactStream {
+        Box::pin(stream::iter(chunks.into_iter().map(Ok)))
+    }
+
+    #[tokio::test]
+    async fn empty_artifact_is_valid_but_empty_chunk_is_not() {
+        let expected = digest(b"");
+        verify(input(vec![]), &expected).await.unwrap();
+        let (mut checked, complete) = checked_input(input(vec![]), &expected);
+        assert!(!complete.load(Ordering::Acquire));
+        assert!(checked.next().await.is_none());
+        assert!(complete.load(Ordering::Acquire));
+        assert_eq!(
+            verify(input(vec![vec![]]), &expected).await.unwrap_err(),
+            ArtifactError::ChunkBounds
+        );
+        let (mut checked, complete) = checked_input(input(vec![vec![]]), &expected);
+        assert_eq!(checked.next().await, Some(Err(ArtifactError::ChunkBounds)));
+        assert!(checked.next().await.is_none());
+        assert!(!complete.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn both_stream_paths_reject_short_long_wrong_digest_and_oversized_chunks() {
+        let expected = digest(b"abc");
+        for (bytes, error) in [
+            (b"ab".to_vec(), ArtifactError::LengthMismatch),
+            (b"abcd".to_vec(), ArtifactError::LengthMismatch),
+            (b"xyz".to_vec(), ArtifactError::DigestMismatch),
+            (vec![0; MAX_CHUNK_BYTES + 1], ArtifactError::ChunkBounds),
+        ] {
+            assert_eq!(
+                verify(input(vec![bytes.clone()]), &expected)
+                    .await
+                    .unwrap_err(),
+                error
+            );
+            let (mut checked, complete) = checked_input(input(vec![bytes]), &expected);
+            let mut failure = None;
+            while let Some(chunk) = checked.next().await {
+                if let Err(error) = chunk {
+                    failure = Some(error);
+                }
+            }
+            assert_eq!(failure, Some(error));
+            assert!(!complete.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_bytes_are_incomplete_until_eof_and_stream_errors_never_complete() {
+        let expected = digest(b"abc");
+        let (mut checked, complete) =
+            checked_input(input(vec![b"a".to_vec(), b"bc".to_vec()]), &expected);
+        assert_eq!(checked.next().await, Some(Ok(b"a".to_vec())));
+        assert_eq!(checked.next().await, Some(Ok(b"bc".to_vec())));
+        assert!(!complete.load(Ordering::Acquire));
+        assert!(checked.next().await.is_none());
+        assert!(complete.load(Ordering::Acquire));
+
+        let failed = || -> ArtifactStream {
+            Box::pin(stream::iter([
+                Ok(b"abc".to_vec()),
+                Err(ArtifactError::StoreFailure),
+            ]))
+        };
+        assert_eq!(
+            verify(failed(), &expected).await.unwrap_err(),
+            ArtifactError::StoreFailure
+        );
+        let (mut checked, complete) = checked_input(failed(), &expected);
+        assert_eq!(checked.next().await, Some(Ok(b"abc".to_vec())));
+        assert_eq!(checked.next().await, Some(Err(ArtifactError::StoreFailure)));
+        assert!(checked.next().await.is_none());
+        assert!(!complete.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_bounded_artifact_cannot_consume_unbounded_chunks() {
+        let mut verification =
+            Verification::new(ArtifactDigest::new("a".repeat(64), MAX_CHUNKS + 1).unwrap());
+        for _ in 0..MAX_CHUNKS {
+            verification.push(b"a").unwrap();
+        }
+        assert_eq!(verification.push(b"a"), Err(ArtifactError::ChunkBounds));
+    }
 }

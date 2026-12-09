@@ -48,6 +48,7 @@ struct State {
     wrong_read_version: bool,
     corrupt_read: bool,
     truncate_read: bool,
+    pending_read: bool,
     fail_receipt: bool,
     fail_selection: bool,
     ambiguous_selection: bool,
@@ -229,6 +230,12 @@ impl AllocationPort for Fake {
     ) -> ArtifactResult<ExactRead<AllocationVersion>> {
         let mut state = self.inner.lock().unwrap();
         state.readbacks.push(version.clone());
+        if state.pending_read {
+            return Ok(ExactRead {
+                version: version.clone(),
+                chunks: Box::pin(stream::pending()),
+            });
+        }
         let (_, bytes) = state
             .objects
             .get(&version.key().storage_path())
@@ -294,6 +301,22 @@ fn generation_scope_provider_and_writer_are_explicit_identities() {
     );
     assert!(WriterFence::new(Uuid::nil(), 1).is_err());
     assert!(WriterFence::new(Uuid::from_u128(1), 0).is_err());
+    assert!(StoreId::new("A".repeat(64)).is_err());
+    assert!(ArtifactDigest::new("A".repeat(64), 1).is_err());
+    assert!(ArtifactDigest::new("a".repeat(64), (1 << 30) + 1).is_err());
+    let store = StoreId::new("a".repeat(64)).unwrap();
+    for invalid in [
+        "".into(),
+        "null".into(),
+        "bad\nversion".into(),
+        "a".repeat(1025),
+    ] {
+        assert!(Version::new(store.clone(), p.clone(), invalid).is_err());
+    }
+    assert_eq!(
+        p.storage_path(),
+        format!("allocations/{generation}/{}", p.artifact().sha256())
+    );
 }
 
 #[tokio::test]
@@ -654,4 +677,39 @@ async fn a_timed_out_dispatched_write_never_reuses_its_generation() {
     assert_eq!(state.allocations.len(), 2);
     assert_eq!(state.writes, 1);
     assert_eq!(state.receipts.len(), 1);
+}
+
+#[tokio::test]
+async fn a_timed_out_exact_readback_retains_only_its_receipt_and_never_selects() {
+    let fake = Fake::default();
+    let c = Allocations::new(&fake, &fake, Duration::from_millis(20)).unwrap();
+    let a = digest(b"module");
+    let r = c
+        .begin_upload(Scope::Public, writer(1), a.clone(), input(b"module"))
+        .await
+        .unwrap();
+    fake.inner.lock().unwrap().pending_read = true;
+    assert_eq!(
+        c.verify_and_select(&r).await.unwrap_err(),
+        ArtifactError::Timeout("verify exact allocation version")
+    );
+    {
+        let state = fake.inner.lock().unwrap();
+        assert!(state.selected.is_empty());
+        assert_eq!(state.receipts.len(), 1);
+        assert_eq!(state.writes, 1);
+    }
+    fake.inner.lock().unwrap().pending_read = false;
+    assert_eq!(
+        c.verify_and_select(&r).await.unwrap().version(),
+        r.version()
+    );
+    fake.inner.lock().unwrap().pending_read = true;
+    assert_eq!(
+        c.lookup(Scope::Public, a).await.unwrap_err(),
+        ArtifactError::Timeout("verify exact allocation version")
+    );
+    let state = fake.inner.lock().unwrap();
+    assert_eq!(state.selected.len(), 1);
+    assert_eq!(state.writes, 1);
 }

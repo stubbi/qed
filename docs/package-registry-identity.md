@@ -110,11 +110,12 @@ paths must use the same authorized selection and plan rather than separate resol
 
 The next data adapter must use the same scoped build key and immutable manifest digest
 on both the worker and external reads. Existing log and module blob methods do not
-establish exact object version publication. The [held artifact port](package-artifact-port.md)
-models conditional creation and exact-version verification, without claiming provider
-support. The existing provider does not support conditional writes on versioned buckets.
-A separate reviewed allocation and database-selection protocol is needed before enabling
-that provider. A verified byte read is not a proof verdict.
+establish exact object version publication. The held [artifact allocation protocol](package-artifact-port.md)
+selects an independently verified immutable version through a scope-bound Postgres
+transaction. It avoids conditional writes at a shared digest key, which the current
+provider does not support on versioned buckets. The real provider's exact-version,
+permission, retention and restore semantics remain qualification gates. A verified byte
+read is not a proof verdict.
 
 The database migration and lookup should be additive. Record immutable package manifests,
 scoped build keys, exact artifact versions and admission evidence separately. The
