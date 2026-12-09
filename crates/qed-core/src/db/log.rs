@@ -96,7 +96,11 @@ pub async fn publish_key(pool: &PgPool, k: &PublishedKey) -> anyhow::Result<()> 
     Ok(())
 }
 
-pub async fn insert_anchor(pool: &PgPool, seq: u64, a: &AnchoredEntry) -> anyhow::Result<()> {
+pub async fn insert_anchor<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    seq: u64,
+    a: &AnchoredEntry,
+) -> anyhow::Result<()> {
     sqlx::query(
         "insert into log_head_anchors (seq, service, url, entry_uuid, log_index, log_id, integrated_time, body, inclusion_proof,
                                        signed_entry_timestamp)
@@ -111,29 +115,9 @@ pub async fn insert_anchor(pool: &PgPool, seq: u64, a: &AnchoredEntry) -> anyhow
     .bind(&a.body)
     .bind(serde_json::to_value(&a.inclusion_proof)?)
     .bind(&a.signed_entry_timestamp)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
-}
-
-/// Heads that were signed but not yet anchored.
-pub async fn unanchored_heads(pool: &PgPool) -> anyhow::Result<Vec<SignedHead>> {
-    let rows = sqlx::query(
-        "select h.seq, h.head, h.key_id, h.signature from log_heads h
-         where not exists (select 1 from log_head_anchors a where a.seq = h.seq and a.service = 'rekor') order by h.seq",
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(SignedHead {
-                seq: r.try_get::<i64, _>("seq")? as u64,
-                head: r.try_get("head")?,
-                key_id: r.try_get("key_id")?,
-                signature: r.try_get("signature")?,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

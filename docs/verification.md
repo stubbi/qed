@@ -1036,17 +1036,31 @@ them, and may not write heads, anchors or keys; only the signer's role may appen
 
 **Signed heads.** `qed-worker sign`, a process of its own that holds the key and runs no
 verification, signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when it moved:
-Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It signs only a chain that verifies and
-contains the last head it signed, and anchors only heads that are entries of that chain and carry
-its signature (ADR 0015). The key id is `ed25519:` and the first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
-(PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
+Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It reads the whole chain from genesis in a repeatable-read snapshot, in pages of at most 1,024
+entries. Every seal and link, including the old prefix, must verify. The last signed head must
+name an entry of that chain and carry the current key's signature (ADR 0015). A dedicated
+signer session lock is acquired before the snapshot; it never blocks the worker's append lock.
+Retain the single Recreate signer deployment. Do not run an older sign-head binary alongside it,
+since that binary does not take this lock. Only after the entire snapshot has passed does the
+signer commit new heads together.
+
+A new head is at most 4,096 entries beyond the last signed head (the maximum inclusion
+suffix), with a final head at the end of the observed chain when space remains. At most eight
+new heads are written on one pass. The next pass resumes at the latest committed head, including
+after a restart. Existing historical intervals are not rewritten. The signature format and
+one-hour default cadence are unchanged. The key id is `ed25519:` and the first 16 hex digits of
+the SHA-256 of the public key. Public keys are published in `signing_keys` (PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
 attestation still has the digest the log sealed (an attestation edited in the database is found),
 and the latest head's signature.
 
 **Rekor.** Each signed head is also submitted to the public Sigstore Rekor log as a `hashedrekord`
 entry (Ed25519ph over SHA-512 of the head message). The worker stores the log index, the integrated
-time and the inclusion proof, and checks the proof (RFC 9162) before it stores it. The client is
-behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
+time and the inclusion proof, and checks the artifact, key, signature and proof (RFC 9162) before
+it stores it. When anchoring is enabled, every unanchored stored head is first checked against
+the full validated snapshot and current key. Each pass submits at most eight of the oldest
+unanchored heads, sequentially, with a 60-second deadline per request. Each checked anchor
+commits separately; a failure preserves both the signed heads and earlier anchors for the next
+pass. Existing anchors are not submitted again. The client is behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
 submitted to Rekor in this work.
 
 **Public mirror (design).** A static, append-only copy of the log in object storage: one file per

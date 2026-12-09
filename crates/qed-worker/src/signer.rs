@@ -9,16 +9,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use qed_core::db::{log as dblog, record};
-use qed_core::log::{LogSigner, names_entry, publish_key, verify_chain, verify_head};
-use qed_core::rekor::{TransparencyLog, check_entry, hashedrekord_for_head};
+use qed_core::db::log as dblog;
+use qed_core::log::{LogSigner, publish_key, verify_head};
+use qed_core::rekor::{TransparencyLog, check_entry, check_head_entry, hashedrekord_for_head};
 use qed_core::shutdown::Shutdown;
 use sqlx::PgPool;
 
 use crate::app::App;
 use crate::config::Config;
 
-/// Sign the current head if it moved, then anchor every head not yet anchored. Does nothing when
+mod database;
+mod plan;
+
+/// Sign bounded checkpoints if the chain moved, then anchor a bounded oldest-head batch. Does nothing when
 /// the worker has no key.
 pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
     let Some(signer) = &app.signer else {
@@ -27,8 +30,8 @@ pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
     sign_and_anchor_with(&app.pool, signer, app.rekor.as_deref()).await
 }
 
-/// Sign the current head if it moved, then anchor every head not yet anchored. The chain is
-/// re-checked in full first. Nothing is signed or anchored when the chain does not verify, when
+/// Sign bounded checkpoints if the chain moved, then anchor a bounded oldest-head batch. The chain is
+/// re-checked in full first, including its old prefix. Backlog remains queued for later passes. Nothing is signed or anchored when the chain does not verify, when
 /// the last signed head is not an entry of it, or when a head to anchor is not an entry of it or
 /// lacks this key's signature.
 pub async fn sign_and_anchor_with(
@@ -36,54 +39,58 @@ pub async fn sign_and_anchor_with(
     signer: &LogSigner,
     rekor: Option<&dyn TransparencyLog>,
 ) -> anyhow::Result<Option<u64>> {
-    dblog::publish_key(pool, &publish_key(&signer.verifying_key())?).await?;
-    let entries = record::all_entries(pool).await?;
-    let Some(head) =
-        verify_chain(&entries).map_err(|e| anyhow::anyhow!("the log does not verify: {e}"))?
-    else {
-        return Ok(None);
-    };
-    let latest = dblog::latest_head(pool).await?;
-    let key = signer.verifying_key();
-    if let Some(l) = &latest {
-        // A head with this key's signature is one this signer wrote. After a key rotation the
-        // last head carries the old key; signing resumes once a head of the new key is stored by
-        // `qed-worker sign-head`, run by the operator.
-        anyhow::ensure!(
-            names_entry(&entries, l.seq, &l.head) && verify_head(&key, l),
-            "the last signed head (seq {}) is not an entry of the chain signed with key {}: the \
-             chain was rewritten or the head was not signed by this signer; nothing is signed \
-             until this is resolved",
-            l.seq,
-            signer.key_id()
-        );
-    }
-    let mut signed = None;
-    if latest.as_ref().map(|h| h.seq) != Some(head.seq) {
-        let h = signer.sign_head(head.seq, &head.entry_sha256);
-        if dblog::insert_head(pool, &h).await? {
-            tracing::info!(seq = h.seq, head = %h.head, key = %h.key_id, "signed the log head");
-            signed = Some(h.seq);
+    let mut connection = database::lock(pool).await?;
+    let result = sign_locked(&mut connection, signer, rekor).await;
+    // Release explicitly on normal return and error. Cancellation still closes
+    // the dedicated session rather than putting a held lock into the pool.
+    let unlocked = database::unlock(&mut connection).await;
+    match result {
+        Ok(signed) => {
+            unlocked?;
+            Ok(signed)
+        }
+        Err(error) => {
+            if let Err(unlock_error) = unlocked {
+                tracing::warn!(%unlock_error, "signer session will close with its lock");
+            }
+            Err(error)
         }
     }
+}
+
+async fn sign_locked(
+    connection: &mut sqlx::PgConnection,
+    signer: &LogSigner,
+    rekor: Option<&dyn TransparencyLog>,
+) -> anyhow::Result<Option<u64>> {
+    let pass = database::sign_snapshot(connection, signer, rekor.is_some()).await?;
+    if let Some(seq) = pass.signed {
+        tracing::info!(seq, validated_seq = pass.validated_seq, remaining_unsigned = pass.remaining_unsigned, key = %signer.key_id(), "signed log checkpoints");
+    }
     if let Some(rekor) = rekor {
-        for h in dblog::unanchored_heads(pool).await? {
-            anyhow::ensure!(
-                names_entry(&entries, h.seq, &h.head) && verify_head(&key, &h),
-                "the head at seq {} is not an entry of the chain signed with key {}; it is not \
-                 anchored",
-                h.seq,
-                signer.key_id()
-            );
+        let key = signer.verifying_key();
+        let published = publish_key(&key)?;
+        for h in pass.anchors {
+            anyhow::ensure!(verify_head(&key, &h), "anchor candidate signature differs");
+            if !database::needs_anchor(connection, &h, &published).await? {
+                continue;
+            }
             let proposed = hashedrekord_for_head(signer, &h)?;
             let entry =
                 tokio::time::timeout(Duration::from_secs(60), rekor.submit(&proposed)).await??;
             check_entry(&proposed, &entry)?;
-            dblog::insert_anchor(pool, h.seq, &entry).await?;
+            check_head_entry(&key, &h, &entry)?;
+            dblog::insert_anchor(&mut *connection, h.seq, &entry).await?;
             tracing::info!(seq = h.seq, rekor_index = entry.log_index, uuid = %entry.uuid, "anchored the head in Rekor");
         }
+        if pass.remaining_unanchored > 0 {
+            tracing::info!(
+                remaining = pass.remaining_unanchored,
+                "signed heads remain queued for Rekor"
+            );
+        }
     }
-    Ok(signed)
+    Ok(pass.signed)
 }
 
 /// `qed-worker sign-head`: sign the head now and anchor it, as [`serve`] does once. It needs the
@@ -149,3 +156,6 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
