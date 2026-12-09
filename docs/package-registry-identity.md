@@ -136,7 +136,10 @@ length measurements. Each mapping row matches exactly one module; duplicate or m
 matches fail. The helper measures the ordinary `.olean` or all five split module parts
 and the `.ilean`, `.c` and original `.trace` bytes in separate lists. It does not extract
 archives or establish that the producer files are their members. It checks file identities
-before and after reading and does not follow links. The initial limits are 8192 modules,
+before and after reading and does not follow symbolic links. Lake may share the producer
+and cache archive inode. The caller freezes all writers and hardlink aliases across the
+selected roots, or first copies the bytes into an independently owned private tree. A
+per-file identity check alone is not a global freeze. The initial limits are 8192 modules,
 16 MiB per map and archive, 64 MiB per other file, and 512 MiB across all reads.
 
 On the native 4.36.0 Batteries fixture, this helper associated 187 mapped archives

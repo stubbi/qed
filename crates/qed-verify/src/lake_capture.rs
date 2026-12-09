@@ -1,6 +1,8 @@
 //! Measure stock Lake transport files from a frozen, trusted-side build copy. This is held code.
 //! The caller selects the project, isolated cache, mapping and complete own module list and must
-//! have stopped every writer before calling. A capture names bytes, not archive membership or
+//! have stopped every writer, including writers through every hardlink alias, before calling.
+//! If the absence of external mutable aliases is not established, copy the inputs into a
+//! trusted private tree first. A capture names bytes, not archive membership or
 //! checked declarations. The later isolated archive readback and import-view checks are separate.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +101,7 @@ fn identity(m: &Metadata) -> (u64, u64, u64, u32, i64, i64, i64, i64) {
     )
 }
 
-/// Read a known canonical descendant with no links, and compare the path and descriptor before
+/// Read a known canonical descendant without symbolic links, and compare the path and descriptor before
 /// and after hashing. Only the small raw map needs its bytes retained in memory.
 fn read_exact(
     path: &Path,
