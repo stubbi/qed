@@ -11,6 +11,8 @@ use uuid::Uuid;
 // The current consumer stages at most eight separate public package selections. A later
 // dependent capture profile may impose a smaller limit, never weaken this validation.
 pub const MAX_REGISTRY_DEPENDENCIES: usize = 8;
+/// Own package, toolchain, and synthetic root consume three of the eight observer slots.
+pub const MAX_REGISTRY_CAPTURE_DEPENDENCIES: usize = 5;
 
 /// The precise admission used for one flattened lock pin. This per-run coordinate is
 /// intentionally stricter than the content identity (`DependencyEdge`): readmission of
@@ -74,6 +76,31 @@ impl RegistryDependencyEvidence {
             && self.signed_head_sha256 == other.signed_head_sha256
             && self.signing_key_sha256 == other.signing_key_sha256
     }
+}
+
+pub const DEPENDENT_COVERAGE_SCHEMA: &str = "qed.registry-package-coverage/v3";
+pub const DEPENDENT_VIEW_SCHEMA: &str = "qed.ordinary-package-import-view/v2";
+
+/// Explicit root slots of the dependent package's full fresh replay. These are
+/// immutable origins, not the observation's ephemeral filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RegistryCoverageRoot {
+    Toolchain { manifest_sha256: String },
+    Local { source_tree_sha256: String },
+    Dependency { manifest_sha256: String },
+    Synthetic { olean_sha256: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryDependentCoverage {
+    pub dependencies: Vec<RegistryDependencyEvidence>,
+    pub closure_sha256: String,
+    pub override_sha256: String,
+    pub own_modules: Vec<String>,
+    pub replay_modules: Vec<String>,
+    pub roots: Vec<RegistryCoverageRoot>,
 }
 
 /// A selection with its own frozen lock and committed (independently authenticated)
@@ -149,6 +176,14 @@ pub fn validate_registry_lineage(
     // Validate all direct edges against exact selected identities before following them.
     for selection in selected {
         let direct = &selection.manifest.build.dependency_edges;
+        require(
+            direct.iter().map(|edge| edge.name.as_str()).eq(selection
+                .source_pins
+                .direct_pins()
+                .map(|pin| pin.name.as_str())),
+            "lineage.edges",
+            "committed direct edge order differs from selected package lock",
+        )?;
         require(
             direct.len() <= selected.len(),
             "lineage.edges",

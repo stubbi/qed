@@ -4289,22 +4289,38 @@ async fn run_project_input(
     // An independent package artifact eligibility finding does not change the
     // ordinary proof verdict. Only a passing captured package can be admitted.
     let registry_package = if let (Some(prepared), Some(root)) = (
-        registry_plan.as_ref().filter(|p| p.dependencies.is_empty()),
+        registry_plan.as_ref().filter(|p| {
+            p.dependencies.len() <= crate::import_observation::MAX_PACKAGE_DEPENDENCIES
+        }),
         root.as_deref(),
     ) {
         if rec.decided() {
             None
         } else {
-            let result = registry_capture::capture(
-                &mut rec,
-                ctx,
-                prepared.spec(ctx),
-                &prepared.plan,
-                &project_dir,
-                &modules,
-                root,
-                &export,
-            )
+            let result = async {
+                if !prepared.dependencies.is_empty() {
+                    let request = registry.ok_or_else(|| {
+                        anyhow::anyhow!("registry dependency capture lost its resolver")
+                    })?;
+                    prepared
+                        .confirm_capture(request.resolver, request.profile)
+                        .await?;
+                }
+                let selected = prepared.selected_packages.iter().collect::<Vec<_>>();
+                registry_capture::capture(
+                    &mut rec,
+                    ctx,
+                    prepared.spec(ctx, &selected),
+                    &prepared.plan,
+                    &project_dir,
+                    &modules,
+                    &solution_modules,
+                    &prepared.dependencies,
+                    root,
+                    &export,
+                )
+                .await
+            }
             .await;
             let status = rec
                 .trusted_at_counted(

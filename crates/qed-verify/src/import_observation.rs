@@ -53,6 +53,26 @@ pub struct Root {
     pub role: RootRole,
 }
 
+// A separately qualified ordinary package profile: exact fixed root slots, with
+// one slot per already selected immutable dependency. Other observation modes
+// continue to require role uniqueness and do not gain this layout.
+pub(super) use qed_core::package::MAX_REGISTRY_CAPTURE_DEPENDENCIES as MAX_PACKAGE_DEPENDENCIES;
+pub(super) fn package_root_role(index: usize, dependencies: usize, mode: Mode) -> Option<RootRole> {
+    if !(1..=MAX_PACKAGE_DEPENDENCIES).contains(&dependencies) {
+        return None;
+    }
+    match index {
+        0 => Some(RootRole::Toolchain),
+        1 => Some(RootRole::Solution),
+        i if i < 2 + dependencies => Some(RootRole::Dependency),
+        i if i == 2 + dependencies && mode == Mode::Fresh => Some(RootRole::Synthetic),
+        _ => None,
+    }
+}
+pub(super) fn package_root_count(dependencies: usize, mode: Mode) -> usize {
+    2 + dependencies + usize::from(mode == Mode::Fresh)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Import {
@@ -353,6 +373,7 @@ pub fn bind_with(
         mode,
         target,
         observer,
+        None,
         |_, region, path, metadata| hash_exact(path, metadata, region.bytes),
     )
 }
@@ -363,6 +384,7 @@ fn bind_using(
     mode: Mode,
     target: &str,
     observer: Observer,
+    package_dependencies: Option<usize>,
     mut resolve: impl FnMut(&Root, &Region, &Path, &std::fs::Metadata) -> anyhow::Result<String>,
 ) -> anyhow::Result<BoundObservation> {
     let l4_module = observer == Observer::Lean4Lean && mode == Mode::Module;
@@ -406,6 +428,16 @@ fn bind_using(
         !roots.is_empty() && roots.len() <= 8 && report.roots.len() == roots.len(),
         "import observation root count differs"
     );
+    if let Some(n) = package_dependencies {
+        ensure!(
+            roots.len() == package_root_count(n, mode)
+                && roots
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| package_root_role(i, n, mode) == Some(r.role)),
+            "ordinary dependency package root slots differ"
+        );
+    }
     let tc: Vec<_> = roots
         .iter()
         .enumerate()
@@ -430,7 +462,8 @@ fn bind_using(
                 && r.path != Path::new("/")
                 && roots[..i].iter().all(|p| !r.path.starts_with(&p.path)
                     && !p.path.starts_with(&r.path)
-                    && p.role != r.role),
+                    && (p.role != r.role
+                        || (package_dependencies.is_some() && r.role == RootRole::Dependency))),
             "import observation root is not the exact distinct canonical input"
         );
     }

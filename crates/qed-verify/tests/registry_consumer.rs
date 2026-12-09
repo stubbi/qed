@@ -930,7 +930,7 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
     assert!(out.attestation.check_seal());
     assert!(
         out.registry_package.is_none(),
-        "dependent packages are not admitted by this profile"
+        "the fake executor did not establish independent package capture coverage"
     );
     if mode != Mode::ReplayRejected {
         assert_eq!(
@@ -964,6 +964,13 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
             let s = step(&out, "build:registry-project");
             assert!(s.counts);
             assert_eq!(s.verdict, StepVerdict::Ok);
+            if mode == Mode::Selected {
+                let capture = step(&out, "capture:registry-package");
+                assert!(
+                    !capture.counts && capture.verdict == StepVerdict::Fault,
+                    "optional capture fault must preserve the ordinary pass"
+                );
+            }
             let selected = &resolver.evidence.lock().unwrap();
             assert_eq!(
                 s.outputs["registry_dependencies"],

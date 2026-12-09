@@ -1,7 +1,8 @@
 //! Registry producer entry into the ordinary project verification pipeline.
 //!
 //! The consumer builds against independently admitted public packages using exact
-//! lock pins and full ordinary replay. Package capture remains dependency-free.
+//! lock pins and full ordinary replay. Only the bounded, independently measured
+//! package capture profile may later publish its own output.
 
 use super::{
     Context, Executor, Outcome, ProjectSpec,
@@ -21,8 +22,8 @@ use qed_core::{
     attestation::ProjectSubject,
     package::{
         BuildInputs, ClosurePlan, ClosureRequest, DependencyEdge, LakeSourcePins,
-        PACKAGE_BUILD_SCHEMA, REGISTRY_LAYOUT_V1, RegistryBuildProfile, Scope, SelectedPackage,
-        SourceTree, ToolchainManifest, ToolchainSelection, resolve_closure,
+        PACKAGE_BUILD_SCHEMA, PackageVersion, REGISTRY_LAYOUT_V1, RegistryBuildProfile, Scope,
+        SelectedPackage, SourceTree, ToolchainManifest, ToolchainSelection, resolve_closure,
     },
     project::RepoId,
 };
@@ -56,6 +57,8 @@ pub(super) struct PreparedRegistryProducer {
     closure: ClosurePlan,
     pub plan: RegistryBuildPlan,
     pub dependencies: Vec<RegistryDependencyEvidence>,
+    pub selected_packages: Vec<PackageVersion>,
+    pins: LakeSourcePins,
 }
 
 impl PreparedRegistryProducer {
@@ -69,7 +72,25 @@ impl PreparedRegistryProducer {
             })
             .collect()
     }
-    pub fn spec<'b>(&'b self, ctx: &'b Context<'b>) -> RegistryBuildSpec<'b> {
+    pub async fn confirm_capture(
+        &self,
+        resolver: &dyn RegistryDependencyResolver,
+        profile: RegistryProducerProfile<'_>,
+    ) -> anyhow::Result<()> {
+        confirm_lock(
+            &self.pins,
+            profile,
+            resolver,
+            &self.dependencies,
+            tokio::time::Instant::now() + RESOLUTION_TIMEOUT,
+        )
+        .await
+    }
+    pub fn spec<'b>(
+        &'b self,
+        ctx: &'b Context<'b>,
+        selected: &'b [&'b PackageVersion],
+    ) -> RegistryBuildSpec<'b> {
         RegistryBuildSpec {
             work: &ctx.work,
             toolchain: &ctx.env.toolchain_dir,
@@ -78,7 +99,7 @@ impl PreparedRegistryProducer {
             inputs: &self.inputs,
             source_tree: &self.source,
             closure: &self.closure,
-            selected_packages: &[],
+            selected_packages: selected,
             timeout: Duration::from_secs(ctx.env.step_timeout_secs),
         }
     }
@@ -271,7 +292,10 @@ pub(super) async fn prepare(
             selected_packages: &manifests,
             timeout,
         })?;
-        let dependencies = dependencies.into_iter().map(|d| d.evidence).collect();
+        let (dependencies, selected_packages) = dependencies
+            .into_iter()
+            .map(|d| (d.evidence, d.manifest))
+            .unzip();
         Ok::<_, anyhow::Error>(PreparedRegistryProducer {
             toolchain: selected_toolchain,
             build: selected_build,
@@ -280,6 +304,8 @@ pub(super) async fn prepare(
             closure,
             plan,
             dependencies,
+            selected_packages,
+            pins: selected_pins,
         })
     })
     .await??;

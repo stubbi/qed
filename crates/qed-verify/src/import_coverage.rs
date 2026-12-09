@@ -36,6 +36,22 @@ pub(super) struct View<'a> {
 
 impl<'a> View<'a> {
     pub(super) fn new(bound: &'a BoundObservation, mode: Mode, observer: Observer) -> Result<Self> {
+        Self::with_profile(bound, mode, observer, None)
+    }
+    pub(super) fn new_package(
+        bound: &'a BoundObservation,
+        mode: Mode,
+        observer: Observer,
+        dependencies: usize,
+    ) -> Result<Self> {
+        Self::with_profile(bound, mode, observer, Some(dependencies))
+    }
+    fn with_profile(
+        bound: &'a BoundObservation,
+        mode: Mode,
+        observer: Observer,
+        package_dependencies: Option<usize>,
+    ) -> Result<Self> {
         let r = &bound.observation;
         let l4 = observer == Observer::Lean4Lean;
         let independent_module = l4 && mode == Mode::Module;
@@ -73,6 +89,19 @@ impl<'a> View<'a> {
                 && bound.parts.len() <= 10240,
             "import coverage bounds or search order differ",
         )?;
+        if let Some(n) = package_dependencies {
+            require(
+                (1..=crate::import_observation::MAX_PACKAGE_DEPENDENCIES).contains(&n)
+                    && r.roots.len() == crate::import_observation::package_root_count(n, mode)
+                    && r.toolchain_root_index == 0
+                    && r.roots.iter().enumerate().all(|(i, path)| {
+                        r.roots[..i]
+                            .iter()
+                            .all(|prior| !path.starts_with(prior) && !prior.starts_with(path))
+                    }),
+                "ordinary dependency package root slots differ",
+            )?;
+        }
         let oleans = r.modules.iter().flat_map(|m| &m.oleans);
         let ir = r.modules.iter().flat_map(|m| &m.ir_parts);
         let loaded = oleans.clone().chain(ir.clone());
@@ -98,7 +127,12 @@ impl<'a> View<'a> {
                 i < r.roots.len()
                     && (p.role == RootRole::Toolchain) == (i == r.toolchain_root_index)
                     && roots.insert(i, p.role).is_none_or(|old| old == p.role)
-                    && roles.insert(p.role, i).is_none_or(|old| old == i)
+                    && package_dependencies.map_or_else(
+                        || roles.insert(p.role, i).is_none_or(|old| old == i),
+                        |n| {
+                            crate::import_observation::package_root_role(i, n, mode) == Some(p.role)
+                        },
+                    )
                     && p.sha256.len() == 64
                     && p.sha256
                         .bytes()
@@ -487,23 +521,55 @@ pub fn check_package_ordinary_coverage(
     standalone: &BoundObservation,
     observer: Observer,
 ) -> Result<()> {
-    let base = View::new(base_fresh, Mode::Fresh, observer)?;
-    let target = View::new(standalone, Mode::Module, observer)?;
-    require(
-        base.report.roots.len() == 3
-            && target.report.roots.len() == 2
-            && base_fresh.parts.iter().all(|p| {
-                matches!(
-                    p.role,
-                    RootRole::Toolchain | RootRole::Solution | RootRole::Synthetic
-                )
-            })
-            && standalone
-                .parts
-                .iter()
-                .all(|p| matches!(p.role, RootRole::Toolchain | RootRole::Solution)),
-        "ordinary package coverage has an unsupported root layout",
-    )?;
+    check_package_coverage(base_fresh, standalone, observer, None)
+}
+
+/// Compare exact root slots of a dependent ordinary package's two modes. The caller
+/// separately binds each immutable mounted root to its selected manifest and validates
+/// every imported dependency against that manifest, including unused fresh modules.
+pub fn check_dependent_package_ordinary_coverage(
+    base_fresh: &BoundObservation,
+    standalone: &BoundObservation,
+    observer: Observer,
+    dependencies: usize,
+) -> Result<()> {
+    check_package_coverage(base_fresh, standalone, observer, Some(dependencies))
+}
+
+fn check_package_coverage(
+    base_fresh: &BoundObservation,
+    standalone: &BoundObservation,
+    observer: Observer,
+    dependencies: Option<usize>,
+) -> Result<()> {
+    let view = |bound, mode| match dependencies {
+        Some(n) => View::new_package(bound, mode, observer, n),
+        None => View::new(bound, mode, observer),
+    };
+    let base = view(base_fresh, Mode::Fresh)?;
+    let target = view(standalone, Mode::Module)?;
+    if dependencies.is_some() {
+        require(
+            base.report.roots[..target.report.roots.len()] == target.report.roots[..],
+            "dependent package root search order differs",
+        )?;
+    } else {
+        require(
+            base.report.roots.len() == 3
+                && target.report.roots.len() == 2
+                && base_fresh.parts.iter().all(|p| {
+                    matches!(
+                        p.role,
+                        RootRole::Toolchain | RootRole::Solution | RootRole::Synthetic
+                    )
+                })
+                && standalone
+                    .parts
+                    .iter()
+                    .all(|p| matches!(p.role, RootRole::Toolchain | RootRole::Solution)),
+            "ordinary package coverage has an unsupported root layout",
+        )?;
+    }
     require(
         toolchain_roster(&base)? == toolchain_roster(&target)?,
         "the exact toolchain closure differs",
@@ -538,8 +604,11 @@ pub fn check_package_ordinary_coverage(
             .get(module.module.as_str())
             .ok_or("ordinary package import is missing from the full fresh view")?;
         require(
-            matches!(role, RootRole::Toolchain | RootRole::Solution)
+            (matches!(role, RootRole::Toolchain | RootRole::Solution)
+                || (dependencies.is_some() && role == RootRole::Dependency))
                 && base.module_role(fresh_module)? == role
+                && (dependencies.is_none()
+                    || fresh_module.oleans[0].root_index == module.oleans[0].root_index)
                 && index < target_index
                 && last.is_none_or(|prior| prior < *index),
             "ordinary package import role or relative order differs",
@@ -976,6 +1045,164 @@ mod tests {
             .unwrap()
             .sha256 = "f".repeat(64);
         assert!(check_covered_imports(&base, &solution, Some(&challenge), observer).is_ok());
+    }
+
+    #[test]
+    fn dependent_package_slots_are_exact_and_do_not_change_private_profiles() {
+        for observer in [Observer::Lean, Observer::Lean4Lean] {
+            let module_roles = [
+                RootRole::Toolchain,
+                RootRole::Solution,
+                RootRole::Dependency,
+                RootRole::Dependency,
+            ];
+            let target = |second_root| {
+                fixture(
+                    observer,
+                    Mode::Module,
+                    "Own",
+                    &module_roles,
+                    vec![
+                        init(0),
+                        row("A", 2, &["Init"], Some(&["a"])),
+                        row("B", second_root, &["A", "A"], Some(&["b"])),
+                    ],
+                    &["B", "A"],
+                    Some((1, &["own"])),
+                )
+            };
+            let base = fixture(
+                observer,
+                Mode::Fresh,
+                "QedRoot",
+                &[
+                    RootRole::Toolchain,
+                    RootRole::Solution,
+                    RootRole::Dependency,
+                    RootRole::Dependency,
+                    RootRole::Synthetic,
+                ],
+                vec![
+                    init(0),
+                    row("A", 2, &["Init"], Some(&["a"])),
+                    row("B", 3, &["A", "A"], Some(&["b"])),
+                    row("Own", 1, &["B", "A"], Some(&["own"])),
+                    row("Unused", 3, &["Init"], Some(&["unused"])),
+                    row("QedRoot", 4, &["A", "B", "Own", "Unused"], Some(&[])),
+                ],
+                &["QedRoot"],
+                None,
+            );
+            let good = target(3);
+            assert!(View::new(&good, Mode::Module, observer).is_err());
+            assert!(check_package_ordinary_coverage(&base, &good, observer).is_err());
+            assert!(check_dependent_package_ordinary_coverage(&base, &good, observer, 2).is_ok());
+            assert!(
+                check_dependent_package_ordinary_coverage(&base, &target(2), observer, 2).is_err()
+            );
+            assert!(check_dependent_package_ordinary_coverage(&base, &good, observer, 3).is_err());
+            let mut wrong = good.clone();
+            wrong.observation.roots.swap(2, 3);
+            assert!(check_dependent_package_ordinary_coverage(&base, &wrong, observer, 2).is_err());
+            wrong.observation.roots[2] = wrong.observation.roots[3].clone();
+            assert!(check_dependent_package_ordinary_coverage(&base, &wrong, observer, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn dependent_view_retains_global_relative_order_across_package_slots() {
+        for observer in [Observer::Lean, Observer::Lean4Lean] {
+            let module_roles = [
+                RootRole::Toolchain,
+                RootRole::Solution,
+                RootRole::Dependency,
+                RootRole::Dependency,
+            ];
+            let base = fixture(
+                observer,
+                Mode::Fresh,
+                "QedRoot",
+                &[
+                    RootRole::Toolchain,
+                    RootRole::Solution,
+                    RootRole::Dependency,
+                    RootRole::Dependency,
+                    RootRole::Synthetic,
+                ],
+                vec![
+                    init(0),
+                    row("A", 2, &["Init"], Some(&["a"])),
+                    row("B", 3, &["Init"], Some(&["b"])),
+                    row("Own", 1, &["B", "A"], Some(&["own"])),
+                    row("QedRoot", 4, &["A", "B", "Own"], Some(&[])),
+                ],
+                &["QedRoot"],
+                None,
+            );
+            let target = fixture(
+                observer,
+                Mode::Module,
+                "Own",
+                &module_roles,
+                vec![
+                    init(0),
+                    row("B", 3, &["Init"], Some(&["b"])),
+                    row("A", 2, &["Init"], Some(&["a"])),
+                ],
+                &["B", "A"],
+                Some((1, &["own"])),
+            );
+            assert!(
+                check_dependent_package_ordinary_coverage(&base, &target, observer, 2).is_err()
+            );
+            // Reordering within one package, even with the same bytes, is withheld.
+            let same_base = fixture(
+                observer,
+                Mode::Fresh,
+                "QedRoot",
+                &[
+                    RootRole::Toolchain,
+                    RootRole::Solution,
+                    RootRole::Dependency,
+                    RootRole::Synthetic,
+                ],
+                vec![
+                    init(0),
+                    row("A", 2, &["Init"], Some(&["a"])),
+                    row("B", 2, &["Init"], Some(&["b"])),
+                    row("Own", 1, &["B", "A"], Some(&["own"])),
+                    row("QedRoot", 3, &["A", "B", "Own"], Some(&[])),
+                ],
+                &["QedRoot"],
+                None,
+            );
+            let same_target = fixture(
+                observer,
+                Mode::Module,
+                "Own",
+                &[
+                    RootRole::Toolchain,
+                    RootRole::Solution,
+                    RootRole::Dependency,
+                ],
+                vec![
+                    init(0),
+                    row("B", 2, &["Init"], Some(&["b"])),
+                    row("A", 2, &["Init"], Some(&["a"])),
+                ],
+                &["B", "A"],
+                Some((1, &["own"])),
+            );
+            assert!(
+                check_dependent_package_ordinary_coverage(&same_base, &same_target, observer, 1)
+                    .is_err()
+            );
+            let mut different = target.clone();
+            different.observation.direct_imports.swap(0, 1);
+            assert!(
+                check_dependent_package_ordinary_coverage(&base, &different, observer, 2).is_err()
+            );
+        }
     }
 
     fn package_reports(observer: Observer) -> (BoundObservation, BoundObservation) {

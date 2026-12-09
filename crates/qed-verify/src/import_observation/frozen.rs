@@ -167,6 +167,7 @@ pub struct FrozenImportHashes<'a> {
     root_identities: Vec<FileIdentity>,
     resolver: FrozenResolver<'a>,
     failed: bool,
+    package_dependencies: Option<usize>,
 }
 
 impl<'a> FrozenImportHashes<'a> {
@@ -175,6 +176,47 @@ impl<'a> FrozenImportHashes<'a> {
         manifest: &'a ToolchainManifest,
         expected_manifest_sha256: &str,
         roots: &[Root],
+    ) -> anyhow::Result<Self> {
+        Self::with_profile(toolchain, manifest, expected_manifest_sha256, roots, None)
+    }
+
+    /// The package-only profile fixes root order and admits multiple distinct dependency
+    /// slots. It does not alter the private challenge/trial or leaf qualification.
+    pub fn new_package(
+        toolchain: &Path,
+        manifest: &'a ToolchainManifest,
+        expected_manifest_sha256: &str,
+        roots: &[Root],
+        dependencies: usize,
+    ) -> anyhow::Result<Self> {
+        let mode = if roots.last().is_some_and(|r| r.role == RootRole::Synthetic) {
+            Mode::Fresh
+        } else {
+            Mode::Module
+        };
+        ensure!(
+            roots.len() == super::package_root_count(dependencies, mode)
+                && roots
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| super::package_root_role(i, dependencies, mode) == Some(r.role)),
+            "frozen ordinary dependency package root slots differ"
+        );
+        Self::with_profile(
+            toolchain,
+            manifest,
+            expected_manifest_sha256,
+            roots,
+            Some(dependencies),
+        )
+    }
+
+    fn with_profile(
+        toolchain: &Path,
+        manifest: &'a ToolchainManifest,
+        expected_manifest_sha256: &str,
+        roots: &[Root],
+        package_dependencies: Option<usize>,
     ) -> anyhow::Result<Self> {
         ensure!(
             manifest.release() == "leanprover/lean4:v4.33.1"
@@ -191,7 +233,8 @@ impl<'a> FrozenImportHashes<'a> {
         let mut toolchains = 0;
         for (i, root) in roots.iter().enumerate() {
             ensure!(
-                roots[..i].iter().all(|r| r.role != root.role
+                roots[..i].iter().all(|r| (r.role != root.role
+                    || (package_dependencies.is_some() && root.role == RootRole::Dependency))
                     && !r.path.starts_with(&root.path)
                     && !root.path.starts_with(&r.path)),
                 "frozen import roots overlap or have repeated roles"
@@ -220,6 +263,7 @@ impl<'a> FrozenImportHashes<'a> {
                 stats: FrozenImportHashStats::default(),
             },
             failed: false,
+            package_dependencies,
         })
     }
 
@@ -255,6 +299,7 @@ impl<'a> FrozenImportHashes<'a> {
                 mode,
                 target,
                 observer,
+                self.package_dependencies,
                 |root, region, path, metadata| resolver.resolve(root, region, path, metadata),
             )?;
             self.check_roots()?;

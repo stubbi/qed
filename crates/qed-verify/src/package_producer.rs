@@ -12,8 +12,9 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use qed_core::package::{
-    Artifact, ArtifactRole, BuildInputs, ImportOrigin, Layout, ModuleRecord,
-    PACKAGE_VERSION_SCHEMA, PackageVersion, PartKind, SourceTree, SourceTreeEntry,
+    Artifact, ArtifactRole, BuildInputs, ClosurePlan, DEPENDENT_VIEW_SCHEMA, ImportOrigin, Layout,
+    ModuleRecord, PACKAGE_VERSION_SCHEMA, PackageVersion, PartKind, Scope, SourceTree,
+    SourceTreeEntry,
 };
 use serde::Deserialize;
 
@@ -254,10 +255,94 @@ pub fn assemble(
     measured: MeasuredLakeBuild,
     hashes: StockLakeHashes,
 ) -> anyhow::Result<AssembledPackage> {
+    let deps = build
+        .dependency_edges
+        .iter()
+        .map(|e| e.manifest_sha256.clone())
+        .collect::<Vec<_>>();
+    ensure!(
+        deps.len() <= 1,
+        "legacy producer requires at most one dependency root"
+    );
+    assemble_profile(
+        build,
+        source,
+        layout,
+        projections,
+        measured,
+        hashes,
+        &deps,
+        false,
+    )
+}
+
+/// Assemble only the submitted package's own artifacts and module views, retaining the
+/// exact flattened dependency root order. The checked closure plan must name exactly the
+/// selected descriptors in the independently validated source lock.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_dependent(
+    build: BuildInputs,
+    source: &SourceTree,
+    layout: Layout,
+    projections: Vec<OrdinaryModuleProjection>,
+    measured: MeasuredLakeBuild,
+    hashes: StockLakeHashes,
+    closure: &ClosurePlan,
+    selected: &[&PackageVersion],
+) -> anyhow::Result<AssembledPackage> {
+    let r = closure.request();
+    ensure!(
+        r.scope == Scope::Public
+            && r.toolchain_manifest_sha256 == build.toolchain_manifest_sha256
+            && r.build_profile_sha256 == build.build_profile_sha256
+            && r.platform == build.platform
+            && r.layout_version == layout.version
+            && r.dependencies == build.dependency_edges
+            && !build.dependency_edges.is_empty()
+            && (1..=crate::import_observation::MAX_PACKAGE_DEPENDENCIES).contains(&selected.len())
+            && selected.len() == closure.packages().len(),
+        "dependent producer closure differs from exact build"
+    );
+    let mut unique = std::collections::BTreeSet::new();
+    let mut deps = Vec::with_capacity(selected.len());
+    for m in selected {
+        let digest = m.digest()?;
+        ensure!(
+            unique.insert(digest.clone())
+                && closure
+                    .packages()
+                    .iter()
+                    .any(|p| p.manifest_sha256() == digest && p.build_key() == m.build_key),
+            "dependent producer root differs from exact closure manifest"
+        );
+        deps.push(digest);
+    }
+    assemble_profile(
+        build,
+        source,
+        layout,
+        projections,
+        measured,
+        hashes,
+        &deps,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_profile(
+    build: BuildInputs,
+    source: &SourceTree,
+    layout: Layout,
+    projections: Vec<OrdinaryModuleProjection>,
+    measured: MeasuredLakeBuild,
+    hashes: StockLakeHashes,
+    expected_deps: &[String],
+    dependent: bool,
+) -> anyhow::Result<AssembledPackage> {
     ensure!(
         source.digest()? == build.source_tree_sha256
             && layout.version == "registry-v1"
-            && build.dependency_edges.len() <= 1
             && build.declared_inputs.is_empty(),
         "producer source, layout or build profile differs"
     );
@@ -265,16 +350,13 @@ pub fn assemble(
         projections.len() == measured.modules().len(),
         "producer observed module count differs from captured module count"
     );
-    let expected_dep = build
-        .dependency_edges
-        .first()
-        .map(|e| e.manifest_sha256.as_str());
-    if let Some(edge) = build.dependency_edges.first() {
-        ensure!(
-            edge.role == "lean" && edge.options.is_empty(),
-            "unsupported producer dependency edge"
-        );
-    }
+    ensure!(
+        build
+            .dependency_edges
+            .iter()
+            .all(|edge| edge.role == "lean" && edge.options.is_empty()),
+        "unsupported producer dependency edge"
+    );
     let captured: BTreeMap<_, _> = measured
         .modules()
         .iter()
@@ -346,10 +428,15 @@ pub fn assemble(
             })
             .collect();
         ensure!(
-            view.schema == VIEW_SCHEMA
+            view.schema
+                == (if dependent {
+                    DEPENDENT_VIEW_SCHEMA
+                } else {
+                    VIEW_SCHEMA
+                })
                 && view.target == id.module
                 && view.toolchain_manifest_sha256 == build.toolchain_manifest_sha256
-                && view.roots.len() == 2 + usize::from(expected_dep.is_some())
+                && view.roots.len() == 2 + expected_deps.len()
                 && view
                     .roots
                     .iter()
@@ -362,13 +449,18 @@ pub fn assemble(
                     .filter(|r| **r == ImportOrigin::Toolchain)
                     .count()
                     == 1
-                && dependency_roots.into_iter().eq(expected_dep),
+                && dependency_roots
+                    .into_iter()
+                    .eq(expected_deps.iter().map(String::as_str))
+                && (!dependent
+                    || (view.roots[0] == ImportOrigin::Toolchain
+                        && view.roots[1] == ImportOrigin::Local)),
             "producer normalized view root bindings differ from selected build inputs"
         );
         for import in &record.imports {
             if let ImportOrigin::Package { manifest_sha256 } = &import.origin {
                 ensure!(
-                    Some(manifest_sha256.as_str()) == expected_dep,
+                    expected_deps.contains(manifest_sha256),
                     "producer module import has a different selected dependency"
                 );
             }
