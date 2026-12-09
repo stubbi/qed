@@ -634,9 +634,12 @@ This profile limits each run to eight selected packages, 2,048 logical payload o
 and 256 MiB of payload bytes. Each package is further limited to 1,024 objects and 128 MiB.
 Repeated digests count separately toward the budget. The worker checks the remaining
 budget before downloading payload objects. Descriptors and individual payload reads
-retain their existing provider read limit of 16 MiB. Resolution has a single 120-second
-deadline and fetches one package and one object at a time per run. The stager separately
-bounds the expanded run tree and checks every copied object's SHA-256 and byte length.
+retain their existing provider read limit of 16 MiB. Network resolution and the final
+admission recheck share a 120-second cutoff. Only one package and one object are fetched
+at a time per run. The stager separately bounds the expanded run tree and checks every
+copied object's SHA-256 and byte length. Local filesystem staging is fully awaited; the
+cutoff cannot cancel an operating system I/O call. A late result cannot select the registry
+build.
 
 Every selected dependency library is mounted read-only and participates in the ordinary
 module checks, export, axiom analysis and all configured kernel replays. The build step
@@ -646,3 +649,9 @@ The older `registry_dependency` field remains a singleton only when exactly one 
 was selected; it is null otherwise. Resolution, staging or optional build failure takes
 the untouched original checkout through ordinary dependency fetch and verification.
 A failed counting check after a successful registry build still decides the run.
+
+The native transport experiment in `scripts/bench/lake-registry-multi` also checks stock
+Lake with Client -> Mid -> Base and an additional direct Alt dependency. All three local
+rounds loaded exactly the three used archives and rebuilt only Client; all nine restored
+compiled parts matched their producer bytes. This is transport-only evidence, not a QED
+signed multi-package admission.
