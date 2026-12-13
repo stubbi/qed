@@ -32,6 +32,11 @@ qed-worker submit-project --source-id … --repo … --commit … [--path …] [
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
+qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
+                                         give the queued jobs of one verification batch another
+                                         priority; lower runs first, and batch items queue at 120.
+                                         Jobs that started keep theirs. For a qualification cohort
+                                         (ADR 0047); in production, run it in the qed-worker pod
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
@@ -127,16 +132,17 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STAGE_CODEC` | `raw` | Staging wire encoding; keep raw until the matching verifier image and gzip mode have been qualified (ADR 0034). Only trusted worker configuration can select `gzip1` |
-| `QED_STAGE_CODEC_CANARY` | unset | Proposed `gzip1` trial for the exact shared replay canary only, with the Kubernetes executor and global raw staging. Leave unset outside reviewed production qualification (ADR 0034). |
-| `QED_COMPARATOR_DERIVE_CANARY` | unset | Proposed exact qualified verifier image reference for the existing shared replay canary, only for advisory Statement pairs on Kubernetes (ADR 0035). A different verifier pin or an unselected run retains the established path. |
-| `QED_PAIR_READERS_PRESTAGE_CANARY` | unset | Proposed `on` trial for the exact shared replay Statement pair with only advisory export readers and comparator, on Kubernetes (ADR 0037). Batches the two prepared input roots without changing reader mounts. |
+| `QED_STAGE_CODEC_CANARY` | unset | Proposed `gzip1` trial for the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with the Kubernetes executor and global raw staging. Leave unset outside reviewed production qualification (ADRs 0034, 0047). |
+| `QED_COMPARATOR_DERIVE_CANARY` | unset | Proposed exact qualified verifier image reference, for the advisory Statement pairs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, on Kubernetes (ADR 0035). A different verifier pin or an unselected run keeps the established path. A reference other than `QED_VERIFY_IMAGE` is logged at start and sets `qed_fast_path_inactive`; requalify the new verifier and update the reference, or remove it (ADR 0047). |
+| `QED_PAIR_READERS_PRESTAGE_CANARY` | unset | Proposed `on` trial for the Statement pairs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with only advisory export readers and comparator, on Kubernetes (ADR 0037). Batches the two prepared input roots without changing reader mounts. |
 | `QED_FIRST_PLACEMENT_SPREAD_CANARY` | unset | Placement-only Kubernetes trial (ADR 0041). Up to three exact `environment-id:library-image-sha256:pair-input-sha256` tuples or `source-core:v4.36.0-core:verifier-image-sha256:source-revision-sha256` tuples, comma-separated. Do not mix modes. Leave unset until a reviewed, bounded qualification. Only the first selected Job has hard trial anti-affinity. |
-| `QED_FAST_TERMINAL_POLL_CANARY` | unset | Proposed `on` trial for the exact shared replay pair on Kubernetes (ADR 0038). Bounded faster Pod status reads after clean log EOF only. |
-| `QED_EARLY_READER_SEED_CANARY` | unset | Proposed `on` trial for the exact advisory reader batch with matching qualified comparator verifier (ADR 0039). Predicts configuration files only in the initial checked archive; ordinary later preparation remains authoritative. |
+| `QED_WARM_PLACEMENT_CANARY` | unset | Proposed `on` trial for the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, on Kubernetes (ADR 0036). A soft preference for nodes where the selector's library image is warm; no reservation. |
+| `QED_FAST_TERMINAL_POLL_CANARY` | unset | Proposed `on` trial for the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, on Kubernetes (ADR 0038). Bounded faster Pod status reads after clean log EOF only. |
+| `QED_EARLY_READER_SEED_CANARY` | unset | Proposed `on` trial for the runs that get the advisory reader batch and the comparator derivation (ADR 0039). Predicts configuration files only in the initial checked archive; ordinary later preparation remains authoritative. |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request. Every step requests `QED_STEP_MEMORY` except the advisory export kernels, which request their measured need (ADR 0024) |
 | `QED_STEP_MEMORY_MIN` | `1Gi` | The least a step with a measured need requests; set it to `QED_STEP_MEMORY` to give every step the same |
-| `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>` matches one exact pair and pinned library; `all` only after documented qualification. Older kernels always replay per module. |
-| `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay on the exact operator canary only, with a 10Gi full limit. Leave unset outside reviewed production qualification (ADR 0026). |
+| `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
+| `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay in the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with a 10Gi full limit. Any unsuccessful 5Gi attempt runs again in full at 10Gi, and only that result decides the check. Leave unset outside reviewed production qualification (ADRs 0026, 0047). |
 | `QED_RUN_STEPS` | `1` | Steps of one run at once, where their inputs are ready (ADR 0024). A run then holds up to this many pods |
 | `QED_RUN_MEMORY` | `QED_STEP_MEMORY` | What the steps of one run that run at once request together. At least `QED_STEP_MEMORY`, which the worker checks at start; at most what one node of the pool has free, since the steps share the run's volume and so its node |
 | `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |
@@ -238,6 +244,7 @@ an evidence table revokes the worker's writes.
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
 | `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (the worker's own request to the staging bucket failed), `collector` (the `collect` Job did not succeed, its own uploads to the bucket included) or `other` (an archive that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
+| `qed_fast_path_inactive` | gauge | `setting`, `reason`: 1 for each configured fast path setting that the worker's own pins keep from every run. `verifier_mismatch` (`QED_COMPARATOR_DERIVE_CANARY` is not `QED_VERIFY_IMAGE`), `library_not_admitted` (the `QED_SHARED_MODULE_REPLAY` scope names a library that `QED_ENVIRONMENT_IMAGES` does not), `replay_selector_inactive` and `comparator_derive_inactive` (a setting that depends on one of those). Set at start; no series means none (ADR 0047) |
 
 `qed_kubernetes_phase_seconds` observes each measured phase of each attempt once, including
 attempts that were retried. Like `qed_step_seconds`, its verdict label is the initially
@@ -270,7 +277,12 @@ qed_verify_room_read_timestamp_seconds > 900`). Gate the queue-based ones on a f
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
-which means records that runs could not use or a registry they could not read.
+which means records that runs could not use or a registry they could not read. Warn when
+`max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes: a pin moved without the
+setting that names it, and the runs it was meant for take the ordinary path. Speed is lost and no
+check changes, so it warns and does not page. stubbi/cloud's CI already fails a verifier hand-off
+while `QED_COMPARATOR_DERIVE_CANARY` names another verifier, so this alert covers what reaches
+production anyway (ADR 0047).
 Alert on copies to or from the run volumes that keep failing, `QedVerificationStagingFailing`:
 two or more in 15 minutes, for 5 minutes
 (`sum(increase_pure(qed_verify_staging_failures_total{job="qed", service="qed-worker"}[15m])) >= 2`).

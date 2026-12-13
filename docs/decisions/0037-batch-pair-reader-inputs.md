@@ -1,6 +1,7 @@
 # 0037: Batch the prepared advisory reader inputs
 
-Status: proposed, 8 Dec 2026.
+Status: proposed, 8 Dec 2026. Amended by ADR 0047: the trial follows the shared replay
+selector, which names one exact pair or every pair of one library image.
 
 ## Context
 
