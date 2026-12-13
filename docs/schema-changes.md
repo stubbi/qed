@@ -171,8 +171,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 | `witnesses` | Registered witness keys: key id, display name, URL, public key, `operated_by_qed`, revoked time | site (POST), worker CLI |
 | `witness_runs` | Each signed witness submission, the QED verification it was compared with, its result and the agreement (`agree`, `partial`, `disagree`, `different_subject`, `no_qed_run`) with detail | site (POST `/api/v1/witness-runs`) |
 | `provenance` | What a source says about a candidate (author, links, toolchain, its own claim), never a verdict | worker (ingest) |
-| `catalogue_items` | A source's catalogue: problems, statements, reductions, steps, with parents and titles | worker (ingest) |
-| `source_cursors` | How far each adapter has read | worker |
+| `catalogue_items` | A source's catalogue: problems, statements, reductions, steps, with parents and titles | none since ADR 0043 removed the importers; the rows stay |
+| `source_cursors` | How far each source has been read (`repositories` for `QED_PROJECTS`) | worker |
 
 **New columns**
 

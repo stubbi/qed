@@ -548,6 +548,7 @@ impl<'a> Recorder<'a> {
                     (StepVerdict::Fault, out_of_memory(limit))
                 } else {
                     let recent;
+                    let joined;
                     let diagnostic = if kind == StepKind::Compare {
                         recent = capture.recent(256 * 1024);
                         if capture.total() > recent.len() as u64 {
@@ -565,6 +566,11 @@ impl<'a> Recorder<'a> {
                         // The captured prefix may be from the unsuccessful first attempt. The
                         // verdict is the second attempt's; its diagnostics remain in the log.
                         &[]
+                    } else if kind == StepKind::Build {
+                        // Lake prints a failed job's log last, after a line for every module it
+                        // built, so a build is classified from both ends of its log.
+                        joined = head_and_tail(&head, &capture.recent(256 * 1024), capture.total());
+                        joined.as_slice()
                     } else {
                         head.as_slice()
                     };
@@ -2820,19 +2826,7 @@ async fn run_pair_inner(
                         StepKind::Build,
                         c,
                         true,
-                        |o, head, work| match (o.exit_code, o.signal) {
-                            (Some(0), _) => (StepVerdict::Ok, String::new()),
-                            (Some(_), None) => (
-                                StepVerdict::Rejected,
-                                format!("the proof does not compile: {}", first_error(head, work)),
-                            ),
-                            _ => (
-                                StepVerdict::Fault,
-                                "the compiler was killed (signal or memory limit) before it \
-                                 finished"
-                                    .into(),
-                            ),
-                        },
+                        classify_solution_build,
                         BTreeMap::new(),
                     )
                     .await;
@@ -4454,8 +4448,90 @@ async fn run_project_input(
     })
 }
 
+/// Whether a step's process ended abnormally: by a signal, or with an exit status of 128 or more.
+/// Bubblewrap and container runtimes, gVisor's included, report a process killed by signal N as
+/// exit status 128 + N (137 for SIGKILL, 139 for SIGSEGV) with no signal; only an unsandboxed run
+/// reports the signal itself. Lean also ends with 134 when it aborts (a stack overflow, or a panic
+/// under `LEAN_ABORT_ON_PANIC`). Such a status cannot be told apart from a kill, so it is no verdict
+/// on the file. A file can end its own build that way too; that only turns its own failure into a
+/// fault.
+fn killed(o: &Outcome) -> bool {
+    o.signal.is_some() || o.exit_code.is_some_and(|c| !(0..128).contains(&c))
+}
+
+/// How an abnormal step ended, for its reason. An exit status is reported as it is, with the signal
+/// a runtime would encode in it: QED cannot tell a real signal from a file that chose the status.
+fn ended(o: &Outcome) -> String {
+    match (o.signal, o.exit_code) {
+        (Some(s), _) => format!("signal {s}"),
+        (None, Some(c)) if c > 128 && c < 160 => {
+            format!("exit status {c} (128 + signal {})", c - 128)
+        }
+        (None, Some(c)) => format!("exit status {c}"),
+        (None, None) => "no exit status".into(),
+    }
+}
+
+/// The first 256 KiB of a step's log and, when the log is longer, its last 256 KiB from the first
+/// complete line, so a diagnostic printed at either end is read.
+fn head_and_tail(head: &[u8], recent: &[u8], total: u64) -> Vec<u8> {
+    if total <= head.len() as u64 {
+        return head.to_vec();
+    }
+    let tail = if total > recent.len() as u64 {
+        // The cut can fall in the middle of a line.
+        recent
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(&[][..], |newline| &recent[newline + 1..])
+    } else {
+        recent
+    };
+    let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
+    out.extend_from_slice(head);
+    out.push(b'\n');
+    out.extend_from_slice(tail);
+    out
+}
+
+/// The first status of 128 or more that Lake logged for a `lean` it ran ("Lean exited with code
+/// 139"). Lake reports a child killed by signal N as 128 + N.
+fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
+    const MARK: &str = "Lean exited with code ";
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let rest = &line[line.find(MARK)? + MARK.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|c| *c >= 128)
+    })
+}
+
+/// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
+/// ended by a signal or with a status of 128 or more gave no verdict on the proof: that is a fault
+/// of the run, retried like any fault.
+fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!(
+                "the compiler ended with {}, which is no verdict on the proof",
+                ended(o)
+            ),
+        ),
+        (Some(_), None) => (
+            StepVerdict::Rejected,
+            format!("the proof does not compile: {}", first_error(head, work)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the compiler ended without an exit status".into(),
+        ),
+    }
+}
+
 /// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
-/// environment's read-only packages, or was killed, is a fault.
+/// environment's read-only packages, or that ended or saw a `lean` end with a signal or a status of
+/// 128 or more, is a fault.
 fn classify_build(
     what: &str,
     native: bool,
@@ -4463,8 +4539,22 @@ fn classify_build(
     head: &[u8],
     work: &Path,
 ) -> (StepVerdict, String) {
+    let child = lean_child_ended_abnormally(head);
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!("the build ended with {}, which is no verdict on the project", ended(o)),
+        ),
+        // Lake ends with 1 when a `lean` it ran ended abnormally, and logs that `lean`'s status.
+        // A project can print this text too; that only turns its own failure into a fault.
+        (Some(_), None) if child.is_some() => (
+            StepVerdict::Fault,
+            format!(
+                "a Lean process of the build ended with exit status {}, which is no verdict on the project",
+                child.unwrap_or_default()
+            ),
+        ),
         // Writing into the environment's read-only packages is QED's fault, never the project's.
         // A project can print this text too; that only turns its failure into a fault, which is
         // no verdict.
@@ -4478,7 +4568,7 @@ fn classify_build(
         ),
         _ => (
             StepVerdict::Fault,
-            "the build was killed (signal or memory limit) before it finished".into(),
+            "the build ended without an exit status".into(),
         ),
     }
 }
@@ -5146,6 +5236,79 @@ mod tests {
             let e = project_directory(&co, bad).unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn a_killed_compiler_is_a_fault_and_never_a_rejection() {
+        let w = Path::new("/w/run");
+        let outcome = |exit_code: Option<i32>, signal: Option<i32>| Outcome {
+            exit_code,
+            signal,
+            ..Outcome::default()
+        };
+        // Production, 13 Dec 2026: two pair builds under gVisor ended with exit status 139 and
+        // 128 and no log, and both were recorded as rejected proofs.
+        for status in [128, 134, 137, 139, 255, -1] {
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "exit {status}: {why}");
+            assert!(
+                why.contains("no verdict on the proof") && why.contains(&status.to_string()),
+                "{why}"
+            );
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "lake exit {status}");
+        }
+        let (v, why) = classify_solution_build(&outcome(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        let (v, why) = classify_build("x", false, &outcome(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        // Lake exits 1 when a `lean` it ran was killed, and logs that process's status.
+        let lake =
+            b"\xe2\x9c\x96 [12/40] Building P.A\nerror: P/A.lean: Lean exited with code 139\n";
+        let (v, why) = classify_build("x", false, &outcome(Some(1), None), lake, w);
+        assert_eq!(v, StepVerdict::Fault, "{why}");
+        assert!(why.contains("exit status 139"), "{why}");
+        for (code, verdict) in [
+            (1, StepVerdict::Rejected),
+            (127, StepVerdict::Rejected),
+            (128, StepVerdict::Fault),
+        ] {
+            let line = format!("error: P/A.lean: Lean exited with code {code}\n");
+            assert_eq!(
+                classify_build("x", false, &outcome(Some(1), None), line.as_bytes(), w).0,
+                verdict,
+                "Lean exited with code {code}"
+            );
+        }
+        // Lean's own failure stays the proof's rejection, up to status 127.
+        let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
+        for status in [1, 2, 127] {
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), log, w);
+            assert_eq!(v, StepVerdict::Rejected, "exit {status}");
+            assert!(why.contains("unknown identifier"), "{why}");
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"error", w);
+            assert_eq!(v, StepVerdict::Rejected, "lake exit {status}");
+        }
+        assert_eq!(
+            classify_solution_build(&outcome(Some(0), None), b"", w).0,
+            StepVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn a_build_is_classified_from_both_ends_of_its_log() {
+        let head = b"one\ntwo\n";
+        assert_eq!(head_and_tail(head, head, head.len() as u64), head.to_vec());
+        // A log longer than both windows: the tail starts at its first complete line.
+        let joined = head_and_tail(head, b"tial\nerror: Lean exited with code 139\n", 1 << 20);
+        assert_eq!(
+            joined,
+            b"one\ntwo\n\nerror: Lean exited with code 139\n".to_vec()
+        );
+        assert_eq!(lean_child_ended_abnormally(&joined), Some(139));
+        // A log longer than the head that fits the tail window keeps the whole tail.
+        let joined = head_and_tail(b"one\n", b"one\ntwo\n", 8);
+        assert_eq!(joined, b"one\n\none\ntwo\n".to_vec());
     }
 
     #[test]
