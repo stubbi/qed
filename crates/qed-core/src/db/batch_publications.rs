@@ -368,9 +368,10 @@ pub async fn publish(
             .bind(source_id)
             .fetch_one(&mut *tx)
             .await?;
+    // A source QED refused refuses its new items at once, unless the refusal was about whether
+    // GitHub showed the repository and commit, which may have changed: then it is checked again.
+    let refused = source_state == "refused" && !reason.as_deref().is_some_and(rechecked);
     if !new.is_empty() {
-        // A source QED already refused refuses its new items at once: no check runs again.
-        let refused = source_state == "refused";
         sqlx::query(
             "insert into batch_publications (batch_id, ordinal, source_id, state, reason, detail)
              select $1, o, $2, $4, $5, $6 from unnest($3::int[]) as o",
@@ -396,7 +397,7 @@ pub async fn publish(
     .bind(source_id)
     .fetch_one(&mut *tx)
     .await?;
-    if source_state != "refused" && (!new.is_empty() || (source_state == "queued" && gave_up)) {
+    if !refused && (!new.is_empty() || (source_state == "queued" && gave_up)) {
         queue_publish_job(&mut tx, source_id).await?;
     }
     tx.commit().await?;
@@ -504,9 +505,39 @@ pub enum Begin {
     Settled,
 }
 
+/// Refusals about what GitHub showed at the time of the check: the repository could not be read,
+/// had moved, lacked the commit, or had it on no branch or tag. Each may change, so a source refused
+/// for one is checked again when a client asks for it again. A refusal about the commit's own
+/// files (its licence, its notice, its size) is final: a commit does not change.
+pub const RECHECKED: [&str; 4] = [
+    "repository_not_found",
+    "repository_moved",
+    "commit_not_found",
+    "commit_not_on_branch_or_tag",
+];
+
+fn rechecked(reason: &str) -> bool {
+    RECHECKED.contains(&reason)
+}
+
 /// Start job `job`'s attempt to check a queued source. One job checks a source at a time: another
-/// job takes over only once the one that holds the check no longer runs.
+/// job takes over only once the one that holds the check no longer runs. A source refused for a
+/// reason in [`RECHECKED`] is queued again first when an item asked for since waits for it.
 pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<Begin> {
+    let mut tx = pool.begin().await?;
+    lock_source(&mut tx, id).await?;
+    sqlx::query(
+        "update publication_sources s set state = 'queued', reason = null, detail = null,
+             checked_at = null
+         where s.id = $1 and s.state = 'refused' and s.reason = any($2)
+           and exists (select 1 from batch_publications bp
+                       where bp.source_id = s.id and bp.state = 'checking_source'
+                         and bp.requested_at > s.checked_at)",
+    )
+    .bind(id)
+    .bind(&RECHECKED[..])
+    .execute(&mut *tx)
+    .await?;
     let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "with cur as (select state, check_job from publication_sources where id = $1 for update),
          begun as (
@@ -520,8 +551,9 @@ pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<B
     )
     .bind(id)
     .bind(job)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(match row {
         Some((_, Some(check))) => Begin::Check(check),
         Some((state, None)) if state == "queued" => Begin::Busy,
@@ -682,15 +714,21 @@ pub type Settled = BTreeMap<&'static str, usize>;
 pub async fn settle(pool: &PgPool, source: &Source, page: i64) -> anyhow::Result<Settled> {
     let mut settled = Settled::new();
     if source.state == "refused" {
-        // A refusal settles its items; this catches any it could not see.
+        // A refusal settles its items; this catches any it could not see. An item asked for
+        // since a refusal in [`RECHECKED`] waits for the check that begins again (`begin_check`).
+        let since = source
+            .checked_at
+            .filter(|_| source.reason.as_deref().is_some_and(rechecked));
         let n = sqlx::query(
             "update batch_publications set state = 'source_refused', reason = $2, detail = $3,
                  updated_at = now()
-             where source_id = $1 and state = 'checking_source'",
+             where source_id = $1 and state = 'checking_source'
+               and ($4::timestamptz is null or requested_at <= $4)",
         )
         .bind(source.id)
         .bind(&source.reason)
         .bind(&source.detail)
+        .bind(since)
         .execute(pool)
         .await?
         .rows_affected();
@@ -850,6 +888,19 @@ async fn settle_one(
         }
         Decision::Publish { files } => files,
     };
+    // A public record never names a private run (ADR 0023). A run that reused a module another
+    // private run compiled names that run, so it is not published.
+    if reused_private_module(tx, &attestation).await? {
+        set_state(
+            tx,
+            item,
+            "not_listable",
+            "private_module_reused",
+            "its run reused a module that another private run compiled, and a public record never names a private run (ADR 0023). A run of the item that compiles its modules itself, or reuses only public ones, can be published",
+        )
+        .await?;
+        return Ok("not_listable");
+    }
     // Everything a publication writes happens in a savepoint, so that one that would list nothing
     // leaves no public row behind, and the item says why.
     let mut sp = sqlx::Connection::begin(&mut **tx).await?;
@@ -891,15 +942,41 @@ async fn settle_one(
                 }),
             )
             .await?;
-            let status: Option<String> = sqlx::query_scalar(
-                "select status from theorems where latest_verification_id = $1 and visibility = 'public'",
+            let target = spec["target"].as_str().unwrap_or_default();
+            let theorem: Option<(String, String, Option<Uuid>)> = sqlx::query_as(
+                "select status, visibility, latest_verification_id from theorems
+                 where project_id = $1 and name = $2",
             )
-            .bind(recorded.verification_id)
+            .bind(candidate.project)
+            .bind(target)
             .fetch_optional(&mut *sp)
             .await?;
-            if status.as_deref() != Some("verified") {
+            let listed = theorem
+                .as_ref()
+                .is_some_and(|(status, visibility, latest)| {
+                    status == "verified"
+                        && visibility == "public"
+                        && *latest == Some(recorded.verification_id)
+                });
+            if !listed {
                 sp.rollback().await?;
-                let status = status.unwrap_or_else(|| "unlisted".into());
+                // A withdrawal hides the repository's theorem of that target for good: a later
+                // proof of it is not listed either (ADR 0045, section 6).
+                if theorem.as_ref().is_some_and(|t| t.1 == "private") {
+                    set_state(
+                        tx,
+                        item,
+                        "not_listable",
+                        "withdrawn",
+                        &format!("the source asked QED to withdraw this repository's theorem {target}, and QED does not list it again"),
+                    )
+                    .await?;
+                    return Ok("not_listable");
+                }
+                let status = theorem
+                    .filter(|t| t.2 == Some(recorded.verification_id))
+                    .map(|t| t.0)
+                    .unwrap_or_else(|| "unlisted".into());
                 let waits = !attestation.environment.packages.is_empty() && status == "unchecked";
                 let (state, reason, detail) = if waits {
                     (
@@ -936,6 +1013,41 @@ async fn settle_one(
     .execute(&mut **tx)
     .await?;
     Ok("published")
+}
+
+/// Whether `attestation` names a module record of a verification that is not public: a build step
+/// that reused a compiled module records the run that compiled it (ADR 0023).
+async fn reused_private_module(
+    tx: &mut Transaction<'_, Postgres>,
+    attestation: &Attestation,
+) -> anyhow::Result<bool> {
+    let mut named = Vec::new();
+    for step in &attestation.steps {
+        if !step.outputs.contains_key(crate::module::REUSED_FROM) {
+            continue;
+        }
+        match step
+            .outputs
+            .get(crate::module::REUSED_VERIFICATION)
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.parse::<Uuid>().ok())
+        {
+            Some(id) => named.push(id),
+            None => return Ok(true),
+        }
+    }
+    if named.is_empty() {
+        return Ok(false);
+    }
+    let public: i64 = sqlx::query_scalar(
+        "select count(distinct id) from verifications where id = any($1) and visibility = 'public'",
+    )
+    .bind(&named)
+    .fetch_one(&mut **tx)
+    .await?;
+    named.sort();
+    named.dedup();
+    Ok(public < named.len() as i64)
 }
 
 /// The record the log seals for a publication from `source`.
@@ -1155,7 +1267,8 @@ async fn report_credit(
     Ok(())
 }
 
-/// Apply every withdrawal of a source's items that is not applied yet. When no other client's
+/// Apply every withdrawal of a source's items that is not applied yet. It waits for a settle that
+/// holds the item, so that a withdrawal never misses what that settle published. When no other client's
 /// publication of the same files is left, the theorem leaves the site, the public candidate is
 /// skipped so that no sweep runs it again, and the candidate's copy of the source text is removed.
 /// No verdict, attestation or log entry changes.
@@ -1166,7 +1279,7 @@ pub async fn apply_withdrawals(pool: &PgPool, source: Uuid) -> anyhow::Result<us
          join batch_publications bp on bp.batch_id = w.batch_id and bp.ordinal = w.ordinal
               and bp.state <> 'source_refused'
          where bp.source_id = $1 and w.applied_at is null
-         for update of w skip locked",
+         for update of w skip locked for update of bp",
     )
     .bind(source)
     .fetch_all(&mut *tx)

@@ -28,10 +28,6 @@ fn commit() -> String {
     "4481251".to_string() + &"5".repeat(33)
 }
 
-fn batch(request_id: &str, keys: &[&str]) -> Batch {
-    batch_in(request_id, keys, "test")
-}
-
 fn batch_in(request_id: &str, keys: &[&str], environment: &str) -> Batch {
     let items: Vec<_> = keys.iter().map(|k| json!({
         "key": k, "environment": environment,
@@ -127,10 +123,6 @@ fn declaration(axioms: &[&str]) -> crate::db::record::DeclarationRow {
 /// Finish the private job of an item with a sealed run. Item `sorry`'s declaration rests on
 /// `sorryAx`, though its claim names no such axiom. Item `reuse`'s run took a module from another
 /// of the client's private runs (ADR 0023).
-async fn finish(pool: &PgPool, candidate: Uuid, key: &str, result: RunResult, polarity: &str) {
-    finish_in(pool, candidate, key, result, polarity, "test").await
-}
-
 async fn finish_in(
     pool: &PgPool,
     candidate: Uuid,
@@ -618,20 +610,21 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
     );
     crate::db::record::check_log(&s.pool).await.unwrap();
     // The public verification's steps are the private run's, so their logs are served.
-    let steps = crate::read::runs::steps(
-        &s.pool,
-        public,
-        &serde_json::to_value(attestation(
-            private.1,
-            "pass",
-            "verification-requests",
-            RunResult::Pass,
-            "proof",
-        ))
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+    let carried = attestation(
+        private.1,
+        "pass",
+        "verification-requests",
+        RunResult::Pass,
+        "proof",
+    );
+    for step in &carried.steps {
+        crate::db::runs::step_finished(&s.pool, private.1, step)
+            .await
+            .unwrap();
+    }
+    let steps = crate::read::runs::steps(&s.pool, public, &serde_json::to_value(&carried).unwrap())
+        .await
+        .unwrap();
     assert!(!steps.is_empty());
     assert!(
         steps.iter().all(|st| st.run == Some(private.1)),
