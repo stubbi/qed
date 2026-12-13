@@ -96,10 +96,11 @@ where
                 return Err(error);
             }
         }
-        source = db::source(&app.pool, id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("publication source {id} is gone"))?;
     }
+    // Another job may have settled the source meanwhile; decide with what is recorded now.
+    source = db::source(&app.pool, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("publication source {id} is gone"))?;
     for (state, n) in db::settle(&app.pool, &source, PAGE).await? {
         crate::metrics::publication_items(state, n);
     }
@@ -182,12 +183,18 @@ mod tests {
         .fetch_one(&app.pool)
         .await
         .unwrap();
-        jobs::enqueue(
+        let queued = jobs::enqueue(
             &app.pool,
             jobs::NewJob::new("publish", serde_json::json!({"source": source})),
         )
         .await
         .unwrap();
+        sqlx::query("insert into publication_source_jobs (job_id, source_id) values ($1, $2)")
+            .bind(queued)
+            .bind(source)
+            .execute(&app.pool)
+            .await
+            .unwrap();
         let job = jobs::claim(
             &app.pool,
             "w",

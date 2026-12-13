@@ -882,8 +882,13 @@ pub async fn apply_withdrawals(pool: &PgPool, source: Uuid) -> anyhow::Result<us
     Ok(pending.len())
 }
 
-/// The work directories of source checks under way, as the reaper reads running runs.
-pub const CHECKS_UNDER_WAY_SQL: &str = "select check_id::text from publication_sources where state = 'queued' and check_id is not null";
+/// The work directories of source checks under way, as the reaper reads running runs: an attempt
+/// of a queued source whose `publish` job is running. An attempt a crashed worker left is reaped
+/// once no job of its source runs.
+pub const CHECKS_UNDER_WAY_SQL: &str = "select s.check_id::text from publication_sources s
+     where s.state = 'queued' and s.check_id is not null
+       and exists (select 1 from publication_source_jobs sj join jobs j on j.id = sj.job_id
+                   where sj.source_id = s.id and j.state = 'running')";
 
 // Reported credit.
 
