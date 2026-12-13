@@ -198,3 +198,10 @@ through when it rejected, half filled when it declined an axiom, barred when it 
 the end mark of a lead paragraph, the verified badge, preview images, and loading and empty states. Use
 it with intent and nowhere else. An advisory kernel's square is drawn short and at full colour,
 never faint, so that it keeps the contrast of the others.
+
+In text the name is QED. That covers sentences, page titles, metadata, the README, posts, and the
+names of the X account, the LinkedIn Page and every other profile. Never type a square after the
+name (∎, □, ■) and never stand a full stop in for it. Fonts draw ∎ at different sizes, and many draw
+it as a tall rectangle, so a typed square cannot keep the mark's proportions. Screen readers read it
+aloud, and it gets in the way of search and mentions. The square appears where it is drawn: the logo
+files, the favicon, and avatars made from the compact mark. Handles and URLs are `qedsquare`.

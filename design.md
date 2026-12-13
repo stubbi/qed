@@ -49,6 +49,9 @@ black square background. Use it for favicons, app icons and compact avatars. Kee
 full wordmark wherever it remains readable. The small-size cutoff and print minimum
 remain open pending physical proofing.
 
+In running text and in account names the name is written QED, with no typed square and no full
+stop. The square is part of the drawn mark only; see [AGENTS.md](AGENTS.md#brand).
+
 ## Hero background
 
 Use the actual Milky Way component by Hyperiux Vault. The implementation is
