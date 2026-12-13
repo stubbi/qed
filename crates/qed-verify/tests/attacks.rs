@@ -1628,6 +1628,28 @@ fn library_refused(records: &[pipeline::LibraryReplayRecord], result: RunResult,
     );
 }
 
+/// The root of `records` that holds `module` failed on the merits: the module check accepted every
+/// module of it, and every counted kernel rejected the root with a kernel verdict.
+fn rejected_by_every_counted_kernel(records: &[pipeline::LibraryReplayRecord], module: &str) {
+    let r = records
+        .iter()
+        .find(|r| r.modules.iter().any(|m| m == module))
+        .expect("a root holds the module");
+    assert_eq!(r.result, RunResult::Fail, "{}: {}", r.root, r.reason);
+    let check = r.steps.iter().find(|s| s.name == "check:modules").unwrap();
+    assert_eq!(check.verdict, StepVerdict::Ok, "{}", check.reason);
+    let kernels: Vec<_> = r
+        .steps
+        .iter()
+        .filter(|s| s.name.starts_with("kernel:") && s.counts)
+        .collect();
+    assert!(!kernels.is_empty(), "no counted kernel ran");
+    for s in kernels {
+        assert_eq!(s.verdict, StepVerdict::Rejected, "{}: {}", s.name, s.reason);
+        assert!(s.reason.contains("(kernel) "), "{}: {}", s.name, s.reason);
+    }
+}
+
 const PLAIN: &str = "theorem Base.ok : True := trivial\n";
 const SYSTEM: &str =
     "module\n\npublic theorem Sys.ok : True := trivial\ntheorem Sys.inner : True := trivial\n";
@@ -1831,4 +1853,54 @@ fn l19_library_name_twice() {
         return;
     };
     library_refused(&records, RunResult::Fail, "names and constants");
+}
+
+/// l01 inside a library: `Fake`, a plain module, gains `Fake.bad : False := True.intro` in its names
+/// and its constants alike, as a compromised build of the library could write it. Nothing about
+/// the module's layout is wrong, so the module check accepts it; every counted kernel must reject
+/// it on the merits, and the root fails.
+#[test]
+fn l01_library_module_adds_false() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(
+            env,
+            lib,
+            &[
+                ("Base", PLAIN),
+                ("Fake", "import Base\ntheorem Fake.ok : True := Base.ok\n"),
+                ("Use", "import Fake\ntheorem Use.ok : True := Fake.ok\n"),
+            ],
+        );
+        let file = lib.join("Fake.olean");
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["add", file.to_str().unwrap(), "Fake", "Fake.bad"],
+        );
+    }) else {
+        return;
+    };
+    rejected_by_every_counted_kernel(&records, "Fake");
+}
+
+/// l01 in a module of the module system: `Sys`'s `.olean` and `.olean.server` stay byte for byte as
+/// Lean wrote them, and only `.olean.private`, the part the kernels replay, gains
+/// `Sys.bad : False := True.intro`. An importer that elaborates against the public part never sees
+/// it. The module check accepts the module; every counted kernel must reject it.
+#[test]
+fn l01_library_private_part_adds_false() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Base", PLAIN), ("Sys", SYSTEM), ("Use", USES)]);
+        let file = lib.join("Sys.olean");
+        let public = std::fs::read(&file).unwrap();
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["add-private", file.to_str().unwrap(), "Sys", "Sys.bad"],
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), public, "the public part");
+    }) else {
+        return;
+    };
+    rejected_by_every_counted_kernel(&records, "Sys");
 }
