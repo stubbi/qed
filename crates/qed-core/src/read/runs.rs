@@ -352,11 +352,16 @@ pub async fn steps(
     attestation: &serde_json::Value,
 ) -> Result<Vec<Step>, sqlx::Error> {
     // `verification_id` is a run's own id while the run is not sealed (verifications::unsealed_run).
-    let run: Option<Uuid> =
-        sqlx::query_scalar("select id from runs where verification_id = $1 or id = $1 limit 1")
-            .bind(verification_id)
-            .fetch_optional(pool)
-            .await?;
+    // A published item's public verification has the private run it carries (ADR 0045).
+    let run: Option<Uuid> = sqlx::query_scalar(
+        "select id from runs where verification_id = $1 or id = $1
+            or id = (select v.run_id from publication_records p
+                     join verifications v on v.id = p.verification_id where p.verification_id = $1)
+         limit 1",
+    )
+    .bind(verification_id)
+    .fetch_optional(pool)
+    .await?;
     if let Some(run) = run {
         let steps = run_steps(pool, run).await?;
         if !steps.is_empty() {
