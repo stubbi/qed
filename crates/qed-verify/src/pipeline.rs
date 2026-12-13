@@ -5,7 +5,7 @@
 //! file and in [`crate::analysis`]: the exit codes of the untrusted steps and QED's own reading of
 //! the exports. Nothing a sandboxed process prints is believed; its output is only its log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2066,83 +2066,64 @@ pub fn rename_for_comparator(
     out: &Path,
     from: &str,
     to: &str,
+    universes: &[String],
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(solution)?;
-    std::fs::write(out, rename_for_comparator_text(&text, from, to)?)?;
+    std::fs::write(out, rename_for_comparator_text(&text, from, to, universes)?)?;
     Ok(())
 }
 
+/// The solution export with the theorem `from` moved to the end and named `to`, and, when
+/// `universes` is not empty, its universe parameters named `universes` in order
+/// ([`crate::comparator_derivation::rename_universes`]).
 pub(crate) fn rename_for_comparator_text(
     text: &str,
     from: &str,
     to: &str,
+    universes: &[String],
 ) -> anyhow::Result<String> {
-    let mut names: BTreeMap<String, u64> = BTreeMap::new();
-    let mut full: Vec<String> = vec![String::new()];
+    use crate::comparator_derivation::{Entries, Names, declared_names, rename_universes};
+    let mut names = Names::default();
+    let mut declared: BTreeSet<u64> = BTreeSet::new();
     let mut keep = Vec::new();
     let mut decl_line: Option<Value> = None;
+    let mut entries = Entries::default();
     for line in text.lines() {
         let v: Value = serde_json::from_str(line)?;
-        if let Some(i) = v.get("in").and_then(|x| x.as_u64()) {
-            let n = if let Some(s) = v.get("str") {
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                let part = s["str"].as_str().unwrap_or_default();
-                if pre.is_empty() {
-                    part.to_string()
-                } else {
-                    format!("{pre}.{part}")
-                }
-            } else {
-                let s = &v["num"];
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                format!("{pre}.{}", s["i"])
-            };
-            anyhow::ensure!(i as usize == full.len(), "name indices out of order");
-            full.push(n.clone());
-            names.insert(n, i);
+        names.note(&v)?;
+        if !universes.is_empty() {
+            entries.note(&v, line)?;
+        }
+        for n in declared_names(&v)? {
+            declared.insert(names.name_of(n)?);
         }
         let is_from = v
             .get("thm")
-            .map(|t| {
-                t["name"]
-                    .as_u64()
-                    .map(|i| full.get(i as usize).map(|s| s == from))
-                    == Some(Some(true))
-            })
-            .unwrap_or(false);
+            .and_then(|t| t["name"].as_u64())
+            .is_some_and(|i| names.spelled(i) == Some(from));
         if is_from {
             decl_line = Some(v);
         } else {
             keep.push(line.to_string());
         }
     }
-    anyhow::ensure!(
-        !names.contains_key(to),
-        "the solution export already has {to}"
-    );
     let mut decl = decl_line
         .ok_or_else(|| anyhow::anyhow!("{from} is not a theorem of the solution export"))?;
-    let mut next = full.len() as u64;
-    let mut pre = 0u64;
-    let mut acc = String::new();
+    // Lean names auxiliary declarations under the target (`main.match_1`), so the export can hold
+    // the name `to` itself. The theorem takes that name; only a declaration of it is in the way.
+    let mut name = 0u64;
     for part in to.split('.') {
-        acc = if acc.is_empty() {
-            part.to_string()
-        } else {
-            format!("{acc}.{part}")
-        };
-        pre = match names.get(&acc) {
-            Some(i) => *i,
-            None => {
-                keep.push(json!({"in": next, "str": {"pre": pre, "str": part}}).to_string());
-                names.insert(acc.clone(), next);
-                next += 1;
-                next - 1
-            }
-        };
+        name = names.child(name, part, &mut keep)?;
     }
-    decl["thm"]["name"] = json!(pre);
-    decl["thm"]["all"] = json!([pre]);
+    anyhow::ensure!(
+        !declared.contains(&names.name_of(name)?),
+        "the solution export already declares {to}"
+    );
+    if !universes.is_empty() {
+        rename_universes(&mut decl, universes, &mut names, &entries, &mut keep)?;
+    }
+    decl["thm"]["name"] = json!(name);
+    decl["thm"]["all"] = json!([name]);
     keep.push(decl.to_string());
     Ok(keep.join("\n") + "\n")
 }
@@ -2292,15 +2273,7 @@ async fn analyze_pair(
                 let Some(v) = vs.into_iter().next() else {
                     return (StepVerdict::Fault, "the check named no theorem".into(), out);
                 };
-                log.extend_from_slice(
-                    format!(
-                        "{} is a {} of {target}\ntype_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
-                        v.theorem, v.polarity, v.type_sha256, v.statement_sha256, v.axioms
-                    )
-                    .as_bytes(),
-                );
-                out.insert("type_sha256".into(), json!(v.type_sha256));
-                out.insert("statement_sha256".into(), json!(v.statement_sha256));
+                record_pair_verdict(&v, &target, &mut out, log);
                 shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
                 pv = Some(v);
                 (StepVerdict::Ok, String::new(), out)
@@ -2317,6 +2290,41 @@ async fn analyze_pair(
         exports: ex,
         reference_constants: rc,
     }
+}
+
+/// What the analyze step records of a pair's verdict: its hashes and axioms, and, only when the
+/// theorem's universe parameters were read as the target's, which as which (ADR 0049). A run
+/// without a renaming records what it recorded before.
+fn record_pair_verdict(
+    v: &PairVerdict,
+    target: &str,
+    out: &mut BTreeMap<String, Value>,
+    log: &mut Vec<u8>,
+) {
+    log.extend_from_slice(format!("{} is a {} of {target}\n", v.theorem, v.polarity).as_bytes());
+    if let Some(r) = &v.universe_renaming {
+        log.extend_from_slice(
+            format!(
+                "universe parameters {:?} read as the target's {:?}\n",
+                r.own, r.read_as
+            )
+            .as_bytes(),
+        );
+        out.insert("universe_parameters".into(), universe_parameters(r));
+    }
+    log.extend_from_slice(
+        format!(
+            "type_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
+            v.type_sha256, v.statement_sha256, v.axioms
+        )
+        .as_bytes(),
+    );
+    out.insert("type_sha256".into(), json!(v.type_sha256));
+    out.insert("statement_sha256".into(), json!(v.statement_sha256));
+}
+
+fn universe_parameters(r: &analysis::UniverseRenaming) -> Value {
+    json!({"own": r.own, "read_as": r.read_as})
 }
 
 /// `compare:comparator` as it will be recorded: a command to run, or the reason it does not run.
@@ -2356,6 +2364,11 @@ fn comparator_command(
     let dir = w.join("comparator");
     mkdir(&dir)?;
     use crate::comparator_derivation::{self, Identity};
+    let universes: &[String] = p
+        .universe_renaming
+        .as_ref()
+        .map(|r| r.read_as.as_slice())
+        .unwrap_or_default();
     let tmp = dir.join("tmp");
     let local = ctx.comparator_derive_canary && !cmp.counts && spec.style == PairStyle::Statement;
     let mut derivation = None;
@@ -2369,7 +2382,13 @@ fn comparator_command(
             sha256: sealed.sha256.clone(),
             bytes: sealed.bytes,
         };
-        match comparator_derivation::trial(sol_export, &original, &p.theorem, &spec.target) {
+        match comparator_derivation::trial(
+            sol_export,
+            &original,
+            &p.theorem,
+            &spec.target,
+            universes,
+        ) {
             Ok(Some(expected)) => derivation = Some((original, expected)),
             Ok(None) => {}
             Err(e) => return Ok(CompareStep::Fault(format!("comparator preparation: {e}"))),
@@ -2379,7 +2398,8 @@ fn comparator_command(
         (PairStyle::Statement, Some(_)) => Ok(tmp.join("solution-as-target.ndjson")),
         (PairStyle::Statement, None) => {
             let renamed = w.join("exports/solution-as-target.ndjson");
-            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target).map(|_| renamed)
+            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target, universes)
+                .map(|_| renamed)
         }
         (PairStyle::SameName, _) => Ok(sol_export.to_path_buf()),
     };
@@ -2387,7 +2407,12 @@ fn comparator_command(
         PairStyle::Statement => vec![spec.target.clone()],
         PairStyle::SameName => spec.theorem_names.clone(),
     };
+    // A comparator that counts must run: a copy it cannot be given is a fault, never "not
+    // applicable", or a submission could switch it off (ADR 0035, ADR 0049).
     let sol = match prep {
+        Err(e) if cmp.counts => {
+            return Ok(CompareStep::Fault(format!("comparator preparation: {e}")));
+        }
         Err(e) => return Ok(CompareStep::Unrun(format!("not applicable: {e}"))),
         Ok(sol) => sol,
     };
@@ -2435,8 +2460,11 @@ fn comparator_command(
                 p.theorem.clone(),
                 "--to".into(),
                 spec.target.clone(),
-                "--".into(),
             ];
+            for u in universes {
+                wrapper.extend(["--universe".into(), u.clone()]);
+            }
+            wrapper.push("--".into());
             wrapper.extend(argv);
             wrapper
         }
@@ -2467,6 +2495,9 @@ fn comparator_command(
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
+    if let Some(r) = &p.universe_renaming {
+        outputs.insert("universe_parameters".into(), universe_parameters(r));
+    }
     if let Some((original, expected)) = derivation {
         outputs.insert(
             "original_solution_export_sha256".into(),

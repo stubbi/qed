@@ -524,6 +524,86 @@ attack!(
     "statement mismatch"
 );
 attack!(
+    n22_universe_swapped,
+    "new",
+    "n22_universe_swapped.lean",
+    stmt("StatementUniverseLift.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n23_universe_diagonal,
+    "new",
+    "n23_universe_diagonal.lean",
+    stmt("StatementUniverseTwo.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n24_universe_alike_names,
+    "new",
+    "n24_universe_alike_names.lean",
+    stmt("StatementUniverseLift.lean"),
+    FAIL,
+    "plain name"
+);
+
+/// The kernels refuse this theorem; the analysis must refuse it on its own (ADR 0049).
+#[test]
+fn n25_universe_undeclared_lookalike() {
+    let Some(a) = attempt(
+        &stmt("StatementUniverseLift.lean"),
+        &fixtures()
+            .join("new")
+            .join("n25_universe_undeclared_lookalike.lean"),
+        None,
+    ) else {
+        return;
+    };
+    non_pass(&a, FAIL, "");
+    let analyze = a.steps.iter().find(|s| s.name == "analyze").unwrap();
+    assert_eq!(analyze.verdict, StepVerdict::Rejected, "{}", analyze.reason);
+    assert!(
+        analyze.reason.starts_with("statement mismatch"),
+        "{}",
+        analyze.reason
+    );
+}
+
+/// A comparator that counts is never switched off: it ran, or the run faulted.
+fn counted_comparator_ran(a: &Attestation) {
+    for s in a
+        .steps
+        .iter()
+        .filter(|s| s.counts && s.name.starts_with("compare:comparator"))
+    {
+        assert_ne!(
+            s.verdict,
+            StepVerdict::NotApplicable,
+            "{}: {}",
+            s.name,
+            s.reason
+        );
+    }
+}
+
+/// A proof that also declares `QED.Statement.main.helper`, so that its export has the target's
+/// name, is a proof like any other, and a comparator that counts runs on it. (An export that
+/// declares the target itself comes only from a proof that uses the target, which the analysis
+/// rejects first, as `a15_cites_the_statement`; the comparator step's unit tests cover it.)
+#[test]
+fn n26_target_name_taken() {
+    let Some(a) = attempt(
+        &fixtures().join("good/Statement.lean"),
+        &fixtures().join("new").join("n26_target_name_taken.lean"),
+        None,
+    ) else {
+        return;
+    };
+    counted_comparator_ran(&a);
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+}
+attack!(
     n04_trust_compiler,
     "new",
     "n04_trust_compiler.lean",
@@ -735,6 +815,40 @@ fn comparator_primitives_cover_the_toolchains_list() {
         "{} needs {missing:?} in COMPARATOR_PRIMITIVES",
         src.display()
     );
+}
+
+/// `type_of%` names the statement's universe parameters `u_1`, `u_2`; renamed in order they are
+/// the statement's `u`, `v` (ADR 0049).
+#[test]
+fn a_proof_by_type_of_with_other_universe_names_passes() {
+    let Some(a) = plain("good_universe") else {
+        return;
+    };
+    assert_eq!(
+        (a.claim.result, a.claim.polarity.as_deref()),
+        (RunResult::Pass, Some("proof")),
+        "{}",
+        a.claim.reason
+    );
+}
+
+/// A `match` in the statement, or a pattern such as `(a, b)`, makes Lean add
+/// `QED.Statement.main.match_1`, so the proof's export has the target's name. The proof passes, and
+/// a comparator that counts runs on it.
+#[test]
+fn a_proof_whose_export_has_the_targets_name_passes() {
+    for dir in ["good_match", "good_match_pair"] {
+        let Some(a) = plain(dir) else {
+            return;
+        };
+        counted_comparator_ran(&a);
+        assert_eq!(
+            (a.claim.result, a.claim.polarity.as_deref()),
+            (RunResult::Pass, Some("proof")),
+            "{dir}: {}",
+            a.claim.reason
+        );
+    }
 }
 
 #[test]

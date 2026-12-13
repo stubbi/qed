@@ -99,8 +99,8 @@ pub(crate) enum Expr {
     BVar(u32),
     /// A level index.
     Sort(u32),
-    /// A name index. Universe arguments are in the hash only.
-    Const(u32),
+    /// A name index, and an index into [`Export::level_lists`]: the universe arguments.
+    Const(u32, u32),
     App(u32, u32),
     /// `lam` or `forallE`: binder kind (0 default, 1 implicit, 2 strict implicit, 3 instance), name,
     /// type and body.
@@ -158,6 +158,8 @@ pub struct Export {
     pub meta: Meta,
     names: Vec<String>,
     levels: Vec<Level>,
+    /// The distinct lists of universe arguments of the export's constants, as level indices.
+    level_lists: Vec<Vec<u32>>,
     exprs: Vec<Expr>,
     literals: Vec<String>,
     let_names: HashMap<u32, u32>,
@@ -191,6 +193,57 @@ fn lp(bytes: &[u8]) -> Vec<u8> {
     let mut v = (bytes.len() as u64).to_be_bytes().to_vec();
     v.extend_from_slice(bytes);
     v
+}
+
+// The hashes of levels and expressions, from the hashes of their parts. The parser and the renaming
+// of universe parameters ([`Export::type_hash_as`]) both use these, so they cannot disagree.
+
+fn zero_hash() -> Hash {
+    h(&[&[0x10]])
+}
+
+fn succ_hash(l: &Hash) -> Hash {
+    h(&[&[0x11], l])
+}
+
+fn max_hash(is_max: bool, a: &Hash, b: &Hash) -> Hash {
+    h(&[&[if is_max { 0x12 } else { 0x13 }], a, b])
+}
+
+fn param_hash(name: &str) -> Hash {
+    h(&[&[0x14], &lp(name.as_bytes())])
+}
+
+fn sort_hash(l: &Hash) -> Hash {
+    h(&[&[0x21], l])
+}
+
+fn const_hash<'a>(name: &str, levels: impl ExactSizeIterator<Item = &'a Hash>) -> Hash {
+    let mut s = Sha256::new();
+    s.update([0x22]);
+    s.update(lp(name.as_bytes()));
+    s.update((levels.len() as u64).to_be_bytes());
+    for l in levels {
+        s.update(l);
+    }
+    s.finalize().into()
+}
+
+fn app_hash(f: &Hash, a: &Hash) -> Hash {
+    h(&[&[0x23], f, a])
+}
+
+/// `tag` is 0x24 for `lam`, 0x25 for `forallE`.
+fn binder_hash(tag: u8, ty: &Hash, body: &Hash) -> Hash {
+    h(&[&[tag], ty, body])
+}
+
+fn let_hash(ty: &Hash, value: &Hash, body: &Hash) -> Hash {
+    h(&[&[0x26], ty, value, body])
+}
+
+fn proj_hash(type_name: &str, field: u64, s: &Hash) -> Hash {
+    h(&[&[0x27], &lp(type_name.as_bytes()), &field.to_be_bytes(), s])
 }
 
 fn bi_byte(s: &str) -> Option<u8> {
@@ -249,8 +302,10 @@ impl Export {
         let mut total: u64 = 0;
         let mut p = Parser { line: 0 };
         let mut names: Vec<String> = vec![String::new()];
-        let mut level_hash: Vec<Hash> = vec![h(&[&[0x10]])];
+        let mut level_hash: Vec<Hash> = vec![zero_hash()];
         let mut levels: Vec<Level> = vec![Level::Zero];
+        let mut level_lists: Vec<Vec<u32>> = Vec::new();
+        let mut level_list_index: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut exprs: Vec<Expr> = Vec::new();
         let mut literals: Vec<String> = Vec::new();
         let mut let_names: HashMap<u32, u32> = HashMap::new();
@@ -362,29 +417,25 @@ impl Export {
                 let n = level_hash.len();
                 let (hash, level) = if let Some(x) = obj.get("succ") {
                     let a = p.idx(x, n, "level")?;
-                    (h(&[&[0x11], &level_hash[a as usize]]), Level::Succ(a))
+                    (succ_hash(&level_hash[a as usize]), Level::Succ(a))
                 } else if let Some(x) = obj.get("max").or_else(|| obj.get("imax")) {
                     let is_max = obj.contains_key("max");
                     let (Some(a), Some(b)) = (x.get(0), x.get(1)) else {
                         return p.err("max/imax needs two levels");
                     };
                     let (a, b) = (p.idx(a, n, "level")?, p.idx(b, n, "level")?);
-                    let tag: u8 = if is_max { 0x12 } else { 0x13 };
                     let level = if is_max {
                         Level::Max(a, b)
                     } else {
                         Level::IMax(a, b)
                     };
                     (
-                        h(&[&[tag], &level_hash[a as usize], &level_hash[b as usize]]),
+                        max_hash(is_max, &level_hash[a as usize], &level_hash[b as usize]),
                         level,
                     )
                 } else if let Some(x) = obj.get("param") {
                     let nm = p.idx(x, names.len(), "level parameter name")?;
-                    (
-                        h(&[&[0x14], &lp(names[nm as usize].as_bytes())]),
-                        Level::Param(nm),
-                    )
+                    (param_hash(&names[nm as usize]), Level::Param(nm))
                 } else {
                     return p.err("unknown level entry");
                 };
@@ -401,8 +452,19 @@ impl Export {
                     ));
                 }
                 let n = exprs.len();
-                let (e, hash) =
-                    parse_expr(&p, obj, n, &names, &level_hash, &expr_hash, &mut literals)?;
+                let (e, hash) = parse_expr(
+                    &p,
+                    obj,
+                    n,
+                    &names,
+                    &level_hash,
+                    &expr_hash,
+                    &mut literals,
+                    &mut LevelLists {
+                        lists: &mut level_lists,
+                        index: &mut level_list_index,
+                    },
+                )?;
                 if matches!(e, Expr::Let(..))
                     && let Some(nm) = obj.get("letE").map(|x| &x["name"])
                 {
@@ -553,6 +615,7 @@ impl Export {
             meta,
             names,
             levels,
+            level_lists,
             exprs,
             literals,
             let_names,
@@ -649,6 +712,115 @@ impl Export {
             s.update(self.a().closure[*r]);
         }
         s.finalize().into()
+    }
+
+    /// The hash of declaration `i`'s type with its universe parameters renamed to `to`, position by
+    /// position and all at once (ADR 0049). `None` when the two lists differ in length, when either
+    /// names a parameter twice, when the type mentions a level parameter the declaration does not
+    /// list, or when the lists differ and a name in either is not [`plain_name`]: no renaming makes
+    /// those the statement of a declaration with the parameters `to`.
+    pub fn type_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        let c = &self.consts[i];
+        if c.level_params.len() != to.len() || named_twice(&c.level_params) || named_twice(to) {
+            return None;
+        }
+        if c.level_params != to && !c.level_params.iter().chain(to).all(|n| plain_name(n)) {
+            return None;
+        }
+        let rename: HashMap<&str, &str> = c
+            .level_params
+            .iter()
+            .map(String::as_str)
+            .zip(to.iter().map(String::as_str))
+            .collect();
+        let mut levels: HashMap<u32, Hash> = HashMap::new();
+        let mut done: HashMap<u32, Hash> = HashMap::new();
+        // Children before parents, without recursion: an untrusted export can nest deeply.
+        let mut stack = vec![(c.ty, false)];
+        while let Some((e, ready)) = stack.pop() {
+            if done.contains_key(&e) {
+                continue;
+            }
+            let expr = self.exprs[e as usize];
+            if !ready {
+                stack.push((e, true));
+                let parts: [Option<u32>; 3] = match expr {
+                    Expr::App(a, b) | Expr::Binder { ty: a, body: b, .. } => {
+                        [Some(a), Some(b), None]
+                    }
+                    Expr::Let(a, b, c) => [Some(a), Some(b), Some(c)],
+                    Expr::Proj(_, _, s) | Expr::MData(s) => [Some(s), None, None],
+                    _ => [None; 3],
+                };
+                stack.extend(parts.into_iter().flatten().map(|p| (p, false)));
+                continue;
+            }
+            let part = |x: u32| done.get(&x).copied();
+            let hash = match expr {
+                Expr::BVar(_) | Expr::NatLit(_) | Expr::StrLit(_) => self.expr_hash[e as usize],
+                Expr::Sort(l) => sort_hash(&self.level_hash_as(l, &rename, &mut levels)?),
+                Expr::Const(n, ls) => {
+                    let mut us = Vec::new();
+                    for &l in &self.level_lists[ls as usize] {
+                        us.push(self.level_hash_as(l, &rename, &mut levels)?);
+                    }
+                    const_hash(&self.names[n as usize], us.iter())
+                }
+                Expr::App(f, a) => app_hash(&part(f)?, &part(a)?),
+                Expr::Binder { lam, ty, body, .. } => {
+                    binder_hash(if lam { 0x24 } else { 0x25 }, &part(ty)?, &part(body)?)
+                }
+                Expr::Let(t, v, b) => let_hash(&part(t)?, &part(v)?, &part(b)?),
+                Expr::Proj(t, field, s) => {
+                    proj_hash(&self.names[t as usize], u64::from(field), &part(s)?)
+                }
+                Expr::MData(x) => part(x)?,
+            };
+            done.insert(e, hash);
+        }
+        done.get(&c.ty).copied()
+    }
+
+    /// The hash of level `l` with its parameters renamed by `rename`; `None` when it mentions a
+    /// parameter `rename` does not have.
+    fn level_hash_as(
+        &self,
+        l: u32,
+        rename: &HashMap<&str, &str>,
+        done: &mut HashMap<u32, Hash>,
+    ) -> Option<Hash> {
+        let mut stack = vec![(l, false)];
+        while let Some((x, ready)) = stack.pop() {
+            if done.contains_key(&x) {
+                continue;
+            }
+            let level = self.levels[x as usize];
+            if !ready {
+                stack.push((x, true));
+                match level {
+                    Level::Succ(a) => stack.push((a, false)),
+                    Level::Max(a, b) | Level::IMax(a, b) => stack.extend([(a, false), (b, false)]),
+                    Level::Zero | Level::Param(_) => {}
+                }
+                continue;
+            }
+            let hash = match level {
+                Level::Zero => zero_hash(),
+                Level::Succ(a) => succ_hash(done.get(&a)?),
+                Level::Max(a, b) => max_hash(true, done.get(&a)?, done.get(&b)?),
+                Level::IMax(a, b) => max_hash(false, done.get(&a)?, done.get(&b)?),
+                Level::Param(n) => param_hash(rename.get(self.names[n as usize].as_str())?),
+            };
+            done.insert(x, hash);
+        }
+        done.get(&l).copied()
+    }
+
+    /// What declaration `i` states with its universe parameters renamed to `to`
+    /// ([`Export::type_hash_as`]).
+    pub fn statement_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        let ty = self.type_hash_as(i, to)?;
+        Some(self.statement_hash_of(to, ty, &self.a().type_refs[i]))
     }
 
     /// The lines of the declarations that rest on an axiom outside `permitted`, and how many
@@ -785,20 +957,13 @@ impl Export {
 
     /// Hash of `Not t` as the export would write it, for disproofs.
     pub fn not_of(&self, ty: Hash) -> Hash {
-        let not_const = h(&[&[0x22], &lp(b"Not"), &0u64.to_be_bytes()]);
-        h(&[&[0x23], &not_const, &ty])
+        app_hash(&const_hash("Not", std::iter::empty()), &ty)
     }
 
     /// Hash of the constant `name` applied to its own universe parameters, as a statement `Hj` names it.
     pub fn const_expr_hash(&self, name: &str, lps: &[String]) -> Hash {
-        let mut s = Sha256::new();
-        s.update([0x22]);
-        s.update(lp(name.as_bytes()));
-        s.update((lps.len() as u64).to_be_bytes());
-        for l in lps {
-            s.update(h(&[&[0x14], &lp(l.as_bytes())]));
-        }
-        s.finalize().into()
+        let levels: Vec<Hash> = lps.iter().map(|l| param_hash(l)).collect();
+        const_hash(name, levels.iter())
     }
 
     fn collect_refs(
@@ -816,7 +981,7 @@ impl Export {
             }
             match &self.exprs[e as usize] {
                 Expr::BVar(_) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
-                Expr::Const(n) => {
+                Expr::Const(n, _) => {
                     let name = &self.names[*n as usize];
                     let Some(&j) = self.by_name.get(name) else {
                         return Err(format!(
@@ -1142,6 +1307,25 @@ fn tarjan(adj: &[Vec<usize>], members: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
+/// The distinct lists of universe arguments, interned while parsing.
+struct LevelLists<'a> {
+    lists: &'a mut Vec<Vec<u32>>,
+    index: &'a mut HashMap<Vec<u32>, u32>,
+}
+
+impl LevelLists<'_> {
+    fn intern(&mut self, us: Vec<u32>) -> u32 {
+        if let Some(&i) = self.index.get(&us) {
+            return i;
+        }
+        let i = self.lists.len() as u32;
+        self.lists.push(us.clone());
+        self.index.insert(us, i);
+        i
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_expr(
     p: &Parser,
     obj: &serde_json::Map<String, Value>,
@@ -1150,6 +1334,7 @@ fn parse_expr(
     level_hash: &[Hash],
     expr_hash: &[Hash],
     literals: &mut Vec<String>,
+    level_lists: &mut LevelLists<'_>,
 ) -> Result<(Expr, Hash), ExportError> {
     let name_at =
         |v: &Value, what: &str| -> Result<u32, ExportError> { p.idx(v, names.len(), what) };
@@ -1162,29 +1347,29 @@ fn parse_expr(
     }
     if let Some(x) = obj.get("sort") {
         let l = p.idx(x, level_hash.len(), "sort level")?;
-        return Ok((Expr::Sort(l), h(&[&[0x21], &level_hash[l as usize]])));
+        return Ok((Expr::Sort(l), sort_hash(&level_hash[l as usize])));
     }
     if let Some(x) = obj.get("const") {
         let nm = name_at(&x["name"], "constant name")?;
         let Some(us) = x["us"].as_array() else {
             return p.err("const us is not an array");
         };
-        let mut s = Sha256::new();
-        s.update([0x22]);
-        s.update(lp(names[nm as usize].as_bytes()));
-        s.update((us.len() as u64).to_be_bytes());
+        let mut ls = Vec::with_capacity(us.len());
         for u in us {
-            let l = p.idx(u, level_hash.len(), "universe")?;
-            s.update(level_hash[l as usize]);
+            ls.push(p.idx(u, level_hash.len(), "universe")?);
         }
-        return Ok((Expr::Const(nm), s.finalize().into()));
+        let hash = const_hash(
+            &names[nm as usize],
+            ls.iter().map(|&l| &level_hash[l as usize]),
+        );
+        return Ok((Expr::Const(nm, level_lists.intern(ls)), hash));
     }
     if let Some(x) = obj.get("app") {
         let f = p.idx(&x["fn"], n, "app fn")?;
         let a = p.idx(&x["arg"], n, "app arg")?;
         return Ok((
             Expr::App(f, a),
-            h(&[&[0x23], &expr_hash[f as usize], &expr_hash[a as usize]]),
+            app_hash(&expr_hash[f as usize], &expr_hash[a as usize]),
         ));
     }
     for (key, tag) in [("lam", 0x24u8), ("forallE", 0x25u8)] {
@@ -1198,7 +1383,7 @@ fn parse_expr(
             let Some(bi) = x["binderInfo"].as_str().and_then(bi_byte) else {
                 return p.err("unknown binderInfo");
             };
-            let hash = h(&[&[tag], &expr_hash[ty as usize], &expr_hash[body as usize]]);
+            let hash = binder_hash(tag, &expr_hash[ty as usize], &expr_hash[body as usize]);
             let e = Expr::Binder {
                 lam: key == "lam",
                 bi,
@@ -1214,12 +1399,11 @@ fn parse_expr(
         let ty = p.idx(&x["type"], n, "let type")?;
         let v = p.idx(&x["value"], n, "let value")?;
         let b = p.idx(&x["body"], n, "let body")?;
-        let hash = h(&[
-            &[0x26],
+        let hash = let_hash(
             &expr_hash[ty as usize],
             &expr_hash[v as usize],
             &expr_hash[b as usize],
-        ]);
+        );
         return Ok((Expr::Let(ty, v, b), hash));
     }
     if let Some(x) = obj.get("proj") {
@@ -1229,12 +1413,7 @@ fn parse_expr(
             return p.err("projection index too large");
         };
         let s = p.idx(&x["struct"], n, "projection struct")?;
-        let hash = h(&[
-            &[0x27],
-            &lp(names[t as usize].as_bytes()),
-            &i.to_be_bytes(),
-            &expr_hash[s as usize],
-        ]);
+        let hash = proj_hash(&names[t as usize], i, &expr_hash[s as usize]);
         return Ok((Expr::Proj(t, field, s), hash));
     }
     if let Some(x) = obj.get("natVal") {
@@ -1285,20 +1464,27 @@ pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
 
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
 fn escape_part(part: &str) -> String {
-    let plain = !part.is_empty()
-        && part
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && part
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
-        && !part.contains('.');
-    if plain {
+    if plain_name(part) {
         part.to_string()
     } else {
         format!("«{part}»")
     }
+}
+
+/// Whether `name` is one part that both of QED's readers of an export spell the same way: a
+/// character Rust counts as alphabetic, or `_`, then characters it counts as alphanumeric, `_`,
+/// `'`, `!` or `?`, and so no `.`, `«` or `»`. This is QED's rule, not Lean's: Lean quotes `«λ»`
+/// and `«ж»`, which this accepts, and not `℘`, which this refuses. QED's parser quotes every part
+/// this refuses, so it spells no other name like one this accepts. A reader that joins parts with
+/// `.` and quotes nothing does: it spells `«».u` (an empty part, then `u`) as `u`. The comparator's
+/// copy therefore tells names apart by their parts ([`crate::comparator_derivation::Names`]).
+pub(crate) fn plain_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
 fn join_name(pre: &str, part: &str) -> String {
@@ -1392,6 +1578,12 @@ fn read_line_bounded<R: BufRead>(
 
 fn memchr(b: u8, hay: &[u8]) -> Option<usize> {
     hay.iter().position(|&x| x == b)
+}
+
+/// Whether `names` has a name twice.
+fn named_twice(names: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    !names.iter().all(|n| seen.insert(n))
 }
 
 /// Hex of a hash.
@@ -1601,6 +1793,140 @@ mod tests {
         assert!(
             matches!(Export::parse(missing.as_bytes(), Limits::default()), Err(ExportError::Malformed { msg, .. }) if msg.contains("does not declare"))
         );
+    }
+
+    /// `t.{a, b}`, with sorts, constants with universe arguments, `succ`, `max` and `imax` levels,
+    /// literals, a projection, a `let` and metadata in its type. `K.{k1, k2}` is the same in every
+    /// export.
+    fn polymorphic(a: &str, b: &str) -> String {
+        format!(
+            r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"x","version":"4.33.1"}}}}}}
+{{"in":1,"str":{{"pre":0,"str":"K"}}}}
+{{"in":2,"str":{{"pre":0,"str":"{a}"}}}}
+{{"in":3,"str":{{"pre":0,"str":"{b}"}}}}
+{{"in":4,"str":{{"pre":0,"str":"t"}}}}
+{{"in":5,"str":{{"pre":0,"str":"x"}}}}
+{{"in":6,"str":{{"pre":0,"str":"k1"}}}}
+{{"in":7,"str":{{"pre":0,"str":"k2"}}}}
+{{"il":1,"param":2}}
+{{"il":2,"param":3}}
+{{"il":3,"succ":1}}
+{{"il":4,"max":[3,2]}}
+{{"il":5,"imax":[2,1]}}
+{{"il":6,"param":6}}
+{{"il":7,"param":7}}
+{{"il":8,"max":[6,7]}}
+{{"ie":0,"sort":8}}
+{{"axiom":{{"name":1,"levelParams":[6,7],"type":0,"isUnsafe":false}}}}
+{{"ie":1,"const":{{"name":1,"us":[3,5]}}}}
+{{"ie":2,"natVal":"7"}}
+{{"ie":3,"strVal":"s"}}
+{{"ie":4,"proj":{{"typeName":1,"idx":0,"struct":1}}}}
+{{"ie":5,"mdata":{{"expr":4,"data":{{}}}}}}
+{{"ie":6,"app":{{"fn":1,"arg":5}}}}
+{{"ie":7,"sort":4}}
+{{"ie":8,"letE":{{"name":5,"type":7,"value":2,"body":6,"nondep":false}}}}
+{{"ie":9,"lam":{{"name":5,"type":7,"body":8,"binderInfo":"default"}}}}
+{{"ie":10,"forallE":{{"name":5,"type":7,"body":9,"binderInfo":"implicit"}}}}
+{{"ie":11,"app":{{"fn":10,"arg":3}}}}
+{{"thm":{{"name":4,"levelParams":[2,3],"type":11,"value":2,"all":[4]}}}}
+"#
+        )
+    }
+
+    /// The renaming walk rehashes a type exactly as the parser hashed it.
+    #[test]
+    fn a_type_renamed_to_its_own_universe_names_keeps_its_hash() {
+        let e = Export::parse(polymorphic("u", "v").as_bytes(), Limits::default()).unwrap();
+        for (i, c) in e.consts.iter().enumerate() {
+            assert_eq!(
+                e.type_hash_as(i, &c.level_params),
+                Some(e.type_hash(c)),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    /// Universe parameters are renamed by position and all at once (ADR 0049).
+    #[test]
+    fn a_type_renamed_in_order_hashes_as_the_type_with_those_names() {
+        let target = Export::parse(polymorphic("u", "v").as_bytes(), Limits::default()).unwrap();
+        let t = target.index_of("t").unwrap();
+        let want = target.type_hash(&target.consts[t]);
+        let uv = ["u".to_string(), "v".to_string()];
+        let renamed =
+            Export::parse(polymorphic("u_1", "u_2").as_bytes(), Limits::default()).unwrap();
+        let r = renamed.index_of("t").unwrap();
+        assert_ne!(renamed.type_hash(&renamed.consts[r]), want);
+        assert_eq!(renamed.type_hash_as(r, &uv), Some(want));
+        assert_eq!(
+            renamed.statement_hash_as(r, &uv),
+            Some(target.statement_hash(t))
+        );
+        let crossed = Export::parse(polymorphic("v", "u").as_bytes(), Limits::default()).unwrap();
+        let x = crossed.index_of("t").unwrap();
+        assert_eq!(crossed.type_hash_as(x, &uv), Some(want));
+        assert_eq!(target.type_hash_as(t, &uv), Some(want));
+        // In the other order, the type is another one.
+        let vu = ["v".to_string(), "u".to_string()];
+        assert_ne!(renamed.type_hash_as(r, &vu), Some(want));
+        for bad in [
+            vec!["u".to_string()],
+            vec!["u".into(), "v".into(), "w".into()],
+            vec!["u".into(), "u".into()],
+        ] {
+            assert_eq!(renamed.type_hash_as(r, &bad), None, "{bad:?}");
+        }
+        let twice = polymorphic("u_1", "u_2").replace(
+            r#""levelParams":[2,3],"type":11"#,
+            r#""levelParams":[2,2],"type":11"#,
+        );
+        let twice = Export::parse(twice.as_bytes(), Limits::default()).unwrap();
+        let i = twice.index_of("t").unwrap();
+        assert_eq!(twice.type_hash_as(i, &uv), None);
+        // A level parameter the declaration does not list is not renamed into a match.
+        let undeclared = polymorphic("u_1", "v").replace(
+            r#""levelParams":[2,3],"type":11"#,
+            r#""levelParams":[2,5],"type":11"#,
+        );
+        let undeclared = Export::parse(undeclared.as_bytes(), Limits::default()).unwrap();
+        let i = undeclared.index_of("t").unwrap();
+        assert_eq!(undeclared.consts[i].level_params, vec!["u_1", "x"]);
+        assert_eq!(undeclared.type_hash_as(i, &uv), None);
+    }
+
+    /// A renaming reads only plain one-part names as others (ADR 0049), the names every reader of
+    /// an export spells alike. Names kept as they are need not be plain.
+    #[test]
+    fn only_plain_universe_names_are_renamed() {
+        let e = Export::parse(polymorphic("x.y", "v").as_bytes(), Limits::default()).unwrap();
+        let t = e.index_of("t").unwrap();
+        let own = vec!["«x.y»".to_string(), "v".to_string()];
+        assert_eq!(e.consts[t].level_params, own);
+        assert_eq!(e.type_hash_as(t, &own), Some(e.type_hash(&e.consts[t])));
+        assert_eq!(e.type_hash_as(t, &["u".into(), "v".into()]), None);
+        let plain = Export::parse(polymorphic("u_1", "u_2").as_bytes(), Limits::default()).unwrap();
+        let r = plain.index_of("t").unwrap();
+        for to in [["«x.y»", "v"], ["u", "x.y"], ["1u", "v"], ["u", ""]] {
+            let to: Vec<String> = to.iter().map(|s| s.to_string()).collect();
+            assert_eq!(plain.type_hash_as(r, &to), None, "{to:?}");
+        }
+        for (name, is_plain) in [
+            ("u", true),
+            ("u_1", true),
+            ("u₁", true),
+            ("α'", true),
+            ("λ", true),
+            ("℘", false),
+            ("x.y", false),
+            ("«x.y»", false),
+            ("1a", false),
+            ("1", false),
+            ("", false),
+        ] {
+            assert_eq!(plain_name(name), is_plain, "{name}");
+        }
     }
 
     #[test]
