@@ -1,10 +1,12 @@
 # 0045: Publish verified batch items
 
-Status: proposed, 13 Dec 2026. Builds on ADR 0017 (verification requests from independent
-clients), whose "separate explicit publication operation" this is, ADR 0013 (accounts and
-attribution), ADR 0021 (library environments) and ADR 0004 and 0009 (project names). It follows
-the owner's decision of 13 Dec 2026 that outside sources reach QED only through the batch API
-(ADR 0043, stubbi/qed#256).
+Status: proposed, 13 Dec 2026. The owner decided its open questions on 13 Dec 2026 (section 8:
+publish the private verification, publish Left to Solve's earlier files, keep every recognised
+licence). Builds on ADR 0017 (verification requests from independent clients), whose "separate
+explicit publication operation" this is and which it amends, ADR 0013 (accounts and attribution),
+ADR 0021 (library environments) and ADR 0004 and 0009 (project names). It follows the owner's
+decision of 13 Dec 2026 that outside sources reach QED only through the batch API (ADR 0043,
+stubbi/qed#256).
 
 ## Context
 
@@ -34,13 +36,15 @@ Measured on 13 Dec 2026 against that commit, with git 2.43 from a sandbox outsid
 What constrains the design:
 
 - A verification is evidence. No database role may update it (ADR 0016), and 86 read queries of
-  the site and the API select `visibility = 'public'`. A private verification cannot become public.
+  the site and the API select `visibility = 'public'`. A private verification cannot become public
+  by an update.
 - `crates/qed-core/src/db/record.rs` is the only code that writes a verdict and the listing a
   passing run makes.
-- The worker pod has no Internet egress. Only a fetch step's pod reaches the git hosts.
+- The worker pod has no Internet egress. Only a fetch step's pod reaches the git hosts. The worker
+  runs with 1,536 MiB of memory.
 - A pass in `v4.33.1-fc-9097e2f9`, whose counted kernels replay only the run's own modules, lists
-  nothing until the run's own attestation names a passing replay of the library (ADR 0021,
-  decision 3). Nothing records such a replay yet (stubbi/qed#158).
+  nothing unless the run's own attestation names a sealed replay of the library that the database
+  holds (ADR 0021, decision 3; the replay is stubbi/qed#270).
 - GitHub serves every object of a fork network through each repository's URL. Fetching a commit by
   its hash from `github.com/<owner>/<repo>` does not show that the commit is in that repository.
 
@@ -61,10 +65,14 @@ submitted the batch:
   the only host. `commit` is 40 lowercase hexadecimal digits. `items` names 1 to 100 distinct keys
   of the batch. Without `items`, the request covers every eligible item of the batch. Unknown
   fields are refused.
-- An item is published from one source. A repeat of the same request changes nothing and answers
-  `200`. A request that records at least one item answers `202`.
+- An item has at most one publication in progress or done. One refused at a source
+  (`source_refused`) may be requested again from another source; the database holds that with a
+  unique index on the item over every publication that is not `source_refused`. A repeat of the
+  same request changes nothing and answers `200`. A request that records at least one item
+  answers `202`.
 - The answer is the batch status that `GET /api/v1/verification-batches/{id}` returns. Each item
-  carries `publication`, null until it is requested.
+  carries `publication`, null until it is requested, and otherwise the one in progress or done, or
+  else the latest refused one.
 
 | Status | Code | When | Next step in the message |
 | --- | --- | --- | --- |
@@ -72,24 +80,22 @@ submitted the batch:
 | `401` | `verification_authentication_required` | No current `qedv_` credential | Use the batch's credential |
 | `404` | `not_found` | The batch is another client's or does not exist | Use a batch this client submitted |
 | `409` | `publication_not_eligible` | A named item, or with `items` omitted every item, has not finished, did not pass, did not match its requested claim, or is no pair | The message names the first such item and why |
-| `409` | `publication_source_conflict` | An item was already requested from another repository or commit | Publish it from the source it was requested from |
+| `409` | `publication_source_conflict` | An item's publication from another repository or commit is in progress or done | Publish it from the source it was requested from |
 | `429` | `verification_busy` or `rate_limited` | Too many admissions at once | Retry after `Retry-After` |
 
 `publication` holds `state`, `reason` (a code), `message` (a sentence with the next step),
-`repository`, `commit`, `requested_at`, `licence`, and, once QED lists it, `theorem` (the theorem's
-path) and `verification_id` (the public run).
+`repository`, `commit`, `requested_at`, `licence`, and, once QED published it, `theorem` (the
+theorem's path, while it is listed) and `verification_id` (the public verification).
 
 | `state` | Meaning |
 | --- | --- |
 | `checking_source` | QED has not compared the item with the repository yet |
 | `source_unavailable` | QED could not read the repository at that commit after its retries. Publishing again queues another check |
-| `source_refused` | The commit is on no branch or tag of the repository, a file of the item is missing there or has other bytes, or the repository has no licence QED recognises. `reason` says which |
-| `waiting` | The item's pass cannot list in its environment yet. `library_replay_required`: its run took the library's compiled modules as given (ADR 0021) |
-| `not_listable` | The item's pass lists nothing under the listing rules |
-| `verifying` | QED queued the public run |
-| `published` | The public run passed and lists the theorem |
-| `not_listed` | The public run passed and listed nothing |
-| `failed` | The public run failed. Its verification is public, labelled failed and never indexed |
+| `source_refused` | The repository does not exist, is not public or has moved, the commit is not in it or on no branch or tag, its licence or notice cannot be read, it is larger than QED reads, or a file of the item is missing there or has other bytes. `reason` says which. Publish it from another source |
+| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (section 2) |
+| `not_listable` | The item's pass lists nothing under the listing rules, or its files were withdrawn when another client published them (`withdrawn`) |
+| `published` | QED published the item's verification and lists the theorem |
+| `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
 | `withdrawing`, `withdrawn` | The source asked for the item to be withdrawn (section 6) |
 
 ### 2. Eligibility
@@ -98,57 +104,81 @@ The site checks the cheap conditions when the request arrives, with the query th
 an item's verdict and claim match: the item is a pair, its job finished, its latest finished
 verification is a QED `pass`, and `matches_requested_claim` is true.
 
-The worker then judges listing with the rule that already decides it, `listing::judge` over
-`listing::counted_kernels` of the item's sealed private attestation and the claim's axioms. A pair
-lists only as `verified`. When `listing::took_library_as_given` holds, the item is `waiting` with
-`library_replay_required`, and nothing else happens. ADR 0021 is unchanged: the publication waits
-for the condition that every run in that environment waits for, and continues when QED records a
-passing library replay (stubbi/qed#158 adds that record and re-reads waiting publications). Any
-other judgement than `verified` makes the item `not_listable`, with the judgement as its reason.
+The worker then reads the item's sealed private attestation again, checks its seal, and judges
+listing with the rule that already decides it: `listing::judge` over `listing::counted_kernels`
+and the claim's axioms. A pair lists only as `verified`. Any other judgement makes the item
+`not_listable`, with the judgement as its reason.
+
+ADR 0021 still applies. Only a private run whose own attestation names a sealed replay of its
+library, which the database still holds, can list (stubbi/qed#270 adds the replay, and its check
+in `record.rs` applies to a publication as to any run). A run that took the library as given and
+names no replay is `waiting` with `library_replay_required`, and its message says what to do:
+once QED has replayed the library, the observer submits the item again in a new batch (a fresh
+private run, which names the replay) and publishes the new item. QED never runs it again publicly
+on its own. When QED seals a replay of an environment's library,
+`db::batch_publications::requeue_waiting` re-reads the environment's waiting publications; the seal
+calls it in the change that adds it (whichever of stubbi/qed#266 and #270 merges second adds the
+call).
 
 ### 3. The source check
 
 A `publish` job runs once per repository and commit (`publication_sources`) and its result serves
-every item that names them. It runs one step, `fetch:publication-source`, through the executor
-that runs every other step. In Kubernetes that is a pod labelled as a fetch step, the only pods
-with egress to git hosts. The step runs QED's own script with the verifier image's git: hooks off,
-HTTPS only, no submodules, no checkout, nothing from the repository executed. It writes:
+every item that names them. One job checks a source at a time (`check_job`); another job of the
+same source waits a minute without using an attempt. The check runs one step,
+`fetch:publication-source`, through the executor that runs every other step. In Kubernetes that
+is a pod labelled as a fetch step, the only pods with egress to git hosts; a step the cluster has
+no room for waits for room without using an attempt, as a run does. The step runs QED's own script
+with the verifier image's git: hooks off, redirects not followed, HTTPS only
+(`GIT_ALLOW_PROTOCOL`), no submodules, no checkout, nothing from the repository executed. Every
+git command that fails ends the step with its exit code. It writes:
 
 1. the raw commit object, and every tree object of the commit (`git fetch --filter=blob:none
-   --depth=1`, then `git cat-file --batch` of the root tree and of `git ls-tree -r -d`);
-2. the bytes of the root licence file (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or
-   `COPYING`, the first that exists, at most 1 MiB) and of `NOTICE`, `NOTICE.md` or `NOTICE.txt`
-   (at most 64 KiB);
+   --depth=1` into a bare repository, then `git cat-file --batch` of the root tree and of
+   `git ls-tree -r -d`);
+2. the bytes of each root licence file (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE`,
+   `COPYING`) and notice file (`NOTICE`, `NOTICE.md`, `NOTICE.txt`) that the commit has as a
+   regular file, fetched by blob id;
 3. whether the commit is in the history of the repository's branches and tags alone
-   (`refs/heads/*` and `refs/tags/*`, fetched with `--filter=tree:0`). The step lists that
-   history (`git rev-list --all`) and looks for the commit in the list. It never names the commit
-   to git there: in a partial clone git fetches an object it lacks by its hash, and on 13 Dec 2026
-   that fetched a pull request's head through the repository's URL, which would have counted it
-   as the repository's.
+   (`refs/heads/*` and `refs/tags/*`, fetched with `--filter=tree:0` into a second bare
+   repository, so a `master` branch is fetched too). The step lists that history (`git rev-list
+   --all`) and looks for the commit in the list. It never names the commit to git there: in a
+   partial clone git fetches an object it lacks by its hash, and on 13 Dec 2026 that fetched a
+   pull request's head through the repository's URL, which would have counted it as the
+   repository's.
 
 The worker reads these files with bounded sizes and checks them without git:
 
 - the commit object hashes to the commit asked for (`sha1("commit <n>\0" + bytes)`), and its first
   header names the root tree;
 - every tree object hashes to its name, and every tree that a reachable tree names is present.
-  Walking from the root gives each regular file's path and blob id. A link, a submodule, a
-  duplicate or an unsafe name is recorded as such and never read as a file;
-- each licence or notice file hashes to the blob id the walk gave its path;
-- the licence text is one QED recognises (`qed_core::licence::recognise`: MIT, Apache-2.0,
-  BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, the GPL and LGPL families, CC0-1.0, CC-BY-4.0,
-  Unlicense).
+  The trees stream from the step's file, and walking from the root keeps the path and blob id of
+  each `.lean` file and of the root's licence and notice files, counting the rest. A link, a
+  submodule, a duplicate or an unsafe name is recorded as such and never read as a file. The walk
+  reads at most 64 MiB of tree objects, 2,000,000 entries, 4,096 bytes per path and 1,000,000
+  kept paths of 64 MiB together, and drops each tree's bytes once the last directory holding it
+  was read; at those bounds it peaked at 218 MiB;
+- the first licence file at the root is a regular file of at most 1 MiB that hashes to the blob id
+  of its path, and its text is one QED recognises (`qed_core::licence::recognise`: an
+  `SPDX-License-Identifier` line, a long licence's title in its first lines, or the sentence that
+  grants a short permissive one);
+- a notice file at the root, if there is one, is a regular file of at most 64 KiB of UTF-8 without
+  NUL that hashes to its blob id. QED shows it with every item it publishes from the repository
+  (the Apache License 2.0, section 4(d)), so a notice it cannot show refuses the source.
 
-It stores the result: `confirmed` with the licence, the notice text and the blob id of every
-`.lean` file, or `refused` with a reason (`commit_not_found`, `commit_not_on_branch_or_tag`,
-`licence_unrecognised`, `repository_too_large`). A fault (no network, a timeout, objects that do
-not hash) is no result: the job is retried with backoff and the items stay `checking_source`.
+It stores the result: `confirmed` with the licence, the notice and the blob id of every `.lean`
+file, or `refused` with a reason (`repository_not_found`, `repository_moved`, `commit_not_found`,
+`commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`,
+`repository_too_large`). A refusal reaches every item that waits for the source in the same
+transaction, and an item requested later from a refused source is refused at once. A fault (no
+network, a timeout, a root file the trees name that the step did not write, objects that do not
+hash) is no result: the job is retried with backoff and the items stay `checking_source`.
 
 Then, for each item, the worker reads the item's private candidate, takes each challenge file and
-the solution file as the batch sealed them, and checks that their SHA-256 and length equal those
-of the input with that path and role in the item's sealed attestation. It computes each file's git
-blob id (`sha1("blob <n>\0" + bytes)`) and compares it with the blob id the walk gave that path.
-Every file must match. Otherwise the item is `source_refused` with `file_missing` or
-`file_differs` and the path.
+the solution file as the batch sealed them, and checks that they are exactly the inputs of the
+item's sealed attestation, each with the SHA-256 and length of the input with that path and role.
+It computes each file's git blob id (`sha1("blob <n>\0" + bytes)`) and compares it with the blob id
+the walk gave that path. Every file must match. Otherwise the item is `source_refused` with
+`file_missing`, `file_differs` or `inputs_differ` and the path.
 
 What this trusts:
 
@@ -157,29 +187,50 @@ What this trusts:
 - git and GitHub for one fact only: that the commit is on a branch or tag of the repository. The
   trusted side cannot recompute reachability without the whole history, so it reads git's answer.
   It decides whether to publish, never a verdict.
-- The licence text recognised by phrases. The page shows the licence QED recognised and the
-  notice text, and links the licence file at the commit.
+- The licence text recognised as above. The page shows the licence QED recognised and the notice
+  text, and links the licence file at the commit.
 
-### 4. Listing: a public run of the same bytes
+### 4. Publishing the private verification
 
-A published item becomes a new public candidate under the repository's own project, found by the
-repository's key and named as every repository source is (ADR 0004, `owner.repo`). Its source is
-`published-batches`. Its external id is the repository key, the commit, the solution path and the
-SHA-256 of the item's canonical pair inputs, so two clients that publish the same file at the same
-commit share one candidate. Its spec is the item's spec with `origin` set to the
-repository and commit. The worker queues a verify job for it, and `record.rs` lists the theorem as
-it lists any pair: under the target's name, with its statement, axioms, kernel verdicts,
-attestation, run date and reproduction commands. The attestation names the repository, the commit
-and each file's path and SHA-256.
+QED publishes the item's own private verification, by adding rows and never by updating evidence
+(the owner's decision A). In one transaction, the worker:
 
-QED does not reuse the private verification. Making it public would mean an update of evidence and
-a change to every read query. The public run costs one more run per item. In a library environment
-every run must be redone anyway: ADR 0021 lists a run only when its own attestation names a library
-replay, and the private runs name none. The daily sample, the environment sweeps and the rule that
-a failed re-check takes a listing back apply to the public candidate as to any other.
+- finds or makes the public candidate under the repository's own project, found by the
+  repository's key and named as every repository source is (ADR 0004, `owner.repo`). Its source is
+  `published-batches`, it has no owner and no job, and its external id is the repository key, the
+  commit, the solution path and the SHA-256 of the item's canonical pair inputs and environment, so
+  two clients that publish the same files in the same environment at the same commit share one
+  candidate. Its spec is the item's spec with `origin` set to the repository and commit;
+- records, through `record.rs` with the intent `Publication`, a public verification that carries
+  the private verification's sealed attestation and its SHA-256, linked to that candidate, with the
+  private run's declarations, and lists the theorem as any pair: under the target's name, with its
+  statement, axioms, kernel verdicts, attestation, run date and reproduction commands;
+- seals a publication record in the log. Its log entry seals the SHA-256 of a
+  `qed.publication/v1` record (`publication_records`): the attestation's SHA-256, the repository
+  and commit, each file's path, role, git blob id and SHA-256, the licence's path, blob id and
+  identifier, the notice's path and blob id, and when QED read the source. So the binding of the
+  verified bytes to the repository and commit is in the signed log. The private run's earlier
+  entry seals the attestation itself.
 
-Two proofs of one target in one repository share one theorem page, which shows the later
-candidate's run. That is the existing rule for pairs.
+The private verification, its run, its declarations and its log entry stay as they are, and the
+86 queries that filter on public visibility stay as they are. Nothing runs again. One schema change
+makes this possible: an attestation is unique per visibility instead of overall, and a private
+verification is published at most once (`publication_records.private_verification_id` is
+unique). `verify-log`, the backup manifest and the API read a publication's entry: the
+verification's JSON shows the record as `publication`, and a log entry says whether it seals an
+attestation or a publication.
+
+The attestation's subject still names the batch's source, `verification-requests`, and the item's
+private external id, and its run is the private run. That is accepted: the subject is what QED ran,
+and the publication record says where QED found the same files.
+
+A publication that would list nothing is recorded in a savepoint and taken back whole, and the item
+says why (`not_listable`, or `waiting` for a library run). A candidate already published is not
+published again: a later item with the same files at the same source shares its public
+verification and adds its reported credit. The daily sample, the environment sweeps and the rule
+that a failed re-check takes a listing back apply to the public candidate as to any other. Two
+proofs of one target in one repository share one theorem page, which shows the later candidate's
+run; that is the existing rule for pairs.
 
 ### 5. Reported credit
 
@@ -189,13 +240,18 @@ A credit row links the public candidate, that identity, the handle as reported, 
 identity as the one who reported it, and the batch item. A contributor of another provider is
 kept as text. Nothing about the credit enters the attestation or the verdict.
 
-The theorem page and the API show "Reported credit": each contributor, a link to the GitHub
-account or, once claimed, to the QED account, and who reported it. When a person signs in with
-GitHub (when the account is made, when GitHub is linked to it, and at every later GitHub sign-in),
-every unclaimed identity whose login matches theirs, ignoring case, is claimed by their account,
-with GitHub's numeric ID recorded (`reported_identity_claims`). A claimed identity stays with that
-account when the login later passes to someone else. A page of its own for an unclaimed
-contributor (ADR 0013) is later work.
+The theorem page and the API show "Reported credit": each contributor once, a link to the GitHub
+account or, once claimed, to the QED account, and every client that reported it. When a person
+signs in with GitHub (when the account is made, when GitHub is linked to it, and at every later
+GitHub sign-in), every unclaimed identity whose login matches theirs, ignoring case, is claimed by
+their account, with GitHub's numeric ID recorded (`reported_identity_claims`). A claimed identity
+stays with that account when the login later passes to someone else. A page of its own for an
+unclaimed contributor (ADR 0013) is later work.
+
+QED does not resolve a reported login to GitHub's numeric ID when it publishes: the worker has no
+egress to `api.github.com`, and the fetch step's pod reaches GitHub for git only. A login that
+changed hands between the report and the first sign-in is claimed by whoever holds it then. That is
+the risk the claim's numeric ID records, and it is later work to close.
 
 The credit grants nothing to the client. Its identity is only the reporter. It owns no project, no
 candidate and no identity, and the public candidate has no owner.
@@ -206,24 +262,49 @@ A source asks for a withdrawal through its observer or through the operator. QED
 from the repository: a commit date is what the repository writes, and Left to Solve's opt-out
 covers files by their merge date. The client sends
 `POST /api/v1/verification-batches/{id}/withdraw` with `{"items": [...], "reason": "..."}`. The
-site records the request, and a `publish` job applies it: the theorem row is no longer public, the
-public candidate is `skipped` so that no sweep runs it again, and the candidate's copy of the
-source text is removed, so the API no longer serves the file. The item's publication is
-`withdrawn`. No verdict, attestation or log entry changes: they hold the files' hashes and paths,
-never their text. An observer that knows of an opt-out before it publishes leaves the item out.
+site records the request, and a `publish` job applies it. Once every client that published the
+same files withdrew them, the theorem row is no longer public, the public candidate is `skipped`
+so that no sweep runs it again and no later item publishes it again, and the candidate's copy of
+the source text is removed, so the API no longer serves the file. The worker locks the candidate
+first, as recording a run of it does. The item's publication is `withdrawn`. No verdict,
+attestation or log entry changes: they hold the files' hashes and paths, never their text. An
+observer that knows of an opt-out before it publishes leaves the item out.
+
+### 7. Licences
+
+Publication accepts every licence `licence::recognise` names: MIT, Apache-2.0, BSD-2-Clause,
+BSD-3-Clause, ISC, MPL-2.0, GPL-2.0, GPL-3.0, LGPL-2.1, LGPL-3.0, AGPL-3.0, CC0-1.0, CC-BY-4.0 and
+the Unlicense (the owner's decision C).
+
+### 8. The owner's decisions of 13 Dec 2026
+
+- **A.** Publish the private verification itself, never a public re-run, by adding rows as section
+  4 describes. Only a private run whose own attestation names a sealed library replay set can list
+  (ADR 0021, stubbi/qed#270); publication of an earlier run answers `library_replay_required`, and
+  the observer submits those items again. Waiting publications are read again when a replay set
+  is sealed. ADR 0017 is amended to match.
+- **B.** Left to Solve's files merged before 29 Nov 2026, which its NOTICE says the author may ask
+  to have removed, are published. A removal request is a withdrawal through the existing endpoint.
+- **C.** Every licence QED recognises is accepted (section 7).
 
 ## Consequences
 
-- Publishing an item costs a source check per repository and commit, a comparison of hashes, and
-  one public M run. For Left to Solve that is 66,000 runs once they can list.
-- The Left to Solve items wait with `library_replay_required` until stubbi/qed#158. Their source
-  check and comparison run now, so a wrong path or byte shows at once.
-- New tables, all additive: `publication_sources`, `publication_source_files`,
-  `publication_source_jobs`, `batch_publications`, `reported_credits`,
-  `reported_identity_claims` and `publication_withdrawals`. The site inserts publication requests and withdrawals and enqueues
-  jobs. The worker writes everything else.
+- Publishing an item costs a source check per repository and commit and a comparison of hashes.
+  QED runs nothing again to publish.
+- The Left to Solve items verified before a library replay is sealed name none, and wait with
+  `library_replay_required`. Each costs one more private run when the observer submits it again
+  after the replay. Their source check and comparison run now, so a wrong path or byte shows at
+  once.
+- A published theorem's attestation names `verification-requests` and a private external id; the
+  publication record beside it names the repository, the commit and the files.
+- New tables: `publication_sources`, `publication_source_files`, `publication_source_jobs`,
+  `batch_publications`, `publication_records` (evidence: the worker appends, nobody updates),
+  `reported_credits`, `reported_identity_claims` and `publication_withdrawals`. One change to an
+  existing table: `verifications.attestation_sha256` is unique per visibility. The site inserts
+  publication requests and withdrawals and enqueues jobs. The worker writes everything else.
 - New worker metrics: `qed_publication_source_checks_total{result}` and
   `qed_publication_items_total{state}`. The site's requests are counted by route and status
   (`qed_http_requests_total`), as every route's are.
 - `qed publish --batch <id> --repository <url> --commit <sha> [--item <key>]...` sends the request.
-- `docs/verification.md` describes the step and what the trusted side reads from it.
+- `docs/verification.md` describes the step, what the trusted side reads from it, and the log
+  entry of a publication.
