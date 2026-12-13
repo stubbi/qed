@@ -5,11 +5,13 @@
 //! and seals the attestation; [`local`] runs one step on this machine in a bubblewrap sandbox.
 
 pub mod analysis;
+pub mod batch;
 pub mod collect;
 pub mod comparator;
 pub mod comparator_derivation;
 pub mod env;
 pub mod export;
+pub mod group;
 mod lake_archive_readback;
 pub mod lake_capture;
 pub mod libraries;

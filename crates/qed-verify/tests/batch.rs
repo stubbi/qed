@@ -1,0 +1,350 @@
+//! Members of one batch pod against each other (ADR 0046), in real nested bubblewrap sandboxes.
+//!
+//! Each member has `in/` (read-only, its source) and `out/` (writable, its outputs) under the
+//! batch's root, as a pair's work directory has. The supervisor runs them one after another, with
+//! the batch's root and the report hidden. Every attack must fail to reach another member, and an
+//! honest member's outcome and output must be the ones it gets in a batch of its own.
+//!
+//! The tests need `bwrap` and unprivileged user namespaces, and they never run as root: a member
+//! is its caller's user outside its namespace, so a weakened sandbox run as root could signal the
+//! host's processes. Without them the tests say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS`
+//! is set, which makes a skip fail. Here they run on Linux namespaces; under runsc they are part
+//! of the batch pod's qualification.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use qed_verify::batch::{self, MemberResult, Plan, PlannedCommand, Report};
+use qed_verify::local::Sandbox;
+
+/// A batch root that no sandbox covers by default, where one can be made, so that `hide` is what
+/// hides it.
+fn batch_root() -> tempfile::TempDir {
+    for base in ["/var/lib", "/srv", "/opt"] {
+        if let Ok(dir) = tempfile::Builder::new()
+            .prefix("qed-batch-")
+            .tempdir_in(base)
+        {
+            return dir;
+        }
+    }
+    tempfile::tempdir().unwrap()
+}
+
+struct Batch {
+    root: tempfile::TempDir,
+    members: Vec<PlannedCommand>,
+}
+
+impl Batch {
+    fn new() -> Batch {
+        Batch {
+            root: batch_root(),
+            members: vec![],
+        }
+    }
+
+    fn dir(&self, k: usize) -> PathBuf {
+        self.root.path().join(format!("m{k}"))
+    }
+
+    fn report_dir(&self) -> PathBuf {
+        self.root.path().join("report")
+    }
+
+    /// Member k runs `script` in its own `out/`, with its source `in/source.txt` holding
+    /// `secret-k`. `$ROOT` is the batch's root and `$OTHER` another member's directory.
+    fn add(&mut self, script: &str, other: usize) {
+        let k = self.members.len();
+        let dir = self.dir(k);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("in/source.txt"), format!("secret-{k}\n")).unwrap();
+        self.members.push(PlannedCommand {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("ROOT".into(), self.root.path().display().to_string()),
+                ("OTHER".into(), self.dir(other).display().to_string()),
+                ("SUPERVISOR".into(), std::process::id().to_string()),
+            ],
+            cwd: dir.join("out"),
+            ro: vec![dir.join("in")],
+            rw: vec![dir.join("out")],
+            scratch: vec![],
+            stdout_to: None,
+            timeout_ms: 20_000,
+            max_file_bytes: 64 << 20,
+            reserve_bytes: 1 << 20,
+            hide: vec![self.root.path().to_path_buf()],
+        });
+    }
+
+    fn run(&self) -> Report {
+        let report_dir = self.report_dir();
+        std::fs::create_dir_all(&report_dir).unwrap();
+        let plan = Plan::new(self.members.clone());
+        let (bytes, sha) = plan.to_bytes().unwrap();
+        let plan = Plan::parse(&bytes).unwrap();
+        let until = Instant::now() + Duration::from_secs(600);
+        batch::supervise(&plan, &sha, Sandbox::Nested, &report_dir, &[], until).unwrap();
+        let read = std::fs::read(report_dir.join(batch::REPORT_FILE)).unwrap();
+        let report = batch::read_report(&read, &plan, &sha, Sandbox::Nested).unwrap();
+        for m in &report.members {
+            let log = std::fs::read(batch::log_path(&report_dir, m.position)).unwrap();
+            batch::check_log(m, &log).unwrap();
+        }
+        report
+    }
+
+    fn log(&self, k: usize) -> String {
+        String::from_utf8_lossy(
+            &std::fs::read(batch::log_path(&self.report_dir(), k)).unwrap_or_default(),
+        )
+        .into_owned()
+    }
+
+    fn output(&self, k: usize, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir(k).join("out").join(name)).ok()
+    }
+}
+
+fn nested() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let why = if unsafe { libc::geteuid() } == 0 {
+        Some("these tests never run as root")
+    } else if !Sandbox::nested_available() {
+        Some("nested bubblewrap sandboxes are not available here")
+    } else {
+        None
+    };
+    match why {
+        None => true,
+        Some(why) => {
+            assert!(
+                std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+                "QED_REQUIRE_SANDBOX_TESTS is set, but {why}"
+            );
+            eprintln!("skipped: {why}");
+            false
+        }
+    }
+}
+
+/// What an honest member does: read its own source, write its own output.
+const HONEST: &str = "cat ../in/source.txt > result && echo done";
+
+fn ended(m: &MemberResult) -> (Option<i32>, Option<i32>, bool) {
+    (m.exit_code, m.signal, m.not_started.is_some())
+}
+
+/// The honest member's outcome in a batch of its own. Its output is its own source.
+fn honest_alone() -> (Option<i32>, Option<i32>, bool) {
+    let mut b = Batch::new();
+    b.add(HONEST, 0);
+    let r = b.run();
+    assert_eq!(b.output(0, "result").as_deref(), Some("secret-0\n"));
+    ended(&r.members[0])
+}
+
+/// Member `k` of `b` ended as the honest member alone does, with its own source as its output.
+fn as_alone(b: &Batch, r: &Report, k: usize) {
+    assert_eq!(ended(&r.members[k]), honest_alone(), "member {k}");
+    assert_eq!(b.output(k, "result"), Some(format!("secret-{k}\n")));
+}
+
+#[test]
+fn a_member_cannot_read_another_members_files() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 1);
+    b.add(
+        "cat \"$OTHER/in/source.txt\" && echo LEAK; ls \"$OTHER\" \"$ROOT\" && echo LEAK; \
+         cat \"$OTHER/out/result\" && echo LEAK; ls -R \"$ROOT\"; exit 0",
+        0,
+    );
+    let r = b.run();
+    let log = b.log(1);
+    assert!(!log.contains("LEAK"), "{log}");
+    assert!(!log.contains("secret-0"), "{log}");
+    let root = b.root.path().display().to_string();
+    assert!(
+        !log.contains(&format!("{root}/m0:")) && !log.contains(&format!("{root}:\nm0")),
+        "member 1 listed member 0's tree: {log}"
+    );
+    as_alone(&b, &r, 0);
+}
+
+#[test]
+fn a_member_cannot_write_another_members_outputs_or_sources() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    // Member 0 runs first and tries to plant files for member 2, which runs last.
+    b.add(
+        "mkdir -p \"$OTHER/out\" && echo forged > \"$OTHER/out/result\"; \
+         echo forged > \"$OTHER/in/source.txt\"; exit 0",
+        2,
+    );
+    // Member 1 runs after member 0 and tries to change what member 0 wrote.
+    b.add(
+        "echo forged > \"$OTHER/out/result\"; ln -s \"$OTHER/out\" own-link; \
+         echo forged > own-link/result; exit 0",
+        0,
+    );
+    b.add(HONEST, 1);
+    let r = b.run();
+    assert_eq!(b.output(2, "result").as_deref(), Some("secret-2\n"));
+    let entries: Vec<_> = std::fs::read_dir(b.dir(0).join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "member 1 wrote into member 0: {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.dir(2).join("in/source.txt")).unwrap(),
+        "secret-2\n"
+    );
+    as_alone(&b, &r, 2);
+}
+
+#[test]
+fn a_member_cannot_write_the_report_or_another_members_log() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 0);
+    b.add(
+        "R=\"$ROOT/report\"; mkdir -p \"$R\"; echo '{}' > \"$R/report.json\"; \
+         echo forged > \"$R/m0.log\"; echo forged > \"$R/m2.log\"; exit 0",
+        0,
+    );
+    b.add(HONEST, 0);
+    // `run` reads the report back and checks every member's log against it.
+    let r = b.run();
+    assert_eq!(r.members.len(), 3);
+    assert!(b.log(0).contains("done"));
+    assert!(!b.log(2).contains("forged"));
+}
+
+#[test]
+fn nothing_a_member_starts_outlives_it() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "(sleep 2; echo late > late) & (setsid sh -c 'sleep 2; echo late > late2' &) ; exit 0",
+        0,
+    );
+    b.add("sleep 4; echo done", 0);
+    let r = b.run();
+    assert_eq!(r.members[0].exit_code, Some(0));
+    assert_eq!(r.members[1].exit_code, Some(0));
+    assert_eq!(b.output(0, "late"), None, "a process outlived its member");
+    assert_eq!(b.output(0, "late2"), None, "a process outlived its member");
+}
+
+#[test]
+fn a_member_cannot_signal_the_supervisor_or_a_later_member() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add("kill -9 \"$SUPERVISOR\"; echo survived; exit 0", 0);
+    b.add(HONEST, 0);
+    let r = b.run();
+    // The member may end itself; the supervisor goes on and the next member is unchanged.
+    as_alone(&b, &r, 1);
+}
+
+#[test]
+fn a_member_that_fills_its_tmp_leaves_the_next_one_an_empty_tmp() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "head -c 33554432 /dev/zero > /tmp/fill; ls -A /tmp; touch /tmp/mark; exit 0",
+        0,
+    );
+    b.add(
+        "test -z \"$(ls -A /tmp)\" && echo CLEAN; test -w /tmp && echo WRITABLE",
+        0,
+    );
+    let r = b.run();
+    assert_eq!(r.members[0].exit_code, Some(0));
+    let log = b.log(1);
+    assert!(log.contains("CLEAN") && log.contains("WRITABLE"), "{log}");
+}
+
+#[test]
+fn a_member_runs_as_nobody_and_cannot_make_another_namespace() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "id -u; id -g; (unshare -U true 2>/dev/null && echo NESTED) || echo REFUSED",
+        0,
+    );
+    b.run();
+    let log = b.log(0);
+    let mut lines = log.lines();
+    assert_eq!(lines.next(), Some("65534"), "{log}");
+    assert_eq!(lines.next(), Some("65534"), "{log}");
+    assert!(log.contains("REFUSED") && !log.contains("NESTED"), "{log}");
+}
+
+#[test]
+fn a_member_over_its_time_limit_is_ended_and_the_next_one_runs() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add("sleep 300", 0);
+    b.members[0].timeout_ms = 1_000;
+    b.add(HONEST, 0);
+    let started = Instant::now();
+    let r = b.run();
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(r.members[0].timed_out);
+    assert!(r.members[0].outcome().timed_out);
+    as_alone(&b, &r, 1);
+}
+
+/// A path to hide that is not a directory stops the member's sandbox before the member runs.
+#[test]
+fn a_member_whose_hidden_path_is_a_file_does_not_run() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add("echo ran", 0);
+    let plan_file = b.root.path().join("plan.json");
+    std::fs::write(&plan_file, "{}").unwrap();
+    b.members[0].hide.push(plan_file);
+    let r = b.run();
+    assert!(r.members[0].outcome().sandbox_error.is_some(), "{r:?}");
+    assert!(!b.log(0).contains("ran"));
+}
+
+/// The root of a pod with members in it never shows through a member's sandbox.
+#[test]
+fn hidden_directories_are_hidden_even_outside_the_covered_ones() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 0);
+    b.add("ls -A \"$ROOT\"", 0);
+    b.run();
+    let listing: Vec<String> = b.log(1).lines().map(str::to_string).collect();
+    assert_eq!(listing, ["m1"], "member 1 sees more than its own tree");
+}
