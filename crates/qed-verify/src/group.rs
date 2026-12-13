@@ -415,6 +415,12 @@ impl<'a> PairGroup<'a> {
                 }
                 continue;
             }
+            // A batch beside this one may have sent the member to run alone meanwhile: its run
+            // counts for nothing, so it gets neither this outcome nor this log.
+            if let Some(why) = self.runs_alone(member) {
+                let _ = reply.send(Err(runs_alone(&why)));
+                continue;
+            }
             for chunk in chunks {
                 if log.send(chunk).await.is_err() {
                     break;
@@ -581,6 +587,11 @@ mod tests {
             for c in batch {
                 let name = c.cmd.argv[0].clone();
                 self.given.lock().unwrap().push(name.clone());
+                if name.starts_with("slow") {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                } else if name.ends_with(":wait") {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 let _ = c.log.send(b"in the batch\n".to_vec()).await;
                 let o = |f: fn(&mut Outcome)| {
                     let mut o = Outcome::default();
@@ -717,6 +728,29 @@ mod tests {
 
     async fn send(m: &GroupMember<'_, '_>, name: &str, stage: Stage) -> Outcome {
         try_send(m, name, stage).await.unwrap()
+    }
+
+    /// Review of #274, round 1, correctness L2: a member that a batch has sent to run alone gets
+    /// no outcome and no log from a batch that ran beside it, even one that gave it an outcome of
+    /// its own: its run counts for nothing.
+    #[tokio::test]
+    async fn a_member_sent_to_run_alone_gets_nothing_from_a_batch_beside_it() {
+        let inner = Faulty::default();
+        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE);
+        let (a, b) = (group.member(0), group.member(1));
+        let (log, mut logged) = tokio::sync::mpsc::channel(16);
+        let (failed, beside, _, _) = tokio::join!(
+            try_send(&a, "no-outcome:wait", Stage::Replay),
+            a.run(cmd("slow-a", Stage::Build), log),
+            try_send(&b, "b", Stage::Replay),
+            try_send(&b, "slow-b", Stage::Build),
+        );
+        assert!(failed.is_err());
+        let e = beside.unwrap_err().to_string();
+        assert!(e.ends_with("the pair runs again alone"), "{e}");
+        assert!(logged.try_recv().is_err(), "a log reached the member");
+        let given = inner.given.lock().unwrap().clone();
+        assert!(given.contains(&"slow-a".to_string()), "{given:?}");
     }
 
     async fn try_send(
