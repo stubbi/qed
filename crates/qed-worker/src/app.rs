@@ -28,6 +28,11 @@ pub struct App {
     pub rekor: Option<Arc<dyn TransparencyLog>>,
     /// Qualified immutable public package storage and exact source policy.
     pub registry_packages: Option<crate::registry_packages::RegistryRuntime>,
+    /// What the replay of each library image the worker mounts is keyed by (ADR 0048).
+    pub library_identities:
+        std::collections::BTreeMap<String, Arc<crate::library_replay::Identity>>,
+    /// The library replay `QED_LIBRARY_REPLAY` asks for, when there is one the worker can run.
+    pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
 }
 
 impl App {
@@ -118,6 +123,9 @@ impl App {
                 }
             }
         });
+        let library_identities = crate::library_replay::identities(&environments);
+        let library_replay =
+            crate::library_replay::Runtime::load(&config.library_replay, &library_identities);
         Ok(App {
             pool,
             config,
@@ -128,6 +136,8 @@ impl App {
             signer,
             rekor,
             registry_packages,
+            library_identities,
+            library_replay,
         })
     }
 }
@@ -285,12 +295,9 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-/// Running runs and running pair groups, whose volume is named after the group (ADR 0046).
-const RUNNING_RUNS_SQL: &str = jobs::RUNNING_RUNS;
-
-/// The runs that are running, by id, with the pair groups that are running.
-async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
-    Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
+/// The runs that are running, by id ([`qed_core::db::runs::RUNNING_SQL`]).
+pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
+    Ok(sqlx::query_scalar(qed_core::db::runs::RUNNING_SQL)
         .fetch_all(pool)
         .await?
         .into_iter()
@@ -375,8 +382,36 @@ fn take_jobs_reading(
             }
         }
     }
+    if let Some(rt) = &app.library_replay {
+        loops.spawn(crate::library_replay::replay_loop(
+            app.clone(),
+            rt.clone(),
+            stop.clone(),
+            cancel.clone(),
+        ));
+    }
+    loops.spawn(release_other_holds(app.clone()));
     tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
     loops
+}
+
+/// Let go the verify jobs held for a library replay that this worker does not run (ADR 0048): the
+/// setting was turned off or names another image. Those held for its own replay wait until the
+/// replay loop sees it end. A failure leaves them due when their hold runs out.
+async fn release_other_holds(app: Arc<App>) {
+    let pending = app
+        .library_replay
+        .as_ref()
+        .map(|rt| rt.identity.environment.clone());
+    match qed_core::db::library_replay::release_holds(&app.pool, pending.as_deref()).await {
+        Ok(0) => {}
+        Ok(due) => tracing::info!(
+            due,
+            "verify jobs held for a library replay this worker does not run are due"
+        ),
+        Err(error) => tracing::warn!(error = %format!("{error:#}"),
+            "the verify jobs held for a library replay could not be let go; each is due when its hold runs out"),
+    }
 }
 
 /// Measure what the quotas leave for runs at once and then `every` until `stop`, send it to the job
@@ -489,8 +524,10 @@ async fn measure_room(
         }
     };
     crate::metrics::room(measured.as_ref());
+    // A library replay that has roots left holds one run's room, which verify jobs leave free.
+    let reserved = app.library_replay.as_ref().map_or(0, |rt| rt.reserved());
     room.send_replace(match &measured {
-        Some(r) => crate::room::Lease::Within(r.runs),
+        Some(r) => crate::room::Lease::Within(r.runs.saturating_sub(reserved)),
         None => crate::room::Lease::Any,
     });
     measured
@@ -604,7 +641,8 @@ mod tests {
         .await?;
         sqlx::query("analyze runs").execute(&pool).await?;
         let plan: serde_json::Value = sqlx::query_scalar(&format!(
-            "explain (analyze, buffers, format json) {RUNNING_RUNS_SQL}"
+            "explain (analyze, buffers, format json) {}",
+            qed_core::db::runs::RUNNING_SQL
         ))
         .fetch_one(&pool)
         .await?;

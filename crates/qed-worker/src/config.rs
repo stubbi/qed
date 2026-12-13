@@ -32,6 +32,9 @@ pub struct Config {
     pub shared_module_replay: SharedModuleReplay,
     /// Pair groups (ADR 0046); off by default.
     pub pair_groups: crate::pair_group::Settings,
+    /// The library image whose own modules the worker replays, root by root (ADR 0048). Off by
+    /// default; stubbi/cloud turns it on for one admitted image.
+    pub library_replay: LibraryReplaySetting,
     /// Operator-only experiment at 5Gi in the scope of the shared replay selector.
     pub replay_memory_canary: bool,
     /// Operator-only gzip1 trial in the scope of the shared replay selector.
@@ -236,6 +239,68 @@ impl SharedModuleReplay {
                     && matches!(spec, Spec::Pair(_))
             }
         }
+    }
+}
+
+/// `QED_LIBRARY_REPLAY`: `off`, or
+/// `<environment-id>:<library-image-sha256>:<per-module|shared>:<modules-per-root>` for one
+/// admitted library image (ADR 0048). Naming the image's digest keeps a newly admitted image from
+/// being replayed before stubbi/cloud asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LibraryReplaySetting {
+    #[default]
+    Off,
+    On {
+        environment: String,
+        library_image: String,
+        mode: qed_verify::library_replay::Mode,
+        modules_per_root: usize,
+    },
+}
+
+impl LibraryReplaySetting {
+    /// The most modules a root may hold: a step replays at most this many.
+    pub const MAX_MODULES_PER_ROOT: usize = 2000;
+
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        if value.is_empty() || value == "off" {
+            return Ok(Self::Off);
+        }
+        let invalid = || {
+            anyhow::anyhow!(
+                "QED_LIBRARY_REPLAY must be off or <environment-id>:<library-image-sha256>:<per-module|shared>:<modules-per-root>"
+            )
+        };
+        let mut parts = value.split(':');
+        let (Some(environment), Some(digest), Some(mode), Some(n), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(invalid());
+        };
+        let library_image = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        let images = parse_environment_images(&format!("{environment}={library_image}"))
+            .map_err(|e| anyhow::anyhow!("QED_LIBRARY_REPLAY: {e}"))?;
+        anyhow::ensure!(
+            images.get(environment) == Some(&library_image),
+            "QED_LIBRARY_REPLAY: specify exactly one environment and image digest"
+        );
+        let mode = qed_verify::library_replay::Mode::parse(mode).ok_or_else(invalid)?;
+        let modules_per_root: usize = n.parse().map_err(|_| invalid())?;
+        anyhow::ensure!(
+            (1..=Self::MAX_MODULES_PER_ROOT).contains(&modules_per_root),
+            "QED_LIBRARY_REPLAY: modules per root must be 1 to {}",
+            Self::MAX_MODULES_PER_ROOT
+        );
+        Ok(Self::On {
+            environment: environment.into(),
+            library_image,
+            mode,
+            modules_per_root,
+        })
     }
 }
 
@@ -665,6 +730,12 @@ impl Config {
         );
         let shared_module_replay =
             SharedModuleReplay::parse(&var("QED_SHARED_MODULE_REPLAY").unwrap_or_default())?;
+        let library_replay =
+            LibraryReplaySetting::parse(&var("QED_LIBRARY_REPLAY").unwrap_or_default())?;
+        anyhow::ensure!(
+            library_replay == LibraryReplaySetting::Off || executor == "kube",
+            "QED_LIBRARY_REPLAY requires the kube executor"
+        );
         let replay_memory_canary = match var("QED_REPLAY_MEMORY_CANARY").as_deref() {
             None => false,
             Some("5Gi") => {
@@ -804,6 +875,7 @@ impl Config {
             )?,
             shared_module_replay,
             pair_groups: crate::pair_group::Settings::from_vars(&var)?,
+            library_replay,
             replay_memory_canary,
             stage_codec_canary,
             comparator_derive_canary,
@@ -1067,6 +1139,57 @@ impl Environments {
 mod tests {
     use super::*;
     use qed_verify::env::KernelInput;
+
+    #[test]
+    fn the_library_replay_is_off_until_it_names_one_image() {
+        assert_eq!(
+            LibraryReplaySetting::parse("").unwrap(),
+            LibraryReplaySetting::Off
+        );
+        assert_eq!(
+            LibraryReplaySetting::parse("off").unwrap(),
+            LibraryReplaySetting::Off
+        );
+        let digest = "ab".repeat(32);
+        let on =
+            LibraryReplaySetting::parse(&format!("v4.33.1-fc-9097e2f9:{digest}:per-module:40"))
+                .unwrap();
+        assert_eq!(
+            on,
+            LibraryReplaySetting::On {
+                environment: "v4.33.1-fc-9097e2f9".into(),
+                library_image: format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
+                mode: qed_verify::library_replay::Mode::PerModule,
+                modules_per_root: 40,
+            }
+        );
+        for bad in [
+            "on".to_string(),
+            "all".to_string(),
+            format!("v4.33.1-fc-9097e2f9:{digest}:per-module"),
+            format!("v4.33.1-fc-9097e2f9:{digest}:fresh:40"),
+            format!("v4.33.1-fc-9097e2f9:{digest}:shared:0"),
+            format!("v4.33.1-fc-9097e2f9:{digest}:shared:2001"),
+            format!("v4.33.1-fc-9097e2f9:{digest}:shared:40:extra"),
+            format!("v4.33.1-fc-9097e2f9:{}:shared:40", "AB".repeat(32)),
+            format!("V4:{digest}:shared:40"),
+        ] {
+            assert!(LibraryReplaySetting::parse(&bad).is_err(), "{bad}");
+        }
+        let config = |executor: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_EXECUTOR" => Some(executor.into()),
+                "QED_LIBRARY_REPLAY" => Some(format!("v4.33.1-fc-9097e2f9:{digest}:shared:200")),
+                _ => None,
+            })
+        };
+        assert!(config("kube").is_ok());
+        assert!(
+            config("local").is_err(),
+            "the replay runs only in the cluster"
+        );
+    }
 
     #[test]
     fn classes() {

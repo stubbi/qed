@@ -124,11 +124,6 @@ pub async fn claim_group(
     Ok(followers)
 }
 
-/// The running runs' ids as the reaper and the room see them: every running run, and every
-/// running group, whose volume is named after the group (SQL).
-pub const RUNNING_RUNS: &str = "select id::text from runs where state = 'running'
-     union select distinct run_group::text from jobs where state = 'running' and run_group is not null";
-
 #[cfg(test)]
 #[path = "group_tests.rs"]
 mod tests;

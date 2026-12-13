@@ -172,6 +172,11 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs
                 .ok(),
         );
     }
+    // Each member names the replay set of its library image, as a run alone does (ADR 0048).
+    let mut replay_sets = Vec::with_capacity(members.len());
+    for m in members {
+        replay_sets.push(crate::library_replay::named_set(app, m.prepared.env).await);
+    }
     let mut contexts = Vec::with_capacity(members.len());
     for (k, m) in members.iter().enumerate() {
         let dir = work.path().join(format!("m{k}"));
@@ -202,6 +207,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
+            library_replay: replay_sets[k].clone(),
             modules: registries[k]
                 .as_ref()
                 .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),

@@ -266,7 +266,7 @@ async fn a_group_counts_as_one_run() {
             .is_none(),
         "the group and one run fill a budget of two"
     );
-    let running: Vec<String> = sqlx::query_scalar(RUNNING_RUNS)
+    let running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -274,7 +274,7 @@ async fn a_group_counts_as_one_run() {
     for job in std::iter::once(lead.id).chain(followers.iter().map(|j| j.id)) {
         assert!(complete(&pool, job, "w").await.unwrap());
     }
-    let running: Vec<String> = sqlx::query_scalar(RUNNING_RUNS)
+    let running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
         .fetch_all(&pool)
         .await
         .unwrap();
