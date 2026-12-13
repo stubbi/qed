@@ -76,16 +76,15 @@ verifier hand-off while the derivation names another verifier. On 13 Dec product
    `env:`, because only the list keeps the fast path to the cohort while its results are read.
    Under `env:` the worker would put the import's next pairs on the fast path as soon as it had
    claimed the cohort's. Changing the configuration then does not stop that in time: the worker is
-   one replica, replaced on every change with 60 s of grace, so its running runs are abandoned and
-   their jobs queued again. With `QED_CLASSES` at `M=0` the cohort's own abandoned pairs would
+   one replica, replaced on every change with 60 s of grace (stubbi/cloud
+   `deploy/apps/qed/worker.yaml`), so its running runs are abandoned and their jobs queued again. With `QED_CLASSES` at `M=0` the cohort's own abandoned pairs would
    wait with the rest. The list is fixed before the cohort starts and holds across restarts.
 8. **The cohort runs ahead of the backlog.** A batch item is queued at priority 120. On 13 Dec
    about 9,900 pairs of the import were queued in class M, weeks of work at the pilot's 12 pairs an
    hour. `qed-worker prioritize-batch <batch-id> --priority <n>` gives the queued jobs of one
    verification batch another priority; lower runs first, and jobs that started keep theirs. It
    changes when a run starts, never what a run checks or a verdict. A client still cannot choose
-   a priority (ADR 0017). The owner runs it in the worker pod, as they issue verification
-   credentials.
+   a priority (ADR 0017). The owner runs it in the worker pod, like `issue-verification-token`.
 
 ## Gates
 
