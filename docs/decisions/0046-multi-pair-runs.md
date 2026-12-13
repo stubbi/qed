@@ -167,18 +167,26 @@ sealed.
   which is shorter than its own, or the batch ran out of memory), the member's run in the group
   counts for nothing. That command and every later command of the member fail at once and reach
   no batch, its commands waiting in a batch leave it, and the other members stop waiting for it.
-  The worker abandons the member's group run and runs the pair again alone at once, in a run and
-  a work directory of its own, under the member's lease and attempt. The run alone starts from
-  nothing the batch left: a step's writable directories hold its inputs too (a build's project
-  directory holds the sources), so emptying them would break the step, and restoring them would
-  have to happen on the executor's volume, not on the worker's copy. This holds for advisory
-  steps too: a fault there does not fault the run, so a retry of the job would never come, and
-  the kernel strip would show "no verdict" where the pair alone has one. A group therefore never
-  leaves a member a fault, counted or advisory, that the pair alone would not have. It costs a
-  whole pair per member a batch failed, which the measurements below count
-  (`qed_pair_group_reruns_alone_total`). The member's held log is dropped, so the abandoned run
-  gets no step log from the batch. An executor whose batches share no sandbox (the
-  default `run_batch`) has run each command alone already, and its outcomes stand.
+  The worker abandons the member's group run and runs the pair again alone at once
+  (`verify::run_alone`), in a run and a work directory of its own, under the member's lease and
+  attempt. The run alone starts from nothing the batch left, so it gets exactly what a pair alone
+  gets, and no executor has to reset anything. This holds for advisory steps too: a fault there
+  does not fault the run, so a retry of the job would never come, and the kernel strip would show
+  "no verdict" where the pair alone has one. A group therefore never leaves a member a fault,
+  counted or advisory, that the pair alone would not have. It costs a whole pair per member a
+  batch failed, which `qed_pair_group_reruns_alone_total` counts and step 3's measurements weigh.
+  The member's held log is dropped, so the abandoned run gets no step log from the batch. An
+  executor whose batches share no sandbox (the default `run_batch`) has run each command alone
+  already, and its outcomes stand. Decided 13 Dec 2026, in review of step 2.
+- **Rejected: running only the failed step again alone, inside the member's run.** That is what
+  step 1 (#268) did. The step ran again on the paths the batch attempt had written: its standard
+  output file, which the local sandbox opens with `create_new`, and its writable directories.
+  Those directories hold the step's inputs as well as its outputs (a build's project directory
+  holds the sources, its `.lake` the package links), so emptying them would break the step and
+  could turn a pass into a failed build. Restoring them to their state before the batch would
+  have to happen on the executor's volume, which is the truth in Kubernetes, not on the worker's
+  copy: a contract on every executor that shares a sandbox, which no test of the worker could
+  check. It would cost one step instead of one pair per member a batch failed.
 - A fault of the member's own ends its run as a fault and queues its job again, as today. The
   next attempt is not the first, so it runs alone, with the full limits. A member can therefore
   cost the other members of its batch a pair run again alone (by crashing the sandbox, filling
