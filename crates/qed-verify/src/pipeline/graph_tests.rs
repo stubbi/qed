@@ -22,7 +22,7 @@ const HOLD: Duration = Duration::from_millis(100);
 const BIN: &str = "/opt/graph-test/bin";
 
 /// What a command of [`Fake`] is, from its arguments.
-fn step_of(cmd: &Command) -> &'static str {
+pub(super) fn step_of(cmd: &Command) -> &'static str {
     let out = cmd
         .stdout_to
         .as_ref()
@@ -90,7 +90,7 @@ fn identity(name: &str) -> String {
 }
 
 /// How each step ends: an exit code, or [`OUT_OF_MEMORY`].
-type Script = fn(&str) -> i32;
+pub(super) type Script = fn(&str) -> i32;
 
 /// Ends a step as the Kubernetes executor reports a container the kernel killed for memory.
 const OUT_OF_MEMORY: i32 = -9;
@@ -118,14 +118,14 @@ const NOT_COLLECTED: &str = "the step's outputs could not be collected: Generic 
 
 /// Runs no process. Each command waits its [`holds`], writes the file a build names after `-o`,
 /// writes the exports (real ones where `exports` says so), and ends as `script` says.
-struct Fake {
-    places: usize,
-    script: Script,
-    exports: bool,
+pub(super) struct Fake {
+    pub(super) places: usize,
+    pub(super) script: Script,
+    pub(super) exports: bool,
     // When set, the capable kernel A runs out of memory in shared mode. Its standalone
     // second attempt has this exit status (or OUT_OF_MEMORY).
-    replay_fallback: Option<i32>,
-    commands: Mutex<Vec<Command>>,
+    pub(super) replay_fallback: Option<i32>,
+    pub(super) commands: Mutex<Vec<Command>>,
 }
 
 #[async_trait]
@@ -293,7 +293,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
 
 /// A module-replay profile: two counted module kernels, an advisory export kernel and an advisory
 /// comparator, as v4.33.1 with a library has.
-fn environment(root: &Path) -> Environment {
+pub(super) fn environment(root: &Path) -> Environment {
     let toolchain_dir = root.join("lean");
     std::fs::create_dir_all(toolchain_dir.join("lib/lean")).unwrap();
     Environment {
@@ -326,7 +326,7 @@ fn environment(root: &Path) -> Environment {
     }
 }
 
-fn pair() -> PairSpec {
+pub(super) fn pair() -> PairSpec {
     PairSpec {
         source: "graph-test".into(),
         external_id: "pair".into(),
@@ -497,7 +497,7 @@ async fn run(places: usize, script: Script, exports: bool) -> Run {
 
 /// The attestation without what differs from one run to the next of the same pair: times, logs
 /// and resource use, and the seal over them.
-fn blanked(a: &Attestation) -> serde_json::Value {
+pub(super) fn blanked(a: &Attestation) -> serde_json::Value {
     let mut v = serde_json::to_value(a).unwrap();
     v["attestation_sha256"] = json!("");
     v["run"]["started_at"] = json!("");
@@ -517,27 +517,27 @@ fn blanked(a: &Attestation) -> serde_json::Value {
     v
 }
 
-fn all_exit_0(_: &str) -> i32 {
+pub(super) fn all_exit_0(_: &str) -> i32 {
     0
 }
 
-fn rejects_the_proof(step: &str) -> i32 {
+pub(super) fn rejects_the_proof(step: &str) -> i32 {
     i32::from(step == "build:solution")
 }
 
-fn rejects_the_modules(step: &str) -> i32 {
+pub(super) fn rejects_the_modules(step: &str) -> i32 {
     i32::from(step == "check:modules")
 }
 
-fn faults_the_challenges_export(step: &str) -> i32 {
+pub(super) fn faults_the_challenges_export(step: &str) -> i32 {
     if step == "export:challenge" { 2 } else { 0 }
 }
 
-fn a_module_kernel_rejects(step: &str) -> i32 {
+pub(super) fn a_module_kernel_rejects(step: &str) -> i32 {
     i32::from(step == "kernel:module-a")
 }
 
-fn the_export_kernel_runs_out_of_memory(step: &str) -> i32 {
+pub(super) fn the_export_kernel_runs_out_of_memory(step: &str) -> i32 {
     if step == "kernel:export-c" {
         OUT_OF_MEMORY
     } else {
