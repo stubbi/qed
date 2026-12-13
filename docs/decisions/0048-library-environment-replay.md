@@ -65,20 +65,38 @@ Three facts follow.
      Lean's reader trusts the layout of parts read together. It writes one line per module: its
      parts, its header, the constants of its last part. The trusted side checks that the report
      names exactly the root's modules, agrees with the files, and, for `=M`, that `M` has no
-     constant. A refusal is a rejection; a report that disagrees is a fault.
+     constant. A refusal (`a module's …` on its output, exit 1) is a rejection; exit 1 without
+     one, or a report that disagrees, is a fault.
    - Every counted module kernel on the root's targets: one process per target (`per-module`), or
-     every target in one process with one import (`shared`, ADR 0026, same verdicts).
+     every target in one process with one import (`shared`, ADR 0026, same verdicts). A kernel
+     step rejects only on a verdict its log shows (decision 4).
 3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
    `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
-   SHA-256 of `qed-modcheck`, and each counted module kernel with its command and the SHA-256 of
-   its binary. A row of `library_replays` is one root: image, kernels, root, the SHA-256 of its
+   SHA-256 of `qed-modcheck`, and each counted module kernel's descriptor (name, family, version,
+   `from`, command) with the SHA-256 of its binary. A row of `library_replays` is one root: image, kernels, root, the SHA-256 of its
    modules. Running a root again with the same key reuses the row. Its record,
    `qed.library-replay/v1`, is in the blob store under its SHA-256.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
-   changes). A fault is tried again after a backoff, three attempts in all, and then stays. A root
-   the cluster had no room for waits without using an attempt. A root whose worker stopped is
-   taken over when its lease runs out, and ends as a fault after its last attempt. A failed root
-   stops the replay: no run in the image can list.
+   changes), so a root fails only on a verdict its log shows (`pipeline::library_replay`):
+   `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the
+   errors about the kernel's own resources (`deterministic timeout`, `excessive memory
+   consumption`, `deep recursion detected`, `interrupted`), the import refusing a name declared
+   twice, or the replay's check of an inductive type's constructors and recursors. Lean's programs
+   also exit 1 on an uncaught exception that is no verdict, such as a file they could not read
+   under memory pressure (ADR 0026) or a module they could not find. That, and every other ending
+   without a verdict, is a fault. Only the first 256 KiB of a step's log are read, so a verdict
+   past them is a fault too. A fault is tried again after a backoff, three attempts in all, and
+   then stays. A root the cluster had no room for waits without using an attempt. A root whose
+   worker stopped is taken over when its lease runs out, and ends as a fault after its last
+   attempt. A failed root stops the replay: no run in the image can list.
+
+   A root that failed wrongly, by a fault in a kernel or in `qed-modcheck`, keeps its row and its
+   record, which show what ran. No command changes a root's verdict or runs the root again under
+   the same key: a person may change code and configuration, never a verdict (AGENTS.md,
+   principle 3). The way back is a new key. A pull request fixes the cause in a counted kernel, in
+   `qed-modcheck` or in a counted kernel's descriptor. The verify image built from it gives a new
+   `kernels_sha256`, and the worker replays every root of the image under that key and seals a new
+   set if they pass.
 5. **The set.** Once passing roots cover every module of the image and no root failed, the worker
    seals a set (`library_replay_sets`, `qed.library-replay-set/v1`): the image, the kernels and
    their binaries, the module list's SHA-256 and each passing root's record. Every later run in
@@ -91,9 +109,17 @@ Three facts follow.
    `<environment>:<image-sha256>:<per-module|shared>:<modules-per-root>`, it replays that one
    admitted image, one root at a time, each as a run of its own: step pods under gVisor in
    `qed-verify`, with the step limit and memory of a run. While roots are left the job loops lease
-   one run fewer, so the replay does not wait behind the verification queue and the queue keeps
-   the rest of the room. Naming the digest keeps a newly admitted image from being replayed before
-   stubbi/cloud asks for it. Runs name a sealed set whether or not the setting is on.
+   one run fewer, so the replay does not wait behind the verification queue. Naming the digest
+   keeps a newly admitted image from being replayed before stubbi/cloud asks for it. Runs name a
+   sealed set whether or not the setting is on.
+7. **The queue waits for the replay.** While roots are left, none failed and no set is sealed, a
+   verify job whose run would take its compiled modules from the image is put back before its run
+   begins, without using an attempt (`db::library_replay::hold_job`). A run there would name no
+   replay and list nothing, and would have to run again to list. The job and its queued candidate
+   say why. When the set is sealed, or the replay ends without one, the worker makes those jobs due
+   at once (`release_holds`). A held job is claimed again after six hours at most and held again
+   while the replay goes on. A worker that runs no replay of its environment lets it go when it
+   starts. Jobs of other environments run as before.
 
 ## What the replay takes as given
 
@@ -123,12 +149,23 @@ elaborates; no kernel check in QED reads it.
   run at once on one node, so the replay holds one run's room, most of a cpx52, for 16 to 38
   hours: 16 to 38 cpx52-hours, €2 to €6. `shared` with 300 modules per root (45 roots) would take
   4 to 10 hours, once ADR 0026's memory qualification has passed for it.
-- A run sealed before the set exists names none and stays unlisted. Its listing needs a
-  re-verification after the set is sealed. The proofs in the queue list without one only if the
-  replay is sealed before they run.
-- Any change to a counted kernel binary, to `qed-modcheck` or to the profile's name is a new
-  replay of the whole image. Until it is sealed, new runs in the image list nothing; runs recorded
-  before keep their listings.
+- The room is small. The `qed-verify` quota of 81Gi at `QED_RUN_MEMORY` 20Gi admits about three
+  runs at once (stubbi/cloud `deploy/apps/qed/worker.yaml`), and the replay takes one of them.
+  The 66,260 Left to Solve pairs being verified in the library environment pause for the 16 to
+  38 hours of the replay (decision 7). The other two runs' room serves jobs of other
+  environments, and is idle when there are none. A pair that ran during the replay would name no
+  set and run again to list; held, it runs once, after the set is sealed, and lists. Running
+  several roots at once in the idle room would shorten the pause; that waits for one root's time
+  and memory under gVisor to be measured.
+- A run recorded before the set exists names none and stays unlisted. Its listing needs a
+  re-verification after the set is sealed.
+- Any change to a counted kernel binary, to `qed-modcheck`, to a counted kernel's descriptor or to
+  the profile's name is a new replay of the whole image, and the queue in the image waits for it
+  (decision 7). A run recorded meanwhile, such as the daily sample sweep's re-run of a listed
+  theorem, counts no kernel and lists nothing new. It takes no listing away either: like a fault,
+  a run that counts no kernel only because it names no replay QED holds for its kernels does not
+  replace a theorem whose status rests on counted kernels (verified, conditional, open;
+  `db::record::upsert_theorem`). It does replace an unlisted one.
 - `qed-modcheck`'s new refusal applies to runs too. Where module kernels count, a run's module in
   parts faults before the check, as before. Where fresh kernels count (the core v4.33.1
   environment), `n14_parts_written_during_build` is now refused at `check:modules` instead of by

@@ -306,7 +306,12 @@ and the step memory of a run.
   SHA-256 of `qed-modcheck` and each counted module kernel with its command and the SHA-256 of
   its binary), the root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
   is tried again, three attempts in all; a wait for room uses no attempt. A failed root stops the
-  replay, and no run in the image lists.
+  replay, and no run in the image lists. So a root fails only on a verdict its log shows:
+  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
+  the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
+  check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
+  A root that failed wrongly keeps its row; the way back is a fix that changes `kernels_sha256`,
+  and a new replay under it (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
   seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
   kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run
@@ -314,7 +319,10 @@ and the step memory of a run.
   names the run's image and profile and each counted module kernel that accepted the run has the
   binary the set names (`listing::names_library_replay`), and the record path checks that the
   database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
-  A run recorded before the set existed names none and is not listed.
+  A run recorded before the set existed names none and is not listed. A run that names no set QED
+  holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
+  conditional or open theorem. While roots are left, the worker holds the verify jobs of the
+  image's environment until the replay ends, without using their attempts.
 
 A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
 replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
