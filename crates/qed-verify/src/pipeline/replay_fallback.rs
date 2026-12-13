@@ -106,10 +106,16 @@ pub(super) async fn run(
     // The second attempt shares the first attempt's budget. Round down to whole seconds, as a
     // Kubernetes Job's deadline is specified in seconds. Some executors raise short deadlines;
     // do not retry when the remaining budget is below the executor's enforceable minimum.
+    // A member of a pair group waited for its batch before it ran; that wait is not the step's
+    // own time, so its budget counts only what it ran (ADR 0046).
     let observed = Instant::now();
-    let elapsed = observed
-        .saturating_duration_since(start)
-        .max(Duration::from_millis(first.wall_ms));
+    let elapsed = if first.batch.is_some() {
+        Duration::from_millis(first.wall_ms)
+    } else {
+        observed
+            .saturating_duration_since(start)
+            .max(Duration::from_millis(first.wall_ms))
+    };
     let remaining = cmd.timeout.saturating_sub(elapsed).as_secs();
     let tier = cmd.replay_memory_canary;
     let mut evidence = json!({
@@ -227,11 +233,18 @@ mod tests {
         outcomes: Mutex<VecDeque<anyhow::Result<Outcome>>>,
         commands: Mutex<Vec<Command>>,
         minimum: Duration,
+        /// How long the first command waits before it runs, as a group member waits for its
+        /// batch.
+        wait: Duration,
     }
 
     #[async_trait]
     impl Executor for Fake {
         async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            let first = self.commands.lock().unwrap().is_empty();
+            if first {
+                tokio::time::sleep(self.wait).await;
+            }
             self.commands.lock().unwrap().push(cmd);
             self.outcomes
                 .lock()
@@ -299,6 +312,7 @@ mod tests {
             outcomes: Mutex::new(outcomes.into()),
             commands: Mutex::new(vec![]),
             minimum,
+            wait: Duration::ZERO,
         };
         let command = Command {
             argv: vec!["kernel".into(), "One".into(), "Two".into()],
@@ -316,6 +330,46 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let replay = run(&fake, command, fallback, tx).await;
         (replay, fake.commands.into_inner().unwrap())
+    }
+
+    /// Review of #268, round 2, L4: a group member's wait for its batch does not use up its own
+    /// budget for the per-module retry; a step alone's wait does, as before.
+    #[tokio::test]
+    async fn a_wait_for_the_batch_is_not_the_steps_own_time() {
+        for in_batch in [true, false] {
+            let mut first = oom(500);
+            if in_batch {
+                first.batch = Some(crate::group::BatchPlacement {
+                    id: "b".into(),
+                    members: 2,
+                    position: 0,
+                    sandbox: "fake".into(),
+                });
+            }
+            let fake = Fake {
+                outcomes: Mutex::new(vec![Ok(first), Ok(complete(0))].into()),
+                commands: Mutex::new(vec![]),
+                minimum: Duration::ZERO,
+                wait: Duration::from_millis(2500),
+            };
+            let command = Command {
+                argv: vec!["kernel".into(), "One".into()],
+                timeout: Duration::from_secs(3),
+                ..Command::default()
+            };
+            let fallback = Some(Fallback {
+                argv: vec!["single-module-loop".into(), "One".into()],
+                recorded_argv: vec!["single-module-loop".into(), "One".into()],
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let replay = run(&fake, command, fallback, tx).await;
+            let commands = fake.commands.into_inner().unwrap();
+            assert_eq!(commands.len(), if in_batch { 2 } else { 1 }, "{in_batch}");
+            if in_batch {
+                assert_eq!(commands[1].timeout, Duration::from_secs(2));
+                assert!(replay.outcome.unwrap().ok());
+            }
+        }
     }
 
     #[tokio::test]
@@ -376,6 +430,7 @@ mod tests {
             outcomes: Mutex::new([Ok(first), Ok(second)].into()),
             commands: Mutex::new(vec![]),
             minimum: Duration::ZERO,
+            wait: Duration::ZERO,
         };
         let command = Command {
             argv: vec!["kernel".into(), "One".into(), "Two".into()],
