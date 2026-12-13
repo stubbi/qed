@@ -1,6 +1,6 @@
 -- The replay of a library image's own modules, one row per root, and the sets of passing roots
--- that cover an image (docs/decisions/0048-library-environment-replay.md). Additive: two new
--- tables.
+-- that cover an image (docs/decisions/0048-library-environment-replay.md), and the verify jobs
+-- held while a replay is pending. Additive: three new tables.
 --
 -- A root is keyed by the image, the kernels that replay it (`kernels_sha256`: the counted module
 -- kernels' binaries, the module check and the profile name), its name and the modules it covers.
@@ -66,6 +66,19 @@ create table library_replay_sets (
 );
 create index library_replay_sets_key
     on library_replay_sets (image_sha256, kernels_sha256, modules_sha256, created_at, sha256);
+
+-- Verify jobs the worker put back because the library replay of their environment is pending: a
+-- run in that image before its replay is sealed names no replay and lists nothing. `until` is the
+-- job's `run_after` as the hold set it; the worker makes the job due at once when the replay is
+-- sealed or ends without a set, and at start-up when it runs no replay of that environment. A job
+-- whose `run_after` changed since is no longer held, and is left alone.
+create table library_replay_holds (
+    job_id          uuid primary key references jobs(id) on delete cascade,
+    environment_id  text not null check (length(environment_id) between 1 and 200),
+    until           timestamptz not null,
+    held_at         timestamptz not null default now()
+);
+create index library_replay_holds_environment on library_replay_holds (environment_id);
 
 -- The worker appends sets and never changes them; it does not remove replay rows
 -- (0401_access_roles.sql gave it every verb on later tables by default).

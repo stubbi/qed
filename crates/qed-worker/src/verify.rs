@@ -197,6 +197,17 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
+    // A run in a library image whose replay is pending would name no replay and list nothing
+    // (ADR 0048). The job waits for the replay without using an attempt.
+    if app.library_replay.as_ref().is_some_and(|rt| rt.holds(env)) {
+        if qed_core::db::library_replay::hold_job(&app.pool, job.id, &app.config.worker_id, &env.id)
+            .await?
+        {
+            tracing::debug!(job = %job.id, environment = %env.id,
+                "verify job held until the library replay of its environment ends");
+        }
+        return Ok(());
+    }
     if let Some(retry) = job.payload.get("registry_capture_retry") {
         let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
         if !allowed {

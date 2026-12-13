@@ -6,9 +6,10 @@
 //! a loop runs its roots one at a time, each as a run of its own in the cluster: a step pod per
 //! step, under gVisor, within the step limit and the step memory, with the run's room reserved in
 //! the leasing budget. Each root ends in a record and a row (`pass`, `fail` or `fault`); a wait for
-//! room uses no attempt. Once passing roots cover every module and none failed, the worker seals a
-//! replay set. Every later run in that environment names it, and its declarations are judged with
-//! its kernels.
+//! room uses no attempt. Until the replay ends, verify jobs of that environment wait for it
+//! without using an attempt. Once passing roots cover every module and none failed, the worker
+//! seals a replay set. Every later run in that environment names it, and its declarations are
+//! judged with its kernels.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -156,6 +157,15 @@ impl Runtime {
     pub fn reserved(&self) -> u32 {
         u32::from(self.pending.load(Ordering::SeqCst))
     }
+
+    /// Whether a verify job in `env` waits for this replay: `env` takes its compiled modules from
+    /// the image, and roots are left with none failed and no set sealed. A run there now would
+    /// name no replay and list nothing, so the queue leaves the room to the replay's roots.
+    pub fn holds(&self, env: &Environment) -> bool {
+        self.pending.load(Ordering::SeqCst)
+            && env.id == self.identity.environment
+            && env.images.get("environment") == Some(&self.identity.image)
+    }
 }
 
 /// The replay set a run in `env` names: the first set sealed for the image the run mounts, the
@@ -275,6 +285,12 @@ async fn next(
             "a root of the library replay failed; no run in this image lists, and no more roots run");
     }
     if !left {
+        // Sealed, failed, or nothing left that could run: the held verify jobs run now.
+        let due = db::release_holds(&app.pool, None).await?;
+        if due > 0 {
+            tracing::info!(environment = %id.environment, due,
+                "verify jobs held for the library replay are due");
+        }
         return Ok(false);
     }
     for (root, sha) in due {

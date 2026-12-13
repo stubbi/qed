@@ -392,3 +392,97 @@ async fn a_set_is_sealed_only_over_every_module_and_no_failure() {
             .is_none()
     );
 }
+
+/// A verify job held for a pending replay waits without using an attempt, says why, and is due at
+/// once when the worker lets the holds go. A job claimed or put back since its hold is left alone.
+#[tokio::test]
+async fn a_held_job_waits_for_its_replay_and_is_let_go() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', 'e', 'pair', '{}', 'queued') returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let kinds = ["verify".to_string()];
+    let classes = ["M".to_string()];
+    let job = |candidate: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "insert into jobs (kind, payload) values ('verify', $1) returning id",
+            )
+            .bind(serde_json::json!({"candidate": candidate.to_string()}))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let claim = || crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60);
+    let state = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, i32, bool, Option<String>)>(
+                "select state, attempts, run_after <= now(), last_error from jobs where id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let held = job(candidate).await;
+    assert_eq!(claim().await.unwrap().unwrap().id, held);
+    assert!(
+        !hold_job(&pool, held, "other", ENV).await.unwrap(),
+        "not its job"
+    );
+    assert!(hold_job(&pool, held, "w", ENV).await.unwrap());
+    let (s, attempts, due, why) = state(held).await;
+    assert_eq!((s.as_str(), attempts, due), ("queued", 0, false));
+    assert!(
+        why.unwrap()
+            .contains("replay of the library of environment")
+    );
+    let reason: Option<String> = sqlx::query_scalar("select reason from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(reason.unwrap().starts_with("waiting for QED's replay"));
+    assert!(claim().await.unwrap().is_none(), "a held job is not due");
+
+    // A job held earlier and claimed since, once its hold ran out, is no longer held.
+    let other = job(candidate).await;
+    assert_eq!(claim().await.unwrap().unwrap().id, other);
+    assert!(hold_job(&pool, other, "w", ENV).await.unwrap());
+    sqlx::query("update jobs set run_after = now() + interval '1 hour' where id = $1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // While the replay of the environment is pending, its holds stay.
+    assert_eq!(release_holds(&pool, Some(ENV)).await.unwrap(), 0);
+    assert!(!state(held).await.2);
+    // Once it is not, the job is due at once and claimed for its run.
+    assert_eq!(release_holds(&pool, None).await.unwrap(), 1);
+    let (s, attempts, due, why) = state(held).await;
+    assert_eq!((s.as_str(), attempts, due, why), ("queued", 0, true, None));
+    assert!(!state(other).await.2, "a job put back since is left alone");
+    assert_eq!(claim().await.unwrap().unwrap().id, held);
+    let holds: i64 = sqlx::query_scalar("select count(*) from library_replay_holds")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(holds, 0);
+}

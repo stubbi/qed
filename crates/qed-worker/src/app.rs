@@ -380,8 +380,28 @@ fn take_jobs_reading(
             cancel.clone(),
         ));
     }
+    loops.spawn(release_other_holds(app.clone()));
     tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
     loops
+}
+
+/// Let go the verify jobs held for a library replay that this worker does not run (ADR 0048): the
+/// setting was turned off or names another image. Those held for its own replay wait until the
+/// replay loop sees it end. A failure leaves them due when their hold runs out.
+async fn release_other_holds(app: Arc<App>) {
+    let pending = app
+        .library_replay
+        .as_ref()
+        .map(|rt| rt.identity.environment.clone());
+    match qed_core::db::library_replay::release_holds(&app.pool, pending.as_deref()).await {
+        Ok(0) => {}
+        Ok(due) => tracing::info!(
+            due,
+            "verify jobs held for a library replay this worker does not run are due"
+        ),
+        Err(error) => tracing::warn!(error = %format!("{error:#}"),
+            "the verify jobs held for a library replay could not be let go; each is due when its hold runs out"),
+    }
 }
 
 /// Measure what the quotas leave for runs at once and then `every` until `stop`, send it to the job

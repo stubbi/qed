@@ -344,5 +344,80 @@ pub async fn set_holds<'e, E: sqlx::PgExecutor<'e>>(
     Ok(set.reference()? == *r)
 }
 
+/// The longest a held verify job waits before it is claimed again, if no worker lets it go first.
+pub const HOLD_SECS: i64 = 6 * 3600;
+
+const HOLD_JOB: &str = "with held as (
+        update jobs set state = 'queued', attempts = greatest(attempts - 1, 0),
+               run_after = now() + make_interval(secs => $4), last_error = $5,
+               locked_by = null, lease_expires_at = null, updated_at = now()
+        where id = $1 and locked_by = $2 and state = 'running'
+        returning id, payload, run_after
+     ), noted as (
+        insert into library_replay_holds (job_id, environment_id, until)
+        select id, $3, run_after from held
+        on conflict (job_id) do update set environment_id = excluded.environment_id,
+            until = excluded.until, held_at = now()
+        returning job_id
+     ), candidate as (
+        update candidates c set reason = $5, updated_at = now()
+        from held h
+        where c.id = case
+                  when pg_input_is_valid(h.payload->>'candidate', 'uuid')
+                  then (h.payload->>'candidate')::uuid end
+          and c.state = 'queued'
+          and c.input_generation::text = coalesce(h.payload->>'input_generation', '0')
+        returning c.id
+     )
+     select count(*) from held";
+
+/// Put back a verify job of `environment_id` that `worker` claimed while the library replay of
+/// that environment is pending, before any run of it began. A run in the image now would name no
+/// replay and list nothing (ADR 0048). Nothing was judged, so the attempt it was claimed for does
+/// not count. The job and its queued candidate say why. It is due again when [`release_holds`]
+/// lets it go, or after [`HOLD_SECS`]. False when the job is no longer this worker's.
+pub async fn hold_job(
+    pool: &PgPool,
+    job_id: Uuid,
+    worker: &str,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    let why = format!(
+        "waiting for QED's replay of the library of environment {environment_id}: a run in it \
+         is listed only once that replay is sealed"
+    );
+    let held: i64 = sqlx::query_scalar(HOLD_JOB)
+        .bind(job_id)
+        .bind(worker)
+        .bind(environment_id)
+        .bind(HOLD_SECS as f64)
+        .bind(&why)
+        .fetch_one(pool)
+        .await?;
+    Ok(held == 1)
+}
+
+/// Let held verify jobs go: every job held for an environment other than `pending`, whose replay
+/// is still pending, is due at once. A job claimed or put back since its hold is left as it is.
+/// Returns how many jobs are due.
+pub async fn release_holds(pool: &PgPool, pending: Option<&str>) -> anyhow::Result<u64> {
+    let due: i64 = sqlx::query_scalar(
+        "with released as (
+            delete from library_replay_holds where environment_id is distinct from $1
+            returning job_id, until
+         ), due as (
+            update jobs j set run_after = now(), last_error = null, updated_at = now()
+            from released r
+            where j.id = r.job_id and j.state = 'queued' and j.run_after = r.until
+            returning j.id
+         )
+         select count(*) from due",
+    )
+    .bind(pending)
+    .fetch_one(pool)
+    .await?;
+    Ok(due as u64)
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
