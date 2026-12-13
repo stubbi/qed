@@ -1,10 +1,17 @@
 //! The licences QED recognises by their text. A recognised licence names the terms under which a
 //! page shows a repository's statements and serves its files. It decides nothing about a verdict.
 //!
-//! A licence is recognised by an `SPDX-License-Identifier` line, by its title in the file's first
-//! lines, or, for the short permissive licences, by the sentence that grants them. Long licences
-//! cite one another in their bodies (the GPL 3.0 and the MPL 2.0 both name the GNU Affero GPL), so
-//! their titles are read only where a title stands.
+//! A text is a licence QED recognises only when all of it is that licence: it matches the
+//! licence's SPDX template (the SPDX License List's matching guidelines, with its variable parts
+//! and optional parts) after letter case, quotes, dashes and white space are made uniform, and
+//! nothing is left over but copyright lines and a title. A text that holds a licence and more,
+//! such as another licence or a clause that takes a right away, is no licence QED recognises. An
+//! `SPDX-License-Identifier` line counts when it names exactly one recognised licence and the rest
+//! of the file is that licence's text or only copyright lines.
+
+use std::sync::LazyLock;
+
+use regex::bytes::{Regex, RegexBuilder};
 
 /// The files QED reads a repository's licence from, at its root, in this order.
 pub const LICENCE_FILES: [&str; 5] = ["LICENSE", "LICENSE.md", "LICENSE.txt", "LICENCE", "COPYING"];
@@ -15,136 +22,337 @@ pub const MAX_LICENCE_BYTES: usize = 1 << 20;
 /// The largest notice QED reads and shows.
 pub const MAX_NOTICE_BYTES: usize = 64 << 10;
 
-/// The SPDX identifiers QED recognises, and the forms of each it reads in an identifier line.
-const IDENTIFIERS: [(&str, &[&str]); 14] = [
-    ("MIT", &["MIT"]),
-    ("Apache-2.0", &["Apache-2.0"]),
-    ("BSD-2-Clause", &["BSD-2-Clause"]),
-    ("BSD-3-Clause", &["BSD-3-Clause"]),
-    ("ISC", &["ISC"]),
-    ("MPL-2.0", &["MPL-2.0"]),
-    ("GPL-2.0", &["GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later"]),
-    ("GPL-3.0", &["GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later"]),
-    (
-        "LGPL-2.1",
-        &["LGPL-2.1", "LGPL-2.1-only", "LGPL-2.1-or-later"],
-    ),
-    (
-        "LGPL-3.0",
-        &["LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later"],
-    ),
-    (
-        "AGPL-3.0",
-        &["AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later"],
-    ),
-    ("CC0-1.0", &["CC0-1.0"]),
-    ("CC-BY-4.0", &["CC-BY-4.0"]),
-    ("Unlicense", &["Unlicense"]),
+/// A licence QED recognises: its SPDX identifier as QED names it, the forms an identifier line may
+/// use, and its SPDX template.
+struct Known {
+    spdx: &'static str,
+    forms: &'static [&'static str],
+    template: &'static str,
+}
+
+/// The templates are the SPDX License List's (`github.com/spdx/license-list-data`, `template/`),
+/// unchanged; the SPDX License List is the Linux Foundation's and its contributors'.
+const KNOWN: [Known; 14] = [
+    Known {
+        spdx: "MIT",
+        forms: &["MIT"],
+        template: include_str!("licence/templates/MIT.template.txt"),
+    },
+    Known {
+        spdx: "Apache-2.0",
+        forms: &["Apache-2.0"],
+        template: include_str!("licence/templates/Apache-2.0.template.txt"),
+    },
+    Known {
+        spdx: "BSD-2-Clause",
+        forms: &["BSD-2-Clause"],
+        template: include_str!("licence/templates/BSD-2-Clause.template.txt"),
+    },
+    Known {
+        spdx: "BSD-3-Clause",
+        forms: &["BSD-3-Clause"],
+        template: include_str!("licence/templates/BSD-3-Clause.template.txt"),
+    },
+    Known {
+        spdx: "ISC",
+        forms: &["ISC"],
+        template: include_str!("licence/templates/ISC.template.txt"),
+    },
+    Known {
+        spdx: "MPL-2.0",
+        forms: &["MPL-2.0"],
+        template: include_str!("licence/templates/MPL-2.0.template.txt"),
+    },
+    Known {
+        spdx: "GPL-2.0",
+        forms: &["GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later"],
+        template: include_str!("licence/templates/GPL-2.0-only.template.txt"),
+    },
+    Known {
+        spdx: "GPL-3.0",
+        forms: &["GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later"],
+        template: include_str!("licence/templates/GPL-3.0-only.template.txt"),
+    },
+    Known {
+        spdx: "LGPL-2.1",
+        forms: &["LGPL-2.1", "LGPL-2.1-only", "LGPL-2.1-or-later"],
+        template: include_str!("licence/templates/LGPL-2.1-only.template.txt"),
+    },
+    Known {
+        spdx: "LGPL-3.0",
+        forms: &["LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later"],
+        template: include_str!("licence/templates/LGPL-3.0-only.template.txt"),
+    },
+    Known {
+        spdx: "AGPL-3.0",
+        forms: &["AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later"],
+        template: include_str!("licence/templates/AGPL-3.0-only.template.txt"),
+    },
+    Known {
+        spdx: "CC0-1.0",
+        forms: &["CC0-1.0"],
+        template: include_str!("licence/templates/CC0-1.0.template.txt"),
+    },
+    Known {
+        spdx: "CC-BY-4.0",
+        forms: &["CC-BY-4.0"],
+        template: include_str!("licence/templates/CC-BY-4.0.template.txt"),
+    },
+    Known {
+        spdx: "Unlicense",
+        forms: &["Unlicense"],
+        template: include_str!("licence/templates/Unlicense.template.txt"),
+    },
 ];
 
-/// How many of a file's first non-empty lines may hold its title.
-const TITLE_LINES: usize = 3;
+/// Each known licence's template as one expression over normalised text; `None` for one that does
+/// not compile, which then matches nothing (a test compiles them all).
+static MATCHERS: LazyLock<Vec<Option<Regex>>> =
+    LazyLock::new(|| KNOWN.iter().map(|k| template_regex(k.template)).collect());
+
+/// Copyright notices, where a template has its copyright line: whole lines that start as a
+/// copyright notice does, so that no other text passes for one.
+const COPYRIGHT_LINES: &str =
+    r"(?:(?:copyright|\(c\)|all rights reserved)[^\n]{0,300}(?:\n|$)\s*)*";
+/// The longest text a variable part of a template may stand for, where the template allows any.
+const MAX_VARIABLE: usize = 200;
 
 /// The SPDX identifier of a licence text, for the licences QED recognises; `None` for any other
 /// text.
 pub fn recognise(text: &str) -> Option<&'static str> {
-    let lines: Vec<String> = text
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .take(16)
-        .collect();
-    if let Some(spdx) = identifier(&lines) {
-        return spdx;
-    }
-    let first = lines
-        .first()
-        .map(|l| l.to_ascii_uppercase())
-        .unwrap_or_default();
-    let lead = lines
-        .iter()
-        .take(TITLE_LINES)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let lead_upper = lead.to_ascii_uppercase();
-    let gnu = |title: &str| first.trim_start_matches(['#', ' ']).starts_with(title);
-    let version = |v: &str| lead_upper.contains(&format!("VERSION {v}"));
-    if gnu("GNU AFFERO GENERAL PUBLIC LICENSE") {
-        return version("3").then_some("AGPL-3.0");
-    }
-    if gnu("GNU LESSER GENERAL PUBLIC LICENSE") {
-        return if version("3") {
-            Some("LGPL-3.0")
-        } else if version("2.1") {
-            Some("LGPL-2.1")
-        } else {
-            None
-        };
-    }
-    if gnu("GNU GENERAL PUBLIC LICENSE") {
-        return if version("3") {
-            Some("GPL-3.0")
-        } else if lead_upper.contains("VERSION 2,") || lead_upper.ends_with("VERSION 2") {
-            Some("GPL-2.0")
-        } else {
-            None
-        };
-    }
-    if first.starts_with("MOZILLA PUBLIC LICENSE") {
-        return (first.contains("VERSION 2.0") || version("2.0")).then_some("MPL-2.0");
-    }
-    if lead_upper.contains("APACHE LICENSE") && version("2.0") {
-        return Some("Apache-2.0");
-    }
-    if lead.contains("CC0 1.0 Universal") {
-        return Some("CC0-1.0");
-    }
-    if lead.contains("Attribution 4.0 International")
-        && !["ShareAlike", "NonCommercial", "NoDerivatives"]
-            .iter()
-            .any(|w| lead.contains(w))
-    {
-        return Some("CC-BY-4.0");
-    }
-    // The short permissive licences, by the sentence that grants each. They name no other licence.
-    let body = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if body.contains("This is free and unencumbered software released into the public domain") {
-        Some("Unlicense")
-    } else if body.contains("Permission is hereby granted, free of charge") {
-        Some("MIT")
-    } else if body.contains(
-        "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted",
-    ) {
-        Some("ISC")
-    } else if body.contains("Redistribution and use in source and binary forms") {
-        if body.contains("Neither the name") || body.contains("names of its contributors") {
-            Some("BSD-3-Clause")
-        } else {
-            Some("BSD-2-Clause")
+    let mut identifiers = Vec::new();
+    let mut rest = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let bare = line
+            .trim()
+            .trim_start_matches(['#', '/', '*', '-', '<', '!', ' '])
+            .trim_start();
+        match bare
+            .get(..24)
+            .filter(|p| p.eq_ignore_ascii_case("SPDX-License-Identifier:"))
+        {
+            Some(_) => identifiers.push(
+                bare[24..]
+                    .trim()
+                    .trim_end_matches(['*', '/', '-', '>', ' '])
+                    .trim()
+                    .to_string(),
+            ),
+            None => rest.push(line),
         }
-    } else {
-        None
+    }
+    let text = normalise(&rest.join("\n"));
+    let matches = |k: usize| -> bool {
+        let Some(Some(re)) = MATCHERS.get(k) else {
+            return false;
+        };
+        re.is_match(text.as_bytes())
+            || without_title(&text).is_some_and(|t| re.is_match(t.as_bytes()))
+    };
+    match identifiers.as_slice() {
+        [] => {
+            let mut found = (0..KNOWN.len()).filter(|k| matches(*k));
+            match (found.next(), found.next()) {
+                (Some(k), None) => Some(KNOWN[k].spdx),
+                _ => None,
+            }
+        }
+        [id] => {
+            let k = KNOWN.iter().position(|k| k.forms.contains(&id.as_str()))?;
+            (only_notices(&text) || matches(k)).then_some(KNOWN[k].spdx)
+        }
+        _ => None,
     }
 }
 
-/// The licence an `SPDX-License-Identifier:` line among the first lines names: `Some(None)` for an
-/// identifier QED does not recognise or an expression of several, `None` when there is no such line.
-fn identifier(lines: &[String]) -> Option<Option<&'static str>> {
-    let line = lines.iter().find_map(|l| {
-        l.trim_start_matches(['#', '/', '*', '-', '<', '!', ' '])
-            .strip_prefix("SPDX-License-Identifier:")
-    })?;
-    let id = line
-        .trim()
-        .trim_end_matches(['*', '/', '-', '>', ' '])
-        .trim();
-    Some(
-        IDENTIFIERS
-            .iter()
-            .find(|(_, forms)| forms.contains(&id))
-            .map(|(spdx, _)| *spdx),
-    )
+/// Text as the matching compares it: lower case, one kind of quote and of dash, `(c)` for the
+/// copyright sign, `http` for `https`, `license` for `licence`, single spaces, trimmed lines without
+/// Markdown heading marks or a box of `*`, and no empty lines or rules.
+fn normalise(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        // A box of `*` around a section, as the MPL 2.0 draws one, is layout.
+        let line = line
+            .trim()
+            .trim_matches('*')
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        // A rule of `=`, `-`, `*`, `_` or `~` under a heading is layout, of any length.
+        let rule = line.len() >= 3 && line.chars().all(|c| "=-*_~".contains(c));
+        if line.is_empty() || rule {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut space = false;
+        for c in line.chars() {
+            let c = match c {
+                '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' | '\u{00ab}'
+                | '\u{00bb}' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{2032}'
+                | '`' | '\u{00b4}' | '\'' => '"',
+                '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+                | '\u{2212}' => '-',
+                c => c,
+            };
+            if c.is_whitespace() {
+                space = true;
+                continue;
+            }
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            if c == '"' && out.ends_with('"') {
+                // ``as is'' is one quotation.
+                continue;
+            }
+            if c == '\u{00a9}' {
+                out.push_str("(c)");
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        }
+    }
+    out.replace("https://", "http://")
+        .replace("licence", "license")
+}
+
+/// The text without its first line, when that line reads as a title: short, naming a licence, and
+/// no sentence.
+fn without_title(text: &str) -> Option<&str> {
+    let (first, rest) = text.split_once('\n')?;
+    (first.len() <= 80 && first.contains("license") && !first.ends_with('.')).then_some(rest)
+}
+
+/// Whether the text holds nothing but copyright lines and a title.
+fn only_notices(text: &str) -> bool {
+    text.lines().enumerate().all(|(i, l)| {
+        l.starts_with("copyright")
+            || l.starts_with("(c)")
+            || l.starts_with("all rights reserved")
+            || (i == 0 && without_title(text).is_some())
+    })
+}
+
+/// One part of an SPDX template.
+enum Part<'a> {
+    Text(&'a str),
+    Variable { name: &'a str, pattern: &'a str },
+    BeginOptional,
+    EndOptional,
+}
+
+/// The parts of an SPDX template. A `<` before a tag is text (`<<<endOptional>>` is an optional
+/// `<`).
+fn parts(template: &str) -> Option<Vec<Part<'_>>> {
+    const TAGS: [&str; 3] = ["<<beginOptional", "<<endOptional", "<<var;"];
+    let mut out = Vec::new();
+    let mut rest = template;
+    while let Some(at) = TAGS.iter().filter_map(|t| rest.find(t)).min() {
+        out.push(Part::Text(&rest[..at]));
+        let end = at + rest[at..].find(">>")?;
+        let tag = &rest[at + 2..end];
+        if tag.starts_with("beginOptional") {
+            out.push(Part::BeginOptional);
+        } else if tag.starts_with("endOptional") {
+            out.push(Part::EndOptional);
+        } else {
+            let field = |key: &str| {
+                let from = tag.find(&format!("{key}=\""))? + key.len() + 2;
+                let len = if key == "match" {
+                    tag[from..].rfind('"')?
+                } else {
+                    tag[from..].find('"')?
+                };
+                Some(&tag[from..from + len])
+            };
+            out.push(Part::Variable {
+                name: field("name")?,
+                pattern: field("match")?,
+            });
+        }
+        rest = &rest[end + 2..];
+    }
+    out.push(Part::Text(rest));
+    Some(out)
+}
+
+/// A variable part's pattern, with any unbounded or long repetition bounded by [`MAX_VARIABLE`],
+/// so that a variable never stands for a clause of its own.
+fn bounded(pattern: &str) -> String {
+    let long = Regex::new(r"\{(\d+),(\d*)\}").ok();
+    let mut out = pattern
+        .replace(['\'', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}'], "\"")
+        .replace("https", "http")
+        .replace(".*", &format!(".{{0,{MAX_VARIABLE}}}"))
+        .replace(".+", &format!(".{{1,{MAX_VARIABLE}}}"));
+    if let Some(long) = long {
+        out = String::from_utf8_lossy(&long.replace_all(
+            out.as_bytes(),
+            |c: &regex::bytes::Captures| {
+                let low = String::from_utf8_lossy(&c[1]).to_string();
+                let high: Option<usize> =
+                    std::str::from_utf8(&c[2]).ok().and_then(|h| h.parse().ok());
+                match high {
+                    Some(h) if h <= MAX_VARIABLE => format!("{{{low},{h}}}").into_bytes(),
+                    _ => format!("{{{low},{MAX_VARIABLE}}}").into_bytes(),
+                }
+            },
+        ))
+        .to_string();
+    }
+    out
+}
+
+/// One expression for a template: its text normalised as the input is, white space between words
+/// optional, variable parts as their patterns, and optional parts optional.
+fn template_regex(template: &str) -> Option<Regex> {
+    let parts = parts(template)?;
+    let mut pattern = String::from(r"^\s*");
+    for (i, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(text) => {
+                let mut words: Vec<String> = normalise(text)
+                    .split_whitespace()
+                    .map(regex::escape)
+                    .collect();
+                // A template's own "Copyright" before its copyright variable is part of the
+                // copyright lines that stand for it.
+                if matches!(
+                    parts.get(i + 1),
+                    Some(Part::Variable {
+                        name: "copyright",
+                        ..
+                    })
+                ) && words.last().is_some_and(|w| w == "copyright")
+                {
+                    words.pop();
+                }
+                for w in words {
+                    pattern.push_str(&w);
+                    pattern.push_str(r"\s*");
+                }
+            }
+            Part::Variable {
+                name: "copyright", ..
+            } => pattern.push_str(COPYRIGHT_LINES),
+            Part::Variable { pattern: p, .. } => {
+                pattern.push_str(&format!("(?i:{})", bounded(p)));
+                pattern.push_str(r"\s*");
+            }
+            Part::BeginOptional => pattern.push_str("(?:"),
+            Part::EndOptional => pattern.push_str(r")?\s*"),
+        }
+    }
+    pattern.push('$');
+    RegexBuilder::new(&pattern)
+        .unicode(false)
+        .dot_matches_new_line(true)
+        .size_limit(64 << 20)
+        .build()
+        .ok()
 }
 
 #[cfg(test)]
@@ -249,55 +457,52 @@ mod tests {
         );
     }
 
+    /// A title, a grant sentence or a fragment is no licence; an identifier line is one only when
+    /// it names exactly one licence QED recognises and nothing but copyright lines comes with it.
     #[test]
-    fn short_licences_titles_and_identifiers_are_recognised() {
-        assert_eq!(
-            recognise(
-                "                                 Apache License\n                           Version 2.0, January 2004"
-            ),
-            Some("Apache-2.0")
-        );
-        assert_eq!(
-            recognise(
-                "MIT License\n\nCopyright (c) 2026 A\n\nPermission is hereby granted, free of charge, to any person"
-            ),
-            Some("MIT")
-        );
-        assert_eq!(
-            recognise("GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007"),
-            Some("AGPL-3.0")
-        );
+    fn titles_fragments_and_identifiers() {
+        for text in [
+            "                                 Apache License\n                           Version 2.0, January 2004",
+            "MIT License\n\nCopyright (c) 2026 A\n\nPermission is hereby granted, free of charge, to any person",
+            "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007",
+            "Redistribution and use in source and binary forms, with or without\nmodification. Neither the name of",
+            "Attribution 4.0 International\n\n=====",
+            "SPDX-License-Identifier: MIT OR Apache-2.0\n",
+            "SPDX-License-Identifier: MIT\nSPDX-License-Identifier: ISC\n",
+            "SPDX-License-Identifier: WTFPL\n",
+            "All rights reserved.",
+            "",
+        ] {
+            assert_eq!(recognise(text), None, "{text:?}");
+        }
         assert_eq!(
             recognise(&full("GPL-3").replacen(
                 "GNU GENERAL PUBLIC LICENSE",
                 "GNU AFFERO GENERAL PUBLIC LICENSE",
                 1
             )),
-            Some("AGPL-3.0")
-        );
-        assert_eq!(
-            recognise(
-                "Redistribution and use in source and binary forms, with or without\nmodification. Neither the name of"
-            ),
-            Some("BSD-3-Clause")
+            None,
+            "the GPL 3.0 under another title"
         );
         assert_eq!(
             recognise("// SPDX-License-Identifier: GPL-3.0-or-later\n\nCopyright 2026 A"),
             Some("GPL-3.0")
         );
         assert_eq!(
-            recognise("SPDX-License-Identifier: MIT OR Apache-2.0\n"),
-            None
+            recognise(&format!("SPDX-License-Identifier: MIT\n\n{}", full("MIT"))),
+            Some("MIT")
         );
         assert_eq!(
-            recognise("Attribution-ShareAlike 4.0 International\n\n====="),
-            None
+            recognise(&format!("SPDX-License-Identifier: ISC\n\n{}", full("MIT"))),
+            None,
+            "an identifier that names another licence than the text"
         );
-        assert_eq!(
-            recognise("Attribution 4.0 International\n\n====="),
-            Some("CC-BY-4.0")
-        );
-        assert_eq!(recognise("All rights reserved."), None);
-        assert_eq!(recognise(""), None);
+    }
+
+    #[test]
+    fn every_template_compiles() {
+        for (k, m) in KNOWN.iter().zip(MATCHERS.iter()) {
+            assert!(m.is_some(), "{}", k.spdx);
+        }
     }
 }
