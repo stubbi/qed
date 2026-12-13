@@ -24,6 +24,7 @@ pub mod registry_build;
 pub mod registry_delivery;
 pub mod registry_toolchain;
 pub mod reuse;
+pub mod source_check;
 pub mod source_inventory;
 pub mod spec;
 pub mod telemetry;

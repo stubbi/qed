@@ -4923,7 +4923,7 @@ fn manifest_packages(project: &Path) -> Result<Vec<Package>, String> {
 /// For local runs behind an HTTP proxy: `QED_FETCH_PROXY` is passed to fetch steps, and the CA
 /// bundle at `QED_FETCH_CA` is copied next to them. In production fetch pods reach the allowed hosts
 /// directly, and neither is set.
-fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
     if let Ok(proxy) = std::env::var("QED_FETCH_PROXY") {
         for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
             c.env.push((k.into(), proxy.clone()));
