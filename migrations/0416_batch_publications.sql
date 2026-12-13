@@ -128,6 +128,10 @@ create table publication_withdrawals (
     foreign key (batch_id, ordinal) references verification_batch_items(batch_id, ordinal)
 );
 
--- The site records publication requests, withdrawals and claims. The worker writes the rest.
-grant insert on table publication_sources, publication_source_jobs, batch_publications,
-    publication_withdrawals, reported_identity_claims to qed_web_access;
+-- The site records publication requests, withdrawals and claims, by the columns a request names:
+-- it can neither confirm a source nor mark an item published. The worker writes the rest.
+grant insert (repository, repo_key, commit) on publication_sources to qed_web_access;
+grant insert (job_id, source_id) on publication_source_jobs to qed_web_access;
+grant insert (batch_id, ordinal, source_id, state, reason, detail) on batch_publications to qed_web_access;
+grant insert (batch_id, ordinal, reason) on publication_withdrawals to qed_web_access;
+grant insert (identity_id, account_id, github_id) on reported_identity_claims to qed_web_access;

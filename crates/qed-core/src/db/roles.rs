@@ -60,10 +60,9 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 36] = [
+const WEB_WRITES: [(&str, &[&str]); 31] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
-    ("batch_publications", &["insert"]),
     ("candidates", &["insert", "update"]),
     ("certificates", &["insert", "update"]),
     ("discussion_comments", &["insert"]),
@@ -82,12 +81,8 @@ const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("native_tokens", &["insert", "update"]),
     ("owner_claims", &["insert"]),
     ("passkey_challenges", &["insert", "delete"]),
-    ("publication_source_jobs", &["insert"]),
-    ("publication_sources", &["insert"]),
-    ("publication_withdrawals", &["insert"]),
     ("passkeys", &["insert", "update", "delete"]),
     ("projects", &["insert", "update"]),
-    ("reported_identity_claims", &["insert"]),
     ("search_salts", &["insert", "delete"]),
     ("search_visits", &["insert", "delete"]),
     ("sign_in_codes", &["insert", "update", "delete"]),
@@ -97,6 +92,32 @@ const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("verification_batches", &["insert"]),
     ("verification_batch_items", &["insert"]),
     ("witness_runs", &["insert"]),
+];
+
+/// Tables the site inserts into by column only, and the columns: it records a publication request,
+/// and never what the worker decides of it (ADR 0045).
+const WEB_INSERTS_COLUMNS: [(&str, &[&str]); 5] = [
+    (
+        "batch_publications",
+        &[
+            "batch_id",
+            "ordinal",
+            "source_id",
+            "state",
+            "reason",
+            "detail",
+        ],
+    ),
+    ("publication_source_jobs", &["job_id", "source_id"]),
+    ("publication_sources", &["repository", "repo_key", "commit"]),
+    (
+        "publication_withdrawals",
+        &["batch_id", "ordinal", "reason"],
+    ),
+    (
+        "reported_identity_claims",
+        &["identity_id", "account_id", "github_id"],
+    ),
 ];
 
 /// Whether the site may `privilege` on `table`.
@@ -295,6 +316,42 @@ async fn the_signer_appends_heads_and_reads_nothing_else() {
 
 /// Every relation of the schema has the privileges of its kind, so that a later migration that
 /// forgets a grant or a revoke fails here.
+/// The site inserts the columns of a publication request and no other.
+#[tokio::test]
+async fn the_site_inserts_publication_requests_by_column() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (table, allowed) in WEB_INSERTS_COLUMNS {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "select column_name::text from information_schema.columns
+             where table_schema = current_schema() and table_name = $1",
+        )
+        .bind(table)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(!columns.is_empty(), "{table}");
+        for column in columns {
+            let has: bool = sqlx::query_scalar(
+                "select has_column_privilege($1, format('%I', $2::text), $3, 'insert')",
+            )
+            .bind(WEB)
+            .bind(table)
+            .bind(&column)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if has != allowed.contains(&column.as_str()) {
+                wrong.push(format!("{table}.{column}: {has}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test]
 async fn every_relation_has_the_privileges_of_its_kind() {
     let Some(pool) = testdb::pool().await else {
