@@ -309,8 +309,15 @@ the counted steps only:
   cause that too, by ending its own compiler with exit 0 before Lean writes the module
   (`n21_exits_0_early`); a fault is retried and never becomes a pass, so it gains nothing from it.
   A module QED cannot open or copy for a reason of the host (too many open files, an I/O error, a
-  full disk) is a fault too. A challenge build whose module cannot be sealed faults, whatever the
-  cause.
+  full disk, a permission the worker lacks) is a fault too. A challenge build whose module cannot be
+  sealed faults, whatever the cause.
+
+  These rules judge what the worker finds in the run's directory. Under Kubernetes the collector
+  decides some cases first. It copies a file with more than one name as one plain file, which the
+  worker then seals. It refuses an output over the plan's limit for one file
+  (`QED_VERIFY_MAX_OUTPUT_BYTES`, 4 GiB in production), and that faults the step before the worker
+  sees it, so a module is rejected for its size only between 2 and 4 GiB. A FIFO, socket or device
+  stays a rejection through `Outcome::special_files`. None of these cases is a pass.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
