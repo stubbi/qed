@@ -644,7 +644,7 @@ impl KubeExecutor {
         let (outcome, ()) = tokio::join!(run, drain);
         measurement.collected(started, outcome.as_ref().ok(), assignment_evidence);
         let o = outcome?;
-        if o.exit_code == Some(0) && !o.timed_out {
+        if o.ok() {
             return Ok(Ok(()));
         }
         let bytes = tail.make_contiguous();
@@ -912,7 +912,9 @@ impl KubeExecutor {
     }
 
     /// Copy back into the run's directory what the step left under `paths`, after moving its
-    /// standard output to `place`.
+    /// standard output to `place`. Returns the archive's size and the paths of the FIFOs, sockets
+    /// and devices the step left, which are listed and never made. Anything else means that
+    /// nothing the step wrote may be read: the step is a fault.
     #[allow(clippy::too_many_arguments)]
     async fn stage_out(
         &self,
@@ -924,7 +926,7 @@ impl KubeExecutor {
         max_file_bytes: u64,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<StageArchiveSize, String>> {
+    ) -> anyhow::Result<Result<(StageArchiveSize, Vec<PathBuf>), String>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
             .settings
@@ -996,12 +998,20 @@ impl KubeExecutor {
             let limits = Limits::from(self.limits(max_file_bytes));
             transfer::read_archive(&mut r, dir, Some(paths), &limits)?
         };
+        let special = items
+            .iter()
+            .filter(|(_, item)| **item == Item::Other)
+            .map(|(rel, _)| dir.join(rel))
+            .collect();
         run.volume.lock().await.on_volume.extend(items);
-        Ok(Ok(StageArchiveSize {
-            codec,
-            raw_bytes: index.size,
-            wire_bytes: wire_size,
-        }))
+        Ok(Ok((
+            StageArchiveSize {
+                codec,
+                raw_bytes: index.size,
+                wire_bytes: wire_size,
+            },
+            special,
+        )))
     }
 
     async fn fetch_chunks(
@@ -1191,6 +1201,7 @@ impl KubeExecutor {
                 )
                 .await;
             let phase = measurement.finish();
+            staging_failure(phase.phase, &prepared);
             timing.stage_in_elapsed_ms = Some(phase.elapsed_ms);
             timing.staging.push(phase);
             match prepared? {
@@ -1230,6 +1241,7 @@ impl KubeExecutor {
             )
             .await;
         let phase = measurement.finish();
+        staging_failure(phase.phase, &staged);
         timing.stage_in_elapsed_ms = Some(
             timing
                 .stage_in_elapsed_ms
@@ -1290,16 +1302,22 @@ impl KubeExecutor {
             )
             .await;
         let phase = measurement.finish();
+        staging_failure(phase.phase, &staged);
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
         match staged {
-            Ok(Ok(size)) => {
+            Ok(Ok((size, special_files))) => {
                 timing.stage_out_archive = Some(size);
-                Ok(outcome)
+                Ok(Outcome {
+                    special_files,
+                    ..outcome
+                })
             }
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
             Err(e) if crate::room::no_room(&e).is_some() => Err(e),
+            // After exit 0 a lost output is a fault, never a missing file: the pipeline reads no
+            // output of a step with a sandbox error (`Outcome::ok`).
             Ok(Err(why)) => Ok(Outcome {
                 sandbox_error: Some(format!("the step's outputs could not be collected: {why}")),
                 ..outcome
@@ -1494,6 +1512,21 @@ fn fault(why: String) -> Outcome {
         sandbox_error: Some(why),
         ..Default::default()
     }
+}
+
+/// Count a copy to or from a run's volume that did not complete, by what failed: the worker's own
+/// request to the staging bucket, the `collect` Job, or anything else (an archive that does not
+/// check out, the worker's disk, the API server). A refusal for room is none of these: its run
+/// waits without a verdict.
+fn staging_failure<T>(phase: StagingPhase, result: &anyhow::Result<Result<T, String>>) {
+    let cause = match result {
+        Ok(Ok(_)) => return,
+        Ok(Err(_)) => "collector",
+        Err(e) if crate::room::no_room(e).is_some() => return,
+        Err(e) if e.chain().any(|c| c.is::<object_store::Error>()) => "storage",
+        Err(_) => "other",
+    };
+    crate::metrics::staging_failed(phase, cause);
 }
 
 impl KubeExecutor {

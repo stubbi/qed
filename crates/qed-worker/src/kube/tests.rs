@@ -24,8 +24,41 @@ use tokio::sync::mpsc::Sender;
 
 use super::*;
 
+/// Objects in memory, the pre-signed URLs handed out, and the keys whose requests fail: each entry
+/// is a method and a key suffix, answered as the object store answered on 13 Dec 2026.
 #[derive(Default)]
-struct MemoryStaging(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<Vec<String>>);
+struct MemoryStaging(
+    Mutex<BTreeMap<String, Vec<u8>>>,
+    Mutex<Vec<String>>,
+    Mutex<Vec<(Method, &'static str)>>,
+);
+
+impl MemoryStaging {
+    fn fail(&self, method: Method, key_suffix: &'static str) {
+        self.2.lock().unwrap().push((method, key_suffix));
+    }
+
+    fn unavailable(&self, method: Method, key: &str) -> anyhow::Result<()> {
+        if self
+            .2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, suffix)| *m == method && key.ends_with(suffix))
+        {
+            return Err(object_store::Error::Generic {
+                store: "S3",
+                source: format!(
+                    "Error performing {method} {key}, after 10 retries - Server returned non-2xx \
+                     status code: 503 Service Unavailable"
+                )
+                .into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl Staging for MemoryStaging {
@@ -33,6 +66,7 @@ impl Staging for MemoryStaging {
         self.put_bytes(key, std::fs::read(file)?).await
     }
     async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.unavailable(Method::PUT, key)?;
         self.0.lock().unwrap().insert(key.into(), bytes);
         Ok(())
     }
@@ -42,6 +76,7 @@ impl Staging for MemoryStaging {
         Ok(b.len() as u64)
     }
     async fn get_bytes(&self, key: &str, max: u64) -> anyhow::Result<Vec<u8>> {
+        self.unavailable(Method::GET, key)?;
         let b = self
             .0
             .lock()
@@ -91,6 +126,9 @@ struct FakeCluster {
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
     deleted: Mutex<Vec<String>>,
+    /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
+    /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
+    simulate: Option<fn(&Path) -> i32>,
 }
 
 impl FakeCluster {
@@ -239,6 +277,8 @@ impl Cluster for FakeCluster {
         let (code, text) =
             if j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] == "collect" {
                 self.run_collect(&vol, &pod["containers"][0]).await
+            } else if let Some(step) = self.simulate {
+                (step(&vol), String::new())
             } else {
                 self.run_step(&vol, pod)
             };
@@ -310,6 +350,7 @@ fn setup_with(
         read_only,
         runsc,
         deleted: Mutex::new(vec![]),
+        simulate: None,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -323,6 +364,42 @@ fn setup_with(
         staging,
         dir,
     })
+}
+
+/// A cluster whose steps run no process ([`FakeCluster::simulate`]), so it needs no sandbox, and a
+/// run directory with empty `in` and `out`.
+fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-da472352-af50-4719-a0fb-50cd092f0b58");
+    for sub in ["in", "out"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(dir.join("in/QedSubmission.lean"), b"theorem x : True := trivial\n").unwrap();
+    let staging = Arc::new(MemoryStaging::default());
+    let cluster = Arc::new(FakeCluster {
+        volumes: root.path().join("volumes"),
+        staging: staging.clone(),
+        jobs: Mutex::new(vec![]),
+        read_only: vec![],
+        runsc: None,
+        deleted: Mutex::new(vec![]),
+        simulate: Some(step),
+    });
+    let mut settings = spec::test_settings(&work);
+    settings.max_output_bytes = 1 << 20;
+    settings.chunk_bytes = 1 << 16;
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
+    Setup {
+        _root: root,
+        exec,
+        cluster,
+        staging,
+        dir,
+    }
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -2572,6 +2649,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         read_only: vec![],
         runsc: None,
         deleted: Mutex::new(vec![]),
+        simulate: None,
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
@@ -3136,4 +3214,83 @@ async fn the_room_is_the_quota_less_what_ended_runs_left() {
     let (_root, _, _, exec, _) = room_executor(RoomCluster::default());
     let unlimited = exec.room(|| async { Ok(HashSet::new()) }).await.unwrap();
     assert_eq!(unlimited, None, "no quota, no limit");
+}
+
+/// A build as a simulated step: it writes its module and exits 0.
+fn writes_its_module(vol: &Path) -> i32 {
+    std::fs::create_dir_all(vol.join("out")).unwrap();
+    std::fs::write(vol.join("out/out.olean"), b"compiled").unwrap();
+    0
+}
+
+/// Run da472352 on 13 Dec 2026: steps exited 0 while the object store answered 503. Wherever the
+/// copy back stops (the worker's plan, the collector's upload, the worker's download), the step is
+/// a fault, nothing it wrote reaches the run's directory, and the failure is counted by its cause.
+/// These run no sandbox.
+#[tokio::test]
+async fn outputs_the_object_store_lost_make_the_step_a_fault() {
+    for (method, key, cause) in [
+        (Method::PUT, "-out.plan", "storage"),
+        (Method::PUT, "-out/index", "collector"),
+        (Method::GET, "-out/000000", "storage"),
+    ] {
+        let setup = setup_simulated(writes_its_module);
+        setup.staging.fail(method.clone(), key);
+        let before = crate::metrics::staging_failures("out", cause);
+        let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+        assert_eq!(out.exit_code, Some(0), "{key}");
+        let why = out.sandbox_error.as_deref().unwrap_or_default();
+        assert!(
+            why.starts_with("the step's outputs could not be collected: ") && why.contains("503"),
+            "{method} {key}: {out:?}"
+        );
+        assert!(!out.ok(), "{key}");
+        assert!(out.special_files.is_empty(), "{key}");
+        assert!(!setup.dir.join("out/out.olean").exists(), "{key}");
+        assert!(
+            crate::metrics::staging_failures("out", cause) > before,
+            "{key}"
+        );
+        let attempt = &out.kubernetes_timing.unwrap().attempts[0];
+        let last = attempt.staging.last().unwrap();
+        assert_eq!(last.phase, StagingPhase::Out);
+        assert!(attempt.stage_out_archive.is_none(), "{key}");
+        // As in run da472352: with the plan not stored, no collect Job ran.
+        assert_eq!(last.collector.is_none(), key == "-out.plan", "{key}");
+    }
+}
+
+/// The copy back works: the module reaches the run's directory and nothing is counted.
+#[tokio::test]
+async fn outputs_collected_reach_the_run_directory() {
+    let setup = setup_simulated(writes_its_module);
+    let before = crate::metrics::staging_failures("out", "other");
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(
+        std::fs::read(setup.dir.join("out/out.olean")).unwrap(),
+        b"compiled"
+    );
+    assert!(out.special_files.is_empty());
+    assert_eq!(crate::metrics::staging_failures("out", "other"), before);
+}
+
+fn leaves_a_fifo_for_its_module(vol: &Path) -> i32 {
+    std::fs::create_dir_all(vol.join("out")).unwrap();
+    let fifo = std::ffi::CString::new(vol.join("out/out.olean").to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    0
+}
+
+/// A FIFO the step leaves is listed and never made in the run's directory. The outcome names it, so
+/// that the pipeline rejects it as the file's doing and does not take it for a lost module.
+#[tokio::test]
+async fn a_fifo_the_step_leaves_is_named_and_never_made() {
+    let setup = setup_simulated(leaves_a_fifo_for_its_module);
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    let module = setup.dir.join("out/out.olean");
+    assert_eq!(out.special_files, [module.clone()]);
+    assert!(module.symlink_metadata().is_err());
 }

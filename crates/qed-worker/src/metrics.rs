@@ -10,7 +10,7 @@ use qed_core::{
     db::{jobs, log},
     run::StepRecord,
 };
-use qed_verify::telemetry::KubernetesStepTiming;
+use qed_verify::telemetry::{KubernetesStepTiming, StagingPhase};
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SNAPSHOT: Mutex<()> = Mutex::new(());
@@ -292,6 +292,58 @@ static ROOM_READ_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+/// The phases and causes of [`STAGING_FAILURES`], each exposed at zero from start-up so that an
+/// alert sees the first failure.
+const STAGING_PHASES: [StagingPhase; 4] = [
+    StagingPhase::Prestage,
+    StagingPhase::ReaderPrestage,
+    StagingPhase::In,
+    StagingPhase::Out,
+];
+const STAGING_CAUSES: [&str; 3] = ["storage", "collector", "other"];
+
+static STAGING_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_verify_staging_failures_total",
+                "Copies of a Kubernetes step's files to or from its volume that did not complete, \
+                 by phase and cause: storage (the worker's request to the staging bucket failed), \
+                 collector (the collect Job did not succeed) or other",
+            ),
+            &["phase", "cause"],
+        )
+        .expect("valid metric"),
+    );
+    for phase in STAGING_PHASES {
+        for cause in STAGING_CAUSES {
+            counter.with_label_values(&[staging_phase(phase), cause]);
+        }
+    }
+    counter
+});
+
+fn staging_phase(phase: StagingPhase) -> &'static str {
+    match phase {
+        StagingPhase::Prestage => "prestage",
+        StagingPhase::ReaderPrestage => "reader_prestage",
+        StagingPhase::In => "in",
+        StagingPhase::Out => "out",
+    }
+}
+
+/// A copy to or from a run's volume that did not complete. Its step is a fault.
+pub fn staging_failed(phase: StagingPhase, cause: &'static str) {
+    STAGING_FAILURES
+        .with_label_values(&[staging_phase(phase), cause])
+        .inc();
+}
+
+#[cfg(test)]
+pub(crate) fn staging_failures(phase: &str, cause: &str) -> u64 {
+    STAGING_FAILURES.with_label_values(&[phase, cause]).get()
+}
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -319,6 +371,7 @@ pub fn init() {
     LazyLock::force(&LEFT_BEHIND);
     LazyLock::force(&ROOM_READ_AT);
     LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
+    LazyLock::force(&STAGING_FAILURES);
 }
 
 /// The outcome of one challenge module's lookup: `reused`, `built`, `refused`, `error` or
@@ -537,6 +590,24 @@ mod tests {
         let text = super::render();
         assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"storage_fault\"} 1"));
         assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"exhausted\"} 0"));
+    }
+
+    #[test]
+    fn staging_failures_are_exposed_from_startup() {
+        super::init();
+        let text = super::render();
+        for phase in ["prestage", "reader_prestage", "in", "out"] {
+            for cause in ["storage", "collector", "other"] {
+                assert!(
+                    text.lines().any(|l| {
+                        l.starts_with("qed_verify_staging_failures_total{")
+                            && l.contains(&format!("phase=\"{phase}\""))
+                            && l.contains(&format!("cause=\"{cause}\""))
+                    }),
+                    "{phase} {cause}"
+                );
+            }
+        }
     }
 
     #[test]
