@@ -1078,17 +1078,20 @@ pub enum SealError {
 }
 
 /// What it means that `src` could not be opened for sealing. The step that wrote it can cause a
-/// link (`ELOOP`), a file where a directory belongs (`ENOTDIR`), a directory (`EISDIR`), a socket
-/// (`ENXIO`) and permissions it set (`EACCES`, `EPERM`): those are what it left. Nothing there is
-/// [`SealError::Missing`]. Every other error is the host's (`EMFILE`, `ENFILE`, `EIO`, `ENOMEM`,
-/// `ENOSPC` and the rest), so QED could not make the copy.
+/// link (`ELOOP`), a file where a directory belongs (`ENOTDIR`), a directory (`EISDIR`) and a socket
+/// (`ENXIO`): those are what it left. Nothing there is [`SealError::Missing`]. Every other error is
+/// the host's, so QED could not make the copy: `EMFILE`, `ENFILE`, `EIO`, `ENOMEM`, `ENOSPC`, and
+/// also `EACCES` and `EPERM`. No permission a step sets stops the worker: beside bubblewrap the
+/// worker runs as root, and in Kubernetes it makes every output itself, 0644 or 0755. Only a local
+/// run without a sandbox, as a user who is not root, lets a step make its module unreadable; that
+/// faults, and a fault is no verdict.
 fn open_error(src: &Path, e: std::io::Error) -> SealError {
     let path = src.display();
     match e.raw_os_error() {
         Some(libc::ENOENT) => SealError::Missing(path.to_string()),
-        Some(
-            libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO | libc::EACCES | libc::EPERM,
-        ) => SealError::Unusable(format!("{path} is a link or cannot be opened ({e})")),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO) => {
+            SealError::Unusable(format!("{path} is a link or cannot be opened ({e})"))
+        }
         _ => SealError::Copy(format!("{path}: {e}")),
     }
 }
