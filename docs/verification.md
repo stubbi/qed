@@ -729,7 +729,10 @@ members run in one work directory, `qed-run-<group>`, one volume, each in `m<k>`
 renewed together. Each member's run is recorded in a transaction of its own by the same code as a
 run alone (`verify::record_run`), and a member whose lease was lost records nothing. A member that
 faults is queued again; its next attempt is not its first, so it runs alone. A job that runs
-alone beside the group renews its own lease, so it never waits for the group unrenewed. A member that a batch sharing a sandbox
+alone beside the group renews its own lease, so it never waits for the group unrenewed. While the
+library replay of an environment is pending (ADR 0048), a job there leads no group, and
+`verify::prepare` holds every member a group claimed, as it holds a run alone. Each member names
+the replay set of its library image, as a run alone does. A member that a batch sharing a sandbox
 gave no outcome of its own has its group run abandoned and runs again alone at once
 (`verify::run_alone`: a new run and work directory), and `qed_pair_group_reruns_alone_total`
 counts it.

@@ -25,20 +25,35 @@ use crate::verify::{self, DbObserver, Prepared, WorkDir};
 mod settings;
 pub use settings::Settings;
 
-/// The group key of `job`, when it may lead a group. Any doubt runs it alone.
+/// The group key of `job`, when it may lead a group. Any doubt runs it alone. A job of an
+/// environment whose library replay is pending (ADR 0048) leads none: it runs alone, which holds
+/// it until the replay ends, and no follower is claimed only to be held.
 pub async fn lead(app: &App, job: &jobs::Job) -> Option<GroupKey> {
     let s = &app.config.pair_groups;
     if s.size <= 1 || job.kind != "verify" || job.attempts != 1 {
         return None;
     }
     match jobs::group_key(&app.pool, &app.config.worker_id, job).await {
-        Ok(Some(key)) if s.groups(&key.environment) => Some(key),
+        Ok(Some(key)) if s.groups(&key.environment) && !replay_holds(app, &key.environment) => {
+            Some(key)
+        }
         Ok(_) => None,
         Err(error) => {
             tracing::warn!(job = %job.id, %error, "could not tell whether the job may lead a group; it runs alone");
             None
         }
     }
+}
+
+/// Whether verify jobs of `environment` wait for its library replay (ADR 0048).
+fn replay_holds(app: &App, environment: &str) -> bool {
+    let Some(rt) = &app.library_replay else {
+        return false;
+    };
+    app.environments
+        .by_id
+        .get(environment)
+        .is_some_and(|(env, _, _)| rt.holds(env))
 }
 
 /// A member ready to run in the group, or one that must run alone.
@@ -173,6 +188,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs
         );
     }
     // Each member names the replay set of its library image, as a run alone does (ADR 0048).
+    // `verify::prepare` held every member whose environment's replay is pending.
     let mut replay_sets = Vec::with_capacity(members.len());
     for m in members {
         replay_sets.push(crate::library_replay::named_set(app, m.prepared.env).await);

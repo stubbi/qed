@@ -347,7 +347,9 @@ nodes full and queues short, which is what the lower bound needs.
    room of ADR 0029, and its volume as a running run's), the group's volume (one work directory,
    `qed-run-<group>`, with a directory per member), the size, environments, window and settling
    settings, recording each member in its own transaction, running a member a shared batch
-   failed again alone at once, and retrying a faulted member alone.
+   failed again alone at once, and retrying a faulted member alone. A pending library replay
+   (ADR 0048) holds the members of a group as it holds a run alone, and each member names the
+   replay set as a run alone does.
    A worker with the Kubernetes executor refuses a size above 1 until step 3, since without the
    batch Job every member's command would run as a Job of its own. Saves nothing until step 3.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out

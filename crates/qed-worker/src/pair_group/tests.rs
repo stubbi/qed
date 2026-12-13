@@ -421,6 +421,48 @@ async fn a_member_a_shared_batch_failed_runs_again_alone_at_once() {
     assert_eq!(results, ["pass", "pass", "fail"]);
 }
 
+/// While the library replay of the environment is pending (ADR 0048), no grouped run bypasses
+/// the hold: the job leads no group, and a group claimed anyway holds every member, with no run
+/// and no step, and without using an attempt.
+#[tokio::test]
+async fn a_pending_library_replay_holds_every_member_of_a_group() {
+    let Some(mut s) = setup(3).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "also proves it").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let (env, _, _) = s.app.environments.by_id.get_mut("room-test").unwrap();
+    env.images.insert(
+        "environment".into(),
+        format!("ghcr.io/example/library@sha256:{}", "a".repeat(64)),
+    );
+    s.app.library_replay = Some(crate::library_replay::Runtime::pending_for(env));
+    let lead = claim(&s).await;
+    assert_eq!(super::lead(&s.app, &lead).await, None);
+    let key = jobs::group_key(&s.pool, "w", &lead).await.unwrap().unwrap();
+    super::run(&s.app, &lead, key).await.unwrap();
+    for job in jobs {
+        let (state, attempts, _, run) = ended(&s.pool, job).await;
+        assert_eq!(
+            (state.as_str(), attempts, run),
+            ("queued", 0, None),
+            "{job}"
+        );
+        let held: i64 =
+            sqlx::query_scalar("select count(*) from library_replay_holds where job_id = $1")
+                .bind(job)
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(held, 1, "{job}");
+    }
+    assert!(s.steps.dirs.lock().unwrap().is_empty(), "no step ran");
+}
+
 /// With nothing else ready, or with groups off, an item runs as a run of its own.
 #[tokio::test]
 async fn a_lone_item_and_groups_that_are_off_run_alone() {
