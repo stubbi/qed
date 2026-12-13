@@ -570,6 +570,18 @@ fn rechecked(reason: &str) -> bool {
     RECHECKED.contains(&reason)
 }
 
+/// Items of source `$1` that their clients asked for again since a refusal in `$2` (the reasons
+/// of [`RECHECKED`]) wait for the source's check again, unless they were asked for from another
+/// source meanwhile. Every `publish` job runs it.
+pub(crate) const ASKED_AGAIN_SQL: &str =
+    "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
+         updated_at = now()
+     where bp.source_id = $1 and bp.state = 'source_refused' and bp.reason = any($2)
+       and bp.requested_at > bp.updated_at
+       and not exists (select 1 from batch_publications o
+                       where o.batch_id = bp.batch_id and o.ordinal = bp.ordinal
+                         and o.state <> 'source_refused')";
+
 /// Start job `job`'s attempt to check its source, when the source is queued. Every `publish` job
 /// calls it, whatever the source's state. One job checks a source at a time: another job takes
 /// over only once the one that holds the check no longer runs. An item asked for again since a
@@ -578,21 +590,11 @@ fn rechecked(reason: &str) -> bool {
 pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<Begin> {
     let mut tx = pool.begin().await?;
     lock_source(&mut tx, id).await?;
-    // An item its client asked for again since a refusal in [`RECHECKED`] waits for this check,
-    // unless it was asked for from another source meanwhile.
-    sqlx::query(
-        "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
-             updated_at = now()
-         where bp.source_id = $1 and bp.state = 'source_refused' and bp.reason = any($2)
-           and bp.requested_at > bp.updated_at
-           and not exists (select 1 from batch_publications o
-                           where o.batch_id = bp.batch_id and o.ordinal = bp.ordinal
-                             and o.state <> 'source_refused')",
-    )
-    .bind(id)
-    .bind(&RECHECKED[..])
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(ASKED_AGAIN_SQL)
+        .bind(id)
+        .bind(&RECHECKED[..])
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "update publication_sources s set state = 'queued', reason = null, detail = null,
              checked_at = null
@@ -748,18 +750,21 @@ pub async fn refuse(
     .bind(detail)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "update batch_publications set state = 'source_refused', reason = $2, detail = $3, updated_at = now()
-         where source_id = $1 and state = 'checking_source'",
-    )
-    .bind(id)
-    .bind(reason)
-    .bind(detail)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(REFUSED_ITEMS_SQL)
+        .bind(id)
+        .bind(reason)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(true)
 }
+
+/// A refusal of source `$1`, with reason `$2` and detail `$3`, reaches the items that wait for it.
+pub(crate) const REFUSED_ITEMS_SQL: &str =
+    "update batch_publications set state = 'source_refused', reason = $2, detail = $3,
+         updated_at = now()
+     where source_id = $1 and state = 'checking_source'";
 
 #[derive(sqlx::FromRow)]
 struct Pending {
