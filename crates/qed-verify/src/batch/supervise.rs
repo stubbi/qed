@@ -114,6 +114,7 @@ fn short_of_space(planned: &PlannedCommand, free: &dyn Fn(&Path) -> Option<u64>)
 fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs of the right size.
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {

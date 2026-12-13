@@ -719,8 +719,9 @@ far are native Linux namespaces, not runsc.
 members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a
 member's exit code comes from the supervisor's report, read only when the pod's own exit code
 from the API server is 0; a compromise of the pod's gVisor sandbox reaches every member of that
-batch, all of one account. A member can make the other members of its batch fault, never change
-their verdicts; a faulted member runs alone next.
+batch, all of one account. A member can cost the other members of its batch their batch attempt,
+never change their verdicts: a step the batch gave no outcome of its own runs again alone, at its
+full limits, inside that member's own run.
 
 ## Exports
 
