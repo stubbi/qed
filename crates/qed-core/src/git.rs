@@ -281,8 +281,7 @@ const MAX_DEPTH: usize = 64;
 
 /// Walk the trees from `root`, keeping the paths `keep` names. Every tree the walk reaches must be
 /// in `trees`, which [`read_trees`] filled with objects that hash to their ids, so the walk lists
-/// exactly what the root tree's id names. A tree's bytes are dropped once the last directory that
-/// holds it was read. Anything past `limits` is [`ObjectError::TooLarge`].
+/// exactly what the root tree's id names. A tree's bytes are dropped once its last path was read. Anything past `limits` is [`ObjectError::TooLarge`].
 pub fn walk(
     root: &str,
     trees: Trees,
@@ -292,17 +291,7 @@ pub fn walk(
     let mut trees = trees.0;
     let root_id =
         parse_id(root).ok_or_else(|| ObjectError::Tree("the root id is invalid".into()))?;
-    // How many directories name each tree, so that its bytes go once the last of them is read.
-    let mut named: HashMap<[u8; 20], usize> = HashMap::new();
-    named.insert(root_id, 1);
-    for content in trees.values() {
-        for entry in parse_tree(content) {
-            let entry = entry?;
-            if entry.mode == 0o40000 {
-                *named.entry(entry.id).or_default() += 1;
-            }
-        }
-    }
+    let mut named = visits(root_id, &trees, limits)?;
     let too_large = |why: String| Err(ObjectError::TooLarge(why));
     let mut snapshot = Snapshot::default();
     let mut entries = 0usize;
@@ -408,6 +397,40 @@ enum Kind {
     File,
     Link,
     Submodule,
+}
+
+/// How many times [`walk`] reads each tree: once for every path to it, so that a tree two
+/// directories hold, and every tree inside it, is read under each. Counted by the same walk without
+/// paths, within the same bounds on entries and depth; a tree it cannot find is left for the walk
+/// to report.
+fn visits(
+    root: [u8; 20],
+    trees: &HashMap<[u8; 20], Vec<u8>>,
+    limits: &Limits,
+) -> Result<HashMap<[u8; 20], usize>, ObjectError> {
+    let mut visits: HashMap<[u8; 20], usize> = HashMap::new();
+    let mut entries = 0usize;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((id, depth)) = stack.pop() {
+        *visits.entry(id).or_default() += 1;
+        let Some(content) = trees.get(&id) else {
+            continue;
+        };
+        for entry in parse_tree(content) {
+            let entry = entry?;
+            entries += 1;
+            if entries > limits.entries {
+                return Err(ObjectError::TooLarge(format!(
+                    "it has more than {} entries",
+                    limits.entries
+                )));
+            }
+            if entry.mode == 0o40000 && depth < MAX_DEPTH {
+                stack.push((entry.id, depth + 1));
+            }
+        }
+    }
+    Ok(visits)
 }
 
 #[cfg(test)]
