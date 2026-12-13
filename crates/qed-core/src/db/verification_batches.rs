@@ -249,9 +249,19 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into candidates(id,source_id,external_id,kind,owner_id,payload,state,visibility,cost_class) values ($1,'verification-requests',$2,$3,$4,$5,'queued','private',$6)")
             .bind(candidate).bind(candidate.to_string()).bind(kind).bind(client.owner_id)
             .bind(json!({"environment":item.environment,"spec":spec,"expected_polarity":expected})).bind(class).execute(&mut *tx).await?;
-        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority) values ('verify',$1,$2,$3,120) returning id")
+        // A statement pair may join a pair group of this account in its environment (ADR 0046).
+        let group = matches!(
+            &item.input,
+            Input::Pair {
+                comparison: Comparison::Statement { .. },
+                ..
+            }
+        );
+        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority,group_owner,group_environment) values ('verify',$1,$2,$3,120,$4,$5) returning id")
             .bind(json!({"candidate":candidate,"via":"verification-batch"}))
-            .bind(format!("verify:{candidate}:batch")).bind(class).fetch_one(&mut *tx).await?;
+            .bind(format!("verify:{candidate}:batch")).bind(class)
+            .bind(group.then_some(client.owner_id)).bind(group.then_some(&item.environment))
+            .fetch_one(&mut *tx).await?;
         let origin = item
             .origin
             .as_ref()
@@ -696,6 +706,64 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    /// A statement pair's job carries its account and environment, the key a pair group claims
+    /// by (ADR 0046); a same-name pair's job carries none.
+    #[tokio::test]
+    async fn only_a_statement_pair_gets_a_group_key() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','groups','Groups') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "d".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let statement = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut named = batch();
+        named.request_id = "5e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let mut value = serde_json::to_value(&named).unwrap();
+        value["items"][0]["input"]["comparison"] =
+            json!({"kind": "same_name", "module": "Stmt", "theorems": ["main"]});
+        let named: Batch = serde_json::from_value(value).unwrap();
+        let named = submit(&pool, &token, &named).await.unwrap().0;
+        let key = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+                    "select j.group_owner, j.group_environment from jobs j
+                     join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(key(statement).await, (Some(owner), Some("test".into())));
+        assert_eq!(key(named).await, (None, None));
     }
 
     #[tokio::test]

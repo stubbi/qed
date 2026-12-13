@@ -23,7 +23,8 @@ async fn account(pool: &PgPool, handle: &str) -> Uuid {
     owner
 }
 
-/// One batch item of `owner`: a private candidate in `environment` with its verify job.
+/// One batch item of `owner`: a private candidate in `environment` with its verify job. The job
+/// gets the group key whatever its style, so that only the claim's own checks keep an item out.
 async fn item(pool: &PgPool, owner: Uuid, environment: &str, style: &str) -> Uuid {
     sqlx::query(
         "insert into sources (id, name, kind) values ('verification-requests', 'r', 'submissions')
@@ -51,10 +52,13 @@ async fn item(pool: &PgPool, owner: Uuid, environment: &str, style: &str) -> Uui
     .await
     .unwrap();
     let job: Uuid = sqlx::query_scalar(
-        "insert into jobs (kind, payload, cost_class, priority) values ('verify', $1, 'M', 120)
+        "insert into jobs (kind, payload, cost_class, priority, group_owner, group_environment)
+         values ('verify', $1, 'M', 120, $2, $3)
          returning id",
     )
     .bind(json!({"candidate": candidate, "via": "verification-batch"}))
+    .bind(owner)
+    .bind(environment)
     .fetch_one(pool)
     .await
     .unwrap();
@@ -111,13 +115,8 @@ async fn a_group_takes_only_one_accounts_first_attempts_in_one_environment() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("update jobs set priority = 0 where id <> $1")
-        .bind(lead)
-        .execute(&pool)
-        .await
-        .unwrap();
-    // The lead is claimed as any job is.
-    sqlx::query("update jobs set priority = -1 where id = $1")
+    // The lead is claimed as any job is: the oldest first.
+    sqlx::query("update jobs set run_after = now() - interval '1 minute' where id = $1")
         .bind(lead)
         .execute(&pool)
         .await
@@ -133,7 +132,8 @@ async fn a_group_takes_only_one_accounts_first_attempts_in_one_environment() {
         GroupKey {
             owner: a,
             environment: "e1".into(),
-            cost_class: "M".into()
+            cost_class: "M".into(),
+            priority: 120,
         }
     );
     let group = Uuid::new_v4();
@@ -312,4 +312,274 @@ async fn a_faulted_member_is_claimed_alone_next_time() {
     assert_eq!(again.id, member);
     assert_eq!(group_of(&pool, member).await, None);
     assert!(group_key(&pool, "w2", &again).await.unwrap().is_none());
+}
+
+/// The candidate behind `job`.
+async fn candidate_of(pool: &PgPool, job: Uuid) -> Uuid {
+    sqlx::query_scalar("select candidate_id from verification_batch_items where job_id = $1")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn edit(pool: &PgPool, sql: &str, id: Uuid) {
+    sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+}
+
+/// Claims `lead`, the oldest job, as any claim does, and the group it may lead.
+async fn lead_and_followers(pool: &PgPool, lead: Uuid) -> (GroupKey, Vec<Uuid>) {
+    edit(
+        pool,
+        "update jobs set run_after = now() - interval '1 minute' where id = $1",
+        lead,
+    )
+    .await;
+    let claimed = claim_within(pool, "w", &verify(), &m(), 60, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, lead);
+    let key = group_key(pool, "w", &claimed).await.unwrap().unwrap();
+    let followers = claim_group(pool, "w", lead, &key, Uuid::new_v4(), 20, 60)
+        .await
+        .unwrap();
+    (key, followers.into_iter().map(|j| j.id).collect())
+}
+
+/// Each of the claim's conditions keeps an item out of a group on its own, even with a group key
+/// on its job: a public candidate, an item that is not a pair, a job a sweep made, a registry
+/// recapture, another cost class, another priority, and a job that must run alone.
+#[tokio::test]
+async fn each_condition_of_the_claim_keeps_an_item_out() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let lead = item(&pool, a, "e1", "statement").await;
+    let good = item(&pool, a, "e1", "statement").await;
+    let mut out = Vec::new();
+    for sql in [
+        "update candidates set visibility = 'public' where id = $1",
+        "update candidates set payload = jsonb_set(payload, '{spec,kind}', '\"source\"') where id = $1",
+    ] {
+        let job = item(&pool, a, "e1", "statement").await;
+        edit(&pool, sql, candidate_of(&pool, job).await).await;
+        out.push(job);
+    }
+    for sql in [
+        "update jobs set payload = payload || '{\"environment\": \"e1\"}' where id = $1",
+        "update jobs set payload = payload || '{\"registry_capture_retry\": {}}' where id = $1",
+        "update jobs set cost_class = 'S' where id = $1",
+        "update jobs set priority = 130 where id = $1",
+        "update jobs set alone_only = true where id = $1",
+        "update jobs set group_owner = null where id = $1",
+    ] {
+        let job = item(&pool, a, "e1", "statement").await;
+        edit(&pool, sql, job).await;
+        out.push(job);
+    }
+    let (_, followers) = lead_and_followers(&pool, lead).await;
+    assert_eq!(followers, [good]);
+    for job in out {
+        assert_eq!(group_of(&pool, job).await, None, "{job}");
+    }
+}
+
+/// A public candidate is never grouped: it leads no group and joins none (ADR 0046, decided by
+/// the owner).
+#[tokio::test]
+async fn a_public_candidate_is_never_grouped() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let public = item(&pool, a, "e1", "statement").await;
+    let private = item(&pool, a, "e1", "statement").await;
+    edit(
+        &pool,
+        "update candidates set visibility = 'public' where id = $1",
+        candidate_of(&pool, public).await,
+    )
+    .await;
+    edit(
+        &pool,
+        "update jobs set run_after = now() - interval '2 minutes' where id = $1",
+        public,
+    )
+    .await;
+    let claimed = claim_within(&pool, "w", &verify(), &m(), 60, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, public);
+    assert!(group_key(&pool, "w", &claimed).await.unwrap().is_none());
+    let (_, followers) = lead_and_followers(&pool, private).await;
+    assert!(followers.is_empty());
+    assert_eq!(group_of(&pool, public).await, None);
+}
+
+/// A member that leaves its group goes back to the queue without using its attempt, its run is
+/// abandoned and its candidate queued again, it leaves the group, and it never joins a group
+/// again. A lead left without followers leaves its group and counts as a run of its own.
+#[tokio::test]
+async fn a_member_that_leaves_its_group_runs_alone_and_counts_as_its_own_run() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let lead = item(&pool, a, "e1", "statement").await;
+    let member = item(&pool, a, "e1", "statement").await;
+    let (_, followers) = lead_and_followers(&pool, lead).await;
+    assert_eq!(followers, [member]);
+    let candidate = candidate_of(&pool, member).await;
+    edit(
+        &pool,
+        "update candidates set state = 'running' where id = $1",
+        candidate,
+    )
+    .await;
+    sqlx::query("insert into environments (id, toolchain) values ('e1', 't')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let run = Uuid::new_v4();
+    crate::db::runs::create_run(
+        &pool,
+        run,
+        Some(candidate),
+        Some(member),
+        "pair",
+        "qed",
+        "e1",
+    )
+    .await
+    .unwrap();
+    assert!(!requeue_alone(&pool, member, "other").await.unwrap());
+    assert!(requeue_alone(&pool, member, "w").await.unwrap());
+    let (state, attempts, alone): (String, i32, bool) =
+        sqlx::query_as("select state, attempts, alone_only from jobs where id = $1")
+            .bind(member)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), attempts, alone), ("queued", 0, true));
+    assert_eq!(group_of(&pool, member).await, None);
+    let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(run_state, "abandoned");
+    let candidate_state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(candidate_state, "queued");
+
+    // The lead, alone now, leaves its group: it and the member's next run are two runs.
+    assert!(leave_group(&pool, lead, "w").await.unwrap());
+    assert_eq!(group_of(&pool, lead).await, None);
+    let again = claim_within(&pool, "w", &verify(), &m(), 60, Some(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((again.id, again.attempts), (member, 1));
+    assert!(group_key(&pool, "w", &again).await.unwrap().is_none());
+    let runs: i64 = sqlx::query_scalar(
+        "select count(distinct coalesce(run_group, id)) from jobs
+         where state = 'running' and kind = 'verify'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, 2);
+}
+
+/// The follower claim runs under the claim lock of every worker. With 60,000 ready items of one
+/// account ahead in the queue, it reads that account's followers in claim order and stops at the
+/// group's size, and it reads almost nothing for an account with one ready item behind them, or
+/// with none.
+#[tokio::test]
+async fn claiming_followers_reads_only_the_groups_size() -> anyhow::Result<()> {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return Ok(());
+    };
+    let (a, b, c) = (
+        account(&pool, "a").await,
+        account(&pool, "b").await,
+        account(&pool, "c").await,
+    );
+    sqlx::query(
+        "insert into sources (id, name, kind) values ('verification-requests', 'r', 'submissions')
+         on conflict (id) do nothing",
+    )
+    .execute(&pool)
+    .await?;
+    // A batch holds at most 100 items: 600 batches of 100, each pair with 2 kB of text.
+    let text = "x".repeat(2000);
+    sqlx::query(
+        "with b as (
+            insert into verification_batches
+                (owner_id, request_id, request_sha256, item_count, body_bytes)
+            select $1, gen_random_uuid(), repeat('0', 64), 100, 1 from generate_series(1, 600)
+            returning id
+         ), bn as (
+            select id, row_number() over () - 1 as n from b
+         ), c as (
+            insert into candidates (source_id, external_id, kind, owner_id, payload, state, visibility)
+            select 'verification-requests', gen_random_uuid()::text, 'pair', $1,
+                   jsonb_build_object('environment', 'e1', 'spec',
+                       jsonb_build_object('kind', 'pair', 'style', 'statement', 'text', $2::text)),
+                   'queued', 'private'
+            from generate_series(1, 60000)
+            returning id
+         ), cn as (
+            select id, row_number() over () - 1 as k from c
+         ), j as (
+            insert into jobs (kind, payload, cost_class, priority, group_owner, group_environment)
+            select 'verify', jsonb_build_object('candidate', id, 'via', 'verification-batch'),
+                   'M', 120, $1, 'e1'
+            from cn
+            returning id, payload
+         )
+         insert into verification_batch_items (batch_id, ordinal, client_key, candidate_id, job_id)
+         select bn.id, cn.k % 100, j.id::text, cn.id, j.id
+         from j
+         join cn on cn.id = (j.payload->>'candidate')::uuid
+         join bn on bn.n = cn.k / 100",
+    )
+    .bind(a)
+    .bind(&text)
+    .execute(&pool)
+    .await?;
+    item(&pool, c, "e1", "statement").await;
+    for table in ["jobs", "candidates", "verification_batch_items"] {
+        sqlx::query(&format!("analyze {table}"))
+            .execute(&pool)
+            .await?;
+    }
+    for (owner, rows, most) in [(a, 49, 1500), (b, 0, 50), (c, 1, 50)] {
+        let mut tx = pool.begin().await?;
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {FOLLOWER_IDS}"
+        ))
+        .bind("M")
+        .bind(owner)
+        .bind("e1")
+        .bind(49_i64)
+        .bind(120_i32)
+        .fetch_one(&mut *tx)
+        .await?;
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        eprintln!("followers of {owner}: {buffers} blocks");
+        assert_eq!(root["Actual Rows"], rows, "{plan}");
+        assert!(!plan.to_string().contains("Seq Scan"), "{plan}");
+        assert!(buffers < most, "{buffers} blocks: {plan}");
+        tx.rollback().await?;
+    }
+    Ok(())
 }

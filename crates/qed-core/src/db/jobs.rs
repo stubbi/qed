@@ -20,7 +20,7 @@ use uuid::Uuid;
 mod elastic;
 pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
 mod group;
-pub use group::{GroupKey, claim_group, group_key};
+pub use group::{GroupKey, claim_group, group_key, leave_group, requeue_alone};
 
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
