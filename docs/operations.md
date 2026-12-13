@@ -237,6 +237,7 @@ an evidence table revokes the worker's writes.
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
+| `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (the worker's own request to the staging bucket failed), `collector` (the `collect` Job did not succeed, its own uploads to the bucket included) or `other` (an archive that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. Every pair of labels is exposed at zero from start-up |
 
 `qed_kubernetes_phase_seconds` observes each measured phase of each attempt once, including
 attempts that were retried. Like `qed_step_seconds`, its verdict label is the initially
@@ -270,6 +271,12 @@ qed_verify_room_read_timestamp_seconds > 900`). Gate the queue-based ones on a f
 the waiting gauges with the queue metrics.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
 which means records that runs could not use or a registry they could not read.
+Alert on copies to or from the run volumes that keep failing, `QedVerificationStagingFailing`:
+two or more in 15 minutes, for 5 minutes
+(`sum(increase_pure(qed_verify_staging_failures_total{job="qed", service="qed-worker"}[15m])) >= 2`).
+Each such copy faults a step and its run is queued again; the alerts on faulted runs fire only
+once many runs have faulted. On 13 Dec 2026 the object store answered 503 for about three minutes and two copies
+failed.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
@@ -343,6 +350,14 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
   that keeps happening, set `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at
   `QED_STEP_MEMORY` runs out, raise `QED_STEP_MEMORY` toward the namespace's LimitRange, and
   `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.
+- **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
+  each faults its step: "the step's outputs could not be collected: …" or "the step's inputs could
+  not be copied to its volume: …". `qed_verify_staging_failures_total` says where. `cause="storage"`
+  is the worker's own request to the staging bucket (`QED_STAGING_BUCKET`, by default the artifacts
+  bucket): check the object store's status and the worker's log for the status code it got.
+  `cause="collector"` is a `collect` Job that failed; the step's reason ends with its log, which
+  shows the status its own requests got. `cause="other"` is an archive that did not check out or the
+  worker's disk. The worker queues each faulted job again with backoff until its attempts run out.
 - **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
   publishes the new key when it first signs; old heads keep their key id and stay verifiable.
 

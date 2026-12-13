@@ -287,11 +287,25 @@ the counted steps only:
 - **fail**: some counted step is `rejected` (a kernel exit code 1, a statement mismatch, an axiom
   outside the permitted set, a file that does not compile);
 - **fault**: anything else (a time limit, a kernel crash, a sandbox error, a kernel exit code that
-  is not 0 or 1, a compiler or `lake build` that ends by a signal or with exit status 128 or more).
+  is not 0 or 1, a compiler or `lake build` that ends by a signal or with exit status 128 or more,
+  a step whose outputs the executor could not bring back, a solution build that exits 0 and leaves
+  no module).
   A container runtime, gVisor's included, reports a process killed by signal N as exit status
   128 + N, so a build that ends that way gave no verdict on the file. A file can also end its own
   build with such a status; that only turns its own failure into a fault. A fault is no verdict.
   Otherwise a build that ends with exit status 1 to 127 is the file's rejection.
+
+  The pipeline reads a step's outputs only when the step ended with exit 0, within its time and
+  memory, and with no sandbox error (`Outcome::ok`). After exit 0, a sandbox error is an executor
+  that could not collect what the step wrote (run da472352 on 13 Dec 2026, when the object store
+  answered 503); it keeps its fault and its reason, and nothing the step wrote is sealed. When a
+  solution build exits 0, what stands where its module belongs decides: a link, a FIFO, a socket, a
+  directory, a file with more than one name or one over 2 GiB is the file's rejection, since its own
+  code runs in the build and can make each of these. No module at all is a fault: "the compiler
+  reported success, but its module was not found; this is no verdict on the proof". The file can
+  cause that too, by ending its own compiler with exit 0 before Lean writes the module
+  (`n21_exits_0_early`); a fault is retried and never becomes a pass, so it gains nothing from it.
+  A challenge build whose module cannot be sealed faults, whatever the cause.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
@@ -536,8 +550,14 @@ uses locally. A `collect` Job's own result is its exit code; its log is only a f
 **Failures.** Every one ends in a recorded state. A Job the cluster refuses for any reason but
 room (the admission policy: its `FailedCreate` event), a container that cannot start, a pod past
 its deadline, a `collect` that fails, and outputs over the limit become a fault of the step with the
-reason, never a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs
-cannot be copied back. When the cluster has no room for a step, the run is not judged at all
+reason, never a pass or a fail. So does a copy back that stops anywhere after a step exited 0: the
+worker's upload of the plan, the `collect` Job's upload of a chunk or the index, or the worker's
+download and check of them. The worker unpacks nothing in that case, and the pipeline reads none of
+the step's outputs. A step that exits non-zero keeps its exit code even when its outputs
+cannot be copied back. A FIFO, socket or device the step left is listed in the archive and never
+made in the worker's directory; the outcome names its path (`Outcome::special_files`), so that a
+reader can tell it from a lost file. Each copy that does not complete is counted in
+`qed_verify_staging_failures_total` ([operations.md](operations.md#metrics)). When the cluster has no room for a step, the run is not judged at all
 ("Waiting for room"). The worker deletes each Job when it has read it, and the run's volume and its
 staged objects when the run ends (`Executor::finish`). Every minute it also deletes the Jobs and
 volumes of runs that are not running, however new (`KubeExecutor::reap`). It lists them before it
@@ -1213,7 +1233,9 @@ they are not a production throughput result.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
   `n09_theorem_keyword_macro`, `n20_exits_as_if_killed` (a wrong proof that ends its own build with
-  exit status 139; it must fault, never pass); the project attacks `n10_dependency_adds_false`,
+  exit status 139; it must fault, never pass), `n21_exits_0_early` (a wrong proof that ends its own
+  build with exit status 0 before Lean writes its module; it must fault, never pass); the project
+  attacks `n10_dependency_adds_false`,
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
   `n14_parts_written_during_build`, `n15_root_written_during_build`,
   `n16_comparison_weaker_statement` (a solution module that states less than its challenge under the
