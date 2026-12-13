@@ -108,11 +108,13 @@ pub enum LogKey {
 pub enum SharedModuleReplay {
     #[default]
     Off,
-    /// The exact deterministic pair in one pinned library environment, not an API flag.
+    /// Exact deterministic pairs in one pinned library environment, not an API flag: one pair,
+    /// or a qualification cohort of at most [`SharedModuleReplay::MAX_CANARY_PAIRS`] that bounds
+    /// the fast path to exactly those pairs for as long as its results are read (ADR 0047).
     Canary {
         environment: String,
         library_image: String,
-        pair_input_sha256: String,
+        pair_inputs_sha256: BTreeSet<String>,
     },
     /// Every pair run in one pinned library environment image, and nothing else (ADR 0047).
     Environment {
@@ -124,6 +126,9 @@ pub enum SharedModuleReplay {
 }
 
 impl SharedModuleReplay {
+    /// The most pairs one `canary:` value names: a cohort, never a backlog.
+    pub const MAX_CANARY_PAIRS: usize = 128;
+
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         match value {
             "" | "off" => return Ok(Self::Off),
@@ -132,7 +137,7 @@ impl SharedModuleReplay {
         }
         let invalid = || {
             anyhow::anyhow!(
-                "QED_SHARED_MODULE_REPLAY must be off, all, canary:<environment-id>:<library-image-sha256>:<pair-input-sha256> or env:<environment-id>:<library-image-sha256>"
+                "QED_SHARED_MODULE_REPLAY must be off, all, canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>...] or env:<environment-id>:<library-image-sha256>"
             )
         };
         if let Some(value) = value.strip_prefix("env:") {
@@ -144,18 +149,31 @@ impl SharedModuleReplay {
         }
         let value = value.strip_prefix("canary:").ok_or_else(invalid)?;
         let (environment, value) = value.split_once(':').ok_or_else(invalid)?;
-        let (library_digest, pair_input_sha256) = value.split_once(':').ok_or_else(invalid)?;
+        let (library_digest, pairs) = value.split_once(':').ok_or_else(invalid)?;
+        let mut pair_inputs_sha256 = BTreeSet::new();
+        // Spaces around a comma let a long cohort list fold over lines in YAML.
+        for pair in pairs
+            .split(',')
+            .map(|p| p.trim_matches(|c: char| c.is_ascii_whitespace()))
+        {
+            anyhow::ensure!(
+                qed_core::module::is_sha256(pair),
+                "QED_SHARED_MODULE_REPLAY: each pair fingerprint must be lowercase SHA-256"
+            );
+            anyhow::ensure!(
+                pair_inputs_sha256.insert(pair.to_owned()),
+                "QED_SHARED_MODULE_REPLAY: pair fingerprint {pair} is listed twice"
+            );
+        }
         anyhow::ensure!(
-            pair_input_sha256.len() == 64
-                && pair_input_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "QED_SHARED_MODULE_REPLAY: the pair fingerprint must be lowercase SHA-256"
+            pair_inputs_sha256.len() <= Self::MAX_CANARY_PAIRS,
+            "QED_SHARED_MODULE_REPLAY: canary: names at most {} pairs",
+            Self::MAX_CANARY_PAIRS
         );
         Ok(Self::Canary {
             environment: environment.into(),
             library_image: Self::library_image(environment, library_digest)?,
-            pair_input_sha256: pair_input_sha256.into(),
+            pair_inputs_sha256,
         })
     }
 
@@ -200,12 +218,12 @@ impl SharedModuleReplay {
             Self::Canary {
                 environment,
                 library_image,
-                pair_input_sha256,
+                pair_inputs_sha256,
             } => {
                 env.id == *environment
                     && env.images.get("environment") == Some(library_image)
                     && matches!(spec, Spec::Pair(pair)
-                        if pair.replay_input_sha256().is_ok_and(|sha| sha == *pair_input_sha256))
+                        if pair.replay_input_sha256().is_ok_and(|sha| pair_inputs_sha256.contains(&sha)))
             }
             Self::Environment {
                 environment,
@@ -1731,6 +1749,146 @@ mod tests {
             format!("env:../x:{digest}"),
             format!("env:*:{digest}"),
             format!("environment:{}:{digest}", env.id),
+        ] {
+            assert!(
+                SharedModuleReplay::parse(&malformed).is_err(),
+                "{malformed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_canary_list_bounds_every_fast_path_setting_to_exactly_its_pairs() -> anyhow::Result<()> {
+        use qed_verify::spec::PairSpec;
+        let mut env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))?;
+        env.id = "v4.33.1-fc-9097e2f9".into();
+        let digest = "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef";
+        let library = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        env.images.insert("environment".into(), library.clone());
+        let verify = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "e".repeat(64));
+        env.images.insert("verify".into(), verify.clone());
+        env.comparator
+            .as_mut()
+            .expect("fixture has a comparator")
+            .counts = false;
+        let base: PairSpec = serde_json::from_value(serde_json::json!({
+            "source": "requests", "external_id": "item-0",
+            "challenge": [{"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"}],
+            "solution": {"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target": "T", "target_module": "Statement", "candidates": ["S"]
+        }))?;
+        let pairs: Vec<PairSpec> = (0..3)
+            .map(|n| {
+                let mut p = base.clone();
+                p.solution
+                    .text
+                    .push_str(&format!("\ntheorem S{n} : True := T"));
+                p
+            })
+            .collect();
+        let fingerprints = pairs
+            .iter()
+            .map(PairSpec::replay_input_sha256)
+            .collect::<Result<Vec<_>, _>>()?;
+        let config = |shared: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_EXECUTOR" => Some("kube".into()),
+                "QED_ENVIRONMENT_IMAGES" => Some(format!("{}={library}", env.id)),
+                "QED_VERIFY_IMAGE" => Some(verify.clone()),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                "QED_REPLAY_MEMORY_CANARY" => Some("5Gi".into()),
+                "QED_STAGE_CODEC_CANARY" => Some("gzip1".into()),
+                "QED_COMPARATOR_DERIVE_CANARY" => Some(verify.clone()),
+                "QED_WARM_PLACEMENT_CANARY" => Some("on".into()),
+                "QED_PAIR_READERS_PRESTAGE_CANARY" => Some("on".into()),
+                "QED_FAST_TERMINAL_POLL_CANARY" => Some("on".into()),
+                "QED_EARLY_READER_SEED_CANARY" => Some("on".into()),
+                _ => None,
+            })
+        };
+        let prefix = format!("canary:{}:{digest}:", env.id);
+        // A cohort of the first and the last pair: they get every setting, the middle one none.
+        let cohort = config(&format!("{prefix}{},{}", fingerprints[0], fingerprints[2]))?;
+        assert_eq!(
+            selected(&cohort, &env, &Spec::Pair(pairs[0].clone())),
+            [true; 8]
+        );
+        assert_eq!(
+            selected(&cohort, &env, &Spec::Pair(pairs[1].clone())),
+            [false; 8]
+        );
+        assert_eq!(
+            selected(&cohort, &env, &Spec::Pair(pairs[2].clone())),
+            [true; 8]
+        );
+        // Another request for a listed pair is the same pair.
+        let mut repeat = pairs[2].clone();
+        repeat.external_id = "item-2-again".into();
+        assert_eq!(selected(&cohort, &env, &Spec::Pair(repeat)), [true; 8]);
+        let mut other = env.clone();
+        other.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        assert_eq!(
+            selected(&cohort, &other, &Spec::Pair(pairs[0].clone())),
+            [false; 8]
+        );
+        assert!(cohort.inactive_fast_path_settings().is_empty());
+        assert_eq!(
+            cohort.warm_library(),
+            Some((env.id.clone(), library.clone()))
+        );
+        // Spaces and line breaks around the commas, as a folded YAML value leaves them, read the same.
+        let folded = config(&format!(
+            "{prefix}{},\n  {} ",
+            fingerprints[0], fingerprints[2]
+        ))?;
+        assert_eq!(folded.shared_module_replay, cohort.shared_module_replay);
+        // One fingerprint is the exact pair of ADR 0026, as before.
+        let one = config(&format!("{prefix}{}", fingerprints[1]))?;
+        for (n, pair) in pairs.iter().enumerate() {
+            assert_eq!(selected(&one, &env, &Spec::Pair(pair.clone())), [n == 1; 8]);
+        }
+        // The list is bounded, exact and free of repeats.
+        let hex = |n: usize| format!("{n:064x}");
+        let most = (0..SharedModuleReplay::MAX_CANARY_PAIRS)
+            .map(hex)
+            .collect::<Vec<_>>();
+        let SharedModuleReplay::Canary {
+            pair_inputs_sha256, ..
+        } = SharedModuleReplay::parse(&format!("{prefix}{}", most.join(",")))?
+        else {
+            panic!("a canary list parses as a canary");
+        };
+        assert_eq!(
+            pair_inputs_sha256.len(),
+            SharedModuleReplay::MAX_CANARY_PAIRS
+        );
+        let too_many = format!(
+            "{prefix}{},{}",
+            most.join(","),
+            hex(SharedModuleReplay::MAX_CANARY_PAIRS)
+        );
+        for malformed in [
+            too_many,
+            format!("{prefix}{0},{0}", fingerprints[0]),
+            format!("{prefix}{},", fingerprints[0]),
+            format!("{prefix},{}", fingerprints[0]),
+            format!("{prefix}{},,{}", fingerprints[0], fingerprints[1]),
+            format!("{prefix}{};{}", fingerprints[0], fingerprints[1]),
+            format!(
+                "{prefix}{},{}",
+                fingerprints[0],
+                fingerprints[1].to_ascii_uppercase()
+            ),
+            format!("{prefix}{},{}", fingerprints[0], &fingerprints[1][1..]),
+            format!("{prefix}{},*", fingerprints[0]),
+            prefix.clone(),
         ] {
             assert!(
                 SharedModuleReplay::parse(&malformed).is_err(),
