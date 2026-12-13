@@ -588,16 +588,23 @@ pub async fn record_with_intent(
         && update_projection
         && !batch_only
     {
+        // A published item is listed by the public copy of its private run, whose subject names
+        // the batch; a re-check of its public candidate runs the same files under the
+        // candidate's own spec, so it is matched by the candidate (ADR 0045).
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
              where t.latest_verification_id = v.id and v.result = 'pass' and v.runner = 'qed'
-               and v.subject_sha256 = $2 and v.environment_id = $3 and $4 = 'qed'",
+               and v.environment_id = $3 and $4 = 'qed'
+               and (v.subject_sha256 = $2
+                    or (v.candidate_id = $5
+                        and exists (select 1 from publication_records p where p.verification_id = v.id)))",
         )
         .bind(vid)
         .bind(a.subject.digest()?)
         .bind(&a.environment.id)
         .bind(&a.run.runner)
+        .bind(candidate_id)
         .execute(&mut **tx)
         .await?;
     }
