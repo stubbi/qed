@@ -138,7 +138,8 @@ fn modules_in(dir: &Path) -> Result<Vec<String>, String> {
     Ok(modules)
 }
 
-/// The module name of file `<stem>.olean` in directory `d` under library directory `dir`.
+/// The module name of file `<stem>.olean` in directory `d` under library directory `dir`, as the
+/// kernels and `qed-modcheck` read it back ([`escaped`]).
 fn name_of(dir: &Path, d: &Path, stem: &str) -> Result<String, String> {
     let rel = d.strip_prefix(dir).map_err(|e| e.to_string())?;
     let mut parts: Vec<String> = rel
@@ -146,17 +147,65 @@ fn name_of(dir: &Path, d: &Path, stem: &str) -> Result<String, String> {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     parts.push(stem.to_string());
-    let name = parts.join(".");
-    if parts
-        .iter()
-        .any(|p| p.contains('.') || crate::spec::module_path(p).is_err())
-    {
-        return Err(format!(
-            "the library holds a module QED cannot name for its kernels: {name} in {}",
-            d.display()
-        ));
+    escaped(&parts).map_err(|why| {
+        format!(
+            "the library holds a module QED cannot name for its kernels, {}: {why}",
+            d.join(stem).display()
+        )
+    })
+}
+
+/// A module name that Lean's `String.toName` reads back as `components`: a component that is
+/// not a plain identifier goes in `«»`. Formal Conjectures has modules such as
+/// `FormalConjectures.ErdosProblems.«1»` and `FormalConjectures.Arxiv.«0805.3777».TensorRank`;
+/// unescaped, `1` would be read as a number and `0805.3777` as two components. Refuses a
+/// component with any character but ASCII letters, digits, `_`, `'`, `.` and `-`.
+pub fn escaped(components: &[String]) -> Result<String, String> {
+    if components.is_empty() {
+        return Err("an empty name".into());
     }
-    Ok(name)
+    let mut out = Vec::with_capacity(components.len());
+    for c in components {
+        let plain = c
+            .chars()
+            .next()
+            .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+            && c.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'');
+        if plain {
+            out.push(c.clone());
+        } else if !c.is_empty()
+            && c != "."
+            && c != ".."
+            && c.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'' | '.' | '-'))
+        {
+            out.push(format!("«{c}»"));
+        } else {
+            return Err(format!(
+                "the part {c:?} has a character QED does not pass on"
+            ));
+        }
+    }
+    Ok(out.join("."))
+}
+
+/// A module name's components, split as Lean's `String.toName` splits it: at each dot outside
+/// `«»`, with the `«»` removed.
+pub fn components(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in name.chars() {
+        match ch {
+            '«' if !quoted => quoted = true,
+            '»' if quoted => quoted = false,
+            '.' if !quoted => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
 }
 
 /// Split `modules` into roots of at most `max` modules each, in the order of their names'
@@ -167,18 +216,19 @@ pub fn split(modules: &[String], max: usize) -> Vec<Root> {
     let max = max.max(1);
     let mut trie = Node::default();
     for m in modules {
-        trie.insert(m);
+        trie.insert(&components(m), m);
     }
     let mut items = Vec::new();
-    for (name, child) in &trie.children {
-        child.walk(name, max, &mut items);
+    for (part, child) in &trie.children {
+        child.walk(&mut vec![part.clone()], max, &mut items);
     }
     pack(items, max)
 }
 
 #[derive(Default)]
 struct Node {
-    module: bool,
+    /// The module's name as the library lists it, when the node is a module.
+    module: Option<String>,
     size: usize,
     children: BTreeMap<String, Node>,
 }
@@ -191,37 +241,41 @@ enum Item {
 }
 
 impl Node {
-    fn insert(&mut self, module: &str) {
+    fn insert(&mut self, parts: &[String], name: &str) {
         let mut node = self;
-        for part in module.split('.') {
+        for part in parts {
             node.size += 1;
-            node = node.children.entry(part.to_string()).or_default();
+            node = node.children.entry(part.clone()).or_default();
         }
         node.size += 1;
-        node.module = true;
+        node.module = Some(name.to_string());
     }
 
-    fn walk(&self, name: &str, max: usize, items: &mut Vec<Item>) {
+    fn walk(&self, prefix: &mut Vec<String>, max: usize, items: &mut Vec<Item>) {
         if self.size <= max {
             let mut covered = Vec::new();
-            self.collect(name, &mut covered);
-            items.push(Item::Target(name.to_string(), covered));
+            self.collect(&mut covered);
+            // Every component was checked when the modules were listed.
+            let target = escaped(prefix).unwrap_or_else(|_| prefix.join("."));
+            items.push(Item::Target(target, covered));
             return;
         }
-        if self.module {
-            items.push(Item::Exact(name.to_string()));
+        if let Some(m) = &self.module {
+            items.push(Item::Exact(m.clone()));
         }
         for (part, child) in &self.children {
-            child.walk(&format!("{name}.{part}"), max, items);
+            prefix.push(part.clone());
+            child.walk(prefix, max, items);
+            prefix.pop();
         }
     }
 
-    fn collect(&self, name: &str, out: &mut Vec<String>) {
-        if self.module {
-            out.push(name.to_string());
+    fn collect(&self, out: &mut Vec<String>) {
+        if let Some(m) = &self.module {
+            out.push(m.clone());
         }
-        for (part, child) in &self.children {
-            child.collect(&format!("{name}.{part}"), out);
+        for child in self.children.values() {
+            child.collect(out);
         }
     }
 }
@@ -280,8 +334,15 @@ fn pack(items: Vec<Item>, max: usize) -> Vec<Root> {
 /// part they find (ADR 0005, `n12_split_module_parts`); `qed-modcheck` then checks that the first
 /// part says so exactly when the parts are there. Returns whether the module has parts.
 pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
-    let rel: PathBuf = module.split('.').collect();
-    let root = module.split('.').next().unwrap_or_default();
+    let parts = components(module);
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || p == "." || p == ".." || p.contains('/'))
+    {
+        return Err(format!("{module} is no module name"));
+    }
+    let rel: PathBuf = parts.iter().collect();
+    let root = parts[0].as_str();
     // Lean takes a module's root from the first directory that has it (ADR 0032).
     let dir = env
         .lean_path

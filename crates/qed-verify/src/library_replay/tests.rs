@@ -125,6 +125,47 @@ fn names_compare_by_component() {
     check(&modules, 1);
 }
 
+#[test]
+fn names_that_need_escapes_split_by_their_components() {
+    let modules = names(&[
+        "FC",
+        "FC.«1»",
+        "FC.«10»",
+        "FC.«2»",
+        "FC.Arxiv.«0805.3777».Tensor",
+        "FC.Arxiv.«0805.3777».Other",
+        "FC.Arxiv.«0805.4».Tensor",
+    ]);
+    for max in 1..8 {
+        check(&modules, max);
+    }
+    let roots = split(&modules, 2);
+    let targets: Vec<&str> = roots
+        .iter()
+        .flat_map(|r| r.targets.iter().map(String::as_str))
+        .collect();
+    assert!(targets.contains(&"FC.Arxiv.«0805.3777»"), "{targets:?}");
+    assert_eq!(
+        components("FC.Arxiv.«0805.3777».Tensor"),
+        ["FC", "Arxiv", "0805.3777", "Tensor"]
+    );
+    assert_eq!(
+        escaped(&components("FC.Arxiv.«0805.3777».Tensor")).unwrap(),
+        "FC.Arxiv.«0805.3777».Tensor"
+    );
+    assert_eq!(escaped(&names(&["FC", "1"])).unwrap(), "FC.«1»");
+    assert_eq!(escaped(&names(&["A", "b'", "_c"])).unwrap(), "A.b'._c");
+    for bad in [
+        vec![],
+        names(&["A", ""]),
+        names(&["A", "a b"]),
+        names(&["A", "x»"]),
+        names(&["A", ".."]),
+    ] {
+        assert!(escaped(&bad).is_err(), "{bad:?}");
+    }
+}
+
 /// Many generated trees and bounds keep every property of [`check`].
 #[test]
 fn generated_libraries_split_correctly() {
@@ -206,9 +247,20 @@ fn the_library_lists_its_modules_and_refuses_what_it_cannot_name() {
     assert!(library_modules(&env).unwrap_err().contains("link"));
     std::fs::remove_file(lib.join("Qq/Link.olean")).unwrap();
 
-    touch(&lib.join("Qq/Bad-name.olean"));
+    touch(&lib.join("Qq/Bad name.olean"));
     assert!(library_modules(&env).unwrap_err().contains("cannot name"));
-    std::fs::remove_file(lib.join("Qq/Bad-name.olean")).unwrap();
+    std::fs::remove_file(lib.join("Qq/Bad name.olean")).unwrap();
+
+    // Names Lean reads back only with `«»`, as Formal Conjectures has them.
+    touch(&lib.join("Qq/1.olean"));
+    touch(&lib.join("Qq/0805.3777/Tensor.olean"));
+    assert_eq!(
+        library_modules(&env).unwrap(),
+        names(&["Qq", "Qq.Macro", "Qq.«0805.3777».Tensor", "Qq.«1»"])
+    );
+    assert_eq!(module_parts(&env, "Qq.«0805.3777».Tensor"), Ok(false));
+    assert_eq!(module_parts(&env, "Qq.«1»"), Ok(false));
+    assert!(module_parts(&env, "Qq.«..».Macro").is_err());
 
     let other = t.path().join("other");
     touch(&other.join("Qq.olean"));

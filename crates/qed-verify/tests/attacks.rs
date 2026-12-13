@@ -1173,8 +1173,9 @@ fn n13_shadows_environment_root() {
 
 /// SEC2-01 with nothing committed: Lake builds `Writer`, whose `#eval` writes `Fake` in parts and
 /// a `P` that uses `Fake.bad` into the build's library. Where module kernels count, a module in
-/// parts faults the run; the export kernels read the module through Lean's own import, which
-/// holds `Fake.bad`, and reject it.
+/// parts faults the run; where fresh kernels count, the module check refuses `Fake`, whose first
+/// part says it is no module-system file; the export kernels read the module through Lean's own
+/// import, which holds `Fake.bad`, and reject it.
 #[test]
 fn n14_parts_written_during_build() {
     let Some(out) = attempt_project("n14_parts_written_during_build", |_, _, _| {}) else {
@@ -1184,6 +1185,10 @@ fn n14_parts_written_during_build() {
     let (env, ..) = setup().unwrap();
     if replays_modules(&env) {
         non_pass(&out.attestation, FAULT, "a module in parts");
+    } else if env.module_check_parts {
+        // Where fresh kernels count, the module check reads the parts first and refuses a module
+        // whose header disagrees with them (ADR 0043).
+        non_pass(&out.attestation, FAIL, "a module's parts disagree");
     } else {
         non_pass(&out.attestation, FAIL, "kernel:");
     }
@@ -1502,14 +1507,15 @@ fn library_env(lib: &Path) -> Option<Environment> {
     Some(env)
 }
 
-/// Compile each `(module, source)` into `lib` in order, each against the ones before it.
+/// Compile each `(path, source)` into `lib` in order, each against the ones before it. The path
+/// has no extension; the module is named after it.
 fn library_of(env: &Environment, lib: &Path, modules: &[(&str, &str)]) {
     let src = readable_tempdir("qed-library-src-");
-    for (m, text) in modules {
-        let file = src.path().join(format!("{}.lean", m.replace('.', "/")));
+    for (path, text) in modules {
+        let file = src.path().join(format!("{path}.lean"));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, text).unwrap();
-        let out = lib.join(format!("{}.olean", m.replace('.', "/")));
+        let out = lib.join(format!("{path}.olean"));
         compile(env, src.path(), &file, &out, &[lib]);
     }
 }
@@ -1620,9 +1626,9 @@ const SYSTEM: &str =
 const USES: &str = "import Base\nimport Sys\ntheorem Use.ok : True := Base.ok\n";
 
 /// A library of an ordinary module, a module of the module system (five parts), a module that
-/// imports both, and an umbrella `Top` that declares nothing and has more modules under it than a
-/// root holds: every root passes, with every counted kernel, and `Top` is checked to declare
-/// nothing instead of being replayed with its modules.
+/// imports both, modules whose names need escapes, and an umbrella `Top` that declares nothing and
+/// has more modules under it than a root holds: every root passes, with every counted kernel, and
+/// `Top` is checked to declare nothing instead of being replayed with its modules.
 #[test]
 fn a_library_of_ordinary_and_module_system_modules_replays() {
     let Some(records) = replay_library(2, |env, lib| {
@@ -1634,9 +1640,15 @@ fn a_library_of_ordinary_and_module_system_modules_replays() {
                 ("Sys", SYSTEM),
                 ("Use", USES),
                 ("Top", "import Use\n"),
-                ("Top.A", "import Top\ntheorem Top.a : True := Use.ok\n"),
-                ("Top.B", "import Top.A\ntheorem Top.b : True := Top.a\n"),
-                ("Top.C", "import Base\n"),
+                ("Top/A", "import Top\ntheorem Top.a : True := Use.ok\n"),
+                ("Top/B", "import Top.A\ntheorem Top.b : True := Top.a\n"),
+                ("Top/C", "import Base\n"),
+                // Names Lean reads back only with escapes, as Formal Conjectures has them.
+                ("Lib/1", "import Base\ntheorem Lib.one : True := Base.ok\n"),
+                (
+                    "Lib/0805.3777/T",
+                    "import Lib.«1»\ntheorem Lib.t : True := Lib.one\n",
+                ),
             ],
         );
     }) else {
@@ -1663,6 +1675,38 @@ fn a_library_of_ordinary_and_module_system_modules_replays() {
     );
 }
 
+/// A module whose name needs escapes is a kernel target of its own: the kernels and the module
+/// check read `Lib.«1»` back as the module of `Lib/1.olean`.
+#[test]
+fn a_library_module_whose_name_needs_escapes_is_replayed_by_name() {
+    let Some(records) = replay_library(1, |env, lib| {
+        library_of(
+            env,
+            lib,
+            &[
+                ("Base", PLAIN),
+                ("Lib/1", "import Base\ntheorem Lib.one : True := Base.ok\n"),
+                (
+                    "Lib/0805.3777/T",
+                    "import Lib.«1»\ntheorem Lib.t : True := Lib.one\n",
+                ),
+            ],
+        );
+    }) else {
+        return;
+    };
+    let roots: Vec<&str> = records.iter().map(|r| r.root.as_str()).collect();
+    assert_eq!(roots, ["Base", "Lib.«0805.3777»", "Lib.«1»"]);
+    for r in &records {
+        assert_eq!(r.result, RunResult::Pass, "{}: {}", r.root, r.reason);
+        assert!(
+            r.steps
+                .iter()
+                .any(|s| s.name.starts_with("kernel:") && s.verdict == StepVerdict::Ok)
+        );
+    }
+}
+
 /// `Use` declares a theorem and has more modules under it than a root holds: QED cannot replay it
 /// within a step, and says so (a fault, never a pass).
 #[test]
@@ -1674,9 +1718,9 @@ fn a_module_with_too_many_modules_under_it_that_declares_something_faults() {
             &[
                 ("Base", PLAIN),
                 ("Use", "import Base\ntheorem Use.ok : True := Base.ok\n"),
-                ("Use.A", "import Use\n"),
-                ("Use.B", "import Use\n"),
-                ("Use.C", "import Use\n"),
+                ("Use/A", "import Use\n"),
+                ("Use/B", "import Use\n"),
+                ("Use/C", "import Use\n"),
             ],
         );
     }) else {
