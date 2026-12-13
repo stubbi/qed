@@ -165,7 +165,10 @@ impl FakeCluster {
         .await
         {
             Ok(m) => (0, m),
-            Err(e) => (2, format!("qed-verify collect: {e}")),
+            Err(e) => (
+                qed_verify::collect::exit_code(&e),
+                format!("qed-verify collect: {e:#}"),
+            ),
         }
     }
 
@@ -3301,12 +3304,16 @@ async fn outputs_the_collector_refuses_are_counted_as_the_steps() {
     ] {
         let _counter = STAGING_COUNTER.lock().await;
         let setup = setup_simulated(step);
-        let count =
-            || ["outputs", "storage", "collector"].map(|c| crate::metrics::staging_failures("out", c));
+        let count = || {
+            ["outputs", "storage", "collector"].map(|c| crate::metrics::staging_failures("out", c))
+        };
         let before = count();
         let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
         assert_eq!(out.exit_code, Some(0));
-        assert!(out.sandbox_error.is_some() && out.copy_back_failed, "{out:?}");
+        assert!(
+            out.sandbox_error.is_some() && out.copy_back_failed,
+            "{out:?}"
+        );
         assert!(!setup.dir.join("out/out.olean").exists());
         let after = count();
         assert_eq!(after[0], before[0] + 1, "outputs: {out:?}");

@@ -300,7 +300,7 @@ const STAGING_PHASES: [StagingPhase; 4] = [
     StagingPhase::In,
     StagingPhase::Out,
 ];
-const STAGING_CAUSES: [&str; 3] = ["storage", "collector", "other"];
+const STAGING_CAUSES: [&str; 5] = ["storage", "outputs", "volume", "collector", "other"];
 
 static STAGING_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let counter = register(
@@ -308,8 +308,12 @@ static STAGING_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
             Opts::new(
                 "qed_verify_staging_failures_total",
                 "Copies of a Kubernetes step's files to or from its volume that did not complete \
-                 and faulted the step, by phase and cause: storage (the worker's request to the \
-                 staging bucket failed), collector (the collect Job did not succeed) or other",
+                 and faulted the step, by phase and cause: storage (a request to the staging \
+                 bucket failed, the worker's or the collect Job's), outputs (what the step left \
+                 cannot be archived: a name that is not UTF-8, a file over the limit), volume (the \
+                 collect Job could not read or write the volume), collector (the collect Job did \
+                 not start, did not finish or failed otherwise) or other. A submitted file can \
+                 cause outputs and volume; only storage says the bucket is unwell",
             ),
             &["phase", "cause"],
         )
@@ -621,7 +625,7 @@ mod tests {
         super::init();
         let text = super::render();
         for phase in ["prestage", "reader_prestage", "in", "out"] {
-            for cause in ["storage", "collector", "other"] {
+            for cause in ["storage", "outputs", "volume", "collector", "other"] {
                 assert!(
                     text.lines().any(|l| {
                         l.starts_with("qed_verify_staging_failures_total{")

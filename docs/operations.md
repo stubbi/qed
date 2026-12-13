@@ -243,7 +243,7 @@ an evidence table revokes the worker's writes.
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
-| `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (the worker's own request to the staging bucket failed), `collector` (the `collect` Job did not succeed, its own uploads to the bucket included) or `other` (an archive that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
+| `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (a request to the staging bucket failed, the worker's own or the `collect` Job's), `outputs` (what the step left cannot be archived: a name that is not UTF-8, a file or outputs over the limit; the `collect` Job exits 4, or the worker refuses the archive), `volume` (the `collect` Job could not read or write the volume, exit 5), `collector` (the `collect` Job did not start, did not finish, or failed some other way) or `other` (an archive or index that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A submitted file can cause `outputs` and `volume`, for example with a file it names in bytes that are not UTF-8 or makes unreadable; only `storage` says the bucket is unwell. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
 | `qed_fast_path_inactive` | gauge | `setting`, `reason`: 1 for each configured fast path setting that the worker's own pins keep from every run. `verifier_mismatch` (`QED_COMPARATOR_DERIVE_CANARY` is not `QED_VERIFY_IMAGE`), `library_not_admitted` (the `QED_SHARED_MODULE_REPLAY` scope names a library that `QED_ENVIRONMENT_IMAGES` does not), `replay_selector_inactive` and `comparator_derive_inactive` (a setting that depends on one of those). Set at start; no series means none (ADR 0047) |
 
 `qed_kubernetes_phase_seconds` observes each measured phase of each attempt once, including
@@ -283,12 +283,13 @@ setting that names it, and the runs it was meant for take the ordinary path. Spe
 check changes, so it warns and does not page. stubbi/cloud's CI already fails a verifier hand-off
 while `QED_COMPARATOR_DERIVE_CANARY` names another verifier, so this alert covers what reaches
 production anyway (ADR 0047).
-Alert on copies to or from the run volumes that keep failing, `QedVerificationStagingFailing`:
-two or more in 15 minutes, for 5 minutes
-(`sum(increase_pure(qed_verify_staging_failures_total{job="qed", service="qed-worker"}[15m])) >= 2`).
+Alert when requests to the staging bucket keep failing, `QedVerificationStagingFailing`: two or
+more in 15 minutes, for 5 minutes
+(`sum(increase_pure(qed_verify_staging_failures_total{job="qed", service="qed-worker", cause="storage"}[15m])) >= 2`).
 Each such copy faults a step and its run is queued again; the alerts on faulted runs fire only
-once many runs have faulted. On 13 Dec 2026 the object store answered 503 for about three minutes and two copies
-failed.
+once many runs have faulted. On 13 Dec 2026 the object store answered 503 for about three minutes
+and two copies failed. The alert counts `storage` alone, because a submitted file can cause the
+other causes: a proof that leaves a name that is not UTF-8 adds one `outputs` count per attempt.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
@@ -364,11 +365,12 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
   `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
-  not be copied to its volume: …". `qed_verify_staging_failures_total` says where. `cause="storage"`
-  is the worker's own request to the staging bucket (`QED_STAGING_BUCKET`, by default the artifacts
-  bucket): check the object store's status and the worker's log for the status code it got.
-  `cause="collector"` is a `collect` Job that failed; the step's reason ends with its log, which
-  shows the status its own requests got. `cause="other"` is an archive that did not check out or the
+  not be copied to its volume: …". The alert counts `cause="storage"` of
+  `qed_verify_staging_failures_total`: a request to the staging bucket (`QED_STAGING_BUCKET`, by
+  default the artifacts bucket) failed, the worker's own or the `collect` Job's. Check the object
+  store's status, and the step's reason for the status code the request got. The other causes do
+  not alert: `outputs` and `volume` can come from what a submitted file leaves, `collector` is a
+  `collect` Job that did not start or finish, and `other` an archive that did not check out or the
   worker's disk. The worker queues each faulted job again with backoff until its attempts run out.
 - **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
   publishes the new key when it first signs; old heads keep their key id and stay verifiable.
