@@ -388,6 +388,10 @@ fn a_member_that_uses_up_the_inodes_faults() {
     let free = free_inodes(&b.dir(0).join("out"));
     if free < 10_000 {
         // A filesystem that makes inodes as it needs them reports few or none free.
+        assert!(
+            std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+            "{free} inodes free on the batch's filesystem, and sandbox tests are required"
+        );
         eprintln!("{free} inodes free on the batch's filesystem; the inode reserve is not tested");
         return;
     }

@@ -118,7 +118,7 @@ pub(super) fn supervise_with(
 
 /// Why a filesystem the member writes has less than its reserve of bytes or inodes, if one has.
 /// A filesystem that cannot be read has less.
-fn short_of_space(
+pub(super) fn short_of_space(
     planned: &PlannedCommand,
     free: &dyn Fn(&Path) -> Option<Free>,
 ) -> Option<String> {
@@ -142,7 +142,7 @@ fn short_of_space(
         .map(|what| format!("a filesystem the member writes {what} it reserves"))
 }
 
-fn free_space(path: &Path) -> Option<Free> {
+pub(super) fn free_space(path: &Path) -> Option<Free> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
@@ -151,10 +151,21 @@ fn free_space(path: &Path) -> Option<Free> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some(Free {
-        bytes: (s.f_bavail as u64).saturating_mul(s.f_frsize as u64),
-        inodes: s.f_favail as u64,
-    })
+    Some(free_of(
+        s.f_bavail as u64,
+        s.f_frsize as u64,
+        s.f_files as u64,
+        s.f_favail as u64,
+    ))
+}
+
+/// What `statvfs` says is free. A filesystem that reports no inodes at all (btrfs, a tmpfs with
+/// `nr_inodes=0`) makes them as it needs them: it has no inode limit, not none free.
+pub(super) fn free_of(bavail: u64, frsize: u64, files: u64, favail: u64) -> Free {
+    Free {
+        bytes: bavail.saturating_mul(frsize),
+        inodes: if files == 0 { u64::MAX } else { favail },
+    }
 }
 
 fn run_member(

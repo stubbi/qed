@@ -136,9 +136,10 @@ impl PlannedCommand {
     }
 
     /// What only this member may see: what it writes, and what it binds back from under a
-    /// directory its sandbox hides. Every other member must hide each of these.
+    /// directory its sandbox hides or covers, as [`PlannedCommand::hides`] counts them. Every
+    /// other member must hide each of these.
     fn private(&self) -> impl Iterator<Item = &Path> {
-        let hidden = |p: &&PathBuf| self.hide.iter().any(|h| p.starts_with(h));
+        let hidden = |p: &&PathBuf| self.hide.iter().any(|h| p.starts_with(h)) || local::covered(p);
         self.writes()
             .chain(self.binds().filter(hidden).map(PathBuf::as_path))
     }

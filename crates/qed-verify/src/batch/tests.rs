@@ -205,6 +205,50 @@ fn a_member_without_its_time_or_space_does_not_start_and_faults() {
             .unwrap()
             .contains("reserves")
     );
+
+    // Review of #274, round 2, security L1: the real reading of free inodes, where the
+    // filesystem has an inode table.
+    let mut inodes = member(&["true"], &[&out]);
+    inodes.reserve_inodes = u64::MAX;
+    let plan = Plan::new(vec![inodes]);
+    let (_, sha) = plan.to_bytes().unwrap();
+    let third = dir.path().join("third");
+    std::fs::create_dir(&third).unwrap();
+    let r = super::supervise(&plan, &sha, Sandbox::None, &third, &[], far()).unwrap();
+    if inode_table(&out) {
+        let why = r.members[0].not_started.clone().unwrap_or_default();
+        assert!(why.contains("inodes"), "{r:?}");
+    } else {
+        assert_eq!(r.members[0].exit_code, Some(0), "{r:?}");
+    }
+}
+
+/// Whether the filesystem of `path` has a fixed table of inodes, read here apart from the
+/// supervisor's own reading.
+fn inode_table(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs of the right size.
+    assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut s) }, 0);
+    s.f_files > 0
+}
+
+/// Review of #274, round 2, correctness L4: a filesystem without an inode table (btrfs, a tmpfs
+/// with `nr_inodes=0`, procfs) reports no inodes at all, which is no limit, never none free.
+#[test]
+fn a_filesystem_without_an_inode_table_has_no_inode_limit() {
+    assert_eq!(super::supervise::free_of(0, 4096, 0, 0).inodes, u64::MAX);
+    assert_eq!(super::supervise::free_of(10, 4096, 1000, 7).inodes, 7);
+    assert_eq!(super::supervise::free_of(10, 4096, 1000, 7).bytes, 40960);
+    if !inode_table(Path::new("/proc")) {
+        let mut m = member(&["true"], &[Path::new("/proc")]);
+        m.reserve_inodes = 1;
+        let free = |p: &Path| super::supervise::free_space(p);
+        let why = super::supervise::short_of_space(&m, &free);
+        assert_eq!(why, None);
+    }
 }
 
 /// Review of #268, round 1, finding 4: a member that ends without success once a filesystem it
@@ -420,6 +464,20 @@ fn a_plan_in_which_a_member_could_see_another_is_refused() {
     blind.hide.push(PathBuf::from("/var/lib/elsewhere"));
     let e = parse(vec![own(0), blind]).unwrap_err().to_string();
     assert!(e.contains("member 1 could see"), "{e}");
+
+    // The group's tree under a directory every sandbox covers needs no hide of its own, and still
+    // no member may bind another's input there (review of #274, round 2, security L3).
+    let covered = Path::new("/var/tmp/qed-group");
+    let under = |k: usize| {
+        let mut m = member(&["true"], &[]);
+        m.ro.push(covered.join(format!("m{k}/in")));
+        m.rw.push(covered.join(format!("m{k}/out")));
+        m
+    };
+    assert!(parse(vec![under(0), under(1)]).is_ok());
+    let mut reads = under(1);
+    reads.ro.push(covered.join("m0/in"));
+    assert!(parse(vec![under(0), reads]).is_err());
 
     // Member 1 binds member 0's outputs, its standard output's directory, or its input.
     for path in [
