@@ -38,7 +38,7 @@ pub struct BatchPlacement {
     pub sandbox: String,
 }
 
-/// A shared batch's log of one member, held until the batch says whether the outcome is the
+/// A shared batch's log of one member, held on disk until the batch says whether the outcome is the
 /// member's own. A batch pod's member log is at most `batch::MAX_MEMBER_LOG_BYTES`.
 const HELD_LOG_BYTES: usize = 2 * crate::batch::MAX_MEMBER_LOG_BYTES as usize;
 
@@ -404,11 +404,16 @@ impl<'a> PairGroup<'a> {
             futures::future::join_all(held)
         );
         let mut outcomes = outcomes.into_iter();
-        for (position, ((member, timeout, log, reply), chunks)) in
+        for (position, ((member, timeout, log, reply), held)) in
             members.into_iter().zip(logs).enumerate()
         {
             let outcome = outcomes.next().unwrap_or_else(fewer);
-            if let Some(why) = not_its_own(timeout, &outcome) {
+            let why = not_its_own(timeout, &outcome).or_else(|| {
+                held.as_ref()
+                    .err()
+                    .map(|e| format!("its log from the batch could not be held: {e}"))
+            });
+            if let Some(why) = why {
                 let waiting = self.lock().run_alone(member, why.clone());
                 for r in waiting.into_iter().chain([reply]) {
                     let _ = r.send(Err(runs_alone(&why)));
@@ -421,10 +426,10 @@ impl<'a> PairGroup<'a> {
                 let _ = reply.send(Err(runs_alone(&why)));
                 continue;
             }
-            for chunk in chunks {
-                if log.send(chunk).await.is_err() {
-                    break;
-                }
+            if let Ok(held) = held
+                && let Err(e) = held.forward(&log).await
+            {
+                tracing::warn!(error = %e, "a member's held log could not be read back");
             }
             let _ = reply.send(outcome.map(|mut o| {
                 o.batch = Some(placement(position));
@@ -440,24 +445,72 @@ fn fewer() -> anyhow::Result<Outcome> {
     ))
 }
 
+/// A member's log from a shared batch, held in an unnamed temporary file, so that a batch of many
+/// members with long logs holds no more memory than one log's chunk in flight.
+struct Held {
+    file: tokio::fs::File,
+    kept: usize,
+    dropped: usize,
+}
+
 /// Hold a member's log from a shared batch, up to [`HELD_LOG_BYTES`], with a marker for the rest.
-async fn hold(mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
-    let mut chunks = Vec::new();
-    let (mut kept, mut dropped) = (0usize, 0usize);
+/// The log is drained to its end even when the file fails, so that the batch never waits on it; a
+/// log that could not be held makes the outcome not the member's own.
+async fn hold(mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> std::io::Result<Held> {
+    use tokio::io::AsyncWriteExt;
+    let mut held = tempfile::tempfile().map(|file| Held {
+        file: tokio::fs::File::from_std(file),
+        kept: 0,
+        dropped: 0,
+    });
     while let Some(chunk) = rx.recv().await {
-        if kept + chunk.len() <= HELD_LOG_BYTES {
-            kept += chunk.len();
-            chunks.push(chunk);
+        let Ok(h) = &mut held else { continue };
+        if h.kept + chunk.len() > HELD_LOG_BYTES {
+            h.dropped += chunk.len();
+        } else if let Err(e) = h.file.write_all(&chunk).await {
+            held = Err(e);
         } else {
-            dropped += chunk.len();
+            h.kept += chunk.len();
         }
     }
-    if dropped > 0 {
-        chunks.push(
-            format!("\n[qed: {dropped} more bytes of the batch's log were dropped]\n").into_bytes(),
-        );
+    let mut held = held?;
+    held.file.flush().await?;
+    Ok(held)
+}
+
+impl Held {
+    /// The bytes held on disk.
+    #[cfg(test)]
+    fn on_disk(&self) -> usize {
+        self.kept
     }
-    chunks
+
+    /// Send the held log to `log`, then the marker for what was dropped.
+    async fn forward(mut self, log: &Sender<Vec<u8>>) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        self.file.seek(std::io::SeekFrom::Start(0)).await?;
+        let mut left = self.kept;
+        while left > 0 {
+            let mut chunk = vec![0; left.min(64 * 1024)];
+            let n = self.file.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            chunk.truncate(n);
+            left -= n;
+            if log.send(chunk).await.is_err() {
+                return Ok(());
+            }
+        }
+        if self.dropped > 0 {
+            let note = format!(
+                "\n[qed: {} more bytes of the batch's log were dropped]\n",
+                self.dropped
+            );
+            let _ = log.send(note.into_bytes()).await;
+        }
+        Ok(())
+    }
 }
 
 /// One member's handle on its group's executor.
@@ -751,6 +804,50 @@ mod tests {
         assert!(logged.try_recv().is_err(), "a log reached the member");
         let given = inner.given.lock().unwrap().clone();
         assert!(given.contains(&"slow-a".to_string()), "{given:?}");
+    }
+
+    /// Review of #274, round 1, security L4: a held log waits on disk, not in memory, and comes
+    /// back byte for byte, with the marker for what went over the bound.
+    #[tokio::test]
+    async fn a_held_log_waits_on_disk_and_comes_back_whole() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let chunk: Vec<u8> = (0..=255u8).cycle().take(1 << 20).collect();
+        let count = HELD_LOG_BYTES / chunk.len();
+        let send = async {
+            for _ in 0..count + 2 {
+                tx.send(chunk.clone()).await.unwrap();
+            }
+            drop(tx);
+        };
+        let (held, ()) = tokio::join!(hold(rx), send);
+        let held = held.unwrap();
+        assert_eq!(held.on_disk(), count * chunk.len());
+        let (out, mut back) = tokio::sync::mpsc::channel(4);
+        let read = async {
+            let mut all = Vec::new();
+            while let Some(c) = back.recv().await {
+                all.extend(c);
+            }
+            all
+        };
+        let (forwarded, all) = tokio::join!(
+            async {
+                let r = held.forward(&out).await;
+                drop(out);
+                r
+            },
+            read
+        );
+        forwarded.unwrap();
+        let (logged, note) = all.split_at(count * chunk.len());
+        assert!(logged.chunks(chunk.len()).all(|c| c == chunk.as_slice()));
+        assert_eq!(
+            String::from_utf8_lossy(note),
+            format!(
+                "\n[qed: {} more bytes of the batch's log were dropped]\n",
+                2 * chunk.len()
+            )
+        );
     }
 
     async fn try_send(
