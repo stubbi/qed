@@ -8,7 +8,7 @@ the engine.
 
 | Binary | Where it runs | What it does |
 | --- | --- | --- |
-| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Ingest, the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
+| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Declared projects (`QED_PROJECTS`), the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
 | `qed-worker sign` | Deployment `qed-signer` in namespace `qed` | Head signing and Rekor anchoring, every `QED_HEAD_INTERVAL_SECS`. The only process with the signing key; it reaches only the database and Rekor |
 | `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
 | `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
@@ -28,15 +28,7 @@ qed-worker sign-head                     sign the head now and anchor it (needs 
                                          signer's role: in production, run it in the qed-signer pod)
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
 qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
-qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
-qed-worker ingest-releases …             a library's release tags as projects
-qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
-qed-worker ingest-formalizations …       registered formalizations, each a project at its commit,
-                                         in its directory, with its comparator configuration
-qed-worker ingest-linked-solutions …     licensed Lake projects that a problem list links at commits
-                                         (both: --dry-run prints what would be queued, needs no
-                                         database; --recorded <dir> reads recorded responses)
-qed-worker submit-project --repo … --commit … [--path …] [--comparator …] --environment …
+qed-worker submit-project --source-id … --repo … --commit … [--path …] [--comparator …] --environment …
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
@@ -49,6 +41,10 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 ```
 
 `qed-verify run` exits 0 on pass, 1 on fail and 3 on fault.
+
+The worker stores candidates from two places: the repositories declared in `QED_PROJECTS` and
+`submit-project`. Outside sources submit through the verification-batch API (ADR 0017); the worker
+has no importer of its own (ADR 0043).
 
 ## Archive a published native release
 
@@ -356,7 +352,7 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 scripts/dev-db.sh                                   # or any Postgres; tests use DATABASE_URL
 export DATABASE_URL=postgres://qed@127.0.0.1:5433/qed
 qed-worker migrate
-qed-worker ingest-catalogue … --limit 30
+qed-worker submit-project --source-id submissions --repo … --commit … --environment …
 QED_CLASSES=S=0,M=1 qed-worker drain
 qed-worker sign-head && qed-worker verify-log
 ```

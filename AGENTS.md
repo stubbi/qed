@@ -59,7 +59,7 @@ When two of these pull in different directions, the earlier one wins.
 | --- | --- |
 | `crates/qed-core` | Domain types, database access (sqlx, Postgres), migrations, hashing, attestations, log signing |
 | `crates/qed-web` | The site (server-rendered HTML), the REST API `/api/v1`, the MCP server `/mcp`, sitemaps, feeds, badges |
-| `crates/qed-worker` | Ingest adapters, the job queue, verification orchestration, re-verification sweeps, log signing |
+| `crates/qed-worker` | Declared projects (`QED_PROJECTS`), the job queue, verification orchestration, re-verification sweeps, log signing |
 | `crates/qed-verify` | The verifier that runs inside a sandboxed job: build, export, multi-kernel replay, statement extraction |
 | `crates/qed-doi` | DOIs for verified records: suffixes, the `dois` table, the DataCite registrar (ADR 0002) |
 | `crates/qed-review` | Model reviews of statements, stored as labelled opinions, within a monthly budget (ADR 0001) |
