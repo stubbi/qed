@@ -7,6 +7,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::export::plain_name;
+
 /// Leave room in the comparator's existing 1 GiB scratch volume and memory limit.
 pub const MAX_BYTES: u64 = 256 << 20;
 
@@ -237,13 +239,13 @@ pub(crate) fn rename_universes(
         distinct(&own) && distinct(to),
         "a universe parameter is named twice"
     );
+    // This reader spells names without quoting their parts. One plain part is spelled the same here
+    // and in QED's parser, and no other name is spelled like it (ADR 0049).
+    if let Some(u) = own.iter().chain(to).find(|u| !plain_name(u)) {
+        anyhow::bail!("the universe parameter {u:?} is not one plain name");
+    }
     let mut params = Vec::new();
     for u in to {
-        // A name of one plain part is spelled the same here and in QED's parser.
-        anyhow::ensure!(
-            !u.is_empty() && !u.contains(['.', '«', '»']),
-            "the universe parameter {u:?} is not a plain name"
-        );
         let i = match names.get(u) {
             Some(&i) => i,
             None => {
@@ -486,6 +488,12 @@ mod tests {
                 crate::pipeline::rename_for_comparator_text(&source, "S", "T", &bad).is_err(),
                 "{bad:?}"
             );
+        }
+        for (a, b) in [("x.y", "v"), ("1a", "v")] {
+            let unusual = polymorphic("S", a, b);
+            let e =
+                crate::pipeline::rename_for_comparator_text(&unusual, "S", "T", &uv).unwrap_err();
+            assert!(e.to_string().contains("not one plain name"), "{a}: {e}");
         }
         let undeclared = source.replace(r#"{"il":2,"param":3}"#, r#"{"il":2,"param":5}"#);
         let e =

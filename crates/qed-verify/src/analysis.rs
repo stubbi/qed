@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::env::Reference;
-use crate::export::{Export, Kind, STANDARD_AXIOMS, hx};
+use crate::export::{Export, Kind, STANDARD_AXIOMS, hx, plain_name};
 use qed_core::witness::DeclarationHashes;
 
 /// A finding that decides the analysis step.
@@ -64,10 +64,19 @@ pub struct PairVerdict {
     pub target_statement_sha256: String,
     /// Whether `lake comparator` can judge this pair once the theorem is named as the target.
     pub comparator_applicable: bool,
-    /// The target's universe parameters, when the theorem names its own otherwise (ADR 0049).
-    /// The comparator's copy of the theorem takes these names.
+    /// The theorem's universe parameters and the target's they were read as, when the two differ
+    /// (ADR 0049). The comparator's copy of the theorem takes the target's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renamed_universes: Option<Vec<String>>,
+    pub universe_renaming: Option<UniverseRenaming>,
+}
+
+/// Universe parameters read as others, position by position (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniverseRenaming {
+    /// The theorem's own, as its declaration lists them.
+    pub own: Vec<String>,
+    /// The target's.
+    pub read_as: Vec<String>,
 }
 
 /// A target must be in the checked part of the challenge export.
@@ -175,22 +184,35 @@ pub fn check_pair(
             c.name, c.level_params, t.level_params
         )));
     }
+    let renamed = c.level_params != t.level_params;
+    if renamed
+        && !c
+            .level_params
+            .iter()
+            .chain(&t.level_params)
+            .all(|n| plain_name(n))
+    {
+        return Err(Finding::Rejected(format!(
+            "statement mismatch: {} has universe parameters {:?}, the target {:?}; QED reads universe parameters as the target's only when each is one plain name",
+            c.name, c.level_params, t.level_params
+        )));
+    }
     // The type in the target's universe names: what the pair records as its statement.
     let ty = solution.type_hash_as(ci, &t.level_params);
     let polarity = match ty {
         Some(ty) if proofs.contains(&ty) => "proof",
         Some(ty) if disproofs.contains(&ty) => "disproof",
         _ => {
-            let renamed = if c.level_params == t.level_params {
-                String::new()
-            } else {
+            let read_as = if renamed {
                 format!(
                     ", its universe parameters {:?} read as the target's {:?}",
                     c.level_params, t.level_params
                 )
+            } else {
+                String::new()
             };
             return Err(Finding::Rejected(format!(
-                "statement mismatch: {} does not state {target} (nor its negation){renamed}",
+                "statement mismatch: {} does not state {target} (nor its negation){read_as}",
                 c.name
             )));
         }
@@ -253,7 +275,10 @@ pub fn check_pair(
         statement_sha256: hx(&statement),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable,
-        renamed_universes: (c.level_params != t.level_params).then(|| t.level_params.clone()),
+        universe_renaming: renamed.then(|| UniverseRenaming {
+            own: c.level_params.clone(),
+            read_as: t.level_params.clone(),
+        }),
     })
 }
 
@@ -364,7 +389,7 @@ fn same_name_one(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable: true,
-        renamed_universes: None,
+        universe_renaming: None,
     })
 }
 
@@ -813,8 +838,10 @@ mod tests {
     /// An export written line by line, handing out the indices of names, levels and expressions.
     struct Lines {
         text: String,
-        names: Vec<String>,
-        levels: Vec<String>,
+        /// Each name by its prefix's index and its last part.
+        names: Vec<(usize, String)>,
+        /// Each level parameter by its name's index; index 0 is the level zero.
+        levels: Vec<usize>,
         exprs: usize,
     }
 
@@ -822,8 +849,8 @@ mod tests {
         fn new() -> Lines {
             Lines {
                 text: r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}"#.to_string() + "\n",
-                names: vec![String::new()],
-                levels: vec!["0".into()],
+                names: vec![(0, String::new())],
+                levels: vec![0],
                 exprs: 0,
             }
         }
@@ -833,23 +860,39 @@ mod tests {
             self.text.push('\n');
         }
 
+        /// The name of one part `s`.
         fn name(&mut self, s: &str) -> usize {
-            if let Some(i) = self.names.iter().position(|n| n == s) {
+            self.name_in(0, s)
+        }
+
+        /// The name with the prefix `pre` (a name's index) and the last part `s`.
+        fn name_in(&mut self, pre: usize, s: &str) -> usize {
+            if let Some(i) = self.names.iter().position(|n| n.0 == pre && n.1 == s) {
                 return i;
             }
-            self.names.push(s.into());
+            self.names.push((pre, s.into()));
             let i = self.names.len() - 1;
-            self.line(&format!(r#"{{"in":{i},"str":{{"pre":0,"str":"{s}"}}}}"#));
+            self.line(&format!(
+                r#"{{"in":{i},"str":{{"pre":{pre},"str":"{s}"}}}}"#
+            ));
             i
         }
 
         /// `0`, or the level parameter `s`.
         fn level(&mut self, s: &str) -> usize {
-            if let Some(i) = self.levels.iter().position(|l| l == s) {
-                return i;
+            if s == "0" {
+                return 0;
             }
             let n = self.name(s);
-            self.levels.push(s.into());
+            self.level_of(n)
+        }
+
+        /// The level parameter named by the name of index `n`.
+        fn level_of(&mut self, n: usize) -> usize {
+            if let Some(i) = self.levels.iter().skip(1).position(|&l| l == n) {
+                return i + 1;
+            }
+            self.levels.push(n);
             let i = self.levels.len() - 1;
             self.line(&format!(r#"{{"il":{i},"param":{n}}}"#));
             i
@@ -899,6 +942,21 @@ mod tests {
     /// The definitions `K.{w} : Sort w` and `Not : Prop → Prop`, and `name.{params}` of type
     /// `∀ (α : Sort a) (β : Sort b) (x : α), K.{b}`, where `a` and `b` are level parameters or `0`.
     fn universe_export(form: Form, name: &str, params: &[&str], a: &str, b: &str) -> Export {
+        universe_export_with(form, name, |x| {
+            let params = params.iter().map(|p| x.name(p)).collect();
+            let level = |x: &mut Lines, l: &str| (l != "0").then(|| x.name(l));
+            let (a, b) = (level(x, a), level(x, b));
+            (params, a, b)
+        })
+    }
+
+    /// [`universe_export`], with names that `names` writes: the theorem's parameters and the
+    /// parameters of `a` and `b` (`None` for `0`), as name indices.
+    fn universe_export_with(
+        form: Form,
+        name: &str,
+        names: impl FnOnce(&mut Lines) -> (Vec<usize>, Option<usize>, Option<usize>),
+    ) -> Export {
         let mut x = Lines::new();
         let w = x.level("w");
         let sort_w = x.expr(&format!(r#""sort":{w}"#));
@@ -912,17 +970,22 @@ mod tests {
         x.line(&format!(
             r#"{{"def":{{"name":{not},"levelParams":[],"type":{prop_to_prop},"value":{prop_to_prop},"hints":"opaque","safety":"safe","all":[{not}]}}}}"#
         ));
-        let (la, lb) = (x.level(a), x.level(b));
+        let (params, a, b) = names(&mut x);
+        let la = a.map_or(0, |n| x.level_of(n));
+        let lb = b.map_or(0, |n| x.level_of(n));
         let sort_a = x.expr(&format!(r#""sort":{la}"#));
         let sort_b = x.expr(&format!(r#""sort":{lb}"#));
         let alpha = x.expr(r#""bvar":1"#);
-        let k_b = x.constant("K", &[b]);
+        let k = x.name("K");
+        let k_b = x.expr(&format!(r#""const":{{"name":{k},"us":[{lb}]}}"#));
         let body = x.forall("x", alpha, k_b);
         let body = x.forall("β", sort_b, body);
         let ty = x.forall("α", sort_a, body);
         let not_c = x.constant("Not", &[]);
         let negation = x.expr(&format!(r#""app":{{"fn":{not_c},"arg":{ty}}}"#));
-        let (n, ps) = (x.name(name), x.params(params));
+        let n = x.name(name);
+        let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        let ps = format!("[{}]", ps.join(","));
         x.line(&match form {
             Form::Theorem => format!(
                 r#"{{"thm":{{"name":{n},"levelParams":{ps},"type":{ty},"value":{alpha},"all":[{n}]}}}}"#
@@ -961,11 +1024,16 @@ mod tests {
             "u_2",
         ))
         .unwrap();
-        let target_names = Some(vec!["u".to_string(), "v".to_string()]);
-        assert_eq!(own.renamed_universes, None);
-        assert_eq!(renamed.renamed_universes, target_names);
+        let read_as = |own: &[&str]| {
+            Some(UniverseRenaming {
+                own: own.iter().map(|s| s.to_string()).collect(),
+                read_as: vec!["u".into(), "v".into()],
+            })
+        };
+        assert_eq!(own.universe_renaming, None);
+        assert_eq!(renamed.universe_renaming, read_as(&["u_1", "u_2"]));
         let as_own = |v: &PairVerdict| PairVerdict {
-            renamed_universes: None,
+            universe_renaming: None,
             ..v.clone()
         };
         assert_eq!(as_own(&renamed), own);
@@ -978,7 +1046,7 @@ mod tests {
         assert_eq!(renamed.statement_sha256, renamed.target_statement_sha256);
         // The renaming is simultaneous: `v, u` for `u, v`, used as `t` uses them.
         let crossed = check(&universe_export(Form::Theorem, "s", &["v", "u"], "v", "u")).unwrap();
-        assert_eq!(crossed.renamed_universes, target_names);
+        assert_eq!(crossed.universe_renaming, read_as(&["v", "u"]));
         assert_eq!(as_own(&crossed), own);
         let disproof = check(&universe_export(
             Form::Disproof,
@@ -1031,6 +1099,43 @@ mod tests {
         }
     }
 
+    /// Universe parameters are read as the target's only when every name on both sides is one plain
+    /// part (ADR 0049). QED spells the two-part name `x.b` and the one-part name `«x.b»` apart, and
+    /// the comparator's copy spells both `x.b`. QED spells the two-part `«1a».«2b»` and the
+    /// one-part `1a».«2b` alike, so a type could name an undeclared parameter that looks declared.
+    #[test]
+    fn only_plain_universe_names_are_read_as_the_targets() {
+        let reference = no_reference();
+        let challenge = universe_export(Form::Theorem, "t", &["u", "v"], "u", "v");
+        let alike = universe_export_with(Form::Theorem, "s", |x| {
+            let pre = x.name("x");
+            let (two, one) = (x.name_in(pre, "b"), x.name("x.b"));
+            (vec![two, one], Some(two), Some(one))
+        });
+        let lookalike = universe_export_with(Form::Theorem, "s", |x| {
+            let pre = x.name("1a");
+            let (two, one, v) = (x.name_in(pre, "2b"), x.name("1a».«2b"), x.name("v"));
+            (vec![two, v], Some(one), Some(v))
+        });
+        for (solution, names) in [(&alike, ["x.b", "«x.b»"]), (&lookalike, ["«1a».«2b»", "v"])]
+        {
+            let i = solution.index_of("s").unwrap();
+            assert_eq!(solution.consts[i].level_params, names);
+            let r = check_pair(&challenge, solution, "t", &["s".into()], &reference);
+            assert!(
+                matches!(&r, Err(Finding::Rejected(m)) if m.starts_with("statement mismatch") && m.contains("plain")),
+                "{names:?}: {r:?}"
+            );
+        }
+        // A name kept as the target's own is no renaming, and need not be plain.
+        let unusual = |name: &str| universe_export(Form::Theorem, name, &["x.b", "v"], "x.b", "v");
+        let kept = check_pair(&unusual("t"), &unusual("s"), "t", &["s".into()], &reference);
+        assert!(
+            matches!(&kept, Ok(v) if v.universe_renaming.is_none()),
+            "{kept:?}"
+        );
+    }
+
     /// A hypothesis `def H.{u} : Prop`, stated as `H.{u_1}`, is the same claim; `H.{0}` is not.
     #[test]
     fn a_prop_definition_matches_up_to_renaming_its_universe_parameters() {
@@ -1068,10 +1173,16 @@ mod tests {
         };
         let own = check(&["u"], "u").unwrap();
         let renamed = check(&["u_1"], "u_1").unwrap();
-        assert_eq!(renamed.renamed_universes, Some(vec!["u".to_string()]));
+        assert_eq!(
+            renamed.universe_renaming,
+            Some(UniverseRenaming {
+                own: vec!["u_1".into()],
+                read_as: vec!["u".into()],
+            })
+        );
         assert_eq!(
             PairVerdict {
-                renamed_universes: None,
+                universe_renaming: None,
                 ..renamed
             },
             own

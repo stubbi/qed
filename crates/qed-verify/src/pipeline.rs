@@ -2306,15 +2306,7 @@ async fn analyze_pair(
                 let Some(v) = vs.into_iter().next() else {
                     return (StepVerdict::Fault, "the check named no theorem".into(), out);
                 };
-                log.extend_from_slice(
-                    format!(
-                        "{} is a {} of {target}\ntype_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
-                        v.theorem, v.polarity, v.type_sha256, v.statement_sha256, v.axioms
-                    )
-                    .as_bytes(),
-                );
-                out.insert("type_sha256".into(), json!(v.type_sha256));
-                out.insert("statement_sha256".into(), json!(v.statement_sha256));
+                record_pair_verdict(&v, &target, &mut out, log);
                 shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
                 pv = Some(v);
                 (StepVerdict::Ok, String::new(), out)
@@ -2331,6 +2323,41 @@ async fn analyze_pair(
         exports: ex,
         reference_constants: rc,
     }
+}
+
+/// What the analyze step records of a pair's verdict: its hashes and axioms, and, only when the
+/// theorem's universe parameters were read as the target's, which as which (ADR 0049). A run
+/// without a renaming records what it recorded before.
+fn record_pair_verdict(
+    v: &PairVerdict,
+    target: &str,
+    out: &mut BTreeMap<String, Value>,
+    log: &mut Vec<u8>,
+) {
+    log.extend_from_slice(format!("{} is a {} of {target}\n", v.theorem, v.polarity).as_bytes());
+    if let Some(r) = &v.universe_renaming {
+        log.extend_from_slice(
+            format!(
+                "universe parameters {:?} read as the target's {:?}\n",
+                r.own, r.read_as
+            )
+            .as_bytes(),
+        );
+        out.insert("universe_parameters".into(), universe_parameters(r));
+    }
+    log.extend_from_slice(
+        format!(
+            "type_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
+            v.type_sha256, v.statement_sha256, v.axioms
+        )
+        .as_bytes(),
+    );
+    out.insert("type_sha256".into(), json!(v.type_sha256));
+    out.insert("statement_sha256".into(), json!(v.statement_sha256));
+}
+
+fn universe_parameters(r: &analysis::UniverseRenaming) -> Value {
+    json!({"own": r.own, "read_as": r.read_as})
 }
 
 /// `compare:comparator` as it will be recorded: a command to run, or the reason it does not run.
@@ -2370,7 +2397,11 @@ fn comparator_command(
     let dir = w.join("comparator");
     mkdir(&dir)?;
     use crate::comparator_derivation::{self, Identity};
-    let universes: &[String] = p.renamed_universes.as_deref().unwrap_or_default();
+    let universes: &[String] = p
+        .universe_renaming
+        .as_ref()
+        .map(|r| r.read_as.as_slice())
+        .unwrap_or_default();
     let tmp = dir.join("tmp");
     let local = ctx.comparator_derive_canary && !cmp.counts && spec.style == PairStyle::Statement;
     let mut derivation = None;
@@ -2409,7 +2440,12 @@ fn comparator_command(
         PairStyle::Statement => vec![spec.target.clone()],
         PairStyle::SameName => spec.theorem_names.clone(),
     };
+    // A comparator that counts must run: a copy it cannot be given is a fault, never "not
+    // applicable", or a submission could switch it off (ADR 0035, ADR 0049).
     let sol = match prep {
+        Err(e) if cmp.counts => {
+            return Ok(CompareStep::Fault(format!("comparator preparation: {e}")));
+        }
         Err(e) => return Ok(CompareStep::Unrun(format!("not applicable: {e}"))),
         Ok(sol) => sol,
     };
@@ -2492,6 +2528,9 @@ fn comparator_command(
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
+    if let Some(r) = &p.universe_renaming {
+        outputs.insert("universe_parameters".into(), universe_parameters(r));
+    }
     if let Some((original, expected)) = derivation {
         outputs.insert(
             "original_solution_export_sha256".into(),

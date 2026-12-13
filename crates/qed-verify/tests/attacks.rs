@@ -540,6 +540,77 @@ attack!(
     "statement mismatch"
 );
 attack!(
+    n24_universe_alike_names,
+    "new",
+    "n24_universe_alike_names.lean",
+    stmt("StatementUniverseLift.lean"),
+    FAIL,
+    "plain name"
+);
+
+/// The kernels refuse this theorem; the analysis must refuse it on its own (ADR 0049).
+#[test]
+fn n25_universe_undeclared_lookalike() {
+    let Some(a) = attempt(
+        &stmt("StatementUniverseLift.lean"),
+        &fixtures()
+            .join("new")
+            .join("n25_universe_undeclared_lookalike.lean"),
+        None,
+    ) else {
+        return;
+    };
+    non_pass(&a, FAIL, "");
+    let analyze = a.steps.iter().find(|s| s.name == "analyze").unwrap();
+    assert_eq!(analyze.verdict, StepVerdict::Rejected, "{}", analyze.reason);
+    assert!(
+        analyze.reason.starts_with("statement mismatch"),
+        "{}",
+        analyze.reason
+    );
+}
+
+/// A comparator that counts is never switched off: it ran, or the run faulted.
+fn counted_comparator_ran(a: &Attestation) {
+    for s in a
+        .steps
+        .iter()
+        .filter(|s| s.counts && s.name.starts_with("compare:comparator"))
+    {
+        assert_ne!(
+            s.verdict,
+            StepVerdict::NotApplicable,
+            "{}: {}",
+            s.name,
+            s.reason
+        );
+    }
+}
+
+/// Where the comparator counts, a proof that also declares `QED.Statement.main.helper` faults,
+/// because QED cannot give the comparator its copy under the target's name. Elsewhere it is a proof
+/// like any other.
+#[test]
+fn n26_target_name_taken() {
+    let Some(a) = attempt(
+        &fixtures().join("good/Statement.lean"),
+        &fixtures().join("new").join("n26_target_name_taken.lean"),
+        None,
+    ) else {
+        return;
+    };
+    counted_comparator_ran(&a);
+    let counted = a
+        .steps
+        .iter()
+        .any(|s| s.counts && s.name.starts_with("compare:comparator"));
+    if counted {
+        non_pass(&a, FAULT, "comparator preparation");
+    } else {
+        assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    }
+}
+attack!(
     n04_trust_compiler,
     "new",
     "n04_trust_compiler.lean",

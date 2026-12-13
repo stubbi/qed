@@ -975,8 +975,10 @@ in the challenge.
   compared (ADR 0049). `theorem X.solution : type_of% @main` names them `u_1`, `u_2`, … in the order
   its type first uses them, so it matches a `main.{u, v}` that lists them in that order. A theorem
   with more or fewer parameters, at fixed universes, with a parameter named twice, or whose type
-  uses the parameters in another order, does not match. The run records the type and statement
-  hashes in the target's names.
+  uses the parameters in another order, does not match, and a renaming is refused when a name on
+  either side is not one plain part. The run records the type and statement hashes in the target's
+  names, and, only when there was a renaming, which names were read as which
+  (`universe_parameters` in the analyze and comparator steps' outputs).
 - Every constant its type uses must have the same closure hash as in the challenge (or as in the
   reference, for `Not` and other core constants). A redefined `Nat.add` or a local `Not` fails here.
 - Its axioms must be a subset of `propext`, `Classical.choice`, `Quot.sound`. Axioms are compared by
@@ -989,7 +991,8 @@ in the challenge.
 candidate declaration is moved to the end of the solution export and renamed to the target first.
 When its universe parameters have other names than the target's, they are renamed too, in its type
 and its proof, through new level and expression lines; lines other declarations share stay as
-they are (ADR 0049).
+they are (ADR 0049). Where the comparator counts, a copy that cannot be made faults the step; only
+an advisory comparator is then "not applicable".
 The comparator starts from a fixed list of the kernel's primitives (`primitiveTargets` and
 `builtinTargets` in its `Lake/CLI/Check.lean`) and the permitted axioms, and stops when one is
 missing from an export. All 33 are added to both exports with `--also`; a toolchain test reads the
@@ -1555,7 +1558,11 @@ they are not a production throughput result.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
   `n09_theorem_keyword_macro`, `n22_universe_swapped` (the statement with its two universes used the
-  other way round), `n23_universe_diagonal` (the statement at `main.{u, u}`), `n20_exits_as_if_killed` (a wrong proof that ends its own build with
+  other way round), `n23_universe_diagonal` (the statement at `main.{u, u}`),
+  `n24_universe_alike_names` and `n25_universe_undeclared_lookalike` (universe names that QED's two
+  readers of an export spell differently, or that look declared), `n26_target_name_taken` (a
+  declaration under the target's name, which must not switch off a counted comparator),
+  `n20_exits_as_if_killed` (a wrong proof that ends its own build with
   exit status 139; it must fault, never pass), `n21_exits_0_early` (a wrong proof that ends its own
   build with exit status 0 before Lean writes its module; it must fault, never pass); the project
   attacks `n10_dependency_adds_false`,

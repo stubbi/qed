@@ -716,11 +716,15 @@ impl Export {
 
     /// The hash of declaration `i`'s type with its universe parameters renamed to `to`, position by
     /// position and all at once (ADR 0049). `None` when the two lists differ in length, when either
-    /// names a parameter twice, or when the type mentions a level parameter the declaration does not
-    /// list: no renaming makes those the statement of a declaration with the parameters `to`.
+    /// names a parameter twice, when the type mentions a level parameter the declaration does not
+    /// list, or when the lists differ and a name in either is not [`plain_name`]: no renaming makes
+    /// those the statement of a declaration with the parameters `to`.
     pub fn type_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
         let c = &self.consts[i];
         if c.level_params.len() != to.len() || named_twice(&c.level_params) || named_twice(to) {
+            return None;
+        }
+        if c.level_params != to && !c.level_params.iter().chain(to).all(|n| plain_name(n)) {
             return None;
         }
         let rename: HashMap<&str, &str> = c
@@ -1460,20 +1464,24 @@ pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
 
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
 fn escape_part(part: &str) -> String {
-    let plain = !part.is_empty()
-        && part
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && part
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
-        && !part.contains('.');
-    if plain {
+    if plain_name(part) {
         part.to_string()
     } else {
         format!("«{part}»")
     }
+}
+
+/// Whether `name` is one part that Lean prints without quoting: a letter or `_`, then letters,
+/// digits, `_`, `'`, `!` or `?`. Such a name is spelled the same by QED's parser, which quotes the
+/// other parts, and by a reader that joins parts with `.` and quotes nothing; no other name is
+/// spelled like it by either.
+pub(crate) fn plain_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
 fn join_name(pre: &str, part: &str) -> String {
@@ -1883,6 +1891,37 @@ mod tests {
         let i = undeclared.index_of("t").unwrap();
         assert_eq!(undeclared.consts[i].level_params, vec!["u_1", "x"]);
         assert_eq!(undeclared.type_hash_as(i, &uv), None);
+    }
+
+    /// A renaming reads only plain one-part names as others (ADR 0049), the names every reader of
+    /// an export spells alike. Names kept as they are need not be plain.
+    #[test]
+    fn only_plain_universe_names_are_renamed() {
+        let e = Export::parse(polymorphic("x.y", "v").as_bytes(), Limits::default()).unwrap();
+        let t = e.index_of("t").unwrap();
+        let own = vec!["«x.y»".to_string(), "v".to_string()];
+        assert_eq!(e.consts[t].level_params, own);
+        assert_eq!(e.type_hash_as(t, &own), Some(e.type_hash(&e.consts[t])));
+        assert_eq!(e.type_hash_as(t, &["u".into(), "v".into()]), None);
+        let plain = Export::parse(polymorphic("u_1", "u_2").as_bytes(), Limits::default()).unwrap();
+        let r = plain.index_of("t").unwrap();
+        for to in [["«x.y»", "v"], ["u", "x.y"], ["1u", "v"], ["u", ""]] {
+            let to: Vec<String> = to.iter().map(|s| s.to_string()).collect();
+            assert_eq!(plain.type_hash_as(r, &to), None, "{to:?}");
+        }
+        for (name, is_plain) in [
+            ("u", true),
+            ("u_1", true),
+            ("u₁", true),
+            ("α'", true),
+            ("x.y", false),
+            ("«x.y»", false),
+            ("1a", false),
+            ("1", false),
+            ("", false),
+        ] {
+            assert_eq!(plain_name(name), is_plain, "{name}");
+        }
     }
 
     #[test]

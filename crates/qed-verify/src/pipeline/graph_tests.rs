@@ -1388,3 +1388,179 @@ async fn kernels_run_at_once_in_their_places() {
     assert!(skipped.iter().all(|s| s.verdict == StepVerdict::Skipped));
     assert_eq!(executor.commands.lock().unwrap().len(), ran);
 }
+
+/// A verdict of `S` for `T`, as the analysis would give it, with the universe parameters `own`
+/// read as `read_as` when they differ.
+fn verdict(own: &[&str], read_as: &[&str]) -> PairVerdict {
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    PairVerdict {
+        theorem: "S".into(),
+        polarity: "proof".into(),
+        axioms: vec![],
+        type_sha256: "aa".into(),
+        statement_sha256: "bb".into(),
+        target_statement_sha256: "bb".into(),
+        comparator_applicable: true,
+        universe_renaming: (own != read_as).then(|| analysis::UniverseRenaming {
+            own: names(own),
+            read_as: names(read_as),
+        }),
+    }
+}
+
+/// The analyze step records a renaming of universe parameters only when there is one, so the
+/// record of every other run stays as it was (ADR 0049).
+#[test]
+fn the_analysis_records_a_universe_renaming_only_when_there_is_one() {
+    let (mut out, mut log) = (BTreeMap::new(), Vec::new());
+    record_pair_verdict(&verdict(&["u"], &["u"]), "T", &mut out, &mut log);
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "S is a proof of T\ntype_sha256 aa\nstatement_sha256 bb\naxioms []\n"
+    );
+    assert_eq!(
+        out.keys().collect::<Vec<_>>(),
+        ["statement_sha256", "type_sha256"]
+    );
+    let (mut out, mut log) = (BTreeMap::new(), Vec::new());
+    record_pair_verdict(&verdict(&["u_1"], &["u"]), "T", &mut out, &mut log);
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "S is a proof of T\nuniverse parameters [\"u_1\"] read as the target's [\"u\"]\ntype_sha256 aa\nstatement_sha256 bb\naxioms []\n"
+    );
+    assert_eq!(
+        out["universe_parameters"],
+        json!({"own": ["u_1"], "read_as": ["u"]})
+    );
+}
+
+/// `S.{u_1} : Sort u_1 → Sort u_1`.
+fn polymorphic_solution() -> String {
+    r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"x"}}
+{"in":2,"str":{"pre":0,"str":"u_1"}}
+{"in":3,"str":{"pre":0,"str":"S"}}
+{"il":1,"param":2}
+{"ie":0,"sort":1}
+{"ie":1,"forallE":{"name":1,"type":0,"body":0,"binderInfo":"default"}}
+{"thm":{"name":3,"levelParams":[2],"type":1,"value":0,"all":[3]}}
+"#
+    .into()
+}
+
+/// [`comparator_command`] for [`pair`] with `verdict` and the solution export `solution`, under a
+/// comparator that counts or not.
+fn compare_step(root: &Path, counts: bool, verdict: &PairVerdict, solution: &str) -> CompareStep {
+    let mut env = environment(root);
+    env.comparator.as_mut().unwrap().counts = counts;
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: String::new(),
+        export_sha256: String::new(),
+        constants: Default::default(),
+    };
+    let executor = Fake {
+        places: 1,
+        script: all_exit_0,
+        exports: true,
+        replay_fallback: None,
+        commands: Mutex::default(),
+    };
+    let blobs = LocalBlobStore::new(root.join("blobs"));
+    let times = Times::default();
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("exports")).unwrap();
+    let (ch, sol) = (
+        work.join("exports/challenge.ndjson"),
+        work.join("exports/solution.ndjson"),
+    );
+    std::fs::write(&ch, identity("T")).unwrap();
+    std::fs::write(&sol, solution).unwrap();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256: String::new(),
+        executor: &executor,
+        blobs: &blobs,
+        observer: &times,
+        work,
+        run_id: "graph-test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
+        library_replay: None,
+        modules: None,
+    };
+    comparator_command(&ctx, &pair(), false, Some(verdict), &ch, &sol, &[]).unwrap()
+}
+
+/// A submission cannot switch off a comparator that counts. A copy for it that cannot be made
+/// (here because the solution declares `T.helper`, so its export has the name `T`, or because the
+/// copy cannot take the target's universe parameters) is a fault where it counts, and is not
+/// applicable only where it is advisory.
+#[test]
+fn a_counted_comparator_whose_copy_cannot_be_made_faults() {
+    let helper = identity("S")
+        + "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"T\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"helper\"}}\n";
+    for (solution, v, why) in [
+        (helper, verdict(&[], &[]), "already has T"),
+        (
+            identity("S"),
+            verdict(&["u_1"], &["u"]),
+            "universe parameters",
+        ),
+    ] {
+        for counts in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            match (counts, compare_step(root.path(), counts, &v, &solution)) {
+                (true, CompareStep::Fault(m)) => assert!(m.contains(why), "{m}"),
+                (false, CompareStep::Unrun(m)) => {
+                    assert!(m.starts_with("not applicable") && m.contains(why), "{m}")
+                }
+                (_, CompareStep::Run(..)) => panic!("{why}, counts {counts}: ran"),
+                (_, CompareStep::Unrun(m) | CompareStep::Fault(m)) => {
+                    panic!("{why}, counts {counts}: {m}")
+                }
+            }
+        }
+    }
+}
+
+/// The comparator step records the universe renaming its copy was made with (ADR 0049), whether
+/// it counts or not, and nothing more when there is none.
+#[test]
+fn the_comparator_records_the_universe_renaming_of_its_copy() {
+    for counts in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let renamed = compare_step(
+            root.path(),
+            counts,
+            &verdict(&["u_1"], &["u"]),
+            &polymorphic_solution(),
+        );
+        let CompareStep::Run(_, outputs) = renamed else {
+            panic!("the copy was not made")
+        };
+        assert_eq!(
+            outputs["universe_parameters"],
+            json!({"own": ["u_1"], "read_as": ["u"]})
+        );
+        let copy =
+            std::fs::read_to_string(root.path().join("work/exports/solution-as-target.ndjson"))
+                .unwrap();
+        assert!(copy.contains(r#""str":"u""#), "{copy}");
+        let root = tempfile::tempdir().unwrap();
+        let plain = compare_step(root.path(), counts, &verdict(&[], &[]), &identity("S"));
+        let CompareStep::Run(_, outputs) = plain else {
+            panic!("the copy was not made")
+        };
+        assert!(!outputs.contains_key("universe_parameters"));
+    }
+}
