@@ -3,12 +3,14 @@
 //!
 //! A text is a licence QED recognises only when all of it is that licence: it matches the
 //! licence's SPDX template (the SPDX License List's matching guidelines, with its variable parts
-//! and optional parts) after letter case, quotes, dashes and white space are made uniform, and
-//! nothing is left over but copyright lines and a title. A text that holds a licence and more,
+//! and optional parts) after letter case, quotes, dashes, brackets, white space, URLs and the Free
+//! Software Foundation's addresses are made uniform, and nothing is left over but copyright lines
+//! and a title. A text that holds a licence and more,
 //! such as another licence or a clause that takes a right away, is no licence QED recognises. An
 //! `SPDX-License-Identifier` line counts when it names exactly one recognised licence and the rest
 //! of the file is that licence's text or only copyright lines.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::bytes::{Regex, RegexBuilder};
@@ -107,13 +109,43 @@ const KNOWN: [Known; 14] = [
 
 /// Each known licence's template as one expression over normalised text; `None` for one that does
 /// not compile, which then matches nothing (a test compiles them all).
-static MATCHERS: LazyLock<Vec<Option<Regex>>> =
-    LazyLock::new(|| KNOWN.iter().map(|k| template_regex(k.template)).collect());
+static MATCHERS: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
+    KNOWN
+        .iter()
+        .map(|k| template_regex(&template_of(k)))
+        .collect()
+});
 
 /// Copyright notices, where a template has its copyright line: whole lines that start as a
-/// copyright notice does, so that no other text passes for one.
+/// copyright notice does, each of which may run on to one short line, so that no other text
+/// passes for one.
 const COPYRIGHT_LINES: &str =
-    r"(?:(?:copyright|\(c\)|all rights reserved)[^\n]{0,300}(?:\n|$)\s*)*";
+    r"(?:(?:copyright|\(c\)|all rights reserved)[^\n]{0,300}(?:\n|$)(?:[^\n]{1,100}(?:\n|$))?\s*)*";
+/// What [`normalise`] writes for each of the addresses the Free Software Foundation has used in
+/// its licences.
+const FSF_ADDRESS: &str = "<free software foundation address>";
+/// A URL whose path ends in `/`, and what follows it. The end of a text is no URL's end: a
+/// template's text can stop inside a URL that a variable part continues, so a template's URL that
+/// ends a piece of its text keeps its `/`, and the expression makes it optional.
+static URL_SLASH: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r#"(http://[^\s<>()"]*?)/+([.,;]?[\s<>()"])"#).ok());
+/// The Free Software Foundation's addresses, as normalised text: its street addresses since 1989
+/// and its web address.
+static FSF_ADDRESSES: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?:51\s+franklin\s+st(?:reet|\.)?|59\s+temple\s+place|675\s+mass(?:achusetts)?\s+ave(?:nue|\.)?)",
+        r"(?:\s*,?\s*-?\s*(?:fifth\s+floor|suite\s+330))?\s*,?\s*(?:boston|cambridge)\s*,?\s*ma\s*,?",
+        r"\s*0[0-9]{4}(?:-[0-9]{4})?(?:\s*,?\s*usa)?",
+        r"|<http://(?:www\.)?fsf\.org/?>",
+    ))
+    .ok()
+});
+/// Where the FSF's notices send a reader without a copy of the licence: to gnu.org in its later
+/// texts, by post to the FSF in its earlier ones. [`normalise`] writes the earlier form for both,
+/// without the sentence's full stop, which the LGPL 2.1's template leaves out.
+static SEE_GNU_ORG: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"if\s+not,\s+see\s+<http://www\.gnu\.org/licenses>\.?").ok()
+});
 /// The longest text a variable part of a template may stand for, where the template allows any.
 const MAX_VARIABLE: usize = 200;
 
@@ -165,9 +197,11 @@ pub fn recognise(text: &str) -> Option<&'static str> {
     }
 }
 
-/// Text as the matching compares it: lower case, one kind of quote and of dash, `(c)` for the
-/// copyright sign, `http` for `https`, `license` for `licence`, single spaces, trimmed lines without
-/// Markdown heading marks or a box of `*`, and no empty lines or rules.
+/// Text as the matching compares it: lower case, one kind of quote and of dash (a run of either is
+/// one), `[]` for `{}`, `(c)` for the copyright sign, `http` for `https`, `license` for `licence`,
+/// URLs without a trailing `/`, one placeholder for every address of the Free Software Foundation,
+/// `)(` for `) (`, single spaces, trimmed lines without Markdown heading marks or a box of `*`, and no empty lines
+/// or rules.
 fn normalise(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -194,6 +228,8 @@ fn normalise(text: &str) -> String {
                 | '`' | '\u{00b4}' | '\'' => '"',
                 '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
                 | '\u{2212}' => '-',
+                '{' => '[',
+                '}' => ']',
                 c => c,
             };
             if c.is_whitespace() {
@@ -204,8 +240,8 @@ fn normalise(text: &str) -> String {
                 out.push(' ');
                 space = false;
             }
-            if c == '"' && out.ends_with('"') {
-                // ``as is'' is one quotation.
+            if (c == '"' || c == '-') && out.ends_with(c) {
+                // ``as is'' is one quotation, and `--` one dash.
                 continue;
             }
             if c == '\u{00a9}' {
@@ -215,8 +251,45 @@ fn normalise(text: &str) -> String {
             }
         }
     }
-    out.replace("https://", "http://")
+    let out = out
+        .replace("https://", "http://")
         .replace("licence", "license")
+        .replace(") (", ")(")
+        .replace(")\n(", ")(");
+    let out = match URL_SLASH.as_ref() {
+        Some(re) => re.replace_all(&out, "${1}${2}").into_owned(),
+        None => out,
+    };
+    let out = match SEE_GNU_ORG.as_ref() {
+        Some(re) => re
+            .replace_all(&out, "if not, write to the free software foundation, inc., 51 franklin street, boston, ma 02110")
+            .into_owned(),
+        None => out,
+    };
+    match FSF_ADDRESSES.as_ref() {
+        Some(re) => re.replace_all(&out, FSF_ADDRESS).into_owned(),
+        None => out,
+    }
+}
+
+/// The template a licence is matched against: SPDX's, except that the Apache License's appendix
+/// may also be left out up to its boilerplate notice. The appendix tells users to fill in that
+/// notice and to copy it, and licence files often end with the filled notice alone.
+fn template_of(k: &Known) -> Cow<'static, str> {
+    const APPENDIX: &str = "<<beginOptional>> APPENDIX:";
+    const INSTRUCTIONS_END: &str = "third-party archives.";
+    if k.spdx != "Apache-2.0" {
+        return Cow::Borrowed(k.template);
+    }
+    Cow::Owned(
+        k.template
+            .replacen(APPENDIX, &format!("<<beginOptional>>{APPENDIX}"), 1)
+            .replacen(
+                INSTRUCTIONS_END,
+                &format!("{INSTRUCTIONS_END}<<endOptional>>"),
+                1,
+            ),
+    )
 }
 
 /// The text without its first line, when that line reads as a title: short, naming a licence, and
@@ -285,7 +358,11 @@ fn bounded(pattern: &str) -> String {
     let long = Regex::new(r"\{(\d+),(\d*)\}").ok();
     let mut out = pattern
         .replace(['\'', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}'], "\"")
-        .replace("https", "http")
+        .replace("https", "http");
+    if let Some(re) = URL_SLASH.as_ref() {
+        out = re.replace_all(&out, "${1}${2}").into_owned();
+    }
+    out = out
         .replace(".*", &format!(".{{0,{MAX_VARIABLE}}}"))
         .replace(".+", &format!(".{{1,{MAX_VARIABLE}}}"));
     if let Some(long) = long {
@@ -316,7 +393,10 @@ fn template_regex(template: &str) -> Option<Regex> {
             Part::Text(text) => {
                 let mut words: Vec<String> = normalise(text)
                     .split_whitespace()
-                    .map(regex::escape)
+                    .map(|w| match w.contains("http://") && w.ends_with('/') {
+                        true => format!("{}?", regex::escape(w)),
+                        false => regex::escape(w),
+                    })
                     .collect();
                 // A template's own "Copyright" before its copyright variable is part of the
                 // copyright lines that stand for it.
@@ -338,6 +418,17 @@ fn template_regex(template: &str) -> Option<Regex> {
             Part::Variable {
                 name: "copyright", ..
             } => pattern.push_str(COPYRIGHT_LINES),
+            Part::Variable {
+                name: "freeSoftwareFoundationAddress",
+                pattern: p,
+            } => {
+                pattern.push_str(&format!(
+                    "(?:{}|(?i:{}))",
+                    regex::escape(FSF_ADDRESS),
+                    bounded(p)
+                ));
+                pattern.push_str(r"\s*");
+            }
             Part::Variable { pattern: p, .. } => {
                 pattern.push_str(&format!("(?i:{})", bounded(p)));
                 pattern.push_str(r"\s*");
@@ -534,6 +625,43 @@ mod tests {
             })
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Forms that say the same thing read the same once normalised.
+    #[test]
+    fn equivalent_forms_normalise_alike() {
+        for (a, b) in [
+            ("reason\u{2013}for example", "reason--for example"),
+            (
+                "brackets \"[]\" Copyright [yyyy]",
+                "brackets \"{}\" Copyright {yyyy}",
+            ),
+            (
+                "refer to <https://unlicense.org/>",
+                "refer to <http://unlicense.org>",
+            ),
+            ("Section 2(a)(4) never", "Section 2(a)\n(4) never"),
+            (
+                "Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA",
+                "Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA",
+            ),
+            (
+                "Foundation, Inc.\n51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA",
+                "Foundation, Inc.\n<https://fsf.org/>",
+            ),
+            (
+                "if not, write to the Free Software Foundation, Inc., 51 Franklin Street, \
+                 Fifth Floor, Boston, MA 02110-1301 USA",
+                "if not, see <https://www.gnu.org/licenses/>.",
+            ),
+        ] {
+            assert_eq!(normalise(a), normalise(b), "{a:?}");
+        }
+        // A path that goes on keeps its slashes.
+        assert_eq!(
+            normalise("<https://www.gnu.org/licenses/why-not-lgpl.html>"),
+            "<http://www.gnu.org/licenses/why-not-lgpl.html>"
+        );
     }
 
     #[test]

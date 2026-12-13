@@ -166,8 +166,10 @@ The worker reads these files with bounded sizes and checks them without git:
   of its path, and all of its text is one licence QED recognises (`qed_core::licence::recognise`):
   it matches that licence's SPDX template (the SPDX License List's, with its variable and optional
   parts, each variable part standing for at most 200 characters) once letter case, quotes, dashes,
-  white space, rules and boxes of `*` are made uniform, with nothing left over but copyright lines
-  and a title. A text that holds a licence and more, such as another licence or a clause that takes
+  brackets, white space, rules, boxes of `*`, a URL's trailing `/` and the Free Software
+  Foundation's addresses are made uniform, with nothing left over but copyright lines and a
+  title. The Apache License may end with its boilerplate notice filled in and the appendix's
+  instructions left out, as the appendix asks. A text that holds a licence and more, such as another licence or a clause that takes
   a right away (the JSON licence, the Commons Clause), is no licence QED recognises. An
   `SPDX-License-Identifier` line counts when it names exactly one recognised licence and the rest
   of the file is that licence's text or only copyright lines;

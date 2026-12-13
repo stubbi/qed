@@ -1212,8 +1212,10 @@ The worker then reads the step's files with bounded sizes (`qed_verify::source_c
    `COPYING`) must be a regular file of at most 1 MiB whose bytes hash to the blob id its path has,
    and all of its text must be one licence QED recognises (`qed_core::licence::recognise`): it
    matches the licence's SPDX template, with its variable and optional parts, once case, quotes,
-   dashes, white space, rules and boxes of `*` are made uniform, and nothing is left but copyright
-   lines and a title. A text that holds a licence and more is none. An `SPDX-License-Identifier`
+   dashes, brackets, white space, rules, boxes of `*`, a URL's trailing `/` and the Free Software
+   Foundation's addresses are made uniform, and nothing is left but copyright lines and a title.
+   The Apache License may end with its boilerplate notice filled in and the appendix's
+   instructions left out. A text that holds a licence and more is none. An `SPDX-License-Identifier`
    line counts when it names one recognised licence and the rest is its text or copyright lines;
 4. if the root has a notice (`NOTICE`, `NOTICE.md` or `NOTICE.txt`), it must be a regular file of at
    most 64 KiB of UTF-8 without NUL whose bytes hash to its blob id. QED never confirms a source
