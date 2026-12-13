@@ -560,7 +560,7 @@ async fn claiming_followers_reads_only_the_groups_size() -> anyhow::Result<()> {
             .execute(&pool)
             .await?;
     }
-    for (owner, rows, most) in [(a, 49, 1500), (b, 0, 50), (c, 1, 50)] {
+    for (owner, rows, most) in [(a, 49_u32, 1500), (b, 0, 50), (c, 1, 50)] {
         let mut tx = pool.begin().await?;
         let plan: serde_json::Value = sqlx::query_scalar(&format!(
             "explain (analyze, buffers, format json) {FOLLOWER_IDS}"
@@ -576,7 +576,12 @@ async fn claiming_followers_reads_only_the_groups_size() -> anyhow::Result<()> {
         let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
             + root["Shared Read Blocks"].as_u64().unwrap();
         eprintln!("followers of {owner}: {buffers} blocks");
-        assert_eq!(root["Actual Rows"], rows, "{plan}");
+        // Some servers report rows as a float (49.0), others as an integer.
+        assert_eq!(
+            root["Actual Rows"].as_f64(),
+            Some(f64::from(rows)),
+            "{plan}"
+        );
         assert!(!plan.to_string().contains("Seq Scan"), "{plan}");
         assert!(buffers < most, "{buffers} blocks: {plan}");
         tx.rollback().await?;
