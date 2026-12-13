@@ -739,7 +739,7 @@ async fn public_candidate(
     .execute(&mut **tx)
     .await?;
     let project = super::registry::ensure_project(
-        &mut **tx,
+        tx,
         rules::SOURCE,
         &ProjectClaim::repository(&source.repository).map_err(|e| anyhow::anyhow!("{e}"))?,
     )
