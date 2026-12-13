@@ -182,6 +182,26 @@ enum Cmd {
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
+    /// Run the members of one batch of a pair group, one after another, each in a sandbox of its
+    /// own, and write their report (what a batch pod runs; ADR 0046).
+    #[command(hide = true)]
+    Batch {
+        /// The plan the worker wrote.
+        #[arg(long)]
+        plan: PathBuf,
+        /// The plan's SHA-256, from the worker; a plan with other bytes runs nothing.
+        #[arg(long)]
+        plan_sha256: String,
+        /// An empty directory that no member binds, for the report and the members' logs.
+        #[arg(long)]
+        report: PathBuf,
+        /// Seconds the batch may take; a member starts only with its whole limit left.
+        #[arg(long)]
+        seconds: u64,
+        /// `nested` (bubblewrap in a user namespace, no privilege) or `none`.
+        #[arg(long, default_value = "nested")]
+        sandbox: String,
+    },
     /// Move a run's files into or out of its volume, as a plan from the worker says (what a
     /// `collect` Job runs; docs/verification.md, "Kubernetes").
     #[command(hide = true)]
@@ -354,6 +374,34 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 bytes.len()
             );
         }
+        Cmd::Batch {
+            plan,
+            plan_sha256,
+            report,
+            seconds,
+            sandbox,
+        } => {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let bytes = qed_verify::local::read_capped(
+                &plan,
+                qed_verify::batch::MAX_PLAN_BYTES as u64 + 1,
+            )?;
+            anyhow::ensure!(
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)) == plan_sha256,
+                "the batch plan does not have the SHA-256 the worker named; nothing was run"
+            );
+            let plan = qed_verify::batch::Plan::parse(&bytes)?;
+            let sandbox = match sandbox.as_str() {
+                "nested" => Sandbox::Nested,
+                "none" => Sandbox::None,
+                other => anyhow::bail!("unknown batch sandbox {other:?}; use nested or none"),
+            };
+            let done = tokio::task::spawn_blocking(move || {
+                qed_verify::batch::supervise(&plan, &plan_sha256, sandbox, &report, until)
+            })
+            .await??;
+            println!("{} members", done.members.len());
+        }
         Cmd::Collect {
             plan,
             plan_sha256,
@@ -486,6 +534,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 stage_codec_canary: false,
                 warm_placement_canary: false,
                 strict_dependency_readback: false,
+                hide: vec![],
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

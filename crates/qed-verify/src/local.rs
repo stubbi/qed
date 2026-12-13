@@ -60,6 +60,10 @@ pub struct Command {
     pub warm_placement_canary: bool,
     /// Trusted selected private base/trial only; never a submitted proof option.
     pub strict_dependency_readback: bool,
+    /// Directories a [`Sandbox::Nested`] covers with an empty tmpfs before it binds the command's
+    /// own paths: a batch pod's other members and its report (ADR 0046). Set only by the trusted
+    /// batch plan; the other sandboxes and the Kubernetes executor ignore it.
+    pub hide: Vec<PathBuf>,
 }
 
 /// Fixed sets of files the trusted pipeline can prepare together before independent steps.
@@ -157,6 +161,11 @@ where
 pub enum Sandbox {
     /// bubblewrap + setpriv, as described above. Needs root.
     Bwrap,
+    /// bubblewrap in a user namespace of its own, for a member of a batch pod, which runs as
+    /// uid 65534 without privilege (ADR 0046): user, pid, network, ipc, uts and cgroup
+    /// namespaces, uid and gid 65534 inside, no further user namespaces, the root read-only with
+    /// [`Command::hide`] covered as well, and only the command's own paths bound back.
+    Nested,
     /// No isolation: only for a machine that is thrown away. Recorded as `none`.
     None,
 }
@@ -167,6 +176,9 @@ impl Sandbox {
             Sandbox::Bwrap => {
                 "bwrap: pid+net+ipc+uts+cgroup namespaces, read-only root, nobody, no capabilities"
             }
+            Sandbox::Nested => {
+                "bwrap-userns: user+pid+net+ipc+uts+cgroup namespaces, read-only root, other members hidden, nobody"
+            }
             Sandbox::None => "none",
         }
     }
@@ -174,8 +186,25 @@ impl Sandbox {
     pub fn short(self) -> &'static str {
         match self {
             Sandbox::Bwrap => "bwrap",
+            Sandbox::Nested => "bwrap-userns",
             Sandbox::None => "none",
         }
+    }
+
+    /// Whether [`Sandbox::Nested`] works here: `bwrap` present, user namespaces allowed, and a
+    /// trial run passes. It needs no privilege.
+    pub fn nested_available() -> bool {
+        let trial = Command {
+            argv: vec!["/bin/true".into()],
+            cwd: PathBuf::from("/"),
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        matches!(run(Sandbox::Nested, &trial, &mut |_| {}), Ok(o) if o.ok())
+    }
+
+    fn is_bwrap(self) -> bool {
+        matches!(self, Sandbox::Bwrap | Sandbox::Nested)
     }
 
     /// Whether bubblewrap works here: root, `bwrap` and `setpriv` present, and a trial run passes.
@@ -351,30 +380,53 @@ fn write_measurement(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The bubblewrap command line for `cmd`.
 pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
-    let mut a: Vec<String> = [
-        "bwrap",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--unshare-cgroup-try",
-        "--die-with-parent",
-        "--new-session",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    sandbox_argv(cmd, Sandbox::Bwrap)
+}
+
+/// The bubblewrap command line for `cmd` in `sandbox`, [`Sandbox::Bwrap`] or [`Sandbox::Nested`].
+fn sandbox_argv(cmd: &Command, sandbox: Sandbox) -> Vec<String> {
+    let nested = sandbox == Sandbox::Nested;
+    let mut a: Vec<String> = vec!["bwrap".into()];
+    if nested {
+        // The batch supervisor has no privilege: the member gets a user namespace of its own,
+        // is nobody inside it, and may not make another.
+        a.extend(
+            [
+                "--unshare-user",
+                "--uid",
+                "65534",
+                "--gid",
+                "65534",
+                "--disable-userns",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
+    a.extend(
+        [
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
     // Every step has a network namespace of its own. A step with a network gets an outbound-only
     // interface from slirp4netns ([`run`]); bubblewrap waits on fd 4 until it is up and reports
     // its child's pid on fd 3.
     a.push("--unshare-net".into());
-    if cmd.network {
+    if cmd.network && !nested {
         a.extend([
             "--info-fd".into(),
             "3".into(),
@@ -387,13 +439,36 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
             a.extend(["--perms".into(), "0755".into(), "--tmpfs".into(), c.into()]);
         }
     }
+    let hidden: Vec<PathBuf> = if nested {
+        // A directory under one already covered is hidden with it.
+        cmd.hide
+            .iter()
+            .filter(|p| p.is_dir() && !COVERED.iter().any(|c| p.starts_with(c)))
+            .cloned()
+            .collect()
+    } else {
+        vec![]
+    };
+    for h in &hidden {
+        a.extend([
+            "--perms".into(),
+            "0755".into(),
+            "--tmpfs".into(),
+            h.display().to_string(),
+        ]);
+    }
+    let covered: Vec<&str> = COVERED
+        .iter()
+        .copied()
+        .chain(hidden.iter().filter_map(|h| h.to_str()))
+        .collect();
     let mut made: Vec<PathBuf> = Vec::new();
     let mut binds: Vec<(&PathBuf, bool)> = cmd.ro.iter().map(|p| (p, false)).collect();
     binds.extend(cmd.rw.iter().chain(&cmd.scratch).map(|p| (p, true)));
     // Parents first, so that a writable directory inside a read-only one stays writable.
     binds.sort_by_key(|(p, _)| p.components().count());
     for (p, rw) in binds {
-        for anc in ancestors_to_create(p, &COVERED) {
+        for anc in ancestors_to_create(p, &covered) {
             if !made.contains(&anc) {
                 a.extend([
                     "--perms".into(),
@@ -421,6 +496,11 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
         a.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
     a.extend(["--setenv".into(), "HOME".into(), "/tmp".into()]);
+    if nested {
+        a.push("--".into());
+        a.extend(cmd.argv.iter().cloned());
+        return a;
+    }
     a.extend(
         [
             "--",
@@ -612,6 +692,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     };
     let cmd = &cmd;
     let argv = match sandbox {
+        Sandbox::Nested => sandbox_argv(cmd, Sandbox::Nested),
         Sandbox::Bwrap => {
             let mut a = bwrap_argv(cmd);
             if let Some(f) = &resolv
@@ -849,10 +930,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         + (ru.ru_stime.tv_sec as u64 * 1000 + ru.ru_stime.tv_usec as u64 / 1000);
     let sandbox_error = if network_error.is_some() {
         network_error
-    } else if sandbox == Sandbox::Bwrap
-        && exit_code == Some(1)
-        && sandbox_log.starts_with(b"bwrap: ")
-    {
+    } else if sandbox.is_bwrap() && exit_code == Some(1) && sandbox_log.starts_with(b"bwrap: ") {
         Some(
             String::from_utf8_lossy(&sandbox_log)
                 .lines()
@@ -996,6 +1074,53 @@ mod tests {
             timeout: Duration::from_secs(30),
             ..Default::default()
         }
+    }
+
+    /// A batch member's sandbox covers what the plan hides before it binds the member's own
+    /// paths, needs no privilege, and has no network.
+    #[test]
+    fn a_nested_sandbox_hides_what_the_plan_hides_then_binds_the_members_paths() {
+        let c = Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/etc/m0/out"),
+            ro: vec![PathBuf::from("/etc/m0/in")],
+            rw: vec![PathBuf::from("/etc/m0/out")],
+            hide: vec![PathBuf::from("/etc"), PathBuf::from("/var/tmp")],
+            network: true,
+            ..Default::default()
+        };
+        let a = sandbox_argv(&c, Sandbox::Nested);
+        let at = |w: &[&str]| a.windows(w.len()).position(|x| x == w);
+        let hidden = at(&["--tmpfs", "/etc"]).expect("the hidden directory is covered");
+        assert_eq!(
+            a.windows(2)
+                .filter(|x| x == &["--tmpfs", "/var/tmp"])
+                .count(),
+            1,
+            "a hidden directory that is covered anyway is covered once"
+        );
+        let bind = at(&["--bind", "/etc/m0/out", "/etc/m0/out"]).expect("its writable path");
+        assert!(hidden < bind, "{a:?}");
+        assert!(at(&["--ro-bind", "/etc/m0/in", "/etc/m0/in"]).is_some());
+        assert!(at(&["--dir", "/etc/m0"]).is_some());
+        for flag in [
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--unshare-net",
+        ] {
+            assert!(a.iter().any(|x| x == flag), "{flag}: {a:?}");
+        }
+        assert!(at(&["--uid", "65534"]).is_some() && at(&["--gid", "65534"]).is_some());
+        assert!(
+            !a.iter().any(|x| x == "setpriv" || x == "--info-fd"),
+            "{a:?}"
+        );
+        let plain = sandbox_argv(&c, Sandbox::Bwrap);
+        assert!(
+            !plain.windows(2).any(|x| x == ["--tmpfs", "/etc"]),
+            "only a nested sandbox reads `hide`"
+        );
     }
 
     #[test]
