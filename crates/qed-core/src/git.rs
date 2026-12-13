@@ -647,7 +647,11 @@ mod tests {
             Err(ObjectError::TooLarge(_))
         ));
         let missing = format!("{} missing\n", "c".repeat(40));
-        assert!(read_trees(missing.as_bytes(), 10).unwrap().is_empty());
+        assert!(
+            read_trees(missing.as_bytes(), missing.len())
+                .unwrap()
+                .is_empty()
+        );
         let endless = "c".repeat(4096);
         assert!(matches!(
             read_trees(endless.as_bytes(), 1 << 20),

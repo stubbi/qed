@@ -695,15 +695,20 @@ mod tests {
 
     #[test]
     fn the_step_names_each_failure_by_its_exit_code() {
-        assert_eq!(
-            unreadable("remote: Repository not found.\nfatal: repository 'https://github.com/o/r/' not found\n")
-                .map(|c| matches!(c, Checked::Refused { reason: "repository_not_found", .. })),
-            Some(true)
-        );
-        assert_eq!(
-            unreadable("fatal: could not read Username for 'https://github.com': terminal prompts disabled\n")
-                .is_some(),
-            true
+        assert!(matches!(
+            unreadable(
+                "remote: Repository not found.\nfatal: repository 'https://github.com/o/r/' not found\n"
+            ),
+            Some(Checked::Refused {
+                reason: "repository_not_found",
+                ..
+            })
+        ));
+        assert!(
+            unreadable(
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n"
+            )
+            .is_some()
         );
         assert!(matches!(
             unreadable(
