@@ -281,7 +281,8 @@ const MAX_DEPTH: usize = 64;
 
 /// Walk the trees from `root`, keeping the paths `keep` names. Every tree the walk reaches must be
 /// in `trees`, which [`read_trees`] filled with objects that hash to their ids, so the walk lists
-/// exactly what the root tree's id names. A tree's bytes are dropped once its last path was read. Anything past `limits` is [`ObjectError::TooLarge`].
+/// exactly what the root tree's id names. A tree's bytes are dropped once its last path was read.
+/// Anything past `limits` is [`ObjectError::TooLarge`].
 pub fn walk(
     root: &str,
     trees: Trees,

@@ -133,8 +133,10 @@ static URL_SLASH: LazyLock<Option<regex::Regex>> =
 /// and its web address.
 static FSF_ADDRESSES: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     regex::Regex::new(concat!(
-        r"(?:51\s+franklin\s+st(?:reet|\.)?|59\s+temple\s+place|675\s+mass(?:achusetts)?\s+ave(?:nue|\.)?)",
-        r"(?:\s*,?\s*-?\s*(?:fifth\s+floor|suite\s+330))?\s*,?\s*(?:boston|cambridge)\s*,?\s*ma\s*,?",
+        r"(?:51\s+franklin\s+st(?:reet|\.)?|59\s+temple\s+place",
+        r"|675\s+mass(?:achusetts)?\s+ave(?:nue|\.)?)",
+        r"(?:\s*,?\s*-?\s*(?:fifth\s+floor|suite\s+330))?",
+        r"\s*,?\s*(?:boston|cambridge)\s*,?\s*ma\s*,?",
         r"\s*0[0-9]{4}(?:-[0-9]{4})?(?:\s*,?\s*usa)?",
         r"|<http://(?:www\.)?fsf\.org/?>",
     ))
@@ -200,8 +202,8 @@ pub fn recognise(text: &str) -> Option<&'static str> {
 /// Text as the matching compares it: lower case, one kind of quote and of dash (a run of either is
 /// one), `[]` for `{}`, `(c)` for the copyright sign, `http` for `https`, `license` for `licence`,
 /// URLs without a trailing `/`, one placeholder for every address of the Free Software Foundation,
-/// `)(` for `) (`, single spaces, trimmed lines without Markdown heading marks or a box of `*`, and no empty lines
-/// or rules.
+/// `)(` for `) (`, single spaces, trimmed lines without Markdown heading marks or a box of `*`, and
+/// no empty lines or rules.
 fn normalise(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -260,10 +262,9 @@ fn normalise(text: &str) -> String {
         Some(re) => re.replace_all(&out, "${1}${2}").into_owned(),
         None => out,
     };
+    let earlier = format!("if not, write to the free software foundation, inc., {FSF_ADDRESS}");
     let out = match SEE_GNU_ORG.as_ref() {
-        Some(re) => re
-            .replace_all(&out, "if not, write to the free software foundation, inc., 51 franklin street, boston, ma 02110")
-            .into_owned(),
+        Some(re) => re.replace_all(&out, regex::NoExpand(&earlier)).into_owned(),
         None => out,
     };
     match FSF_ADDRESSES.as_ref() {

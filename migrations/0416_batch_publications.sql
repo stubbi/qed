@@ -133,5 +133,7 @@ create table publication_withdrawals (
 grant insert (repository, repo_key, commit) on publication_sources to qed_web_access;
 grant insert (job_id, source_id) on publication_source_jobs to qed_web_access;
 grant insert (batch_id, ordinal, source_id, state, reason, detail) on batch_publications to qed_web_access;
+-- Asking again for an item refused for what GitHub showed; the worker checks the source again.
+grant update (requested_at) on batch_publications to qed_web_access;
 grant insert (batch_id, ordinal, reason) on publication_withdrawals to qed_web_access;
 grant insert (identity_id, account_id, github_id) on reported_identity_claims to qed_web_access;

@@ -121,7 +121,9 @@ waiting publications in the same transaction; sealing the same set again reads n
 
 A run that reused a compiled module another private run built names that run in its attestation
 (ADR 0023), and a public record never names a private run. Such an item is `not_listable` with
-`private_module_reused`. A run of the item that compiles its modules itself, or reuses only public
+`private_module_reused`, unless another item already published the same files at the same source:
+then it shares that publication and adds its credit, and nothing of its own run is recorded. A run
+of the item that compiles its modules itself, or reuses only public
 records, can be published. Batch runs keep reusing their client's private records, so that a batch
 stays fast; publication is decided later, item by item.
 
@@ -183,7 +185,9 @@ file, or `refused` with a reason (`repository_not_found`, `repository_moved`, `c
 `repository_too_large`). A refusal reaches every item that waits for the source in the same
 transaction. A refusal about what GitHub showed (`repository_not_found`, `repository_moved`,
 `commit_not_found`, `commit_not_on_branch_or_tag`) may change: an item requested later from such a
-source waits for a new check, which the next `publish` job begins. A refusal about the commit's own
+source, or requested again after such a refusal, waits for a new check, which the next `publish`
+job begins. The site records a request again only by its time (`requested_at`), and the worker
+takes the item up again unless it was requested from another source meanwhile. A refusal about the commit's own
 files is final, and an item requested later from that source is refused at once. A fault (no
 network, a timeout, a root file the trees name that the step did not write, objects that do not
 hash) is no result: the job is retried with backoff and the items stay `checking_source`.

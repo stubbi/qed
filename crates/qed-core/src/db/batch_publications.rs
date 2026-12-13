@@ -26,7 +26,8 @@ use crate::publication::{self as rules, Decision};
 pub struct Publication {
     #[schemars(extend("enum" = ["checking_source", "source_unavailable", "source_refused", "waiting", "not_listable", "published", "not_listed", "withdrawing", "withdrawn"]))]
     pub state: String,
-    /// A code that says why, where the state has one: `file_differs`, `library_replay_required`, ….
+    /// A code that says why, where the state has one: `file_differs`, `library_replay_required`,
+    /// ….
     pub reason: Option<String>,
     /// What happened and what to do next.
     pub message: String,
@@ -100,6 +101,15 @@ fn shown(r: Shown) -> Publication {
                 "checking_source",
                 None,
                 "QED is comparing the item's files with the repository at that commit.".into(),
+            ),
+            "source_refused" if r.row_reason.as_deref().is_some_and(rechecked) => to(
+                "source_refused",
+                r.row_reason.clone(),
+                format!(
+                    "{}Publish it again to have QED check again, or publish it from another \
+                     repository and commit that hold the item's files.",
+                    detail(&r.row_detail)
+                ),
             ),
             "source_refused" => to(
                 "source_refused",
@@ -195,6 +205,9 @@ struct Facts {
     live_commit: Option<String>,
     /// Whether the item was already requested from the source of this request.
     asked_here: bool,
+    /// Whether that request was refused for a reason in [`RECHECKED`], so that asking again
+    /// checks again.
+    refused_here: bool,
 }
 
 impl Facts {
@@ -285,7 +298,11 @@ pub async fn publish(
                 live.repo_key as live_repo_key, live.commit as live_commit,
                 exists (select 1 from batch_publications bp join publication_sources s on s.id = bp.source_id
                         where bp.batch_id = i.batch_id and bp.ordinal = i.ordinal
-                          and s.repo_key = $2 and s.commit = $3) as asked_here
+                          and s.repo_key = $2 and s.commit = $3) as asked_here,
+                exists (select 1 from batch_publications bp join publication_sources s on s.id = bp.source_id
+                        where bp.batch_id = i.batch_id and bp.ordinal = i.ordinal
+                          and s.repo_key = $2 and s.commit = $3
+                          and bp.state = 'source_refused' and bp.reason = any($4)) as refused_here
          from verification_batch_items i
          join candidates c on c.id = i.candidate_id and c.visibility = 'private'
          join jobs j on j.id = i.job_id
@@ -303,9 +320,23 @@ pub async fn publish(
     .bind(batch)
     .bind(&repo_key)
     .bind(&source.commit)
+    .bind(&RECHECKED[..])
     .fetch_all(&mut *tx)
     .await?;
     let mut new = Vec::new();
+    // Items asked again at a source that refused them for what GitHub showed.
+    let again: Vec<i32> = items
+        .iter()
+        .filter(|f| {
+            f.refused_here
+                && f.live_repo_key.is_none()
+                && request
+                    .items
+                    .as_ref()
+                    .is_none_or(|keys| keys.contains(&f.key))
+        })
+        .map(|f| f.ordinal)
+        .collect();
     match &request.items {
         Some(keys) => {
             for key in keys {
@@ -371,6 +402,24 @@ pub async fn publish(
     // A source QED refused refuses its new items at once, unless the refusal was about whether
     // GitHub showed the repository and commit, which may have changed: then it is checked again.
     let refused = source_state == "refused" && !reason.as_deref().is_some_and(rechecked);
+    // The site may change only when an item was asked for; the worker's next check of the source
+    // takes the item up again (`begin_check`).
+    let asked_again = if refused || again.is_empty() {
+        0
+    } else {
+        sqlx::query(
+            "update batch_publications set requested_at = now()
+             where batch_id = $1 and source_id = $2 and ordinal = any($3)
+               and state = 'source_refused' and reason = any($4)",
+        )
+        .bind(batch)
+        .bind(source_id)
+        .bind(&again)
+        .bind(&RECHECKED[..])
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    };
     if !new.is_empty() {
         sqlx::query(
             "insert into batch_publications (batch_id, ordinal, source_id, state, reason, detail)
@@ -397,11 +446,11 @@ pub async fn publish(
     .bind(source_id)
     .fetch_one(&mut *tx)
     .await?;
-    if !refused && (!new.is_empty() || (source_state == "queued" && gave_up)) {
+    if !refused && (!new.is_empty() || asked_again > 0 || (source_state == "queued" && gave_up)) {
         queue_publish_job(&mut tx, source_id).await?;
     }
     tx.commit().await?;
-    Ok(!new.is_empty())
+    Ok(!new.is_empty() || asked_again > 0)
 }
 
 /// Record a source's request, relayed by the client, to withdraw published items, and queue the
@@ -526,6 +575,21 @@ fn rechecked(reason: &str) -> bool {
 pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<Begin> {
     let mut tx = pool.begin().await?;
     lock_source(&mut tx, id).await?;
+    // An item its client asked for again since a refusal in [`RECHECKED`] waits for this check,
+    // unless it was asked for from another source meanwhile.
+    sqlx::query(
+        "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
+             updated_at = now()
+         where bp.source_id = $1 and bp.state = 'source_refused' and bp.reason = any($2)
+           and bp.requested_at > bp.updated_at
+           and not exists (select 1 from batch_publications o
+                           where o.batch_id = bp.batch_id and o.ordinal = bp.ordinal
+                             and o.state <> 'source_refused')",
+    )
+    .bind(id)
+    .bind(&RECHECKED[..])
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "update publication_sources s set state = 'queued', reason = null, detail = null,
              checked_at = null
@@ -888,19 +952,6 @@ async fn settle_one(
         }
         Decision::Publish { files } => files,
     };
-    // A public record never names a private run (ADR 0023). A run that reused a module another
-    // private run compiled names that run, so it is not published.
-    if reused_private_module(tx, &attestation).await? {
-        set_state(
-            tx,
-            item,
-            "not_listable",
-            "private_module_reused",
-            "its run reused a module that another private run compiled, and a public record never names a private run (ADR 0023). A run of the item that compiles its modules itself, or reuses only public ones, can be published",
-        )
-        .await?;
-        return Ok("not_listable");
-    }
     // Everything a publication writes happens in a savepoint, so that one that would list nothing
     // leaves no public row behind, and the item says why.
     let mut sp = sqlx::Connection::begin(&mut **tx).await?;
@@ -922,6 +973,20 @@ async fn settle_one(
     let verification = match candidate.published {
         Some(v) => v,
         None => {
+            // A public record never names a private run (ADR 0023). A run that reused a module
+            // another private run compiled names that run, so it is not recorded.
+            if reused_private_module(&mut sp, &attestation).await? {
+                sp.rollback().await?;
+                set_state(
+                    tx,
+                    item,
+                    "not_listable",
+                    "private_module_reused",
+                    "its run reused a module that another private run compiled, and a public record never names a private run (ADR 0023). A run of the item that compiles its modules itself, or reuses only public ones, can be published",
+                )
+                .await?;
+                return Ok("not_listable");
+            }
             let record = publication_record(source, &attestation, files)?;
             let declarations = private_declarations(&mut sp, private_verification).await?;
             let recorded = super::record::record_with_intent(

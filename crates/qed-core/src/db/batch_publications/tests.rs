@@ -131,6 +131,20 @@ async fn finish_in(
     polarity: &str,
     environment: &str,
 ) {
+    let reuse = key == "reuse";
+    finish_with(pool, candidate, key, result, polarity, environment, reuse).await;
+}
+
+/// [`finish_in`], with a run that reused another private run's module when `reuse` says so.
+async fn finish_with(
+    pool: &PgPool,
+    candidate: Uuid,
+    key: &str,
+    result: RunResult,
+    polarity: &str,
+    environment: &str,
+    reuse: bool,
+) {
     let job: Uuid =
         sqlx::query_scalar("select job_id from verification_batch_items where candidate_id = $1")
             .bind(candidate)
@@ -151,7 +165,7 @@ async fn finish_in(
     .unwrap();
     let mut att = attestation(run, key, "verification-requests", result, polarity);
     att.environment.id = environment.into();
-    if key == "reuse" {
+    if reuse {
         let (from, sha): (Uuid, String) = sqlx::query_as(
             "select id, attestation_sha256 from verifications where visibility = 'private' limit 1",
         )
@@ -1093,6 +1107,90 @@ async fn an_item_whose_run_reused_a_private_module_is_not_published() {
     assert_eq!(public, 0);
 }
 
+/// An item whose files another item already published at the same source shares that publication
+/// and adds its credit, whatever its own run reused: it records nothing of its own run.
+#[tokio::test]
+async fn an_item_that_shares_a_publication_adds_its_credit_whatever_its_run_reused() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    assert!(
+        publish(&s.web, &s.token, s.batch, &request(Some(&["pass"])))
+            .await
+            .unwrap()
+    );
+    let source = confirm_source(&s).await;
+    assert_eq!(
+        settle(&s.worker, &source, 100)
+            .await
+            .unwrap()
+            .get("published"),
+        Some(&1)
+    );
+    // Another client's run of the same files reused a module of a private run.
+    let (other, _) = batches::submit(
+        &s.web,
+        &s.other,
+        &batch_in("0c4f3b2a-1d9e-4f8a-b7c6-5e4d3c2b1a09", &["pass"], "test"),
+    )
+    .await
+    .unwrap();
+    let item = batches::status(&s.web, &s.other, other)
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    finish_with(
+        &s.pool,
+        item,
+        "pass",
+        RunResult::Pass,
+        "proof",
+        "test",
+        true,
+    )
+    .await;
+    assert!(
+        publish(&s.web, &s.other, other, &request(None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        settle(&s.worker, &source, 100)
+            .await
+            .unwrap()
+            .get("published"),
+        Some(&1)
+    );
+    let shared: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select candidate_id, verification_id from batch_publications where state = 'published'
+         order by batch_id = $1",
+    )
+    .bind(other)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(c, v): (Option<Uuid>, Option<Uuid>)| (c.unwrap(), v))
+    .collect();
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared[0], shared[1]);
+    let public: i64 =
+        sqlx::query_scalar("select count(*) from verifications where visibility = 'public'")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(public, 1);
+    let alice = credits(&s.pool, shared[0].0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.handle == "alice")
+        .unwrap();
+    assert_eq!(alice.reported_by.len(), 2);
+}
+
 /// The site may request a publication; it may not write what the worker decides: a confirmed
 /// source, a published item or its public verification.
 #[tokio::test]
@@ -1569,7 +1667,8 @@ fn every_state_says_what_happened_and_what_to_do() {
     assert_eq!(refused.state, "source_refused");
     assert_eq!(
         refused.message,
-        "Commit x is on no branch or tag. Publish it from a repository and commit that hold the item's files."
+        "Commit x is on no branch or tag. Publish it again to have QED check again, or publish it \
+         from another repository and commit that hold the item's files."
     );
     let differs = shown(Shown {
         row_state: "source_refused".into(),

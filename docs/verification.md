@@ -1226,8 +1226,8 @@ a commit QED cannot fetch, objects that do not hash, or a step that faults: the 
 again. A repository that does not exist, is not public or has moved, a commit it does not have, a
 commit on no branch or tag, and a licence or notice QED cannot read refuse the source, and every
 item that waits for it, in one transaction. The first four describe what GitHub showed, which may
-change: a later request for that source is checked again. An item refused at a source may be
-published from another.
+change: a later request for that source, a request for a new item or again for a refused one,
+is checked again. An item refused at a source may be published from another.
 
 For each item, the worker takes the challenge files and the solution file from the item's
 candidate, checks that they are exactly the inputs its sealed attestation names, each with the
@@ -1236,7 +1236,8 @@ compares it with the blob id of that path. Every file must match. Then the listi
 on the sealed private pass: a pass that took a library's compiled modules as given and names no
 replay of them waits (ADR 0021), and any other judgement than `verified` is not listable. A run
 that reused a module another private run compiled names that run (ADR 0023) and is not published:
-a public record never names a private run.
+a public record never names a private run. An item whose files another item already published at
+that source shares that publication and records nothing of its own run.
 
 A published item's private verification is published as it is (ADR 0045). `record.rs`, with the
 intent `Publication`, adds a public verification that carries the private one's sealed attestation
