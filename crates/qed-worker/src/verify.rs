@@ -388,6 +388,12 @@ async fn run_created(
         .as_ref()
         .map(|trial| &trial.environment)
         .unwrap_or(env);
+    // The replay of the library image the run takes its compiled modules from (ADR 0043). A
+    // private trial runs in another environment and names none.
+    let library_replay = match private_policy {
+        false => crate::library_replay::named_set(app, env).await,
+        true => None,
+    };
     let ctx = Context {
         env: effective_env,
         reference,
@@ -418,7 +424,7 @@ async fn run_created(
         pair_readers_prestage_canary: !private_policy
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
-        library_replay: None,
+        library_replay,
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks && !private_policy)
@@ -611,16 +617,16 @@ async fn run_created(
 }
 
 /// A run's work directory, removed when the run is over, on every path out of it.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
-    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+    pub(crate) fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
         std::fs::create_dir_all(&path)?;
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok(WorkDir(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

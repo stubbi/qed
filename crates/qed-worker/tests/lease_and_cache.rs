@@ -226,6 +226,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         environments_dir: PathBuf::new(),
         environment_images: BTreeMap::new(),
         shared_module_replay: Default::default(),
+        library_replay: Default::default(),
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: None,
@@ -303,6 +304,8 @@ impl Harness {
         std::fs::create_dir_all(root.join("work")).unwrap();
         let app = App {
             registry_packages: None,
+            library_identities: Default::default(),
+            library_replay: None,
             pool: pool.clone(),
             config: config(
                 root.join("work"),

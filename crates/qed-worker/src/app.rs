@@ -28,6 +28,11 @@ pub struct App {
     pub rekor: Option<Arc<dyn TransparencyLog>>,
     /// Qualified immutable public package storage and exact source policy.
     pub registry_packages: Option<crate::registry_packages::RegistryRuntime>,
+    /// What the replay of each library image the worker mounts is keyed by (ADR 0043).
+    pub library_identities:
+        std::collections::BTreeMap<String, Arc<crate::library_replay::Identity>>,
+    /// The library replay `QED_LIBRARY_REPLAY` asks for, when there is one the worker can run.
+    pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
 }
 
 impl App {
@@ -108,6 +113,9 @@ impl App {
                 }
             }
         });
+        let library_identities = crate::library_replay::identities(&environments);
+        let library_replay =
+            crate::library_replay::Runtime::load(&config.library_replay, &library_identities);
         Ok(App {
             pool,
             config,
@@ -118,6 +126,8 @@ impl App {
             signer,
             rekor,
             registry_packages,
+            library_identities,
+            library_replay,
         })
     }
 }
@@ -275,10 +285,13 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'";
+/// Running verification runs, and running roots of a library replay, whose Jobs and volumes are
+/// labelled with their run id too.
+const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'
+     union all select run_id::text from library_replays where state = 'running'";
 
 /// The runs that are running, by id.
-async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
+pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
     Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
         .fetch_all(pool)
         .await?
@@ -363,6 +376,14 @@ fn take_jobs_reading(
                 ));
             }
         }
+    }
+    if let Some(rt) = &app.library_replay {
+        loops.spawn(crate::library_replay::replay_loop(
+            app.clone(),
+            rt.clone(),
+            stop.clone(),
+            cancel.clone(),
+        ));
     }
     tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
     loops
@@ -478,8 +499,10 @@ async fn measure_room(
         }
     };
     crate::metrics::room(measured.as_ref());
+    // A library replay that has roots left holds one run's room, which verify jobs leave free.
+    let reserved = app.library_replay.as_ref().map_or(0, |rt| rt.reserved());
     room.send_replace(match &measured {
-        Some(r) => crate::room::Lease::Within(r.runs),
+        Some(r) => crate::room::Lease::Within(r.runs.saturating_sub(reserved)),
         None => crate::room::Lease::Any,
     });
     measured

@@ -83,6 +83,8 @@ pub fn app(
         signer: None,
         rekor: None,
         registry_packages: None,
+        library_identities: Default::default(),
+        library_replay: None,
     }
 }
 
