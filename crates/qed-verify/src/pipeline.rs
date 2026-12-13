@@ -555,7 +555,11 @@ impl<'a> Recorder<'a> {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
                     (
                         StepVerdict::Fault,
-                        format!("the sandbox could not be set up: {e}"),
+                        if o.copy_back_failed {
+                            format!("the step ran, but its outputs could not be copied back: {e}")
+                        } else {
+                            format!("the sandbox could not be set up: {e}")
+                        },
                     )
                 } else if o.timed_out {
                     (
@@ -2869,7 +2873,9 @@ async fn run_pair_inner(
                         BTreeMap::new(),
                     )
                     .await;
-                if ran.outcome.ok() {
+                // Only a step that ended well has outputs to read. A step the executor faulted keeps
+                // its fault and its reason, even after exit 0.
+                if ran.outcome.ok() && ran.record.verdict == StepVerdict::Ok {
                     let parts = [".server", ".private"].iter().any(|ext| {
                         out_dir
                             .join(format!("out.olean{ext}"))
@@ -2881,17 +2887,17 @@ async fn run_pair_inner(
                         s.verdict = StepVerdict::Rejected;
                         s.reason = "the file uses Lean's module system (a `module` header); this verifier checks plain files only".into();
                     } else {
-                        match local::seal_file(
+                        match seal_module(
+                            &ran.outcome,
                             &sol_olean,
                             &sealed_s.join(format!("{SUBMISSION}.olean")),
-                            2 << 30,
                         ) {
                             Ok(sha) => {
                                 s.outputs.insert("olean_sha256".into(), json!(sha));
                             }
-                            Err(e) => {
-                                s.verdict = StepVerdict::Rejected;
-                                s.reason = format!("the compiled module cannot be used: {e}");
+                            Err((verdict, reason)) => {
+                                s.verdict = verdict;
+                                s.reason = reason;
                             }
                         }
                     }
@@ -4544,6 +4550,42 @@ fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         digits.parse::<u32>().ok().filter(|c| *c >= 128)
     })
+}
+
+/// Seal the module that a solution build ended with exit 0 left at `src`, or say what its absence
+/// means for the step.
+///
+/// What is there but cannot be used (a link, a FIFO, a directory, a file with more than one name,
+/// one over the limit) is the file's rejection: its own code runs in the build and can make each of
+/// these. Nothing there is a fault. An executor that lost the step's outputs leaves nothing, and so
+/// does a file that ends its own compiler early with exit 0 (`#eval IO.Process.exit 0`,
+/// `n21_exits_0_early`). Neither is a verdict on the proof, and a fault is retried and never becomes
+/// a pass, so the file gains nothing from it. A copy QED itself cannot make is a fault too.
+fn seal_module(outcome: &Outcome, src: &Path, dst: &Path) -> Result<String, (StepVerdict, String)> {
+    let unusable = |why: String| {
+        (
+            StepVerdict::Rejected,
+            format!("the compiled module cannot be used: {why}"),
+        )
+    };
+    match local::seal_file(src, dst, 2 << 30) {
+        Ok(sha) => Ok(sha),
+        // The Kubernetes executor lists a FIFO, socket or device the step left and never makes it.
+        Err(local::SealError::Missing(path)) if outcome.special_files.iter().any(|p| p == src) => {
+            Err(unusable(format!("{path} is not a regular file")))
+        }
+        Err(local::SealError::Missing(_)) => Err((
+            StepVerdict::Fault,
+            "the compiler reported success, but its module was not found; this is no verdict on \
+             the proof"
+                .into(),
+        )),
+        Err(local::SealError::Unusable(why)) => Err(unusable(why)),
+        Err(e @ local::SealError::Copy(_)) => Err((
+            StepVerdict::Fault,
+            format!("the compiled module could not be sealed: {e}"),
+        )),
+    }
 }
 
 /// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that

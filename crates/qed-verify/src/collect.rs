@@ -213,6 +213,75 @@ fn sha256_file(f: &mut std::fs::File) -> anyhow::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+/// Why a `collect` Job failed, told to the worker by its exit code ([`Failure::exit_code`]). The
+/// worker counts each apart: the step decides what it leaves, so only a failed transfer says that
+/// the staging bucket is unwell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// A request to the staging bucket failed, or brought back bytes other than the plan names.
+    Transfer,
+    /// What the step left cannot be archived: a name that is not UTF-8, a file or outputs over the
+    /// limit, a file that changed while it was read. The step decides each of these.
+    Refused,
+    /// The volume could not be read or written. A step can cause this too, with a file the
+    /// collector may not read.
+    Volume,
+}
+
+impl Failure {
+    const ALL: [Failure; 3] = [Failure::Transfer, Failure::Refused, Failure::Volume];
+
+    /// The exit code of a `collect` Job that failed this way. Any other failure exits 1.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Failure::Transfer => 3,
+            Failure::Refused => 4,
+            Failure::Volume => 5,
+        }
+    }
+
+    pub fn of_exit_code(code: i32) -> Option<Failure> {
+        Failure::ALL.into_iter().find(|f| f.exit_code() == code)
+    }
+
+    fn of(e: &transfer::TransferError) -> Failure {
+        match e {
+            transfer::TransferError::Refused(_) => Failure::Refused,
+            transfer::TransferError::Io { .. } => Failure::Volume,
+        }
+    }
+}
+
+/// An error of [`run`] with its [`Failure`]. It shows as the error it wraps.
+#[derive(Debug, thiserror::Error)]
+#[error("{error:#}")]
+pub struct Failed {
+    pub failure: Failure,
+    error: anyhow::Error,
+}
+
+fn transfer_failed(e: impl Into<anyhow::Error>) -> Failed {
+    Failed {
+        failure: Failure::Transfer,
+        error: e.into(),
+    }
+}
+
+fn files_failed(e: transfer::TransferError) -> Failed {
+    Failed {
+        failure: Failure::of(&e),
+        // Its text already names its source.
+        error: anyhow::anyhow!("{e}"),
+    }
+}
+
+/// The exit code for an error of [`run`]: its [`Failure`]'s, or 1.
+pub fn exit_code(e: &anyhow::Error) -> i32 {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<Failed>())
+        .map_or(1, |f| f.failure.exit_code())
+}
+
 /// Fetch the plan at `plan_url`, check it against `plan_sha256`, and carry it out on `root`.
 /// Temporary files go to `scratch`.
 pub async fn run(
@@ -223,7 +292,9 @@ pub async fn run(
     scratch: &Path,
 ) -> anyhow::Result<String> {
     let mut f = tempfile::tempfile_in(scratch)?;
-    http.get(plan_url, &mut f, MAX_PLAN_BYTES).await?;
+    http.get(plan_url, &mut f, MAX_PLAN_BYTES)
+        .await
+        .map_err(transfer_failed)?;
     anyhow::ensure!(
         sha256_file(&mut f)? == plan_sha256,
         "the plan does not have the SHA-256 the Job was given"
@@ -262,10 +333,20 @@ pub async fn carry_out(
             let max = (*archive_size).max(wire.as_ref().map_or(0, |w| w.size));
             let wire_size = digest.wire_digest(*codec, max)?.size;
             let mut f = tempfile::tempfile_in(scratch)?;
-            let n = http.get(archive_url, &mut f, wire_size).await?;
-            anyhow::ensure!(n == wire_size, "the archive is not the named length");
-            let mut reader = wire::verified(&mut f, *codec, &digest, max)?;
-            let items = transfer::read_archive(&mut reader, root, None, &Limits::from(*limits))?;
+            let n = http
+                .get(archive_url, &mut f, wire_size)
+                .await
+                .map_err(transfer_failed)?;
+            if n != wire_size {
+                return Err(transfer_failed(anyhow::anyhow!(
+                    "the archive is not the named length"
+                ))
+                .into());
+            }
+            let mut reader =
+                wire::verified(&mut f, *codec, &digest, max).map_err(transfer_failed)?;
+            let items = transfer::read_archive(&mut reader, root, None, &Limits::from(*limits))
+                .map_err(files_failed)?;
             Ok(format!(
                 "unpacked {} entries ({} archive bytes, {n} wire bytes)",
                 items.len(),
@@ -283,9 +364,9 @@ pub async fn carry_out(
         } => {
             anyhow::ensure!(*chunk_bytes > 0, "a chunk has at least one byte");
             for (from, to) in place {
-                transfer::place(root, from, to)?;
+                transfer::place(root, from, to).map_err(files_failed)?;
             }
-            let items = transfer::scan(root, paths)?;
+            let items = transfer::scan(root, paths).map_err(files_failed)?;
             let mut f = tempfile::tempfile_in(scratch)?;
             // Keep the raw plan's behaviour for old workers. Gzip plans additionally cap
             // the entire raw and wire archives at the worker's packed output limit.
@@ -300,22 +381,28 @@ pub async fn carry_out(
                 max,
                 max,
                 |mut w| {
-                    transfer::write_archive(root, &items, &[], &Limits::from(*limits), &mut w)?;
+                    transfer::write_archive(root, &items, &[], &Limits::from(*limits), &mut w)
+                        .map_err(files_failed)?;
                     Ok(())
                 },
             )?;
             f.rewind()?;
             let wire_size = digest.wire_digest(*codec, max)?.size;
             let chunks = wire_size.div_ceil(*chunk_bytes);
-            anyhow::ensure!(
-                chunks <= chunk_urls.len() as u64,
-                "the outputs need {chunks} chunks; the plan has {}",
-                chunk_urls.len()
-            );
+            if chunks > chunk_urls.len() as u64 {
+                return Err(Failed {
+                    failure: Failure::Refused,
+                    error: anyhow::anyhow!(
+                        "the outputs need {chunks} chunks; the plan has {}",
+                        chunk_urls.len()
+                    ),
+                }
+                .into());
+            }
             for url in chunk_urls.iter().take(chunks as usize) {
                 let mut buf = Vec::new();
                 (&mut f).take(*chunk_bytes).read_to_end(&mut buf)?;
-                http.put(url, buf).await?;
+                http.put(url, buf).await.map_err(transfer_failed)?;
             }
             let index = Index {
                 format: transfer::FORMAT.into(),
@@ -325,7 +412,9 @@ pub async fn carry_out(
                 codec: *codec,
                 wire: digest.wire,
             };
-            http.put(index_url, serde_json::to_vec(&index)?).await?;
+            http.put(index_url, serde_json::to_vec(&index)?)
+                .await
+                .map_err(transfer_failed)?;
             Ok(format!(
                 "packed {} entries ({} archive bytes, {wire_size} wire bytes, {chunks} chunks)",
                 items.len(),
@@ -378,6 +467,67 @@ mod tests {
             let text = format!("{e:#}");
             assert!(!text.contains("SECRET") && !text.contains("KEY"), "{text}");
         }
+    }
+
+    /// Each failure has its own exit code, and an error of `run` keeps its text.
+    #[tokio::test]
+    async fn a_failure_says_whose_doing_it_is() {
+        for f in Failure::ALL {
+            assert_eq!(Failure::of_exit_code(f.exit_code()), Some(f));
+        }
+        assert_eq!(Failure::of_exit_code(1), None);
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::create_dir(root.path().join("out")).unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"\xff");
+        std::fs::write(root.path().join("out").join(odd), b"x").unwrap();
+        let out = |limits| Plan::Out {
+            place: vec![],
+            paths: vec!["out".into()],
+            limits,
+            chunk_bytes: 1 << 16,
+            codec: Codec::Raw,
+            chunk_urls: vec!["mem://chunk".into(); 2],
+            index_url: "mem://index".into(),
+        };
+        let http = Memory::default();
+        let e = carry_out(&http, &out(limits()), root.path(), scratch.path())
+            .await
+            .unwrap_err();
+        assert_eq!(exit_code(&e), Failure::Refused.exit_code(), "{e:#}");
+        assert!(e.to_string().contains("not UTF-8"), "{e}");
+        // A failed upload is a failed transfer.
+        std::fs::remove_file(root.path().join("out").join(odd)).unwrap();
+        struct Unavailable;
+        #[async_trait]
+        impl Http for Unavailable {
+            async fn get(&self, _: &str, _: &mut std::fs::File, _: u64) -> anyhow::Result<u64> {
+                anyhow::bail!("GET answered 503 Service Unavailable")
+            }
+            async fn put(&self, _: &str, _: Vec<u8>) -> anyhow::Result<()> {
+                anyhow::bail!("PUT answered 503 Service Unavailable")
+            }
+        }
+        let e = carry_out(&Unavailable, &out(limits()), root.path(), scratch.path())
+            .await
+            .unwrap_err();
+        assert_eq!(exit_code(&e), Failure::Transfer.exit_code(), "{e:#}");
+        assert!(e.to_string().contains("503"), "{e}");
+        let e = run(&Unavailable, "mem://plan", "0", root.path(), scratch.path())
+            .await
+            .unwrap_err();
+        assert_eq!(exit_code(&e), Failure::Transfer.exit_code());
+        // The volume could not be read: an error of the file system, not a refusal.
+        assert_eq!(
+            Failure::of(&transfer::TransferError::Io {
+                path: "out/x".into(),
+                source: std::io::Error::from_raw_os_error(libc::EACCES),
+            }),
+            Failure::Volume
+        );
+        // Anything else exits 1, as before.
+        assert_eq!(exit_code(&anyhow::anyhow!("the plan does not parse")), 1);
     }
 
     fn limits() -> PlanLimits {

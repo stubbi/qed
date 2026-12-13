@@ -555,6 +555,14 @@ attack!(
     FAULT,
     "exit status 139"
 );
+attack!(
+    n21_exits_0_early,
+    "new",
+    "n21_exits_0_early.lean",
+    stmt("Statement.lean"),
+    FAULT,
+    "its module was not found"
+);
 
 #[test]
 fn n08_writes_outside_build() {

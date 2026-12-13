@@ -117,13 +117,27 @@ pub struct Outcome {
     /// Bounded diagnostic prefix from the final retry only; the authoritative log contains all
     /// attempts. Never derive this boundary from the contents of a process's log.
     pub retry_log_head: Option<Vec<u8>>,
+    /// Paths where the step left a FIFO, socket or device. The Kubernetes executor lists such a
+    /// file among a step's outputs and never makes it in the run's directory, so a reader finds
+    /// nothing there; this records that the step put something there.
+    pub special_files: Vec<PathBuf>,
     /// The batch of a pair group that ran this command (ADR 0046), recorded as `outputs.batch`.
     pub batch: Option<crate::group::BatchPlacement>,
+    /// The step ran to its end, and the executor could not copy back what it wrote. Set with
+    /// `sandbox_error`, which then says why the copy failed.
+    pub copy_back_failed: bool,
 }
 
 impl Outcome {
+    /// The step ended with exit 0 within its limits, and the executor brought back what it wrote.
+    /// Only then may the pipeline read the step's outputs. A sandbox error after exit 0 is an
+    /// executor that could not collect them, which says nothing about the step's inputs.
     pub fn ok(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out
+        self.exit_code == Some(0)
+            && !self.timed_out
+            && self.sandbox_error.is_none()
+            && !self.copy_back_failed
+            && self.out_of_memory.is_none()
     }
 }
 
@@ -1000,7 +1014,11 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         kubernetes_pod_timing: None,
         kubernetes_timing: None,
         retry_log_head: None,
+        // Special files stay where the step left them, and a reader finds them there.
+        special_files: Vec::new(),
         batch: None,
+        // A local step writes its outputs in place.
+        copy_back_failed: false,
     })
 }
 
@@ -1045,53 +1063,91 @@ pub fn measure_main(stats: &Path, argv: &[String]) -> ! {
     }
 }
 
+/// Why [`seal_file`] sealed nothing. Which of these it is decides whose doing it was.
+#[derive(Debug, thiserror::Error)]
+pub enum SealError {
+    /// Nothing is at the path.
+    #[error("{0} was not found")]
+    Missing(String),
+    /// What is at the path cannot be used: a link, a FIFO, a socket, a directory, a file with more
+    /// than one name or one over the limit. The step that wrote it can make each of these.
+    #[error("{0}")]
+    Unusable(String),
+    /// QED could not read the file or write its copy.
+    #[error("{0}")]
+    Copy(String),
+}
+
+/// What it means that `src` could not be opened for sealing. The step that wrote it can cause a
+/// link (`ELOOP`), a file where a directory belongs (`ENOTDIR`), a directory (`EISDIR`) and a socket
+/// (`ENXIO`): those are what it left. Nothing there is [`SealError::Missing`]. Every other error is
+/// the host's, so QED could not make the copy: `EMFILE`, `ENFILE`, `EIO`, `ENOMEM`, `ENOSPC`, and
+/// also `EACCES` and `EPERM`. No permission a step sets stops the worker: beside bubblewrap the
+/// worker runs as root, and in Kubernetes it makes every output itself, 0644 or 0755. Only a local
+/// run without a sandbox, as a user who is not root, lets a step make its module unreadable; that
+/// faults, and a fault is no verdict.
+fn open_error(src: &Path, e: std::io::Error) -> SealError {
+    let path = src.display();
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => SealError::Missing(path.to_string()),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO) => {
+            SealError::Unusable(format!("{path} is a link or cannot be opened ({e})"))
+        }
+        _ => SealError::Copy(format!("{path}: {e}")),
+    }
+}
+
 /// Copy a file a sandboxed step wrote into a directory it cannot write, refusing links, pipes,
 /// directories, files with more than one name and files over `max_bytes`. Returns the SHA-256.
-pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> anyhow::Result<String> {
+pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<String, SealError> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = src.display();
+    let copy = |e: std::io::Error| SealError::Copy(format!("{path}: {e}"));
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(src)
-        .map_err(|e| anyhow::anyhow!("{} is missing or is a link ({e})", src.display()))?;
-    let md = f.metadata()?;
-    anyhow::ensure!(
-        md.file_type().is_file(),
-        "{} is not a regular file",
-        src.display()
-    );
-    anyhow::ensure!(
-        md.nlink() == 1,
-        "{} has more than one name (a hard link)",
-        src.display()
-    );
-    anyhow::ensure!(
-        md.len() <= max_bytes,
-        "{} is larger than {max_bytes} bytes",
-        src.display()
-    );
+        .map_err(|e| open_error(src, e))?;
+    let md = f.metadata().map_err(copy)?;
+    if !md.file_type().is_file() {
+        return Err(SealError::Unusable(format!("{path} is not a regular file")));
+    }
+    if md.nlink() != 1 {
+        return Err(SealError::Unusable(format!(
+            "{path} has more than one name (a hard link)"
+        )));
+    }
+    if md.len() > max_bytes {
+        return Err(SealError::Unusable(format!(
+            "{path} is larger than {max_bytes} bytes"
+        )));
+    }
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(copy)?;
     }
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dst)?;
+        .open(dst)
+        .map_err(copy)?;
     let mut h = Sha256::new();
     let mut left = md.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut f = f;
     while left > 0 {
-        let n = f.read(&mut buf[..(left.min(1 << 20)) as usize])?;
+        let n = f
+            .read(&mut buf[..(left.min(1 << 20)) as usize])
+            .map_err(copy)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
-        std::io::Write::write_all(&mut out, &buf[..n])?;
+        std::io::Write::write_all(&mut out, &buf[..n]).map_err(copy)?;
         left -= n as u64;
     }
-    std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .map_err(copy)?;
     Ok(hex::encode(h.finalize()))
 }
 
@@ -1298,12 +1354,61 @@ mod tests {
             (&dir, "regular"),
             (&fifo, "regular"),
         ] {
-            let e = seal_file(bad, &d.path().join("sealed/x"), 1 << 20)
-                .unwrap_err()
-                .to_string();
-            assert!(e.contains(word), "{bad:?}: {e}");
+            let e = seal_file(bad, &d.path().join("sealed/x"), 1 << 20).unwrap_err();
+            assert!(matches!(e, SealError::Unusable(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(word), "{bad:?}: {e}");
         }
-        assert!(seal_file(&good, &d.path().join("sealed/y"), 3).is_err());
+        assert!(matches!(
+            seal_file(&good, &d.path().join("sealed/y"), 3),
+            Err(SealError::Unusable(_))
+        ));
+        // Nothing there is told apart: the step may not have written it, or it was lost.
+        assert!(matches!(
+            seal_file(&d.path().join("none"), &d.path().join("sealed/z"), 1 << 20),
+            Err(SealError::Missing(_))
+        ));
+        // The copy's own failure is QED's.
+        assert!(matches!(
+            seal_file(&good, &d.path().join("sealed/good"), 1 << 20),
+            Err(SealError::Copy(_))
+        ));
+        // A file where a directory belongs, and a socket, are the step's doing.
+        let socket = d.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for bad in [good.join("out.olean"), socket] {
+            assert!(
+                matches!(
+                    seal_file(&bad, &d.path().join("sealed/w"), 1 << 20),
+                    Err(SealError::Unusable(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An open error the step can cause is its rejection; one of the host's is QED's fault.
+    #[test]
+    fn seal_tells_the_steps_open_errors_from_the_hosts() {
+        let src = Path::new("/work/build/solution/out.olean");
+        let of = |errno| open_error(src, std::io::Error::from_raw_os_error(errno));
+        assert!(matches!(of(libc::ENOENT), SealError::Missing(_)));
+        for errno in [libc::ELOOP, libc::ENOTDIR, libc::EISDIR, libc::ENXIO] {
+            assert!(matches!(of(errno), SealError::Unusable(_)), "{errno}");
+        }
+        // No permission a step sets stops the worker: it runs as root beside bubblewrap, and in
+        // Kubernetes it makes every output itself, 0644 or 0755.
+        for errno in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EIO,
+            libc::ENOMEM,
+            libc::ENOSPC,
+            libc::EINTR,
+        ] {
+            assert!(matches!(of(errno), SealError::Copy(_)), "{errno}");
+        }
     }
 
     #[test]
