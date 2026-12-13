@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use qed_source::verification::{Batch, PublicSource, Publication as Request, Withdrawal};
+use qed_source::verification::{
+    Batch, PublicSource, PublicationRequest as Request, WithdrawalRequest as Withdrawal,
+};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -481,6 +483,34 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
             .iter()
             .any(|c| c.claimed_by.as_deref() == Some("alice-a"))
     );
+    // A new account made from a GitHub sign-in claims its login's credit as the sign-in links it.
+    sqlx::query("insert into identities (kind, handle, display_name) values ('person', 'github:bob', 'Bob')")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let bob: Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:bob', 'Bob') returning id",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    let mut tx = s.web.begin().await.unwrap();
+    let proof = crate::db::signin::Proof {
+        provider: Some("github".into()),
+        subject: Some("4242".into()),
+        login: Some("Bob".into()),
+        ..Default::default()
+    };
+    crate::db::signin::link(&mut tx, bob, &proof).await.unwrap();
+    tx.commit().await.unwrap();
+    let by: Uuid = sqlx::query_scalar(
+        "select c.account_id from reported_identity_claims c join identities i on i.id = c.identity_id
+         where i.handle = 'github:bob'",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(by, bob);
 
     // A withdrawal hides the theorem and the source text and changes no evidence.
     let before: (String, String) =

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
-use qed_source::verification::{Publication as Request, Withdrawal};
+use qed_source::verification::{PublicationRequest, WithdrawalRequest};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -269,7 +269,7 @@ pub async fn publish(
     pool: &PgPool,
     token: &str,
     batch: Uuid,
-    request: &Request,
+    request: &PublicationRequest,
 ) -> Result<bool, Error> {
     request.validate()?;
     let source = &request.source;
@@ -392,7 +392,7 @@ pub async fn withdraw(
     pool: &PgPool,
     token: &str,
     batch: Uuid,
-    request: &Withdrawal,
+    request: &WithdrawalRequest,
 ) -> Result<bool, Error> {
     request.validate()?;
     let mut tx = pool.begin().await?;

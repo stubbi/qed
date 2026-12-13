@@ -147,7 +147,7 @@ pub struct PublicSource {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Publication {
+pub struct PublicationRequest {
     pub source: PublicSource,
     /// Keys of the batch's items. Omit for every item that can be published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +158,7 @@ pub struct Publication {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Withdrawal {
+pub struct WithdrawalRequest {
     pub items: Vec<String>,
     /// Why, in 1 to 500 characters: kept with the request, never shown on a public page.
     pub reason: String,
@@ -220,7 +220,7 @@ fn item_keys(items: &[String]) -> Result<()> {
     Ok(())
 }
 
-impl Publication {
+impl PublicationRequest {
     pub fn validate(&self) -> Result<()> {
         self.source.validate()?;
         if let Some(items) = &self.items {
@@ -230,7 +230,7 @@ impl Publication {
     }
 }
 
-impl Withdrawal {
+impl WithdrawalRequest {
     pub fn validate(&self) -> Result<()> {
         item_keys(&self.items)?;
         let n = self.reason.chars().count();
@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_publication_names_one_github_repository_at_a_full_commit() {
-        let good = Publication {
+        let good = PublicationRequest {
             source: PublicSource {
                 repository: "https://github.com/lefttosolve2/open-math-agents".into(),
                 commit: "4481251".to_string() + &"0".repeat(33),
@@ -666,12 +666,12 @@ mod tests {
         none.items = Some(vec![]);
         assert!(none.validate().is_err());
         assert!(
-            serde_json::from_value::<Publication>(serde_json::json!({
+            serde_json::from_value::<PublicationRequest>(serde_json::json!({
                 "source": {"repository": "https://github.com/a/b", "commit": "a".repeat(40), "branch": "main"}
             }))
             .is_err()
         );
-        let withdrawal = Withdrawal {
+        let withdrawal = WithdrawalRequest {
             items: vec!["a".into()],
             reason: "The author asked for removal.".into(),
         };
