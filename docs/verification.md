@@ -1022,11 +1022,14 @@ the executor runs like any fetch step, in a pod with egress to the git hosts onl
 
 | Step | What it does | Network |
 | --- | --- | --- |
-| `fetch:publication-source` | `git fetch --filter=blob:none --depth=1` of the commit, then writes the raw commit object, every tree object of the commit (`git cat-file --batch`), and the root licence and notice files. A second fetch of the repository's branches and tags alone (`--filter=tree:0`), with the promisor switched off, says whether the commit is among them | git host only |
+| `fetch:publication-source` | `git fetch --filter=blob:none --depth=1` of the commit, then writes the raw commit object, every tree object of the commit (`git cat-file --batch`), and the root licence and notice files. A second fetch of the repository's branches and tags alone (`--filter=tree:0`), whose history `git rev-list --all` lists, says whether the commit is in it | git host only |
 
 Hooks are off, nothing is checked out, no submodule is fetched, and nothing from the repository
-runs. The worker then reads the step's files with bounded sizes (`qed_verify::source_check::read`,
-`qed_core::git`):
+runs. The lookup never names the commit to git: in a partial clone git fetches a missing object
+by its hash, and GitHub serves a fork's commits, and pull request heads, through the parent
+repository's URL (`an_unknown_licence_and_a_commit_off_every_branch_are_refused` in
+`source_check.rs` reproduces this with a local server). The worker then reads the step's files
+with bounded sizes (`qed_verify::source_check::read`, `qed_core::git`):
 
 1. the commit object must hash to the commit (`sha1("commit <n>\0" + bytes)`), and names the root
    tree;

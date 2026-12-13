@@ -27,6 +27,7 @@ Measured on 13 Dec 2026 against that commit, with git 2.43 from a sandbox outsid
 | Tree objects of the commit, and the files they list | 154 trees, 149,729 files, 68,362 under `proofs/` |
 | Those 154 trees as `git cat-file --batch` writes them | 8.9 MB |
 | `git fetch --filter=tree:0` of every branch and tag | 7 s, 99 MB, 2,988 refs, 323,225 commits on `main` |
+| The whole step's script, outside the cluster | 42 s for a pull request's head (refused: on no branch or tag), 128 s for the commit above (confirmed) |
 | `LICENSE` at the root | the Apache License 2.0 |
 | `NOTICE` at the root | every Lean file in `proofs/`, `reductions/` and `statements/` is under the Apache License 2.0, each proof is credited to the GitHub account in its header, and the author of a file merged before 29 Nov 2026 may ask for its removal |
 
@@ -118,9 +119,12 @@ HTTPS only, no submodules, no checkout, nothing from the repository executed. It
 2. the bytes of the root licence file (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or
    `COPYING`, the first that exists, at most 1 MiB) and of `NOTICE`, `NOTICE.md` or `NOTICE.txt`
    (at most 64 KiB);
-3. whether the commit is in a fresh fetch of the repository's branches and tags alone
-   (`refs/heads/*` and `refs/tags/*`, `--filter=tree:0`, with the promisor turned off before the
-   lookup so that git cannot fetch the commit by hash).
+3. whether the commit is in the history of the repository's branches and tags alone
+   (`refs/heads/*` and `refs/tags/*`, fetched with `--filter=tree:0`). The step lists that
+   history (`git rev-list --all`) and looks for the commit in the list. It never names the commit
+   to git there: in a partial clone git fetches an object it lacks by its hash, and on 13 Dec 2026
+   that fetched a pull request's head through the repository's URL, which would have counted it
+   as the repository's.
 
 The worker reads these files with bounded sizes and checks them without git:
 

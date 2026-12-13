@@ -36,8 +36,9 @@ const NO_REFS: i32 = 12;
 /// The step's script: `$1` the repository, `$2` the commit, `$3` the directory for what the
 /// trusted side reads. Hooks are off and no submodule is fetched. The tree fetch has no blobs; the
 /// licence and notice blobs are fetched one by one. The second fetch takes only branches and tags,
-/// so a commit that exists only in a fork or a pull request is not among them; the promisor is
-/// switched off before the lookup, so that git cannot fetch the commit by its hash instead.
+/// so a commit that exists only in a fork or a pull request is not among them. The lookup lists
+/// the commits of that history and never names the commit to git: in a partial clone, git fetches
+/// an object it lacks by its hash, and GitHub serves a fork's commit through its parent.
 const SCRIPT: &str = r#"set -eu
 url=$1 commit=$2 out=$3
 g() { git -c core.hooksPath=/dev/null -c protocol.file.allow=always -c fetch.recurseSubmodules=false -c advice.detachedHead=false "$@"; }
@@ -56,8 +57,7 @@ cd ..
 g init --quiet refs
 cd refs
 g fetch --quiet --no-tags --filter=tree:0 "$url" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' || exit 12
-for k in $(g config --name-only --get-regexp '^remote\..*\.promisor$' || true); do g config --unset-all "$k"; done
-if g cat-file -e "$commit^{commit}" 2>/dev/null; then echo yes > "$out/on-branch-or-tag"; fi
+if g rev-list --all | grep -Fqx "$commit"; then echo yes > "$out/on-branch-or-tag"; fi
 "#;
 
 /// The licence QED recognised at the repository's root.
@@ -347,7 +347,9 @@ mod tests {
         std::fs::write(dir.join("proofs/x.lean"), "theorem x : True := trivial\n").unwrap();
         std::fs::write(dir.join("Stmt.lean"), "theorem main : True := sorry\n").unwrap();
         git(dir, &["init", "--quiet", "-b", "main"]);
+        // As GitHub does: any object by its hash, and fetches without trees or blobs.
         git(dir, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git(dir, &["config", "uploadpack.allowFilter", "true"]);
         git(dir, &["add", "."]);
         git(dir, &["commit", "--quiet", "-m", "first"]);
         git(dir, &["rev-parse", "HEAD"])
@@ -356,7 +358,8 @@ mod tests {
     async fn run(repo: &Path, commit: &str) -> anyhow::Result<Checked> {
         let work = tempfile::tempdir().unwrap();
         let executor = LocalExecutor::new(Sandbox::None);
-        check(&executor, work.path(), &repo.display().to_string(), commit).await
+        let url = format!("file://{}", repo.display());
+        check(&executor, work.path(), &url, commit).await
     }
 
     #[tokio::test]
