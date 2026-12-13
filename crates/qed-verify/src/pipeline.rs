@@ -4526,9 +4526,6 @@ fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
     })
 }
 
-/// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
-/// ended by a signal or with a status of 128 or more gave no verdict on the proof: that is a fault
-/// of the run, retried like any fault.
 /// Seal the module that a solution build ended with exit 0 left at `src`, or say what its absence
 /// means for the step.
 ///
@@ -4565,6 +4562,9 @@ fn seal_module(outcome: &Outcome, src: &Path, dst: &Path) -> Result<String, (Ste
     }
 }
 
+/// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
+/// ended by a signal or with a status of 128 or more gave no verdict on the proof: that is a fault
+/// of the run, retried like any fault.
 fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
