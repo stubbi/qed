@@ -233,8 +233,15 @@ pub fn covered(path: &Path) -> bool {
 }
 
 /// The directories of [`Command::hide`] a nested sandbox covers itself (those not already
-/// covered), checked so that hiding fails closed: each is a real directory, never a link, and
-/// none of the command's own paths equals or contains one.
+/// covered), checked so that hiding fails closed: each is a real directory, never a link, none of
+/// the command's own paths equals or contains one, and every path the command binds under a
+/// hidden or covered directory is its own canonical path.
+///
+/// bubblewrap follows links when it opens a bind's source, so a member that left a link in a
+/// directory it could write (`out/up -> ../..`) would get the real tree under it mounted over the
+/// hide when a later step binds the link. A text comparison of paths cannot see that; this check
+/// resolves each such bind. Members of a batch run one after another and the next one starts only
+/// after this check, so nothing can change a path between the check and the mount.
 pub fn nested_hidden(cmd: &Command) -> anyhow::Result<Vec<PathBuf>> {
     let mut hidden = Vec::new();
     for h in &cmd.hide {
@@ -261,6 +268,25 @@ pub fn nested_hidden(cmd: &Command) -> anyhow::Result<Vec<PathBuf>> {
         if !covered(h) {
             hidden.push(h.clone());
         }
+    }
+    let shared = |p: &Path| covered(p) || cmd.hide.iter().any(|h| p.starts_with(h));
+    for b in cmd
+        .ro
+        .iter()
+        .chain(&cmd.rw)
+        .chain(&cmd.scratch)
+        .map(PathBuf::as_path)
+        .chain(cmd.stdout_to.iter().filter_map(|p| p.parent()))
+        .filter(|b| shared(b))
+    {
+        let canonical = std::fs::canonicalize(b)
+            .map_err(|e| anyhow::anyhow!("{} cannot be resolved: {e}", b.display()))?;
+        anyhow::ensure!(
+            canonical == b,
+            "{} is reached through a link, to {}; the step does not run",
+            b.display(),
+            canonical.display()
+        );
     }
     Ok(hidden)
 }
@@ -1118,20 +1144,14 @@ mod tests {
             cwd: PathBuf::from("/etc/m0/out"),
             ro: vec![PathBuf::from("/etc/m0/in")],
             rw: vec![PathBuf::from("/etc/m0/out")],
-            hide: vec![PathBuf::from("/etc"), PathBuf::from("/var/tmp")],
+            hide: vec![PathBuf::from("/etc")],
             network: true,
             ..Default::default()
         };
-        let a = sandbox_argv(&c, Sandbox::Nested, &nested_hidden(&c).unwrap());
+        // `nested_hidden` checks the paths on disk; here only the command line is built.
+        let a = sandbox_argv(&c, Sandbox::Nested, &[PathBuf::from("/etc")]);
         let at = |w: &[&str]| a.windows(w.len()).position(|x| x == w);
         let hidden = at(&["--tmpfs", "/etc"]).expect("the hidden directory is covered");
-        assert_eq!(
-            a.windows(2)
-                .filter(|x| x == &["--tmpfs", "/var/tmp"])
-                .count(),
-            1,
-            "a hidden directory that is covered anyway is covered once"
-        );
         let bind = at(&["--bind", "/etc/m0/out", "/etc/m0/out"]).expect("its writable path");
         assert!(hidden < bind, "{a:?}");
         assert!(at(&["--ro-bind", "/etc/m0/in", "/etc/m0/in"]).is_some());
@@ -1149,7 +1169,7 @@ mod tests {
             !a.iter().any(|x| x == "setpriv" || x == "--info-fd"),
             "{a:?}"
         );
-        let plain = sandbox_argv(&c, Sandbox::Bwrap, &nested_hidden(&c).unwrap());
+        let plain = sandbox_argv(&c, Sandbox::Bwrap, &[PathBuf::from("/etc")]);
         assert!(
             !plain.windows(2).any(|x| x == ["--tmpfs", "/etc"]),
             "only a nested sandbox reads `hide`"
@@ -1195,6 +1215,44 @@ mod tests {
             );
         }
         assert!(nested_hidden(&member(Path::new("/"), &[])).is_err());
+    }
+
+    /// Review of #268, round 2, L1: a bind that a member's own link leads elsewhere stops the
+    /// sandbox, wherever the link is on its path.
+    #[test]
+    fn a_bind_through_a_link_stops_the_sandbox() {
+        let dir = tempfile::tempdir_in("/var/lib")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = dir.path().join("group");
+        let out = root.join("m1/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink("../..", out.join("up")).unwrap();
+        std::fs::create_dir(out.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", out.join("alias")).unwrap();
+        let member = |ro: PathBuf| Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/"),
+            ro: vec![ro],
+            rw: vec![out.clone()],
+            hide: vec![root.clone()],
+            ..Default::default()
+        };
+        assert!(nested_hidden(&member(out.join("real"))).is_ok());
+        for through in [out.join("up"), out.join("up/m1"), out.join("alias")] {
+            let e = nested_hidden(&member(through.clone())).unwrap_err();
+            assert!(
+                e.to_string().contains("through a link"),
+                "{}: {e}",
+                through.display()
+            );
+        }
+        let mut writes = member(out.join("real"));
+        writes.stdout_to = Some(out.join("alias/stdout"));
+        assert!(
+            nested_hidden(&writes).is_err(),
+            "the directory of its standard output"
+        );
     }
 
     #[test]

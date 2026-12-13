@@ -34,6 +34,8 @@ fn batch_root() -> tempfile::TempDir {
 struct Batch {
     root: tempfile::TempDir,
     members: Vec<PlannedCommand>,
+    /// The report directory's name under the root: each batch of a group has its own.
+    report: &'static str,
 }
 
 impl Batch {
@@ -41,6 +43,16 @@ impl Batch {
         Batch {
             root: batch_root(),
             members: vec![],
+            report: "report",
+        }
+    }
+
+    /// The next batch of the same group: the same root and member trees, a new report.
+    fn next(self, report: &'static str) -> Batch {
+        Batch {
+            root: self.root,
+            members: vec![],
+            report,
         }
     }
 
@@ -49,7 +61,7 @@ impl Batch {
     }
 
     fn report_dir(&self) -> PathBuf {
-        self.root.path().join("report")
+        self.root.path().join(self.report)
     }
 
     /// Member k runs `script` in its own `out/`, with its source `in/source.txt` holding
@@ -59,7 +71,9 @@ impl Batch {
         let dir = self.dir(k);
         std::fs::create_dir_all(dir.join("in")).unwrap();
         std::fs::create_dir_all(dir.join("out")).unwrap();
-        std::fs::write(dir.join("in/source.txt"), format!("secret-{k}\n")).unwrap();
+        if !dir.join("in/source.txt").exists() {
+            std::fs::write(dir.join("in/source.txt"), format!("secret-{k}\n")).unwrap();
+        }
         self.members.push(PlannedCommand {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![
@@ -317,6 +331,31 @@ fn a_member_over_its_time_limit_is_ended_and_the_next_one_runs() {
     assert!(r.members[0].timed_out);
     assert!(r.members[0].outcome().timed_out);
     as_alone(&b, &r, 1);
+}
+
+/// Review of #268, round 2, L1: a member that leaves a link in its writable directory in one
+/// batch cannot have a later batch of its group mount the real tree through it.
+#[test]
+fn a_link_left_in_one_batch_never_reaches_the_next() {
+    if !nested() {
+        return;
+    }
+    let mut first = Batch::new();
+    first.add(HONEST, 0);
+    first.add("ln -s ../.. up && echo planted", 0);
+    first.run();
+    assert!(first.log(1).contains("planted"));
+    // A later step of member 1 binds the path its link now points elsewhere.
+    let mut second = first.next("report-2");
+    second.add(HONEST, 1);
+    second.add("ls -A up; cat up/m0/in/source.txt; exit 0", 0);
+    let up = second.dir(1).join("out/up");
+    second.members[1].ro.push(up);
+    let r = second.run();
+    let error = r.members[1].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("through a link"), "{r:?}");
+    assert!(!second.log(1).contains("secret-0"));
+    as_alone(&second, &r, 0);
 }
 
 /// A path to hide that is not a directory stops the member's sandbox before the member runs.
