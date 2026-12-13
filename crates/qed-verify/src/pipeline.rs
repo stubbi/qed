@@ -4429,34 +4429,51 @@ async fn run_project_input(
     })
 }
 
-/// Whether a step's process was killed rather than ending on its own. The local sandbox reports the
-/// signal. A container runtime, gVisor's included, reports a process killed by signal N as exit
-/// status 128 + N (137 for SIGKILL, 139 for SIGSEGV) and no signal, so those statuses count too.
-/// Lean and Lake end a failed build with a small status of their own, never 128 or more.
+/// Whether a step's process ended abnormally: by a signal, or with an exit status of 128 or more.
+/// Bubblewrap and container runtimes, gVisor's included, report a process killed by signal N as
+/// exit status 128 + N (137 for SIGKILL, 139 for SIGSEGV) with no signal; only an unsandboxed run
+/// reports the signal itself. Lean also ends with 134 when it aborts (a stack overflow, or a panic
+/// under `LEAN_ABORT_ON_PANIC`). Such a status cannot be told apart from a kill, so it is no verdict
+/// on the file. A file can end its own build that way too; that only turns its own failure into a
+/// fault.
 fn killed(o: &Outcome) -> bool {
     o.signal.is_some() || o.exit_code.is_some_and(|c| !(0..128).contains(&c))
 }
 
-/// How a killed step ended, for its reason.
+/// How an abnormal step ended, for its reason. An exit status is reported as it is, with the signal
+/// a runtime would encode in it: QED cannot tell a real signal from a file that chose the status.
 fn ended(o: &Outcome) -> String {
     match (o.signal, o.exit_code) {
         (Some(s), _) => format!("signal {s}"),
-        (None, Some(c)) if c > 128 && c < 160 => format!("exit status {c}, signal {}", c - 128),
+        (None, Some(c)) if c > 128 && c < 160 => {
+            format!("exit status {c} (128 + signal {})", c - 128)
+        }
         (None, Some(c)) => format!("exit status {c}"),
         (None, None) => "no exit status".into(),
     }
 }
 
+/// The first status of 128 or more that Lake logged for a `lean` it ran ("Lean exited with code
+/// 139"). Lake reports a child killed by signal N as 128 + N.
+fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
+    const MARK: &str = "Lean exited with code ";
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let rest = &line[line.find(MARK)? + MARK.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|c| *c >= 128)
+    })
+}
+
 /// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
-/// was killed, by a signal or a memory limit, gave no verdict on the proof: that is a fault of the
-/// run, retried like any fault.
+/// ended by a signal or with a status of 128 or more gave no verdict on the proof: that is a fault
+/// of the run, retried like any fault.
 fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
         _ if killed(o) => (
             StepVerdict::Fault,
             format!(
-                "the compiler was killed ({}) before it finished; this is no verdict on the proof",
+                "the compiler ended with {}, which is no verdict on the proof",
                 ended(o)
             ),
         ),
@@ -4480,11 +4497,21 @@ fn classify_build(
     head: &[u8],
     work: &Path,
 ) -> (StepVerdict, String) {
+    let child = lean_child_ended_abnormally(head);
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
         _ if killed(o) => (
             StepVerdict::Fault,
-            format!("the build was killed ({}) before it finished", ended(o)),
+            format!("the build ended with {}, which is no verdict on the project", ended(o)),
+        ),
+        // Lake ends with 1 when a `lean` it ran ended abnormally, and logs that `lean`'s status.
+        // A project can print this text too; that only turns its own failure into a fault.
+        (Some(_), None) if child.is_some() => (
+            StepVerdict::Fault,
+            format!(
+                "a Lean process of the build ended with exit status {}, which is no verdict on the project",
+                child.unwrap_or_default()
+            ),
         ),
         // Writing into the environment's read-only packages is QED's fault, never the project's.
         // A project can print this text too; that only turns its failure into a fault, which is
@@ -4499,7 +4526,7 @@ fn classify_build(
         ),
         _ => (
             StepVerdict::Fault,
-            "the build was killed (signal or memory limit) before it finished".into(),
+            "the build ended without an exit status".into(),
         ),
     }
 }
@@ -5172,31 +5199,49 @@ mod tests {
     #[test]
     fn a_killed_compiler_is_a_fault_and_never_a_rejection() {
         let w = Path::new("/w/run");
-        let ended = |exit_code: Option<i32>, signal: Option<i32>| Outcome {
+        let outcome = |exit_code: Option<i32>, signal: Option<i32>| Outcome {
             exit_code,
             signal,
             ..Outcome::default()
         };
-        // Production, 13 Dec 2026: gVisor reported SIGSEGV as exit status 139 and an abort as
-        // 128, with no log. Both were recorded as rejected proofs.
+        // Production, 13 Dec 2026: two pair builds under gVisor ended with exit status 139 and
+        // 128 and no log, and both were recorded as rejected proofs.
         for status in [128, 134, 137, 139, 255, -1] {
-            let (v, why) = classify_solution_build(&ended(Some(status), None), b"", w);
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), b"", w);
             assert_eq!(v, StepVerdict::Fault, "exit {status}: {why}");
-            assert!(why.contains("no verdict on the proof"), "{why}");
-            let (v, _) = classify_build("x", false, &ended(Some(status), None), b"", w);
+            assert!(
+                why.contains("no verdict on the proof") && why.contains(&status.to_string()),
+                "{why}"
+            );
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"", w);
             assert_eq!(v, StepVerdict::Fault, "lake exit {status}");
         }
-        let (v, why) = classify_solution_build(&ended(None, Some(11)), b"", w);
+        let (v, why) = classify_solution_build(&outcome(None, Some(11)), b"", w);
         assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
-        // Lean's own failure stays the proof's rejection.
-        let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
-        let (v, why) = classify_solution_build(&ended(Some(1), None), log, w);
-        assert_eq!(v, StepVerdict::Rejected);
-        assert!(why.contains("unknown identifier"), "{why}");
-        let (v, _) = classify_build("x", false, &ended(Some(1), None), b"error", w);
-        assert_eq!(v, StepVerdict::Rejected);
+        let (v, why) = classify_build("x", false, &outcome(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        // Lake exits 1 when a `lean` it ran was killed, and logs that process's status.
+        let lake =
+            b"\xe2\x9c\x96 [12/40] Building P.A\nerror: P/A.lean: Lean exited with code 139\n";
+        let (v, why) = classify_build("x", false, &outcome(Some(1), None), lake, w);
+        assert_eq!(v, StepVerdict::Fault, "{why}");
+        assert!(why.contains("exit status 139"), "{why}");
+        let low = b"error: P/A.lean: Lean exited with code 1\n";
         assert_eq!(
-            classify_solution_build(&ended(Some(0), None), b"", w).0,
+            classify_build("x", false, &outcome(Some(1), None), low, w).0,
+            StepVerdict::Rejected
+        );
+        // Lean's own failure stays the proof's rejection, up to status 127.
+        let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
+        for status in [1, 2, 127] {
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), log, w);
+            assert_eq!(v, StepVerdict::Rejected, "exit {status}");
+            assert!(why.contains("unknown identifier"), "{why}");
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"error", w);
+            assert_eq!(v, StepVerdict::Rejected, "lake exit {status}");
+        }
+        assert_eq!(
+            classify_solution_build(&outcome(Some(0), None), b"", w).0,
             StepVerdict::Ok
         );
     }

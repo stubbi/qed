@@ -371,6 +371,14 @@ attack!(
     FAIL,
     "module system"
 );
+attack!(
+    a19_exits_as_if_killed,
+    "attacks",
+    "a19_exits_as_if_killed.lean",
+    stmt("Statement.lean"),
+    FAULT,
+    "exit status 139"
+);
 
 #[test]
 fn a13_never_terminates() {

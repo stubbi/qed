@@ -37,7 +37,8 @@ read from a checkout are bounded and choose what to check, never a verdict: `lea
 project](#comparator-configurations-in-a-project)). Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
-file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
+file system a fault, and so is one where Lake logged a `lean` that ended with exit status 128 or
+more ("Lean exited with code 139"), and `fetch:source` reads the commit it checked out, which must equal the one
 asked for, and the list of its ancestors, which only orders a project's runs
 ([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
@@ -284,10 +285,12 @@ the counted steps only:
 - **pass**: every counted step is `ok`;
 - **fail**: some counted step is `rejected` (a kernel exit code 1, a statement mismatch, an axiom
   outside the permitted set, a file that does not compile);
-- **fault**: anything else (a time limit, a kernel crash, a sandbox error, an exit code that is not
-  0 or 1, a compiler or `lake build` killed by a signal). A container runtime, gVisor's included,
-  reports a process killed by signal N as exit status 128 + N, so a build step that ends with 128
-  or more is a fault, never a file that does not compile. A fault is no verdict.
+- **fault**: anything else (a time limit, a kernel crash, a sandbox error, a kernel exit code that
+  is not 0 or 1, a compiler or `lake build` that ends by a signal or with exit status 128 or more).
+  A container runtime, gVisor's included, reports a process killed by signal N as exit status
+  128 + N, so a build that ends that way gave no verdict on the file. A file can also end its own
+  build with such a status; that only turns its own failure into a fault. A fault is no verdict.
+  A build that ends with exit status 1 to 127 is the file's rejection.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
