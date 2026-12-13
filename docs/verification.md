@@ -946,7 +946,7 @@ All hashes are SHA-256 over a tagged binary encoding of the export's expressions
 
 | Hash | Covers | Used for |
 | --- | --- | --- |
-| `type_sha256` | The type's structure: constants by name, universe levels by parameter name, literals; no binder names or binder info | Finding a theorem by its type |
+| `type_sha256` | The type's structure: constants by name, universe levels by parameter name, literals; no binder names or binder info. A pair's theorem is hashed in the target's universe names (ADR 0049) | Finding a theorem by its type |
 | `closure_sha256` | The declaration and, recursively, everything it refers to (a theorem: its statement only; a definition: its value too; inductive blocks whole; cycles of `partial`/`unsafe` definitions as one strongly connected component) | Showing that a definition a statement uses is the same |
 | `statement_sha256` | `H("qed-statement/v1", universe parameters, type, sorted (name, closure) of every constant the type uses)` | Statement identity: two theorems with equal statement hashes state the same thing about the same definitions |
 | `local_hash` | The declaration's own content, with references by name only | The core check |
@@ -971,7 +971,12 @@ in the challenge.
 - It must be a theorem (`thm`), not an axiom, opaque or definition.
 - Its type hash must be the target's type (a proof) or `Not` of it (a disproof). When the target is a
   definition of a `Prop`, its value or the constant itself.
-- Its universe parameters must equal the target's.
+- Its universe parameters are read as the target's, position by position, before its type is
+  compared (ADR 0049). `theorem X.solution : type_of% @main` names them `u_1`, `u_2`, … in the order
+  its type first uses them, so it matches a `main.{u, v}` that lists them in that order. A theorem
+  with more or fewer parameters, at fixed universes, with a parameter named twice, or whose type
+  uses the parameters in another order, does not match. The run records the type and statement
+  hashes in the target's names.
 - Every constant its type uses must have the same closure hash as in the challenge (or as in the
   reference, for `Not` and other core constants). A redefined `Nat.add` or a local `Not` fails here.
 - Its axioms must be a subset of `propext`, `Classical.choice`, `Quot.sound`. Axioms are compared by
@@ -982,6 +987,9 @@ in the challenge.
 
 `lake comparator` runs in addition where the profile counts it. Because it compares by name, the
 candidate declaration is moved to the end of the solution export and renamed to the target first.
+When its universe parameters have other names than the target's, they are renamed too, in its type
+and its proof, through new level and expression lines; lines other declarations share stay as
+they are (ADR 0049).
 The comparator starts from a fixed list of the kernel's primitives (`primitiveTargets` and
 `builtinTargets` in its `Lake/CLI/Check.lean`) and the permitted axioms, and stops when one is
 missing from an export. All 33 are added to both exports with `--also`; a toolchain test reads the
@@ -1546,7 +1554,8 @@ they are not a production throughput result.
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
-  `n09_theorem_keyword_macro`, `n20_exits_as_if_killed` (a wrong proof that ends its own build with
+  `n09_theorem_keyword_macro`, `n22_universe_swapped` (the statement with its two universes used the
+  other way round), `n23_universe_diagonal` (the statement at `main.{u, u}`), `n20_exits_as_if_killed` (a wrong proof that ends its own build with
   exit status 139; it must fault, never pass), `n21_exits_0_early` (a wrong proof that ends its own
   build with exit status 0 before Lean writes its module; it must fault, never pass); the project
   attacks `n10_dependency_adds_false`,

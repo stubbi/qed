@@ -524,6 +524,22 @@ attack!(
     "statement mismatch"
 );
 attack!(
+    n22_universe_swapped,
+    "new",
+    "n22_universe_swapped.lean",
+    stmt("StatementUniverseLift.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n23_universe_diagonal,
+    "new",
+    "n23_universe_diagonal.lean",
+    stmt("StatementUniverseTwo.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
     n04_trust_compiler,
     "new",
     "n04_trust_compiler.lean",
@@ -734,6 +750,21 @@ fn comparator_primitives_cover_the_toolchains_list() {
         missing.is_empty(),
         "{} needs {missing:?} in COMPARATOR_PRIMITIVES",
         src.display()
+    );
+}
+
+/// `type_of%` names the statement's universe parameters `u_1`, `u_2`; renamed in order they are
+/// the statement's `u`, `v` (ADR 0049).
+#[test]
+fn a_proof_by_type_of_with_other_universe_names_passes() {
+    let Some(a) = plain("good_universe") else {
+        return;
+    };
+    assert_eq!(
+        (a.claim.result, a.claim.polarity.as_deref()),
+        (RunResult::Pass, Some("proof")),
+        "{}",
+        a.claim.reason
     );
 }
 
