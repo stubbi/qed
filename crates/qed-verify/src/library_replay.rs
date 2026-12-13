@@ -350,7 +350,8 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
         .find(|d| d.join(root).exists() || d.join(format!("{root}.olean")).exists())
         .ok_or_else(|| format!("module {module} is in no library directory"))?;
     let base = dir.join(rel);
-    let olean = base.with_extension("olean");
+    // Appended, never `with_extension`: a last component may hold a dot (`«0805.3777»`).
+    let olean = PathBuf::from(format!("{}.olean", base.display()));
     match std::fs::symlink_metadata(&olean) {
         Ok(m) if m.file_type().is_file() => {}
         Ok(_) => return Err(format!("{} is not a regular file", olean.display())),

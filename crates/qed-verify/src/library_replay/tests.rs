@@ -285,7 +285,15 @@ fn a_module_has_one_part_or_all_five() {
     touch(&lib.join("A/Half.olean.private"));
     touch(&lib.join("A/Linked.olean"));
     std::os::unix::fs::symlink(lib.join("A/Split.ir"), lib.join("A/Linked.ir")).unwrap();
+    // A last component with a dot in it, as `A.«0805.3777»`: its file is `0805.3777.olean`.
+    touch(&lib.join("A/0805.3777.olean"));
+    touch(&lib.join("A/1.2.olean"));
+    for p in PARTS {
+        touch(&lib.join(format!("A/1.2{p}")));
+    }
     let env = library(vec![lib]);
+    assert_eq!(module_parts(&env, "A.«0805.3777»"), Ok(false));
+    assert_eq!(module_parts(&env, "A.«1.2»"), Ok(true));
     assert_eq!(module_parts(&env, "A.Plain"), Ok(false));
     assert_eq!(module_parts(&env, "A.Split"), Ok(true));
     assert!(
