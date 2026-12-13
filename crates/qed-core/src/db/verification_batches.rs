@@ -438,6 +438,23 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
     Ok(changed)
 }
 
+/// Operator-only: give the queued jobs of one batch `priority` (lower runs first, and a batch
+/// item is queued at 120). Running and ended jobs keep theirs; a job of the batch queued again
+/// later keeps the new one. Returns how many jobs changed. A qualification cohort uses it to run
+/// ahead of a backlog of its own class (ADR 0047). It changes when a run starts, never a verdict.
+pub async fn set_queued_priority(pool: &PgPool, batch: Uuid, priority: i32) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "update jobs j set priority = $2, updated_at = now()
+         from verification_batch_items i
+         where i.batch_id = $1 and j.id = i.job_id and j.state = 'queued'",
+    )
+    .bind(batch)
+    .bind(priority)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +737,92 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    #[tokio::test]
+    async fn an_operator_moves_the_queued_jobs_of_one_batch_ahead() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','cohort','Cohort') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "c".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        // The backlog first, then the cohort, each one item in class M at the batch priority.
+        let backlog = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut later = batch();
+        later.request_id = "4e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let cohort = submit(&pool, &token, &later).await.unwrap().0;
+        let job = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Uuid, i32)>(
+                    "select j.id, j.priority from jobs j join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let (backlog_job, before) = job(backlog).await;
+        let (cohort_job, _) = job(cohort).await;
+        assert_eq!(before, 120);
+        // The production worker's credentials can do it.
+        let worker = crate::db::roles::as_role(&pool, "qed_worker_access").await;
+        assert_eq!(set_queued_priority(&worker, cohort, 110).await.unwrap(), 1);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            job(backlog).await.1,
+            120,
+            "another batch keeps its priority"
+        );
+        let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        let kinds = ["verify".to_string()];
+        let first = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.id, cohort_job,
+            "the cohort runs ahead of the older backlog"
+        );
+        // A running job keeps its priority, and an unknown batch changes nothing.
+        assert_eq!(set_queued_priority(&worker, cohort, 50).await.unwrap(), 0);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            set_queued_priority(&worker, Uuid::new_v4(), 50)
+                .await
+                .unwrap(),
+            0
+        );
+        let next = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, backlog_job);
     }
 
     #[test]

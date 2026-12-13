@@ -1,6 +1,7 @@
 # 0039: Predict reader configuration bytes in the initial archive
 
-Status: proposed, 8 Dec 2026.
+Status: proposed, 8 Dec 2026. Amended by ADR 0047: the trial follows the shared replay
+selector, which names one exact pair or every pair of one library image.
 
 ## Context
 

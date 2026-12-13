@@ -181,16 +181,7 @@ impl KubeExecutor {
                 _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
             },
             stage_codec_canary: config.stage_codec_canary,
-            warm_library: match &config.shared_module_replay {
-                crate::config::SharedModuleReplay::Canary {
-                    environment,
-                    library_image,
-                    ..
-                } if config.warm_placement_canary => {
-                    Some((environment.clone(), library_image.clone()))
-                }
-                _ => None,
-            },
+            warm_library: config.warm_library(),
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         if config.replay_memory_canary {
