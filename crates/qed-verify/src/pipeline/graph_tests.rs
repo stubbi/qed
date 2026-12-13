@@ -104,6 +104,13 @@ const OUTPUTS_NOT_COLLECTED: i32 = -503;
 /// compiler early with `IO.Process.exit 0` does.
 const EXITS_0_WITHOUT_OUTPUT: i32 = -1000;
 
+/// Ends a step with exit 0 and a link where the file it names after `-o` belongs.
+const LEAVES_A_LINK: i32 = -1001;
+
+/// Ends a step with exit 0 and a FIFO where the file it names after `-o` belongs, as the Kubernetes
+/// executor reports one: it lists the FIFO and never makes it.
+const LEAVES_A_FIFO: i32 = -1002;
+
 /// The reason the Kubernetes executor gave in run da472352.
 const NOT_COLLECTED: &str = "the step's outputs could not be collected: Generic S3 error: \
      Error performing PUT https://staging.invalid/tmp/runs/r/qed-r-0004-out.plan in 62.5s, after \
@@ -156,11 +163,23 @@ impl Executor for Fake {
             _ => (self.script)(step),
         };
         let writes = code != OUTPUTS_NOT_COLLECTED;
-        if let Some(i) = cmd.argv.iter().position(|a| a == "-o")
+        let output = cmd
+            .argv
+            .iter()
+            .position(|a| a == "-o")
+            .map(|i| PathBuf::from(&cmd.argv[i + 1]));
+        if let Some(o) = &output
             && writes
-            && code != EXITS_0_WITHOUT_OUTPUT
         {
-            std::fs::write(&cmd.argv[i + 1], b"compiled")?;
+            match code {
+                EXITS_0_WITHOUT_OUTPUT | LEAVES_A_FIFO => {}
+                LEAVES_A_LINK => {
+                    let target = o.with_file_name("elsewhere");
+                    std::fs::write(&target, b"compiled")?;
+                    std::os::unix::fs::symlink(&target, o)?;
+                }
+                _ => std::fs::write(o, b"compiled")?,
+            }
         }
         if let Some(p) = &cmd.stdout_to
             && writes
@@ -183,8 +202,13 @@ impl Executor for Fake {
                 sandbox_error: Some(NOT_COLLECTED.into()),
                 ..Default::default()
             },
-            EXITS_0_WITHOUT_OUTPUT => Outcome {
+            EXITS_0_WITHOUT_OUTPUT | LEAVES_A_LINK => Outcome {
                 exit_code: Some(0),
+                ..Default::default()
+            },
+            LEAVES_A_FIFO => Outcome {
+                exit_code: Some(0),
+                special_files: output.into_iter().collect(),
                 ..Default::default()
             },
             code => Outcome {
@@ -879,6 +903,43 @@ async fn a_build_that_exits_0_without_its_module_is_a_fault() {
         assert_eq!(r.verdict(later), StepVerdict::Skipped, "{later}");
     }
     assert_eq!(r.attestation.claim.result, RunResult::Fault);
+}
+
+fn leaves_a_link_for_its_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        LEAVES_A_LINK
+    } else {
+        0
+    }
+}
+
+fn leaves_a_fifo_for_its_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        LEAVES_A_FIFO
+    } else {
+        0
+    }
+}
+
+/// What the file's own code can leave where its module belongs stays its rejection, locally and as
+/// the Kubernetes executor reports a FIFO it never made.
+#[tokio::test]
+async fn a_link_or_a_fifo_in_place_of_the_module_is_still_a_rejection() {
+    for (script, word) in [
+        (leaves_a_link_for_its_module as Script, "link"),
+        (leaves_a_fifo_for_its_module, "not a regular file"),
+    ] {
+        let r = run(8, script, true).await;
+        let build = r.step("build:solution");
+        assert_eq!(build.verdict, StepVerdict::Rejected, "{}", build.reason);
+        assert!(
+            build.reason.starts_with("the compiled module cannot be used: ")
+                && build.reason.contains(word),
+            "{}",
+            build.reason
+        );
+        assert_eq!(r.attestation.claim.result, RunResult::Fail);
+    }
 }
 
 /// Only the selected counted capable module uses the tier. If its executor returns full-limit
