@@ -3295,6 +3295,6 @@ async fn a_fifo_the_step_leaves_is_named_and_never_made() {
     let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
     assert!(out.ok(), "{out:?}");
     let module = setup.dir.join("out/out.olean");
-    assert_eq!(out.special_files, [module.clone()]);
+    assert_eq!(out.special_files, std::slice::from_ref(&module));
     assert!(module.symlink_metadata().is_err());
 }
