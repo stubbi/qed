@@ -16,6 +16,7 @@ fn member(argv: &[&str], rw: &[&Path]) -> PlannedCommand {
         timeout_ms: 20_000,
         max_file_bytes: 1 << 20,
         reserve_bytes: 0,
+        reserve_inodes: 0,
         hide: vec![],
     }
 }
@@ -27,7 +28,7 @@ fn far() -> Instant {
 /// The supervisor without a sandbox, which these tests may run: plenty of space everywhere.
 fn supervise(plan: &Plan, sha: &str, report_dir: &Path, until: Instant) -> anyhow::Result<Report> {
     supervise_with(plan, sha, Sandbox::None, report_dir, &[], until, &|_| {
-        Some(u64::MAX)
+        Some(Free::PLENTY)
     })
 }
 
@@ -91,7 +92,7 @@ fn only_plain_commands_are_planned() {
         argv: vec!["lean".into()],
         ..Default::default()
     };
-    assert!(PlannedCommand::of(&plain, 0, &[]).is_ok());
+    assert!(PlannedCommand::of(&plain, Reserve::default(), &[]).is_ok());
     let alone: [fn(&mut Command); 8] = [
         |c| c.network = true,
         |c| c.strict_dependency_readback = true,
@@ -105,7 +106,10 @@ fn only_plain_commands_are_planned() {
     for (k, set) in alone.iter().enumerate() {
         let mut c = plain.clone();
         set(&mut c);
-        assert!(PlannedCommand::of(&c, 0, &[]).is_err(), "case {k}");
+        assert!(
+            PlannedCommand::of(&c, Reserve::default(), &[]).is_err(),
+            "case {k}"
+        );
     }
 }
 
@@ -228,7 +232,10 @@ fn an_unsuccessful_end_on_a_full_volume_is_a_fault() {
     let free = |_: &Path| {
         let k = calls.get();
         calls.set(k + 1);
-        readings.get(k).copied()
+        readings.get(k).map(|&bytes| Free {
+            bytes,
+            inodes: u64::MAX,
+        })
     };
     let r = supervise_with(&plan, &sha, Sandbox::None, &report_dir, &[], far(), &free).unwrap();
     let errors: Vec<bool> = r
@@ -270,7 +277,7 @@ fn nothing_runs_while_a_member_could_see_the_report_or_the_plan() {
         &report_dir,
         &[in_sight],
         far(),
-        &|_| Some(u64::MAX),
+        &|_| Some(Free::PLENTY),
     );
     assert!(r.is_err(), "the plan outside any hidden directory");
 }
@@ -339,4 +346,42 @@ fn a_report_that_does_not_match_its_plan_is_refused() {
     let r = report(vec![ok.clone(), unstarted_with_code]);
     assert!(read_report(&r, &plan, &sha, nested).is_err());
     assert!(read_report(&vec![b' '; MAX_REPORT_BYTES + 1], &plan, &sha, nested).is_err());
+}
+
+/// Review of #274, round 1, security L1: a member's files can use up a volume's inodes while
+/// bytes are left, and Lean then exits 1 as on a wrong proof. A member starts only with its inode
+/// reserve free, and one that ends without success below it faults. Success stands.
+#[test]
+fn a_member_short_of_inodes_does_not_start_and_ending_below_them_faults() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let report_dir = dir.path().join("report");
+    std::fs::create_dir(&report_dir).unwrap();
+    let mut fails = member(&["sh", "-c", "exit 1"], &[&out]);
+    fails.reserve_inodes = 1000;
+    let mut succeeds = fails.clone();
+    succeeds.argv = vec!["true".into()];
+    let starved = fails.clone();
+    let plan = Plan::new(vec![fails, succeeds, starved]);
+    let (_, sha) = plan.to_bytes().unwrap();
+    // The first member starts with its inodes and ends below them; the second starts with them
+    // and succeeds; the third finds too few to start.
+    let readings = [5000, 10, 5000, 10];
+    let calls = Cell::new(0usize);
+    let free = |_: &Path| {
+        let k = calls.get();
+        calls.set(k + 1);
+        readings.get(k).map(|&inodes| Free {
+            bytes: u64::MAX,
+            inodes,
+        })
+    };
+    let r = supervise_with(&plan, &sha, Sandbox::None, &report_dir, &[], far(), &free).unwrap();
+    let error = |k: usize| r.members[k].sandbox_error.clone().unwrap_or_default();
+    assert!(error(0).contains("inodes"), "{r:?}");
+    assert_eq!(r.members[1].exit_code, Some(0));
+    assert!(r.members[1].sandbox_error.is_none());
+    let why = r.members[2].not_started.clone().unwrap_or_default();
+    assert!(why.contains("inodes"), "{r:?}");
 }

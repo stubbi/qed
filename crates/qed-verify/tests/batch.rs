@@ -90,6 +90,7 @@ impl Batch {
             timeout_ms: 20_000,
             max_file_bytes: 64 << 20,
             reserve_bytes: 1 << 20,
+            reserve_inodes: 0,
             hide: vec![self.root.path().to_path_buf()],
         });
     }
@@ -356,6 +357,45 @@ fn a_link_left_in_one_batch_never_reaches_the_next() {
     assert!(error.contains("through a link"), "{r:?}");
     assert!(!second.log(1).contains("secret-0"));
     as_alone(&second, &r, 0);
+}
+
+/// Inodes free to an unprivileged writer on the filesystem of `path`.
+fn free_inodes(path: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs of the right size.
+    assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut s) }, 0);
+    s.f_favail as u64
+}
+
+/// Review of #274, round 1, security L1: a member that creates files in its own tree until the
+/// volume is below its inode reserve, and then fails as a build that cannot write its output
+/// does, faults. Its end is never read as a failed proof, and the next member runs as it does
+/// alone.
+#[test]
+fn a_member_that_uses_up_the_inodes_faults() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "i=0; while [ $i -lt 3000 ]; do : > f$i; i=$((i+1)); done; exit 1",
+        1,
+    );
+    b.add(HONEST, 0);
+    let free = free_inodes(&b.dir(0).join("out"));
+    if free < 10_000 {
+        // A filesystem that makes inodes as it needs them reports few or none free.
+        eprintln!("{free} inodes free on the batch's filesystem; the inode reserve is not tested");
+        return;
+    }
+    b.members[0].reserve_inodes = free - 1000;
+    let r = b.run();
+    let error = r.members[0].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("inodes"), "{r:?}");
+    as_alone(&b, &r, 1);
 }
 
 /// A path to hide that is not a directory stops the member's sandbox before the member runs.
