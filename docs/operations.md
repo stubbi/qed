@@ -8,7 +8,7 @@ the engine.
 
 | Binary | Where it runs | What it does |
 | --- | --- | --- |
-| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Ingest, the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
+| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Declared projects (`QED_PROJECTS`), the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
 | `qed-worker sign` | Deployment `qed-signer` in namespace `qed` | Head signing and Rekor anchoring, every `QED_HEAD_INTERVAL_SECS`. The only process with the signing key; it reaches only the database and Rekor |
 | `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
 | `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
@@ -28,15 +28,7 @@ qed-worker sign-head                     sign the head now and anchor it (needs 
                                          signer's role: in production, run it in the qed-signer pod)
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
 qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
-qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
-qed-worker ingest-releases …             a library's release tags as projects
-qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
-qed-worker ingest-formalizations …       registered formalizations, each a project at its commit,
-                                         in its directory, with its comparator configuration
-qed-worker ingest-linked-solutions …     licensed Lake projects that a problem list links at commits
-                                         (both: --dry-run prints what would be queued, needs no
-                                         database; --recorded <dir> reads recorded responses)
-qed-worker submit-project --repo … --commit … [--path …] [--comparator …] --environment …
+qed-worker submit-project --source-id … --repo … --commit … [--path …] [--comparator …] --environment …
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
@@ -49,6 +41,10 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 ```
 
 `qed-verify run` exits 0 on pass, 1 on fail and 3 on fault.
+
+The worker stores candidates from two places: the repositories declared in `QED_PROJECTS` and
+`submit-project`. Outside sources submit through the verification-batch API (ADR 0017); the worker
+has no importer of its own (ADR 0043).
 
 ## Archive a published native release
 
@@ -104,7 +100,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
-| `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>]`. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
+| `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>] [path=<directory>] [licence=<SPDX id>] [name=<Name>]`. The cost class defaults to `M`. `path=` names the Lake project's directory (ADR 0009). `licence=` is recorded on a project that has none yet. `name=Mathlib` lists the repository under the registered project `mathlib`, shown as `Mathlib`. In lower case the name must follow ADR 0004's rule for registered names (a-z, 0-9 and `-`, no ending of `-` and 12 hex digits), and it cannot be combined with `path=`. A repository that already has a project keeps it, so give the name on its first line. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
 | `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_REGION` (`nbg1`), `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_PREFIX` | none | S3-compatible blob store; used when the bucket is set. Credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 | `QED_STAGING_BUCKET` | `QED_ARTIFACTS_BUCKET` | Bucket for Kubernetes transfers under `tmp/runs/`. Uses the artifacts endpoint, region and AWS credentials. Configure expiry for temporary objects |
@@ -356,7 +352,7 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 scripts/dev-db.sh                                   # or any Postgres; tests use DATABASE_URL
 export DATABASE_URL=postgres://qed@127.0.0.1:5433/qed
 qed-worker migrate
-qed-worker ingest-catalogue … --limit 30
+qed-worker submit-project --source-id submissions --repo … --commit … --environment … --cost-class M
 QED_CLASSES=S=0,M=1 qed-worker drain
 qed-worker sign-head && qed-worker verify-log
 ```
