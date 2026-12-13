@@ -68,6 +68,26 @@ pub trait Executor: Send + Sync {
     /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
     /// once the run ended, whatever its result.
     async fn finish(&self, _work: &Path) {}
+    /// Run one batch of a pair group (ADR 0046): at most one command of each member, each in a
+    /// sandbox of its own, one after another. The outcomes follow the commands' order. By default
+    /// each command runs as [`Executor::run`] runs it, so a group isolates each command as a run
+    /// of its own does.
+    async fn run_batch(
+        &self,
+        batch: Vec<crate::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for c in batch {
+            outcomes.push(self.run(c.cmd, c.log).await);
+        }
+        outcomes
+    }
+    /// Whether [`Executor::run_batch`] runs a batch's commands in one sandbox they share (a batch
+    /// pod). A fault such a batch caused is then no outcome of the member's own, and the group
+    /// runs that step again alone (ADR 0046). The default `run_batch` shares nothing.
+    fn batches_share_a_sandbox(&self) -> bool {
+        false
+    }
     /// How many steps of one run may run at once. A step starts when the steps it reads from
     /// have finished and one of these places is free (ADR 0024); with one place the steps run one
     /// after another, in the order of the record.
@@ -474,6 +494,7 @@ impl<'a> Recorder<'a> {
         let live_truncated = AtomicBool::new(false);
         let truncated = &live_truncated;
         let header = format!("$ {}\n", command.join(" ")).into_bytes();
+        let header_len = header.len();
         let observer = self.ctx.observer;
         let fallback = fallback_argv.map(|argv| replay_fallback::Fallback {
             recorded_argv: argv
@@ -564,7 +585,12 @@ impl<'a> Recorder<'a> {
                     } else if kind == StepKind::Build {
                         // Lake prints a failed job's log last, after a line for every module it
                         // built, so a build is classified from both ends of its log.
-                        joined = head_and_tail(&head, &capture.recent(256 * 1024), capture.total());
+                        joined = head_and_tail(
+                            &head,
+                            &capture.recent(256 * 1024),
+                            capture.total(),
+                            header_len,
+                        );
                         joined.as_slice()
                     } else {
                         head.as_slice()
@@ -601,6 +627,9 @@ impl<'a> Recorder<'a> {
         }
         if let Some(timing) = &outcome.kubernetes_timing {
             outputs.insert("kubernetes_timing".into(), json!(timing));
+        }
+        if let Some(batch) = &outcome.batch {
+            outputs.insert("batch".into(), json!(batch));
         }
         let record = StepRecord {
             idx,
@@ -955,6 +984,7 @@ impl<'a> Context<'a> {
             stage_codec_canary: self.stage_codec_canary,
             warm_placement_canary: self.warm_placement_canary,
             strict_dependency_readback: false,
+            hide: vec![],
         }
     }
 
@@ -4459,10 +4489,12 @@ fn ended(o: &Outcome) -> String {
     }
 }
 
-/// The first 256 KiB of a step's log and, when the log is longer, its last 256 KiB from the first
-/// complete line, so a diagnostic printed at either end is read.
-fn head_and_tail(head: &[u8], recent: &[u8], total: u64) -> Vec<u8> {
-    if total <= head.len() as u64 {
+/// The first 256 KiB of a step's output and, when the output is longer, the last 256 KiB of its log
+/// from the first complete line, so a diagnostic printed at either end is read. The capture starts
+/// with the `$ command` header of `header` bytes, which `head` does not hold and which is never
+/// read as a diagnostic.
+fn head_and_tail(head: &[u8], recent: &[u8], total: u64, header: usize) -> Vec<u8> {
+    if total.saturating_sub(header as u64) <= head.len() as u64 {
         return head.to_vec();
     }
     let tail = if total > recent.len() as u64 {
@@ -4472,7 +4504,7 @@ fn head_and_tail(head: &[u8], recent: &[u8], total: u64) -> Vec<u8> {
             .position(|&byte| byte == b'\n')
             .map_or(&[][..], |newline| &recent[newline + 1..])
     } else {
-        recent
+        &recent[header.min(recent.len())..]
     };
     let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
     out.extend_from_slice(head);
@@ -5031,6 +5063,8 @@ pub(crate) fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<(
 
 #[cfg(test)]
 mod graph_tests;
+#[cfg(test)]
+mod group_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5284,17 +5318,29 @@ mod tests {
 
     #[test]
     fn a_build_is_classified_from_both_ends_of_its_log() {
+        let header = b"$ lean -R /w/run/in/solution\n";
         let head = b"one\ntwo\n";
-        assert_eq!(head_and_tail(head, head, head.len() as u64), head.to_vec());
+        let log = [&header[..], &head[..]].concat();
+        // Output that fits the head is the head alone, without the command header.
+        assert_eq!(
+            head_and_tail(head, &log, log.len() as u64, header.len()),
+            head.to_vec()
+        );
+        // No output at all stays "no output", never the command line.
+        let empty = head_and_tail(b"", header, header.len() as u64, header.len());
+        assert!(empty.is_empty());
+        assert_eq!(first_error(&empty, Path::new("/w/run")), "no output");
         // A log longer than both windows: the tail starts at its first complete line.
-        let joined = head_and_tail(head, b"tial\nerror: Lean exited with code 139\n", 1 << 20);
+        let tail = b"tial\nerror: Lean exited with code 139\n";
+        let joined = head_and_tail(head, tail, 1 << 20, header.len());
         assert_eq!(
             joined,
             b"one\ntwo\n\nerror: Lean exited with code 139\n".to_vec()
         );
         assert_eq!(lean_child_ended_abnormally(&joined), Some(139));
-        // A log longer than the head that fits the tail window keeps the whole tail.
-        let joined = head_and_tail(b"one\n", b"one\ntwo\n", 8);
+        // Output longer than the head whose log fits the tail window: the tail without the header.
+        let log = [&header[..], b"one\ntwo\n"].concat();
+        let joined = head_and_tail(b"one\n", &log, log.len() as u64, header.len());
         assert_eq!(joined, b"one\n\none\ntwo\n".to_vec());
     }
 

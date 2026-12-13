@@ -19,7 +19,9 @@ The trusted side reads exactly three things:
 
 1. the NDJSON export of the compiled environment, and the describe lines the same export step
    writes, parsed by `qed-verify` with bounded sizes;
-2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`;
+2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`; for a
+   member of a pair group, its entry in the batch supervisor's report
+   ([Pair groups](#pair-groups));
 3. hashes it computes itself over files it sealed.
 
 A pair may also take a compiled challenge module from an earlier QED run instead of building it
@@ -651,6 +653,83 @@ whose dependencies and build outputs exceed the cap faults until its environment
 against in-memory staging with one method per URL. `docs/integration.md` records the admission
 policy checks in `stubbi/cloud`. ADR 0006 records the initial runsc measurements and links to the
 commands for repeating them with the current verifier image.
+
+### Pair groups
+
+ADR 0046 verifies compatible pairs in groups: private pairs of one account, in one environment,
+each the first attempt of its job and none re-checking a verdict. This section describes the
+verifier side, which is built. The worker does not form groups yet, and the Kubernetes executor
+has no batch Job yet, so no production run is grouped.
+
+**Each member runs the pair pipeline unchanged.** `qed_verify::group::run_pair_group` runs
+`run_pair` for every member at once, each with its own context, work directory, record and
+attestation. Each member's executor is a handle of one `PairGroup`, which passes the members'
+commands to the real executor in batches (`Executor::run_batch`). A batch holds at most one
+command of each member, all of one `Stage` and one memory class (the full step limit, or a
+measured request), so a member's two counted kernels never share one. A batch starts when every
+member still running has a command for it; when every member still running waits for some batch
+and no member has sent a command for the group's settling time; or after the group's window from
+its first command. The window bounds every wait. Each step a
+batch ran records `outputs.batch` (`id`, `members`, `position`). Every check, command line and
+verdict rule is the one a pair alone gets: the pipeline tests run members with different outcomes
+in one group, and each member's attestation equals its attestation alone apart from times, logs
+and `outputs.batch` (`pipeline/group_tests.rs`), including a comparator whose rejection depends
+on its own last log line, in a log never known to be complete. The default `run_batch` runs each
+command as `run` does, one after another, so a local or witness run of a group isolates each
+command as it does alone. An executor whose batches share a sandbox
+(`Executor::batches_share_a_sandbox`) may give a member's command no outcome of its own: the batch
+failed, the member did not start, its sandbox did not run, it reached the batch's shorter time
+limit, or the batch ran out of memory. `PairGroup` then runs that command again alone at its full
+limits, and the step records why in `outputs.batch.ran_alone_after`; its log keeps both attempts
+and its verdict reads the second. This covers advisory steps, whose fault would not fault the run
+and so would never be retried.
+
+**The batch supervisor.** `qed-verify batch --plan FILE --plan-sha256 HEX --report DIR --seconds
+N` is what a batch pod will run. The plan (`qed.batch-plan/v1`, at most 1 MiB and 256 members)
+lists each member's command with its paths, environment, time limit, largest file, the free space
+to reserve and the directories to hide. A plan whose bytes have another SHA-256 runs nothing, and
+so does one in which a member's own paths contain a directory it hides, or in which a member could
+see the report directory or the plan itself. Commands with a network, a canary, a dependency
+readback or a prepared copy-in are never planned. The supervisor runs the members one after
+another. Before each, it checks the reserve on every filesystem the member writes and the time
+left; a member it does not start gets a reason and no exit code. It runs each member in
+`Sandbox::Nested`, its only sandbox: bubblewrap with new user, pid, ipc, uts, network and cgroup
+namespaces, user and group 65534 inside, no further user namespaces (`--disable-userns`), the root
+read-only, empty tmpfs over `/tmp`, `/home`, `/root`, `/run`, `/var/tmp` and the directories the
+plan hides (the group's work directory, the plan and the report), and then only the member's own
+read-only, writable and scratch paths bound back. Hiding fails closed: a path to hide that is a
+file, a link or missing, or that one of the member's own paths holds, stops the member's sandbox
+(`local::nested_hidden`). It needs no privilege, unlike `Sandbox::Bwrap`, which drops from root
+with `setpriv`. When the member's first process ends or its limit passes, the pid namespace ends
+with every process the member started, before the next member starts. A member that ends without
+success while a filesystem it writes is below its reserve gets a sandbox error, a fault: Lean
+exits 1 on a full volume. The supervisor writes each member's log to `m<k>.log`, keeping its first
+4 MiB and last 1 MiB as a step's log does, and the report (`qed.batch-report/v1`: the plan's
+SHA-256, the sandbox, and per member in plan order its exit code or signal, whether it timed out,
+its wall time, why it did not start or its sandbox did not run, and its log's size, total and
+SHA-256) to the report directory. `batch::read_report` is the trusted side's check of the report:
+at most 1 MiB, the plan's SHA-256, the sandbox `bwrap-userns`, and one consistent entry per member
+in order. `batch::check_log` checks each log file against its entry. A member's outcome reads as
+the Kubernetes executor reads a step of its own: its log is never known to be complete.
+
+The attacks of `crates/qed-verify/tests/batch.rs` run in real bubblewrap sandboxes: a member that
+reads or lists another member's tree, writes another member's outputs or source (directly or
+through a link), writes the report or a log, leaves a process behind, signals the supervisor,
+fills `/tmp`, makes a user namespace, runs past its limit, or hides a path that is a file. Each
+fails to reach the other members, and an honest member after it ends as it does alone. They need
+`bwrap` and unprivileged user namespaces, and they never run as root: a member is its caller's
+user outside its namespace, so a weakened sandbox run as root could signal the host's processes.
+Without them they say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS` is set. CI does not run
+them yet (its runner has no pinned bubblewrap); that comes before the batch Job. Their results so
+far are native Linux namespaces, not runsc.
+
+**What a batch pod changes, once built** (ADR 0046, "What one pod shared by N members changes"):
+members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a
+member's exit code comes from the supervisor's report, read only when the pod's own exit code
+from the API server is 0; a compromise of the pod's gVisor sandbox reaches every member of that
+batch, all of one account. A member can cost the other members of its batch their batch attempt,
+never change their verdicts: a step the batch gave no outcome of its own runs again alone, at its
+full limits, inside that member's own run.
 
 ## Exports
 
