@@ -6,16 +6,6 @@ use serde_json::Value;
 
 use super::{Found, ProjectInfo};
 
-/// A project candidate for `repo` (an https URL) at `commit`.
-pub fn project_candidate(
-    source: &str,
-    repo: &str,
-    commit: &str,
-    provenance: Value,
-) -> anyhow::Result<Found> {
-    project_candidate_at(source, repo, commit, None, &[], provenance)
-}
-
 /// A project candidate for the Lake project in directory `path` of `repo` at `commit` (the root
 /// when `None`), running the comparator configurations `comparators` (paths inside that
 /// directory). The directory is part of the candidate's identity and its project's (ADR 0009).
@@ -36,18 +26,9 @@ pub fn project_candidate_at(
     candidate(source, repo, commit, path, comparators, provenance, project)
 }
 
-/// A project candidate for a repository on this machine, for local runs: the operator chose the
-/// path, and the fetch step mounts it read-only.
-pub fn local_project_candidate(
-    source: &str,
-    repo: &std::path::Path,
-    commit: &str,
-    provenance: Value,
-) -> anyhow::Result<Found> {
-    local_project_candidate_at(source, repo, commit, None, &[], provenance)
-}
-
-/// [`local_project_candidate`] for the Lake project in directory `path` of the repository.
+/// A project candidate for the Lake project in directory `path` (the root when `None`) of a
+/// repository on this machine, for local runs: the operator chose the path, and the fetch step
+/// mounts it read-only.
 pub fn local_project_candidate_at(
     source: &str,
     repo: &std::path::Path,
@@ -114,6 +95,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A candidate for the root of `repo` with no comparator configuration.
+    fn project_candidate(
+        source: &str,
+        repo: &str,
+        commit: &str,
+        provenance: Value,
+    ) -> anyhow::Result<Found> {
+        project_candidate_at(source, repo, commit, None, &[], provenance)
+    }
+
     #[test]
     fn a_repository_candidate_names_the_repositorys_own_project() {
         let f = project_candidate(
@@ -130,10 +121,12 @@ mod tests {
             (repo.key(), repo.slug()),
             ("github.com/owner/carleson", "owner.carleson")
         );
-        let local = local_project_candidate(
+        let local = local_project_candidate_at(
             "s",
             std::path::Path::new("/home/x/demo"),
             &"a".repeat(40),
+            None,
+            &[],
             json!({}),
         )
         .unwrap();
