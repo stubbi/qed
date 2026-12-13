@@ -353,9 +353,9 @@ fn classify_library_kernel(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
     if o.exit_code != Some(1) {
         return classify_kernel(o, head, work);
     }
+    // The head holds the kernel's own output: the step's `$ command` header is not in it.
     let text = String::from_utf8_lossy(head);
-    // A captured retry head starts with the process's own bytes; any other with the command.
-    let lines = || text.lines().skip(usize::from(o.retry_log_head.is_none()));
+    let lines = || text.lines();
     let clip = |l: &str| l.trim().chars().take(300).collect::<String>();
     let mut resource = None;
     for line in lines() {

@@ -1,7 +1,5 @@
 use super::*;
 
-const HEADER: &str = "$ /bin/sh -c ... kernel-replay qed-leanchecker Fake\n";
-
 fn exited(code: i32) -> Outcome {
     Outcome {
         exit_code: Some(code),
@@ -42,7 +40,7 @@ fn a_kernel_verdict_on_exit_1_is_a_rejection() {
             "Invalid constructor Fake.T.mk",
         ),
     ] {
-        let (verdict, why) = kernel(&exited(1), &format!("{HEADER}{log}"));
+        let (verdict, why) = kernel(&exited(1), log);
         assert_eq!(verdict, StepVerdict::Rejected, "{log}");
         assert!(why.contains(shown), "{why}");
     }
@@ -85,7 +83,7 @@ fn exit_1_without_a_kernel_verdict_is_a_fault() {
         ),
         ("", "no output"),
     ] {
-        let (verdict, why) = kernel(&exited(1), &format!("{HEADER}{log}"));
+        let (verdict, why) = kernel(&exited(1), log);
         assert_eq!(verdict, StepVerdict::Fault, "{log}");
         assert!(why.contains(shown), "{why}");
     }
@@ -95,11 +93,9 @@ fn exit_1_without_a_kernel_verdict_is_a_fault() {
 /// rejects the root.
 #[test]
 fn a_verdict_after_a_resource_error_is_a_rejection() {
-    let log = format!(
-        "{HEADER}lean4lean found a problem in A:\n(kernel) deep recursion detected\n\
-         lean4lean found a problem in B:\n(kernel) declaration has metavariables 'B.x'\n"
-    );
-    let (verdict, why) = kernel(&exited(1), &log);
+    let log = "lean4lean found a problem in A:\n(kernel) deep recursion detected\n\
+               lean4lean found a problem in B:\n(kernel) declaration has metavariables 'B.x'\n";
+    let (verdict, why) = kernel(&exited(1), log);
     assert_eq!(verdict, StepVerdict::Rejected);
     assert!(
         why.ends_with("(kernel) declaration has metavariables 'B.x'"),
@@ -107,47 +103,42 @@ fn a_verdict_after_a_resource_error_is_a_rejection() {
     );
 }
 
-/// The command line is QED's, not the kernel's: a target named like a verdict is no verdict. A
-/// captured retry head has no command line, and its first line counts.
+/// The head holds the kernel's own output, without the step's command line: a verdict on its
+/// first line counts, in an ordinary head and in a captured retry head alike.
 #[test]
-fn only_the_kernels_output_is_read() {
-    let o = exited(1);
-    let log = "$ qed-leanchecker (kernel) declaration type mismatch\n";
-    assert_eq!(kernel(&o, log).0, StepVerdict::Fault);
+fn a_verdict_on_the_first_line_counts() {
+    let log = "(kernel) declaration type mismatch\n";
+    assert_eq!(kernel(&exited(1), log).0, StepVerdict::Rejected);
     let retried = Outcome {
-        retry_log_head: Some(b"(kernel) declaration type mismatch\n".to_vec()),
+        retry_log_head: Some(log.as_bytes().to_vec()),
         ..exited(1)
     };
-    assert_eq!(
-        kernel(&retried, "(kernel) declaration type mismatch\n").0,
-        StepVerdict::Rejected
-    );
+    assert_eq!(kernel(&retried, log).0, StepVerdict::Rejected);
     // A step whose kernel ran again after running out of memory, with no head of its own.
-    assert_eq!(kernel(&o, "").0, StepVerdict::Fault);
+    assert_eq!(kernel(&exited(1), "").0, StepVerdict::Fault);
 }
 
 #[test]
 fn every_other_ending_is_judged_as_a_runs_kernel_step() {
-    let log = format!("{HEADER}(kernel) declaration type mismatch\n");
+    let log = "(kernel) declaration type mismatch\n";
     assert_eq!(kernel(&exited(0), "").0, StepVerdict::Ok);
-    assert_eq!(kernel(&exited(2), &log).0, StepVerdict::Fault);
-    assert_eq!(kernel(&exited(134), &log).0, StepVerdict::Fault);
+    assert_eq!(kernel(&exited(2), log).0, StepVerdict::Fault);
+    assert_eq!(kernel(&exited(134), log).0, StepVerdict::Fault);
     let killed = Outcome {
         signal: Some(9),
         ..Default::default()
     };
-    assert_eq!(kernel(&killed, &log).0, StepVerdict::Fault);
+    assert_eq!(kernel(&killed, log).0, StepVerdict::Fault);
 }
 
 #[test]
 fn the_module_check_rejects_only_with_its_refusal() {
-    let header = "$ qed-modcheck --report /work/report/modcheck.jsonl Fake\n";
     for refusal in [
         "a module's parts disagree: Fake: it has 3 .olean parts, and its first part says it is \
          not of the module system",
         "a module's names and constants disagree: Fake (Fake.olean): Fake.bad is declared twice",
     ] {
-        let (verdict, why) = module_check(&exited(1), &format!("{header}{refusal}\n"));
+        let (verdict, why) = module_check(&exited(1), &format!("{refusal}\n"));
         assert_eq!(verdict, StepVerdict::Rejected);
         assert_eq!(why, refusal);
     }
@@ -156,16 +147,16 @@ fn the_module_check_rejects_only_with_its_refusal() {
         "INTERNAL PANIC: out of memory\n",
         "",
     ] {
-        let (verdict, why) = module_check(&exited(1), &format!("{header}{log}"));
+        let (verdict, why) = module_check(&exited(1), log);
         assert_eq!(verdict, StepVerdict::Fault, "{log}");
         assert!(
             why.starts_with("the module check exited with 1 without"),
             "{why}"
         );
     }
-    assert_eq!(module_check(&exited(0), header).0, StepVerdict::Ok);
+    assert_eq!(module_check(&exited(0), "").0, StepVerdict::Ok);
     assert_eq!(
-        module_check(&exited(2), &format!("{header}Fake: no part was read\n")).0,
+        module_check(&exited(2), "Fake: no part was read\n").0,
         StepVerdict::Fault
     );
 }
