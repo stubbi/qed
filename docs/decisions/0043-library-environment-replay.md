@@ -135,5 +135,7 @@ elaborates; no kernel check in QED reads it.
   the kernels: still a failure, decided by another step. A run that left stale parts beside a
   module rebuilt without the module system would now fail there; QED builds every run from a
   checkout that holds no compiled file, so only a build that writes such files itself does that.
+- ADR 0021's decision 4 stays: a library environment gets no environment sweep. Lifting it once a
+  set is sealed is a separate decision.
 - `qed-verify env-replay` and `record-env-replay` stay for core environments; nothing reads the
   environment row's `profile.replay` for listing.
