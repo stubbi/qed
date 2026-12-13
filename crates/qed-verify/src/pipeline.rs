@@ -550,7 +550,11 @@ impl<'a> Recorder<'a> {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
                     (
                         StepVerdict::Fault,
-                        format!("the sandbox could not be set up: {e}"),
+                        if o.copy_back_failed {
+                            format!("the step ran, but its outputs could not be copied back: {e}")
+                        } else {
+                            format!("the sandbox could not be set up: {e}")
+                        },
                     )
                 } else if o.timed_out {
                     (

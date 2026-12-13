@@ -136,6 +136,7 @@ impl Outcome {
         self.exit_code == Some(0)
             && !self.timed_out
             && self.sandbox_error.is_none()
+            && !self.copy_back_failed
             && self.out_of_memory.is_none()
     }
 }

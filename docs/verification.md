@@ -300,7 +300,8 @@ the counted steps only:
   The pipeline reads a step's outputs only when the step ended with exit 0, within its time and
   memory, and with no sandbox error (`Outcome::ok`). After exit 0, a sandbox error is an executor
   that could not collect what the step wrote (run da472352 on 13 Dec 2026, when the object store
-  answered 503); it keeps its fault and its reason, and nothing the step wrote is sealed. When a
+  answered 503); it keeps its fault, its reason says "the step ran, but its outputs could not be
+  copied back: …", and nothing the step wrote is sealed. When a
   solution build exits 0, what stands where its module belongs decides: a link, a FIFO, a socket, a
   directory, a file with more than one name or one over 2 GiB is the file's rejection, since its own
   code runs in the build and can make each of these. No module at all is a fault: "the compiler

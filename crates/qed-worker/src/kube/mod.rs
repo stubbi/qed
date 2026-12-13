@@ -1312,13 +1312,16 @@ impl KubeExecutor {
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
             Err(e) if crate::room::no_room(&e).is_some() => Err(e),
             // After exit 0 a lost output is a fault, never a missing file: the pipeline reads no
-            // output of a step with a sandbox error (`Outcome::ok`).
+            // output of a step with a sandbox error (`Outcome::ok`). The step ran, and its reason
+            // says so.
             Ok(Err(why)) => Ok(Outcome {
-                sandbox_error: Some(format!("the step's outputs could not be collected: {why}")),
+                sandbox_error: Some(why.to_string()),
+                copy_back_failed: true,
                 ..outcome
             }),
             Err(e) => Ok(Outcome {
-                sandbox_error: Some(format!("the step's outputs could not be collected: {e}")),
+                sandbox_error: Some(e.to_string()),
+                copy_back_failed: true,
                 ..outcome
             }),
         }

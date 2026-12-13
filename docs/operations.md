@@ -363,7 +363,7 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
   `QED_STEP_MEMORY` runs out, raise `QED_STEP_MEMORY` toward the namespace's LimitRange, and
   `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
-  each faults its step: "the step's outputs could not be collected: …" or "the step's inputs could
+  each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". `qed_verify_staging_failures_total` says where. `cause="storage"`
   is the worker's own request to the staging bucket (`QED_STAGING_BUCKET`, by default the artifacts
   bucket): check the object store's status and the worker's log for the status code it got.
