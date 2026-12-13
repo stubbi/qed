@@ -107,24 +107,30 @@ ends for all its members at once.
 In Kubernetes a batch is one Job, made like a step's Job today (RuntimeClass `gvisor-qed`, no
 service account token, no Secret, read-only root, uid 65534, the step's network policy), whose
 container runs the trusted supervisor `qed-verify batch`. The pod mounts every member's paths for
-the batch and a report directory. The supervisor:
+the batch, the plan and a report directory. The supervisor:
 
-1. reads the plan, a versioned JSON file (`qed.batch-plan/v1`) the worker wrote and staged;
-2. for each member in turn, checks that the volume has the free space the plan reserves for the
-   member (its largest output) and that the pod has the member's time limit left; otherwise it
-   does not start the member and says why, which is a fault of that member;
+1. reads the plan, a versioned JSON file (`qed.batch-plan/v1`) the worker wrote and staged, and
+   runs nothing unless its bytes have the SHA-256 the worker named, every member hides the
+   report directory and the plan, and no member's own paths contain a directory it hides;
+2. for each member in turn, checks that every filesystem the member writes has the free space
+   the plan reserves for it and that the pod has the member's time limit left; otherwise it does
+   not start the member and says why, which is a fault of that member;
 3. runs the member's command in a sandbox of its own (`Sandbox::Nested`: bubblewrap with new
    user, pid, ipc, uts, network and cgroup namespaces, user and group 65534 inside, no further
    user namespaces, the pod's root read-only, empty tmpfs over `/tmp`, the home directories,
-   the group's work directory and the report directory, and then only that member's own
-   read-only, writable and scratch paths bound back, at the paths a step pod of its own
-   mounts);
+   the group's work directory, the plan and the report directory, and then only that member's
+   own read-only, writable and scratch paths bound back, at the paths a step pod of its own
+   mounts). Hiding fails closed: a path to hide that is not a real directory stops the member's
+   sandbox, a fault;
 4. waits for it within its time limit. When the member's first process ends, or the limit
    passes, every process of the member's pid namespace ends with it before the next member
-   starts;
-5. writes one entry per member to `qed.batch-report/v1` in the report directory, which no
-   member's sandbox binds: exit code or signal, whether the limit passed, wall time, why it did
-   not start, and the size and SHA-256 of the member's log, which it writes beside the report.
+   starts. A member that ends without success while a filesystem it writes is below its reserve
+   faults: Lean exits 1 on a full volume, and a full volume is no verdict;
+5. writes one entry per member to `qed.batch-report/v1` in the report directory: exit code or
+   signal, whether the limit passed, wall time, why it did not start or its sandbox did not run,
+   and the size and SHA-256 of the member's log, which it writes beside the report with the
+   first 4 MiB and the last 1 MiB of the member's output, as a step's log keeps them. The report
+   names the members' sandbox.
 
 Only one member runs at a time, so a member has the pod's whole memory and CPU, as a step pod of
 its own has. Memory does not grow with the group's size. This amends ADR 0018, decision 2: the
@@ -133,29 +139,43 @@ a fresh sandbox of its own inside it, which ends with the command.
 
 **What the trusted side reads.** The batch pod's own exit code comes from the API server, as for
 every step. When it is not 0, or the report is missing, larger than 1 MiB, does not echo the
-plan's SHA-256 or does not name every member of the plan exactly once, every member of the batch
-faults. Otherwise each member's outcome is its entry in the report, and its log is its log file,
-stored and shown as today (untrusted, as every log is). The worker then copies each member's
-outputs back and hashes them itself, as for a step of its own.
+plan's SHA-256, names another sandbox than `bwrap-userns` or does not name every member of the
+plan exactly once, every member of the batch gets no outcome from it. Otherwise each member's
+outcome is its entry in the report, read as the Kubernetes executor reads a step of its own (a
+log read back from a pod is never known to be complete), and its log is its log file, whose
+size and SHA-256 must match the report, stored and shown as today (untrusted, as every log is).
+The worker then copies each member's outputs back and hashes them itself, as for a step of its
+own.
 
 ### 4. Records
 
 Each member's attestation has the existing format and schema. Each step a batch ran records
-`outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, and the step's
+`outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, with
+`ran_alone_after` and the reason when the step then ran again alone (decision 5), and the step's
 `sandbox` names the batch sandbox. The id lets an auditor see which steps shared a pod. Nothing in
 a member's record names another member's inputs, candidate or account.
 
 ### 5. Faults, limits and retries
 
-- A fault of a member (its own, or every member's because the batch pod failed) ends its run as a
-  fault and queues its job again, as today. The next attempt is not the first, so it runs alone,
-  with the full limits. A member can therefore make the other members of its batch fault (by
-  crashing the sandbox, filling the pod's deadline or the volume), never change their verdicts,
-  and the faulted members get a run of their own.
-- In a group, a member's run has `QED_PAIR_GROUP_STEP_SECS` as its step limit (600 s by default,
-  below the step's 1,800 s), and its attestation's limits say so. Reaching it is a fault, which
-  is no verdict; the member's retry runs alone with the full 1,800 s. The batch pod's deadline is
-  the sum of its members' limits plus the startup margin.
+- **A fault the batch caused runs the step again alone.** When a batch gives a member's command
+  no outcome of its own (the batch pod failed or its report was refused, the member did not
+  start, its sandbox did not run, it reached the batch's time limit, which is shorter than its
+  own, or the batch ran out of memory), `PairGroup` runs that one command again alone, at its
+  full limits, within the member's run, and the step records why in
+  `outputs.batch.ran_alone_after`. Its log keeps both attempts; its verdict reads the second.
+  This holds for advisory steps too: a fault there does not fault the run, so a retry of the job
+  would never come, and the kernel strip would show "no verdict" where the pair alone has one.
+  A group therefore never leaves a member a fault, counted or advisory, that the pair alone
+  would not have. An executor whose batches share no sandbox (the default `run_batch`) has run
+  each command alone already and runs nothing again.
+- A fault of the member's own ends its run as a fault and queues its job again, as today. The
+  next attempt is not the first, so it runs alone, with the full limits. A member can therefore
+  cost the other members of its batch a step run again alone (by crashing the sandbox, filling
+  the pod's deadline or the volume), never change their verdicts.
+- A batch pod gives each member's command `QED_PAIR_GROUP_STEP_SECS` (600 s by default, below
+  the step's 1,800 s). A member that reaches it runs that step again alone with the full limit,
+  so its attestation's limits are those of a pair alone. The batch pod's deadline is the sum of
+  its members' limits plus the startup margin.
 - A crashed compiler is a fault. The pilot recorded two `build:solution` crashes (exit codes 139
   and 128, no output) as failed proofs; #267 makes them faults in every run. Groups use the
   pipeline's classification unchanged, so a member gets #267's rule as a pair alone does.
@@ -236,9 +256,9 @@ Today every command is the only workload of its pod's gVisor sandbox. In a batch
 Cross-member attacks the corpus adds (`crates/qed-verify/tests/batch.rs`, in real nested
 sandboxes): a member that reads or lists another member's tree; writes another's outputs or
 source, directly or through a link of its own; writes the report or another member's log; leaves
-a process behind, in its session or a new one, to write after it ended; signals the supervisor
-and every process it can see; fills `/tmp`; makes a user namespace of its own; and runs past its
-limit. Each fails to reach the other members, and an honest member after it ends as it does in a
+a process behind, in its session or a new one, to write after it ended; signals the supervisor;
+fills `/tmp`; makes a user namespace of its own; runs past its limit; and hides a path that is a
+file. Each fails to reach the other members, and an honest member after it ends as it does in a
 batch of its own, with its own output.
 
 ## Where the time goes
@@ -304,9 +324,11 @@ nodes full and queues short, which is what the lower bound needs.
    the group's volume, the five settings, recording each member in its own transaction, retrying
    a faulted member alone. Saves nothing until step 3.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
-   for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Qualify under
-   the pinned runsc: the namespaces, `--unshare-net`, the attack tests, then the same 100 pairs
-   alone and in groups of 10 in production. Saves case A, then case B once #195 reports.
+   for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Before it,
+   CI installs a pinned bubblewrap and runs `tests/batch.rs` as a user other than root with
+   `QED_REQUIRE_SANDBOX_TESTS` set. Qualify under the pinned runsc: the namespaces,
+   `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
+   production. Saves case A, then case B once #195 reports.
 4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
    whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
    memory and the volume, so only a pass from such a batch is recorded; any other result is checked
@@ -336,11 +358,15 @@ or one differing verdict, stops the rollout.
   one. Every command step records its batch, and each member's commands name only its own tree.
   Giving members each other's outcomes fails the test.
 - `group.rs`: the batch rules (one command per member, a batch per stage, the three starting
-  rules, a member that leaves) and that no batch waits longer than the window.
+  rules, a member that leaves), that no batch waits longer than the window, and that a step the
+  batch gave no outcome of its own runs again alone while an outcome of its own stands.
 - `batch.rs`: the plan's and the report's formats and bounds, a report read back against its
-  plan, a member without its time or space that does not start, and a report or log that does
-  not match.
-- `tests/batch.rs`: the cross-member attacks above.
+  plan and sandbox, a member without its time or space that does not start, an unsuccessful end
+  on a full volume that faults, a member's outcome read as a step of its own with its log's end
+  kept, a plan whose member binds what it hides, the report or plan in a member's sight, what is
+  never planned, and a report or log that does not match. `local.rs`: hiding fails closed.
+- `tests/batch.rs`: the cross-member attacks above. They never run as root, and
+  `QED_REQUIRE_SANDBOX_TESTS` turns a skip into a failure.
 
 ## Related work
 
