@@ -546,6 +546,14 @@ attack!(
     FAIL,
     ""
 );
+attack!(
+    n20_exits_as_if_killed,
+    "new",
+    "n20_exits_as_if_killed.lean",
+    stmt("Statement.lean"),
+    FAULT,
+    "exit status 139"
+);
 
 #[test]
 fn n08_writes_outside_build() {
