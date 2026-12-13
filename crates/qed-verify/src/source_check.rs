@@ -462,7 +462,7 @@ mod tests {
     use crate::local::Sandbox;
     use crate::pipeline::LocalExecutor;
 
-    const APACHE: &str = "                                 Apache License\n                           Version 2.0, January 2004\n";
+    const APACHE: &str = include_str!("../../qed-core/tests/fixtures/licences/Apache-2.0.txt");
     const NOTICE: &str = "Each proof is credited in its header.\n";
 
     fn git(dir: &Path, args: &[&str]) -> String {

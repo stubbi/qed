@@ -310,7 +310,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let commit = repository(
             &repo,
-            "MIT License\nPermission is hereby granted, free of charge",
+            include_str!("../../qed-core/tests/fixtures/licences/MIT.txt"),
         );
         let (source, job) = queued(&app, &commit).await;
         check_local(&app, &job, &repo).await.unwrap();
