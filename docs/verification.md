@@ -1210,9 +1210,11 @@ The worker then reads the step's files with bounded sizes (`qed_verify::source_c
    `repository_too_large`. At the bounds the walk peaked at 218 MiB (the worker has 1,536 MiB);
 3. the first licence file at the root (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or
    `COPYING`) must be a regular file of at most 1 MiB whose bytes hash to the blob id its path has,
-   and its text must be a licence QED recognises (`qed_core::licence::recognise`: an
-   `SPDX-License-Identifier` line, a long licence's title in its first lines, or the sentence that
-   grants a short permissive one);
+   and all of its text must be one licence QED recognises (`qed_core::licence::recognise`): it
+   matches the licence's SPDX template, with its variable and optional parts, once case, quotes,
+   dashes, white space, rules and boxes of `*` are made uniform, and nothing is left but copyright
+   lines and a title. A text that holds a licence and more is none. An `SPDX-License-Identifier`
+   line counts when it names one recognised licence and the rest is its text or copyright lines;
 4. if the root has a notice (`NOTICE`, `NOTICE.md` or `NOTICE.txt`), it must be a regular file of at
    most 64 KiB of UTF-8 without NUL whose bytes hash to its blob id. QED never confirms a source
    without its notice: a notice it cannot show refuses the source (`notice_unreadable`).
@@ -1221,15 +1223,18 @@ A root file the trees name that the step did not write, or that does not hash, i
 a commit QED cannot fetch, objects that do not hash, or a step that faults: the source is tried
 again. A repository that does not exist, is not public or has moved, a commit it does not have, a
 commit on no branch or tag, and a licence or notice QED cannot read refuse the source, and every
-item that waits for it, in one transaction. An item refused at a source may be published from
-another.
+item that waits for it, in one transaction. The first four describe what GitHub showed, which may
+change: a later request for that source is checked again. An item refused at a source may be
+published from another.
 
 For each item, the worker takes the challenge files and the solution file from the item's
 candidate, checks that they are exactly the inputs its sealed attestation names, each with the
 SHA-256 and length the attestation gives the same path and role, computes its git blob id, and
 compares it with the blob id of that path. Every file must match. Then the listing rule decides,
 on the sealed private pass: a pass that took a library's compiled modules as given and names no
-replay of them waits (ADR 0021), and any other judgement than `verified` is not listable.
+replay of them waits (ADR 0021), and any other judgement than `verified` is not listable. A run
+that reused a module another private run compiled names that run (ADR 0023) and is not published:
+a public record never names a private run.
 
 A published item's private verification is published as it is (ADR 0045). `record.rs`, with the
 intent `Publication`, adds a public verification that carries the private one's sealed attestation
@@ -1240,8 +1245,11 @@ repository, the commit, each file's path, role, git blob id and SHA-256, the lic
 id and identifier, the notice's path and blob id, and when QED read the source. So the binding of
 the verified bytes to the repository and commit is in the signed log. Nothing runs again, and the
 private verification, its run and its log entry stay as they are. The attestation's subject still
-names the batch's source, `verification-requests`, and the item's private id. A publication that
-would list nothing is recorded in a savepoint and taken back whole.
+names the batch's source, `verification-requests`, and the item's private id; the `spec.json` QED
+serves for the public verification names the same, so a witness reproduces that subject. Its steps
+and their logs are the private run's. A publication that would list nothing is recorded in a
+savepoint and taken back whole. A re-check of the public candidate runs the candidate's own spec,
+and a rejection in the same environment takes the listing back, matched by the candidate.
 
 What this trusts: SHA-1 as git uses it (a file made to collide with another would make QED name a
 repository that holds other bytes; the verified bytes are still the attestation's, by SHA-256);

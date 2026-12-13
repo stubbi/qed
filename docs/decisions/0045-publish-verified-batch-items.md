@@ -115,10 +115,15 @@ in `record.rs` applies to a publication as to any run). A run that took the libr
 names no replay is `waiting` with `library_replay_required`, and its message says what to do:
 once QED has replayed the library, the observer submits the item again in a new batch (a fresh
 private run, which names the replay) and publishes the new item. QED never runs it again publicly
-on its own. When QED seals a replay of an environment's library,
-`db::batch_publications::requeue_waiting` re-reads the environment's waiting publications; the seal
-calls it in the change that adds it (whichever of stubbi/qed#266 and #270 merges second adds the
-call).
+on its own. When QED first seals a replay of an environment's library
+(`db::library_replay::seal`), `db::batch_publications::requeue_waiting` re-reads the environment's
+waiting publications in the same transaction; sealing the same set again reads nothing.
+
+A run that reused a compiled module another private run built names that run in its attestation
+(ADR 0023), and a public record never names a private run. Such an item is `not_listable` with
+`private_module_reused`. A run of the item that compiles its modules itself, or reuses only public
+records, can be published. Batch runs keep reusing their client's private records, so that a batch
+stays fast; publication is decided later, item by item.
 
 ### 3. The source check
 
@@ -158,9 +163,14 @@ The worker reads these files with bounded sizes and checks them without git:
   kept paths of 64 MiB together, and drops each tree's bytes once the last directory holding it
   was read; at those bounds it peaked at 218 MiB;
 - the first licence file at the root is a regular file of at most 1 MiB that hashes to the blob id
-  of its path, and its text is one QED recognises (`qed_core::licence::recognise`: an
-  `SPDX-License-Identifier` line, a long licence's title in its first lines, or the sentence that
-  grants a short permissive one);
+  of its path, and all of its text is one licence QED recognises (`qed_core::licence::recognise`):
+  it matches that licence's SPDX template (the SPDX License List's, with its variable and optional
+  parts, each variable part standing for at most 200 characters) once letter case, quotes, dashes,
+  white space, rules and boxes of `*` are made uniform, with nothing left over but copyright lines
+  and a title. A text that holds a licence and more, such as another licence or a clause that takes
+  a right away (the JSON licence, the Commons Clause), is no licence QED recognises. An
+  `SPDX-License-Identifier` line counts when it names exactly one recognised licence and the rest
+  of the file is that licence's text or only copyright lines;
 - a notice file at the root, if there is one, is a regular file of at most 64 KiB of UTF-8 without
   NUL that hashes to its blob id. QED shows it with every item it publishes from the repository
   (the Apache License 2.0, section 4(d)), so a notice it cannot show refuses the source.
@@ -169,7 +179,10 @@ It stores the result: `confirmed` with the licence, the notice and the blob id o
 file, or `refused` with a reason (`repository_not_found`, `repository_moved`, `commit_not_found`,
 `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`,
 `repository_too_large`). A refusal reaches every item that waits for the source in the same
-transaction, and an item requested later from a refused source is refused at once. A fault (no
+transaction. A refusal about what GitHub showed (`repository_not_found`, `repository_moved`,
+`commit_not_found`, `commit_not_on_branch_or_tag`) may change: an item requested later from such a
+source waits for a new check, which the next `publish` job begins. A refusal about the commit's own
+files is final, and an item requested later from that source is refused at once. A fault (no
 network, a timeout, a root file the trees name that the step did not write, objects that do not
 hash) is no result: the job is retried with backoff and the items stay `checking_source`.
 
@@ -204,7 +217,8 @@ QED publishes the item's own private verification, by adding rows and never by u
 - records, through `record.rs` with the intent `Publication`, a public verification that carries
   the private verification's sealed attestation and its SHA-256, linked to that candidate, with the
   private run's declarations, and lists the theorem as any pair: under the target's name, with its
-  statement, axioms, kernel verdicts, attestation, run date and reproduction commands;
+  statement, axioms, kernel verdicts, attestation, run date and reproduction commands. Its steps,
+  and their logs, are the private run's;
 - seals a publication record in the log. Its log entry seals the SHA-256 of a
   `qed.publication/v1` record (`publication_records`): the attestation's SHA-256, the repository
   and commit, each file's path, role, git blob id and SHA-256, the licence's path, blob id and
@@ -222,13 +236,18 @@ attestation or a publication.
 
 The attestation's subject still names the batch's source, `verification-requests`, and the item's
 private external id, and its run is the private run. That is accepted: the subject is what QED ran,
-and the publication record says where QED found the same files.
+and the publication record says where QED found the same files. The `spec.json` QED serves for the
+public verification takes the source, external id and origin its attestation names, so a witness
+that runs it reproduces the attested subject and is compared with QED's run.
 
 A publication that would list nothing is recorded in a savepoint and taken back whole, and the item
 says why (`not_listable`, or `waiting` for a library run). A candidate already published is not
 published again: a later item with the same files at the same source shares its public
 verification and adds its reported credit. The daily sample, the environment sweeps and the rule
-that a failed re-check takes a listing back apply to the public candidate as to any other. Two
+that a failed re-check takes a listing back apply to the public candidate as to any other. A
+re-check runs the candidate's own spec, whose subject differs from the attested one, so the
+take-back matches a listing that rests on the candidate's publication by the candidate and the
+environment. Two
 proofs of one target in one repository share one theorem page, which shows the later candidate's
 run; that is the existing rule for pairs.
 
@@ -267,8 +286,11 @@ same files withdrew them, the theorem row is no longer public, the public candid
 so that no sweep runs it again and no later item publishes it again, and the candidate's copy of
 the source text is removed, so the API no longer serves the file. The worker locks the candidate
 first, as recording a run of it does. The item's publication is `withdrawn`. No verdict,
-attestation or log entry changes: they hold the files' hashes and paths, never their text. An
-observer that knows of an opt-out before it publishes leaves the item out.
+attestation or log entry changes: they hold the files' hashes and paths, never their text. A
+withdrawal waits for a settle that is publishing the item, so it applies to what the settle
+published. A withdrawn theorem stays off the site: a later publication of any proof of the same
+target from the same repository is `not_listable` with `withdrawn`. An observer that knows of an
+opt-out before it publishes leaves the item out.
 
 ### 7. Licences
 
@@ -282,7 +304,7 @@ the Unlicense (the owner's decision C).
   4 describes. Only a private run whose own attestation names a sealed library replay set can list
   (ADR 0021, stubbi/qed#270); publication of an earlier run answers `library_replay_required`, and
   the observer submits those items again. Waiting publications are read again when a replay set
-  is sealed. ADR 0017 is amended to match.
+  is first sealed. ADR 0017 is amended to match.
 - **B.** Left to Solve's files merged before 29 Nov 2026, which its NOTICE says the author may ask
   to have removed, are published. A removal request is a withdrawal through the existing endpoint.
 - **C.** Every licence QED recognises is accepted (section 7).
@@ -297,11 +319,17 @@ the Unlicense (the owner's decision C).
   once.
 - A published theorem's attestation names `verification-requests` and a private external id; the
   publication record beside it names the repository, the commit and the files.
+- An item whose run reused a private module record waits for a run of it that did not, which only a
+  public record of the module or a run without reuse gives. For a client whose items share
+  statement modules, that can be most of them.
+- A licence file that holds more than a recognised licence, or a short licence notice in place of
+  the licence's text, refuses the source.
 - New tables: `publication_sources`, `publication_source_files`, `publication_source_jobs`,
   `batch_publications`, `publication_records` (evidence: the worker appends, nobody updates),
   `reported_credits`, `reported_identity_claims` and `publication_withdrawals`. One change to an
   existing table: `verifications.attestation_sha256` is unique per visibility. The site inserts
-  publication requests and withdrawals and enqueues jobs. The worker writes everything else.
+  publication requests and withdrawals, by the columns a request names, and enqueues jobs; it can
+  neither confirm a source nor mark an item published. The worker writes everything else.
 - New worker metrics: `qed_publication_source_checks_total{result}` and
   `qed_publication_items_total{state}`. The site's requests are counted by route and status
   (`qed_http_requests_total`), as every route's are.

@@ -90,7 +90,9 @@ batch's source, `verification-requests`, and the item's private id.
 Each item of the batch status has `publication`: null until requested, then `state`, `reason`,
 `message`, `repository`, `commit`, `requested_at`, `licence`, `theorem` and `verification_id`.
 An item has one publication in progress or done at a time; one refused at a source may be
-published again from another.
+published again from another. A source refused because GitHub did not show the repository or the
+commit (`repository_not_found`, `repository_moved`, `commit_not_found`,
+`commit_not_on_branch_or_tag`) is checked again when a client asks for it again.
 
 | `state` | Meaning |
 | --- | --- |
@@ -98,7 +100,7 @@ published again from another.
 | `source_unavailable` | QED could not read the repository at that commit; publish again to retry |
 | `source_refused` | `reason` is `repository_not_found`, `repository_moved`, `commit_not_found`, `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`, `repository_too_large`, `file_missing`, `file_differs` or `inputs_differ`, and `message` says which file or why; publish it from another source |
 | `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (ADR 0021). Once QED has replayed the library, submit the item again in a new batch and publish the new item |
-| `not_listable` | The item's pass lists nothing under the listing rules, or its files were withdrawn when another client published them |
+| `not_listable` | The item's pass lists nothing under the listing rules (`reason` is its status), its run reused a module another private run compiled (`private_module_reused`), or the source asked for its theorem to be withdrawn (`withdrawn`) |
 | `published` | QED lists the theorem at `theorem`; `verification_id` is the public verification |
 | `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
 | `withdrawing`, `withdrawn` | The source asked for a withdrawal |

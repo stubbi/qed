@@ -32,9 +32,10 @@ table relaxed; no column or row is removed.
 - `reported_identity_claims`: a reported GitHub identity claimed by the account that signed in
   with that login, with GitHub's numeric ID.
 - `publication_withdrawals`: a source's request to withdraw an item, and when the worker applied it.
-- Writers: the site inserts into `publication_sources`, `publication_source_jobs`,
-  `batch_publications`, `publication_withdrawals` and `reported_identity_claims`; the worker writes
-  the rest. New job kind `publish`; new candidate source `published-batches`.
+- Writers: the site inserts into `publication_sources` (`repository`, `repo_key`, `commit`),
+  `publication_source_jobs`, `batch_publications` (no `candidate_id` or `verification_id`),
+  `publication_withdrawals` and `reported_identity_claims`, by column; the worker writes the
+  rest. New job kind `publish`; new candidate source `published-batches`.
 - API: `POST /api/v1/verification-batches/{id}/publish` and `/withdraw`; batch items have
   `publication`; a theorem record has `reported_credit` and `published_from`; a verification has
   `publication`; a log entry has `seals`.
