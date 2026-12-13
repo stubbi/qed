@@ -695,3 +695,109 @@ async fn a_run_that_rechecks_a_verdict_builds_every_module_from_source() {
         builds[0].outputs["olean_sha256"].as_str()
     );
 }
+
+/// A run in a library environment names the sealed replay set of its image (ADR 0043): before the
+/// set is sealed its kernels count for nothing, after it they judge its declaration.
+#[tokio::test]
+async fn a_library_run_names_the_sealed_replay_of_its_image() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut h) = Harness::new(60, Duration::ZERO, 0).await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let lib = h.dir.path().join("library/lib/lean");
+    std::fs::create_dir_all(lib.join("Lib")).unwrap();
+    std::fs::write(lib.join("Lib.olean"), b"lib").unwrap();
+    std::fs::write(lib.join("Lib/A.olean"), b"lib").unwrap();
+    let image = format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64));
+    let (mut env, reference, sha) = h.app.environments.by_id.remove(&h.env.id).unwrap();
+    env.lean_path = vec![lib];
+    env.packages = BTreeMap::from([("lib".to_string(), "0".repeat(40))]);
+    env.images.insert("environment".into(), image.clone());
+    env.module_check_parts = true;
+    h.app
+        .environments
+        .by_id
+        .insert(env.id.clone(), (env.clone(), reference, sha));
+    h.env = env.clone();
+    h.app.library_identities = qed_worker::library_replay::identities(&h.app.environments);
+    let id = h.app.library_identities[&env.id].clone();
+    assert_eq!(id.modules, ["Lib", "Lib.A"]);
+
+    // Kernels the run's declarations accepted it with, by the latest run of `candidate`.
+    let judged = |candidate: Uuid| {
+        let pool = h.pool.clone();
+        async move {
+            let row: (serde_json::Value, serde_json::Value) = sqlx::query_as(
+                "select d.kernels, v.attestation from declarations d
+                 join verifications v on v.id = d.verification_id
+                 where v.candidate_id = $1 order by v.finished_at desc limit 1",
+            )
+            .bind(candidate)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        }
+    };
+    let before = h.candidate("before").await;
+    let job = h.queue_and_claim(before).await;
+    qed_worker::verify::run(&h.app, &job).await.unwrap();
+    let (kernels, attestation) = judged(before).await;
+    assert!(attestation.get("library_replay").is_none());
+    assert_eq!(kernels, json!({}), "no kernel counts before the replay");
+
+    // The replay passes over both modules and the worker seals its set.
+    let modules: Vec<String> = id.modules.clone();
+    let modules_sha256 = qed_core::library_replay::modules_sha256(&modules);
+    let root = qed_core::db::library_replay::Root {
+        image_sha256: &id.image_sha256,
+        kernels_sha256: &id.kernels_sha256,
+        root: "Lib",
+        modules_sha256: &modules_sha256,
+        environment_id: &env.id,
+        kernel_profile: &env.kernel_profile,
+        modules: &modules,
+        mode: "per-module",
+    };
+    let run = Uuid::new_v4();
+    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = json!({"root": "Lib", "result": "pass"});
+    let record_sha = qed_core::canonical::sha256_of(&record).unwrap();
+    assert!(
+        qed_core::db::library_replay::finish(&h.pool, run, "w", "pass", "", &record_sha, &record)
+            .await
+            .unwrap()
+    );
+    let template = qed_core::library_replay::LibraryReplaySet {
+        schema: qed_core::library_replay::SET_SCHEMA.into(),
+        environment: env.id.clone(),
+        image: image.clone(),
+        kernel_profile: env.kernel_profile.clone(),
+        kernels_sha256: id.kernels_sha256.clone(),
+        kernels: id.kernels.binaries(),
+        modules: 2,
+        modules_sha256: id.modules_sha256.clone(),
+        records: vec![],
+    };
+    let set = qed_core::db::library_replay::seal(&h.pool, &template, &id.image_sha256, &modules)
+        .await
+        .unwrap()
+        .expect("sealed");
+
+    let after = h.candidate("after").await;
+    let job = h.queue_and_claim(after).await;
+    qed_worker::verify::run(&h.app, &job).await.unwrap();
+    let (kernels, attestation) = judged(after).await;
+    let named: qed_core::attestation::LibraryReplayRef =
+        serde_json::from_value(attestation["library_replay"].clone()).unwrap();
+    assert_eq!(named, set.reference().unwrap());
+    assert_eq!(
+        kernels,
+        json!({"kernel:kernel-a": "accepted", "kernel:kernel-b": "accepted"}),
+        "both counted kernels judge the declaration"
+    );
+}
