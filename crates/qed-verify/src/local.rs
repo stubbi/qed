@@ -123,6 +123,9 @@ pub struct Outcome {
     pub special_files: Vec<PathBuf>,
     /// The batch of a pair group that ran this command (ADR 0046), recorded as `outputs.batch`.
     pub batch: Option<crate::group::BatchPlacement>,
+    /// The step ran to its end, and the executor could not copy back what it wrote. Set with
+    /// `sandbox_error`, which then says why the copy failed.
+    pub copy_back_failed: bool,
 }
 
 impl Outcome {
@@ -1013,6 +1016,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         // Special files stay where the step left them, and a reader finds them there.
         special_files: Vec::new(),
         batch: None,
+        // A local step writes its outputs in place.
+        copy_back_failed: false,
     })
 }
 
@@ -1383,17 +1388,14 @@ mod tests {
         let src = Path::new("/work/build/solution/out.olean");
         let of = |errno| open_error(src, std::io::Error::from_raw_os_error(errno));
         assert!(matches!(of(libc::ENOENT), SealError::Missing(_)));
-        for errno in [
-            libc::ELOOP,
-            libc::ENOTDIR,
-            libc::EISDIR,
-            libc::ENXIO,
-            libc::EACCES,
-            libc::EPERM,
-        ] {
+        for errno in [libc::ELOOP, libc::ENOTDIR, libc::EISDIR, libc::ENXIO] {
             assert!(matches!(of(errno), SealError::Unusable(_)), "{errno}");
         }
+        // No permission a step sets stops the worker: it runs as root beside bubblewrap, and in
+        // Kubernetes it makes every output itself, 0644 or 0755.
         for errno in [
+            libc::EACCES,
+            libc::EPERM,
             libc::EMFILE,
             libc::ENFILE,
             libc::EIO,

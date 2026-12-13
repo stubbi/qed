@@ -2588,10 +2588,11 @@ async fn outputs_over_the_limit_fault_the_step_and_a_failed_step_keeps_its_exit_
     std::fs::create_dir_all(d.join("out")).unwrap();
     let (o, _) = run(&s.exec, sh(d, "head -c 200000 /dev/zero > big")).await;
     assert_eq!(o.exit_code, Some(0));
+    assert!(o.copy_back_failed, "{o:?}");
     assert!(
         o.sandbox_error
             .as_deref()
-            .is_some_and(|e| e.contains("could not be collected")),
+            .is_some_and(|e| e.contains("a file may have at most")),
         "{o:?}"
     );
     let (o, _) = run(&s.exec, sh(d, "echo no; exit 1")).await;
@@ -3245,7 +3246,7 @@ static STAGING_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 async fn outputs_the_object_store_lost_make_the_step_a_fault() {
     for (method, key, cause) in [
         (Method::PUT, "-out.plan", "storage"),
-        (Method::PUT, "-out/index", "collector"),
+        (Method::PUT, "-out/index", "storage"),
         (Method::GET, "-out/000000", "storage"),
     ] {
         let _counter = STAGING_COUNTER.lock().await;
@@ -3255,10 +3256,9 @@ async fn outputs_the_object_store_lost_make_the_step_a_fault() {
         let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
         assert_eq!(out.exit_code, Some(0), "{key}");
         let why = out.sandbox_error.as_deref().unwrap_or_default();
-        assert!(
-            why.starts_with("the step's outputs could not be collected: ") && why.contains("503"),
-            "{method} {key}: {out:?}"
-        );
+        assert!(why.contains("503"), "{method} {key}: {out:?}");
+        // The step ran; only the copy back failed, and the reason says so.
+        assert!(out.copy_back_failed, "{key}");
         assert!(!out.ok(), "{key}");
         assert!(out.special_files.is_empty(), "{key}");
         assert!(!setup.dir.join("out/out.olean").exists(), "{key}");
@@ -3272,6 +3272,45 @@ async fn outputs_the_object_store_lost_make_the_step_a_fault() {
         assert!(attempt.stage_out_archive.is_none(), "{key}");
         // As in run da472352: with the plan not stored, no collect Job ran.
         assert_eq!(last.collector.is_none(), key == "-out.plan", "{key}");
+    }
+}
+
+fn leaves_a_name_that_is_not_utf8(vol: &Path) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    writes_its_module(vol);
+    let name = std::ffi::OsStr::from_bytes(b"\xff");
+    std::fs::write(vol.join("out").join(name), b"x").unwrap();
+    0
+}
+
+/// `setup_simulated` allows 1 MiB a file.
+fn leaves_a_file_over_the_limit(vol: &Path) -> i32 {
+    writes_its_module(vol);
+    std::fs::write(vol.join("out/big"), vec![0u8; 2 << 20]).unwrap();
+    0
+}
+
+/// What a step leaves is the file's to decide: a name that is not UTF-8 or a file over the limit
+/// faults the step, and is counted as `outputs`, never as `storage` or `collector`, so that the
+/// alert on the staging bucket does not fire for a hostile proof.
+#[tokio::test]
+async fn outputs_the_collector_refuses_are_counted_as_the_steps() {
+    for step in [
+        leaves_a_name_that_is_not_utf8 as fn(&Path) -> i32,
+        leaves_a_file_over_the_limit,
+    ] {
+        let _counter = STAGING_COUNTER.lock().await;
+        let setup = setup_simulated(step);
+        let count =
+            || ["outputs", "storage", "collector"].map(|c| crate::metrics::staging_failures("out", c));
+        let before = count();
+        let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.sandbox_error.is_some() && out.copy_back_failed, "{out:?}");
+        assert!(!setup.dir.join("out/out.olean").exists());
+        let after = count();
+        assert_eq!(after[0], before[0] + 1, "outputs: {out:?}");
+        assert_eq!(after[1..], before[1..], "storage and collector: {out:?}");
     }
 }
 

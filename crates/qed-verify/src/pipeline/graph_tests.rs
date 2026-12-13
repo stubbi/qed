@@ -111,8 +111,8 @@ const LEAVES_A_LINK: i32 = -1001;
 /// executor reports one: it lists the FIFO and never makes it.
 const LEAVES_A_FIFO: i32 = -1002;
 
-/// The reason the Kubernetes executor gave in run da472352.
-const NOT_COLLECTED: &str = "the step's outputs could not be collected: Generic S3 error: \
+/// Why the Kubernetes executor could not copy back the outputs in run da472352.
+const NOT_COLLECTED: &str = "Generic S3 error: \
      Error performing PUT https://staging.invalid/tmp/runs/r/qed-r-0004-out.plan in 62.5s, after \
      10 retries - Server returned non-2xx status code: 503 Service Unavailable";
 
@@ -200,6 +200,7 @@ impl Executor for Fake {
             OUTPUTS_NOT_COLLECTED => Outcome {
                 exit_code: Some(0),
                 sandbox_error: Some(NOT_COLLECTED.into()),
+                copy_back_failed: true,
                 ..Default::default()
             },
             EXITS_0_WITHOUT_OUTPUT | LEAVES_A_LINK => Outcome {
@@ -838,7 +839,7 @@ async fn a_build_whose_outputs_were_not_collected_is_a_fault() {
         assert_eq!(build.verdict, StepVerdict::Fault, "{}", build.reason);
         assert_eq!(
             build.reason,
-            format!("the sandbox could not be set up: {NOT_COLLECTED}")
+            format!("the step ran, but its outputs could not be copied back: {NOT_COLLECTED}")
         );
         assert!(!build.outputs.contains_key("olean_sha256"));
         assert_eq!(r.verdict("export:challenge"), StepVerdict::Fault);
@@ -871,7 +872,7 @@ async fn a_challenge_build_whose_outputs_were_not_collected_says_why() {
     assert_eq!(build.verdict, StepVerdict::Fault);
     assert_eq!(
         build.reason,
-        format!("the sandbox could not be set up: {NOT_COLLECTED}")
+        format!("the step ran, but its outputs could not be copied back: {NOT_COLLECTED}")
     );
     assert_eq!(r.attestation.claim.result, RunResult::Fault);
 }
