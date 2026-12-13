@@ -68,6 +68,20 @@ pub trait Executor: Send + Sync {
     /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
     /// once the run ended, whatever its result.
     async fn finish(&self, _work: &Path) {}
+    /// Run one batch of a pair group (ADR 0046): at most one command of each member, each in a
+    /// sandbox of its own, one after another. The outcomes follow the commands' order. By default
+    /// each command runs as [`Executor::run`] runs it, so a group isolates each command as a run
+    /// of its own does.
+    async fn run_batch(
+        &self,
+        batch: Vec<crate::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for c in batch {
+            outcomes.push(self.run(c.cmd, c.log).await);
+        }
+        outcomes
+    }
     /// How many steps of one run may run at once. A step starts when the steps it reads from
     /// have finished and one of these places is free (ADR 0024); with one place the steps run one
     /// after another, in the order of the record.
@@ -595,6 +609,9 @@ impl<'a> Recorder<'a> {
         }
         if let Some(timing) = &outcome.kubernetes_timing {
             outputs.insert("kubernetes_timing".into(), json!(timing));
+        }
+        if let Some(batch) = &outcome.batch {
+            outputs.insert("batch".into(), json!(batch));
         }
         let record = StepRecord {
             idx,
@@ -4942,6 +4959,8 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod graph_tests;
+#[cfg(test)]
+mod group_tests;
 
 #[cfg(test)]
 mod tests {

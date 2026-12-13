@@ -117,6 +117,8 @@ pub struct Outcome {
     /// Bounded diagnostic prefix from the final retry only; the authoritative log contains all
     /// attempts. Never derive this boundary from the contents of a process's log.
     pub retry_log_head: Option<Vec<u8>>,
+    /// The batch of a pair group that ran this command (ADR 0046), recorded as `outputs.batch`.
+    pub batch: Option<crate::group::BatchPlacement>,
 }
 
 impl Outcome {
@@ -968,6 +970,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         kubernetes_pod_timing: None,
         kubernetes_timing: None,
         retry_log_head: None,
+        batch: None,
     })
 }
 
