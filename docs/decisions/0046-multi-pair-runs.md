@@ -1,6 +1,9 @@
 # 0046: Verify compatible pairs in groups
 
-Status: proposed, 13 Dec 2026. Builds on ADR 0017 ("group work by compatible qualified
+Status: accepted, 13 Dec 2026, for groups of one account's private batch items. The owner approved
+the threat-model change below for such groups only, and the direction toward several members at
+once in a pod (case C below), which needs an amendment of its own before it ships. Public
+candidates are never grouped. Builds on ADR 0017 ("group work by compatible qualified
 environment behind the queue"), ADR 0018 (changes behind the executor port), ADR 0023, ADR 0024,
 ADR 0026 and ADR 0029. Amends ADR 0006 and ADR 0024 ("every step keeps a pod of its own") for the
 members of a pair group, and ADR 0018, decision 2, for the batch pod below. A change to the trust
@@ -15,7 +18,16 @@ name, so two solutions cannot share one Lean environment. The owner's goal is th
 within about 10 days and EUR 500 of compute beyond today's, with every kernel of the profile
 (counted-kernels-only is not approved).
 
-The production pilot of 13 Dec 2026, three runs at a time, gave per step the container's own wall
+Today's throughput, measured on 13 Dec 2026: 12 pairs an hour on up to 4 `cpx52` nodes, about
+430 s of container time and 960 s of step elapsed time a pair. Counting node-hours with idle time,
+that is 1,200 node-s and EUR 0.054 a pair, EUR 3,578 for the cohort.
+
+The cohort's challenges (from the import data): 156,270 challenge module builds without reuse
+(2.36 a pair), 61,844 distinct ADR 0023 keys (0.93 a pair, so 60.4% of builds can reuse a module),
+56,365 distinct challenge sets and 66,260 distinct targets, so no pair can reuse another's whole
+result.
+
+The production pilot, three runs at a time, gave per step the container's own wall
 time and the step's elapsed time (scheduling, container start, collector Jobs and copies included).
 Pair A, two challenge modules:
 
@@ -56,9 +68,9 @@ group when all of these hold:
 - each is a pair (`Spec::Pair`, style `statement`) and the first attempt of its job;
 - all run in the same environment (its id fixes the toolchain, the libraries, the kernel profile
   and the verifier and library image digests the worker records);
-- all candidates are private and belong to one account (ADR 0013's owner). Public candidates and
-  the items of different accounts never share a group, so nothing one client sent is ever on a
-  volume or in a pod with another client's inputs;
+- all are private items of one account's verification batches (ADR 0017; the account is ADR
+  0013's owner). Public candidates are never grouped. Items of different accounts never share a
+  group, so nothing one client sent is ever on a volume or in a pod with another client's inputs;
 - none re-checks a verdict (ADR 0023: such runs build every module), and none is selected for a
   canary, a dependency capture or a dependency trial.
 
@@ -163,6 +175,10 @@ Memory does not depend on N (one member at a time). N is bounded by:
 Small groups cost nothing in correctness. A lone ready item runs as a group of one, which is a
 run of its own.
 
+The pool grows in steps (5 nodes first, because the Hetzner API limit is shared), so the plan is
+few runs with large groups. One volume per group run also keeps volume calls to the API low: one
+claim and one attach for N pairs instead of N.
+
 ### 7. Settings
 
 | Setting | Default | Meaning |
@@ -244,13 +260,16 @@ With N members per batch, one at a time (P = 1):
 | A. Batches, steps request 10 GiB (h = 0.448) | 252 | 140 | 130 |
 | B. Batches, a batch pod requests 6 GiB (h = 0.269) | 158 | 88 | 81 |
 | C. B, and 8 members at once in a 10 GiB, 8 CPU pod | 158 | 54 | 35 |
-| C, with challenge reuse and one import per batch pod | | | 20 |
+| C, with ADR 0023 reuse and one import per batch pod | | | 23 |
 
-Case A, N = 1 is today: 252 node-s reserved against the brief's 600 node-s a pair observed, so
-about 42% of node time is reserved by a pod; the rest is nodes waiting for pods. The table assumes
-that share stays. Case C at N = 10: 17.5 + 22.2 + 5.9 + 8.3. Its last row takes away the two
-challenge builds' 78 s (ADR 0023 reuse across a cohort with shared statements) and about 20 s of
-import from each of the five remaining import-bearing processes.
+Case C at N = 10: 17.5 + 22.2 + 5.9 + 8.3. Its last row replaces pair A's two challenge builds
+(78 s) with the cohort's 0.93 builds a pair after reuse (36 s at 39 s a module) and takes about
+20 s of import from each of the five other import-bearing processes.
+
+Case A at N = 1 is today's run: 252 node-s reserved, against the 1,200 node-s a pair that today's
+node-hours cost. So 21% of the node time paid for today is reserved by a pod; the rest is nodes
+up while their runs wait. Two bounds follow for the cohort: the upper keeps that 21% share, the
+lower assumes a queue of large groups keeps the nodes full (reserved time only).
 
 What follows from it:
 
@@ -263,9 +282,18 @@ What follows from it:
 - The owner's 7 to 10 times needs several members at once in a pod (case C, 4.7 to 7.2 times),
   sharing the library's page cache and the node's CPUs, and then reuse and one import per pod.
 
-At EUR 0.161 an hour and the same 42% reserved share, the cohort costs about EUR 250 in case C
-with N = 50 (84 node-s a pair) and about EUR 570 in case B with N = 50 (193 node-s). Ten days for
-66,260 pairs is 276 pairs an hour: about 6.4 nodes at 84 node-s a pair, or 16 days on 4 nodes.
+| Cohort at EUR 0.161 a node-hour | Node-s a pair, lower to upper | EUR, lower to upper |
+| --- | --- | --- |
+| Today | 1,200 | 3,578 |
+| A, N = 50 | 130 to 619 | 385 to 1,833 |
+| B, N = 50 | 81 to 386 | 240 to 1,144 |
+| C, N = 50 | 35 to 167 | 104 to 495 |
+| C, N = 50, with reuse and one import | 23 to 110 | 68 to 326 |
+
+Ten days for 66,260 pairs is 276 pairs an hour. The pool grows in steps, 5 nodes first, so 10 days
+needs at most 5 × 3,600 / 276 = 65 node-s a pair with idle time: case C at N = 50 with at least
+54% of node time reserved, or its reuse row with at least 35%. Few runs with large groups keep
+nodes full and queues short, which is what the lower bound needs.
 
 ## Order of work
 
