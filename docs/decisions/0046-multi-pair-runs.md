@@ -121,7 +121,10 @@ the batch, the plan and a report directory. The supervisor:
    the group's work directory, the plan and the report directory, and then only that member's
    own read-only, writable and scratch paths bound back, at the paths a step pod of its own
    mounts). Hiding fails closed: a path to hide that is not a real directory stops the member's
-   sandbox, a fault;
+   sandbox, a fault. So does a bind under a hidden directory that is not its own canonical path:
+   bubblewrap follows links when it opens a bind's source, and a link one member left in the
+   group's volume must never lead a later member's bind into another member's tree. Members run
+   one after another, so no member can change a path between this check and the bind;
 4. waits for it within its time limit. When the member's first process ends, or the limit
    passes, every process of the member's pid namespace ends with it before the next member
    starts. A member that ends without success while a filesystem it writes is below its reserve
@@ -129,8 +132,8 @@ the batch, the plan and a report directory. The supervisor:
 5. writes one entry per member to `qed.batch-report/v1` in the report directory: exit code or
    signal, whether the limit passed, wall time, why it did not start or its sandbox did not run,
    and the size and SHA-256 of the member's log, which it writes beside the report with the
-   first 4 MiB and the last 1 MiB of the member's output, as a step's log keeps them. The report
-   names the members' sandbox.
+   first 4 MiB and the last 1 MiB of the member's output, as a step's log keeps them. A member it
+   did not start gets an empty log. The report names the members' sandbox.
 
 Only one member runs at a time, so a member has the pod's whole memory and CPU, as a step pod of
 its own has. Memory does not grow with the group's size. This amends ADR 0018, decision 2: the
@@ -150,32 +153,44 @@ own.
 ### 4. Records
 
 Each member's attestation has the existing format and schema. Each step a batch ran records
-`outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, with
-`ran_alone_after` and the reason when the step then ran again alone (decision 5), and the step's
+`outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, and the step's
 `sandbox` names the batch sandbox. The id lets an auditor see which steps shared a pod. Nothing in
-a member's record names another member's inputs, candidate or account.
+a member's record names another member's inputs, candidate or account. A member whose pair ran
+again alone (decision 5) has the record of a pair alone; its group run is abandoned and never
+sealed.
 
 ### 5. Faults, limits and retries
 
-- **A fault the batch caused runs the step again alone.** When a batch gives a member's command
-  no outcome of its own (the batch pod failed or its report was refused, the member did not
-  start, its sandbox did not run, it reached the batch's time limit, which is shorter than its
-  own, or the batch ran out of memory), `PairGroup` runs that one command again alone, at its
-  full limits, within the member's run, and the step records why in
-  `outputs.batch.ran_alone_after`. Its log keeps both attempts; its verdict reads the second.
-  This holds for advisory steps too: a fault there does not fault the run, so a retry of the job
-  would never come, and the kernel strip would show "no verdict" where the pair alone has one.
-  A group therefore never leaves a member a fault, counted or advisory, that the pair alone
-  would not have. An executor whose batches share no sandbox (the default `run_batch`) has run
-  each command alone already and runs nothing again.
+- **A fault the batch caused runs the pair again alone.** When a batch whose commands share a
+  sandbox gives a member's command no outcome of its own (the batch pod failed or its report was
+  refused, the member did not start, its sandbox did not run, it reached the batch's time limit,
+  which is shorter than its own, or the batch ran out of memory), the member's run in the group
+  counts for nothing. That command and every later command of the member fail at once and reach
+  no batch, its commands waiting in a batch leave it, and the other members stop waiting for it.
+  The worker abandons the member's group run and runs the pair again alone at once, in a run and
+  a work directory of its own, under the member's lease and attempt. The run alone starts from
+  nothing the batch left: a step's writable directories hold its inputs too (a build's project
+  directory holds the sources), so emptying them would break the step, and restoring them would
+  have to happen on the executor's volume, not on the worker's copy. This holds for advisory
+  steps too: a fault there does not fault the run, so a retry of the job would never come, and
+  the kernel strip would show "no verdict" where the pair alone has one. A group therefore never
+  leaves a member a fault, counted or advisory, that the pair alone would not have. It costs a
+  whole pair per member a batch failed, which the measurements below count
+  (`qed_pair_group_reruns_alone_total`). The member's held log is dropped, so the abandoned run
+  gets no step log from the batch. An executor whose batches share no sandbox (the
+  default `run_batch`) has run each command alone already, and its outcomes stand.
 - A fault of the member's own ends its run as a fault and queues its job again, as today. The
   next attempt is not the first, so it runs alone, with the full limits. A member can therefore
-  cost the other members of its batch a step run again alone (by crashing the sandbox, filling
+  cost the other members of its batch a pair run again alone (by crashing the sandbox, filling
   the pod's deadline or the volume), never change their verdicts.
 - A batch pod gives each member's command `QED_PAIR_GROUP_STEP_SECS` (600 s by default, below
-  the step's 1,800 s). A member that reaches it runs that step again alone with the full limit,
+  the step's 1,800 s). A member that reaches it runs its pair again alone with the full limits,
   so its attestation's limits are those of a pair alone. The batch pod's deadline is the sum of
   its members' limits plus the startup margin.
+- A shared replay that runs out of memory gets a per-module retry with the step's limit less the
+  time already spent (ADR 0026). In a batch, the time spent is the member's own wall time in the
+  report. Its wait for the batch to start never counts, so a member waiting behind others does
+  not lose the retry a pair alone would get.
 - A crashed compiler is a fault. The pilot recorded two `build:solution` crashes (exit codes 139
   and 128, no output) as failed proofs; #267 makes them faults in every run. Groups use the
   pipeline's classification unchanged, so a member gets #267's rule as a pair alone does.
@@ -323,7 +338,8 @@ nodes full and queues short, which is what the lower bound needs.
 2. **The worker.** Claiming a group (`jobs.run_group`: a group counts as one run against the
    room of ADR 0029, and its volume as a running run's), the group's volume (one work directory,
    `qed-run-<group>`, with a directory per member), the size, environments, window and settling
-   settings, recording each member in its own transaction, and retrying a faulted member alone.
+   settings, recording each member in its own transaction, running a member a shared batch
+   failed again alone at once, and retrying a faulted member alone.
    A worker with the Kubernetes executor refuses a size above 1 until step 3, since without the
    batch Job every member's command would run as a Job of its own. Saves nothing until step 3.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
@@ -349,8 +365,9 @@ On the same pinned inputs, alone and in groups of 10 and 50: per batch, the Job'
 container start and collector intervals; per member, its command's wall time from the report, the
 nested sandbox's start, and staged bytes; the batch pod's peak cgroup memory; node-seconds per pair
 from requests and durations; and the verdict, statement hash, axioms and every kernel's verdict of
-each pair alone and in a group, which must be equal. A fault rate in groups above the rate alone,
-or one differing verdict, stops the rollout.
+each pair alone and in a group, which must be equal. Also the share of members whose pair ran
+again alone, and why. A fault rate in groups above the rate alone, or one differing verdict,
+stops the rollout.
 
 ## Tests
 
@@ -361,8 +378,10 @@ or one differing verdict, stops the rollout.
   one. Every command step records its batch, and each member's commands name only its own tree.
   Giving members each other's outcomes fails the test.
 - `group.rs`: the batch rules (one command per member, a batch per stage, the three starting
-  rules, a member that leaves), that no batch waits longer than the window, and that a step the
-  batch gave no outcome of its own runs again alone while an outcome of its own stands.
+  rules, a member that leaves), that no batch waits longer than the window, and that a member a
+  shared batch gave no outcome of its own sends nothing more to batches and must run alone,
+  while an outcome of its own stands. The worker's tests run such a member's pair again alone,
+  in a run of its own, and abandon its group run.
 - `batch.rs`: the plan's and the report's formats and bounds, a report read back against its
   plan and sandbox, a member without its time or space that does not start, an unsuccessful end
   on a full volume that faults, a member's outcome read as a step of its own with its log's end

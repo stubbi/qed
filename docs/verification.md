@@ -661,11 +661,15 @@ them all with one `jobs.run_group`. The budget of "Waiting for room" and the ela
 group as one run, a claim of a job alone clears its group, and the reaper and the room see the
 group's volume as a running run's. Each member is prepared as a run alone is (its candidate, its
 environment, its run row); a member that must run alone after all (a recheck, a canary, a capture
-or trial) runs alone after the group, and a group left with one member runs as a run alone. The
+or trial) runs alone beside the group, and a group left with one member runs as a run alone. The
 members run in one work directory, `qed-run-<group>`, one volume, each in `m<k>`, with their leases
 renewed together. Each member's run is recorded in a transaction of its own by the same code as a
 run alone (`verify::record_run`), and a member whose lease was lost records nothing. A member that
-faults is queued again; its next attempt is not its first, so it runs alone.
+faults is queued again; its next attempt is not its first, so it runs alone. A job that runs
+alone beside the group renews its own lease, so it never waits for the group unrenewed. A member that a batch sharing a sandbox
+gave no outcome of its own has its group run abandoned and runs again alone at once
+(`verify::run_alone`: a new run and work directory), and `qed_pair_group_reruns_alone_total`
+counts it.
 
 **Each member runs the pair pipeline unchanged.** `qed_verify::group::run_pair_group` runs
 `run_pair` for every member at once, each with its own context, work directory, record and
@@ -685,10 +689,18 @@ command as `run` does, one after another, so a local or witness run of a group i
 command as it does alone. An executor whose batches share a sandbox
 (`Executor::batches_share_a_sandbox`) may give a member's command no outcome of its own: the batch
 failed, the member did not start, its sandbox did not run, it reached the batch's shorter time
-limit, or the batch ran out of memory. `PairGroup` then runs that command again alone at its full
-limits, and the step records why in `outputs.batch.ran_alone_after`; its log keeps both attempts
-and its verdict reads the second. This covers advisory steps, whose fault would not fault the run
-and so would never be retried.
+limit, or the batch ran out of memory. The member's run then counts for nothing: that command and
+every later command of the member fail at once without reaching a batch, its commands waiting in
+a batch leave it, the other members stop waiting for it, and `run_pair_group` answers
+`MemberRun::RunAlone` with the reason. The worker runs the pair again alone. Nothing the batch
+left is reused: a step's writable directories also hold its inputs (a build's sources), so they
+cannot simply be emptied. This covers advisory steps, whose fault would not fault the run and so
+would never be retried. A shared batch's member logs are held until the outcome is known to be
+the member's own, so the abandoned run gets no log from the batch. A step a batch ran records
+the batch's sandbox (`Executor::batch_sandbox`). A replay's per-module retry (ADR 0026) counts
+only the member's own wall time in the batch against the step's limit, never its wait for the
+batch. `room::Watched` passes batches to the executor's own `run_batch` and remembers a refusal
+for room in any of their outcomes, as for a step alone.
 
 **The batch supervisor.** `qed-verify batch --plan FILE --plan-sha256 HEX --report DIR --seconds
 N` is what a batch pod will run. The plan (`qed.batch-plan/v1`, at most 1 MiB and 256 members)
@@ -705,12 +717,16 @@ read-only, empty tmpfs over `/tmp`, `/home`, `/root`, `/run`, `/var/tmp` and the
 plan hides (the group's work directory, the plan and the report), and then only the member's own
 read-only, writable and scratch paths bound back. Hiding fails closed: a path to hide that is a
 file, a link or missing, or that one of the member's own paths holds, stops the member's sandbox
-(`local::nested_hidden`). It needs no privilege, unlike `Sandbox::Bwrap`, which drops from root
+(`local::nested_hidden`). So does a bind, or the directory of the standard output file, under a
+hidden directory that is not its own canonical path: bubblewrap follows links when it opens a
+bind's source, and a link one member left in the group's volume must not lead a later member's
+bind into another member's tree. Members run one after another, so nothing changes a path between
+the check and the bind. It needs no privilege, unlike `Sandbox::Bwrap`, which drops from root
 with `setpriv`. When the member's first process ends or its limit passes, the pid namespace ends
 with every process the member started, before the next member starts. A member that ends without
 success while a filesystem it writes is below its reserve gets a sandbox error, a fault: Lean
 exits 1 on a full volume. The supervisor writes each member's log to `m<k>.log`, keeping its first
-4 MiB and last 1 MiB as a step's log does, and the report (`qed.batch-report/v1`: the plan's
+4 MiB and last 1 MiB as a step's log does, and an empty log for a member it did not start, and the report (`qed.batch-report/v1`: the plan's
 SHA-256, the sandbox, and per member in plan order its exit code or signal, whether it timed out,
 its wall time, why it did not start or its sandbox did not run, and its log's size, total and
 SHA-256) to the report directory. `batch::read_report` is the trusted side's check of the report:
@@ -720,7 +736,8 @@ the Kubernetes executor reads a step of its own: its log is never known to be co
 
 The attacks of `crates/qed-verify/tests/batch.rs` run in real bubblewrap sandboxes: a member that
 reads or lists another member's tree, writes another member's outputs or source (directly or
-through a link), writes the report or a log, leaves a process behind, signals the supervisor,
+through a link), leaves a link that a later batch's bind would follow, writes the report or a
+log, leaves a process behind, signals the supervisor,
 fills `/tmp`, makes a user namespace, runs past its limit, or hides a path that is a file. Each
 fails to reach the other members, and an honest member after it ends as it does alone. They need
 `bwrap` and unprivileged user namespaces, and they never run as root: a member is its caller's
@@ -734,8 +751,8 @@ members' isolation rests on gVisor's namespaces inside one sandbox as well as on
 member's exit code comes from the supervisor's report, read only when the pod's own exit code
 from the API server is 0; a compromise of the pod's gVisor sandbox reaches every member of that
 batch, all of one account. A member can cost the other members of its batch their batch attempt,
-never change their verdicts: a step the batch gave no outcome of its own runs again alone, at its
-full limits, inside that member's own run.
+never change their verdicts: a member the batch gave no outcome of its own runs its pair again
+alone, at its full limits, in a run of its own.
 
 ## Exports
 
