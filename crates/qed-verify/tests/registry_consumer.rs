@@ -572,6 +572,7 @@ fn environment(root: &Path) -> Result<(Environment, ToolchainManifest, RegistryB
         roots: vec!["Init".into()],
         exporter,
         module_check: Some(module_check),
+        module_check_parts: false,
         reference: root.join("reference.json"),
         kernel_profile: "v4.33-fresh+v4.36-advisory".into(),
         kernels,
@@ -889,6 +890,7 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let project = ProjectSpec {

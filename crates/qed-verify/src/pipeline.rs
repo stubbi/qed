@@ -52,7 +52,9 @@ pub use registry_dependencies::{
     RegistryDependencySelection,
 };
 pub use registry_project::RegistryProducerProfile;
+mod library_replay;
 mod replay_fallback;
+pub use library_replay::{LibraryReplayRecord, run_library_root};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -242,6 +244,9 @@ pub struct Context<'a> {
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
+    /// The passing replay of the library image's own modules, which the trusted worker found for
+    /// this environment and the attestation names (ADR 0048). `None` names none.
+    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
 }
 
 /// What a run produced.
@@ -292,7 +297,7 @@ pub fn file_sha256(path: &Path) -> anyhow::Result<String> {
 static TOOL_HASHES: std::sync::LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn tool_sha256(path: &Path) -> String {
+pub(crate) fn tool_sha256(path: &Path) -> String {
     if let Some(h) = TOOL_HASHES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1704,6 +1709,15 @@ async fn prepare_kernels(
 }
 
 async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<StepRecord> {
+    dispatch_kernels_judged(rec, prepared, classify_kernel).await
+}
+
+/// The kernel steps of `prepared`, each judged by `classify` from its exit and its log.
+async fn dispatch_kernels_judged(
+    rec: &Recorder<'_>,
+    prepared: PreparedKernels,
+    classify: fn(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+) -> Vec<StepRecord> {
     let PreparedKernels {
         mut records,
         commands,
@@ -1724,7 +1738,7 @@ async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<
                     StepKind::Kernel,
                     cmd,
                     counts,
-                    classify_kernel,
+                    classify,
                     outputs,
                     fallback,
                 )
@@ -1939,27 +1953,7 @@ async fn check_modules_at(
             StepKind::Analyze,
             c,
             true,
-            |o, head, work| match o.exit_code {
-                Some(0) => (StepVerdict::Ok, String::new()),
-                Some(1) => (
-                    StepVerdict::Rejected,
-                    String::from_utf8_lossy(head)
-                        .lines()
-                        .find(|l| l.starts_with("a module's names"))
-                        .unwrap_or("a module's names and constants disagree")
-                        .replace(&work.display().to_string(), "/work")
-                        .chars()
-                        .take(300)
-                        .collect(),
-                ),
-                _ => (
-                    StepVerdict::Fault,
-                    format!(
-                        "the module check did not complete: {}",
-                        first_error(head, work)
-                    ),
-                ),
-            },
+            classify_module_check,
             BTreeMap::new(),
         )
         .await;
@@ -1989,6 +1983,32 @@ async fn check_modules_at(
     rec.announce(&ran.record).await;
     let root = (ran.outcome.ok() && fresh && ran.record.verdict == StepVerdict::Ok).then_some(dir);
     Ok((Some(ran.record), root))
+}
+
+/// `qed-modcheck`'s verdict: exit 1 refuses a module, with a line that says why (its names and
+/// constants, or its parts, disagree); any other failure is a fault.
+fn classify_module_check(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match o.exit_code {
+        Some(0) => (StepVerdict::Ok, String::new()),
+        Some(1) => (
+            StepVerdict::Rejected,
+            String::from_utf8_lossy(head)
+                .lines()
+                .find(|l| l.starts_with("a module's "))
+                .unwrap_or("a module's names and constants disagree")
+                .replace(&work.display().to_string(), "/work")
+                .chars()
+                .take(300)
+                .collect(),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            format!(
+                "the module check did not complete: {}",
+                first_error(head, work)
+            ),
+        ),
+    }
 }
 
 fn kernel_verdicts(steps: &[StepRecord]) -> BTreeMap<String, StepVerdict> {
@@ -3207,6 +3227,7 @@ async fn run_pair_inner(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: dependency_record.clone(),
+        library_replay: ctx.library_replay.clone(),
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -4428,6 +4449,7 @@ async fn run_project_input(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
+        library_replay: ctx.library_replay.clone(),
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {

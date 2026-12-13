@@ -71,18 +71,32 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
 }
 
 /// Whether the run took a library's compiled modules as given (ADR 0021,
-/// [`crate::listing::took_library_as_given`]), from its sealed attestation. Its declarations are
-/// then `unchecked` for that reason, which the page and the API say. False for a verification QED
-/// has no attestation of.
+/// [`crate::listing::took_library_as_given`]), from its sealed attestation: it names no replay of
+/// its library image, or one QED does not hold (ADR 0048). Its declarations are then `unchecked`
+/// for that reason, which the page and the API say. False for a verification QED has no
+/// attestation of.
 pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
     let attestation: Option<serde_json::Value> =
         sqlx::query_scalar("select attestation from verifications where id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?;
-    Ok(attestation
-        .and_then(|a| serde_json::from_value::<crate::attestation::Attestation>(a).ok())
-        .is_some_and(|a| crate::listing::took_library_as_given(&a)))
+    let Some(a) =
+        attestation.and_then(|a| serde_json::from_value::<crate::attestation::Attestation>(a).ok())
+    else {
+        return Ok(false);
+    };
+    if !crate::listing::takes_library_modules(&a) {
+        return Ok(false);
+    }
+    match &a.library_replay {
+        Some(r) if crate::listing::names_library_replay(&a) => {
+            Ok(!crate::db::library_replay::set_holds(pool, r)
+                .await
+                .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?)
+        }
+        _ => Ok(true),
+    }
 }
 
 /// A module a run used instead of compiling it (ADR 0023): the module, and the attestation and

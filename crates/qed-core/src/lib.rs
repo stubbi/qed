@@ -8,6 +8,7 @@ pub mod blob;
 pub mod canonical;
 #[cfg(feature = "db")]
 pub mod db;
+pub mod library_replay;
 pub mod listing;
 pub mod log;
 pub mod module;

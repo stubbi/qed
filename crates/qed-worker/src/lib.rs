@@ -8,6 +8,7 @@ pub mod dependency_base_capture;
 pub mod dependency_trial;
 pub mod ingest;
 pub mod kube;
+pub mod library_replay;
 pub mod metrics;
 pub mod modules;
 pub mod pisa;
