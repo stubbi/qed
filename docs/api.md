@@ -339,8 +339,8 @@ $ curl -s http://127.0.0.1:8791/api/v1/modules/bdd152043304d3b0f45616c988d6368b5
 
 `status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
 of the run accepted the module and they meet the kernel count of QED's listing rule, and
-`unchecked` when they replayed it on top of a library QED has not replayed (ADR 0021) or were fewer
-than the rule needs. A module is
+`unchecked` when they replayed it on top of a library whose replay by the same kernels the run does
+not name (ADR 0021, ADR 0048) or were fewer than the rule needs. A module is
 a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
 does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
 the record, and `verification.result` that run's own result; its kernels accepted the module

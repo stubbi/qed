@@ -13,6 +13,7 @@ pub mod discussions;
 pub mod follows;
 pub mod jobs;
 pub mod learn;
+pub mod library_replay;
 pub mod library_requests;
 pub mod log;
 pub mod lookup;

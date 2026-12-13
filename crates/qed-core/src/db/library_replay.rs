@@ -1,0 +1,448 @@
+//! The rows of a library image's replay, one per root, and the sets of passing roots that cover
+//! an image (`migrations/0415_library_replays.sql`, ADR 0048).
+//!
+//! The worker claims a root with a lease, renews it while the root's steps run, and ends the row
+//! in `pass`, `fail` or `fault` with the root's record. A claim is fenced by the row's `run_id`:
+//! a worker whose lease ran out writes nothing. A wait for room puts the row back without using an
+//! attempt. A pass or a fail is final; a fault is tried again after a backoff until
+//! [`MAX_ATTEMPTS`] attempts ran.
+
+use serde_json::Value;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::library_replay::{LibraryReplayRef, LibraryReplaySet, RootOutcome, SET_SCHEMA, cover};
+
+/// Attempts that reach a verdict or a fault before a root's fault stays.
+pub const MAX_ATTEMPTS: i32 = 3;
+
+/// The record of a root no worker finished: its last attempt's worker stopped renewing the lease.
+pub const ABANDONED_SCHEMA: &str = "qed.library-replay-abandoned/v1";
+
+/// One root of a replay, as the worker plans it.
+#[derive(Debug, Clone)]
+pub struct Root<'a> {
+    pub image_sha256: &'a str,
+    pub kernels_sha256: &'a str,
+    pub root: &'a str,
+    pub modules_sha256: &'a str,
+    pub environment_id: &'a str,
+    pub kernel_profile: &'a str,
+    pub modules: &'a [String],
+    /// `per-module` or `shared`.
+    pub mode: &'a str,
+}
+
+const CLAIM: &str = "insert into library_replays as r
+        (image_sha256, kernels_sha256, root, modules_sha256, environment_id, kernel_profile,
+         modules, mode, state, attempts, run_id, worker, lease_expires_at, started_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, 'running', 1, $9, $10,
+             now() + make_interval(secs => $11), now(), now())
+     on conflict (image_sha256, kernels_sha256, root, modules_sha256) do update set
+        state = 'running', attempts = r.attempts + 1, run_id = excluded.run_id,
+        worker = excluded.worker, lease_expires_at = excluded.lease_expires_at,
+        mode = excluded.mode, reason = null,
+        previous_record_sha256 = coalesce(r.record_sha256, r.previous_record_sha256),
+        record_sha256 = null, record = null, finished_at = null,
+        started_at = now(), updated_at = now()
+     where r.attempts < $12 and r.run_after <= now()
+       and (r.state in ('waiting', 'fault')
+            or (r.state = 'running' and r.lease_expires_at < now()))
+     returning r.attempts";
+
+/// Claim `root` for `worker` under `run_id`: a new row, or one that waits, faulted with attempts
+/// left, or whose worker stopped renewing its lease. Returns the attempt, or `None` when the root
+/// is not this worker's to run now.
+pub async fn claim(
+    pool: &PgPool,
+    root: &Root<'_>,
+    run_id: Uuid,
+    worker: &str,
+    lease_secs: i64,
+) -> anyhow::Result<Option<i32>> {
+    Ok(sqlx::query_scalar(CLAIM)
+        .bind(root.image_sha256)
+        .bind(root.kernels_sha256)
+        .bind(root.root)
+        .bind(root.modules_sha256)
+        .bind(root.environment_id)
+        .bind(root.kernel_profile)
+        .bind(root.modules)
+        .bind(root.mode)
+        .bind(run_id)
+        .bind(worker)
+        .bind(lease_secs as f64)
+        .bind(MAX_ATTEMPTS)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Renew the lease of a running root. False when it is no longer this worker's.
+pub async fn heartbeat(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker: &str,
+    lease_secs: i64,
+) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "update library_replays set lease_expires_at = now() + make_interval(secs => $3),
+                updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running'",
+    )
+    .bind(run_id)
+    .bind(worker)
+    .bind(lease_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// End a running root with its record: `pass`, `fail` or `fault`. A fault waits 30 s, doubling
+/// with each attempt up to an hour, before it may be claimed again. False when the lease was lost,
+/// and nothing is written.
+pub async fn finish(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker: &str,
+    state: &str,
+    reason: &str,
+    record_sha256: &str,
+    record: &Value,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        matches!(state, "pass" | "fail" | "fault"),
+        "a replay ends in pass, fail or fault, not {state}"
+    );
+    let reason: String = reason.chars().take(4000).collect();
+    let r = sqlx::query(
+        "update library_replays set state = $3, reason = nullif($4, ''), record_sha256 = $5,
+                record = $6, finished_at = now(), updated_at = now(), worker = null,
+                lease_expires_at = null,
+                run_after = case when $3 = 'fault'
+                    then now() + make_interval(secs => least(3600, 30 * power(2, greatest(attempts, 1) - 1)))
+                    else run_after end
+         where run_id = $1 and worker = $2 and state = 'running'",
+    )
+    .bind(run_id)
+    .bind(worker)
+    .bind(state)
+    .bind(&reason)
+    .bind(record_sha256)
+    .bind(record)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Put a running root back without using its attempt: the cluster had no room for it, or its
+/// worker is stopping. It may be claimed again after `after_secs`.
+pub async fn put_back(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker: &str,
+    why: &str,
+    after_secs: i64,
+) -> anyhow::Result<bool> {
+    let why: String = why.chars().take(4000).collect();
+    let r = sqlx::query(
+        "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
+                reason = $3, worker = null, lease_expires_at = null,
+                run_after = now() + make_interval(secs => $4), updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running'",
+    )
+    .bind(run_id)
+    .bind(worker)
+    .bind(&why)
+    .bind(after_secs.max(0) as f64)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// End as a fault every root of the replay whose worker stopped renewing its lease and that has
+/// no attempt left: nothing else would ever end it. Its record is the reason. Returns how many.
+pub async fn end_abandoned(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+) -> anyhow::Result<u64> {
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select run_id, root, modules_sha256 from library_replays
+         where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
+           and lease_expires_at < now() and attempts >= $3",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .bind(MAX_ATTEMPTS)
+    .fetch_all(pool)
+    .await?;
+    let mut ended = 0;
+    for (run_id, root, modules_sha256) in rows {
+        let reason =
+            format!("the worker stopped renewing its lease on the last of {MAX_ATTEMPTS} attempts");
+        let record = serde_json::json!({
+            "schema": ABANDONED_SCHEMA, "root": root,
+            "modules_sha256": modules_sha256, "result": "fault", "reason": reason,
+        });
+        let sha = crate::canonical::sha256_of(&record)?;
+        let r = sqlx::query(
+            "update library_replays set state = 'fault', reason = $2, record_sha256 = $3,
+                    record = $4, finished_at = now(), updated_at = now(), worker = null,
+                    lease_expires_at = null
+             where run_id = $1 and state = 'running' and lease_expires_at < now()",
+        )
+        .bind(run_id)
+        .bind(&reason)
+        .bind(&sha)
+        .bind(&record)
+        .execute(pool)
+        .await?;
+        ended += r.rows_affected();
+    }
+    Ok(ended)
+}
+
+/// Every root row of one image's replay by one kernel profile, with whether it may be claimed now.
+#[derive(Debug, Clone)]
+pub struct RootRow {
+    pub outcome: RootOutcome,
+    pub attempts: i32,
+    pub claimable: bool,
+}
+
+pub async fn roots(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+) -> anyhow::Result<Vec<RootRow>> {
+    let rows = sqlx::query(
+        "select root, modules_sha256, modules, state, record_sha256, attempts,
+                attempts < $3 and run_after <= now()
+                  and (state in ('waiting', 'fault')
+                       or (state = 'running' and lease_expires_at < now())) as claimable
+         from library_replays where image_sha256 = $1 and kernels_sha256 = $2
+         order by root, modules_sha256",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .bind(MAX_ATTEMPTS)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(RootRow {
+                outcome: RootOutcome {
+                    root: r.try_get("root")?,
+                    modules_sha256: r.try_get("modules_sha256")?,
+                    modules: r.try_get("modules")?,
+                    state: r.try_get("state")?,
+                    record_sha256: r.try_get("record_sha256")?,
+                },
+                attempts: r.try_get("attempts")?,
+                claimable: r.try_get("claimable")?,
+            })
+        })
+        .collect()
+}
+
+/// A replay set [`seal`] returned, and whether that call stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub set: LibraryReplaySet,
+    /// This call inserted the set; false when it was stored before, with the same SHA-256.
+    pub first: bool,
+}
+
+/// Seal the set of passing roots that covers every one of `modules`, when there is one and no root
+/// failed ([`cover`]). `template` gives everything but the records. The set is stored once under
+/// its SHA-256, in a transaction; sealing the same roots again returns the same set, with
+/// `first` false. Returns `None` when the roots do not cover the image yet.
+pub async fn seal(
+    pool: &PgPool,
+    template: &LibraryReplaySet,
+    image_sha256: &str,
+    modules: &[String],
+) -> anyhow::Result<Option<Sealed>> {
+    anyhow::ensure!(
+        template.schema == SET_SCHEMA
+            && crate::library_replay::image_sha256(&template.image) == Some(image_sha256)
+            && template.modules == modules.len() as u64
+            && template.modules_sha256 == crate::library_replay::modules_sha256(modules),
+        "the replay set does not describe the image it covers"
+    );
+    let rows = roots(pool, image_sha256, &template.kernels_sha256).await?;
+    let outcomes: Vec<RootOutcome> = rows.into_iter().map(|r| r.outcome).collect();
+    let Some(records) = cover(&outcomes, modules) else {
+        return Ok(None);
+    };
+    let set = LibraryReplaySet {
+        records,
+        ..template.clone()
+    };
+    let sha = set.sha256()?;
+    let mut tx = pool.begin().await?;
+    let inserted: Option<String> = sqlx::query_scalar(
+        "insert into library_replay_sets
+            (sha256, image_sha256, kernels_sha256, modules_sha256, environment_id, set)
+         values ($1, $2, $3, $4, $5, $6) on conflict (sha256) do nothing
+         returning sha256",
+    )
+    .bind(&sha)
+    .bind(image_sha256)
+    .bind(&set.kernels_sha256)
+    .bind(&set.modules_sha256)
+    .bind(&set.environment)
+    .bind(serde_json::to_value(&set)?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let first = inserted.is_some();
+    // When this call sealed the set, the publication of batch items (#266) adds here, in the same
+    // transaction: `batch_publications::requeue_waiting(&mut tx, &set.environment)`.
+    tx.commit().await?;
+    Ok(Some(Sealed { set, first }))
+}
+
+/// The first set sealed for this image, kernel profile and module list, while no root of the
+/// replay failed.
+pub async fn current_set(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+    modules_sha256: &str,
+) -> anyhow::Result<Option<LibraryReplaySet>> {
+    let set: Option<Value> = sqlx::query_scalar(
+        "select s.set from library_replay_sets s
+         where s.image_sha256 = $1 and s.kernels_sha256 = $2 and s.modules_sha256 = $3
+           and not exists (select 1 from library_replays r where r.image_sha256 = $1
+                           and r.kernels_sha256 = $2 and r.state = 'fail')
+         order by s.created_at, s.sha256 limit 1",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .bind(modules_sha256)
+    .fetch_optional(pool)
+    .await?;
+    let Some(set) = set else { return Ok(None) };
+    let set: LibraryReplaySet = serde_json::from_value(set)?;
+    Ok(Some(set))
+}
+
+/// Whether the database holds the replay set `r` names, for the image and kernels it names, and no
+/// root of that replay failed. Checked when a run that names it is recorded, so that a run lists
+/// only on a replay QED recorded.
+pub async fn set_holds<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    r: &LibraryReplayRef,
+) -> anyhow::Result<bool> {
+    let Some(image) = crate::library_replay::image_sha256(&r.image) else {
+        return Ok(false);
+    };
+    if !r.valid() {
+        return Ok(false);
+    }
+    let set: Option<Value> = sqlx::query_scalar(
+        "select s.set from library_replay_sets s
+         where s.sha256 = $1 and s.image_sha256 = $2 and s.kernels_sha256 = $3
+           and s.modules_sha256 = $4
+           and not exists (select 1 from library_replays f where f.image_sha256 = $2
+                           and f.kernels_sha256 = $3 and f.state = 'fail')",
+    )
+    .bind(&r.set_sha256)
+    .bind(image)
+    .bind(&r.kernels_sha256)
+    .bind(&r.modules_sha256)
+    .fetch_optional(exec)
+    .await?;
+    let Some(set) = set else { return Ok(false) };
+    let set: LibraryReplaySet = serde_json::from_value(set)?;
+    Ok(set.reference()? == *r)
+}
+
+/// The longest a held verify job waits before it is claimed again, if no worker lets it go first.
+pub const HOLD_SECS: i64 = 6 * 3600;
+
+/// What a held job and its candidate say, around the environment's ID.
+const HOLD_WHY: &str = "waiting for QED's replay of the library of environment ";
+const HOLD_WHY_END: &str = ": a run in it is listed only once that replay is sealed";
+
+const HOLD_JOB: &str = "with held as (
+        update jobs set state = 'queued', attempts = greatest(attempts - 1, 0),
+               run_after = now() + make_interval(secs => $4), last_error = $5,
+               locked_by = null, lease_expires_at = null, updated_at = now()
+        where id = $1 and locked_by = $2 and state = 'running'
+        returning id, payload, run_after
+     ), noted as (
+        insert into library_replay_holds (job_id, environment_id, until)
+        select id, $3, run_after from held
+        on conflict (job_id) do update set environment_id = excluded.environment_id,
+            until = excluded.until, held_at = now()
+        returning job_id
+     ), candidate as (
+        update candidates c set reason = $5, updated_at = now()
+        from held h
+        where c.id = case
+                  when pg_input_is_valid(h.payload->>'candidate', 'uuid')
+                  then (h.payload->>'candidate')::uuid end
+          and c.state = 'queued'
+          and c.input_generation::text = coalesce(h.payload->>'input_generation', '0')
+        returning c.id
+     )
+     select count(*) from held";
+
+/// Put back a verify job of `environment_id` that `worker` claimed while the library replay of
+/// that environment is pending, before any run of it began. A run in the image now would name no
+/// replay and list nothing (ADR 0048). Nothing was judged, so the attempt it was claimed for does
+/// not count. The job and its queued candidate say why. It is due again when [`release_holds`]
+/// lets it go, or after [`HOLD_SECS`]. False when the job is no longer this worker's.
+pub async fn hold_job(
+    pool: &PgPool,
+    job_id: Uuid,
+    worker: &str,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    let why = format!("{HOLD_WHY}{environment_id}{HOLD_WHY_END}");
+    let held: i64 = sqlx::query_scalar(HOLD_JOB)
+        .bind(job_id)
+        .bind(worker)
+        .bind(environment_id)
+        .bind(HOLD_SECS as f64)
+        .bind(&why)
+        .fetch_one(pool)
+        .await?;
+    Ok(held == 1)
+}
+
+/// Let held verify jobs go: every job held for an environment other than `pending`, whose replay
+/// is still pending, is due at once, and its queued candidate no longer says it waits for the
+/// replay. A job claimed or put back since its hold is left as it is. Returns how many jobs are due.
+pub async fn release_holds(pool: &PgPool, pending: Option<&str>) -> anyhow::Result<u64> {
+    let due: i64 = sqlx::query_scalar(
+        "with released as (
+            delete from library_replay_holds where environment_id is distinct from $1
+            returning job_id, environment_id, until
+         ), due as (
+            update jobs j set run_after = now(), last_error = null, updated_at = now()
+            from released r
+            where j.id = r.job_id and j.state = 'queued' and j.run_after = r.until
+            returning j.payload, r.environment_id
+         ), candidate as (
+            update candidates c set reason = null, updated_at = now()
+            from due d
+            where c.id = case
+                      when pg_input_is_valid(d.payload->>'candidate', 'uuid')
+                      then (d.payload->>'candidate')::uuid end
+              and c.state = 'queued' and c.reason = $2 || d.environment_id || $3
+            returning c.id
+         )
+         select count(*) from due",
+    )
+    .bind(pending)
+    .bind(HOLD_WHY)
+    .bind(HOLD_WHY_END)
+    .fetch_one(pool)
+    .await?;
+    Ok(due as u64)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
