@@ -21,10 +21,14 @@ Counted kernels without shared replay import the library once per run module, 25
 under gVisor (ADR 0026). With shared replay the canary's two counted kernels took about 12 s each
 (ADR 0035). A Left to Solve pair has 2.36 challenge modules on average, plus its solution.
 
-Two of the settings have done nothing since 9 Dec. `QED_COMPARATOR_DERIVE_CANARY` in stubbi/cloud
-names the verifier of `84663aa`, while production pins the verifier of `cdfdd99`.
-`Config::allows_comparator_derive_canary` requires the two to match, and the early reader seed
-(ADR 0039) requires the derivation. The worker neither logged nor counted the mismatch.
+Two of the settings did nothing from 8 Dec to 13 Dec. `QED_COMPARATOR_DERIVE_CANARY` in
+stubbi/cloud named the verifier of `84663aa`, and production pinned later verifiers from
+stubbi/cloud#376 (8 Dec) on. `Config::allows_comparator_derive_canary` requires the two to match,
+and the early reader seed (ADR 0039) requires the derivation. The worker neither logged nor
+counted the mismatch. stubbi/cloud#429 removed both settings on 13 Dec, and its CI now fails a
+verifier hand-off while the derivation names another verifier. On 13 Dec production pins
+`qed-verify:main-20261213073119-1d98933@sha256:9da51b1cf29bf11c35f303c55e4405a8125dc94400e31a83db3aaf43e214be73`
+(stubbi/cloud#431).
 
 ## Decision
 
@@ -83,7 +87,7 @@ environment's qualification. It does not qualify `all`, another environment or a
 | `QED_WARM_PLACEMENT_CANARY` | 0036 | A same-release baseline without the hint, cold and warm, under concurrent load. "Even an improvement on this pair cannot qualify a default" | Nothing recorded | No |
 | `QED_PAIR_READERS_PRESTAGE_CANARY` | 0037 | The same pair with and without, raw and gzip, warm, cold and concurrent, with advisory memory retries | One run each: 196.767 to 179.238 s | No |
 | `QED_FAST_TERMINAL_POLL_CANARY` | 0038 | The same pair unset and set, and API request volume and refusals beside a default run "before any wider use" | 162.020 and 160.391 s with the reader batch (ADR 0039) | No |
-| `QED_EARLY_READER_SEED_CANARY` | 0039 | The same pair with and without, cold, warm and concurrent, with a current comparator qualification | 130.218 s without and 139.984 s with it, one sample each (#175, draft ADR 0040 in #203) | No: the sample with the seed was slower |
+| `QED_EARLY_READER_SEED_CANARY` | 0039 | The same pair with and without, cold, warm and concurrent, with a current comparator qualification | 130.218 s without it, 139.984 and 148.770 s with it (#175, draft ADR 0040 in #203) | No: both samples with the seed were slower |
 
 ## The cohort
 
@@ -129,5 +133,12 @@ first. The seed waits for a third, only if the second passes.
   hint then does nothing for that run.
 - Fast polling adds at most eight Pod reads per Job. A pilot pair ran 13 steps, each with up to
   two collector Jobs.
-- `qed_fast_path_inactive` makes a stale pin visible. The alert belongs in stubbi/cloud.
+- The derivation names one verifier, and the image hand-off pins a new verifier after most
+  merges to main. While the derivation is set, stubbi/cloud's CI fails each such hand-off
+  (stubbi/cloud#429), so every verifier pin then needs a requalified verifier or the derivation's
+  removal in the same pull request. That is the cost of decision 5.
+- `qed_fast_path_inactive` makes a stale pin that reaches production visible. The alert belongs
+  in stubbi/cloud, as `max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes with
+  severity `warning`: a stale pin costs speed and changes no check, and CI stops the common case
+  first.
 - Not verified: everything the cohort measures, and the new code under the production worker.

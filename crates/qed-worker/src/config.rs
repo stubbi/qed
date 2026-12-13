@@ -548,7 +548,7 @@ impl Config {
 
     /// Configured fast path settings that this worker's own pins keep from every run, and why.
     /// A pin that moves without its setting would otherwise turn the setting off silently, as the
-    /// comparator derivation did when the verifier pin moved on 9 Dec (ADR 0047). The worker
+    /// comparator derivation did when the verifier pin moved on 8 Dec (ADR 0047). The worker
     /// logs each one and exports it as `qed_fast_path_inactive`. It never refuses to start for
     /// one: a new verifier pin must not stop the worker.
     pub fn inactive_fast_path_settings(&self) -> Vec<InactiveSetting> {
@@ -1783,7 +1783,7 @@ mod tests {
                     .inactive_fast_path_settings()
                     .is_empty()
             );
-            // The production state from 9 Dec: the verifier pin moved and the setting did not.
+            // The production state from 8 to 13 Dec: the verifier pin moved and the setting did not.
             assert_eq!(
                 config(selector, Some(&stale), &admitted, true)?.inactive_fast_path_settings(),
                 [

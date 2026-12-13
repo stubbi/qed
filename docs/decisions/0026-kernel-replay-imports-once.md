@@ -4,9 +4,10 @@ Status: accepted, 7 Dec 2026. Amends ADR 0021, decision 1 (one process per modul
 decision 1 (the one change to each program). It is item 3 of stubbi/qed#163, and the decision on the
 counted kernels' binaries that ADR 0025 (draft, stubbi/qed#171, decision 4) leaves to its own record.
 In ADR 0025's order of work it follows item 1 (#164). The shared replay path uses the same
-kernel steps and sealed inputs as ADR 0024's parallel graph (#169). ADR 0047 adds a stage
-between the exact pair and `all`, every pair of one library image, and lets the 5 GiB tier follow
-it after a cohort of that environment.
+kernel steps and sealed inputs as ADR 0024's parallel graph (#169). ADR 0047 adds stages
+between the exact pair and `all`: a list of exact pairs, and every pair of one library image. The
+5 GiB tier follows the selector from the first run it selects, so ADR 0047's cohort runs with the
+tier and decides whether it stays.
 
 ## Context
 

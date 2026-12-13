@@ -271,9 +271,12 @@ qed_verify_room_read_timestamp_seconds > 900`). Gate the queue-based ones on a f
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
-which means records that runs could not use or a registry they could not read. Alert when
-`max(qed_fast_path_inactive) > 0` for 15 minutes: a pin moved without the setting that names it,
-and the runs it was meant for take the ordinary path.
+which means records that runs could not use or a registry they could not read. Warn when
+`max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes: a pin moved without the
+setting that names it, and the runs it was meant for take the ordinary path. Speed is lost and no
+check changes, so it warns and does not page. stubbi/cloud's CI already fails a verifier hand-off
+while `QED_COMPARATOR_DERIVE_CANARY` names another verifier, so this alert covers what reaches
+production anyway (ADR 0047).
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
