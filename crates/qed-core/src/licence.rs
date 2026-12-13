@@ -187,6 +187,68 @@ mod tests {
         }
     }
 
+    /// Texts that hold a recognised licence's sentence or title, and more: another licence, or
+    /// terms that take rights away. None is that licence.
+    #[test]
+    fn a_text_that_holds_more_than_a_licence_is_not_that_licence() {
+        for file in [
+            "BSL-1.0",
+            "0BSD",
+            "JSON",
+            "MIT-Commons-Clause",
+            "BSD-4-Clause",
+            "Apache-2.0-Commons-Clause",
+        ] {
+            assert_eq!(recognise(&full(file)), None, "{file}");
+        }
+        let mut evil = full("MIT");
+        evil.push_str("\nThe Software shall be used for Good, not Evil.\n");
+        assert_eq!(recognise(&evil), None);
+    }
+
+    /// The SPDX reference texts, and the forms repositories commonly hold, are recognised.
+    #[test]
+    fn reference_texts_and_their_common_forms_are_recognised() {
+        for (file, want) in [
+            ("MIT", "MIT"),
+            ("BSD-2-Clause", "BSD-2-Clause"),
+            ("BSD-3-Clause", "BSD-3-Clause"),
+            ("ISC", "ISC"),
+            ("AGPL-3.0-only", "AGPL-3.0"),
+            ("CC-BY-4.0", "CC-BY-4.0"),
+            ("Unlicense", "Unlicense"),
+        ] {
+            assert_eq!(recognise(&full(file)), Some(want), "{file}");
+        }
+        let mit = full("MIT")
+            .replace("MIT License", "The MIT License (MIT)")
+            .replace(
+                "<year> <copyright holders>",
+                "2024 Ada Lovelace <ada@example.org>\nCopyright (c) 2025 The Example Authors",
+            );
+        assert_eq!(recognise(&mit), Some("MIT"));
+        let markdown = format!(
+            "# MIT License\n\n{}",
+            full("MIT").replace("MIT License", "")
+        );
+        assert_eq!(recognise(&markdown), Some("MIT"));
+        let apache = full("Apache-2.0").replace("[yyyy] [name of copyright owner]", "2024 Example");
+        assert_eq!(recognise(&apache), Some("Apache-2.0"));
+        let without_appendix = full("Apache-2.0");
+        let end = without_appendix
+            .find("END OF TERMS AND CONDITIONS")
+            .unwrap();
+        assert_eq!(recognise(&without_appendix[..end + 27]), Some("Apache-2.0"));
+        assert_eq!(
+            recognise("SPDX-License-Identifier: Apache-2.0\n\nCopyright 2026 Example\n"),
+            Some("Apache-2.0")
+        );
+        assert_eq!(
+            recognise("SPDX-License-Identifier: MIT\n\nYou may not sell this software.\n"),
+            None
+        );
+    }
+
     #[test]
     fn short_licences_titles_and_identifiers_are_recognised() {
         assert_eq!(

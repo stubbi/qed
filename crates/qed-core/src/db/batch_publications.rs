@@ -1335,4 +1335,4 @@ pub async fn confirmed_source(
 
 #[cfg(test)]
 #[path = "batch_publications/tests.rs"]
-mod tests;
+pub(crate) mod tests;

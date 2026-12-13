@@ -553,6 +553,29 @@ mod tests {
         );
     }
 
+    /// A tree held by two directories that holds a tree of its own: the walk reads the inner tree
+    /// under both paths.
+    #[test]
+    fn a_shared_tree_with_a_subdirectory_is_read_under_every_path() {
+        let id = blob_id(b"x");
+        let inner = tree(&[("100644", "a.lean", &id)]);
+        let shared = tree(&[("40000", "sub", &object_id("tree", &inner))]);
+        let shared_id = object_id("tree", &shared);
+        let root = tree(&[("40000", "one", &shared_id), ("40000", "two", &shared_id)]);
+        let objects = batch(&[("tree", &root), ("tree", &shared), ("tree", &inner)]);
+        let snap = walk(
+            &object_id("tree", &root),
+            read_trees(&objects[..], 1 << 20).unwrap(),
+            &LIMITS,
+            &lean,
+        )
+        .unwrap();
+        assert_eq!(
+            snap.files.keys().collect::<Vec<_>>(),
+            ["one/sub/a.lean", "two/sub/a.lean"]
+        );
+    }
+
     /// Each bound refuses one more than it allows and accepts exactly as much.
     #[test]
     fn each_bound_holds_at_its_value() {

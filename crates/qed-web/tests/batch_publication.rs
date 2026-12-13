@@ -57,6 +57,17 @@ fn kernel(idx: u32, name: &str, family: &str, own: bool, verdict: &str) -> Value
         "outputs": {"family": family, "own": own, "input": "export"}})
 }
 
+/// The declaration a pair's run lists, as a witness reports it.
+fn declarations() -> Vec<qed_core::witness::DeclarationHashes> {
+    vec![qed_core::witness::DeclarationHashes {
+        name: "QedSubmission.solution".into(),
+        kind: "theorem".into(),
+        type_sha256: "a".repeat(64),
+        statement_sha256: "b".repeat(64),
+        axioms: vec![],
+    }]
+}
+
 fn attestation(run: Uuid, key: &str, source: &str, result: &str) -> Attestation {
     let input = |role: &str, module: &str, path: String, text: &str| {
         json!({"role": role, "module": module, "path": path,
@@ -73,7 +84,7 @@ fn attestation(run: Uuid, key: &str, source: &str, result: &str) -> Attestation 
             "packages": {}, "images": {}, "tools": [], "verifier": "test", "verifier_sha256": "test",
             "kernel_profile": "test"},
         "steps": [kernel(0, "kernel:lean", "lean", true, "ok"), kernel(1, "kernel:nanoda", "nanoda", false, second)],
-        "evidence": {"exports": [], "declarations": {"count": 0, "sha256": ""}, "reference_constants": 0, "reference_sha256": ""},
+        "evidence": {"exports": [], "declarations": {"count": 1, "sha256": qed_core::witness::declarations_sha256(&declarations()).unwrap()}, "reference_constants": 0, "reference_sha256": ""},
         "claim": {"result": result, "reason": "", "polarity": "proof", "theorem": null, "target": "main",
             "axioms": [], "conditional": false, "kernels": {}},
         "run": {"runner": "qed", "operated_by": "qed", "run_id": run, "started_at": "2026-12-13T10:00:00Z",
@@ -462,6 +473,82 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
             .iter()
             .all(|(s, what)| (*s == seq) == (*what == "publication")),
         "{sealed:?}"
+    );
+
+    // A witness that runs the files QED serves for the published verification finds QED's run
+    // and agrees with it.
+    let r = a
+        .get(&format!("/api/v1/verifications/{public}/files/spec.json"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let spec: Value = serde_json::from_str(&r.body).unwrap();
+    let mut witnessed: Attestation = serde_json::from_value(v["attestation"].clone()).unwrap();
+    let qed_core::attestation::Subject::Pair(p) = &mut witnessed.subject else {
+        panic!("a pair")
+    };
+    p.source = spec["source"].as_str().unwrap().into();
+    p.external_id = spec["external_id"].as_str().unwrap().into();
+    p.origin = serde_json::from_value(spec.get("origin").cloned().unwrap_or(Value::Null)).unwrap();
+    let key = qed_core::witness::generate_key();
+    let kid = qed_core::log::key_id(&key.verifying_key());
+    qed_core::db::witness::register(
+        pool,
+        &qed_core::witness::Witness {
+            key_id: kid.clone(),
+            display_name: "Test witness".into(),
+            url: None,
+            public_key: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                key.verifying_key().to_bytes(),
+            ),
+            operated_by_qed: false,
+        },
+    )
+    .await
+    .unwrap();
+    witnessed.run.runner = kid.clone();
+    witnessed.run.operated_by = "witness".into();
+    let witnessed = witnessed.seal().unwrap();
+    let signed = qed_core::witness::sign(
+        &key,
+        qed_core::witness::WitnessRun {
+            schema: qed_core::witness::SCHEMA.into(),
+            witness: kid,
+            subject_sha256: witnessed.subject.digest().unwrap(),
+            attestation: witnessed,
+            declarations: declarations(),
+            submitted_at: "2026-12-13T11:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    let (_, agreement) = qed_core::db::witness::submit(pool, &signed).await.unwrap();
+    let agreement = agreement.expect("the witness finds QED's run of the same subject");
+    assert_eq!(serde_json::to_value(agreement.verdict).unwrap(), "agree");
+
+    // The bulk copy of the log says which entry seals a publication.
+    let r = a.get("/data/log.jsonl").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let line: Value = r
+        .body
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["seq"] == json!(seq))
+        .unwrap();
+    assert_eq!(line["seals"], "publication");
+    assert_eq!(
+        line["attestation_sha256"],
+        v["publication"]["record_sha256"]
+    );
+
+    // The theorem page links the licence file at the commit.
+    let licence_url = t["published_from"]["licence_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let page = a.get("/t/publication-test.proofs/main").await;
+    assert!(
+        page.body.contains(&format!("<a href=\"{licence_url}\"")),
+        "{licence_url}"
     );
 
     // The source asks for a withdrawal: the theorem leaves the site; the verification stays.
