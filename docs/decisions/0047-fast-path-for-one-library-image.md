@@ -1,6 +1,6 @@
 # 0047: The fast path for every pair of one library image
 
-Status: proposed, 13 Dec 2026. Amends ADR 0026 (its rollout gates gain a stage between the exact
+Status: proposed, 13 Dec 2026. Amends ADR 0026 (its rollout gates gain stages between the exact
 pair and `all`) and ADRs 0034 to 0039 (each setting follows the shared replay selector's scope,
 which can now be one library image).
 
@@ -38,7 +38,7 @@ verifier hand-off while the derivation names another verifier. On 13 Dec product
    environment, in the same environment with another image digest, or in a core environment keeps
    the ordinary path, and so does every project and source run. The worker matches the run's
    loaded environment ID and its bound `environment` image, as it does for `canary:`. No request
-   can select it. `canary:` still selects one pair, and `off` stays the default.
+   can select it. `canary:` still selects exact pairs (decision 7), and `off` stays the default.
 2. **One scope for every dependent setting.** `QED_REPLAY_MEMORY_CANARY`, `QED_STAGE_CODEC_CANARY`,
    `QED_COMPARATOR_DERIVE_CANARY`, `QED_WARM_PLACEMENT_CANARY`, `QED_PAIR_READERS_PRESTAGE_CANARY`,
    `QED_FAST_TERMINAL_POLL_CANARY` and `QED_EARLY_READER_SEED_CANARY` accept either scoped
@@ -67,10 +67,24 @@ verifier hand-off while the derivation names another verifier. On 13 Dec product
    speed and changes no check: the run stages the renamed export as before, which took 41.44 s for
    83 MB in ADR 0035's trial. Refusing to start on a mismatch would stop the worker at every
    verifier pin the image hand-off opens, so the worker reports it and goes on.
-6. **Rollout.** Setting `env:` in stubbi/cloud is a reviewed configuration change, after the
-   worker that understands it is pinned. An older worker refuses the value and does not start. The
-   first `env:` change runs a cohort of 20 to 50 pairs of the environment (below) before the import
-   continues on it. `all` stays refused wherever it was.
+6. **Rollout.** Setting `env:` in stubbi/cloud is a reviewed configuration change. It comes after
+   the worker that understands it is pinned and after the cohort below passes. An older worker
+   refuses the value and does not start. `all` stays refused wherever it was.
+7. **A cohort is a list of exact pairs.** `canary:<environment-id>:<library-image-sha256>:` takes
+   up to 128 pair fingerprints, comma-separated, with optional spaces after a comma. With one
+   fingerprint it is ADR 0026's exact pair. The cohort runs under such a list and not under
+   `env:`, because only the list keeps the fast path to the cohort while its results are read.
+   Under `env:` the worker would put the import's next pairs on the fast path as soon as it had
+   claimed the cohort's. Changing the configuration then does not stop that in time: the worker is
+   one replica, replaced on every change with 60 s of grace, so its running runs are abandoned and
+   their jobs queued again. With `QED_CLASSES` at `M=0` the cohort's own abandoned pairs would
+   wait with the rest. The list is fixed before the cohort starts and holds across restarts.
+8. **The cohort runs ahead of the backlog.** A batch item is queued at priority 120. On 13 Dec
+   about 9,900 pairs of the import were queued in class M, weeks of work at the pilot's 12 pairs an
+   hour. `qed-worker prioritize-batch <batch-id> --priority <n>` gives the queued jobs of one
+   verification batch another priority; lower runs first, and jobs that started keep theirs. It
+   changes when a run starts, never what a run checks or a verdict. The owner runs it in the
+   worker pod, as they issue verification credentials.
 
 ## Gates
 
@@ -91,33 +105,91 @@ environment's qualification. It does not qualify `all`, another environment or a
 
 ## The cohort
 
-Run it after the worker with this change is pinned, with the settings that were active for the
-exact pair: the `env:` selector, `5Gi`, `gzip1`, warm placement, the reader batch and fast
-polling. Leave out the derivation and the seed: they have been inactive since 9 Dec, and both
-need a requalification on the pinned verifier. Keep the other settings, the classes and the pool
-as they were for the pilot.
+The cohort is the 71 Left to Solve pairs of the 13 Dec pilot (#267). The pilot ran them one
+process per module, partly under the verifier of `cdfdd99` and partly under that of `1d98933`:
+the pin moved during the pilot (stubbi/cloud#431). So the pilot is no matched baseline. The cohort
+runs each pair twice on the same pinned worker, verifier and library: batch A one process per
+module, then batch B on the fast path. A's verdicts are compared with the pilot's; a difference
+other than a crash that #267 now records as a fault is reported.
 
-Take the next 20 to 50 pairs of the environment that the worker claims, and compare each with the
-pilot's per-pair figures. Read the sealed step timings, not the logs. Continue only if all of the
-following hold.
+### Steps
 
-- **Verdicts.** Both counted kernels give the same verdict, and it agrees with the advisory
-  kernels' where they gave one. A pair where they disagree, or that a counted kernel rejects, is
-  replayed one process per module with the same images before the import continues.
-- **Coverage.** Each counted kernel step records `module_replay_mode` `shared` and replays every
-  run module. Count the steps with a `shared_module_fallback`: each one is a second, per-module
-  replay.
-- **The 5 GiB tier.** Count `replay_memory_canary.disposition` per counted kernel. If more than one
-  in five needs the full retry, remove `QED_REPLAY_MEMORY_CANARY`: each retry costs another pod.
-- **Faults.** No larger share than in the pilot, counting the pilot's crashed builds (exits 139
-  and 128) as the faults that #267 now records them as.
-- **Time.** The median container wall time per pair is below 430 s, and the median step elapsed
-  time below 960 s.
-- **Kubernetes API.** No new refusals or throttling of the worker's requests (ADR 0038).
+1. The image hand-off pins a release with this change, worker and verifier from one main commit.
+   No other image pin merges until step 8 ends. If one does, start again at step 3.
+2. Write the cohort down in the qualification record: for each pair its batch item key, its pilot
+   run and its pair fingerprint (`qed-verify pair-fingerprint` on the candidate's spec). Leave out
+   a pair whose fingerprint is the current exact canary's, since it takes the fast path in A too,
+   and say so.
+3. Batch A. The client submits the cohort's items as one new batch. The owner runs
+   `qed-worker prioritize-batch <A> --priority 110` in the worker pod. The selector still names
+   the one exact canary pair, so A runs one process per module.
+4. Wait until every job of A has ended (`done` or `failed`). A job of A retried after step 5
+   would take the fast path.
+5. A stubbi/cloud pull request sets
+   `QED_SHARED_MODULE_REPLAY=canary:v4.33.1-fc-9097e2f9:<library digest>:<the cohort's fingerprints>`,
+   with `QED_REPLAY_MEMORY_CANARY=5Gi`, `QED_STAGE_CODEC_CANARY=gzip1`,
+   `QED_WARM_PLACEMENT_CANARY=on`, `QED_PAIR_READERS_PRESTAGE_CANARY=on` and
+   `QED_FAST_TERMINAL_POLL_CANARY=on`. The derivation and the seed stay off: both need a
+   requalification on the pinned verifier. Classes, quotas and the pool stay as they are.
+6. Batch B. Once the worker runs with step 5, the client submits the same items again, and the
+   owner prioritizes B at 110.
+7. Wait until every job of B has ended. From step 5 on, the import's pairs run one process per
+   module: the list names no other pair, whatever the worker claims and however long the reading
+   takes, and a restart changes nothing.
+8. Read the gates below from the sealed records of A and B.
+9. If every gate holds, a stubbi/cloud pull request replaces the list with
+   `env:v4.33.1-fc-9097e2f9:<library digest>`, and the import moves onto the fast path. If one
+   fails, the pull request returns the selector to the exact canary, and the findings go to an
+   issue.
 
-Then requalify the derivation on the pinned verifier with a second cohort of the same size, with
-`QED_COMPARATOR_DERIVE_CANARY` set to that exact verifier reference, and compare it with the
-first. The seed waits for a third, only if the second passes.
+### What is compared
+
+A pair counts when both counted kernel steps (v4.33.1's `leanchecker` and lean4lean) ran, with an
+exit code, in A and in B. The other pairs are listed with the reason: a build that rejected the
+solution, a fault, or a job that ended waiting for room. A run deferred for room leaves no sealed
+output, so its count comes from the queue: the sum of `jobs.room_waits` over A's jobs and over
+B's, reported beside the jobs that ended for room. A 5 GiB attempt whose 10 GiB retry finds no
+room defers the whole run (`NoRoom`, `crates/qed-worker/src/kube/mod.rs`), so B can have more of
+these than A.
+
+For each counted pair and each counted kernel, from the deciding attempt:
+
+- **Exit code**, and the pair's verdict.
+- **Replayed modules:** the module names in the step's recorded command. A has one command per
+  module, B one for all of them. The production kernels run without `-v`, so their logs print no
+  `replaying` lines.
+- **lean4lean's declaration count:** its `checked N declarations` line in the sealed step log. A
+  prints one per module and B one for the step. Where B fell back to one process per module
+  (`shared_module_fallback`), it prints one per module too.
+- **Time:** the sum of `container_wall_ms` over the attempts in the step's `kubernetes_timing`,
+  the 10 GiB retry and the fallback included.
+
+### Gates
+
+Move to `env:` only if all of these hold.
+
+- **Agreement.** For every counted pair, B's exit codes and verdict equal A's, B's command names
+  the same modules as A's, and B's lean4lean count equals the sum of A's per-module counts, as
+  `same-verdicts.sh` requires of its fixtures. One difference stops the move until it is
+  explained.
+- **Coverage.** Every counted kernel step of B records `module_replay_mode` `shared`. Count the
+  steps with a `shared_module_fallback`: each one is a second replay, one process per module.
+- **The 5 GiB tier.** Count `replay_memory_canary.disposition` over B's counted kernel steps. If
+  more than one in five is not `accepted`, remove `QED_REPLAY_MEMORY_CANARY` before `env:`: each
+  full retry costs another pod.
+- **Faults.** No pair with a verdict in A has a fault in B.
+- **Time.** For each counted kernel, the median over counted pairs of B's time divided by A's is
+  below 1. Report beside it each kernel's median time in A and in B, and the medians over counted
+  pairs of the whole pair's summed `container_wall_ms` and `total_elapsed_ms` in A and in B. The
+  pilot's figures in the context, about 430 s and 960 s a pair, came from the 13 Dec brief and do
+  not say which statistic they are. They describe the import, and gate nothing.
+- **Kubernetes API.** No refusals or throttling of the worker's requests during B that A did not
+  have (ADR 0038).
+
+Then requalify the derivation on the pinned verifier in the same way: batch C of the same pairs
+under the same list, with `QED_COMPARATOR_DERIVE_CANARY` set to the pinned verifier, compared with
+B on the same images. If `env:` is set by then, the selector goes back to the list for C, and the
+import takes the ordinary path until C ends. The seed waits for a batch D, only if C passes.
 
 ## Consequences
 
@@ -141,4 +213,7 @@ first. The seed waits for a third, only if the second passes.
   in stubbi/cloud, as `max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes with
   severity `warning`: a stale pin costs speed and changes no check, and CI stops the common case
   first.
-- Not verified: everything the cohort measures, and the new code under the production worker.
+- The cohort runs 142 pair runs ahead of the import, about 12 hours at the pilot's rate, and the
+  import waits behind them.
+- Not verified: everything the cohort measures, the new code under the production worker, and
+  `prioritize-batch` against the production database.
