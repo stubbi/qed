@@ -43,6 +43,15 @@ impl App {
             "QED_ENVIRONMENT_IMAGES requires the Kubernetes executor"
         );
         config.pair_groups.check(&config.executor, &environments)?;
+        let inactive = config.inactive_fast_path_settings();
+        for s in &inactive {
+            tracing::warn!(
+                setting = s.setting,
+                reason = s.reason,
+                "a configured fast path setting applies to no run; update or remove it (docs/operations.md)"
+            );
+        }
+        crate::metrics::fast_path_inactive(&inactive);
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
         // The site reads which toolchains QED can check from `environments`.
         for (env, _, reference_sha256) in environments.by_id.values() {
