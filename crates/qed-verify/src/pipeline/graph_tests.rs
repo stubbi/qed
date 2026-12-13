@@ -95,6 +95,20 @@ type Script = fn(&str) -> i32;
 /// Ends a step as the Kubernetes executor reports a container the kernel killed for memory.
 const OUT_OF_MEMORY: i32 = -9;
 
+/// Ends a step as the Kubernetes executor reports one that exited 0 and whose outputs it could not
+/// copy back: nothing the step wrote reaches the run's directory. Run da472352 on 13 Dec 2026, when
+/// the object store answered 503.
+const OUTPUTS_NOT_COLLECTED: i32 = -503;
+
+/// Ends a step with exit 0 without the file it names after `-o`, as a file that ends its own
+/// compiler early with `IO.Process.exit 0` does.
+const EXITS_0_WITHOUT_OUTPUT: i32 = -1000;
+
+/// The reason the Kubernetes executor gave in run da472352.
+const NOT_COLLECTED: &str = "the step's outputs could not be collected: Generic S3 error: \
+     Error performing PUT https://staging.invalid/tmp/runs/r/qed-r-0004-out.plan in 62.5s, after \
+     10 retries - Server returned non-2xx status code: 503 Service Unavailable";
+
 /// Runs no process. Each command waits its [`holds`], writes the file a build names after `-o`,
 /// writes the exports (real ones where `exports` says so), and ends as `script` says.
 struct Fake {
@@ -131,17 +145,6 @@ impl Executor for Fake {
             );
         }
         tokio::time::sleep(HOLD * holds(step)).await;
-        if let Some(i) = cmd.argv.iter().position(|a| a == "-o") {
-            std::fs::write(&cmd.argv[i + 1], b"compiled")?;
-        }
-        if let Some(p) = &cmd.stdout_to {
-            let text = match (self.exports, step) {
-                (true, "export:challenge") => identity("T"),
-                (true, _) => identity("S"),
-                (false, _) => "not an export\n".into(),
-            };
-            std::fs::write(p, text)?;
-        }
         let code = match (step, self.replay_fallback) {
             ("kernel:module-a", Some(second)) => {
                 if cmd.argv.first().is_some_and(|a| a == "/bin/sh") {
@@ -152,10 +155,36 @@ impl Executor for Fake {
             }
             _ => (self.script)(step),
         };
+        let writes = code != OUTPUTS_NOT_COLLECTED;
+        if let Some(i) = cmd.argv.iter().position(|a| a == "-o")
+            && writes
+            && code != EXITS_0_WITHOUT_OUTPUT
+        {
+            std::fs::write(&cmd.argv[i + 1], b"compiled")?;
+        }
+        if let Some(p) = &cmd.stdout_to
+            && writes
+        {
+            let text = match (self.exports, step) {
+                (true, "export:challenge") => identity("T"),
+                (true, _) => identity("S"),
+                (false, _) => "not an export\n".into(),
+            };
+            std::fs::write(p, text)?;
+        }
         Ok(match code {
             OUT_OF_MEMORY => Outcome {
                 signal: Some(9),
                 out_of_memory: Some(2 << 30),
+                ..Default::default()
+            },
+            OUTPUTS_NOT_COLLECTED => Outcome {
+                exit_code: Some(0),
+                sandbox_error: Some(NOT_COLLECTED.into()),
+                ..Default::default()
+            },
+            EXITS_0_WITHOUT_OUTPUT => Outcome {
+                exit_code: Some(0),
                 ..Default::default()
             },
             code => Outcome {
@@ -764,6 +793,92 @@ async fn a_step_that_ran_out_of_memory_says_so() {
         RunResult::Pass,
         "an advisory kernel decides nothing"
     );
+}
+
+fn loses_what_the_first_two_steps_wrote(step: &str) -> i32 {
+    match step {
+        "export:challenge" | "build:solution" => OUTPUTS_NOT_COLLECTED,
+        _ => 0,
+    }
+}
+
+/// Run da472352 on 13 Dec 2026: the object store answered 503 while the challenge's export and the
+/// solution's build ran at once. Both exited 0, and the executor could not collect what either
+/// wrote. The build was recorded as a rejection of the proof, because its module was not there,
+/// and a correct proof failed. A step whose outputs were lost gave no verdict.
+#[tokio::test]
+async fn a_build_whose_outputs_were_not_collected_is_a_fault() {
+    for places in [1, 8] {
+        let r = run(places, loses_what_the_first_two_steps_wrote, true).await;
+        let build = r.step("build:solution");
+        assert_eq!(build.verdict, StepVerdict::Fault, "{}", build.reason);
+        assert_eq!(
+            build.reason,
+            format!("the sandbox could not be set up: {NOT_COLLECTED}")
+        );
+        assert!(!build.outputs.contains_key("olean_sha256"));
+        assert_eq!(r.verdict("export:challenge"), StepVerdict::Fault);
+        assert!(
+            r.attestation
+                .steps
+                .iter()
+                .all(|s| s.verdict != StepVerdict::Rejected),
+            "{:?}",
+            r.attestation.claim
+        );
+        assert_eq!(r.attestation.claim.result, RunResult::Fault);
+    }
+}
+
+fn loses_the_challenges_module(step: &str) -> i32 {
+    if step == "build:challenge" {
+        OUTPUTS_NOT_COLLECTED
+    } else {
+        0
+    }
+}
+
+/// The challenge's build already faults when its module cannot be sealed; it gives the reason the
+/// module is missing.
+#[tokio::test]
+async fn a_challenge_build_whose_outputs_were_not_collected_says_why() {
+    let r = run(8, loses_the_challenges_module, true).await;
+    let build = r.step("build:challenge:QedStatement");
+    assert_eq!(build.verdict, StepVerdict::Fault);
+    assert_eq!(
+        build.reason,
+        format!("the sandbox could not be set up: {NOT_COLLECTED}")
+    );
+    assert_eq!(r.attestation.claim.result, RunResult::Fault);
+}
+
+fn leaves_no_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        EXITS_0_WITHOUT_OUTPUT
+    } else {
+        0
+    }
+}
+
+/// A compiler that reports success and leaves no module said nothing about the proof. The file can
+/// cause this itself (`n21_exits_0_early`); a fault is retried and never becomes a pass.
+#[tokio::test]
+async fn a_build_that_exits_0_without_its_module_is_a_fault() {
+    let r = run(8, leaves_no_module, true).await;
+    let build = r.step("build:solution");
+    assert_eq!(build.verdict, StepVerdict::Fault, "{}", build.reason);
+    assert!(
+        build
+            .reason
+            .starts_with("the compiler reported success, but its module was not found"),
+        "{}",
+        build.reason
+    );
+    assert!(build.reason.ends_with("this is no verdict on the proof"));
+    for later in &ORDER[4..11] {
+        assert_eq!(r.verdict(later), StepVerdict::Skipped, "{later}");
+    }
+    assert_eq!(r.attestation.claim.result, RunResult::Fault);
 }
 
 /// Only the selected counted capable module uses the tier. If its executor returns full-limit
