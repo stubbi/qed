@@ -77,6 +77,10 @@ struct ComparatorDeriveArgs {
     from: String,
     #[arg(long)]
     to: String,
+    /// The target's universe parameters, in order, when the theorem names its own otherwise
+    /// (ADR 0049).
+    #[arg(long = "universe")]
+    universes: Vec<String>,
     #[arg(last = true, required = true)]
     argv: Vec<String>,
 }
@@ -104,6 +108,7 @@ impl ComparatorDeriveArgs {
             },
             &self.from,
             &self.to,
+            &self.universes,
             &self.renamed,
             &Identity {
                 sha256: self.renamed_sha256.clone(),

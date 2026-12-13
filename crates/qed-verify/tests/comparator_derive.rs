@@ -12,7 +12,7 @@ fn comparator_derivation_checks_bytes_before_executing_the_recorded_command() {
     let fixture = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"S\"}}\n{\"thm\":{\"name\":1,\"all\":[1],\"type\":1,\"value\":1}}\n";
     std::fs::write(&source, fixture).unwrap();
     let direct = root.path().join("direct.ndjson");
-    qed_verify::pipeline::rename_for_comparator(&source, &direct, "S", "T").unwrap();
+    qed_verify::pipeline::rename_for_comparator(&source, &direct, "S", "T", &[]).unwrap();
     let original = Identity::of(fixture);
     let expected = Identity::of(&std::fs::read(&direct).unwrap());
     let lake = root.path().join("lake");

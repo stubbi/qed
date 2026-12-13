@@ -2066,23 +2066,32 @@ pub fn rename_for_comparator(
     out: &Path,
     from: &str,
     to: &str,
+    universes: &[String],
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(solution)?;
-    std::fs::write(out, rename_for_comparator_text(&text, from, to)?)?;
+    std::fs::write(out, rename_for_comparator_text(&text, from, to, universes)?)?;
     Ok(())
 }
 
+/// The solution export with the theorem `from` moved to the end and named `to`, and, when
+/// `universes` is not empty, its universe parameters named `universes` in order
+/// ([`crate::comparator_derivation::rename_universes`]).
 pub(crate) fn rename_for_comparator_text(
     text: &str,
     from: &str,
     to: &str,
+    universes: &[String],
 ) -> anyhow::Result<String> {
     let mut names: BTreeMap<String, u64> = BTreeMap::new();
     let mut full: Vec<String> = vec![String::new()];
     let mut keep = Vec::new();
     let mut decl_line: Option<Value> = None;
+    let mut entries = crate::comparator_derivation::Entries::default();
     for line in text.lines() {
         let v: Value = serde_json::from_str(line)?;
+        if !universes.is_empty() {
+            entries.note(&v, line)?;
+        }
         if let Some(i) = v.get("in").and_then(|x| x.as_u64()) {
             let n = if let Some(s) = v.get("str") {
                 let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
@@ -2140,6 +2149,11 @@ pub(crate) fn rename_for_comparator_text(
                 next - 1
             }
         };
+    }
+    if !universes.is_empty() {
+        crate::comparator_derivation::rename_universes(
+            &mut decl, universes, &full, &mut names, &mut next, &entries, &mut keep,
+        )?;
     }
     decl["thm"]["name"] = json!(pre);
     decl["thm"]["all"] = json!([pre]);
@@ -2356,6 +2370,7 @@ fn comparator_command(
     let dir = w.join("comparator");
     mkdir(&dir)?;
     use crate::comparator_derivation::{self, Identity};
+    let universes: &[String] = p.renamed_universes.as_deref().unwrap_or_default();
     let tmp = dir.join("tmp");
     let local = ctx.comparator_derive_canary && !cmp.counts && spec.style == PairStyle::Statement;
     let mut derivation = None;
@@ -2369,7 +2384,13 @@ fn comparator_command(
             sha256: sealed.sha256.clone(),
             bytes: sealed.bytes,
         };
-        match comparator_derivation::trial(sol_export, &original, &p.theorem, &spec.target) {
+        match comparator_derivation::trial(
+            sol_export,
+            &original,
+            &p.theorem,
+            &spec.target,
+            universes,
+        ) {
             Ok(Some(expected)) => derivation = Some((original, expected)),
             Ok(None) => {}
             Err(e) => return Ok(CompareStep::Fault(format!("comparator preparation: {e}"))),
@@ -2379,7 +2400,8 @@ fn comparator_command(
         (PairStyle::Statement, Some(_)) => Ok(tmp.join("solution-as-target.ndjson")),
         (PairStyle::Statement, None) => {
             let renamed = w.join("exports/solution-as-target.ndjson");
-            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target).map(|_| renamed)
+            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target, universes)
+                .map(|_| renamed)
         }
         (PairStyle::SameName, _) => Ok(sol_export.to_path_buf()),
     };
@@ -2435,8 +2457,11 @@ fn comparator_command(
                 p.theorem.clone(),
                 "--to".into(),
                 spec.target.clone(),
-                "--".into(),
             ];
+            for u in universes {
+                wrapper.extend(["--universe".into(), u.clone()]);
+            }
+            wrapper.push("--".into());
             wrapper.extend(argv);
             wrapper
         }
