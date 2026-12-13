@@ -20,7 +20,7 @@ differ in size, the i-th constant does not carry the i-th name, or a name occurs
 A module's parts must also be read alike. Lean v4.33.1's import reads `.olean.server` and
 `.olean.private` only when the first part says the module is of the module system, and then needs
 both; the kernels replay the last part they find. So a module must have its `.olean` alone, and say
-it is not of the module system, or all three, and say it is (`n12_split_module_parts`, ADR 0043).
+it is not of the module system, or all three, and say it is (`n12_split_module_parts`, ADR 0048).
 
 It reads the files with Lean's own reader and imports nothing, so no code of the run runs here.
 Exit 0: every module is one to one. Exit 1: a module is not; the reason is on standard output.

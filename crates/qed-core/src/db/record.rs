@@ -452,7 +452,7 @@ pub async fn record_with_intent(
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
     // A run that took its library's compiled modules from an image whose replay it names counts
-    // its kernels only when QED holds that replay (ADR 0043).
+    // its kernels only when QED holds that replay (ADR 0048).
     let replay_held = match &a.library_replay {
         Some(r) if listing::takes_library_modules(a) && listing::names_library_replay(a) => {
             super::library_replay::set_holds(&mut **tx, r).await?
@@ -1270,7 +1270,7 @@ mod tests {
     }
 
     /// A library run that names a replay of its own image by its own kernel binaries counts its
-    /// kernels (ADR 0043). Any difference in what the replay was of, or by, takes that back.
+    /// kernels (ADR 0048). Any difference in what the replay was of, or by, takes that back.
     #[test]
     fn a_library_run_that_names_its_replay_counts_its_kernels() {
         let set = crate::library_replay::tests::set();

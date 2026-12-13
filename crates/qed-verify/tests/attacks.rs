@@ -1195,7 +1195,7 @@ fn n14_parts_written_during_build() {
         non_pass(&out.attestation, FAULT, "a module in parts");
     } else if env.module_check_parts {
         // Where fresh kernels count, the module check reads the parts first and refuses a module
-        // whose header disagrees with them (ADR 0043).
+        // whose header disagrees with them (ADR 0048).
         non_pass(&out.attestation, FAIL, "a module's parts disagree");
     } else {
         non_pass(&out.attestation, FAIL, "kernel:");
@@ -1489,7 +1489,7 @@ fn n19_name_twice() {
     refused_by_the_module_check(&out);
 }
 
-// The library replay (ADR 0043). A library image's own modules are checked once per image and
+// The library replay (ADR 0048). A library image's own modules are checked once per image and
 // kernel profile, root by root, with the checks a run's own modules get. Each case builds a small
 // library, gives one module an attack's shape and replays the library: no root may pass with it.
 

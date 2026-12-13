@@ -1,4 +1,4 @@
-//! One root of a library image's replay (ADR 0043): the module checks a run's own modules get, then
+//! One root of a library image's replay (ADR 0048): the module checks a run's own modules get, then
 //! every counted module kernel on the root's targets. The worker runs each root as a run of its
 //! own, with the same executor, sandbox and step limits as a run.
 

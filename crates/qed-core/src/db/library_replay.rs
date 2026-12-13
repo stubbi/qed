@@ -1,5 +1,5 @@
 //! The rows of a library image's replay, one per root, and the sets of passing roots that cover
-//! an image (`migrations/0415_library_replays.sql`, ADR 0043).
+//! an image (`migrations/0415_library_replays.sql`, ADR 0048).
 //!
 //! The worker claims a root with a lease, renews it while the root's steps run, and ends the row
 //! in `pass`, `fail` or `fault` with the root's record. A claim is fenced by the row's `run_id`:

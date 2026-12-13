@@ -294,7 +294,7 @@ pub struct Attestation {
         deserialize_with = "deserialize_research_dependency"
     )]
     pub research_dependency: Option<ResearchDependencyEvidence>,
-    /// The passing replay of the library image's own modules that the run rests on (ADR 0043).
+    /// The passing replay of the library image's own modules that the run rests on (ADR 0048).
     /// Left out when the run names none, so that earlier attestations keep their digests.
     #[serde(
         default,

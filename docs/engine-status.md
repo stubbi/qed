@@ -122,7 +122,7 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 1. **Mathlib, Physlib, CSLib and Reservoir end to end.** Not run here: Mathlib's build is 6.5 GB
    (8,322 modules at `0df444a3`) and this workspace has about 2 GB free. The plan for the qed-lean
    node is below.
-2. **Gating on the replay.** Done for library images by ADR 0043: a run names the sealed replay
+2. **Gating on the replay.** Done for library images by ADR 0048: a run names the sealed replay
    set of its image, and the listing gate counts its kernels only then. Not yet run in production.
 3. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
    and every query rewritten as a macro. Queries are checked by the database tests instead.

@@ -1,4 +1,4 @@
-//! The replay of a library image's own modules (ADR 0043), and the replay set a run in a library
+//! The replay of a library image's own modules (ADR 0048), and the replay set a run in a library
 //! environment names.
 //!
 //! At start-up the worker lists every module of each library image it mounts and binds it to the

@@ -1,4 +1,4 @@
-# 0043: Replay a library image's own modules, root by root, and list on it
+# 0048: Replay a library image's own modules, root by root, and list on it
 
 Status: proposed, 13 Dec 2026. Amends ADR 0021, decision 3 (a run that took a library as given
 lists only on a recorded environment replay), and ADR 0005, decision 4 (the single-part rule, for

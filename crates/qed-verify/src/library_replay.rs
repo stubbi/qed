@@ -1,4 +1,4 @@
-//! The plan of a library image's replay (ADR 0043): the image's modules, split into roots that each
+//! The plan of a library image's replay (ADR 0048): the image's modules, split into roots that each
 //! fit one step, and what binds the replay to the programs that check it.
 //!
 //! QED's counted module kernels take each name they are given as a prefix (ADR 0022): `M` covers
@@ -380,7 +380,7 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 
 /// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
 /// and each counted module kernel and the module check with the SHA-256 of its binary. A replay
-/// by other binaries is another replay (ADR 0043).
+/// by other binaries is another replay (ADR 0048).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayKernels {

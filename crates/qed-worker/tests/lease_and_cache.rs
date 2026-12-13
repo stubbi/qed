@@ -696,7 +696,7 @@ async fn a_run_that_rechecks_a_verdict_builds_every_module_from_source() {
     );
 }
 
-/// A run in a library environment names the sealed replay set of its image (ADR 0043): before the
+/// A run in a library environment names the sealed replay set of its image (ADR 0048): before the
 /// set is sealed its kernels count for nothing, after it they judge its declaration.
 #[tokio::test]
 async fn a_library_run_names_the_sealed_replay_of_its_image() {

@@ -153,7 +153,7 @@ pub struct Environment {
     #[serde(default)]
     pub module_check: Option<PathBuf>,
     /// The module check also refuses a module whose parts disagree with its first part's header
-    /// and writes what each module holds with `--report` (ADR 0043). A library replay needs it.
+    /// and writes what each module holds with `--report` (ADR 0048). A library replay needs it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub module_check_parts: bool,
     /// The reference table of the toolchain's own constants (`qed-verify reference`).

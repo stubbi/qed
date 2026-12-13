@@ -1,5 +1,5 @@
 -- The replay of a library image's own modules, one row per root, and the sets of passing roots
--- that cover an image (docs/decisions/0043-library-environment-replay.md). Additive: two new
+-- that cover an image (docs/decisions/0048-library-environment-replay.md). Additive: two new
 -- tables.
 --
 -- A root is keyed by the image, the kernels that replay it (`kernels_sha256`: the counted module

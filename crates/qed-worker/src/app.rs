@@ -28,7 +28,7 @@ pub struct App {
     pub rekor: Option<Arc<dyn TransparencyLog>>,
     /// Qualified immutable public package storage and exact source policy.
     pub registry_packages: Option<crate::registry_packages::RegistryRuntime>,
-    /// What the replay of each library image the worker mounts is keyed by (ADR 0043).
+    /// What the replay of each library image the worker mounts is keyed by (ADR 0048).
     pub library_identities:
         std::collections::BTreeMap<String, Arc<crate::library_replay::Identity>>,
     /// The library replay `QED_LIBRARY_REPLAY` asks for, when there is one the worker can run.

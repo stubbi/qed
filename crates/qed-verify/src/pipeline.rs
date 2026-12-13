@@ -225,7 +225,7 @@ pub struct Context<'a> {
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
     /// The passing replay of the library image's own modules, which the trusted worker found for
-    /// this environment and the attestation names (ADR 0043). `None` names none.
+    /// this environment and the attestation names (ADR 0048). `None` names none.
     pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
 }
 

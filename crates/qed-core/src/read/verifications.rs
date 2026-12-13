@@ -72,7 +72,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
 
 /// Whether the run took a library's compiled modules as given (ADR 0021,
 /// [`crate::listing::took_library_as_given`]), from its sealed attestation: it names no replay of
-/// its library image, or one QED does not hold (ADR 0043). Its declarations are then `unchecked`
+/// its library image, or one QED does not hold (ADR 0048). Its declarations are then `unchecked`
 /// for that reason, which the page and the API say. False for a verification QED has no
 /// attestation of.
 pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {

@@ -97,7 +97,7 @@ pub fn takes_library_modules(a: &Attestation) -> bool {
 }
 
 /// Whether the run names a replay of its own library image by its own counted module kernels
-/// (ADR 0043): the replay set is well formed, its image is the run's library image, its kernel
+/// (ADR 0048): the replay set is well formed, its image is the run's library image, its kernel
 /// profile is the run's, and every counted module kernel that accepted the run is a kernel of the
 /// set with the same binary. The worker names a set only once the database holds its passing
 /// records; `db::library_replay::set_holds` checks that again when the run is recorded.

@@ -1,4 +1,4 @@
-//! The replay of a library image's own modules (ADR 0043): what a run in a library environment
+//! The replay of a library image's own modules (ADR 0048): what a run in a library environment
 //! names so that its declarations are judged with its counted kernels.
 //!
 //! A library image is replayed root by root. Each root's record (`qed.library-replay/v1`, written

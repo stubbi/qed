@@ -30,7 +30,7 @@ pub struct Config {
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
     pub shared_module_replay: SharedModuleReplay,
-    /// The library image whose own modules the worker replays, root by root (ADR 0043). Off by
+    /// The library image whose own modules the worker replays, root by root (ADR 0048). Off by
     /// default; stubbi/cloud turns it on for one admitted image.
     pub library_replay: LibraryReplaySetting,
     /// Operator-only experiment at 5Gi on the same exact shared replay canary.
@@ -177,7 +177,7 @@ impl SharedModuleReplay {
 
 /// `QED_LIBRARY_REPLAY`: `off`, or
 /// `<environment-id>:<library-image-sha256>:<per-module|shared>:<modules-per-root>` for one
-/// admitted library image (ADR 0043). Naming the image's digest keeps a newly admitted image from
+/// admitted library image (ADR 0048). Naming the image's digest keeps a newly admitted image from
 /// being replayed before stubbi/cloud asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LibraryReplaySetting {

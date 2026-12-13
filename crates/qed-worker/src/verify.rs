@@ -388,7 +388,7 @@ async fn run_created(
         .as_ref()
         .map(|trial| &trial.environment)
         .unwrap_or(env);
-    // The replay of the library image the run takes its compiled modules from (ADR 0043). A
+    // The replay of the library image the run takes its compiled modules from (ADR 0048). A
     // private trial runs in another environment and names none.
     let library_replay = match private_policy {
         false => crate::library_replay::named_set(app, env).await,
