@@ -1,6 +1,6 @@
 //! Internal comparator preparation shared by the worker and the pinned verifier.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -107,6 +107,135 @@ pub fn derive_file(
     Ok(())
 }
 
+/// The names of an export as the comparator's copy reads them. Two entries with the same parts
+/// are one name, as in Lean; the spelling, parts joined by `.` and not quoted, is only for
+/// finding the theorem by the name QED gives it and for messages.
+pub(crate) struct Names {
+    /// Each entry's spelling.
+    spelled: Vec<String>,
+    /// Each entry's name: the first entry with the same parts.
+    same: Vec<u64>,
+    /// Each entry's prefix and last part (`s` and a string, or `n` and a number), by name.
+    parts: Vec<(u64, String)>,
+    /// The first entry of each prefix and last part.
+    by_parts: HashMap<(u64, String), u64>,
+}
+
+impl Default for Names {
+    fn default() -> Names {
+        Names {
+            spelled: vec![String::new()],
+            same: vec![0],
+            parts: vec![(0, String::new())],
+            by_parts: HashMap::new(),
+        }
+    }
+}
+
+impl Names {
+    /// Note `v` if it is a name entry.
+    pub(crate) fn note(&mut self, v: &Value) -> anyhow::Result<()> {
+        let Some(i) = v.get("in").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        anyhow::ensure!(i as usize == self.same.len(), "name indices out of order");
+        let (pre, part, spelled) = if let Some(s) = v.get("str") {
+            let pre = index(&s["pre"])?;
+            let text = s["str"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("a name part is not a string"))?;
+            let before = self
+                .spelled(pre)
+                .ok_or_else(|| anyhow::anyhow!("name {pre} is not defined before {i}"))?;
+            let spelled = if before.is_empty() {
+                text.to_string()
+            } else {
+                format!("{before}.{text}")
+            };
+            (pre, format!("s{text}"), spelled)
+        } else {
+            let pre = index(&v["num"]["pre"])?;
+            let k = index(&v["num"]["i"])?;
+            let before = self
+                .spelled(pre)
+                .ok_or_else(|| anyhow::anyhow!("name {pre} is not defined before {i}"))?;
+            (pre, format!("n{k}"), format!("{before}.{k}"))
+        };
+        let key = (self.name_of(pre)?, part);
+        let name = *self.by_parts.entry(key.clone()).or_insert(i);
+        self.spelled.push(spelled);
+        self.same.push(name);
+        self.parts.push(key);
+        Ok(())
+    }
+
+    /// The name of entry `i`: the first entry with its parts.
+    pub(crate) fn name_of(&self, i: u64) -> anyhow::Result<u64> {
+        self.same
+            .get(i as usize)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("name {i} is not in the export"))
+    }
+
+    pub(crate) fn spelled(&self, i: u64) -> Option<&str> {
+        self.spelled.get(i as usize).map(String::as_str)
+    }
+
+    /// The string of name `n` when it has one part.
+    fn one_part(&self, n: u64) -> Option<&str> {
+        match self.parts.get(n as usize) {
+            Some((0, part)) => part.strip_prefix('s'),
+            _ => None,
+        }
+    }
+
+    /// The name `pre` (a name's entry, 0 for none) followed by the string part `part`: the entry
+    /// the export has for it, or a new entry appended to `out`.
+    pub(crate) fn child(
+        &mut self,
+        pre: u64,
+        part: &str,
+        out: &mut Vec<String>,
+    ) -> anyhow::Result<u64> {
+        let key = (self.name_of(pre)?, format!("s{part}"));
+        if let Some(&i) = self.by_parts.get(&key) {
+            return Ok(i);
+        }
+        let i = self.same.len() as u64;
+        out.push(json!({"in": i, "str": {"pre": pre, "str": part}}).to_string());
+        let before = self.spelled(pre).unwrap_or("");
+        self.spelled.push(if before.is_empty() {
+            part.to_string()
+        } else {
+            format!("{before}.{part}")
+        });
+        self.same.push(i);
+        self.parts.push(key.clone());
+        self.by_parts.insert(key, i);
+        Ok(i)
+    }
+}
+
+/// The name entries a declaration line declares: every constant of an inductive block, or the one
+/// constant of any other declaration.
+pub(crate) fn declared_names(v: &Value) -> anyhow::Result<Vec<u64>> {
+    if let Some(d) = v.get("inductive") {
+        let mut out = Vec::new();
+        for key in ["types", "ctors", "recs"] {
+            for c in d[key].as_array().into_iter().flatten() {
+                out.push(index(&c["name"])?);
+            }
+        }
+        return Ok(out);
+    }
+    for kind in ["axiom", "def", "thm", "opaque", "quot"] {
+        if let Some(d) = v.get(kind) {
+            return Ok(vec![index(&d["name"])?]);
+        }
+    }
+    Ok(vec![])
+}
+
 /// The level and expression lines of an export, by index, as the renaming reads them.
 #[derive(Default)]
 pub(crate) struct Entries<'a> {
@@ -200,69 +329,63 @@ fn parts(v: &Value) -> anyhow::Result<(Vec<u64>, Vec<u64>)> {
 /// Rename the universe parameters of the theorem `decl` (its `thm` line) to `to`, in order, in its
 /// type and its proof, for `lake comparator`, which compares them by name (ADR 0049). Existing
 /// lines stay as they are: other declarations share them. The names, levels and expressions that
-/// change are appended to `out` as new lines after the last of each (`next_name`, and the counts
-/// in `entries`), and `decl` points at them. Nothing changes when the theorem already has these
-/// names.
+/// change are appended to `out` as new lines after the last of each (in `names` and `entries`),
+/// and `decl` points at them. Parameters are matched by name, never by spelling, and each target
+/// name is a one-part name. Nothing changes when the theorem already has these names.
 pub(crate) fn rename_universes(
     decl: &mut Value,
     to: &[String],
-    full: &[String],
-    names: &mut BTreeMap<String, u64>,
-    next_name: &mut u64,
+    names: &mut Names,
     entries: &Entries<'_>,
     out: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let thm = decl
         .get_mut("thm")
         .ok_or_else(|| anyhow::anyhow!("the declaration is not a theorem"))?;
-    let own = thm["levelParams"]
+    let own: Vec<u64> = thm["levelParams"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("levelParams is not an array"))?
         .iter()
-        .map(|n| {
-            index(n).and_then(|i| {
-                full.get(i as usize)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("a universe parameter is not a name"))
-            })
-        })
-        .collect::<anyhow::Result<Vec<String>>>()?;
+        .map(|n| index(n).and_then(|i| names.name_of(i)))
+        .collect::<anyhow::Result<_>>()?;
+    let spelled: Vec<&str> = own
+        .iter()
+        .map(|&n| names.spelled(n).unwrap_or(""))
+        .collect();
     anyhow::ensure!(
         own.len() == to.len(),
-        "the theorem has universe parameters {own:?}, the target {to:?}"
+        "the theorem has universe parameters {spelled:?}, the target {to:?}"
     );
-    if own == to {
+    // A theorem that already has the target's names: one-part names spelled as the target spells
+    // them.
+    if own
+        .iter()
+        .zip(to)
+        .all(|(&n, u)| names.one_part(n) == Some(u.as_str()))
+    {
         return Ok(());
     }
-    let distinct = |v: &[String]| v.iter().collect::<BTreeSet<_>>().len() == v.len();
     anyhow::ensure!(
-        distinct(&own) && distinct(to),
+        own.iter().collect::<BTreeSet<_>>().len() == own.len()
+            && to.iter().collect::<BTreeSet<_>>().len() == to.len(),
         "a universe parameter is named twice"
     );
-    // This reader spells names without quoting their parts. One plain part is spelled the same here
-    // and in QED's parser, and no other name is spelled like it (ADR 0049).
-    if let Some(u) = own.iter().chain(to).find(|u| !plain_name(u)) {
+    // Only one plain part on either side (ADR 0049). QED's parser spells such a name like no
+    // other; this reader is not asked to, because it tells names apart by their parts.
+    for (&n, s) in own.iter().zip(&spelled) {
+        anyhow::ensure!(
+            names.one_part(n).is_some_and(plain_name),
+            "the universe parameter {s:?} is not one plain name"
+        );
+    }
+    if let Some(u) = to.iter().find(|u| !plain_name(u)) {
         anyhow::bail!("the universe parameter {u:?} is not one plain name");
     }
     let mut params = Vec::new();
     for u in to {
-        let i = match names.get(u) {
-            Some(&i) => i,
-            None => {
-                let i = *next_name;
-                *next_name += 1;
-                out.push(json!({"in": i, "str": {"pre": 0, "str": u}}).to_string());
-                names.insert(u.clone(), i);
-                i
-            }
-        };
-        params.push(i);
+        params.push(names.child(0, u, out)?);
     }
-    let rename: HashMap<&str, u64> = own
-        .iter()
-        .map(String::as_str)
-        .zip(params.iter().copied())
-        .collect();
+    let rename: HashMap<u64, u64> = own.iter().copied().zip(params.iter().copied()).collect();
     // What the type and the proof reach.
     let roots = [index(&thm["type"])?, index(&thm["value"])?];
     let mut exprs: BTreeSet<u64> = BTreeSet::new();
@@ -298,15 +421,14 @@ pub(crate) fn rename_universes(
         let mut v = entries.level(l)?;
         let mut changed = false;
         if let Some(n) = v.get("param") {
-            let name = full
-                .get(index(n)? as usize)
-                .ok_or_else(|| anyhow::anyhow!("a universe parameter is not a name"))?;
-            let Some(&n) = rename.get(name.as_str()) else {
+            let n = index(n)?;
+            let Some(&to) = rename.get(&names.name_of(n)?) else {
                 anyhow::bail!(
-                    "the theorem mentions the universe parameter {name}, which it does not declare"
+                    "the theorem mentions the universe parameter {}, which it does not declare",
+                    names.spelled(n).unwrap_or("")
                 );
             };
-            v["param"] = json!(n);
+            v["param"] = json!(to);
             changed = true;
         }
         for key in ["succ", "max", "imax"] {
@@ -499,5 +621,80 @@ mod tests {
         let e =
             crate::pipeline::rename_for_comparator_text(&undeclared, "S", "T", &uv).unwrap_err();
         assert!(e.to_string().contains("does not declare"), "{e}");
+    }
+
+    /// Lean names auxiliary declarations under the target (`T.match_1` for a `match` in its
+    /// statement), so an honest solution's export holds the name `T`. The copy names the theorem
+    /// with that entry. Only a declaration already named `T` stops the copy.
+    #[test]
+    fn the_copy_takes_the_targets_name_unless_something_declares_it() {
+        let export = |also: &str| {
+            format!(
+                r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"x","version":"4.33.1"}}}}}}
+{{"in":1,"str":{{"pre":0,"str":"T"}}}}
+{{"in":2,"str":{{"pre":1,"str":"match_1"}}}}
+{{"in":3,"str":{{"pre":0,"str":"S"}}}}
+{{"ie":0,"sort":0}}
+{{"axiom":{{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}}}
+{also}{{"ie":1,"const":{{"name":2,"us":[]}}}}
+{{"thm":{{"name":3,"levelParams":[],"type":1,"value":1,"all":[3]}}}}
+"#
+            )
+        };
+        let copy = crate::pipeline::rename_for_comparator_text(&export(""), "S", "T", &[]).unwrap();
+        assert!(!copy.contains(r#""in":4"#), "{copy}");
+        let copy = parsed(&copy);
+        let t = copy.index_of("T").unwrap();
+        assert_eq!(copy.consts[t].kind, crate::export::Kind::Thm);
+        assert!(copy.index_of("T.match_1").is_some());
+        for declares in [
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[1]}}"#,
+            r#"{"inductive":{"types":[{"name":2,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false,"ctors":[1]}],"ctors":[{"name":1,"levelParams":[],"type":0,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[]}}"#,
+        ] {
+            let e = crate::pipeline::rename_for_comparator_text(
+                &export(&format!("{declares}\n")),
+                "S",
+                "T",
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                e.to_string().contains("already declares T"),
+                "{declares}: {e}"
+            );
+        }
+    }
+
+    /// The copy tells names apart by their parts, as Lean does. `«».u_1` (an empty part, then
+    /// `u_1`) is not the declared `u_1`, and the entry `«».u` is not the target's `u`.
+    #[test]
+    fn the_copy_reads_names_by_their_parts() {
+        let export = |value: u32| {
+            format!(
+                r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"x","version":"4.33.1"}}}}}}
+{{"in":1,"str":{{"pre":0,"str":"x"}}}}
+{{"in":2,"str":{{"pre":0,"str":"u_1"}}}}
+{{"in":3,"str":{{"pre":0,"str":"S"}}}}
+{{"in":4,"str":{{"pre":0,"str":""}}}}
+{{"in":5,"str":{{"pre":4,"str":"u_1"}}}}
+{{"in":6,"str":{{"pre":4,"str":"u"}}}}
+{{"il":1,"param":2}}
+{{"il":2,"param":5}}
+{{"ie":0,"sort":1}}
+{{"ie":1,"forallE":{{"name":1,"type":0,"body":0,"binderInfo":"default"}}}}
+{{"ie":2,"sort":2}}
+{{"ie":3,"lam":{{"name":1,"type":2,"body":0,"binderInfo":"default"}}}}
+{{"thm":{{"name":3,"levelParams":[2],"type":1,"value":{value},"all":[3]}}}}
+"#
+            )
+        };
+        let u = ["u".to_string()];
+        let e = crate::pipeline::rename_for_comparator_text(&export(3), "S", "T", &u).unwrap_err();
+        assert!(e.to_string().contains("does not declare"), "{e}");
+        let copy =
+            parsed(&crate::pipeline::rename_for_comparator_text(&export(0), "S", "T", &u).unwrap());
+        let t = copy.index_of("T").unwrap();
+        assert_eq!(copy.consts[t].level_params, u);
     }
 }

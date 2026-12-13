@@ -1501,16 +1501,29 @@ fn compare_step(root: &Path, counts: bool, verdict: &PairVerdict, solution: &str
     comparator_command(&ctx, &pair(), false, Some(verdict), &ch, &sol, &[]).unwrap()
 }
 
+/// The solution's export with the name `T`, and `T.helper` declared under it, as Lean adds
+/// `T.match_1` for a `match` in the target; with `declared`, `T` itself is declared too.
+fn under_the_target(declared: bool) -> String {
+    let mut text = identity("S")
+        + "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"T\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"helper\"}}\n{\"axiom\":{\"name\":5,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
+    if declared {
+        text += "{\"axiom\":{\"name\":4,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
+    }
+    text
+}
+
 /// A submission cannot switch off a comparator that counts. A copy for it that cannot be made
-/// (here because the solution declares `T.helper`, so its export has the name `T`, or because the
-/// copy cannot take the target's universe parameters) is a fault where it counts, and is not
-/// applicable only where it is advisory.
+/// (here because the solution's export already declares `T`, or because the copy cannot take the
+/// target's universe parameters) is a fault where it counts, and is not applicable only where it
+/// is advisory.
 #[test]
 fn a_counted_comparator_whose_copy_cannot_be_made_faults() {
-    let helper = identity("S")
-        + "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"T\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"helper\"}}\n";
     for (solution, v, why) in [
-        (helper, verdict(&[], &[]), "already has T"),
+        (
+            under_the_target(true),
+            verdict(&[], &[]),
+            "already declares T",
+        ),
         (
             identity("S"),
             verdict(&["u_1"], &["u"]),
@@ -1529,6 +1542,25 @@ fn a_counted_comparator_whose_copy_cannot_be_made_faults() {
                     panic!("{why}, counts {counts}: {m}")
                 }
             }
+        }
+    }
+}
+
+/// A name under the target, such as `T.match_1` for a `match` in the target's statement, does not
+/// stop the copy: the comparator runs, whether it counts or not.
+#[test]
+fn a_name_under_the_target_does_not_stop_the_comparator() {
+    for counts in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let step = compare_step(
+            root.path(),
+            counts,
+            &verdict(&[], &[]),
+            &under_the_target(false),
+        );
+        match step {
+            CompareStep::Run(..) => {}
+            CompareStep::Unrun(m) | CompareStep::Fault(m) => panic!("counts {counts}: {m}"),
         }
     }
 }

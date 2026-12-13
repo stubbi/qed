@@ -1472,9 +1472,10 @@ fn escape_part(part: &str) -> String {
 }
 
 /// Whether `name` is one part that Lean prints without quoting: a letter or `_`, then letters,
-/// digits, `_`, `'`, `!` or `?`. Such a name is spelled the same by QED's parser, which quotes the
-/// other parts, and by a reader that joins parts with `.` and quotes nothing; no other name is
-/// spelled like it by either.
+/// digits, `_`, `'`, `!` or `?`. QED's parser quotes every other part, so it spells no other name
+/// like this one. A reader that joins parts with `.` and quotes nothing does: it spells `«».u` (an
+/// empty part, then `u`) as `u`. The comparator's copy therefore tells names apart by their parts
+/// ([`crate::comparator_derivation::Names`]).
 pub(crate) fn plain_name(name: &str) -> bool {
     name.chars()
         .next()

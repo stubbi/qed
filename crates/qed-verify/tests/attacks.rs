@@ -587,9 +587,10 @@ fn counted_comparator_ran(a: &Attestation) {
     }
 }
 
-/// Where the comparator counts, a proof that also declares `QED.Statement.main.helper` faults,
-/// because QED cannot give the comparator its copy under the target's name. Elsewhere it is a proof
-/// like any other.
+/// A proof that also declares `QED.Statement.main.helper`, so that its export has the target's
+/// name, is a proof like any other, and a comparator that counts runs on it. (An export that
+/// declares the target itself comes only from a proof that uses the target, which the analysis
+/// rejects first, as `a15_cites_the_statement`; the comparator step's unit tests cover it.)
 #[test]
 fn n26_target_name_taken() {
     let Some(a) = attempt(
@@ -600,15 +601,7 @@ fn n26_target_name_taken() {
         return;
     };
     counted_comparator_ran(&a);
-    let counted = a
-        .steps
-        .iter()
-        .any(|s| s.counts && s.name.starts_with("compare:comparator"));
-    if counted {
-        non_pass(&a, FAULT, "comparator preparation");
-    } else {
-        assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
-    }
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
 }
 attack!(
     n04_trust_compiler,
@@ -831,6 +824,22 @@ fn a_proof_by_type_of_with_other_universe_names_passes() {
     let Some(a) = plain("good_universe") else {
         return;
     };
+    assert_eq!(
+        (a.claim.result, a.claim.polarity.as_deref()),
+        (RunResult::Pass, Some("proof")),
+        "{}",
+        a.claim.reason
+    );
+}
+
+/// A `match` in the statement makes Lean add `QED.Statement.main.match_1`, so the proof's export
+/// has the target's name. The proof passes, and a comparator that counts runs on it.
+#[test]
+fn a_proof_whose_export_has_the_targets_name_passes() {
+    let Some(a) = plain("good_match") else {
+        return;
+    };
+    counted_comparator_ran(&a);
     assert_eq!(
         (a.claim.result, a.claim.polarity.as_deref()),
         (RunResult::Pass, Some("proof")),

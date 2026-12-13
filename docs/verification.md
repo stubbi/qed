@@ -991,8 +991,11 @@ in the challenge.
 candidate declaration is moved to the end of the solution export and renamed to the target first.
 When its universe parameters have other names than the target's, they are renamed too, in its type
 and its proof, through new level and expression lines; lines other declarations share stay as
-they are (ADR 0049). Where the comparator counts, a copy that cannot be made faults the step; only
-an advisory comparator is then "not applicable".
+they are (ADR 0049). The copy reads names by their parts. It names the proof with the target's
+name entry when the export has one, as it does when Lean added `main.match_1` for a `match` in the
+statement, and refuses only an export that declares a constant of that name. Where the
+comparator counts, a copy that cannot be made faults the step; only an advisory comparator is then
+"not applicable".
 The comparator starts from a fixed list of the kernel's primitives (`primitiveTargets` and
 `builtinTargets` in its `Lake/CLI/Check.lean`) and the permitted axioms, and stops when one is
 missing from an export. All 33 are added to both exports with `--also`; a toolchain test reads the
@@ -1561,7 +1564,8 @@ they are not a production throughput result.
   other way round), `n23_universe_diagonal` (the statement at `main.{u, u}`),
   `n24_universe_alike_names` and `n25_universe_undeclared_lookalike` (universe names that QED's two
   readers of an export spell differently, or that look declared), `n26_target_name_taken` (a
-  declaration under the target's name, which must not switch off a counted comparator),
+  declaration under the target's name, which must not switch off a counted comparator), the passing
+  pair `good_match` (an honest export that has the target's name),
   `n20_exits_as_if_killed` (a wrong proof that ends its own build with
   exit status 139; it must fault, never pass), `n21_exits_0_early` (a wrong proof that ends its own
   build with exit status 0 before Lean writes its module; it must fault, never pass); the project

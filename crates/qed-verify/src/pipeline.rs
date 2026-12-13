@@ -5,7 +5,7 @@
 //! file and in [`crate::analysis`]: the exit codes of the untrusted steps and QED's own reading of
 //! the exports. Nothing a sandboxed process prints is believed; its output is only its log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2082,81 +2082,48 @@ pub(crate) fn rename_for_comparator_text(
     to: &str,
     universes: &[String],
 ) -> anyhow::Result<String> {
-    let mut names: BTreeMap<String, u64> = BTreeMap::new();
-    let mut full: Vec<String> = vec![String::new()];
+    use crate::comparator_derivation::{Entries, Names, declared_names, rename_universes};
+    let mut names = Names::default();
+    let mut declared: BTreeSet<u64> = BTreeSet::new();
     let mut keep = Vec::new();
     let mut decl_line: Option<Value> = None;
-    let mut entries = crate::comparator_derivation::Entries::default();
+    let mut entries = Entries::default();
     for line in text.lines() {
         let v: Value = serde_json::from_str(line)?;
+        names.note(&v)?;
         if !universes.is_empty() {
             entries.note(&v, line)?;
         }
-        if let Some(i) = v.get("in").and_then(|x| x.as_u64()) {
-            let n = if let Some(s) = v.get("str") {
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                let part = s["str"].as_str().unwrap_or_default();
-                if pre.is_empty() {
-                    part.to_string()
-                } else {
-                    format!("{pre}.{part}")
-                }
-            } else {
-                let s = &v["num"];
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                format!("{pre}.{}", s["i"])
-            };
-            anyhow::ensure!(i as usize == full.len(), "name indices out of order");
-            full.push(n.clone());
-            names.insert(n, i);
+        for n in declared_names(&v)? {
+            declared.insert(names.name_of(n)?);
         }
         let is_from = v
             .get("thm")
-            .map(|t| {
-                t["name"]
-                    .as_u64()
-                    .map(|i| full.get(i as usize).map(|s| s == from))
-                    == Some(Some(true))
-            })
-            .unwrap_or(false);
+            .and_then(|t| t["name"].as_u64())
+            .is_some_and(|i| names.spelled(i) == Some(from));
         if is_from {
             decl_line = Some(v);
         } else {
             keep.push(line.to_string());
         }
     }
-    anyhow::ensure!(
-        !names.contains_key(to),
-        "the solution export already has {to}"
-    );
     let mut decl = decl_line
         .ok_or_else(|| anyhow::anyhow!("{from} is not a theorem of the solution export"))?;
-    let mut next = full.len() as u64;
-    let mut pre = 0u64;
-    let mut acc = String::new();
+    // Lean names auxiliary declarations under the target (`main.match_1`), so the export can hold
+    // the name `to` itself. The theorem takes that name; only a declaration of it is in the way.
+    let mut name = 0u64;
     for part in to.split('.') {
-        acc = if acc.is_empty() {
-            part.to_string()
-        } else {
-            format!("{acc}.{part}")
-        };
-        pre = match names.get(&acc) {
-            Some(i) => *i,
-            None => {
-                keep.push(json!({"in": next, "str": {"pre": pre, "str": part}}).to_string());
-                names.insert(acc.clone(), next);
-                next += 1;
-                next - 1
-            }
-        };
+        name = names.child(name, part, &mut keep)?;
     }
+    anyhow::ensure!(
+        !declared.contains(&names.name_of(name)?),
+        "the solution export already declares {to}"
+    );
     if !universes.is_empty() {
-        crate::comparator_derivation::rename_universes(
-            &mut decl, universes, &full, &mut names, &mut next, &entries, &mut keep,
-        )?;
+        rename_universes(&mut decl, universes, &mut names, &entries, &mut keep)?;
     }
-    decl["thm"]["name"] = json!(pre);
-    decl["thm"]["all"] = json!([pre]);
+    decl["thm"]["name"] = json!(name);
+    decl["thm"]["all"] = json!([name]);
     keep.push(decl.to_string());
     Ok(keep.join("\n") + "\n")
 }

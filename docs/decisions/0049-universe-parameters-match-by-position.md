@@ -57,9 +57,9 @@ The scan reads source text, so these counts are estimates. Of the 200 items fini
    (`Sort 0`, `t.{u, u}`); a parameter list that names one parameter twice; a type that mentions a
    level parameter its own list does not declare. A renaming is also refused when a name on either
    side is not one plain part (a letter or `_`, then letters, digits, `_`, `'`, `!` or `?`). QED's
-   parser quotes other parts (`«a.b»`) and the comparator's copy does not, so the two-part `a.b`
-   and the one-part `«a.b»` are one name to the copy, and the two-part `«1a».«2b»` and the one-part
-   `1a».«2b` are one name to QED's parser. Names a theorem keeps as the target's need not be plain.
+   parser quotes other parts (`«a.b»`) and spells the two-part `«1a».«2b»` and the one-part
+   `1a».«2b` alike. A reader that does not quote spells the two-part `a.b` and the one-part
+   `«a.b»` alike. Names a theorem keeps as the target's need not be plain.
 3. **Position is the declared list's.** QED reads the `i`-th parameter of the theorem's list as the
    `i`-th of the target's, in the order the exports list them, which is the order `t.{…}`
    instantiates. It does not guess an order from the names. A list that Lean stored in another
@@ -79,9 +79,11 @@ The scan reads source text, so these counts are estimates. Of the 200 items fini
    the step faults, as ADR 0035 already has it for the advisory derivation. Before this change any
    such error was recorded as "not applicable", and `RunResult::of_steps` leaves those steps out, so
    a submission could switch the counted comparator off: a theorem named
-   `QED.Statement.main.helper` puts the target's name in the solution's export, and the copy refuses
-   to name the proof after it. Where the comparator is advisory, such an error stays "not
-   applicable".
+   `QED.Statement.main.helper` put the target's name in the solution's export, and the copy refused
+   any export that had the name. The copy now refuses only an export that declares a constant of
+   the target's name, and otherwise names the proof with the entry the export has. Lean adds such
+   entries to honest exports: a `match` in the target's statement makes `main.match_1`. Where the
+   comparator is advisory, an error stays "not applicable".
 7. **The same-name style is unchanged.** There a solution declares the challenge's theorem again,
    under its name, for `lake comparator`, which compares universe parameters by name.
 
@@ -118,8 +120,10 @@ Fewer parameters, or fixed levels, prove only some instances. The attacks
 - The pair check is the trusted side of the boundary in `docs/verification.md`, so this change
   gets a second reviewer. The kernels still check the solution's theorem with its own names. The
   pair check reads QED's parse of the export. The comparator's copy is written from the export's
-  lines by a reader that spells names without quoting; decision 2 keeps the two readers to names
-  both spell alike.
+  lines by a reader that spells names without quoting, and that spelling is not one to one (it
+  spells `«».u`, an empty part then `u`, as `u`). So the copy matches universe parameters by the
+  name entries the theorem declares, compares names by their parts, and takes each target name as
+  a one-part name. Decision 2 keeps the renaming to names that QED's parser spells like no other.
 - New tests: unit tests of the pair check with renamed, swapped, extra, fewer, fixed, duplicated,
   undeclared and non-plain parameters, of the comparator's copy, of what the run records, and of a
   counted comparator whose copy cannot be made; attack fixtures `n22_universe_swapped`,
