@@ -183,6 +183,10 @@ fn a_member_without_its_time_or_space_does_not_start_and_faults() {
     let (_, sha) = plan.to_bytes().unwrap();
     let late = supervise(&plan, &sha, &report_dir, Instant::now()).unwrap();
     assert!(late.members.iter().all(|m| m.not_started.is_some()));
+    for m in &late.members {
+        let log = std::fs::read(log_path(&report_dir, m.position)).unwrap();
+        check_log(m, &log).unwrap();
+    }
     let o = late.members[0].outcome();
     assert!(o.sandbox_error.is_some() && o.exit_code.is_none());
 

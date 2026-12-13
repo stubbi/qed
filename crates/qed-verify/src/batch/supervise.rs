@@ -61,21 +61,28 @@ pub(super) fn supervise_with(
             short_of_space(planned, free)
         };
         let result = match not_started {
-            Some(why) => MemberResult {
-                position,
-                not_started: Some(why),
-                exit_code: None,
-                signal: None,
-                timed_out: false,
-                sandbox_error: None,
-                wall_ms: 0,
-                cpu_ms: 0,
-                peak_memory_bytes: 0,
-                log_bytes: 0,
-                log_total_bytes: 0,
-                log_sha256: hex::encode(Sha256::digest(b"")),
-                log_incomplete: false,
-            },
+            Some(why) => {
+                // Every member has a log file, empty for one that did not start.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(log_path(report_dir, position))?;
+                MemberResult {
+                    position,
+                    not_started: Some(why),
+                    exit_code: None,
+                    signal: None,
+                    timed_out: false,
+                    sandbox_error: None,
+                    wall_ms: 0,
+                    cpu_ms: 0,
+                    peak_memory_bytes: 0,
+                    log_bytes: 0,
+                    log_total_bytes: 0,
+                    log_sha256: hex::encode(Sha256::digest(b"")),
+                    log_incomplete: false,
+                }
+            }
             None => run_member(position, planned, sandbox, report_dir, free)?,
         };
         members.push(result);
