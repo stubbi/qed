@@ -4,12 +4,17 @@
 //! verifies them as one group run: one volume, the members' commands in batches. Each member
 //! keeps its own job, lease, run, attestation and log entry, recorded in a transaction of its own
 //! exactly as a run alone is. A member that faults is queued again as a run alone would be; its
-//! next attempt is not its first, so it runs alone with the environment's full limits. A member
-//! that a batch sharing a sandbox gave no outcome of its own has its group run abandoned and runs
-//! again alone at once, in a run and a work directory of its own.
+//! next attempt is not its first, so it runs alone with the environment's full limits.
+//!
+//! Every run alone counts as the run it is. The lead's own exclusions are checked before any
+//! follower is claimed. A follower that cannot run in the group, and a member that a batch
+//! sharing a sandbox gave no outcome of its own, go back to the queue without using an attempt and
+//! never join a group again (`jobs::requeue_alone`); the normal claim then runs them alone. A
+//! member left alone leaves its group before it runs. Each member's lease is renewed until its
+//! own record is written.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use qed_core::db::jobs::{self, GroupKey};
 use qed_core::db::{record, runs};
@@ -20,7 +25,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::modules::DbModules;
-use crate::verify::{self, DbObserver, Prepared, WorkDir};
+use crate::verify::{self, DbObserver, Inspected, Prepared, WorkDir};
 
 mod settings;
 pub use settings::Settings;
@@ -65,6 +70,17 @@ struct Member<'a> {
 
 /// Verify `lead` with the followers it can claim, as one group run.
 pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<()> {
+    // Whether the lead may group is known before any follower is claimed.
+    let Some(inspected) = verify::inspect(app, lead).await? else {
+        return Ok(());
+    };
+    let pair = group_pair(app, &inspected).await;
+    let Some(prepared) = verify::create(app, lead, inspected).await? else {
+        return Ok(());
+    };
+    let Some(pair) = pair else {
+        return alone(app, lead, &prepared).await;
+    };
     let group = Uuid::new_v4();
     let s = &app.config.pair_groups;
     let followers = match jobs::claim_group(
@@ -81,55 +97,91 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
         Ok(followers) => followers,
         Err(error) => {
             tracing::warn!(job = %lead.id, %error, "could not claim a group; the job runs alone");
-            return Box::pin(verify::run_alone(app, lead)).await;
+            return leave_and_run_alone(app, lead, &prepared).await;
         }
     };
-    let mut members = Vec::new();
-    let mut alone = Vec::new();
-    for job in std::iter::once(lead.clone()).chain(followers) {
-        match verify::prepare(app, &job).await {
-            Ok(Some(prepared)) => match group_pair(app, &prepared).await {
-                Some(pair) => members.push(Member {
-                    job,
-                    prepared,
-                    pair,
-                }),
-                None => alone.push((job, prepared)),
-            },
-            Ok(None) => {}
-            Err(error) => fail(app, &job, None, &error).await,
+    let mut members = vec![Member {
+        job: lead.clone(),
+        prepared,
+        pair,
+    }];
+    for job in followers {
+        if let Some(member) = follower(app, job).await {
+            members.push(member);
         }
     }
     if members.len() < 2 {
-        alone.extend(members.drain(..).map(|m| (m.job, m.prepared)));
+        let Member { job, prepared, .. } = members.remove(0);
+        return leave_and_run_alone(app, &job, &prepared).await;
     }
-    let in_group = async {
-        if members.is_empty() {
-            return Vec::new();
-        }
-        tracing::info!(%group, members = members.len(), environment = %key.environment, "a pair group starts");
-        Box::pin(run_members(app, group, &members)).await
-    };
-    // A job that cannot group runs beside the group, renewing its own lease, so that it does not
-    // wait for the group with a lease nobody renews.
-    let apart = futures::future::join_all(alone.iter().map(|(job, prepared)| async move {
-        if let Err(error) = Box::pin(verify::run_created(app, job, prepared)).await {
-            fail(app, job, Some(prepared.run_id), &error).await;
-        }
-    }));
-    let (again, _) = futures::future::join(in_group, apart).await;
-    futures::future::join_all(again.iter().map(|job| async move {
-        if let Err(error) = Box::pin(verify::run_alone(app, job)).await {
-            fail(app, job, None, &error).await;
-        }
-    }))
-    .await;
+    tracing::info!(%group, members = members.len(), environment = %key.environment, "a pair group starts");
+    crate::metrics::pair_group_members(members.len() as u64);
+    Box::pin(run_members(app, group, &members)).await;
     Ok(())
+}
+
+/// A claimed follower ready to run in the group. One that cannot run in it goes back to the
+/// queue to run alone; one that ended or waits for its library replay is left as `inspect` left
+/// it.
+async fn follower(app: &App, job: jobs::Job) -> Option<Member<'_>> {
+    let inspected = match verify::inspect(app, &job).await {
+        Ok(Some(inspected)) => inspected,
+        Ok(None) => return None,
+        Err(error) => {
+            fail(app, &job, None, &error).await;
+            return None;
+        }
+    };
+    let Some(pair) = group_pair(app, &inspected).await else {
+        put_back(app, &job, "it cannot run in a pair group").await;
+        return None;
+    };
+    match verify::create(app, &job, inspected).await {
+        Ok(Some(prepared)) => Some(Member {
+            job,
+            prepared,
+            pair,
+        }),
+        Ok(None) => None,
+        Err(error) => {
+            fail(app, &job, None, &error).await;
+            None
+        }
+    }
+}
+
+/// Run a prepared job alone, as `verify::run_alone` does.
+async fn alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
+    let r = Box::pin(verify::run_created(app, job, p)).await;
+    if r.is_err() {
+        runs::abandon(&app.pool, p.run_id).await?;
+    }
+    r
+}
+
+/// A member left without a group leaves it, so that it counts as the run it is, and runs alone.
+async fn leave_and_run_alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
+    if !jobs::leave_group(&app.pool, job.id, &app.config.worker_id).await? {
+        runs::abandon(&app.pool, p.run_id).await?;
+        anyhow::bail!("the job's lease was lost before it ran; another worker has it");
+    }
+    alone(app, job, p).await
+}
+
+/// Put a member back in the queue to run alone, without using its attempt.
+async fn put_back(app: &App, job: &jobs::Job, why: &str) {
+    match jobs::requeue_alone(&app.pool, job.id, &app.config.worker_id).await {
+        Ok(true) => {
+            tracing::info!(job = %job.id, why, "a member of a pair group goes back to the queue to run alone")
+        }
+        Ok(false) => tracing::warn!(job = %job.id, why, "a member to put back was no longer held"),
+        Err(error) => tracing::error!(job = %job.id, %error, "putting a member back failed"),
+    }
 }
 
 /// The member's pair when it may run in a group: a statement pair in an environment that groups,
 /// whose inputs QED has given no verdict yet and which no canary, capture or trial selects.
-async fn group_pair(app: &App, p: &Prepared<'_>) -> Option<PairSpec> {
+async fn group_pair(app: &App, p: &Inspected<'_>) -> Option<PairSpec> {
     let Spec::Pair(pair) = &p.spec else {
         return None;
     };
@@ -155,10 +207,9 @@ async fn group_pair(app: &App, p: &Prepared<'_>) -> Option<PairSpec> {
     }
 }
 
-/// Run the members as one group in one work directory, and record each. Returns the jobs whose
-/// pairs must run again alone: a batch sharing a sandbox gave one of their commands no outcome of
-/// their own, and their runs in the group are abandoned.
-async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs::Job> {
+/// Run the members as one group in one work directory, and record each. A member that a batch
+/// sharing a sandbox gave no outcome of its own goes back to the queue to run alone.
+async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
     let root = app.config.work_root.join(format!("qed-run-{group}"));
     let work = match WorkDir::create(root) {
         Ok(work) => work,
@@ -166,11 +217,10 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs
             for m in members {
                 fail(app, &m.job, Some(m.prepared.run_id), &error).await;
             }
-            return Vec::new();
+            return;
         }
     };
-    let lost: Vec<Arc<AtomicBool>> = members.iter().map(|_| Arc::default()).collect();
-    let hb = heartbeat(app, members, &lost);
+    let leases = Leases::renew(app, members);
     let s = &app.config.pair_groups;
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let pair_group = PairGroup::new(&executor, members.len(), s.window, s.settle);
@@ -236,108 +286,146 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) -> Vec<jobs
         .map(|(c, m)| (c, &m.pair))
         .collect();
     let outs = run_pair_group(&pair_group, &pairs).await;
-    hb.abort();
     app.executor.finish(work.path()).await;
     if let Some(refusal) = executor.refused() {
-        for m in members {
+        for (k, m) in members.iter().enumerate() {
             if let Err(error) =
                 verify::wait_for_room(app, &m.job, m.prepared.run_id, &refusal).await
             {
                 fail(app, &m.job, Some(m.prepared.run_id), &error).await;
             }
+            leases.done(k);
         }
-        return Vec::new();
+        return;
     }
-    let mut again = Vec::new();
+    // Every member's verdict is recorded before any member's compiled modules, and each lease is
+    // renewed until its member's own record is written.
+    let mut recorded = Vec::with_capacity(members.len());
     for (k, (m, out)) in members.iter().zip(outs).enumerate() {
         let out = match out {
-            _ if lost[k].load(Ordering::SeqCst) => Err(anyhow::anyhow!(
+            _ if leases.lost(k) => Err(anyhow::anyhow!(
                 "the job's lease was lost during the run; another worker has it"
             )),
             MemberRun::RunAlone(why) => {
-                tracing::info!(job = %m.job.id, run = %m.prepared.run_id, %why, "a member runs again alone");
                 crate::metrics::pair_group_reruns_alone();
-                match runs::abandon(&app.pool, m.prepared.run_id).await {
-                    Ok(()) => again.push(m.job.clone()),
-                    Err(error) => fail(app, &m.job, Some(m.prepared.run_id), &error).await,
-                }
+                put_back(app, &m.job, &why).await;
+                leases.done(k);
                 continue;
             }
             MemberRun::Ran(out) => *out,
         };
-        let recorded = match out {
-            Ok(out) => {
-                record(
-                    app,
-                    m,
-                    &out,
-                    &contexts[k].work,
-                    registries[k].as_ref(),
-                    started,
-                )
+        let intent = record::RecordIntent::Ordinary;
+        let written = match out {
+            Ok(out) => verify::record_run(app, &m.job, &m.prepared, &out, intent, None, started)
                 .await
-            }
+                .map(|(r, _)| (r.verification_id, out)),
             Err(error) => Err(error),
         };
-        if let Err(error) = recorded {
-            fail(app, &m.job, Some(m.prepared.run_id), &error).await;
+        leases.done(k);
+        match written {
+            Ok((verification, out)) => recorded.push((k, verification, out)),
+            Err(error) => fail(app, &m.job, Some(m.prepared.run_id), &error).await,
         }
     }
-    again
+    drop(leases);
+    for (k, verification, out) in recorded {
+        record_modules(
+            app,
+            &contexts[k].work,
+            registries[k].as_ref(),
+            verification,
+            &out,
+        )
+        .await;
+    }
 }
 
-/// Record one member as a run alone is recorded, then its compiled modules (ADR 0023).
-async fn record(
+/// Record a member's compiled modules after its verdict, as a run alone does (ADR 0023).
+async fn record_modules(
     app: &App,
-    m: &Member<'_>,
-    out: &RunOutput,
     work: &std::path::Path,
     registry: Option<&DbModules>,
-    started: std::time::Instant,
-) -> anyhow::Result<()> {
-    let intent = record::RecordIntent::Ordinary;
-    let (recorded, _) =
-        verify::record_run(app, &m.job, &m.prepared, out, intent, None, started).await?;
+    verification: Uuid,
+    out: &RunOutput,
+) {
     let att = &out.attestation;
     crate::modules::count_outcomes(att, registry, false);
-    let n = verify::record_reusable(app, work, recorded.verification_id, att).await;
+    let n = verify::record_reusable(app, work, verification, att).await;
     if n > 0 {
         crate::metrics::modules_recorded("private", n);
     }
-    Ok(())
 }
 
-/// Renew every member's lease while the group runs; a member whose lease is lost records nothing.
-fn heartbeat(
-    app: &App,
-    members: &[Member<'_>],
-    lost: &[Arc<AtomicBool>],
-) -> tokio::task::JoinHandle<()> {
-    let pool = app.pool.clone();
-    let worker = app.config.worker_id.clone();
-    let lease = app.config.lease_secs;
-    let jobs: Vec<(Uuid, Arc<AtomicBool>)> = members
-        .iter()
-        .zip(lost)
-        .map(|(m, l)| (m.job.id, l.clone()))
-        .collect();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64)).await;
-            for (id, lost) in &jobs {
-                if lost.load(Ordering::SeqCst) {
-                    continue;
-                }
-                match jobs::heartbeat(&pool, *id, &worker, lease).await {
-                    Ok(true) => {}
-                    Ok(false) => lost.store(true, Ordering::SeqCst),
-                    Err(e) => {
-                        tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
+/// The leases of a group's members, renewed until each member's own record is written. A member
+/// whose lease is lost records nothing. Dropping it stops the renewal.
+struct Leases {
+    renewing: Arc<Mutex<Vec<Option<Uuid>>>>,
+    lost: Vec<Arc<AtomicBool>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Leases {
+    fn renew(app: &App, members: &[Member<'_>]) -> Leases {
+        let renewing = Arc::new(Mutex::new(
+            members.iter().map(|m| Some(m.job.id)).collect::<Vec<_>>(),
+        ));
+        let lost: Vec<Arc<AtomicBool>> = members.iter().map(|_| Arc::default()).collect();
+        let pool = app.pool.clone();
+        let worker = app.config.worker_id.clone();
+        let lease = app.config.lease_secs;
+        let task = {
+            let renewing = renewing.clone();
+            let lost = lost.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64))
+                        .await;
+                    let ids: Vec<Option<Uuid>> =
+                        renewing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    for (k, id) in ids.into_iter().enumerate() {
+                        let Some(id) = id else { continue };
+                        if lost[k].load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match jobs::heartbeat(&pool, id, &worker, lease).await {
+                            Ok(true) => {}
+                            Ok(false) => lost[k].store(true, Ordering::SeqCst),
+                            Err(e) => {
+                                tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
+                            }
+                        }
                     }
                 }
-            }
+            })
+        };
+        Leases {
+            renewing,
+            lost,
+            task,
         }
-    })
+    }
+
+    fn lost(&self, k: usize) -> bool {
+        self.lost[k].load(Ordering::SeqCst)
+    }
+
+    /// Member `k`'s record is written, or its job went back: its lease is no longer renewed.
+    fn done(&self, k: usize) {
+        if let Some(slot) = self
+            .renewing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(k)
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for Leases {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// What a run alone's failure leaves: its run abandoned and its job's attempt failed.

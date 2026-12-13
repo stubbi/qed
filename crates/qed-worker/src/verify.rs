@@ -145,6 +145,17 @@ pub(crate) async fn run_alone(app: &App, job: &jobs::Job) -> anyhow::Result<()> 
     r
 }
 
+/// A job's candidate and its environment, before a run is made for it.
+pub(crate) struct Inspected<'a> {
+    pub input: CandidateInput,
+    pub project_id: Option<Uuid>,
+    pub external_id: String,
+    pub spec: Spec,
+    pub env: &'a qed_verify::env::Environment,
+    pub reference: &'a qed_verify::env::Reference,
+    pub reference_sha256: &'a str,
+}
+
 /// A job's candidate, its environment and the run just made for it.
 pub(crate) struct Prepared<'a> {
     pub input: CandidateInput,
@@ -164,6 +175,19 @@ pub(crate) async fn prepare<'a>(
     app: &'a App,
     job: &jobs::Job,
 ) -> anyhow::Result<Option<Prepared<'a>>> {
+    match inspect(app, job).await? {
+        Some(inspected) => create(app, job, inspected).await,
+        None => Ok(None),
+    }
+}
+
+/// Read a verify job's candidate and choose its environment, without making a run. `None` when
+/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted) or
+/// waits for its environment's library replay; the job is then complete, skipped or held.
+pub(crate) async fn inspect<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+) -> anyhow::Result<Option<Inspected<'a>>> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("a verify job names its candidate"))?
@@ -267,6 +291,33 @@ pub(crate) async fn prepare<'a>(
             return Ok(None);
         }
     }
+    Ok(Some(Inspected {
+        input,
+        project_id,
+        external_id,
+        spec,
+        env,
+        reference,
+        reference_sha256,
+    }))
+}
+
+/// Make the run of an inspected job. `None` when its inputs are no longer current; the job is
+/// then complete.
+pub(crate) async fn create<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+    inspected: Inspected<'a>,
+) -> anyhow::Result<Option<Prepared<'a>>> {
+    let Inspected {
+        input,
+        project_id,
+        external_id,
+        spec,
+        env,
+        reference,
+        reference_sha256,
+    } = inspected;
     registry::upsert_environment(
         &app.pool,
         &registry::EnvironmentRow {
@@ -295,7 +346,7 @@ pub(crate) async fn prepare<'a>(
     runs::create_run(
         &app.pool,
         run_id,
-        Some(candidate_id),
+        Some(input.id),
         Some(job.id),
         kind,
         "qed",

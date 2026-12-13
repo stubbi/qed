@@ -39,12 +39,17 @@ fn identity(name: &str) -> String {
 /// Writes each step's file and ends each command as the solution it builds says: `rejected`
 /// does not compile, `crashes` ends by a signal. Remembers the run directory of every command.
 /// With `shared`, its batches share a sandbox, and a batch gives the solution build of
-/// `batch fails` no outcome.
+/// `batch fails` no outcome. With a pool, it notes for each command of a run alone the group its
+/// job names while it runs, which must be none: a run alone counts as the run it is. `finish`
+/// takes `finish_takes`.
 #[derive(Default)]
 struct Steps {
     dirs: Mutex<Vec<PathBuf>>,
     root: PathBuf,
     shared: bool,
+    pool: Option<PgPool>,
+    alone_groups: Mutex<Vec<Option<Uuid>>>,
+    finish_takes: std::time::Duration,
 }
 
 impl Steps {
@@ -69,6 +74,22 @@ impl Executor for Steps {
                 let first = p.strip_prefix(&self.root).ok()?.components().next()?;
                 Some(self.root.join(first))
             });
+        if let (Some(pool), Some(dir)) = (&self.pool, &dir) {
+            let id = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("qed-run-"))
+                .and_then(|n| n.parse::<Uuid>().ok());
+            if let Some(id) = id {
+                let group: Option<Option<Uuid>> = sqlx::query_scalar(
+                    "select j.run_group from runs r join jobs j on j.id = r.job_id where r.id = $1",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+                self.alone_groups.lock().unwrap().extend(group);
+            }
+        }
         self.dirs.lock().unwrap().extend(dir);
         let mut outcome = Outcome {
             exit_code: Some(0),
@@ -123,6 +144,9 @@ impl Executor for Steps {
     }
     fn batches_share_a_sandbox(&self) -> bool {
         self.shared
+    }
+    async fn finish(&self, _work: &std::path::Path) {
+        tokio::time::sleep(self.finish_takes).await;
     }
     fn sandbox(&self) -> String {
         "test".into()
@@ -191,10 +215,12 @@ async fn item(pool: &PgPool, owner: Uuid, solution: &str) -> Uuid {
     .await
     .unwrap();
     let job: Uuid = sqlx::query_scalar(
-        "insert into jobs (kind, payload, cost_class, priority) values ('verify', $1, 'M', 120)
+        "insert into jobs (kind, payload, cost_class, priority, group_owner, group_environment)
+         values ('verify', $1, 'M', 120, $2, 'room-test')
          returning id",
     )
     .bind(json!({"candidate": candidate, "via": "verification-batch"}))
+    .bind(owner)
     .fetch_one(pool)
     .await
     .unwrap();
@@ -228,6 +254,7 @@ async fn setup_with(size: usize, shared: bool) -> Option<Setup> {
     let steps = Arc::new(Steps {
         root: root.path().join("work"),
         shared,
+        pool: Some(pool.clone()),
         ..Default::default()
     });
     let mut app = crate::testing::app(&pool, root.path(), steps.clone(), None, "M=4");
@@ -378,11 +405,12 @@ async fn a_member_that_faults_runs_alone_next_time() {
     );
 }
 
-/// A member that a batch sharing a sandbox gave no outcome of its own runs again alone at once,
-/// in a run and a work directory of its own, and gets what its pair alone gets. Its group run is
-/// abandoned; the other members keep what they got in the group.
+/// A member that a batch sharing a sandbox gave no outcome of its own goes back to the queue
+/// without using its attempt, leaves its group and never joins one again; its group run is
+/// abandoned. The next claim runs it alone, and it gets what its pair alone gets. The other
+/// members keep what they got in the group.
 #[tokio::test]
-async fn a_member_a_shared_batch_failed_runs_again_alone_at_once() {
+async fn a_member_a_shared_batch_failed_goes_back_to_run_alone() {
     let Some(s) = setup_with(3, true).await else {
         return;
     };
@@ -394,36 +422,198 @@ async fn a_member_a_shared_batch_failed_runs_again_alone_at_once() {
     ];
     let lead = claim(&s).await;
     crate::verify::run(&s.app, &lead).await.unwrap();
+    let (state, attempts, _, _) = ended(&s.pool, jobs[1]).await;
+    assert_eq!((state.as_str(), attempts), ("queued", 0));
+    assert_eq!(member_state(&s.pool, jobs[1]).await, (None, true));
+    assert_eq!(
+        runs_of(&s.pool, jobs[1]).await,
+        (1, 1),
+        "its group run is abandoned"
+    );
+    let again = claim(&s).await;
+    assert_eq!((again.id, again.attempts), (jobs[1], 1));
+    assert_eq!(super::lead(&s.app, &again).await, None);
+    crate::verify::run(&s.app, &again).await.unwrap();
     let mut results = Vec::new();
     for (k, job) in jobs.into_iter().enumerate() {
         let (state, attempts, result, run) = ended(&s.pool, job).await;
         assert_eq!((state.as_str(), attempts), ("done", 1), "member {k}");
-        let run = run.unwrap();
-        let att = attestation(&s.pool, run).await;
-        let (abandoned, all): (i64, i64) = sqlx::query_as(
-            "select count(*) filter (where state = 'abandoned'), count(*) from runs where job_id = $1",
-        )
-        .bind(job)
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
+        let att = attestation(&s.pool, run.unwrap()).await;
         if k == 1 {
             assert_eq!(batch_size(&att, "build:solution"), None, "{att}");
-            assert_eq!((abandoned, all), (1, 2));
-            let alone = s.steps.root.join(format!("qed-run-{run}"));
-            assert!(s.steps.dirs.lock().unwrap().contains(&alone));
+            assert_eq!(runs_of(&s.pool, job).await, (1, 2));
         } else {
             assert_eq!(batch_size(&att, "build:solution"), Some(3), "{att}");
-            assert_eq!((abandoned, all), (0, 1));
+            assert_eq!(runs_of(&s.pool, job).await, (0, 1));
         }
         results.push(result.unwrap());
     }
     assert_eq!(results, ["pass", "pass", "fail"]);
+    assert_no_run_alone_counted_in_a_group(&s);
+}
+
+/// The group a job names and whether it must run alone.
+async fn member_state(pool: &PgPool, job: Uuid) -> (Option<Uuid>, bool) {
+    sqlx::query_as("select run_group, alone_only from jobs where id = $1")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The job's abandoned runs and all its runs.
+async fn runs_of(pool: &PgPool, job: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "select count(*) filter (where state = 'abandoned'), count(*) from runs where job_id = $1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// QED has given the job's candidate a verdict, so that a run of it re-checks QED's build and
+/// runs alone.
+async fn has_verdict(pool: &PgPool, job: Uuid) {
+    sqlx::query(
+        "insert into verifications (candidate_id, candidate_input_generation, runner, result,
+             verifier_version, started_at, finished_at, attestation, attestation_sha256)
+         select (payload->>'candidate')::uuid, 0, 'qed', 'pass', 'test', now(), now(), '{}',
+                repeat('0', 64)
+         from jobs where id = $1",
+    )
+    .bind(job)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn assert_no_run_alone_counted_in_a_group(s: &Setup) {
+    let groups = s.steps.alone_groups.lock().unwrap().clone();
+    assert!(!groups.is_empty(), "a run alone ran");
+    assert!(
+        groups.iter().all(Option::is_none),
+        "a run alone ran while its job named a group: {groups:?}"
+    );
+}
+
+/// A follower that cannot run in the group goes back to the queue to run alone, without using an
+/// attempt and without running beside the group; the group runs without it. A run alone never
+/// counts inside a group: the follower's next claim runs it as a run of its own.
+#[tokio::test]
+async fn a_follower_that_cannot_group_goes_back_to_the_queue() {
+    let Some(s) = setup(3).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "also proves it").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    has_verdict(&s.pool, jobs[1]).await;
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let (state, attempts, _, run) = ended(&s.pool, jobs[1]).await;
+    assert_eq!((state.as_str(), attempts, run), ("queued", 0, None));
+    assert_eq!(member_state(&s.pool, jobs[1]).await, (None, true));
+    for job in [jobs[0], jobs[2]] {
+        let (state, _, _, run) = ended(&s.pool, job).await;
+        assert_eq!(state, "done");
+        let att = attestation(&s.pool, run.unwrap()).await;
+        assert_eq!(batch_size(&att, "build:solution"), Some(2), "{att}");
+    }
+    let again = claim(&s).await;
+    assert_eq!(again.id, jobs[1]);
+    crate::verify::run(&s.app, &again).await.unwrap();
+    assert_eq!(ended(&s.pool, jobs[1]).await.0, "done");
+    assert_no_run_alone_counted_in_a_group(&s);
+}
+
+/// A lead whose followers all went back runs alone, out of its group. A lead that cannot group
+/// claims no follower at all.
+#[tokio::test]
+async fn a_lead_left_alone_leaves_its_group_and_one_that_cannot_group_claims_none() {
+    let Some(s) = setup(2).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let lead = item(&s.pool, a, "proves it").await;
+    let follower = item(&s.pool, a, "also proves it").await;
+    has_verdict(&s.pool, follower).await;
+    let claimed = claim(&s).await;
+    assert_eq!(claimed.id, lead);
+    crate::verify::run(&s.app, &claimed).await.unwrap();
+    assert_eq!(ended(&s.pool, lead).await.0, "done");
+    assert_eq!(ended(&s.pool, follower).await.0, "queued");
+    assert_no_run_alone_counted_in_a_group(&s);
+
+    let other = item(&s.pool, a, "proves it").await;
+    let next = claim(&s).await;
+    assert_eq!(next.id, follower);
+    sqlx::query("update jobs set alone_only = false where id = $1")
+        .bind(follower)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let key = jobs::group_key(&s.pool, "w", &next).await.unwrap().unwrap();
+    super::run(&s.app, &next, key).await.unwrap();
+    assert_eq!(ended(&s.pool, follower).await.0, "done");
+    let (state, attempts, _, _) = ended(&s.pool, other).await;
+    assert_eq!(
+        (state.as_str(), attempts),
+        ("queued", 0),
+        "no follower was claimed"
+    );
+    assert_eq!(member_state(&s.pool, other).await, (None, false));
+}
+
+/// Each member's lease is renewed until its own record is written: a slow end of the group run
+/// (here the executor's `finish`) outlasts the lease while the reaper runs, and every member is
+/// still recorded.
+#[tokio::test]
+async fn every_member_keeps_its_lease_until_its_record_is_written() {
+    let Some(mut s) = setup(3).await else {
+        return;
+    };
+    s.app.config.lease_secs = 3;
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        finish_takes: std::time::Duration::from_secs(6),
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "also proves it").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = jobs::claim(&s.pool, "w", &["verify".to_string()], &["M".to_string()], 3)
+        .await
+        .unwrap()
+        .unwrap();
+    let reaper = {
+        let pool = s.pool.clone();
+        tokio::spawn(async move {
+            loop {
+                jobs::release_expired(&pool).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        })
+    };
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    reaper.abort();
+    for job in jobs {
+        let (state, attempts, result, _) = ended(&s.pool, job).await;
+        assert_eq!((state.as_str(), attempts), ("done", 1), "{job}");
+        assert!(result.is_some(), "{job}");
+    }
 }
 
 /// While the library replay of the environment is pending (ADR 0048), no grouped run bypasses
-/// the hold: the job leads no group, and a group claimed anyway holds every member, with no run
-/// and no step, and without using an attempt.
+/// the hold: the job leads no group, and a group run started anyway holds its lead before it
+/// claims any follower, with no run and no step, and without using an attempt.
 #[tokio::test]
 async fn a_pending_library_replay_holds_every_member_of_a_group() {
     let Some(mut s) = setup(3).await else {
@@ -452,13 +642,14 @@ async fn a_pending_library_replay_holds_every_member_of_a_group() {
             ("queued", 0, None),
             "{job}"
         );
+        assert_eq!(member_state(&s.pool, job).await, (None, false), "{job}");
         let held: i64 =
             sqlx::query_scalar("select count(*) from library_replay_holds where job_id = $1")
                 .bind(job)
                 .fetch_one(&s.pool)
                 .await
                 .unwrap();
-        assert_eq!(held, 1, "{job}");
+        assert_eq!(held, i64::from(job == lead.id), "{job}");
     }
     assert!(s.steps.dirs.lock().unwrap().is_empty(), "no step ran");
 }
