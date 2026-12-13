@@ -232,6 +232,7 @@ an evidence table revokes the worker's writes.
 | `qed_modules_recorded_total` | counter | `visibility` |
 | `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
+| `qed_pair_group_reruns_alone_total` | counter | Members of pair groups whose pair ran again alone because a batch sharing a sandbox gave one of their commands no outcome of their own (ADR 0046) |
 | `qed_elastic_borrowed_claims_total` | counter | Small verification leases that borrowed a slot on this worker |
 | `qed_elastic_borrowed_slots` | gauge | Global running S jobs above their reservation at the last queue snapshot. -1 while disabled or not yet measured; do not sum across worker replicas |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |

@@ -83,10 +83,14 @@ pub trait Executor: Send + Sync {
         outcomes
     }
     /// Whether [`Executor::run_batch`] runs a batch's commands in one sandbox they share (a batch
-    /// pod). A fault such a batch caused is then no outcome of the member's own, and the group
-    /// runs that step again alone (ADR 0046). The default `run_batch` shares nothing.
+    /// pod). A fault such a batch caused is then no outcome of the member's own, and the member's
+    /// pair runs again alone (ADR 0046). The default `run_batch` shares nothing.
     fn batches_share_a_sandbox(&self) -> bool {
         false
+    }
+    /// How the commands of a batch are isolated, for the record of each step a batch ran.
+    fn batch_sandbox(&self) -> String {
+        self.sandbox()
     }
     /// How many steps of one run may run at once. A step starts when the steps it reads from
     /// have finished and one of these places is free (ADR 0024); with one place the steps run one
@@ -637,7 +641,11 @@ impl<'a> Recorder<'a> {
             kind,
             command,
             image: self.ctx.executor.image(),
-            sandbox: self.ctx.executor.sandbox(),
+            sandbox: outcome
+                .batch
+                .as_ref()
+                .map(|b| b.sandbox.clone())
+                .unwrap_or_else(|| self.ctx.executor.sandbox()),
             started_at: started,
             finished_at: now(),
             wall_ms: outcome.wall_ms,

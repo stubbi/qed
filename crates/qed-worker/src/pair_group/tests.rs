@@ -38,10 +38,13 @@ fn identity(name: &str) -> String {
 
 /// Writes each step's file and ends each command as the solution it builds says: `rejected`
 /// does not compile, `crashes` ends by a signal. Remembers the run directory of every command.
+/// With `shared`, its batches share a sandbox, and a batch gives the solution build of
+/// `batch fails` no outcome.
 #[derive(Default)]
 struct Steps {
     dirs: Mutex<Vec<PathBuf>>,
     root: PathBuf,
+    shared: bool,
 }
 
 impl Steps {
@@ -95,6 +98,31 @@ impl Executor for Steps {
             std::fs::write(p, identity(name))?;
         }
         Ok(outcome)
+    }
+    async fn run_batch(
+        &self,
+        batch: Vec<qed_verify::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        let mut out = Vec::new();
+        for c in batch {
+            let builds_solution = c
+                .cmd
+                .argv
+                .iter()
+                .any(|a| a.ends_with("build/solution/out.olean"));
+            out.push(
+                if self.shared && builds_solution && Self::solution(&c.cmd).contains("batch fails")
+                {
+                    Err(anyhow::anyhow!("the batch pod failed"))
+                } else {
+                    self.run(c.cmd, c.log).await
+                },
+            );
+        }
+        out
+    }
+    fn batches_share_a_sandbox(&self) -> bool {
+        self.shared
     }
     fn sandbox(&self) -> String {
         "test".into()
@@ -191,10 +219,15 @@ struct Setup {
 }
 
 async fn setup(size: usize) -> Option<Setup> {
+    setup_with(size, false).await
+}
+
+async fn setup_with(size: usize, shared: bool) -> Option<Setup> {
     let pool = crate::testing::pool().await?;
     let root = tempfile::tempdir().unwrap();
     let steps = Arc::new(Steps {
         root: root.path().join("work"),
+        shared,
         ..Default::default()
     });
     let mut app = crate::testing::app(&pool, root.path(), steps.clone(), None, "M=4");
@@ -343,6 +376,49 @@ async fn a_member_that_faults_runs_alone_next_time() {
         dirs.iter().all(|d| d == &alone),
         "the retry runs alone: {dirs:?}"
     );
+}
+
+/// A member that a batch sharing a sandbox gave no outcome of its own runs again alone at once,
+/// in a run and a work directory of its own, and gets what its pair alone gets. Its group run is
+/// abandoned; the other members keep what they got in the group.
+#[tokio::test]
+async fn a_member_a_shared_batch_failed_runs_again_alone_at_once() {
+    let Some(s) = setup_with(3, true).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let mut results = Vec::new();
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, result, run) = ended(&s.pool, job).await;
+        assert_eq!((state.as_str(), attempts), ("done", 1), "member {k}");
+        let run = run.unwrap();
+        let att = attestation(&s.pool, run).await;
+        let (abandoned, all): (i64, i64) = sqlx::query_as(
+            "select count(*) filter (where state = 'abandoned'), count(*) from runs where job_id = $1",
+        )
+        .bind(job)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        if k == 1 {
+            assert_eq!(batch_size(&att, "build:solution"), None, "{att}");
+            assert_eq!((abandoned, all), (1, 2));
+            let alone = s.steps.root.join(format!("qed-run-{run}"));
+            assert!(s.steps.dirs.lock().unwrap().contains(&alone));
+        } else {
+            assert_eq!(batch_size(&att, "build:solution"), Some(3), "{att}");
+            assert_eq!((abandoned, all), (0, 1));
+        }
+        results.push(result.unwrap());
+    }
+    assert_eq!(results, ["pass", "pass", "fail"]);
 }
 
 /// With nothing else ready, or with groups off, an item runs as a run of its own.

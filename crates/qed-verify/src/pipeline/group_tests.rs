@@ -16,7 +16,7 @@ use super::graph_tests::{
     the_export_kernel_runs_out_of_memory,
 };
 use super::*;
-use crate::group::{PairGroup, run_pair_group};
+use crate::group::{MemberRun, PairGroup, run_pair_group};
 
 const WINDOW: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(20);
@@ -65,6 +65,19 @@ fn fake(places: usize, script: Script) -> Fake {
 struct ByMember {
     places: usize,
     members: Vec<(PathBuf, Fake, usize)>,
+    batch: Batches,
+}
+
+/// How [`ByMember`] runs batches.
+#[derive(Default, Clone)]
+struct Batches {
+    /// Its batches share a sandbox, as a batch pod's do.
+    shared: bool,
+    /// Members whose commands get no outcome of their own from a shared batch, after the
+    /// attempt sent a log line.
+    no_outcome: Vec<usize>,
+    /// The sandbox a batch's steps record; the steps alone record `test`.
+    sandbox: &'static str,
 }
 
 impl ByMember {
@@ -98,6 +111,35 @@ impl Executor for ByMember {
         }
         o.log_incomplete = true;
         Ok(o)
+    }
+    async fn run_batch(
+        &self,
+        batch: Vec<crate::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        let mut out = Vec::with_capacity(batch.len());
+        for c in batch {
+            let (_, _, k) = self.of(&c.cmd);
+            if !(self.batch.shared && self.batch.no_outcome.contains(k)) {
+                out.push(self.run(c.cmd, c.log).await);
+                continue;
+            }
+            let _ = c.log.send(b"the batch attempt\n".to_vec()).await;
+            out.push(if k.is_multiple_of(2) {
+                Err(anyhow::anyhow!("the batch pod failed"))
+            } else {
+                Ok(Outcome {
+                    sandbox_error: Some("no time left".into()),
+                    ..Default::default()
+                })
+            });
+        }
+        out
+    }
+    fn batches_share_a_sandbox(&self) -> bool {
+        self.batch.shared
+    }
+    fn batch_sandbox(&self) -> String {
+        self.batch.sandbox.into()
     }
     fn steps_at_once(&self) -> usize {
         self.places
@@ -164,6 +206,7 @@ async fn alone(root: &Path, places: usize, scripts: &[Script]) -> Vec<Attestatio
         let executor = ByMember {
             places,
             members: vec![(work.clone(), fake(places, *script), k)],
+            batch: Batches::default(),
         };
         let ctx = context(&env, &reference, &executor, &blobs, work);
         out.push(run_pair(&ctx, &pair()).await.unwrap().attestation);
@@ -177,6 +220,37 @@ async fn grouped(
     places: usize,
     scripts: &[Script],
 ) -> (Vec<Attestation>, Vec<Vec<Command>>) {
+    let batch = Batches {
+        sandbox: "test",
+        ..Default::default()
+    };
+    grouped_with(root, places, scripts, batch).await
+}
+
+async fn grouped_with(
+    root: &Path,
+    places: usize,
+    scripts: &[Script],
+    batch: Batches,
+) -> (Vec<Attestation>, Vec<Vec<Command>>) {
+    let (runs, commands) = grouped_runs(root, places, scripts, batch).await;
+    let attestations = runs
+        .into_iter()
+        .map(|r| match r {
+            MemberRun::Ran(out) => out.unwrap().attestation,
+            MemberRun::RunAlone(why) => panic!("a member must run alone: {why}"),
+        })
+        .collect();
+    (attestations, commands)
+}
+
+/// What the group gives each member, and every command each member's fake ran.
+async fn grouped_runs(
+    root: &Path,
+    places: usize,
+    scripts: &[Script],
+    batch: Batches,
+) -> (Vec<MemberRun>, Vec<Vec<Command>>) {
     let env = environment(root);
     let reference = reference(&env);
     let blobs = LocalBlobStore::new(root.join("blobs"));
@@ -191,6 +265,7 @@ async fn grouped(
             .enumerate()
             .map(|(k, (w, s))| (w.clone(), fake(places, *s), k))
             .collect(),
+        batch,
     };
     let group = PairGroup::new(&inner, scripts.len(), WINDOW, SETTLE);
     let executors: Vec<_> = (0..scripts.len()).map(|k| group.member(k)).collect();
@@ -201,11 +276,7 @@ async fn grouped(
         .collect();
     let spec = pair();
     let members: Vec<(&Context<'_>, &PairSpec)> = contexts.iter().map(|c| (c, &spec)).collect();
-    let attestations = run_pair_group(&group, &members)
-        .await
-        .into_iter()
-        .map(|r| r.unwrap().attestation)
-        .collect();
+    let runs = run_pair_group(&group, &members).await;
     drop(contexts);
     drop(executors);
     let commands = inner
@@ -213,7 +284,7 @@ async fn grouped(
         .into_iter()
         .map(|(_, f, _)| f.commands.into_inner().unwrap())
         .collect();
-    (attestations, commands)
+    (runs, commands)
 }
 
 /// The attestation without what differs between two runs of the same pair, and without the
@@ -351,6 +422,59 @@ async fn each_members_commands_name_only_its_own_tree() {
                     c.argv
                 );
             }
+        }
+    }
+}
+
+/// Members whose shared batch gave a command no outcome of their own must run again alone, and
+/// their runs in the group count for nothing. Every other member's attestation equals that of its
+/// pair alone, reasons and log digests included.
+#[tokio::test]
+async fn members_whose_shared_batch_gave_no_outcome_must_run_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let solo = alone(root.path(), 8, &SCRIPTS).await;
+    let batch = Batches {
+        shared: true,
+        no_outcome: vec![1, 4, 6, 7],
+        sandbox: "test",
+    };
+    let (runs, _) = grouped_runs(root.path(), 8, &SCRIPTS, batch).await;
+    for (k, (alone, run)) in solo.iter().zip(runs).enumerate() {
+        match run {
+            // Member 5's export kernel runs out of memory, which a shared batch cannot tell from
+            // the batch's own.
+            MemberRun::RunAlone(why) => assert!([1, 4, 5, 6, 7].contains(&k), "member {k}: {why}"),
+            MemberRun::Ran(out) => {
+                assert!(![1, 4, 5, 6, 7].contains(&k), "member {k} ran in the group");
+                assert_eq!(
+                    compared(&out.unwrap().attestation),
+                    compared(alone),
+                    "member {k} of the group differs from its run alone"
+                );
+            }
+        }
+    }
+}
+
+/// Review of #268, round 2, L2: a step a batch ran records the batch's sandbox.
+#[tokio::test]
+async fn a_step_a_batch_ran_records_the_batchs_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let batch = Batches {
+        sandbox: "test-batch",
+        ..Default::default()
+    };
+    let (group, _) = grouped_with(root.path(), 8, &[all_exit_0 as Script; 2], batch).await;
+    for a in &group {
+        for s in &a.steps {
+            let expected = if s.sandbox == "trusted" {
+                "trusted"
+            } else if s.command.is_empty() {
+                "test"
+            } else {
+                "test-batch"
+            };
+            assert_eq!(s.sandbox, expected, "{}", s.name);
         }
     }
 }

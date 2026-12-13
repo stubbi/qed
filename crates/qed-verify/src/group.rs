@@ -7,6 +7,11 @@
 //! sent a command for the group's settling time, so that none is about to add one; or when the
 //! group's window has passed since its first command. The window bounds every wait: a member that
 //! takes another branch of the step graph only makes batches smaller.
+//!
+//! When a batch whose commands share a sandbox gives a member's command no outcome of its own, the
+//! member sends nothing more to batches and its run counts for nothing: [`run_pair_group`] answers
+//! [`MemberRun::RunAlone`], and the caller runs the pair again alone, in a run and a work
+//! directory of its own. The run alone starts from nothing the batch left behind.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,25 +33,36 @@ pub struct BatchPlacement {
     pub id: String,
     pub members: usize,
     pub position: usize,
-    /// Why the batch gave the command no outcome of its own, when it then ran alone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ran_alone_after: Option<String>,
+    /// The sandbox the command ran in, which the step records as its `sandbox`.
+    #[serde(skip)]
+    pub sandbox: String,
 }
 
-/// The first bytes of a step run again alone, which its verdict reads (`Outcome::retry_log_head`).
-const RETRY_HEAD_BYTES: usize = 256 * 1024;
+/// A shared batch's log of one member, held until the batch says whether the outcome is the
+/// member's own. A batch pod's member log is at most `batch::MAX_MEMBER_LOG_BYTES`.
+const HELD_LOG_BYTES: usize = 2 * crate::batch::MAX_MEMBER_LOG_BYTES as usize;
 
-/// Why a member's outcome from a batch is not its own doing: the batch gave it none, it did not
-/// start, its sandbox could not run, it reached a limit shorter than its own, or the pod's memory
-/// ran out. The step then runs again alone at its full limits, so that a group never leaves a
-/// member a fault, counted or advisory, that the pair alone would not have (ADR 0046).
-fn not_its_own(cmd: &Command, outcome: &anyhow::Result<Outcome>) -> Option<String> {
+/// What a group gives one member.
+pub enum MemberRun {
+    /// The member's run, as `run_pair` gave it.
+    Ran(Box<anyhow::Result<RunOutput>>),
+    /// A batch gave one of the member's commands no outcome of its own, for this reason. The run
+    /// counts for nothing: the pair must run again alone, in a run and a work directory of its
+    /// own, so that it gets what a pair alone gets.
+    RunAlone(String),
+}
+
+/// Why a member's outcome from a shared batch is not its own doing: the batch gave it none, it
+/// did not start, its sandbox could not run, it reached a limit shorter than its own, or the pod's
+/// memory ran out. The pair then runs again alone, so that a group never leaves a member a fault,
+/// counted or advisory, that the pair alone would not have (ADR 0046, decision 5).
+fn not_its_own(timeout: Duration, outcome: &anyhow::Result<Outcome>) -> Option<String> {
     match outcome {
         Err(e) => Some(format!("the batch gave no outcome: {e}")),
         Ok(o) => {
             if let Some(why) = &o.sandbox_error {
                 Some(format!("its sandbox in the batch did not run: {why}"))
-            } else if o.timed_out && Duration::from_millis(o.wall_ms) < cmd.timeout {
+            } else if o.timed_out && Duration::from_millis(o.wall_ms) < timeout {
                 Some("it reached the batch's time limit, which is shorter than its own".into())
             } else if o.out_of_memory.is_some() {
                 Some("the batch ran out of memory".into())
@@ -102,6 +118,8 @@ impl Pending {
 
 struct State {
     active: Vec<bool>,
+    /// Why a member must run alone, once a shared batch gave it no outcome of its own.
+    alone: Vec<Option<String>>,
     pending: Vec<Pending>,
     next: u64,
     /// When a member last sent a command or left.
@@ -141,6 +159,36 @@ impl State {
         let i = self.pending.iter().position(|p| p.id == id)?;
         Some(self.pending.remove(i))
     }
+
+    /// Member `member` must run alone: it is no longer waited for, and its commands that wait in
+    /// a batch leave it. Returns their replies.
+    fn run_alone(
+        &mut self,
+        member: usize,
+        why: String,
+    ) -> Vec<oneshot::Sender<anyhow::Result<Outcome>>> {
+        if let Some(a) = self.active.get_mut(member) {
+            *a = false;
+        }
+        if let Some(slot) = self.alone.get_mut(member) {
+            slot.get_or_insert(why);
+        }
+        self.last_event = Instant::now();
+        let mut replies = Vec::new();
+        for p in &mut self.pending {
+            let (gone, kept) = std::mem::take(&mut p.entries)
+                .into_iter()
+                .partition(|e| e.member == member);
+            p.entries = kept;
+            replies.extend(gone.into_iter().map(|e: Entry| e.reply));
+        }
+        self.pending.retain(|p| !p.entries.is_empty());
+        replies
+    }
+}
+
+fn runs_alone(why: &str) -> anyhow::Error {
+    anyhow::anyhow!("{why}; the pair runs again alone")
 }
 
 /// The executor the members of one group share.
@@ -167,6 +215,7 @@ impl<'a> PairGroup<'a> {
             settle,
             state: Mutex::new(State {
                 active: vec![true; members.max(1)],
+                alone: vec![None; members.max(1)],
                 pending: vec![],
                 next: 0,
                 last_event: Instant::now(),
@@ -196,6 +245,9 @@ impl<'a> PairGroup<'a> {
         let key = Key::of(&cmd);
         let (batch, full) = {
             let mut s = self.lock();
+            if let Some(why) = s.alone.get(member).cloned().flatten() {
+                return Err(runs_alone(&why));
+            }
             let id = match s
                 .pending
                 .iter()
@@ -226,6 +278,21 @@ impl<'a> PairGroup<'a> {
             (id, s.take_full())
         };
         self.dispatch_all(full).await;
+        self.wait(batch, &mut answer).await
+    }
+
+    /// Why member `position` must run alone, when a shared batch gave it no outcome of its own.
+    pub fn runs_alone(&self, position: usize) -> Option<String> {
+        self.lock().alone.get(position).cloned().flatten()
+    }
+
+    /// Wait for the answer to the member's command in batch `batch`, starting the batch when one
+    /// of the rules says so.
+    async fn wait(
+        &self,
+        batch: u64,
+        answer: &mut oneshot::Receiver<anyhow::Result<Outcome>>,
+    ) -> anyhow::Result<Outcome> {
         let ended = || {
             Err(anyhow::anyhow!(
                 "the group's batch ended without an outcome"
@@ -247,7 +314,7 @@ impl<'a> PairGroup<'a> {
             let Some(wake) = wake else {
                 return answer.await.unwrap_or_else(|_| ended());
             };
-            match tokio::time::timeout_at(wake.into(), &mut answer).await {
+            match tokio::time::timeout_at(wake.into(), &mut *answer).await {
                 Ok(result) => return result.unwrap_or_else(|_| ended()),
                 Err(_) => {
                     let due = {
@@ -290,83 +357,101 @@ impl<'a> PairGroup<'a> {
     async fn dispatch(&self, batch: Pending) {
         let id = uuid::Uuid::new_v4().to_string();
         let size = batch.entries.len();
+        let shared = self.inner.batches_share_a_sandbox();
+        let placement = |position| BatchPlacement {
+            id: id.clone(),
+            members: size,
+            position,
+            sandbox: self.inner.batch_sandbox(),
+        };
+        if !shared {
+            // Each command runs as `run` runs it: its outcome is its own and its log streams.
+            let mut replies = Vec::with_capacity(size);
+            let mut commands = Vec::with_capacity(size);
+            for e in batch.entries {
+                replies.push(e.reply);
+                commands.push(BatchCommand {
+                    cmd: e.cmd,
+                    log: e.log,
+                });
+            }
+            let mut outcomes = self.inner.run_batch(commands).await.into_iter();
+            for (position, reply) in replies.into_iter().enumerate() {
+                let outcome = outcomes.next().unwrap_or_else(fewer).map(|mut o| {
+                    o.batch = Some(placement(position));
+                    o
+                });
+                let _ = reply.send(outcome);
+            }
+            return;
+        }
+        // A shared batch's logs are held until each outcome is known to be the member's own, so
+        // that a member whose run counts for nothing writes no step log.
         let mut members = Vec::with_capacity(size);
         let mut commands = Vec::with_capacity(size);
+        let mut held = Vec::with_capacity(size);
         for e in batch.entries {
-            members.push((e.cmd.clone(), e.log.clone(), e.reply));
+            let (tx, rx) = tokio::sync::mpsc::channel(crate::local::LOG_QUEUE_CHUNKS);
+            members.push((e.member, e.cmd.timeout, e.log, e.reply));
             commands.push(BatchCommand {
                 cmd: e.cmd,
-                log: e.log,
+                log: tx,
             });
+            held.push(hold(rx));
         }
-        let mut outcomes = self.inner.run_batch(commands).await.into_iter();
-        let mut again = Vec::new();
-        for (position, (cmd, log, reply)) in members.into_iter().enumerate() {
-            let outcome = outcomes.next().unwrap_or_else(|| {
-                Err(anyhow::anyhow!(
-                    "the executor returned fewer outcomes than the batch had commands"
-                ))
-            });
-            let placement = |ran_alone_after| BatchPlacement {
-                id: id.clone(),
-                members: size,
-                position,
-                ran_alone_after,
-            };
-            let shared = self.inner.batches_share_a_sandbox();
-            match not_its_own(&cmd, &outcome).filter(|_| shared) {
-                Some(why) => again.push((cmd, log, reply, placement(Some(why)))),
-                None => {
-                    let _ = reply.send(outcome.map(|mut o| {
-                        o.batch = Some(placement(None));
-                        o
-                    }));
-                }
-            }
-        }
-        futures::future::join_all(again.into_iter().map(
-            |(cmd, log, reply, placement)| async move {
-                let outcome = self.alone(cmd, log, &placement).await;
-                let _ = reply.send(outcome.map(|mut o| {
-                    o.batch = Some(placement);
-                    o
-                }));
-            },
-        ))
-        .await;
-    }
-
-    /// Run a member's command again alone, after a batch gave it no outcome of its own. Its log
-    /// keeps both attempts; its verdict reads this attempt's first bytes.
-    async fn alone(
-        &self,
-        cmd: Command,
-        log: Sender<Vec<u8>>,
-        placement: &BatchPlacement,
-    ) -> anyhow::Result<Outcome> {
-        let why = placement.ran_alone_after.as_deref().unwrap_or_default();
-        let note = format!(
-            "\n[qed: the batch gave this step no outcome of its own ({why}); it runs again alone]\n"
+        let (outcomes, logs) = tokio::join!(
+            self.inner.run_batch(commands),
+            futures::future::join_all(held)
         );
-        let _ = log.send(note.into_bytes()).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(crate::local::LOG_QUEUE_CHUNKS);
-        let forward = async {
-            let mut head = Vec::new();
-            while let Some(chunk) = rx.recv().await {
-                if head.len() < RETRY_HEAD_BYTES {
-                    let take = chunk.len().min(RETRY_HEAD_BYTES - head.len());
-                    head.extend_from_slice(&chunk[..take]);
+        let mut outcomes = outcomes.into_iter();
+        for (position, ((member, timeout, log, reply), chunks)) in
+            members.into_iter().zip(logs).enumerate()
+        {
+            let outcome = outcomes.next().unwrap_or_else(fewer);
+            if let Some(why) = not_its_own(timeout, &outcome) {
+                let waiting = self.lock().run_alone(member, why.clone());
+                for r in waiting.into_iter().chain([reply]) {
+                    let _ = r.send(Err(runs_alone(&why)));
                 }
-                let _ = log.send(chunk).await;
+                continue;
             }
-            head
-        };
-        let (outcome, head) = tokio::join!(self.inner.run(cmd, tx), forward);
-        outcome.map(|mut o| {
-            o.retry_log_head = Some(head);
-            o
-        })
+            for chunk in chunks {
+                if log.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = reply.send(outcome.map(|mut o| {
+                o.batch = Some(placement(position));
+                o
+            }));
+        }
     }
+}
+
+fn fewer() -> anyhow::Result<Outcome> {
+    Err(anyhow::anyhow!(
+        "the executor returned fewer outcomes than the batch had commands"
+    ))
+}
+
+/// Hold a member's log from a shared batch, up to [`HELD_LOG_BYTES`], with a marker for the rest.
+async fn hold(mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut chunks = Vec::new();
+    let (mut kept, mut dropped) = (0usize, 0usize);
+    while let Some(chunk) = rx.recv().await {
+        if kept + chunk.len() <= HELD_LOG_BYTES {
+            kept += chunk.len();
+            chunks.push(chunk);
+        } else {
+            dropped += chunk.len();
+        }
+    }
+    if dropped > 0 {
+        chunks.push(
+            format!("\n[qed: {dropped} more bytes of the batch's log were dropped]\n").into_bytes(),
+        );
+    }
+    chunks
 }
 
 /// One member's handle on its group's executor.
@@ -379,6 +464,10 @@ pub struct GroupMember<'g, 'a> {
 impl Executor for GroupMember<'_, '_> {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         self.group.submit(self.position, cmd, log).await
+    }
+
+    async fn finish(&self, work: &std::path::Path) {
+        self.group.inner.finish(work).await
     }
 
     fn steps_at_once(&self) -> usize {
@@ -403,18 +492,22 @@ impl Executor for GroupMember<'_, '_> {
 }
 
 /// Verify every member of `group`: `members[k]` is member k's context, whose executor must be
-/// `group.member(k)`, and its pair. Each member's result is what `run_pair` gives it.
+/// `group.member(k)`, and its pair. Each member's result is what `run_pair` gives it, unless a
+/// shared batch gave one of its commands no outcome of its own.
 pub async fn run_pair_group(
     group: &PairGroup<'_>,
     members: &[(&Context<'_>, &PairSpec)],
-) -> Vec<anyhow::Result<RunOutput>> {
+) -> Vec<MemberRun> {
     let runs = members
         .iter()
         .enumerate()
         .map(|(position, (ctx, spec))| async move {
             let out = run_pair(ctx, spec).await;
             group.leave(position).await;
-            out
+            match group.runs_alone(position) {
+                Some(why) => MemberRun::RunAlone(why),
+                None => MemberRun::Ran(Box::new(out)),
+            }
         });
     futures::future::join_all(runs).await
 }
@@ -465,35 +558,36 @@ mod tests {
 
     const SETTLE: Duration = Duration::from_millis(50);
 
-    /// Ends each command of a batch as its name says; alone, every command exits 0.
+    /// Ends each command of a shared batch as its name says, after sending a log line, and
+    /// remembers every command it was given. It never runs a command alone.
     #[derive(Default)]
     struct Faulty {
-        alone: Mutex<Vec<String>>,
+        given: Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl Executor for Faulty {
-        async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-            self.alone.lock().unwrap().push(cmd.argv[0].clone());
-            let _ = log.send(b"alone\n".to_vec()).await;
-            Ok(Outcome {
-                exit_code: Some(0),
-                ..Default::default()
-            })
+        async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            anyhow::bail!("{} ran alone", cmd.argv[0])
         }
         fn batches_share_a_sandbox(&self) -> bool {
             true
         }
+        fn batch_sandbox(&self) -> String {
+            "test-batch".into()
+        }
         async fn run_batch(&self, batch: Vec<BatchCommand>) -> Vec<anyhow::Result<Outcome>> {
             let mut out = Vec::new();
             for c in batch {
+                let name = c.cmd.argv[0].clone();
+                self.given.lock().unwrap().push(name.clone());
                 let _ = c.log.send(b"in the batch\n".to_vec()).await;
                 let o = |f: fn(&mut Outcome)| {
                     let mut o = Outcome::default();
                     f(&mut o);
                     Ok(o)
                 };
-                out.push(match c.cmd.argv[0].as_str() {
+                out.push(match name.split(':').next().unwrap_or_default() {
                     "no-outcome" => Err(anyhow::anyhow!("the batch pod failed")),
                     "not-started" => o(|o| o.sandbox_error = Some("no time left".into())),
                     "group-limit" => o(|o| {
@@ -509,7 +603,8 @@ mod tests {
                         o.out_of_memory = Some(0);
                     }),
                     "crash" => o(|o| o.signal = Some(11)),
-                    _ => o(|o| o.exit_code = Some(1)),
+                    "rejects" => o(|o| o.exit_code = Some(1)),
+                    _ => o(|o| o.exit_code = Some(0)),
                 });
             }
             out
@@ -525,10 +620,12 @@ mod tests {
         }
     }
 
-    /// A fault the batch caused runs the step again alone at its full limits, with the reason in
-    /// its record; an outcome of the member's own doing stands.
+    /// A fault a shared batch caused makes the member run alone: that command and every later
+    /// one fail at once and reach no batch, no step log is written, and nothing runs alone inside
+    /// the group. An outcome of the member's own doing stands, with its log and the batch's
+    /// sandbox.
     #[tokio::test]
-    async fn a_step_the_batch_gave_no_outcome_of_its_own_runs_again_alone() {
+    async fn a_member_a_shared_batch_gave_no_outcome_of_its_own_must_run_alone() {
         let inner = Faulty::default();
         let names = [
             "no-outcome",
@@ -541,46 +638,73 @@ mod tests {
         ];
         let group = PairGroup::new(&inner, names.len(), Duration::from_secs(600), SETTLE);
         let members: Vec<_> = (0..names.len()).map(|k| group.member(k)).collect();
+        let started = Instant::now();
         let runs = members.iter().zip(names).map(|(m, name)| async move {
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             let mut c = cmd(name, Stage::Replay);
             c.timeout = Duration::from_secs(60);
-            let outcome = m.run(c, tx).await.unwrap();
+            let first = m.run(c, tx).await;
             let mut log = Vec::new();
             while let Ok(chunk) = rx.try_recv() {
                 log.extend(chunk);
             }
-            (name, outcome, String::from_utf8(log).unwrap())
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let later = m.run(cmd(&format!("{name}:later"), Stage::Build), tx).await;
+            (name, first, String::from_utf8(log).unwrap(), later)
         });
-        for (name, outcome, log) in futures::future::join_all(runs).await {
-            let batch = outcome.batch.clone().unwrap();
-            let again = matches!(
-                name,
-                "no-outcome" | "not-started" | "group-limit" | "memory"
-            );
-            assert_eq!(
-                batch.ran_alone_after.is_some(),
-                again,
-                "{name}: {outcome:?}"
-            );
-            if again {
-                assert_eq!(outcome.exit_code, Some(0), "{name}");
-                assert!(
-                    log.contains("runs again alone") && log.ends_with("alone\n"),
-                    "{log}"
-                );
-                assert_eq!(outcome.retry_log_head.as_deref(), Some(&b"alone\n"[..]));
+        let ran = futures::future::join_all(runs).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the later batch waited for a member that runs alone"
+        );
+        let alone = ["no-outcome", "not-started", "group-limit", "memory"];
+        for (k, (name, first, log, later)) in ran.into_iter().enumerate() {
+            if alone.contains(&name) {
+                let e = first.unwrap_err().to_string();
+                assert!(e.ends_with("the pair runs again alone"), "{name}: {e}");
+                assert_eq!(log, "", "{name}");
+                assert!(later.is_err(), "{name}");
+                assert!(group.runs_alone(k).is_some(), "{name}");
             } else {
-                assert_ne!(outcome.exit_code, Some(0), "{name}");
-                assert!(!log.contains("alone"), "{log}");
+                let o = first.unwrap();
+                assert_ne!(o.exit_code, Some(0), "{name}");
+                assert_eq!(log, "in the batch\n", "{name}");
+                assert_eq!(o.batch.unwrap().sandbox, "test-batch");
+                assert_eq!(later.unwrap().batch.unwrap().members, 3, "{name}");
+                assert_eq!(group.runs_alone(k), None, "{name}");
             }
         }
-        let mut alone = inner.alone.lock().unwrap().clone();
-        alone.sort();
-        assert_eq!(
-            alone,
-            ["group-limit", "memory", "no-outcome", "not-started"]
+        let given = inner.given.lock().unwrap().clone();
+        for name in alone {
+            assert!(
+                !given.contains(&format!("{name}:later")),
+                "{name} sent a command after it had to run alone: {given:?}"
+            );
+        }
+    }
+
+    /// A member that must run alone leaves the batches its other commands wait in, so that no
+    /// batch runs a command whose run counts for nothing.
+    #[tokio::test]
+    async fn a_member_that_must_run_alone_leaves_the_batches_it_waits_in() {
+        let inner = Faulty::default();
+        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE);
+        let (a, b) = (group.member(0), group.member(1));
+        let (failed, waiting, other) = tokio::join!(
+            try_send(&a, "no-outcome", Stage::Replay),
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                try_send(&a, "a:waits", Stage::Build).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                try_send(&b, "b", Stage::Replay).await
+            }
         );
+        assert!(failed.is_err() && waiting.is_err());
+        assert_eq!(other.unwrap().exit_code, Some(0));
+        let given = inner.given.lock().unwrap().clone();
+        assert!(!given.contains(&"a:waits".to_string()), "{given:?}");
     }
 
     fn cmd(name: &str, stage: Stage) -> Command {
@@ -592,8 +716,16 @@ mod tests {
     }
 
     async fn send(m: &GroupMember<'_, '_>, name: &str, stage: Stage) -> Outcome {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        m.run(cmd(name, stage), tx).await.unwrap()
+        try_send(m, name, stage).await.unwrap()
+    }
+
+    async fn try_send(
+        m: &GroupMember<'_, '_>,
+        name: &str,
+        stage: Stage,
+    ) -> anyhow::Result<Outcome> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        m.run(cmd(name, stage), tx).await
     }
 
     fn batches(hold: Duration) -> Batches {
