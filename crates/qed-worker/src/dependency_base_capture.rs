@@ -70,6 +70,12 @@ pub fn conflicting(
     selection(config, env, spec, candidate).0 == Selection::Conflict
 }
 
+/// Whether a private base capture or trial selector names this pair at all (a pair group runs
+/// such a pair alone, ADR 0046).
+pub fn selects(config: &Config, env: &Environment, spec: &Spec, candidate: CandidateInput) -> bool {
+    !matches!(selection(config, env, spec, candidate).0, Selection::None)
+}
+
 /// Only a matching, explicitly configured pair in the exact core verifier image can trigger
 /// the scoped read. A mismatch or lookup fault selects the ordinary pipeline before dispatch.
 /// The owner is resolved from the existing private anchor and the current batch, not input JSON.

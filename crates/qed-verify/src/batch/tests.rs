@@ -16,6 +16,7 @@ fn member(argv: &[&str], rw: &[&Path]) -> PlannedCommand {
         timeout_ms: 20_000,
         max_file_bytes: 1 << 20,
         reserve_bytes: 0,
+        reserve_inodes: 0,
         hide: vec![],
     }
 }
@@ -27,7 +28,7 @@ fn far() -> Instant {
 /// The supervisor without a sandbox, which these tests may run: plenty of space everywhere.
 fn supervise(plan: &Plan, sha: &str, report_dir: &Path, until: Instant) -> anyhow::Result<Report> {
     supervise_with(plan, sha, Sandbox::None, report_dir, &[], until, &|_| {
-        Some(u64::MAX)
+        Some(Free::PLENTY)
     })
 }
 
@@ -91,7 +92,7 @@ fn only_plain_commands_are_planned() {
         argv: vec!["lean".into()],
         ..Default::default()
     };
-    assert!(PlannedCommand::of(&plain, 0, &[]).is_ok());
+    assert!(PlannedCommand::of(&plain, Reserve::default(), &[]).is_ok());
     let alone: [fn(&mut Command); 8] = [
         |c| c.network = true,
         |c| c.strict_dependency_readback = true,
@@ -105,7 +106,10 @@ fn only_plain_commands_are_planned() {
     for (k, set) in alone.iter().enumerate() {
         let mut c = plain.clone();
         set(&mut c);
-        assert!(PlannedCommand::of(&c, 0, &[]).is_err(), "case {k}");
+        assert!(
+            PlannedCommand::of(&c, Reserve::default(), &[]).is_err(),
+            "case {k}"
+        );
     }
 }
 
@@ -183,6 +187,10 @@ fn a_member_without_its_time_or_space_does_not_start_and_faults() {
     let (_, sha) = plan.to_bytes().unwrap();
     let late = supervise(&plan, &sha, &report_dir, Instant::now()).unwrap();
     assert!(late.members.iter().all(|m| m.not_started.is_some()));
+    for m in &late.members {
+        let log = std::fs::read(log_path(&report_dir, m.position)).unwrap();
+        check_log(m, &log).unwrap();
+    }
     let o = late.members[0].outcome();
     assert!(o.sandbox_error.is_some() && o.exit_code.is_none());
 
@@ -197,6 +205,50 @@ fn a_member_without_its_time_or_space_does_not_start_and_faults() {
             .unwrap()
             .contains("reserves")
     );
+
+    // Review of #274, round 2, security L1: the real reading of free inodes, where the
+    // filesystem has an inode table.
+    let mut inodes = member(&["true"], &[&out]);
+    inodes.reserve_inodes = u64::MAX;
+    let plan = Plan::new(vec![inodes]);
+    let (_, sha) = plan.to_bytes().unwrap();
+    let third = dir.path().join("third");
+    std::fs::create_dir(&third).unwrap();
+    let r = super::supervise(&plan, &sha, Sandbox::None, &third, &[], far()).unwrap();
+    if inode_table(&out) {
+        let why = r.members[0].not_started.clone().unwrap_or_default();
+        assert!(why.contains("inodes"), "{r:?}");
+    } else {
+        assert_eq!(r.members[0].exit_code, Some(0), "{r:?}");
+    }
+}
+
+/// Whether the filesystem of `path` has a fixed table of inodes, read here apart from the
+/// supervisor's own reading.
+fn inode_table(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs of the right size.
+    assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut s) }, 0);
+    s.f_files > 0
+}
+
+/// Review of #274, round 2, correctness L4: a filesystem without an inode table (btrfs, a tmpfs
+/// with `nr_inodes=0`, procfs) reports no inodes at all, which is no limit, never none free.
+#[test]
+fn a_filesystem_without_an_inode_table_has_no_inode_limit() {
+    assert_eq!(super::supervise::free_of(0, 4096, 0, 0).inodes, u64::MAX);
+    assert_eq!(super::supervise::free_of(10, 4096, 1000, 7).inodes, 7);
+    assert_eq!(super::supervise::free_of(10, 4096, 1000, 7).bytes, 40960);
+    if !inode_table(Path::new("/proc")) {
+        let mut m = member(&["true"], &[Path::new("/proc")]);
+        m.reserve_inodes = 1;
+        let free = |p: &Path| super::supervise::free_space(p);
+        let why = super::supervise::short_of_space(&m, &free);
+        assert_eq!(why, None);
+    }
 }
 
 /// Review of #268, round 1, finding 4: a member that ends without success once a filesystem it
@@ -224,7 +276,10 @@ fn an_unsuccessful_end_on_a_full_volume_is_a_fault() {
     let free = |_: &Path| {
         let k = calls.get();
         calls.set(k + 1);
-        readings.get(k).copied()
+        readings.get(k).map(|&bytes| Free {
+            bytes,
+            inodes: u64::MAX,
+        })
     };
     let r = supervise_with(&plan, &sha, Sandbox::None, &report_dir, &[], far(), &free).unwrap();
     let errors: Vec<bool> = r
@@ -266,7 +321,7 @@ fn nothing_runs_while_a_member_could_see_the_report_or_the_plan() {
         &report_dir,
         &[in_sight],
         far(),
-        &|_| Some(u64::MAX),
+        &|_| Some(Free::PLENTY),
     );
     assert!(r.is_err(), "the plan outside any hidden directory");
 }
@@ -335,4 +390,105 @@ fn a_report_that_does_not_match_its_plan_is_refused() {
     let r = report(vec![ok.clone(), unstarted_with_code]);
     assert!(read_report(&r, &plan, &sha, nested).is_err());
     assert!(read_report(&vec![b' '; MAX_REPORT_BYTES + 1], &plan, &sha, nested).is_err());
+}
+
+/// Review of #274, round 1, security L1: a member's files can use up a volume's inodes while
+/// bytes are left, and Lean then exits 1 as on a wrong proof. A member starts only with its inode
+/// reserve free, and one that ends without success below it faults. Success stands.
+#[test]
+fn a_member_short_of_inodes_does_not_start_and_ending_below_them_faults() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let report_dir = dir.path().join("report");
+    std::fs::create_dir(&report_dir).unwrap();
+    let mut fails = member(&["sh", "-c", "exit 1"], &[&out]);
+    fails.reserve_inodes = 1000;
+    let mut succeeds = fails.clone();
+    succeeds.argv = vec!["true".into()];
+    let starved = fails.clone();
+    let plan = Plan::new(vec![fails, succeeds, starved]);
+    let (_, sha) = plan.to_bytes().unwrap();
+    // The first member starts with its inodes and ends below them; the second starts with them
+    // and succeeds; the third finds too few to start.
+    let readings = [5000, 10, 5000, 10];
+    let calls = Cell::new(0usize);
+    let free = |_: &Path| {
+        let k = calls.get();
+        calls.set(k + 1);
+        readings.get(k).map(|&inodes| Free {
+            bytes: u64::MAX,
+            inodes,
+        })
+    };
+    let r = supervise_with(&plan, &sha, Sandbox::None, &report_dir, &[], far(), &free).unwrap();
+    let error = |k: usize| r.members[k].sandbox_error.clone().unwrap_or_default();
+    assert!(error(0).contains("inodes"), "{r:?}");
+    assert_eq!(r.members[1].exit_code, Some(0));
+    assert!(r.members[1].sandbox_error.is_none());
+    let why = r.members[2].not_started.clone().unwrap_or_default();
+    assert!(why.contains("inodes"), "{r:?}");
+}
+
+/// Review of #274, round 1, security L5: every member hides what another member writes, and what
+/// another member binds back from under a hidden directory. A plan that leaves one out, or lets a
+/// member bind into another's tree, runs nothing. Paths the members share outside the hidden
+/// directories, such as the toolchain, are bound by each.
+#[test]
+fn a_plan_in_which_a_member_could_see_another_is_refused() {
+    let root = Path::new("/var/lib/qed-group");
+    let own = |k: usize| {
+        let mut m = member(&["true"], &[]);
+        m.ro.push(root.join(format!("m{k}/in")));
+        m.ro.push(PathBuf::from("/usr/lib/lean"));
+        m.rw.push(root.join(format!("m{k}/out")));
+        m.stdout_to = Some(root.join(format!("m{k}/log/stdout")));
+        m.hide.push(root.to_path_buf());
+        m
+    };
+    let parse = |members: Vec<PlannedCommand>| {
+        Plan::parse(&serde_json::to_vec(&Plan::new(members)).unwrap())
+    };
+    assert!(parse(vec![own(0), own(1)]).is_ok());
+
+    // Nothing under the group's tree is shared, not even an input both read.
+    let shared = root.join("shared/lib");
+    let (mut a, mut b) = (own(0), own(1));
+    a.ro.push(shared.clone());
+    b.ro.push(shared.clone());
+    assert!(parse(vec![a, b]).is_err());
+
+    // Member 1 hides nothing of the group's tree.
+    let mut blind = own(1);
+    blind.hide.clear();
+    blind.hide.push(PathBuf::from("/var/lib/elsewhere"));
+    let e = parse(vec![own(0), blind]).unwrap_err().to_string();
+    assert!(e.contains("member 1 could see"), "{e}");
+
+    // The group's tree under a directory every sandbox covers needs no hide of its own, and still
+    // no member may bind another's input there (review of #274, round 2, security L3).
+    let covered = Path::new("/var/tmp/qed-group");
+    let under = |k: usize| {
+        let mut m = member(&["true"], &[]);
+        m.ro.push(covered.join(format!("m{k}/in")));
+        m.rw.push(covered.join(format!("m{k}/out")));
+        m
+    };
+    assert!(parse(vec![under(0), under(1)]).is_ok());
+    let mut reads = under(1);
+    reads.ro.push(covered.join("m0/in"));
+    assert!(parse(vec![under(0), reads]).is_err());
+
+    // Member 1 binds member 0's outputs, its standard output's directory, or its input.
+    for path in [
+        root.join("m0/out"),
+        root.join("m0/out/sub"),
+        root.join("m0"),
+        root.join("m0/log"),
+        root.join("m0/in"),
+    ] {
+        let mut reads = own(1);
+        reads.ro.push(path.clone());
+        assert!(parse(vec![own(0), reads]).is_err(), "{}", path.display());
+    }
 }

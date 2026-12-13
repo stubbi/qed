@@ -29,8 +29,22 @@ pub fn supervise(
         report_dir,
         secret,
         until,
-        &free_bytes,
+        &free_space,
     )
+}
+
+/// What a filesystem has free for an unprivileged writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Free {
+    pub bytes: u64,
+    pub inodes: u64,
+}
+
+impl Free {
+    pub const PLENTY: Free = Free {
+        bytes: u64::MAX,
+        inodes: u64::MAX,
+    };
 }
 
 pub(super) fn supervise_with(
@@ -40,7 +54,7 @@ pub(super) fn supervise_with(
     report_dir: &Path,
     secret: &[&Path],
     until: Instant,
-    free: &dyn Fn(&Path) -> Option<u64>,
+    free: &dyn Fn(&Path) -> Option<Free>,
 ) -> anyhow::Result<Report> {
     for (k, m) in plan.members.iter().enumerate() {
         for path in std::iter::once(report_dir).chain(secret.iter().copied()) {
@@ -61,21 +75,28 @@ pub(super) fn supervise_with(
             short_of_space(planned, free)
         };
         let result = match not_started {
-            Some(why) => MemberResult {
-                position,
-                not_started: Some(why),
-                exit_code: None,
-                signal: None,
-                timed_out: false,
-                sandbox_error: None,
-                wall_ms: 0,
-                cpu_ms: 0,
-                peak_memory_bytes: 0,
-                log_bytes: 0,
-                log_total_bytes: 0,
-                log_sha256: hex::encode(Sha256::digest(b"")),
-                log_incomplete: false,
-            },
+            Some(why) => {
+                // Every member has a log file, empty for one that did not start.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(log_path(report_dir, position))?;
+                MemberResult {
+                    position,
+                    not_started: Some(why),
+                    exit_code: None,
+                    signal: None,
+                    timed_out: false,
+                    sandbox_error: None,
+                    wall_ms: 0,
+                    cpu_ms: 0,
+                    peak_memory_bytes: 0,
+                    log_bytes: 0,
+                    log_total_bytes: 0,
+                    log_sha256: hex::encode(Sha256::digest(b"")),
+                    log_incomplete: false,
+                }
+            }
             None => run_member(position, planned, sandbox, report_dir, free)?,
         };
         members.push(result);
@@ -95,23 +116,33 @@ pub(super) fn supervise_with(
     Ok(report)
 }
 
-/// Why a filesystem the member writes has less than its reserve, if one has.
-fn short_of_space(planned: &PlannedCommand, free: &dyn Fn(&Path) -> Option<u64>) -> Option<String> {
-    if planned.reserve_bytes == 0 {
+/// Why a filesystem the member writes has less than its reserve of bytes or inodes, if one has.
+/// A filesystem that cannot be read has less.
+pub(super) fn short_of_space(
+    planned: &PlannedCommand,
+    free: &dyn Fn(&Path) -> Option<Free>,
+) -> Option<String> {
+    if planned.reserve_bytes == 0 && planned.reserve_inodes == 0 {
         return None;
     }
+    let short = |f: Option<Free>| match f {
+        None => Some("cannot be read".to_string()),
+        Some(f) if f.bytes < planned.reserve_bytes => {
+            Some(format!("has less than the {} bytes", planned.reserve_bytes))
+        }
+        Some(f) if f.inodes < planned.reserve_inodes => Some(format!(
+            "has fewer than the {} inodes",
+            planned.reserve_inodes
+        )),
+        Some(_) => None,
+    };
     planned
         .writes()
-        .any(|path| free(path).is_none_or(|free| free < planned.reserve_bytes))
-        .then(|| {
-            format!(
-                "a filesystem the member writes has less than the {} bytes it reserves",
-                planned.reserve_bytes
-            )
-        })
+        .find_map(|path| short(free(path)))
+        .map(|what| format!("a filesystem the member writes {what} it reserves"))
 }
 
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(super) fn free_space(path: &Path) -> Option<Free> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
@@ -120,7 +151,21 @@ fn free_bytes(path: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    Some(free_of(
+        s.f_bavail as u64,
+        s.f_frsize as u64,
+        s.f_files as u64,
+        s.f_favail as u64,
+    ))
+}
+
+/// What `statvfs` says is free. A filesystem that reports no inodes at all (btrfs, a tmpfs with
+/// `nr_inodes=0`) makes them as it needs them: it has no inode limit, not none free.
+pub(super) fn free_of(bavail: u64, frsize: u64, files: u64, favail: u64) -> Free {
+    Free {
+        bytes: bavail.saturating_mul(frsize),
+        inodes: if files == 0 { u64::MAX } else { favail },
+    }
 }
 
 fn run_member(
@@ -128,7 +173,7 @@ fn run_member(
     planned: &PlannedCommand,
     sandbox: Sandbox,
     report_dir: &Path,
-    free: &dyn Fn(&Path) -> Option<u64>,
+    free: &dyn Fn(&Path) -> Option<Free>,
 ) -> anyhow::Result<MemberResult> {
     let mut capture = LogCapture::default();
     let outcome = local::run(sandbox, &planned.command(), &mut |chunk| {

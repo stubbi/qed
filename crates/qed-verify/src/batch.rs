@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::local::{self, Command, Outcome, Sandbox};
 
 mod supervise;
-pub use supervise::supervise;
+pub use supervise::{Free, supervise};
 
 pub const PLAN_SCHEMA: &str = "qed.batch-plan/v1";
 pub const REPORT_SCHEMA: &str = "qed.batch-report/v1";
@@ -55,15 +55,26 @@ pub struct PlannedCommand {
     /// Free space each filesystem the member writes must keep: before it starts, and after an
     /// unsuccessful end, when less is a fault (a full volume is no verdict).
     pub reserve_bytes: u64,
+    /// Free inodes each filesystem the member writes must keep, as for `reserve_bytes`: a member
+    /// can use up a volume's inodes while bytes are left, and Lean exits 1 when it cannot create
+    /// its output.
+    pub reserve_inodes: u64,
     /// Covered with an empty tmpfs in the member's sandbox: the other members, the plan and the
     /// report. None of the member's own paths may contain one.
     pub hide: Vec<PathBuf>,
 }
 
+/// What a member must leave free on each filesystem it writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reserve {
+    pub bytes: u64,
+    pub inodes: u64,
+}
+
 impl PlannedCommand {
     /// The planned form of a pipeline command. A batch runs plain steps only: never one with a
     /// network, a canary, a dependency readback or a prepared copy-in, which run alone.
-    pub fn of(cmd: &Command, reserve_bytes: u64, hide: &[PathBuf]) -> anyhow::Result<Self> {
+    pub fn of(cmd: &Command, reserve: Reserve, hide: &[PathBuf]) -> anyhow::Result<Self> {
         anyhow::ensure!(!cmd.network, "a batch never runs a command with a network");
         anyhow::ensure!(
             !cmd.strict_dependency_readback
@@ -88,7 +99,8 @@ impl PlannedCommand {
             stdout_to: cmd.stdout_to.clone(),
             timeout_ms: u64::try_from(cmd.timeout.as_millis()).unwrap_or(u64::MAX),
             max_file_bytes: cmd.max_file_bytes,
-            reserve_bytes,
+            reserve_bytes: reserve.bytes,
+            reserve_inodes: reserve.inodes,
             hide: hide.to_vec(),
         })
     }
@@ -121,6 +133,15 @@ impl PlannedCommand {
             .chain(&self.scratch)
             .map(PathBuf::as_path)
             .chain(self.stdout_to.iter().filter_map(|p| p.parent()))
+    }
+
+    /// What only this member may see: what it writes, and what it binds back from under a
+    /// directory its sandbox hides or covers, as [`PlannedCommand::hides`] counts them. Every
+    /// other member must hide each of these.
+    fn private(&self) -> impl Iterator<Item = &Path> {
+        let hidden = |p: &&PathBuf| self.hide.iter().any(|h| p.starts_with(h)) || local::covered(p);
+        self.writes()
+            .chain(self.binds().filter(hidden).map(PathBuf::as_path))
     }
 
     fn paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -198,6 +219,24 @@ impl Plan {
                     "member {k} binds a path that contains {}, which it must not see",
                     h.display()
                 );
+            }
+        }
+        for (j, seer) in plan.members.iter().enumerate() {
+            for (k, other) in plan.members.iter().enumerate().filter(|&(k, _)| k != j) {
+                for p in other.private() {
+                    anyhow::ensure!(
+                        seer.hides(p),
+                        "member {j} could see {}, which is member {k}'s",
+                        p.display()
+                    );
+                }
+                for p in other.writes() {
+                    anyhow::ensure!(
+                        !seer.binds().any(|b| b.starts_with(p)),
+                        "member {j} binds into {}, which member {k} writes",
+                        p.display()
+                    );
+                }
             }
         }
         Ok(plan)

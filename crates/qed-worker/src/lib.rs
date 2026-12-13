@@ -11,6 +11,7 @@ pub mod kube;
 pub mod library_replay;
 pub mod metrics;
 pub mod modules;
+pub mod pair_group;
 pub mod pisa;
 pub mod private_dependencies;
 pub mod publish;

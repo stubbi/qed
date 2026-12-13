@@ -153,6 +153,35 @@ impl Runtime {
         }))
     }
 
+    /// A replay of `env`'s library image with roots left, for tests of what it holds.
+    #[cfg(test)]
+    pub(crate) fn pending_for(env: &Environment) -> Arc<Runtime> {
+        let image = env.images.get("environment").cloned().unwrap_or_default();
+        Arc::new(Runtime {
+            identity: Arc::new(Identity {
+                environment: env.id.clone(),
+                image,
+                image_sha256: String::new(),
+                kernels: ReplayKernels {
+                    schema: String::new(),
+                    rules: 0,
+                    kernel_profile: String::new(),
+                    toolchain: String::new(),
+                    lean_githash: String::new(),
+                    module_check_sha256: String::new(),
+                    kernels: vec![],
+                },
+                kernels_sha256: String::new(),
+                modules: vec![],
+                modules_sha256: String::new(),
+            }),
+            mode: Mode::PerModule,
+            plan: vec![],
+            pending: AtomicBool::new(true),
+            sealed: AtomicBool::new(false),
+        })
+    }
+
     /// Run-room the job loops leave for the replay: one run while a root is left.
     pub fn reserved(&self) -> u32 {
         u32::from(self.pending.load(Ordering::SeqCst))

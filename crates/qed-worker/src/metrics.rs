@@ -214,6 +214,26 @@ static ROOM_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static PAIR_GROUP_MEMBERS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::new(
+            "qed_pair_group_members_total",
+            "Members that started in a pair group (ADR 0046); the share that ran again alone is \
+             qed_pair_group_reruns_alone_total over this",
+        )
+        .expect("valid metric"),
+    )
+});
+static PAIR_GROUP_RERUNS_ALONE: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::new(
+            "qed_pair_group_reruns_alone_total",
+            "Members of pair groups whose pair ran again alone because a batch sharing a sandbox \
+             gave one of their commands no outcome of their own (ADR 0046)",
+        )
+        .expect("valid metric"),
+    )
+});
 static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -416,6 +436,8 @@ pub fn init() {
     LazyLock::force(&MODULES_RECORDED);
     LazyLock::force(&MODULE_REBUILDS);
     LazyLock::force(&ROOM_WAITS);
+    LazyLock::force(&PAIR_GROUP_RERUNS_ALONE);
+    LazyLock::force(&PAIR_GROUP_MEMBERS);
     LazyLock::force(&WAITING_FOR_ROOM);
     LazyLock::force(&LONGEST_WAIT_FOR_ROOM);
     LazyLock::force(&RUN_SLOTS);
@@ -470,6 +492,16 @@ pub fn modules_recorded(visibility: &str, n: u64) {
 /// A run the cluster had no room for: its job was `queued` again or `ended`.
 pub fn room_wait(outcome: &str) {
     room_waits(outcome, 1);
+}
+
+/// `n` members start in a pair group (ADR 0046).
+pub fn pair_group_members(n: u64) {
+    PAIR_GROUP_MEMBERS.inc_by(n);
+}
+
+/// A member of a pair group runs again alone (ADR 0046, decision 5).
+pub fn pair_group_reruns_alone() {
+    PAIR_GROUP_RERUNS_ALONE.inc();
 }
 
 /// `n` jobs that waited for room were `queued` again or `ended`.
@@ -808,6 +840,8 @@ mod tests {
             );
         }
         super::room_wait("queued");
+        super::pair_group_reruns_alone();
+        super::pair_group_members(3);
         let claims = crate::room::ResourceRoom {
             hard: 8,
             left_behind: 7,
@@ -829,6 +863,8 @@ mod tests {
         }
         let text = super::render();
         assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
+        assert!(text.contains("qed_pair_group_reruns_alone_total 1"));
+        assert!(text.contains("qed_pair_group_members_total 3"));
         assert!(text.contains("qed_jobs_waiting_for_room 76"));
         assert!(text.contains("qed_jobs_waiting_for_room_longest_seconds 246"));
         assert!(text.contains("qed_verify_run_slots 1"));

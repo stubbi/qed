@@ -47,6 +47,7 @@ impl App {
             kube_executor || config.environment_images.is_empty(),
             "QED_ENVIRONMENT_IMAGES requires the Kubernetes executor"
         );
+        config.pair_groups.check(&config.executor, &environments)?;
         let inactive = config.inactive_fast_path_settings();
         for s in &inactive {
             tracing::warn!(

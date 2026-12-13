@@ -34,6 +34,8 @@ fn batch_root() -> tempfile::TempDir {
 struct Batch {
     root: tempfile::TempDir,
     members: Vec<PlannedCommand>,
+    /// The report directory's name under the root: each batch of a group has its own.
+    report: &'static str,
 }
 
 impl Batch {
@@ -41,6 +43,16 @@ impl Batch {
         Batch {
             root: batch_root(),
             members: vec![],
+            report: "report",
+        }
+    }
+
+    /// The next batch of the same group: the same root and member trees, a new report.
+    fn next(self, report: &'static str) -> Batch {
+        Batch {
+            root: self.root,
+            members: vec![],
+            report,
         }
     }
 
@@ -49,7 +61,7 @@ impl Batch {
     }
 
     fn report_dir(&self) -> PathBuf {
-        self.root.path().join("report")
+        self.root.path().join(self.report)
     }
 
     /// Member k runs `script` in its own `out/`, with its source `in/source.txt` holding
@@ -59,7 +71,9 @@ impl Batch {
         let dir = self.dir(k);
         std::fs::create_dir_all(dir.join("in")).unwrap();
         std::fs::create_dir_all(dir.join("out")).unwrap();
-        std::fs::write(dir.join("in/source.txt"), format!("secret-{k}\n")).unwrap();
+        if !dir.join("in/source.txt").exists() {
+            std::fs::write(dir.join("in/source.txt"), format!("secret-{k}\n")).unwrap();
+        }
         self.members.push(PlannedCommand {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![
@@ -76,6 +90,7 @@ impl Batch {
             timeout_ms: 20_000,
             max_file_bytes: 64 << 20,
             reserve_bytes: 1 << 20,
+            reserve_inodes: 0,
             hide: vec![self.root.path().to_path_buf()],
         });
     }
@@ -316,6 +331,74 @@ fn a_member_over_its_time_limit_is_ended_and_the_next_one_runs() {
     assert!(started.elapsed() < Duration::from_secs(60));
     assert!(r.members[0].timed_out);
     assert!(r.members[0].outcome().timed_out);
+    as_alone(&b, &r, 1);
+}
+
+/// Review of #268, round 2, L1: a member that leaves a link in its writable directory in one
+/// batch cannot have a later batch of its group mount the real tree through it.
+#[test]
+fn a_link_left_in_one_batch_never_reaches_the_next() {
+    if !nested() {
+        return;
+    }
+    let mut first = Batch::new();
+    first.add(HONEST, 0);
+    first.add("ln -s ../.. up && echo planted", 0);
+    first.run();
+    assert!(first.log(1).contains("planted"));
+    // A later step of member 1 binds the path its link now points elsewhere.
+    let mut second = first.next("report-2");
+    second.add(HONEST, 1);
+    second.add("ls -A up; cat up/m0/in/source.txt; exit 0", 0);
+    let up = second.dir(1).join("out/up");
+    second.members[1].ro.push(up);
+    let r = second.run();
+    let error = r.members[1].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("through a link"), "{r:?}");
+    assert!(!second.log(1).contains("secret-0"));
+    as_alone(&second, &r, 0);
+}
+
+/// Inodes free to an unprivileged writer on the filesystem of `path`.
+fn free_inodes(path: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs is a C struct of plain integers, for which all-zero bytes are a valid value.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs of the right size.
+    assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut s) }, 0);
+    s.f_favail as u64
+}
+
+/// Review of #274, round 1, security L1: a member that creates files in its own tree until the
+/// volume is below its inode reserve, and then fails as a build that cannot write its output
+/// does, faults. Its end is never read as a failed proof, and the next member runs as it does
+/// alone.
+#[test]
+fn a_member_that_uses_up_the_inodes_faults() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "i=0; while [ $i -lt 3000 ]; do : > f$i; i=$((i+1)); done; exit 1",
+        1,
+    );
+    b.add(HONEST, 0);
+    let free = free_inodes(&b.dir(0).join("out"));
+    if free < 10_000 {
+        // A filesystem that makes inodes as it needs them reports few or none free.
+        assert!(
+            std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+            "{free} inodes free on the batch's filesystem, and sandbox tests are required"
+        );
+        eprintln!("{free} inodes free on the batch's filesystem; the inode reserve is not tested");
+        return;
+    }
+    b.members[0].reserve_inodes = free - 1000;
+    let r = b.run();
+    let error = r.members[0].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("inodes"), "{r:?}");
     as_alone(&b, &r, 1);
 }
 

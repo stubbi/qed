@@ -30,6 +30,8 @@ pub struct Config {
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
     pub shared_module_replay: SharedModuleReplay,
+    /// Pair groups (ADR 0046); off by default.
+    pub pair_groups: crate::pair_group::Settings,
     /// The library image whose own modules the worker replays, root by root (ADR 0048). Off by
     /// default; stubbi/cloud turns it on for one admitted image.
     pub library_replay: LibraryReplaySetting,
@@ -872,6 +874,7 @@ impl Config {
                 &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
             )?,
             shared_module_replay,
+            pair_groups: crate::pair_group::Settings::from_vars(&var)?,
             library_replay,
             replay_memory_canary,
             stage_codec_canary,
