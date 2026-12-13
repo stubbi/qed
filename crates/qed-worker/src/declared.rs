@@ -110,9 +110,7 @@ impl SourceAdapter for Repositories {
         Ok(Discovery {
             project: None,
             candidates: self.0.clone(),
-            catalogue: vec![],
             cursor: json!({}),
-            refused: vec![],
         })
     }
 }
@@ -142,7 +140,7 @@ pub async fn enqueue(app: &App, projects: &[Declared]) -> anyhow::Result<usize> 
     let adapter = Repositories(found);
     let cursor = qed_core::db::registry::cursor(&app.pool, "repositories").await?;
     let d = adapter.discover(&cursor, None).await?;
-    ingest::store_and_enqueue(&app.pool, &adapter, &cursor, &d, false).await
+    ingest::store_and_enqueue(&app.pool, &adapter, &cursor, &d).await
 }
 
 #[cfg(test)]
