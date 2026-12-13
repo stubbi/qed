@@ -96,8 +96,10 @@ class SmokeVerify(unittest.TestCase):
         overlap = max(sum(a <= t < b for a, b in runs.values()) for t in times)
         self.assertGreaterEqual(overlap, 2, "the verifications ran one after another")
         self.assertLessEqual(overlap, 3, "more verifications ran at once than SMOKE_JOBS allows")
-        first = min(runs.values())[0]
-        self.assertEqual(runs["project-v4.33.1-core-accepted"][0], first, "the slowest run starts first")
+        # Runs started side by side record their start a few milliseconds apart in any order, so the
+        # slowest run is checked to start in the first wave, before any run has ended.
+        first_end = min(end for _, end in runs.values())
+        self.assertLess(runs["project-v4.33.1-core-accepted"][0], first_end, "the slowest run starts first")
         for line in ("ok: the good pair passes in v4.36.0-core", "ok: the good pair passes in v4.33.1-core",
                      *(f"ok: {env} project {case}" for env in ("v4.36.0-core", "v4.33.1-core")
                        for case in ("accepted", "weaker", "linked"))):
