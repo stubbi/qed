@@ -451,15 +451,16 @@ pub async fn record_with_intent(
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
-    // A run that took its library's compiled modules from an image whose replay it names counts
-    // its kernels only when QED holds that replay (ADR 0048).
-    let replay_held = match &a.library_replay {
-        Some(r) if listing::takes_library_modules(a) && listing::names_library_replay(a) => {
-            super::library_replay::set_holds(&mut **tx, r).await?
-        }
-        _ => true,
-    };
-    let counted = if a.claim.result == RunResult::Pass && replay_held {
+    // A run that took its library's compiled modules as given counts its kernels only when it
+    // names a replay of that library that QED holds (ADR 0048).
+    let without_replay = listing::takes_library_modules(a)
+        && match &a.library_replay {
+            Some(r) if listing::names_library_replay(a) => {
+                !super::library_replay::set_holds(&mut **tx, r).await?
+            }
+            _ => true,
+        };
+    let counted = if a.claim.result == RunResult::Pass && !without_replay {
         listing::counted_kernels(a)
     } else {
         Vec::new()
@@ -511,6 +512,7 @@ pub async fn record_with_intent(
                             verification_id: vid,
                             visibility: &visibility,
                             ancestry,
+                            without_replay,
                         },
                     )
                     .await?;
@@ -533,6 +535,7 @@ pub async fn record_with_intent(
                                 verification_id: vid,
                                 visibility: &visibility,
                                 ancestry,
+                                without_replay,
                             },
                         )
                         .await?;
@@ -622,6 +625,10 @@ struct Listing<'a> {
     visibility: &'a str,
     /// The run's commit's ancestors (`RunOutput::ancestry`).
     ancestry: &'a [String],
+    /// The run took its library's compiled modules as given and names no replay of them that QED
+    /// holds, so it counts no kernel (ADR 0048). Its kernels did accept it: like a fault, it takes
+    /// the place of no theorem whose status rests on counted kernels.
+    without_replay: bool,
 }
 
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
@@ -632,7 +639,10 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     // whoever submitted it and whenever, adds a run to the history and never takes the theorem
     // back to that commit's statement (COR2-02). Commit dates are not used: a repository can
     // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
-    // created later.
+    // created later. A run without a replay of its library (`without_replay`) adds a run to the
+    // history and leaves a theorem whose status rests on counted kernels (verified, conditional,
+    // open) on the run that gave it: after a new kernel binary, the daily sample's re-runs count no
+    // kernel until the new replay is sealed.
     let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
@@ -657,6 +667,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
              where cur.id = theorems.latest_verification_id and cc.id <> nc.id
                and (cur.build_id is null or nv.build_id is null)
                and cc.created_at > nc.created_at)
+           and not ($12 and theorems.status in ('verified', 'conditional', 'open'))
          returning id",
     )
     .bind(l.project_id)
@@ -670,6 +681,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
     .bind(l.ancestry)
+    .bind(l.without_replay)
     .fetch_optional(&mut **tx)
     .await?;
     if moved.is_none() {
@@ -921,6 +933,7 @@ mod tests {
                         verification_id: vid,
                         visibility: "public",
                         ancestry: &[],
+                        without_replay: false,
                     },
                 )
                 .await
@@ -1341,7 +1354,18 @@ mod tests {
         let v = theorem(&pool, "Demo.t").await.unwrap().1;
         assert_note(pool.clone(), v, true).await;
 
-        // The replay passes over every module, and the worker seals the set.
+        let sealed = sealed_replay(&pool, &local).await;
+        record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
+        let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
+        assert_eq!(status, "verified");
+        assert_note(pool.clone(), v, false).await;
+    }
+
+    /// The replay of `local`'s image passes over its one root, and the worker seals the set.
+    async fn sealed_replay(
+        pool: &sqlx::PgPool,
+        local: &crate::library_replay::LibraryReplaySet,
+    ) -> crate::library_replay::LibraryReplaySet {
         let modules: Vec<String> = vec!["A".into(), "B".into()];
         let image = crate::library_replay::image_sha256(&local.image)
             .unwrap()
@@ -1357,14 +1381,14 @@ mod tests {
             mode: "per-module",
         };
         let run = Uuid::new_v4();
-        crate::db::library_replay::claim(&pool, &root, run, "w", 60)
+        crate::db::library_replay::claim(pool, &root, run, "w", 60)
             .await
             .unwrap()
             .unwrap();
         let record = serde_json::json!({"root": "A..B", "result": "pass"});
         let sha = crate::canonical::sha256_of(&record).unwrap();
         assert!(
-            crate::db::library_replay::finish(&pool, run, "w", "pass", "", &sha, &record)
+            crate::db::library_replay::finish(pool, run, "w", "pass", "", &sha, &record)
                 .await
                 .unwrap()
         );
@@ -1372,14 +1396,76 @@ mod tests {
             records: vec![],
             ..local.clone()
         };
-        let sealed = crate::db::library_replay::seal(&pool, &template, &image, &modules)
+        crate::db::library_replay::seal(pool, &template, &image, &modules)
             .await
             .unwrap()
-            .unwrap();
-        record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
-        let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
-        assert_eq!(status, "verified");
-        assert_note(pool.clone(), v, false).await;
+            .unwrap()
+    }
+
+    /// A passing library run that counts no kernel only because it names no replay QED holds for
+    /// its kernels, as the daily sample's re-run after a new kernel binary does, takes the place of
+    /// no theorem whose status rests on counted kernels (ADR 0048). It still replaces an unlisted
+    /// one.
+    #[tokio::test]
+    async fn a_run_without_a_replay_of_its_kernels_changes_no_listing() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let local = crate::library_replay::tests::set();
+        crate::db::library_replay::tests::environment(&pool, &local.environment).await;
+        let sealed = sealed_replay(&pool, &local).await;
+        let mut open = theorem_row("Demo.u", None, "True");
+        open.axioms = vec!["sorryAx".into()];
+        open.sorry_in_proof = true;
+        let rows = [
+            theorem_row("Demo.t", None, "True"),
+            open,
+            theorem_row("Demo.w", None, "True"),
+        ];
+        let listed = record_run(&pool, pid, &library_run(&sealed, true), &rows[..2]).await;
+        let kept = [("Demo.t", "verified"), ("Demo.u", "open")];
+        for (name, status) in kept {
+            assert_eq!(theorem(&pool, name).await.unwrap(), (status.into(), listed));
+        }
+
+        // A new binary of a counted kernel: no sealed set names it yet.
+        let mut rebuilt = library_run(&sealed, true);
+        rebuilt.steps[1]
+            .outputs
+            .insert("binary_sha256".into(), serde_json::json!("9".repeat(64)));
+        let rebuilt = rebuilt.seal().unwrap();
+        // A run that names no set, and one that names a set QED does not hold.
+        let unnamed = library_run(&sealed, false);
+        let mut unheld_set = sealed.clone();
+        unheld_set.kernels_sha256 = "8".repeat(64);
+        let unheld = library_run(&unheld_set, true);
+        for a in [rebuilt, unnamed, unheld] {
+            let v = record_run(&pool, pid, &a, &rows).await;
+            for (name, status) in kept {
+                assert_eq!(
+                    theorem(&pool, name).await.unwrap(),
+                    (status.into(), listed),
+                    "{name} stays on the run that gave its status"
+                );
+            }
+            assert_eq!(
+                theorem(&pool, "Demo.w").await.unwrap(),
+                ("unchecked".into(), v),
+                "an unlisted theorem moves to the newer run"
+            );
+        }
+
+        // A run that names the held set moves them all, as before.
+        let v = record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
+        for (name, status) in [
+            ("Demo.t", "verified"),
+            ("Demo.u", "open"),
+            ("Demo.w", "verified"),
+        ] {
+            assert_eq!(theorem(&pool, name).await.unwrap(), (status.into(), v));
+        }
     }
 
     #[tokio::test]
