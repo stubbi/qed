@@ -524,7 +524,8 @@ and `wire_bytes`, excluding plan and index bytes and retransmissions. Input size
 completed by the attempt, including a shared pair batch if this attempt ran it. Another
 step waiting for that batch records no bytes for the same copy. Missing fields are not
 measurements. Keep raw as the default pending actual production measurements. The optional gzip
-staging trial requires the exact shared replay canary (ADR 0034). The worker fixes its codec for
+staging trial applies only to the runs a `canary:` or `env:` shared replay selector picks (ADRs
+0034, 0047). The worker fixes its codec for
 the entire run, including preparation, both collectors and all retries. A different choice for the
 same run faults before staging; other runs retain the global raw codec.
 
@@ -845,6 +846,16 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   requires separate hosted and production qualification before a general rollout.
   Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
   and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
+  Only the worker's own configuration enables the mode, never a request. `QED_SHARED_MODULE_REPLAY`
+  selects one exact pair (`canary:`, by its input fingerprint) or every pair run in one environment
+  with one admitted library image (`env:`, ADR 0047), matched against the run's loaded environment
+  ID and its bound library pin. Another environment, another library digest, a project and a
+  source keep one process per module. Within that scope, `QED_REPLAY_MEMORY_CANARY=5Gi` runs a
+  counted shared kernel at 5 GiB first. Any unsuccessful outcome there, a rejection included,
+  runs the same command once more in full at 10 GiB, and only that result decides the check. A
+  full shared attempt that runs out of memory replays the modules again one process per module
+  at 10 GiB, and that result decides. Without enough time left for its retry, the step faults.
+  The step's outputs record each attempt (`replay_memory_canary`, `shared_module_fallback`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.
