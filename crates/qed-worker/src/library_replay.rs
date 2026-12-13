@@ -253,6 +253,8 @@ async fn next(
     let failed = rows.iter().any(|r| r.outcome.state == "fail");
     let mut due = Vec::new();
     let mut left = false;
+    // A planned root that faulted on each of its attempts: no set can cover this plan.
+    let mut stuck = None;
     for root in &rt.plan {
         let sha = root.modules_sha256();
         match by_key.get(&(root.root.as_str(), sha.as_str())) {
@@ -265,7 +267,9 @@ async fn next(
                 states.push((r.outcome.state.as_str(), 1));
                 match r.outcome.state.as_str() {
                     "pass" | "fail" => {}
-                    "fault" if r.attempts >= db::MAX_ATTEMPTS && !r.claimable => {}
+                    "fault" if r.attempts >= db::MAX_ATTEMPTS && !r.claimable => {
+                        stuck.get_or_insert(root.root.as_str());
+                    }
                     _ => {
                         left = true;
                         if r.claimable {
@@ -277,15 +281,22 @@ async fn next(
         }
     }
     crate::metrics::library_replay(&id.environment, &states, sealed);
-    // A rejected root means no run in the image lists: the rest would cost hours for nothing.
-    let left = left && !failed && !sealed;
+    // A rejected root, or one that faulted on each attempt, means no set covers this plan and no
+    // run in the image lists: the rest would cost hours for nothing, and would keep the queue
+    // waiting for a set that cannot come.
+    let left = left && !failed && stuck.is_none() && !sealed;
     rt.pending.store(left, Ordering::SeqCst);
     if failed && !rows.is_empty() {
         tracing::error!(environment = %id.environment,
             "a root of the library replay failed; no run in this image lists, and no more roots run");
+    } else if let Some(root) = stuck.filter(|_| !sealed) {
+        tracing::error!(environment = %id.environment, %root,
+            "a root of the library replay faulted on each of its attempts; no set can be sealed, no \
+             more roots run, and the verify jobs held for the replay run without one");
     }
     if !left {
-        // Sealed, failed, or nothing left that could run: the held verify jobs run now.
+        // Sealed, failed, stuck on a fault, or nothing left that could run: the held verify jobs
+        // run now.
         let due = db::release_holds(&app.pool, None).await?;
         if due > 0 {
             tracing::info!(environment = %id.environment, due,

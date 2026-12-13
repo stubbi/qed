@@ -93,7 +93,10 @@ Three facts follow.
    past them is a fault too. A fault is tried again after a backoff, three attempts in all, and
    then stays. A root the cluster had no room for waits without using an attempt. A root whose
    worker stopped is taken over when its lease runs out, and ends as a fault after its last
-   attempt. A failed root stops the replay: no run in the image can list.
+   attempt. A failed root stops the replay: no run in the image can list. So does a root that
+   faulted on each of its three attempts, since no set can cover the plan without it: the replay
+   ends without a set, no other root runs, and the job loops leave it no room. Its rows stay, and
+   a later plan whose roots coincide (another `N` or mode) reuses them.
 
    A root that failed wrongly, by a fault in a kernel or in `qed-modcheck`, keeps its row and its
    record, which show what ran. No command changes a root's verdict or runs the root again under
@@ -121,7 +124,8 @@ Three facts follow.
    verify job whose run would take its compiled modules from the image is put back before its run
    begins, without using an attempt (`db::library_replay::hold_job`). A run there would name no
    replay and list nothing, and would have to run again to list. The job and its queued candidate
-   say why. When the set is sealed, or the replay ends without one, the worker makes those jobs due
+   say why. When the set is sealed, or the replay ends without one (a failed root, or a root that
+   faulted on each attempt, decision 4), the worker makes those jobs due
    at once (`release_holds`). A held job is claimed again after six hours at most and held again
    while the replay goes on. A worker that runs no replay of its environment lets it go when it
    starts. Jobs of other environments run as before.

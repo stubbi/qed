@@ -314,7 +314,8 @@ and the step memory of a run.
   `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
   the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
   check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
-  A root that failed wrongly keeps its row; the way back is a fix that changes `kernels_sha256`,
+  A root that faulted on each of its attempts stops the replay too: no set can cover the image,
+  and the held verify jobs run without one. A root that failed wrongly keeps its row; the way back is a fix that changes `kernels_sha256`,
   and a new replay under it (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
   seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,

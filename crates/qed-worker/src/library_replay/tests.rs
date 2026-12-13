@@ -470,3 +470,111 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
             .contains(&run_id.to_string())
     );
 }
+
+/// Once a planned root has faulted three times, no set can be sealed for this plan: the replay
+/// ends without one. Its run room and the verify jobs it held are let go at once, and no other
+/// root runs.
+#[tokio::test]
+async fn a_root_that_faults_for_good_ends_the_replay_and_lets_its_jobs_go() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    assert!(rt.plan.len() > 1, "other roots are left");
+    let root = &rt.plan[0];
+    let sha = root.modules_sha256();
+    for _ in 0..db::MAX_ATTEMPTS {
+        let run_id = Uuid::new_v4();
+        let row = db::Root {
+            image_sha256: &rt.identity.image_sha256,
+            kernels_sha256: &rt.identity.kernels_sha256,
+            root: &root.root,
+            modules_sha256: &sha,
+            environment_id: &rt.identity.environment,
+            kernel_profile: &rt.identity.kernels.kernel_profile,
+            modules: &root.modules,
+            mode: rt.mode.as_str(),
+        };
+        db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = serde_json::json!({"root": root.root, "result": "fault"});
+        let record_sha = qed_core::canonical::sha256_of(&record).unwrap();
+        assert!(
+            db::finish(
+                &pool,
+                run_id,
+                &app.config.worker_id,
+                "fault",
+                "time limit",
+                &record_sha,
+                &record
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("update library_replays set run_after = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // A verify job of the environment, held while the replay was pending.
+    sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', 'e', 'pair', '{}', 'queued') returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let job: Uuid =
+        sqlx::query_scalar("insert into jobs (kind, payload) values ('verify', $1) returning id")
+            .bind(serde_json::json!({"candidate": candidate.to_string()}))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let claimed = qed_core::db::jobs::claim(
+        &pool,
+        &app.config.worker_id,
+        &["verify".to_string()],
+        &["M".to_string()],
+        60,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.id, job);
+    assert!(
+        db::hold_job(&pool, job, &app.config.worker_id, &rt.identity.environment)
+            .await
+            .unwrap()
+    );
+    assert_eq!(rt.reserved(), 1);
+
+    assert_eq!(run_all(&app, &rt).await, 0, "no other root runs");
+    assert_eq!(rt.reserved(), 0, "the replay holds no room");
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(!rt.holds(&env), "no job waits for it");
+    let due: bool = sqlx::query_scalar("select run_after <= now() from jobs where id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(due, "the held job is due at once");
+    let rows = db::roots(
+        &pool,
+        &rt.identity.image_sha256,
+        &rt.identity.kernels_sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(!t.path().join("kernel-a.log").exists());
+    assert!(named_set(&app, &env).await.is_none());
+}
