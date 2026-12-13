@@ -83,8 +83,9 @@ verifier hand-off while the derivation names another verifier. On 13 Dec product
    about 9,900 pairs of the import were queued in class M, weeks of work at the pilot's 12 pairs an
    hour. `qed-worker prioritize-batch <batch-id> --priority <n>` gives the queued jobs of one
    verification batch another priority; lower runs first, and jobs that started keep theirs. It
-   changes when a run starts, never what a run checks or a verdict. The owner runs it in the
-   worker pod, as they issue verification credentials.
+   changes when a run starts, never what a run checks or a verdict. A client still cannot choose
+   a priority (ADR 0017). The owner runs it in the worker pod, as they issue verification
+   credentials.
 
 ## Gates
 

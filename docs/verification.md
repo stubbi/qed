@@ -847,9 +847,9 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
   and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
   Only the worker's own configuration enables the mode, never a request. `QED_SHARED_MODULE_REPLAY`
-  selects one exact pair (`canary:`, by its input fingerprint) or every pair run in one environment
-  with one admitted library image (`env:`, ADR 0047), matched against the run's loaded environment
-  ID and its bound library pin. Another environment, another library digest, a project and a
+  selects exact pairs (`canary:`, by their input fingerprints, at most 128) or every pair run in
+  one environment with one admitted library image (`env:`, ADR 0047), matched against the run's
+  loaded environment ID and its bound library pin. Another environment, another library digest, a project and a
   source keep one process per module. Within that scope, `QED_REPLAY_MEMORY_CANARY=5Gi` runs a
   counted shared kernel at 5 GiB first. Any unsuccessful outcome there, a rejection included,
   runs the same command once more in full at 10 GiB, and only that result decides the check. A
