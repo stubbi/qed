@@ -142,12 +142,12 @@ pub async fn claim_elastic(
     room_budget: Option<i64>,
 ) -> anyhow::Result<Option<ElasticClaim>> {
     ensure!(
-        kinds.len() <= 3
+        kinds.len() <= 4
             && kinds
                 .iter()
                 .enumerate()
                 .all(
-                    |(i, kind)| ["verify", "sweep", "ingest"].contains(&kind.as_str())
+                    |(i, kind)| ["verify", "sweep", "ingest", "publish"].contains(&kind.as_str())
                         && !kinds[..i].contains(kind)
                 ),
         "unsupported elastic job kinds"
