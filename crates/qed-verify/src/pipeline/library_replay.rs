@@ -120,7 +120,7 @@ pub async fn run_library_root(
     // 3. Every counted module kernel on the root's targets.
     if root.declares_nothing.is_none() {
         let axioms: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
-        let replayed = kernels(
+        let prepared = prepare_kernels(
             &rec,
             ctx,
             rec.next_idx(),
@@ -135,6 +135,7 @@ pub async fn run_library_root(
             &axioms,
         )
         .await;
+        let replayed = dispatch_kernels_judged(&rec, prepared, classify_library_kernel).await;
         rec.record_all(replayed)?;
     }
     let steps = rec.steps;
@@ -228,7 +229,7 @@ async fn check_and_count(
             StepKind::Analyze,
             c,
             true,
-            classify_module_check,
+            classify_library_module_check,
             BTreeMap::new(),
         )
         .await;
@@ -297,3 +298,113 @@ fn read_report(report: &Path, root: &Root, parts: &BTreeMap<String, bool>) -> Re
     }
     Ok(seen.values().map(|l| l.constants).sum())
 }
+
+// A root's pass or fail is final and decides every run in the image (ADR 0048), so a library root
+// counts exit 1 as a rejection only when the log shows the verdict. Lean's programs also exit 1 on
+// an uncaught exception that is no verdict (a file that could not be read under memory pressure,
+// ADR 0026; a module not found) and when the kernel runs out of time, memory or stack. Those are
+// faults, which the worker tries again. Only the first 256 KiB of a step's log are read: a verdict
+// past them is a fault too, never a pass.
+
+/// Kernel errors about the kernel's own resources: no verdict on a module.
+const RESOURCE_ERRORS: [&str; 4] = [
+    "(kernel) deterministic timeout",
+    "(kernel) excessive memory consumption",
+    "(kernel) deep recursion detected",
+    "(kernel) interrupted",
+];
+
+/// The replay's own checks that an inductive type's constructors and recursors are those the
+/// kernel made of it (`Lean.Environment.replay`).
+const REPLAY_CHECKS: [&str; 4] = [
+    "Invalid constructor ",
+    "No such constructor ",
+    "Invalid recursor ",
+    "No such recursor ",
+];
+
+/// What one line of a kernel's log says about the modules it replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelLine {
+    /// The kernel, the import or the replay refused a module's data.
+    Verdict,
+    /// The kernel ran out of a resource.
+    Resource,
+}
+
+fn kernel_line(line: &str) -> Option<KernelLine> {
+    let l = line.trim_end();
+    let l = l.strip_prefix("uncaught exception: ").unwrap_or(l);
+    if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
+        Some(KernelLine::Resource)
+    } else if l.starts_with("(kernel) ")
+        || (l.starts_with("import ") && l.contains(" failed, environment already contains '"))
+        || REPLAY_CHECKS.iter().any(|c| l.starts_with(c))
+    {
+        Some(KernelLine::Verdict)
+    } else {
+        None
+    }
+}
+
+/// A library root's kernel step: exit 1 is a rejection only with a kernel verdict in its log, and
+/// a fault otherwise. Every other ending is judged as a run's kernel step is.
+fn classify_library_kernel(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    if o.exit_code != Some(1) {
+        return classify_kernel(o, head, work);
+    }
+    let text = String::from_utf8_lossy(head);
+    // A captured retry head starts with the process's own bytes; any other with the command.
+    let lines = || text.lines().skip(usize::from(o.retry_log_head.is_none()));
+    let clip = |l: &str| l.trim().chars().take(300).collect::<String>();
+    let mut resource = None;
+    for line in lines() {
+        match kernel_line(line) {
+            Some(KernelLine::Verdict) => {
+                return (
+                    StepVerdict::Rejected,
+                    format!("the kernel rejected it (exit 1): {}", clip(line)),
+                );
+            }
+            Some(KernelLine::Resource) => resource = resource.or(Some(line)),
+            None => {}
+        }
+    }
+    let why = match resource {
+        Some(line) => format!(
+            "the kernel ran out of time, memory or stack (exit 1), which is no verdict: {}",
+            clip(line)
+        ),
+        None => {
+            let last = lines().filter(|l| !l.trim().is_empty()).last();
+            format!(
+                "the kernel exited with 1 and its log shows no kernel verdict, which is no \
+                 verdict: {}",
+                last.map_or_else(|| "no output".to_string(), clip)
+            )
+        }
+    };
+    (StepVerdict::Fault, why)
+}
+
+/// A library root's `check:modules`: exit 1 is a rejection only with `qed-modcheck`'s refusal on
+/// its output, and a fault otherwise.
+fn classify_library_module_check(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    let refused = String::from_utf8_lossy(head).lines().any(|l| {
+        l.starts_with("a module's parts disagree: ")
+            || l.starts_with("a module's names and constants disagree: ")
+    });
+    if o.exit_code == Some(1) && !refused {
+        return (
+            StepVerdict::Fault,
+            format!(
+                "the module check exited with 1 without refusing a module, which is no verdict: {}",
+                first_error(head, work)
+            ),
+        );
+    }
+    classify_module_check(o, head, work)
+}
+
+#[cfg(test)]
+mod tests;

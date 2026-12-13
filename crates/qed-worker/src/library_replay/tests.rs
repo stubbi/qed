@@ -40,8 +40,9 @@ fn library(root: &Path) -> PathBuf {
 }
 
 /// The stand-in tools. `qed-modcheck --report` reports what the files are and one constant per
-/// module, none in `Pkg` unless `$root/umbrella-declares` exists; a kernel fails the target named
-/// in `$root/reject-<kernel>`.
+/// module, none in `Pkg` unless `$root/umbrella-declares` exists. A kernel rejects the target named
+/// in `$root/reject-<kernel>`, as Lean's kernel says so, and exits 1 on the target named in
+/// `$root/crash-<kernel>` with an uncaught exception that is no verdict.
 fn tools(root: &Path) {
     let tools = root.join("tools");
     std::fs::create_dir_all(&tools).unwrap();
@@ -68,7 +69,15 @@ done"#
             &tools.join(k),
             &format!(
                 r#"echo "$*" >> {r}/{k}.log
-if [ -f {r}/reject-{k} ] && [ "$1" = "$(cat {r}/reject-{k})" ]; then exit 1; fi
+if [ -f {r}/reject-{k} ] && [ "$1" = "$(cat {r}/reject-{k})" ]; then
+  echo "uncaught exception: while replaying declaration '$1.bad':"
+  echo "(kernel) declaration type mismatch, '$1.bad' has type True but is expected to have type False"
+  exit 1
+fi
+if [ -f {r}/crash-{k} ] && [ "$1" = "$(cat {r}/crash-{k})" ]; then
+  echo "uncaught exception: failed to read file '$1.olean', invalid header"
+  exit 1
+fi
 exit 0"#
             ),
         );
@@ -292,6 +301,58 @@ async fn a_rejected_root_stops_the_replay_and_no_run_lists() {
             .await
             .unwrap();
     assert!(reason.contains("kernel:kernel-b"), "{reason}");
+    assert!(
+        reason.contains("(kernel) declaration type mismatch"),
+        "{reason}"
+    );
+}
+
+/// A kernel that exits 1 without a kernel verdict, as Lean does on a file it could not read under
+/// memory pressure, gives no verdict on the library: its root is a fault, tried again until its
+/// attempts run out, and never a final fail.
+#[tokio::test]
+async fn a_kernel_that_exits_1_without_a_verdict_faults_its_root() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("crash-kernel-b"), "Other").unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    for _ in 0..db::MAX_ATTEMPTS {
+        run_all(&app, &rt).await;
+        sqlx::query("update library_replays set run_after = now() where state = 'fault'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let s = states(&pool, &rt).await;
+    assert!(!s.values().any(|v| v == "fail"), "{s:?}");
+    let rows = db::roots(
+        &pool,
+        &rt.identity.image_sha256,
+        &rt.identity.kernels_sha256,
+    )
+    .await
+    .unwrap();
+    let fault = rows
+        .iter()
+        .find(|r| r.outcome.state == "fault")
+        .expect("a fault");
+    assert_eq!(fault.attempts, db::MAX_ATTEMPTS);
+    assert!(fault.outcome.modules.contains(&"Other".to_string()));
+    let reason: String =
+        sqlx::query_scalar("select reason from library_replays where state = 'fault'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(reason.contains("shows no kernel verdict"), "{reason}");
+    assert!(named_set(&app, &env).await.is_none());
+    // Each attempt ran the kernel again.
+    let b = std::fs::read_to_string(t.path().join("kernel-b.log")).unwrap();
+    let tried = b.lines().filter(|l| *l == "Other").count();
+    assert_eq!(tried, db::MAX_ATTEMPTS as usize, "{b}");
 }
 
 #[tokio::test]

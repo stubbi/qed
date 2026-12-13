@@ -1679,6 +1679,15 @@ async fn prepare_kernels(
 }
 
 async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<StepRecord> {
+    dispatch_kernels_judged(rec, prepared, classify_kernel).await
+}
+
+/// The kernel steps of `prepared`, each judged by `classify` from its exit and its log.
+async fn dispatch_kernels_judged(
+    rec: &Recorder<'_>,
+    prepared: PreparedKernels,
+    classify: fn(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+) -> Vec<StepRecord> {
     let PreparedKernels {
         mut records,
         commands,
@@ -1699,7 +1708,7 @@ async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<
                     StepKind::Kernel,
                     cmd,
                     counts,
-                    classify_kernel,
+                    classify,
                     outputs,
                     fallback,
                 )
