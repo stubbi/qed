@@ -385,3 +385,52 @@ fn a_member_short_of_inodes_does_not_start_and_ending_below_them_faults() {
     let why = r.members[2].not_started.clone().unwrap_or_default();
     assert!(why.contains("inodes"), "{r:?}");
 }
+
+/// Review of #274, round 1, security L5: every member hides what another member writes, and what
+/// another member binds back from under a hidden directory. A plan that leaves one out, or lets a
+/// member bind into another's tree, runs nothing. Paths the members share outside the hidden
+/// directories, such as the toolchain, are bound by each.
+#[test]
+fn a_plan_in_which_a_member_could_see_another_is_refused() {
+    let root = Path::new("/var/lib/qed-group");
+    let own = |k: usize| {
+        let mut m = member(&["true"], &[]);
+        m.ro.push(root.join(format!("m{k}/in")));
+        m.ro.push(PathBuf::from("/usr/lib/lean"));
+        m.rw.push(root.join(format!("m{k}/out")));
+        m.stdout_to = Some(root.join(format!("m{k}/log/stdout")));
+        m.hide.push(root.to_path_buf());
+        m
+    };
+    let parse = |members: Vec<PlannedCommand>| {
+        Plan::parse(&serde_json::to_vec(&Plan::new(members)).unwrap())
+    };
+    assert!(parse(vec![own(0), own(1)]).is_ok());
+
+    // Nothing under the group's tree is shared, not even an input both read.
+    let shared = root.join("shared/lib");
+    let (mut a, mut b) = (own(0), own(1));
+    a.ro.push(shared.clone());
+    b.ro.push(shared.clone());
+    assert!(parse(vec![a, b]).is_err());
+
+    // Member 1 hides nothing of the group's tree.
+    let mut blind = own(1);
+    blind.hide.clear();
+    blind.hide.push(PathBuf::from("/var/lib/elsewhere"));
+    let e = parse(vec![own(0), blind]).unwrap_err().to_string();
+    assert!(e.contains("member 1 could see"), "{e}");
+
+    // Member 1 binds member 0's outputs, its standard output's directory, or its input.
+    for path in [
+        root.join("m0/out"),
+        root.join("m0/out/sub"),
+        root.join("m0"),
+        root.join("m0/log"),
+        root.join("m0/in"),
+    ] {
+        let mut reads = own(1);
+        reads.ro.push(path.clone());
+        assert!(parse(vec![own(0), reads]).is_err(), "{}", path.display());
+    }
+}

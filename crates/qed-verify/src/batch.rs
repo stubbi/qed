@@ -135,6 +135,14 @@ impl PlannedCommand {
             .chain(self.stdout_to.iter().filter_map(|p| p.parent()))
     }
 
+    /// What only this member may see: what it writes, and what it binds back from under a
+    /// directory its sandbox hides. Every other member must hide each of these.
+    fn private(&self) -> impl Iterator<Item = &Path> {
+        let hidden = |p: &&PathBuf| self.hide.iter().any(|h| p.starts_with(h));
+        self.writes()
+            .chain(self.binds().filter(hidden).map(PathBuf::as_path))
+    }
+
     fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.binds()
             .chain(&self.hide)
@@ -210,6 +218,24 @@ impl Plan {
                     "member {k} binds a path that contains {}, which it must not see",
                     h.display()
                 );
+            }
+        }
+        for (j, seer) in plan.members.iter().enumerate() {
+            for (k, other) in plan.members.iter().enumerate().filter(|&(k, _)| k != j) {
+                for p in other.private() {
+                    anyhow::ensure!(
+                        seer.hides(p),
+                        "member {j} could see {}, which is member {k}'s",
+                        p.display()
+                    );
+                }
+                for p in other.writes() {
+                    anyhow::ensure!(
+                        !seer.binds().any(|b| b.starts_with(p)),
+                        "member {j} binds into {}, which member {k} writes",
+                        p.display()
+                    );
+                }
             }
         }
         Ok(plan)
