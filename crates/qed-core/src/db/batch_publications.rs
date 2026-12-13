@@ -232,6 +232,16 @@ async fn queue_publish_job(tx: &mut Transaction<'_, Postgres>, source: Uuid) -> 
     Ok(())
 }
 
+/// The lock a request for a source and the source's refusal take, so that no item requested
+/// meanwhile waits for a source QED refused. An advisory lock: the site may not lock the row.
+async fn lock_source(tx: &mut Transaction<'_, Postgres>, source: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("qed:publication-source:{source}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn owned_batch(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
@@ -344,14 +354,20 @@ pub async fn publish(
     .bind(&source.commit)
     .execute(&mut *tx)
     .await?;
-    let (source_id, source_state, reason, detail): (Uuid, String, Option<String>, Option<String>) =
-        sqlx::query_as(
-            "select id, state, reason, detail from publication_sources where repo_key = $1 and commit = $2",
-        )
-        .bind(&repo_key)
-        .bind(&source.commit)
-        .fetch_one(&mut *tx)
-        .await?;
+    let source_id: Uuid = sqlx::query_scalar(
+        "select id from publication_sources where repo_key = $1 and commit = $2",
+    )
+    .bind(&repo_key)
+    .bind(&source.commit)
+    .fetch_one(&mut *tx)
+    .await?;
+    // Either a refusal of the source sees the rows this inserts, or this sees the refusal.
+    lock_source(&mut tx, source_id).await?;
+    let (source_state, reason, detail): (String, Option<String>, Option<String>) =
+        sqlx::query_as("select state, reason, detail from publication_sources where id = $1")
+            .bind(source_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if !new.is_empty() {
         // A source QED already refused refuses its new items at once: no check runs again.
         let refused = source_state == "refused";
@@ -620,6 +636,7 @@ pub async fn refuse(
     detail: &str,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    lock_source(&mut tx, id).await?;
     if !current_check(&mut tx, id, check_id).await? {
         return Ok(false);
     }
@@ -664,6 +681,24 @@ pub type Settled = BTreeMap<&'static str, usize>;
 /// page in a transaction of its own. Items with a withdrawal are left alone.
 pub async fn settle(pool: &PgPool, source: &Source, page: i64) -> anyhow::Result<Settled> {
     let mut settled = Settled::new();
+    if source.state == "refused" {
+        // A refusal settles its items; this catches any it could not see.
+        let n = sqlx::query(
+            "update batch_publications set state = 'source_refused', reason = $2, detail = $3,
+                 updated_at = now()
+             where source_id = $1 and state = 'checking_source'",
+        )
+        .bind(source.id)
+        .bind(&source.reason)
+        .bind(&source.detail)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            settled.insert("source_refused", n as usize);
+        }
+        return Ok(settled);
+    }
     if source.state != "confirmed" {
         return Ok(settled);
     }

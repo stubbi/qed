@@ -923,6 +923,22 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
         Begin::Settled
     );
     assert!(!refuse(&s.worker, id, check, "x", "y").await.unwrap());
+    // An item that waits for a refused source, as one inserted while the refusal ran would, is
+    // refused when the source is settled.
+    sqlx::query("insert into batch_publications (batch_id, ordinal, source_id) values ($1, 2, $2)")
+        .bind(s.batch)
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let refused_source = source(&s.worker, id).await.unwrap().unwrap();
+    assert_eq!(
+        settle(&s.worker, &refused_source, 100)
+            .await
+            .unwrap()
+            .get("source_refused"),
+        Some(&1)
+    );
     // A new item from the refused source is refused at once, with no job.
     let jobs = |pool: PgPool| async move {
         sqlx::query_scalar::<_, i64>("select count(*) from jobs where kind = 'publish'")
