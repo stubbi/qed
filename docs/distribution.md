@@ -253,7 +253,7 @@ what its authors say. No sign-in is needed.
 | Source channels: Formal-conjectures, Lean Pool, Equational, Carleson, Physlib, CSLib, Sphere packing | Medium. Tell maintainers how their project appears. | Text B, one per channel, only after QED lists the project | Owner | As each source goes live |
 | Source maintainers by GitHub issue | Needed for licences: `plby/lean-proofs`, `harmonic-ai/IMO2025`; consent: PutnamBench, Kimina | Text C | Owner | Before listing those |
 | Lean community website | Low. [Lean projects](https://leanprover-community.github.io/lean_projects.html) lists Mathlib-dependent projects from `scripts/downstream_repos.yml`; QED is not one. The community blog takes posts (example: [SpherePacking 1](https://leanprover-community.github.io/blog/posts/SpherePacking-1)); how to propose one: unconfirmed. | Nothing now | | |
-| Reservoir | None. It indexes Lean packages automatically ([criteria](https://reservoir.lean-lang.org/inclusion-criteria)); QED is a service. Since ADR 0043 QED does not read it; packages reach QED through the API. | Nothing | | |
+| Reservoir | None. It indexes Lean packages automatically ([criteria](https://reservoir.lean-lang.org/inclusion-criteria)); QED is a service. Since ADR 0043 QED does not read it. A package is listed when the operator declares it in `QED_PROJECTS`; batch results through the API stay private until the publication step of ADR 0017 exists. | Nothing | | |
 | best-of-lean4 | Unconfirmed format; it lists repositories ([list](https://github.com/34j/best-of-lean4/blob/main/README.md)). Only if QED's repository is public. | One entry | Agent drafts, owner opens | Later |
 | Hacker News | Show HN is "for something you've made that other people can play with"; no signup barriers; the poster must be "around to discuss"; "don't ask friends to upvote or comment" ([Show HN](https://news.ycombinator.com/showhn.html)) | Text D | Owner | After Zulip feedback is handled |
 | Mathstodon | A Mastodon server for mathematics ([AMS blog post](https://blogs.ams.org/blogonmathblogs/2017/06/08/twitter-but-for-math-with-toots/), not read); server rules not read | Text E | Owner | Same week as HN |
@@ -281,7 +281,7 @@ statement, the commit, the toolchain and the commands to reproduce the check.
 Listed so far: {N} theorems from {sources}. Every run is in an append-only log whose head is signed
 (https://qedsquare.com/log). There is an API (https://qedsquare.com/api/v1) and an MCP server (https://qedsquare.com/mcp).
 
-If you maintain one of these projects and want a different credit line, or want it removed, reply here.
+If you maintain one of these projects and want it described differently, or removed, reply here.
 Corrections to descriptions are welcome. Verdicts come only from the verifier.
 ```
 
@@ -289,8 +289,8 @@ Corrections to descriptions are welcome. Verdicts come only from the verifier.
 
 ```text
 QED now lists {project} at {commit} ({toolchain}): {n} theorems passed in all six kernels, {m} are conditional
-on {axioms}, {k} did not pass ({reason}). Page: {url}. The credit line reads "{credit}". If that is wrong, or you
-would rather not be listed, say so here.
+on {axioms}, {k} did not pass ({reason}). Page: {url}. It links your repository, the commit and its licence. If
+something there is wrong, or you would rather not be listed, say so here.
 ```
 
 ### Text C: licence or consent request (GitHub issue)

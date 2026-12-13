@@ -89,10 +89,12 @@ image digests of every component.
 Breadth first: every theorem in Mathlib, Physlib and CSLib at each release tag, and every package in
 Reservoir with an open licence. Then public repositories with large results, such as FLT, Carleson,
 sphere packing, PFR, the Equational Theories Project and the Navier–Stokes and Euler repositories.
-docs/sources.md lists each source with its licence, size and cost class. These sources reach QED
-through the verification-batch API (ADR 0017), or through `QED_PROJECTS` when the operator declares
-a project; the worker has no importers (ADR 0043). Contributors upload Lean source to private drafts
-through the browser workspace, CLI or API.
+docs/sources.md lists each source with its licence, size and cost class. The worker has no
+importers (ADR 0043). A client can verify a source's proofs through the verification-batch API
+(ADR 0017), but those results stay private until its publication step exists. Until then a project
+from an outside source reaches a public listing only when the operator declares it in
+`QED_PROJECTS`. Contributors upload Lean source to private drafts through the browser workspace,
+CLI or API.
 
 ## Hosting
 

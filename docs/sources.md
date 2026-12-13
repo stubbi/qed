@@ -40,9 +40,9 @@ statement sets (only with the maintainers' consent; see below).
 
 ## The day-one queue (3 Dec 2026)
 
-Internal: the registries' names appear here only. Until 13 Dec 2026 the worker had an importer for
-each of these two sources. ADR 0043 removed them on 13 Dec 2026: outside sources now submit
-through the verification-batch API (ADR 0017). The table keeps what the importers read and what a
+Internal: the registries' names appear here only. The worker had an importer for each of these two
+sources until ADR 0043 removed them on 13 Dec 2026. Outside sources now submit through the
+verification-batch API (ADR 0017). The table keeps what the importers read and what a
 live dry run of each found, as research.
 
 | Source | Internal label, public source | What the importer read | What it stored | Live dry run, 3 Dec 2026, with `v4.33.1-mathlib-0df444a3` and `v4.36.0-core` |

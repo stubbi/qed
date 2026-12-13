@@ -44,6 +44,13 @@ credential.
 - Existing candidates, verifications, listings and log entries stay. Sweeps keep re-checking them.
 - A new source needs an observer outside QED and a verification credential
   (`qed-worker issue-verification-token`), within the limits of that credential.
-- A new release of a library reaches QED when the operator declares it in `QED_PROJECTS` or a
-  client submits it through the API. Nothing reads release tags by itself.
+- Results of a verification batch stay private until the publication step of ADR 0017 exists. It
+  is built in a separate change. Until then `QED_PROJECTS` is the only way for a project from an
+  outside source to reach a public listing.
+- A new release of a library reaches QED when the operator declares it in `QED_PROJECTS`, with
+  `name=` for a registered project such as `mathlib` (ADR 0004). Nothing reads release tags by
+  itself.
+- No path writes a source's credit (`candidates.payload.credit`) any more. Candidates that the
+  importers stored keep theirs, and their theorem pages keep the Credit row. New candidates have
+  none, and their pages leave the row out.
 - `docs/sources.md` keeps its research. Its measurements of the two HTTP importers are history.
