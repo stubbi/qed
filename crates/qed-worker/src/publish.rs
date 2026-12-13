@@ -54,32 +54,32 @@ where
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
-    if source.state == "queued" {
-        match db::begin_check(&app.pool, id, job.id).await? {
-            Begin::Busy => {
-                // The job that checks the source settles what it finds; this one comes back for
-                // what was asked after it began.
-                anyhow::ensure!(
-                    db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
-                    "the job's lease was lost while another job checked its source"
-                );
+    // Every job asks, whatever the source's state: `begin_check` is what queues again a source
+    // refused for what GitHub showed, and what takes up again an item asked for again since its
+    // refusal. A source that is not queued answers `Settled`.
+    match db::begin_check(&app.pool, id, job.id).await? {
+        Begin::Busy => {
+            // The job that checks the source settles what it finds; this one comes back for
+            // what was asked after it began.
+            anyhow::ensure!(
+                db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
+                "the job's lease was lost while another job checked its source"
+            );
+            return Ok(());
+        }
+        Begin::Settled => {}
+        Begin::Check(check_id) => {
+            let work = WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
+            let (lost, heartbeat) = keep_lease(app, job.id);
+            let checked = check(work.path().to_path_buf(), source.clone()).await;
+            heartbeat.abort();
+            app.executor.finish(work.path()).await;
+            anyhow::ensure!(
+                !lost.load(Ordering::SeqCst),
+                "the job's lease was lost during the source check; another worker has it"
+            );
+            if !record(app, job, id, check_id, checked).await? {
                 return Ok(());
-            }
-            Begin::Settled => {}
-            Begin::Check(check_id) => {
-                let work =
-                    WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
-                let (lost, heartbeat) = keep_lease(app, job.id);
-                let checked = check(work.path().to_path_buf(), source.clone()).await;
-                heartbeat.abort();
-                app.executor.finish(work.path()).await;
-                anyhow::ensure!(
-                    !lost.load(Ordering::SeqCst),
-                    "the job's lease was lost during the source check; another worker has it"
-                );
-                if !record(app, job, id, check_id, checked).await? {
-                    return Ok(());
-                }
             }
         }
     }
@@ -386,6 +386,245 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(state, "queued");
+    }
+
+    /// A client's batch of two items, `a` and `b` (ordinals 0 and 1), that publication rows can
+    /// name.
+    async fn batch(pool: &sqlx::PgPool) -> Uuid {
+        sqlx::query(
+            "insert into environments (id, toolchain) values ('test', 'leanprover/lean4:v4.36.0')
+             on conflict do nothing",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name)
+             values ('agent', 'qed:observer', 'Observer') returning id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "a".repeat(64));
+        qed_core::db::verification_batches::issue(
+            pool,
+            qed_core::db::verification_batches::Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 100,
+                in_flight: 100,
+                bytes_per_hour: 1 << 20,
+            },
+            &qed_core::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let items: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|k| {
+                serde_json::json!({
+                    "key": k, "environment": "test",
+                    "input": {"kind": "pair",
+                        "challenge": [{"module": "Stmt", "path": format!("statements/{k}.lean"),
+                                       "text": "theorem main : True := sorry"}],
+                        "solution": {"path": format!("proofs/{k}.lean"),
+                                     "text": "import Stmt\ntheorem solution : True := True.intro"},
+                        "comparison": {"kind": "statement", "module": "Stmt", "target": "main",
+                                       "result": "solution", "polarity": "proof"}}
+                })
+            })
+            .collect();
+        let (id, _) = qed_core::db::verification_batches::submit(
+            pool,
+            &token,
+            &serde_json::from_value(serde_json::json!({
+                "schema": "qed.verification-batch/v1",
+                "request_id": "5d0c9a7e-3b1f-4c2d-8e6a-0f9b8c7d6e5a",
+                "items": items,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    /// The state and reason of each publication row of `source`, by ordinal.
+    async fn rows(pool: &sqlx::PgPool, source: Uuid) -> Vec<(i32, String, Option<String>)> {
+        sqlx::query_as(
+            "select ordinal, state, reason from batch_publications where source_id = $1
+             order by ordinal",
+        )
+        .bind(source)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A source refused for what GitHub showed is checked again by the job that a request after
+    /// the refusal queued: an item asked for since, and one asked for again, take that check's
+    /// result. A confirmed source decides an item asked for again without a check, and a source
+    /// refused for its own files is not checked again.
+    #[tokio::test]
+    async fn a_source_refused_for_what_github_showed_is_checked_again() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(LocalExecutor::new(Sandbox::None)),
+            None,
+            "M=1",
+        );
+        let batch = batch(&pool).await;
+        let refused = |source: Uuid, reason: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "update publication_sources set state = 'refused', reason = $2, detail = 'x',
+                         checked_at = now() - interval '1 hour'
+                     where id = $1",
+                )
+                .bind(source)
+                .bind(reason)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        // An hour ago the check found no repository and refused `a`. Then `a` was asked for
+        // again, and `b` for the first time.
+        let (source, job) = queued(&app, &"2".repeat(40)).await;
+        refused(source, "repository_not_found").await;
+        sqlx::query(
+            "insert into batch_publications
+                 (batch_id, ordinal, source_id, state, reason, detail, requested_at, updated_at)
+             values ($1, 0, $2, 'source_refused', 'repository_not_found', 'x', now(),
+                     now() - interval '1 hour'),
+                    ($1, 1, $2, 'checking_source', null, null, now(), now())",
+        )
+        .bind(batch)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let checked = Arc::new(AtomicBool::new(false));
+        let flag = checked.clone();
+        run_with(&app, &job, |_, _| async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Checked::Refused {
+                reason: "commit_not_found",
+                detail: "the repository has no commit 2222222".into(),
+            })
+        })
+        .await
+        .unwrap();
+        assert!(
+            checked.load(Ordering::SeqCst),
+            "the source is checked again"
+        );
+        let found = Some("commit_not_found".to_string());
+        assert_eq!(
+            rows(&pool, source).await,
+            [
+                (0, "source_refused".to_string(), found.clone()),
+                (1, "source_refused".to_string(), found)
+            ]
+        );
+        let done: String = sqlx::query_scalar("select state from jobs where id = $1")
+            .bind(job.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(done, "done");
+        // Refused for what GitHub showed with nothing asked for since: the next job does not
+        // check it.
+        let again = jobs::enqueue(
+            &app.pool,
+            jobs::NewJob::new("publish", serde_json::json!({"source": source})),
+        )
+        .await
+        .unwrap();
+        let again = jobs::claim(
+            &app.pool,
+            "w",
+            &["publish".to_string()],
+            &["M".to_string()],
+            60,
+        )
+        .await
+        .unwrap()
+        .filter(|j| j.id == again)
+        .unwrap();
+        run_with(&app, &again, |_, _| async {
+            panic!("nothing was asked for since the refusal")
+        })
+        .await
+        .unwrap();
+
+        // A confirmed source: `a`, refused there before the source was confirmed and asked for
+        // again, is decided with no check (it has no sealed pass).
+        let (source, job) = queued(&app, &"3".repeat(40)).await;
+        sqlx::query("update publication_sources set state = 'confirmed' where id = $1")
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into batch_publications
+                 (batch_id, ordinal, source_id, state, reason, detail, requested_at, updated_at)
+             values ($1, 0, $2, 'source_refused', 'repository_moved', 'x', now(),
+                     now() - interval '1 hour')",
+        )
+        .bind(batch)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_with(&app, &job, |_, _| async {
+            panic!("a confirmed source is not checked")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&pool, source).await,
+            [(
+                0,
+                "not_listable".to_string(),
+                Some("not_passed".to_string())
+            )]
+        );
+
+        // A source refused for its own files is not checked again, and its items stay refused.
+        let (source, job) = queued(&app, &"4".repeat(40)).await;
+        refused(source, "licence_unrecognised").await;
+        sqlx::query(
+            "insert into batch_publications
+                 (batch_id, ordinal, source_id, state, reason, detail, requested_at, updated_at)
+             values ($1, 1, $2, 'source_refused', 'licence_unrecognised', 'x', now(),
+                     now() - interval '1 hour')",
+        )
+        .bind(batch)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_with(&app, &job, |_, _| async {
+            panic!("a final refusal is not checked again")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&pool, source).await,
+            [(
+                1,
+                "source_refused".to_string(),
+                Some("licence_unrecognised".to_string())
+            )]
+        );
     }
 
     /// One job checks a source at a time: a second job of the same source waits without using an

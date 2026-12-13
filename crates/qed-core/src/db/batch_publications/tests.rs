@@ -1615,6 +1615,252 @@ async fn an_item_refused_for_what_github_showed_is_checked_again_when_asked_agai
     assert!(p.message.contains("Publish it again"), "{}", p.message);
 }
 
+/// Mark every job of `source` done but its latest, which runs; returns the latest.
+async fn latest_job(s: &Setup, source: Uuid) -> Uuid {
+    let job: Uuid = sqlx::query_scalar(
+        "select job_id from publication_source_jobs where source_id = $1
+         order by created_at desc limit 1",
+    )
+    .bind(source)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update jobs set state = case when id = $2 then 'running' else 'done' end
+         where id in (select job_id from publication_source_jobs where source_id = $1)",
+    )
+    .bind(source)
+    .bind(job)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    job
+}
+
+/// The request at `c` (a digit repeated as the commit) of `keys`.
+fn at(keys: &[&str], c: char) -> Request {
+    let mut r = request(Some(keys));
+    r.source.commit = c.to_string().repeat(40);
+    r
+}
+
+/// An item asked for again at one source, and then at another, belongs to the later request:
+/// once the other source refuses it, a later job of the first does not take it up again.
+#[tokio::test]
+async fn an_item_asked_for_at_another_source_meanwhile_is_not_taken_up_again() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass"], '9'))
+            .await
+            .unwrap()
+    );
+    let (first, check) = begin(&s, &"9".repeat(40)).await;
+    assert!(
+        refuse(&s.worker, first, check, "repository_not_found", "Gone")
+            .await
+            .unwrap()
+    );
+    // Asked for again at the first source, whose job has not run yet.
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass"], '9'))
+            .await
+            .unwrap()
+    );
+    // Asked for at a second source meanwhile, which refuses it for its licence.
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass"], '8'))
+            .await
+            .unwrap()
+    );
+    let (second, check) = begin(&s, &"8".repeat(40)).await;
+    let unknown = "QED does not recognise the licence in LICENSE";
+    assert!(
+        refuse(&s.worker, second, check, "licence_unrecognised", unknown)
+            .await
+            .unwrap()
+    );
+    // The first source's job runs now: the item stays as the first source left it.
+    let job = latest_job(&s, first).await;
+    assert_eq!(
+        begin_check(&s.worker, first, job).await.unwrap(),
+        Begin::Settled
+    );
+    let (state, reason): (String, Option<String>) =
+        sqlx::query_as("select state, reason from batch_publications where source_id = $1")
+            .bind(first)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), reason.as_deref()),
+        ("source_refused", Some("repository_not_found"))
+    );
+}
+
+/// An item refused for what GitHub showed takes the refusal of a later check of the same source
+/// for its own files: asking for it again records nothing, and its message no longer says to.
+#[tokio::test]
+async fn a_later_refusal_for_the_sources_own_files_reaches_items_refused_before() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass"], '9'))
+            .await
+            .unwrap()
+    );
+    let (source, check) = begin(&s, &"9".repeat(40)).await;
+    assert!(
+        refuse(&s.worker, source, check, "repository_not_found", "Gone")
+            .await
+            .unwrap()
+    );
+    // A new item makes the worker check the source again, and the licence is one QED does not
+    // recognise.
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["differs"], '9'))
+            .await
+            .unwrap()
+    );
+    let job = latest_job(&s, source).await;
+    let Begin::Check(check) = begin_check(&s.worker, source, job).await.unwrap() else {
+        panic!("the source is checked again")
+    };
+    let unknown = "QED does not recognise the licence in LICENSE";
+    assert!(
+        refuse(&s.worker, source, check, "licence_unrecognised", unknown)
+            .await
+            .unwrap()
+    );
+    let p = publication(&s, "pass").await.unwrap();
+    assert_eq!(
+        (p.state.as_str(), p.reason.as_deref()),
+        ("source_refused", Some("licence_unrecognised"))
+    );
+    assert!(!p.message.contains("again"), "{}", p.message);
+    let jobs = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from publication_source_jobs where source_id = $1",
+        )
+        .bind(source)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = jobs(s.pool.clone()).await;
+    assert!(
+        !publish(&s.web, &s.token, s.batch, &at(&["pass"], '9'))
+            .await
+            .unwrap()
+    );
+    assert_eq!(jobs(s.pool.clone()).await, before);
+}
+
+/// The update every `publish` job runs reads only its source's refused items, however many items
+/// other sources hold.
+#[tokio::test]
+async fn the_items_asked_for_again_are_found_without_reading_other_sources() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    // 2,000 sources of 10 items each, one of them refused. The items name no batch item, so the
+    // foreign keys are not checked while they are written.
+    let mut tx = s.pool.begin().await.unwrap();
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into publication_sources (repository, repo_key, commit, state, reason, checked_at)
+         select 'https://github.com/o/r', 'github.com/o/r', lpad(to_hex(i), 40, '0'), 'refused',
+                'repository_not_found', now() - interval '1 day'
+         from generate_series(1, 2000) i",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into batch_publications
+             (batch_id, ordinal, source_id, state, reason, requested_at, updated_at)
+         select gen_random_uuid(), g, p.id,
+                case when g = 0 then 'source_refused' else 'not_listable' end,
+                case when g = 0 then 'repository_not_found' else 'not_passed' end,
+                now() - interval '1 day', now() - interval '1 day'
+         from publication_sources p, generate_series(0, 9) g",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let source: Uuid = sqlx::query_scalar(
+        "update batch_publications set requested_at = now()
+         where state = 'source_refused'
+           and source_id = (select id from publication_sources where commit = lpad('7', 40, '0'))
+         returning source_id",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query("analyze batch_publications")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let plan: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, buffers, format json) {ASKED_AGAIN_SQL}"
+    ))
+    .bind(source)
+    .bind(&RECHECKED[..])
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_bounded(&plan);
+    let moved: i64 = sqlx::query_scalar(
+        "select count(*) from batch_publications where state = 'checking_source'",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(moved, 1);
+    // A final refusal of a source reaches its waiting and its refused items the same way.
+    let plan: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, buffers, format json) {REFUSED_ITEMS_SQL}"
+    ))
+    .bind(source)
+    .bind("licence_unrecognised")
+    .bind("x")
+    .bind(&RECHECKED[..])
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_bounded(&plan);
+}
+
+/// A plan that removes fewer than 100 rows by filter and reads fewer than 100 blocks: no scan of
+/// the table.
+fn assert_bounded(plan: &Value) {
+    fn filtered(plan: &Value) -> u64 {
+        match plan {
+            Value::Array(a) => a.iter().map(filtered).sum(),
+            Value::Object(o) => {
+                o.get("Rows Removed by Filter")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + o.values().map(filtered).sum::<u64>()
+            }
+            _ => 0,
+        }
+    }
+    let root = &plan[0]["Plan"];
+    let blocks = root["Shared Hit Blocks"].as_u64().unwrap_or(0)
+        + root["Shared Read Blocks"].as_u64().unwrap_or(0);
+    assert!(filtered(plan) < 100 && blocks < 100, "{plan}");
+}
+
 /// A waiting item is decided again once QED can replay its environment's library.
 #[tokio::test]
 async fn waiting_items_are_read_again() {

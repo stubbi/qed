@@ -1302,7 +1302,9 @@ again. A repository that does not exist, is not public or has moved, a commit it
 commit on no branch or tag, and a licence or notice QED cannot read refuse the source, and every
 item that waits for it, in one transaction. The first four describe what GitHub showed, which may
 change: a later request for that source, a request for a new item or again for a refused one,
-is checked again. An item refused at a source may be published from another.
+is checked again, unless the item was asked for at another source since. A later refusal of the
+source for its own files also reaches its items refused before. An item refused at a source may
+be published from another.
 
 For each item, the worker takes the challenge files and the solution file from the item's
 candidate, checks that they are exactly the inputs its sealed attestation names, each with the

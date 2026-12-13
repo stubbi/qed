@@ -3,6 +3,13 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0421_batch_publications_refused.sql (engine, 13 Dec 2026)
+
+- New partial index `batch_publications_refused` on `batch_publications (source_id)` where
+  `state = 'source_refused'`. Every `publish` job reads its source's items refused for what
+  GitHub showed (`begin_check`), and a final refusal of a source reaches them; both read the
+  whole table without it. A test fails when either reads more than 100 blocks.
+
 ## 0416_batch_publications.sql (engine, 13 Dec 2026)
 
 Publication of verified batch items (ADR 0045). New tables, and one constraint of an existing

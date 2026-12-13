@@ -70,8 +70,9 @@ impl PublicationRecord {
         crate::canonical::sha256_of_serializable(self)
     }
 
-    /// Whether this record publishes `a`: the same attestation, and each of its pair inputs, by
-    /// path, role and SHA-256, at a blob id that hashes the same bytes' length.
+    /// Whether this record publishes `a`: the same attestation, and each of its pair inputs in
+    /// order, by path, role and SHA-256. The commit, licence, notice and file blob ids are only
+    /// checked to be well-formed git object ids: the record holds no file bytes to hash.
     pub fn names(&self, a: &Attestation) -> bool {
         let Subject::Pair(pair) = &a.subject else {
             return false;
