@@ -572,6 +572,7 @@ fn environment(root: &Path) -> Result<(Environment, ToolchainManifest, RegistryB
         roots: vec!["Init".into()],
         exporter,
         module_check: Some(module_check),
+        module_check_parts: false,
         reference: root.join("reference.json"),
         kernel_profile: "v4.33-fresh+v4.36-advisory".into(),
         kernels,

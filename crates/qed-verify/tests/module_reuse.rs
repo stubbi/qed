@@ -196,6 +196,7 @@ fi"#
             roots: vec![],
             exporter: root.join("tools/qed-export"),
             module_check: Some(root.join("tools/qed-modcheck")),
+            module_check_parts: false,
             reference: root.join("reference.json"),
             kernel_profile: "fake-module-replay".into(),
             kernels: vec![kernel("kernel-a", true), kernel("kernel-b", false)],

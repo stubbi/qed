@@ -154,6 +154,7 @@ if [ "$last" = QedSubmission ]; then cat {r}/sol.ndjson; else cat {r}/ch.ndjson;
         roots: vec![],
         exporter: root.join("tools/qed-export"),
         module_check: Some(root.join("tools/qed-modcheck")),
+        module_check_parts: false,
         reference: root.join("reference.json"),
         kernel_profile: "fake-module-replay".into(),
         kernels: vec![kernel("kernel-a", true), kernel("kernel-b", false)],

@@ -1,0 +1,434 @@
+//! The plan of a library image's replay (ADR 0043): the image's modules, split into roots that each
+//! fit one step, and what binds the replay to the programs that check it.
+//!
+//! QED's counted module kernels take each name they are given as a prefix (ADR 0022): `M` covers
+//! the module `M` and every module in `M`'s directory. A root is a list of such targets whose
+//! modules together stay within a bound. A module with more modules under it than the bound cannot
+//! be a target, since it would bring all of them into one step: its root checks instead that it
+//! declares nothing (`=M`, from `qed-modcheck --report`), and the modules under it go to roots of
+//! their own. In the Mathlib image those are umbrella files such as `Mathlib` itself, which import
+//! every other module and declare nothing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::env::{Environment, KernelInput};
+pub use qed_core::library_replay::{KERNELS_SCHEMA, RECORD_SCHEMA, modules_sha256};
+
+/// How a step gives its targets to a capable module kernel (ADR 0026): one process per target,
+/// or every target in one process with one import. Both give the same verdicts; the mode is not
+/// part of what a replay is keyed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    PerModule,
+    Shared,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::PerModule => "per-module",
+            Mode::Shared => "shared",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s {
+            "per-module" => Some(Mode::PerModule),
+            "shared" => Some(Mode::Shared),
+            _ => None,
+        }
+    }
+}
+
+/// One root of a replay: the unit of a record, of a database row and of a set of steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    /// The root's name: its one target, `first..last` of several targets, or `=M` for a module
+    /// checked to declare nothing.
+    pub root: String,
+    /// The names the counted kernels are given, in order. Empty for a `=M` root.
+    pub targets: Vec<String>,
+    /// The module with too many modules under it to be a target, whose last part must hold no
+    /// constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declares_nothing: Option<String>,
+    /// Every module the root covers, sorted.
+    pub modules: Vec<String>,
+}
+
+impl Root {
+    pub fn modules_sha256(&self) -> String {
+        modules_sha256(&self.modules)
+    }
+}
+
+/// The compiled-module part files besides `.olean`. Lean v4.33.1 writes all four for a module
+/// of the module system and none for any other (`Lean/Environment.lean`, `writeModule`).
+pub const PARTS: [&str; 4] = [".olean.server", ".olean.private", ".ir", ".ir.sig"];
+
+/// Every module of the library directories of `env` (`lean_path`; the toolchain's own modules are
+/// not the library's), sorted. Fails on what no root could name: a link or special file, a part
+/// without its `.olean`, or a module whose name has a part QED cannot pass to a kernel.
+pub fn library_modules(env: &Environment) -> Result<Vec<String>, String> {
+    let mut out = BTreeSet::new();
+    for dir in &env.lean_path {
+        for m in modules_in(dir)? {
+            if !out.insert(m.clone()) {
+                return Err(format!(
+                    "module {m} is in two library directories of {}",
+                    env.id
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("environment {} has no library module", env.id));
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The modules under one library directory, which must be reached without a link inside it.
+fn modules_in(dir: &Path) -> Result<Vec<String>, String> {
+    let mut modules = Vec::new();
+    let mut parts_seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+            let p = e.path();
+            let ft = e.file_type().map_err(|e| format!("{}: {e}", p.display()))?;
+            if ft.is_symlink() {
+                return Err(format!("the library holds a link: {}", p.display()));
+            }
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let file = e.file_name().to_string_lossy().into_owned();
+            let stem = if let Some(stem) = file.strip_suffix(".olean") {
+                stem
+            } else if let Some(stem) = PARTS.iter().find_map(|s| file.strip_suffix(s)) {
+                parts_seen.insert(name_of(dir, &d, stem)?);
+                continue;
+            } else {
+                continue;
+            };
+            if !ft.is_file() {
+                return Err(format!(
+                    "the library holds a module that is not a file: {}",
+                    p.display()
+                ));
+            }
+            modules.push(name_of(dir, &d, stem)?);
+        }
+    }
+    modules.sort();
+    let named: BTreeSet<&String> = modules.iter().collect();
+    if let Some(orphan) = parts_seen.iter().find(|m| !named.contains(m)) {
+        return Err(format!(
+            "the library holds parts of module {orphan} without its .olean"
+        ));
+    }
+    Ok(modules)
+}
+
+/// The module name of file `<stem>.olean` in directory `d` under library directory `dir`.
+fn name_of(dir: &Path, d: &Path, stem: &str) -> Result<String, String> {
+    let rel = d.strip_prefix(dir).map_err(|e| e.to_string())?;
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.push(stem.to_string());
+    let name = parts.join(".");
+    if parts
+        .iter()
+        .any(|p| p.contains('.') || crate::spec::module_path(p).is_err())
+    {
+        return Err(format!(
+            "the library holds a module QED cannot name for its kernels: {name} in {}",
+            d.display()
+        ));
+    }
+    Ok(name)
+}
+
+/// Split `modules` into roots of at most `max` modules each, in the order of their names'
+/// components. Every module is in exactly one root. A module that has more than `max` modules
+/// under it gets a root `=M` of its own (see the module documentation). Deterministic: the same
+/// modules and bound give the same roots.
+pub fn split(modules: &[String], max: usize) -> Vec<Root> {
+    let max = max.max(1);
+    let mut trie = Node::default();
+    for m in modules {
+        trie.insert(m);
+    }
+    let mut items = Vec::new();
+    for (name, child) in &trie.children {
+        child.walk(name, max, &mut items);
+    }
+    pack(items, max)
+}
+
+#[derive(Default)]
+struct Node {
+    module: bool,
+    size: usize,
+    children: BTreeMap<String, Node>,
+}
+
+enum Item {
+    /// A kernel target and the modules it covers.
+    Target(String, Vec<String>),
+    /// A module that must declare nothing.
+    Exact(String),
+}
+
+impl Node {
+    fn insert(&mut self, module: &str) {
+        let mut node = self;
+        for part in module.split('.') {
+            node.size += 1;
+            node = node.children.entry(part.to_string()).or_default();
+        }
+        node.size += 1;
+        node.module = true;
+    }
+
+    fn walk(&self, name: &str, max: usize, items: &mut Vec<Item>) {
+        if self.size <= max {
+            let mut covered = Vec::new();
+            self.collect(name, &mut covered);
+            items.push(Item::Target(name.to_string(), covered));
+            return;
+        }
+        if self.module {
+            items.push(Item::Exact(name.to_string()));
+        }
+        for (part, child) in &self.children {
+            child.walk(&format!("{name}.{part}"), max, items);
+        }
+    }
+
+    fn collect(&self, name: &str, out: &mut Vec<String>) {
+        if self.module {
+            out.push(name.to_string());
+        }
+        for (part, child) in &self.children {
+            child.collect(&format!("{name}.{part}"), out);
+        }
+    }
+}
+
+/// Put consecutive targets in one root while their modules stay within `max`.
+fn pack(items: Vec<Item>, max: usize) -> Vec<Root> {
+    let mut roots = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
+    let mut modules: Vec<String> = Vec::new();
+    let close = |targets: &mut Vec<String>, modules: &mut Vec<String>, roots: &mut Vec<Root>| {
+        if targets.is_empty() {
+            return;
+        }
+        let root = match targets.as_slice() {
+            [one] => one.clone(),
+            [first, .., last] => format!("{first}..{last}"),
+            [] => unreachable!("checked above"),
+        };
+        let mut covered = std::mem::take(modules);
+        covered.sort();
+        roots.push(Root {
+            root,
+            targets: std::mem::take(targets),
+            declares_nothing: None,
+            modules: covered,
+        });
+    };
+    for item in items {
+        match item {
+            Item::Target(name, covered) => {
+                if modules.len() + covered.len() > max {
+                    close(&mut targets, &mut modules, &mut roots);
+                }
+                targets.push(name);
+                modules.extend(covered);
+            }
+            Item::Exact(name) => {
+                close(&mut targets, &mut modules, &mut roots);
+                roots.push(Root {
+                    root: format!("={name}"),
+                    targets: vec![],
+                    declares_nothing: Some(name.clone()),
+                    modules: vec![name],
+                });
+            }
+        }
+    }
+    close(&mut targets, &mut modules, &mut roots);
+    roots
+}
+
+/// What a module of the library is made of on disk, as the trusted side checks it before any
+/// program reads it: a regular `.olean`, and either no other part or all four (`.olean.server`,
+/// `.olean.private`, `.ir`, `.ir.sig`). Lean's import reads a module's other parts only when its
+/// first part says it belongs to the module system, while the counted kernels replay the last
+/// part they find (ADR 0005, `n12_split_module_parts`); `qed-modcheck` then checks that the first
+/// part says so exactly when the parts are there. Returns whether the module has parts.
+pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
+    let rel: PathBuf = module.split('.').collect();
+    let root = module.split('.').next().unwrap_or_default();
+    // Lean takes a module's root from the first directory that has it (ADR 0032).
+    let dir = env
+        .lean_path
+        .iter()
+        .find(|d| d.join(root).exists() || d.join(format!("{root}.olean")).exists())
+        .ok_or_else(|| format!("module {module} is in no library directory"))?;
+    let base = dir.join(rel);
+    let olean = base.with_extension("olean");
+    match std::fs::symlink_metadata(&olean) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return Err(format!("{} is not a regular file", olean.display())),
+        Err(e) => return Err(format!("{}: {e}", olean.display())),
+    }
+    let mut present = Vec::new();
+    for part in PARTS {
+        let p = PathBuf::from(format!("{}{part}", base.display()));
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_file() => present.push(part),
+            Ok(_) => return Err(format!("{} is not a regular file", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    match present.len() {
+        0 => Ok(false),
+        n if n == PARTS.len() => Ok(true),
+        _ => Err(format!(
+            "module {module} has {} of the parts {}; a module has its .olean alone or all five \
+             parts, so that Lean's import and the counted kernels read the same data",
+            present.join(", "),
+            PARTS.join(", ")
+        )),
+    }
+}
+
+/// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
+/// and each counted module kernel and the module check with the SHA-256 of its binary. A replay
+/// by other binaries is another replay (ADR 0043).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayKernels {
+    pub schema: String,
+    pub kernel_profile: String,
+    pub toolchain: String,
+    pub lean_githash: String,
+    pub module_check_sha256: String,
+    pub kernels: Vec<ReplayKernel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayKernel {
+    pub name: String,
+    pub family: String,
+    pub own: bool,
+    pub version: String,
+    pub from: String,
+    pub argv: Vec<String>,
+    pub binary_sha256: String,
+    pub shared_module_imports: bool,
+}
+
+impl ReplayKernels {
+    /// The counted module kernels of `env`'s profile, with `lean_githash` from its reference
+    /// table. Fails when the profile has none, or its module check cannot check a module's parts
+    /// (`module_check_parts`).
+    pub fn of(env: &Environment, lean_githash: &str) -> Result<ReplayKernels, String> {
+        let check = env
+            .module_check
+            .as_ref()
+            .ok_or_else(|| format!("environment {} names no module check", env.id))?;
+        if !env.module_check_parts {
+            return Err(format!(
+                "environment {}: its qed-modcheck does not check a module's parts or write a \
+                 report (`module_check_parts`); a library replay needs a verifier image that has \
+                 it",
+                env.id
+            ));
+        }
+        let hash = |p: &Path| {
+            let h = crate::pipeline::tool_sha256(p);
+            if h.len() == 64 {
+                Ok(h)
+            } else {
+                Err(format!("{} cannot be read", p.display()))
+            }
+        };
+        let kernels = env
+            .kernels
+            .iter()
+            .filter(|k| k.counts && k.input == KernelInput::Module)
+            .map(|k| {
+                let binary = k
+                    .argv
+                    .first()
+                    .ok_or_else(|| format!("kernel {} has no command", k.name))?;
+                Ok(ReplayKernel {
+                    name: k.name.clone(),
+                    family: k.family.clone().unwrap_or_else(|| k.name.clone()),
+                    own: k.own,
+                    version: k.version.clone(),
+                    from: k.from.clone(),
+                    argv: k.argv.clone(),
+                    binary_sha256: hash(Path::new(binary))?,
+                    shared_module_imports: k.shared_module_imports,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if kernels.is_empty() {
+            return Err(format!(
+                "environment {} has no counted kernel that replays modules",
+                env.id
+            ));
+        }
+        if env
+            .kernels
+            .iter()
+            .any(|k| k.counts && k.input != KernelInput::Module)
+        {
+            return Err(format!(
+                "environment {}: a counted kernel reads exports or replays fresh; its runs check \
+                 the library's declarations themselves",
+                env.id
+            ));
+        }
+        Ok(ReplayKernels {
+            schema: KERNELS_SCHEMA.into(),
+            kernel_profile: env.kernel_profile.clone(),
+            toolchain: env.toolchain.clone(),
+            lean_githash: lean_githash.into(),
+            module_check_sha256: hash(check)?,
+            kernels,
+        })
+    }
+
+    pub fn sha256(&self) -> String {
+        qed_core::canonical::sha256_of_serializable(self).expect("strings serialize")
+    }
+
+    /// Each counted kernel's name with the SHA-256 of its binary, as a replay set names them.
+    pub fn binaries(&self) -> BTreeMap<String, String> {
+        self.kernels
+            .iter()
+            .map(|k| (k.name.clone(), k.binary_sha256.clone()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

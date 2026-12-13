@@ -380,6 +380,7 @@ mod tests {
             roots: vec![],
             exporter: PathBuf::from("/opt/test/qed-export"),
             module_check: Some(PathBuf::from("/opt/test/qed-modcheck")),
+            module_check_parts: false,
             reference: temp.path().join("reference.json"),
             kernel_profile: "test".into(),
             kernels: vec![

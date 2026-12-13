@@ -152,6 +152,10 @@ pub struct Environment {
     /// counted kernels read modules needs it.
     #[serde(default)]
     pub module_check: Option<PathBuf>,
+    /// The module check also refuses a module whose parts disagree with its first part's header
+    /// and writes what each module holds with `--report` (ADR 0043). A library replay needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_check_parts: bool,
     /// The reference table of the toolchain's own constants (`qed-verify reference`).
     pub reference: PathBuf,
     pub kernel_profile: String,
@@ -482,6 +486,7 @@ mod tests {
             roots: vec!["Mathlib".into()],
             exporter: PathBuf::from("/x/qed-export"),
             module_check: None,
+            module_check_parts: false,
             reference: PathBuf::from("/x/reference.json"),
             kernel_profile: "p".into(),
             kernels: vec![],

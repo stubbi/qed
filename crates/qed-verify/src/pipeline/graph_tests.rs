@@ -254,6 +254,7 @@ fn environment(root: &Path) -> Environment {
         roots: vec![],
         exporter: PathBuf::from(format!("{BIN}/qed-export")),
         module_check: Some(PathBuf::from(format!("{BIN}/qed-modcheck"))),
+        module_check_parts: false,
         reference: root.join("reference.json"),
         kernel_profile: "test".into(),
         kernels: vec![

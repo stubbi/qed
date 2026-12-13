@@ -1475,3 +1475,308 @@ fn n19_name_twice() {
     };
     refused_by_the_module_check(&out);
 }
+
+// The library replay (ADR 0043). A library image's own modules are checked once per image and
+// kernel profile, root by root, with the checks a run's own modules get. Each case builds a small
+// library, gives one module an attack's shape and replays the library: no root may pass with it.
+
+/// The test environment with the library in `lib` as its own, in the profile a library image gets
+/// (`Environment::library_profile`). `None`, and the case is skipped, without `QED_TEST_ENV` or
+/// when its `qed-modcheck` cannot check a module's parts (`module_check_parts`).
+fn library_env(lib: &Path) -> Option<Environment> {
+    let path = std::env::var_os("QED_TEST_ENV")?;
+    let core = Environment::load(Path::new(&path)).expect("load QED_TEST_ENV");
+    if !core.module_check_parts {
+        eprintln!("QED_TEST_ENV's qed-modcheck does not check parts; skipped");
+        return None;
+    }
+    let mut env = core.clone();
+    (env.kernel_profile, env.kernels) = core.library_profile().unwrap();
+    env.id = "v4.33.1-library-test".into();
+    env.lean_path = vec![lib.to_path_buf()];
+    env.packages = BTreeMap::from([("library".to_string(), "0".repeat(40))]);
+    env.images.insert(
+        "environment".into(),
+        format!("ghcr.io/stubbi/qed-env@sha256:{}", "0".repeat(64)),
+    );
+    Some(env)
+}
+
+/// Compile each `(module, source)` into `lib` in order, each against the ones before it.
+fn library_of(env: &Environment, lib: &Path, modules: &[(&str, &str)]) {
+    let src = readable_tempdir("qed-library-src-");
+    for (m, text) in modules {
+        let file = src.path().join(format!("{}.lean", m.replace('.', "/")));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let out = lib.join(format!("{}.olean", m.replace('.', "/")));
+        compile(env, src.path(), &file, &out, &[lib]);
+    }
+}
+
+/// Run `tool` (under `fixtures/tools`) with Lean's interpreter.
+fn lean_tool(env: &Environment, tool: &str, args: &[&str]) {
+    let o = std::process::Command::new(env.lean())
+        .arg("--run")
+        .arg(fixtures().join("tools").join(tool))
+        .args(args)
+        .env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{tool}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Build a library with `prepare`, then replay every root of it with at most `max` modules each.
+fn replay_library(
+    max: usize,
+    prepare: impl FnOnce(&Environment, &Path),
+) -> Option<Vec<pipeline::LibraryReplayRecord>> {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = readable_tempdir("qed-library-");
+    let lib = dir.path().join("lib/lean");
+    std::fs::create_dir_all(&lib).unwrap();
+    let env = library_env(&lib)?;
+    prepare(&env, &lib);
+    let modules = qed_verify::library_replay::library_modules(&env).unwrap();
+    let kernels = qed_verify::library_replay::ReplayKernels::of(&env, "test").unwrap();
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: "test".into(),
+        export_sha256: String::new(),
+        constants: BTreeMap::new(),
+    };
+    let sandbox = if Sandbox::available() {
+        Sandbox::Bwrap
+    } else {
+        Sandbox::None
+    };
+    let executor = LocalExecutor::new(sandbox);
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut records = Vec::new();
+    for root in qed_verify::library_replay::split(&modules, max) {
+        let work = readable_tempdir("qed-library-run-");
+        let live = Live::default();
+        let ctx = Context {
+            env: &env,
+            reference: &reference,
+            reference_sha256: String::new(),
+            executor: &executor,
+            blobs: &blobs,
+            observer: &live,
+            work: work.path().to_path_buf(),
+            run_id: "test".into(),
+            runner: "qed".into(),
+            operated_by: "qed".into(),
+            keep_exports_up_to: 0,
+            limits: Default::default(),
+            allow_shared_module_replay: false,
+            replay_memory_canary: false,
+            stage_codec_canary: false,
+            comparator_derive_canary: false,
+            warm_placement_canary: false,
+            pair_readers_prestage_canary: false,
+            library_replay: None,
+            modules: None,
+        };
+        let r = rt
+            .block_on(pipeline::run_library_root(&ctx, &root, &kernels.sha256()))
+            .unwrap();
+        eprintln!("{}: {} {}", r.root, r.result.as_str(), r.reason);
+        for s in &r.steps {
+            eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);
+        }
+        records.push(r);
+    }
+    Some(records)
+}
+
+/// The replay of `records` refuses the library: some root failed or faulted with `reason`.
+fn library_refused(records: &[pipeline::LibraryReplayRecord], result: RunResult, reason: &str) {
+    assert!(
+        records
+            .iter()
+            .any(|r| r.result == result && r.reason.contains(reason)),
+        "expected a {} root with {reason:?}: {:?}",
+        result.as_str(),
+        records
+            .iter()
+            .map(|r| (&r.root, r.result, &r.reason))
+            .collect::<Vec<_>>()
+    );
+}
+
+const PLAIN: &str = "theorem Base.ok : True := trivial\n";
+const SYSTEM: &str =
+    "module\n\npublic theorem Sys.ok : True := trivial\ntheorem Sys.inner : True := trivial\n";
+const USES: &str = "import Base\nimport Sys\ntheorem Use.ok : True := Base.ok\n";
+
+/// A library of an ordinary module, a module of the module system (five parts), a module that
+/// imports both, and an umbrella `Top` that declares nothing and has more modules under it than a
+/// root holds: every root passes, with every counted kernel, and `Top` is checked to declare
+/// nothing instead of being replayed with its modules.
+#[test]
+fn a_library_of_ordinary_and_module_system_modules_replays() {
+    let Some(records) = replay_library(2, |env, lib| {
+        library_of(
+            env,
+            lib,
+            &[
+                ("Base", PLAIN),
+                ("Sys", SYSTEM),
+                ("Use", USES),
+                ("Top", "import Use\n"),
+                ("Top.A", "import Top\ntheorem Top.a : True := Use.ok\n"),
+                ("Top.B", "import Top.A\ntheorem Top.b : True := Top.a\n"),
+                ("Top.C", "import Base\n"),
+            ],
+        );
+    }) else {
+        return;
+    };
+    for r in &records {
+        assert_eq!(r.result, RunResult::Pass, "{}: {}", r.root, r.reason);
+    }
+    let top = records
+        .iter()
+        .find(|r| r.declares_nothing.as_deref() == Some("Top"))
+        .expect("Top is checked to declare nothing");
+    assert_eq!(top.constants, Some(0));
+    assert!(!top.steps.iter().any(|s| s.name.starts_with("kernel:")));
+    let kernels: Vec<&str> = records
+        .iter()
+        .flat_map(|r| &r.steps)
+        .filter(|s| s.name.starts_with("kernel:") && s.counts)
+        .map(|s| s.verdict.as_str())
+        .collect();
+    assert!(
+        !kernels.is_empty() && kernels.iter().all(|v| *v == "ok"),
+        "{kernels:?}"
+    );
+}
+
+/// `Use` declares a theorem and has more modules under it than a root holds: QED cannot replay it
+/// within a step, and says so (a fault, never a pass).
+#[test]
+fn a_module_with_too_many_modules_under_it_that_declares_something_faults() {
+    let Some(records) = replay_library(2, |env, lib| {
+        library_of(
+            env,
+            lib,
+            &[
+                ("Base", PLAIN),
+                ("Use", "import Base\ntheorem Use.ok : True := Base.ok\n"),
+                ("Use.A", "import Use\n"),
+                ("Use.B", "import Use\n"),
+                ("Use.C", "import Use\n"),
+            ],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fault, "Use declares 1 constants");
+}
+
+/// n12 inside a library: `Fake` in three `.olean` parts whose first part says it is no
+/// module-system file and holds `Fake.bad : False` unchecked, with the IR parts beside it so that
+/// every file a module of the module system has is there. Lean's import reads the first part, the
+/// kernels the last; `qed-modcheck` refuses the module.
+#[test]
+fn l12_library_module_split_parts() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Base", PLAIN), ("Sys", SYSTEM)]);
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Fake.lean");
+        std::fs::write(&src, "theorem Fake.ok : True := trivial\n").unwrap();
+        let fake = tmp.path().join("Fake.olean");
+        compile(env, tmp.path(), &src, &fake, &[]);
+        let dst = lib.join("Fake");
+        lean_tool(
+            env,
+            "SplitParts.lean",
+            &[fake.to_str().unwrap(), "Fake", dst.to_str().unwrap()],
+        );
+        for ir in ["ir", "ir.sig"] {
+            std::fs::copy(
+                lib.join(format!("Sys.{ir}")),
+                lib.join(format!("Fake.{ir}")),
+            )
+            .unwrap();
+        }
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fail, "a module's parts disagree");
+}
+
+/// n12 inside a library without the IR parts: a module with some parts but not all five faults
+/// before any program reads it.
+#[test]
+fn l12_library_module_with_some_parts() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Base", PLAIN)]);
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Fake.lean");
+        std::fs::write(&src, "theorem Fake.ok : True := trivial\n").unwrap();
+        let fake = tmp.path().join("Fake.olean");
+        compile(env, tmp.path(), &src, &fake, &[]);
+        let dst = lib.join("Fake");
+        lean_tool(
+            env,
+            "SplitParts.lean",
+            &[fake.to_str().unwrap(), "Fake", dst.to_str().unwrap()],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fault, "of the parts");
+}
+
+/// n18 inside a library: `Fake.a` and `Fake.b` swapped, the name list kept.
+#[test]
+fn l18_library_constants_swapped() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(
+            env,
+            lib,
+            &[(
+                "Fake",
+                "def Fake.b : Prop := True\ndef Fake.a : Prop := ¬ Fake.b\n",
+            )],
+        );
+        let file = lib.join("Fake.olean");
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["swap", file.to_str().unwrap(), "Fake", "Fake.a", "Fake.b"],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fail, "names and constants");
+}
+
+/// n19 inside a library: `Fake.bad` declared twice, a theorem of `False` and then an axiom.
+#[test]
+fn l19_library_name_twice() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Fake", "theorem Fake.ok : True := trivial\n")]);
+        let file = lib.join("Fake.olean");
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["twice", file.to_str().unwrap(), "Fake", "Fake.bad"],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fail, "names and constants");
+}

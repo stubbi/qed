@@ -68,6 +68,7 @@ fn test_environment(root: &Path) -> Result<Environment> {
         kernels: Vec::new(),
         comparator: None,
         module_check: None,
+        module_check_parts: false,
         images: Default::default(),
         step_timeout_secs: 1,
     })
