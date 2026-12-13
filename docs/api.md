@@ -68,8 +68,8 @@ repository and commit that hold their files (ADR 0045):
 | `POST /api/v1/verification-batches/{id}/withdraw` | Withdraw published items at their source's request, with a reason kept off public pages; `202`, or `200` for a repeat. |
 
 ```json
-{"source": {"repository": "https://github.com/lefttosolve2/open-math-agents",
-            "commit": "44812125158ab5f428fa97e5b8f7c693a711495a"},
+{"source": {"repository": "https://github.com/<owner>/<repo>",
+            "commit": "<the full 40-character commit>"},
  "items": ["proof-1", "proof-2"]}
 ```
 

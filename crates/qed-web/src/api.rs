@@ -1227,7 +1227,6 @@ async fn verification_or_run(
     }
 }
 
-/// A public, sealed verification by id, with errors for people and agents.
 /// The reported credit and the confirmed source of a published item's public candidate (ADR
 /// 0045); nothing for any other candidate.
 pub async fn published(
@@ -1268,6 +1267,7 @@ pub async fn published(
     Ok((credit, from))
 }
 
+/// A public, sealed verification by id, with errors for people and agents.
 async fn sealed_verification(
     st: &AppState,
     id: &str,
@@ -1327,13 +1327,39 @@ pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFi
     out
 }
 
-/// The spec a run checked, as the worker read it from the candidate.
+/// The spec a run checked: the candidate's, as the worker read it, with the source, external id
+/// and origin the run's attestation names. They differ for a published batch item, whose public
+/// verification carries the batch's run (ADR 0045); a witness that runs this spec then reproduces
+/// the attested subject.
 fn spec_of(v: &verifications::Verification) -> Option<Value> {
-    v.candidate_payload
+    let mut spec = v
+        .candidate_payload
         .as_ref()
         .and_then(|p| p.get("spec"))
         .filter(|s| s.is_object())
-        .cloned()
+        .cloned()?;
+    let subject = v
+        .attestation
+        .get("subject")
+        .filter(|s| s.get("kind").and_then(Value::as_str) == Some("pair"));
+    if let (Some(subject), Some(map)) = (subject, spec.as_object_mut())
+        && map.get("kind").and_then(Value::as_str) == Some("pair")
+    {
+        for key in ["source", "external_id"] {
+            if let Some(value) = subject.get(key) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+        match subject.get("origin").filter(|o| !o.is_null()) {
+            Some(origin) => {
+                map.insert("origin".into(), origin.clone());
+            }
+            None => {
+                map.remove("origin");
+            }
+        }
+    }
+    Some(spec)
 }
 
 /// The environment a run used, as its attestation records it: the environment record, and each

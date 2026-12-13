@@ -133,6 +133,8 @@ pub struct TheoremPage {
     pub dependents_total: i64,
     pub related: Vec<LinkView>,
     pub licence: String,
+    /// The licence file at the commit, for a published item (ADR 0045).
+    pub licence_href: Option<String>,
     /// Who the repository credits, as it records it.
     pub credit: Option<String>,
     /// Contributors a verification client reported for a published item (ADR 0045): each handle
@@ -784,6 +786,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         dependents: dependents.iter().map(link_view).collect(),
         dependents_total,
         related: related.iter().map(link_view).collect(),
+        licence_href: published_from.as_ref().and_then(|p| p.licence_url.clone()),
         licence: published_from
             .as_ref()
             .and_then(|p| p.licence.clone())
