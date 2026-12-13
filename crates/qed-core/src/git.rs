@@ -49,7 +49,7 @@ fn parse_id(s: &str) -> Option<[u8; 20]> {
 /// How much of a commit's trees the trusted side reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes of tree objects, counted as the object list gives them.
+    /// Bytes of the object list that holds the trees, headers included.
     pub tree_bytes: usize,
     /// Tree entries followed, of every kind.
     pub entries: usize,
@@ -141,7 +141,7 @@ const MAX_HEADER: u64 = 128;
 
 /// The trees of `git cat-file --batch` output, read from `out` as it streams: `<id> <type>
 /// <size>\n<content>\n` for each object, `<id> missing\n` for one git lacks. Each object must hash
-/// to its id, and only trees are kept, once each. At most `max_bytes` of content are read.
+/// to its id, and only trees are kept, once each. At most `max_bytes` are read, headers included.
 pub fn read_trees<R: BufRead>(mut out: R, max_bytes: usize) -> Result<Trees, ObjectError> {
     let io = |e: std::io::Error| ObjectError::Batch(e.to_string());
     let mut trees = HashMap::new();
@@ -157,6 +157,12 @@ pub fn read_trees<R: BufRead>(mut out: R, max_bytes: usize) -> Result<Trees, Obj
         {
             return Ok(Trees(trees));
         }
+        total = total.saturating_add(header.len());
+        if total > max_bytes {
+            return Err(ObjectError::TooLarge(format!(
+                "its trees exceed {max_bytes} bytes"
+            )));
+        }
         if header.pop() != Some(b'\n') {
             return Err(ObjectError::Batch("a header has no end".into()));
         }
@@ -171,7 +177,7 @@ pub fn read_trees<R: BufRead>(mut out: R, max_bytes: usize) -> Result<Trees, Obj
             },
             _ => return Err(ObjectError::Batch(format!("unexpected header {header:?}"))),
         };
-        total = total.saturating_add(size);
+        total = total.saturating_add(size).saturating_add(1);
         if total > max_bytes {
             return Err(ObjectError::TooLarge(format!(
                 "its trees exceed {max_bytes} bytes"
@@ -556,7 +562,7 @@ mod tests {
         let sub_id = object_id("tree", &sub);
         let root = tree(&[("40000", &name, &sub_id), ("100644", "README", &id)]);
         let objects = batch(&[("tree", &root), ("tree", &sub)]);
-        let bytes = root.len() + sub.len();
+        let bytes = objects.len();
         let path = format!("{name}/{name}.lean").len();
         let read = |n: usize| read_trees(&objects[..], n);
         assert!(read(bytes).is_ok());
@@ -644,8 +650,12 @@ mod tests {
         assert!(read_trees(missing.as_bytes(), 10).unwrap().is_empty());
         let endless = "c".repeat(4096);
         assert!(matches!(
-            read_trees(endless.as_bytes(), 10),
+            read_trees(endless.as_bytes(), 1 << 20),
             Err(ObjectError::Batch(_))
+        ));
+        assert!(matches!(
+            read_trees(missing.repeat(3).as_bytes(), 2 * missing.len()),
+            Err(ObjectError::TooLarge(_))
         ));
     }
 
