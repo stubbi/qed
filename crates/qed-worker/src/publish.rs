@@ -211,7 +211,7 @@ mod tests {
     /// The source's repository, read from a local copy instead of GitHub.
     async fn check_local(app: &App, job: &jobs::Job, repo: &Path) -> anyhow::Result<()> {
         let executor = app.executor.clone();
-        let repo = format!("file://{}", repo.display());
+        let repo = repo.to_path_buf();
         let running = app.pool.clone();
         run_with(app, job, |work, source| async move {
             // While the check runs, the reaper counts its work directory as a running run's.
@@ -229,7 +229,8 @@ mod tests {
                         .to_string()
                 ]
             );
-            qed_verify::source_check::check(executor.as_ref(), &work, &repo, &source.commit).await
+            qed_verify::source_check::check_local(executor.as_ref(), &work, &repo, &source.commit)
+                .await
         })
         .await
     }
