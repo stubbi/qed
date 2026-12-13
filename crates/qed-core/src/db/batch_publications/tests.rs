@@ -1384,6 +1384,139 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
     assert_eq!(public, 0);
 }
 
+/// An item refused because GitHub did not show the repository or commit is checked again when its
+/// client asks for it again at that source. One refused for the source's own files is not, and one
+/// published meanwhile from another source stays as it is.
+#[tokio::test]
+async fn an_item_refused_for_what_github_showed_is_checked_again_when_asked_again() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let at = |keys: &[&str], c: char| {
+        let mut r = request(Some(keys));
+        r.source.commit = c.to_string().repeat(40);
+        r
+    };
+    let jobs = |pool: PgPool, commit: String| async move {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from publication_source_jobs sj join publication_sources s on s.id = sj.source_id
+             where s.commit = $1",
+        )
+        .bind(commit)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // Both items are refused at the source GitHub did not show, `differs` for good at another.
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass", "sorry"], '9'))
+            .await
+            .unwrap()
+    );
+    let (gone, check) = begin(&s, &"9".repeat(40)).await;
+    let not_found = "QED cannot read the repository: it does not exist or is not public";
+    assert!(
+        refuse(&s.worker, gone, check, "repository_not_found", not_found)
+            .await
+            .unwrap()
+    );
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["differs"], '8'))
+            .await
+            .unwrap()
+    );
+    let (other, check) = begin(&s, &"8".repeat(40)).await;
+    let unknown = "QED does not recognise the licence in LICENSE";
+    assert!(
+        refuse(&s.worker, other, check, "licence_unrecognised", unknown)
+            .await
+            .unwrap()
+    );
+    let p = publication(&s, "pass").await.unwrap();
+    assert_eq!(
+        (p.state.as_str(), p.reason.as_deref()),
+        ("source_refused", Some("repository_not_found"))
+    );
+    // `sorry` is published from another source meanwhile.
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["sorry"], 'e'))
+            .await
+            .unwrap()
+    );
+    // Asking again for all three records `pass` again and queues one job for its source.
+    let before = jobs(s.pool.clone(), "9".repeat(40)).await;
+    assert!(
+        publish(&s.web, &s.token, s.batch, &at(&["pass", "sorry"], '9'))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !publish(&s.web, &s.token, s.batch, &at(&["differs"], '8'))
+            .await
+            .unwrap()
+    );
+    assert_eq!(jobs(s.pool.clone(), "9".repeat(40)).await, before + 1);
+    assert_eq!(jobs(s.pool.clone(), "8".repeat(40)).await, 1);
+    // The source's next job checks it again, with `pass` and not `sorry`.
+    let job: Uuid = sqlx::query_scalar(
+        "select job_id from publication_source_jobs where source_id = $1 order by created_at desc limit 1",
+    )
+    .bind(gone)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    // A request for `sorry` that reached the source after it was published elsewhere.
+    sqlx::query(
+        "update batch_publications bp set requested_at = now() from verification_batch_items i
+         where i.batch_id = bp.batch_id and i.ordinal = bp.ordinal and i.client_key = 'sorry'
+           and bp.source_id = $1",
+    )
+    .bind(gone)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update jobs set state = case when id = $2 then 'running' else 'done' end
+         where id in (select job_id from publication_source_jobs where source_id = $1)",
+    )
+    .bind(gone)
+    .bind(job)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        begin_check(&s.worker, gone, job).await.unwrap(),
+        Begin::Check(_)
+    ));
+    let states: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "select i.client_key, bp.state, bp.reason from batch_publications bp
+         join verification_batch_items i on i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
+         where bp.source_id = $1 order by i.client_key",
+    )
+    .bind(gone)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        states,
+        [
+            ("pass".to_string(), "checking_source".to_string(), None),
+            (
+                "sorry".to_string(),
+                "source_refused".to_string(),
+                Some("repository_not_found".to_string())
+            ),
+        ]
+    );
+    assert_eq!(
+        publication(&s, "differs").await.unwrap().reason.as_deref(),
+        Some("licence_unrecognised")
+    );
+    // The refusal says the item may be asked again.
+    assert!(p.message.contains("Publish it again"), "{}", p.message);
+}
+
 /// A waiting item is decided again once QED can replay its environment's library.
 #[tokio::test]
 async fn waiting_items_are_read_again() {
