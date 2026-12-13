@@ -103,6 +103,13 @@ such as environment extensions. A `=M` root replays nothing: `M` has no constant
 check. What a kernel's replay of `M` adds besides is the import of `M`'s closure, which refuses one
 name declared twice across it; every run that imports `M` does that import in its own kernel step.
 
+A module of the module system has a public part (`.olean`) beside its private part. The counted
+kernels replay the private part, and every Lean process QED runs reads its imports at the private
+level: Lean's import gives the kernel the private constants (`Environment.checked` is
+`base.private`, `Lean/Environment.lean`), and a run's own modules are never of the module system
+(they would be in parts). The public part decides what a module-system importer may see while it
+elaborates; no kernel check in QED reads it.
+
 ## Consequences
 
 - With `per-module` and 48 modules per root, the pinned image has 260 roots: five `=M` roots

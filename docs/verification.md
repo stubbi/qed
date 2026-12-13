@@ -316,7 +316,11 @@ and the step memory of a run.
 
 A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
 replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
-twice in it. Every run that imports `M` does that import in its own kernel step.
+twice in it. Every run that imports `M` does that import in its own kernel step. The public part of
+a module-system module is read by no kernel check: the kernels replay the private part, and Lean's
+import gives every kernel the private constants of its imports (`Environment.checked` is
+`base.private`), since QED imports at the private level and a run's own modules are not of the
+module system.
 
 `qed-verify env-replay` and `qed-worker record-env-replay` remain for core environments. They
 record on the environment's row in `environments.profile`, which nothing reads for listing.
