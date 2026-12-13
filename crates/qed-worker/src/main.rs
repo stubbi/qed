@@ -52,6 +52,14 @@ enum Cmd {
     },
     /// Revoke a verification-only credential by its identifier.
     RevokeVerificationToken { id: uuid::Uuid },
+    /// Give the queued jobs of one verification batch a priority, so that a qualification cohort
+    /// runs ahead of a backlog of its class (ADR 0047). Lower runs first; a batch item is queued
+    /// at 120.
+    PrioritizeBatch {
+        batch: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i32).range(0..=1000))]
+        priority: i32,
+    },
     /// Qualify one non-sensitive exact immutable allocation on the configured artifact store.
     QualifyRegistryStore,
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
@@ -203,6 +211,20 @@ async fn main() -> anyhow::Result<()> {
                 "no active verification credential with id {id}"
             );
             eprintln!("Revoked verification credential {id}.");
+            return Ok(());
+        }
+        Cmd::PrioritizeBatch { batch, priority } => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let changed =
+                qed_core::db::verification_batches::set_queued_priority(&pool, *batch, *priority)
+                    .await?;
+            anyhow::ensure!(
+                changed > 0,
+                "verification batch {batch} has no queued job: check its ID; jobs that started keep their priority"
+            );
+            eprintln!(
+                "{changed} queued jobs of verification batch {batch} now have priority {priority}."
+            );
             return Ok(());
         }
         Cmd::IssueNativeToken { account, out } => {
@@ -400,6 +422,7 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueVerificationToken { .. }
         | Cmd::RevokeVerificationToken { .. }
+        | Cmd::PrioritizeBatch { .. }
         | Cmd::QualifyRegistryStore
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
@@ -601,6 +624,38 @@ mod verification_token_tests {
         .unwrap();
         assert!(
             matches!(cli.cmd, Cmd::IssueVerificationToken { out, .. } if out == std::path::Path::new("-"))
+        );
+    }
+
+    #[test]
+    fn a_batch_priority_names_one_batch_and_a_bounded_priority() {
+        let batch = "00000000-0000-0000-0000-000000000002";
+        let parse = |priority: &str| {
+            Cli::try_parse_from([
+                "qed-worker",
+                "prioritize-batch",
+                batch,
+                "--priority",
+                priority,
+            ])
+        };
+        assert!(matches!(
+            parse("110").unwrap().cmd,
+            Cmd::PrioritizeBatch { batch: b, priority: 110 } if b.to_string() == batch
+        ));
+        for refused in ["-1", "1001", "high"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert!(Cli::try_parse_from(["qed-worker", "prioritize-batch", batch]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "qed-worker",
+                "prioritize-batch",
+                "cohort",
+                "--priority",
+                "110"
+            ])
+            .is_err()
         );
     }
 }

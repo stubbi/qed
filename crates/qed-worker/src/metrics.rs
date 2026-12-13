@@ -317,6 +317,28 @@ static LIBRARY_REPLAY_SET: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static FAST_PATH_INACTIVE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_fast_path_inactive",
+                "1 for each configured fast path setting that the worker's own pins keep from every run",
+            ),
+            &["setting", "reason"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Set once at start-up from the configuration and the bound pins (ADR 0047).
+pub fn fast_path_inactive(inactive: &[crate::config::InactiveSetting]) {
+    FAST_PATH_INACTIVE.reset();
+    for s in inactive {
+        FAST_PATH_INACTIVE
+            .with_label_values(&[s.setting, s.reason])
+            .set(1);
+    }
+}
 
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
@@ -345,6 +367,7 @@ pub fn init() {
     LazyLock::force(&LEFT_BEHIND);
     LazyLock::force(&ROOM_READ_AT);
     LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
+    LazyLock::force(&FAST_PATH_INACTIVE);
     LazyLock::force(&LIBRARY_REPLAY_ROOTS);
     LazyLock::force(&LIBRARY_REPLAY_SET);
 }
@@ -583,6 +606,19 @@ mod tests {
         let text = super::render();
         assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"storage_fault\"} 1"));
         assert!(text.contains("qed_registry_capture_outcomes_total{outcome=\"exhausted\"} 0"));
+    }
+
+    #[test]
+    fn inactive_fast_path_settings_are_exported_for_an_alert() {
+        use crate::config::InactiveSetting;
+        let series = "qed_fast_path_inactive{reason=\"verifier_mismatch\",setting=\"QED_COMPARATOR_DERIVE_CANARY\"} 1";
+        super::fast_path_inactive(&[InactiveSetting {
+            setting: "QED_COMPARATOR_DERIVE_CANARY",
+            reason: "verifier_mismatch",
+        }]);
+        assert!(super::render().contains(series), "{}", super::render());
+        super::fast_path_inactive(&[]);
+        assert!(!super::render().contains("qed_fast_path_inactive{"));
     }
 
     #[test]
