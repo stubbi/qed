@@ -1826,6 +1826,18 @@ async fn the_items_asked_for_again_are_found_without_reading_other_sources() {
     .await
     .unwrap();
     assert_eq!(moved, 1);
+    // A final refusal of a source reaches its waiting and its refused items the same way.
+    let plan: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, buffers, format json) {REFUSED_ITEMS_SQL}"
+    ))
+    .bind(source)
+    .bind("licence_unrecognised")
+    .bind("x")
+    .bind(&RECHECKED[..])
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_bounded(&plan);
 }
 
 /// A plan that removes fewer than 100 rows by filter and reads fewer than 100 blocks: no scan of

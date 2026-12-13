@@ -572,7 +572,8 @@ fn rechecked(reason: &str) -> bool {
 
 /// Items of source `$1` that their clients asked for again since a refusal in `$2` (the reasons
 /// of [`RECHECKED`]) wait for the source's check again, unless they were asked for from another
-/// source meanwhile. Every `publish` job runs it.
+/// source meanwhile: one that is in progress or done there, or one asked for later, refused or
+/// not. Every `publish` job runs it (`batch_publications_refused`).
 pub(crate) const ASKED_AGAIN_SQL: &str =
     "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
          updated_at = now()
@@ -580,7 +581,7 @@ pub(crate) const ASKED_AGAIN_SQL: &str =
        and bp.requested_at > bp.updated_at
        and not exists (select 1 from batch_publications o
                        where o.batch_id = bp.batch_id and o.ordinal = bp.ordinal
-                         and o.state <> 'source_refused')";
+                         and (o.state <> 'source_refused' or o.requested_at > bp.requested_at))";
 
 /// Start job `job`'s attempt to check its source, when the source is queued. Every `publish` job
 /// calls it, whatever the source's state. One job checks a source at a time: another job takes
@@ -754,6 +755,7 @@ pub async fn refuse(
         .bind(id)
         .bind(reason)
         .bind(detail)
+        .bind(&RECHECKED[..])
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -761,10 +763,15 @@ pub async fn refuse(
 }
 
 /// A refusal of source `$1`, with reason `$2` and detail `$3`, reaches the items that wait for it.
+/// A refusal for the source's own files (`$2` not in `$4`, the reasons of [`RECHECKED`]) is final,
+/// and also replaces an earlier refusal of its items for what GitHub showed, so that no item
+/// still says that asking again checks again.
 pub(crate) const REFUSED_ITEMS_SQL: &str =
     "update batch_publications set state = 'source_refused', reason = $2, detail = $3,
          updated_at = now()
-     where source_id = $1 and state = 'checking_source'";
+     where source_id = $1
+       and (state = 'checking_source'
+            or (state = 'source_refused' and reason = any($4) and not $2 = any($4)))";
 
 #[derive(sqlx::FromRow)]
 struct Pending {

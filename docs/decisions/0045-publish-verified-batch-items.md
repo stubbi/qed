@@ -187,8 +187,10 @@ transaction. A refusal about what GitHub showed (`repository_not_found`, `reposi
 `commit_not_found`, `commit_not_on_branch_or_tag`) may change: an item requested later from such a
 source, or requested again after such a refusal, waits for a new check, which the next `publish`
 job begins. The site records a request again only by its time (`requested_at`), and the worker
-takes the item up again unless it was requested from another source meanwhile. A refusal about the commit's own
-files is final, and an item requested later from that source is refused at once. A fault (no
+takes the item up again unless it was requested from another source meanwhile: it is in progress
+or done there, or its request there is later. A refusal about the commit's own files is final: an
+item requested later from that source is refused at once, and an item refused there before for
+what GitHub showed takes the final refusal, so asking for it again records nothing. A fault (no
 network, a timeout, a root file the trees name that the step did not write, objects that do not
 hash) is no result: the job is retried with backoff and the items stay `checking_source`.
 
