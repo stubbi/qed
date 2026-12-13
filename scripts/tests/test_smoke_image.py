@@ -99,7 +99,7 @@ class SmokeVerify(unittest.TestCase):
         # Runs started side by side record their start a few milliseconds apart in any order, so the
         # slowest run is checked to start in the first wave, before any run has ended.
         first_end = min(end for _, end in runs.values())
-        self.assertLess(runs["project-v4.33.1-core-accepted"][0], first_end, "the slowest run starts first")
+        self.assertLess(runs["project-v4.33.1-core-accepted"][0], first_end, "the slowest run starts in the first wave")
         for line in ("ok: the good pair passes in v4.36.0-core", "ok: the good pair passes in v4.33.1-core",
                      *(f"ok: {env} project {case}" for env in ("v4.36.0-core", "v4.33.1-core")
                        for case in ("accepted", "weaker", "linked"))):
@@ -109,8 +109,12 @@ class SmokeVerify(unittest.TestCase):
     def test_one_verification_at_a_time_with_a_single_job(self):
         result = self.smoke(SMOKE_JOBS="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        runs = sorted(self.intervals().values())
+        intervals = self.intervals()
+        runs = sorted(intervals.values())
         self.assertTrue(all(a[1] <= b[0] for a, b in zip(runs, runs[1:])), runs)
+        # One at a time, the recorded order is the start order: the slowest run is exactly first.
+        self.assertEqual(min(intervals, key=lambda case: intervals[case][0]), "project-v4.33.1-core-accepted",
+                         "the slowest run starts first")
 
     def test_a_failed_verification_fails_the_smoke_test_with_its_log(self):
         for case, message in [("pair-v4.33.1-core", "the good pair did not pass in v4.33.1-core"),

@@ -25,6 +25,18 @@ REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (veri
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
+# The order in which scripts/smoke-image.sh starts its verifications, slowest first.
+SMOKE_ORDER = """project v4.33.1-core accepted
+project v4.33.1-core weaker
+pair v4.33.1-core
+project v4.36.0-core accepted
+project v4.36.0-core weaker
+pair v4.36.0-core
+project v4.33.1-core linked
+project v4.36.0-core linked
+wait
+"""
+
 MUTATIONS = [
     ("the repack ignores the old library signature", "scripts/build-library-image.sh",
      'cosign verify "${source_identity[@]}" "$source_library" >&2',
@@ -307,6 +319,13 @@ MUTATIONS = [
      "  while (($(jobs -rp | wc -l) >= parallel)); do wait -n || true; done\n", "", "test_smoke_image"),
     ("the smoke test runs one verification at a time", "scripts/smoke-image.sh",
      'parallel="${SMOKE_JOBS:-$(nproc)}"', 'parallel=1', "test_smoke_image"),
+    ("the smoke test starts the slowest verification last", "scripts/smoke-image.sh",
+     SMOKE_ORDER, SMOKE_ORDER.replace("project v4.33.1-core accepted\n", "").replace(
+         "wait\n", "project v4.33.1-core accepted\nwait\n"), "test_smoke_image"),
+    ("the smoke test starts the slowest verification second", "scripts/smoke-image.sh",
+     SMOKE_ORDER, SMOKE_ORDER.replace("project v4.33.1-core accepted\nproject v4.33.1-core weaker\n",
+                                      "project v4.33.1-core weaker\nproject v4.33.1-core accepted\n"),
+     "test_smoke_image"),
     ("the image runs as root", "deploy/worker/Dockerfile", "USER 65532:65532", "USER 0", "test_pipeline"),
     ("local builds use another compiler than CI", "rust-toolchain.toml",
      'channel = "1.100.1"', 'channel = "1.97.0"', "test_pipeline"),
