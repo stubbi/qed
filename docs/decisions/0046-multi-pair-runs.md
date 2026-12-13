@@ -82,7 +82,8 @@ request). So a member's two counted kernels never share a batch, and ADR 0024's 
 kernels of one run share a pod still holds. A batch starts when:
 
 1. every member still running has a command waiting for it; or
-2. every member still running has a command waiting for some batch, so no member can add one; or
+2. every member still running has a command waiting for some batch, and no member has sent a
+   command for `QED_PAIR_GROUP_SETTLE` (2 s by default), so none is about to add one; or
 3. `QED_PAIR_GROUP_WINDOW` (30 s by default) has passed since its first command.
 
 The third rule bounds every wait, so a member that takes another branch of the step graph only
@@ -102,9 +103,10 @@ the batch and a report directory. The supervisor:
    does not start the member and says why, which is a fault of that member;
 3. runs the member's command in a sandbox of its own (`Sandbox::Nested`: bubblewrap with new
    user, pid, ipc, uts, network and cgroup namespaces, user and group 65534 inside, no further
-   user namespaces, the root read-only, empty tmpfs over `/tmp` and the home directories, and
-   only that member's own read-only, writable and scratch paths bound, at the paths a step pod
-   of its own mounts);
+   user namespaces, the pod's root read-only, empty tmpfs over `/tmp`, the home directories,
+   the group's work directory and the report directory, and then only that member's own
+   read-only, writable and scratch paths bound back, at the paths a step pod of its own
+   mounts);
 4. waits for it within its time limit. When the member's first process ends, or the limit
    passes, every process of the member's pid namespace ends with it before the next member
    starts;
@@ -138,14 +140,13 @@ a member's record names another member's inputs, candidate or account.
   with the full limits. A member can therefore make the other members of its batch fault (by
   crashing the sandbox, filling the pod's deadline or the volume), never change their verdicts,
   and the faulted members get a run of their own.
-- In a group, a member's command has `QED_PAIR_GROUP_STEP_SECS` (default 600 s, below the step's
-  1,800 s). Reaching it is a fault, which is no verdict; the member's retry runs alone with the
-  full 1,800 s. The batch pod's deadline is the sum of its members' limits plus the startup
-  margin.
-- A crashed compiler is a fault. `build:solution` ending with a signal, or with an exit code of
-  128 or more and no compiler error in its log (Kubernetes reports a `SIGSEGV` as 139), is a
-  fault in every run. The pilot recorded two such crashes as failed proofs; this record fixes
-  that for single runs too.
+- In a group, a member's run has `QED_PAIR_GROUP_STEP_SECS` as its step limit (600 s by default,
+  below the step's 1,800 s), and its attestation's limits say so. Reaching it is a fault, which
+  is no verdict; the member's retry runs alone with the full 1,800 s. The batch pod's deadline is
+  the sum of its members' limits plus the startup margin.
+- A crashed compiler is a fault. The pilot recorded two `build:solution` crashes (exit codes 139
+  and 128, no output) as failed proofs; #267 makes them faults in every run. Groups use the
+  pipeline's classification unchanged, so a member gets #267's rule as a pair alone does.
 
 ### 6. Group size
 
@@ -169,6 +170,7 @@ run of its own.
 | `QED_PAIR_GROUP_SIZE` | 1 | Members of a group; 1 is off |
 | `QED_PAIR_GROUP_ENVIRONMENTS` | empty | Environments whose pairs may be grouped |
 | `QED_PAIR_GROUP_WINDOW` | 30 s | Longest wait of a batch for more members |
+| `QED_PAIR_GROUP_SETTLE` | 2 s | Quiet time after which waiting batches start |
 | `QED_PAIR_GROUP_STEP_SECS` | 600 | A member command's limit in a group |
 
 stubbi/cloud turns groups on for `v4.33.1-fc-9097e2f9` after the qualification below. Turning
@@ -215,11 +217,13 @@ Today every command is the only workload of its pod's gVisor sandbox. In a batch
    three things as today: its exports, its exit code (now from the report) and the hashes it
    computes over files it copied back itself.
 
-Cross-member attacks the corpus adds (`crates/qed-verify/tests/batch.rs`, run in real
-sandboxes): a member that reads another member's source; overwrites another's compiled module or
-export; writes the report; leaves a process behind to change a later member's output; signals
-the supervisor; fills `/tmp`; and makes a later member fail. Each must fail to reach the other
-member, and the other member's outcome must equal its outcome alone.
+Cross-member attacks the corpus adds (`crates/qed-verify/tests/batch.rs`, in real nested
+sandboxes): a member that reads or lists another member's tree; writes another's outputs or
+source, directly or through a link of its own; writes the report or another member's log; leaves
+a process behind, in its session or a new one, to write after it ended; signals the supervisor
+and every process it can see; fills `/tmp`; makes a user namespace of its own; and runs past its
+limit. Each fails to reach the other members, and an honest member after it ends as it does in a
+batch of its own, with its own output.
 
 ## Where the time goes
 
@@ -266,10 +270,10 @@ with N = 50 (84 node-s a pair) and about EUR 570 in case B with N = 50 (193 node
 ## Order of work
 
 1. **This change, the verifier side.** `PairGroup`, `run_pair_group`, `Executor::run_batch`,
-   `outputs.batch`, the supervisor `qed-verify batch` with `Sandbox::Nested`, the crash fault,
-   and the tests below. Nothing in the worker calls it yet, so production does not change.
+   `outputs.batch`, the supervisor `qed-verify batch` with `Sandbox::Nested`, and the tests
+   below. Nothing in the worker calls it yet, so production does not change.
 2. **The worker.** Claiming a group (one room of ADR 0029 per group run, which counts as one run),
-   the group's volume, the four settings, recording each member in its own transaction, retrying
+   the group's volume, the five settings, recording each member in its own transaction, retrying
    a faulted member alone. Saves nothing until step 3.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
    for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Qualify under
@@ -297,15 +301,18 @@ or one differing verdict, stops the rollout.
 
 ## Tests
 
-- `group_tests.rs` (pipeline): members with different outcomes (pass, a rejected proof, a
-  rejected module check, a faulted export, a kernel out of memory) run in one group; each
-  member's attestation equals its attestation alone, apart from times, logs and `outputs.batch`.
-  The same holds with one place and with eight, and in a group of one.
-- `group.rs`: the batch rules (one command per member, a batch per stage and memory class, the
-  three starting rules, a member that leaves), and that no batch waits forever.
-- `batch.rs` and `tests/batch.rs`: the plan and report formats and their bounds, the report read
-  back against its plan, and the cross-member attacks above in real bubblewrap sandboxes.
-- `pipeline.rs`: a crashed solution build is a fault.
+- `pipeline/group_tests.rs`: six members with different outcomes (a pass, a rejected proof, a
+  rejected module check, a faulted challenge export, a rejecting counted kernel, an advisory
+  kernel out of memory) run in one group; each member's attestation equals its attestation alone,
+  apart from times, logs and `outputs.batch`, with one place and with eight, and in a group of
+  one. Every command step records its batch, and each member's commands name only its own tree.
+  Giving members each other's outcomes fails the test.
+- `group.rs`: the batch rules (one command per member, a batch per stage, the three starting
+  rules, a member that leaves) and that no batch waits longer than the window.
+- `batch.rs`: the plan's and the report's formats and bounds, a report read back against its
+  plan, a member without its time or space that does not start, and a report or log that does
+  not match.
+- `tests/batch.rs`: the cross-member attacks above.
 
 ## Related work
 
