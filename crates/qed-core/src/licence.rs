@@ -499,6 +499,43 @@ mod tests {
         );
     }
 
+    /// Every text of the corpus is what `corpus/expected.txt` says, and every file of the corpus
+    /// is listed there.
+    #[test]
+    fn the_whole_corpus_is_read_as_expected() {
+        let dir = format!(
+            "{}/tests/fixtures/licences/corpus",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let expected = std::fs::read_to_string(format!("{dir}/expected.txt")).unwrap();
+        let listed: Vec<(&str, Option<&str>)> = expected
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let (file, want) = l.split_once(' ').unwrap();
+                (file, (want != "none").then_some(want))
+            })
+            .collect();
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f != "expected.txt")
+            .collect();
+        files.sort();
+        let mut names: Vec<String> = listed.iter().map(|(f, _)| f.to_string()).collect();
+        names.sort();
+        assert_eq!(files, names, "every file is listed once");
+        let wrong: Vec<String> = listed
+            .iter()
+            .filter_map(|(file, want)| {
+                let text = std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
+                let got = recognise(&text);
+                (got != *want).then(|| format!("{file}: {got:?}, expected {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn every_template_compiles() {
         for (k, m) in KNOWN.iter().zip(MATCHERS.iter()) {
