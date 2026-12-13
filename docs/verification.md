@@ -42,6 +42,14 @@ asked for, and the list of its ancestors, which only orders a project's runs
 ([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
 
+Publishing a verified batch item reads a public repository as well ([Publication
+sources](#publication-sources), ADR 0045). That step runs git and nothing from the repository.
+The trusted side hashes every git object it reads, so it believes a commit's trees only once they
+hash to the commit, and a file's bytes only once they hash to the blob id the trees give its path.
+It takes one fact from git without a hash: whether the commit is on a branch or tag of the
+repository. Neither that nor anything else of the step decides a verdict. The verdict of a
+published item comes from a public run of the same bytes, like any other.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -1005,6 +1013,47 @@ takes the revision file written by the CLI. The candidate form for a private wor
 `{"kind":"source","revision":{...}}`. A passing native run records private verification
 evidence and declarations. Publication creates a separate public listing from sealed evidence.
 Draft candidates and runs stay private while verification is in progress.
+
+## Publication sources
+
+A client publishes a batch item that passed from a public GitHub repository and commit that hold
+its files (ADR 0045). A `publish` job checks each repository and commit once, with one step that
+the executor runs like any fetch step, in a pod with egress to the git hosts only:
+
+| Step | What it does | Network |
+| --- | --- | --- |
+| `fetch:publication-source` | `git fetch --filter=blob:none --depth=1` of the commit, then writes the raw commit object, every tree object of the commit (`git cat-file --batch`), and the root licence and notice files. A second fetch of the repository's branches and tags alone (`--filter=tree:0`), with the promisor switched off, says whether the commit is among them | git host only |
+
+Hooks are off, nothing is checked out, no submodule is fetched, and nothing from the repository
+runs. The worker then reads the step's files with bounded sizes (`qed_verify::source_check::read`,
+`qed_core::git`):
+
+1. the commit object must hash to the commit (`sha1("commit <n>\0" + bytes)`), and names the root
+   tree;
+2. every tree object must hash to its id, and every tree the walk from the root reaches must be
+   present; the walk gives each regular file's path and blob id. Links, submodules and names that
+   are not a path part are never read as files, and a tree that names an entry twice is a fault;
+3. the licence file (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or `COPYING`, at most
+   1 MiB) and the notice (`NOTICE`, `NOTICE.md` or `NOTICE.txt`, at most 64 KiB) must hash to the
+   blob ids their paths have, and the licence text must be one QED recognises
+   (`qed_core::licence::recognise`).
+
+A commit QED cannot fetch, objects that do not hash, or a step that faults leave the source to be
+tried again; a commit on no branch or tag, or a licence QED does not recognise, refuse it. For each
+item, the worker takes the challenge files and the solution file from the item's candidate, checks
+that each has the SHA-256 and length its sealed attestation gives the same path and role, computes
+its git blob id, and compares it with the blob id of that path. Every file must match. Then the
+listing rule decides, on the sealed private pass: a pass that took a library's compiled modules as
+given waits (ADR 0021), and any other judgement than `verified` is not listable.
+
+A published item is a new public candidate under the repository's own project, with the item's
+spec and the repository and commit as its `origin`. Its run is an ordinary pair run, recorded by
+`record.rs` like every other; the private verification stays private.
+
+What this trusts: SHA-1 as git uses it (a file made to collide with another would make QED name a
+repository that holds other bytes; the verified bytes are still the attestation's, by SHA-256);
+git's answer that the commit is on a branch or tag, which the trusted side cannot recompute without
+the whole history; and the phrases that recognise a licence. None of them decides a verdict.
 
 ## Attestations
 

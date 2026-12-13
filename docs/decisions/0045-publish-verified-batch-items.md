@@ -81,6 +81,7 @@ path) and `verification_id` (the public run).
 | `state` | Meaning |
 | --- | --- |
 | `checking_source` | QED has not compared the item with the repository yet |
+| `source_unavailable` | QED could not read the repository at that commit after its retries. Publishing again queues another check |
 | `source_refused` | The commit is on no branch or tag of the repository, a file of the item is missing there or has other bytes, or the repository has no licence QED recognises. `reason` says which |
 | `waiting` | The item's pass cannot list in its environment yet. `library_replay_required`: its run took the library's compiled modules as given (ADR 0021) |
 | `not_listable` | The item's pass lists nothing under the listing rules |
@@ -135,8 +136,8 @@ The worker reads these files with bounded sizes and checks them without git:
 
 It stores the result: `confirmed` with the licence, the notice text and the blob id of every
 `.lean` file, or `refused` with a reason (`commit_not_found`, `commit_not_on_branch_or_tag`,
-`licence_unrecognised`, `objects_invalid`). A fault (no network, a timeout) is no result: the job
-is retried with backoff and the items stay `checking_source`.
+`licence_unrecognised`, `repository_too_large`). A fault (no network, a timeout, objects that do
+not hash) is no result: the job is retried with backoff and the items stay `checking_source`.
 
 Then, for each item, the worker reads the item's private candidate, takes each challenge file and
 the solution file as the batch sealed them, and checks that their SHA-256 and length equal those
@@ -160,8 +161,8 @@ What this trusts:
 A published item becomes a new public candidate under the repository's own project, found by the
 repository's key and named as every repository source is (ADR 0004, `owner.repo`). Its source is
 `published-batches`. Its external id is the repository key, the commit, the solution path and the
-item's exact input digest (`PairSpec::replay_input_sha256`), so two clients that publish the same
-file at the same commit share one candidate. Its spec is the item's spec with `origin` set to the
+SHA-256 of the item's canonical pair inputs, so two clients that publish the same file at the same
+commit share one candidate. Its spec is the item's spec with `origin` set to the
 repository and commit. The worker queues a verify job for it, and `record.rs` lists the theorem as
 it lists any pair: under the target's name, with its statement, axioms, kernel verdicts,
 attestation, run date and reproduction commands. The attestation names the repository, the commit
@@ -184,11 +185,13 @@ A credit row links the public candidate, that identity, the handle as reported, 
 identity as the one who reported it, and the batch item. A contributor of another provider is
 kept as text. Nothing about the credit enters the attestation or the verdict.
 
-The theorem page and the API show "Reported credit": each contributor, its profile `/@login`, and
-who reported it. When a person signs in with GitHub, every unclaimed identity whose login matches
-theirs, ignoring case, is claimed by their account, with GitHub's numeric ID recorded
-(`reported_identity_claims`). A claimed identity stays with that GitHub ID when the login later
-passes to someone else.
+The theorem page and the API show "Reported credit": each contributor, a link to the GitHub
+account or, once claimed, to the QED account, and who reported it. When a person signs in with
+GitHub (when the account is made, when GitHub is linked to it, and at every later GitHub sign-in),
+every unclaimed identity whose login matches theirs, ignoring case, is claimed by their account,
+with GitHub's numeric ID recorded (`reported_identity_claims`). A claimed identity stays with that
+account when the login later passes to someone else. A page of its own for an unclaimed
+contributor (ADR 0013) is later work.
 
 The credit grants nothing to the client. Its identity is only the reporter. It owns no project, no
 candidate and no identity, and the public candidate has no owner.
@@ -212,10 +215,11 @@ never their text. An observer that knows of an opt-out before it publishes leave
 - The Left to Solve items wait with `library_replay_required` until stubbi/qed#158. Their source
   check and comparison run now, so a wrong path or byte shows at once.
 - New tables, all additive: `publication_sources`, `publication_source_files`,
-  `batch_publications`, `reported_credits`, `reported_identity_claims` and
-  `publication_withdrawals`. The site inserts publication requests and withdrawals and enqueues
+  `publication_source_jobs`, `batch_publications`, `reported_credits`,
+  `reported_identity_claims` and `publication_withdrawals`. The site inserts publication requests and withdrawals and enqueues
   jobs. The worker writes everything else.
-- New metrics: `qed_publication_source_checks_total{result}`,
-  `qed_publication_items_total{state}` and `qed_publication_requests_total{outcome}`.
+- New worker metrics: `qed_publication_source_checks_total{result}` and
+  `qed_publication_items_total{state}`. The site's requests are counted by route and status
+  (`qed_http_requests_total`), as every route's are.
 - `qed publish --batch <id> --repository <url> --commit <sha> [--item <key>]...` sends the request.
 - `docs/verification.md` describes the step and what the trusted side reads from it.

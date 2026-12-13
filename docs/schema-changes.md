@@ -3,6 +3,32 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0415_batch_publications.sql (engine, 13 Dec 2026)
+
+Publication of verified batch items (ADR 0045). New tables only.
+
+- `publication_sources`: one check of a GitHub repository at a commit (`repository`, `repo_key`,
+  `commit`, unique by key and commit), its `state` (`queued`, `confirmed`, `refused`), `reason` and
+  `detail`, the licence QED recognised (`licence`, `licence_path`, `licence_blob`,
+  `licence_sha256`), the notice (`notice_path`, `notice_text`), the number of files, the attempt
+  under way (`check_id`; the reaper keeps `qed-run-<check_id>`) and `checked_at`.
+- `publication_source_files`: the blob id of every `.lean` file of a confirmed check.
+- `publication_source_jobs`: the `publish` jobs of a source; the latest says whether its check
+  gave up.
+- `batch_publications`: a batch item requested for publication from a source, the worker's
+  `state` (`checking_source`, `source_refused`, `waiting`, `not_listable`, `verifying`), `reason`,
+  `detail` and the public candidate.
+- `reported_credits`: contributors a client reported for a published item's public candidate,
+  with the GitHub identity (`github:<login>`) where there is one, and the reporter.
+- `reported_identity_claims`: a reported GitHub identity claimed by the account that signed in
+  with that login, with GitHub's numeric ID.
+- `publication_withdrawals`: a source's request to withdraw an item, and when the worker applied it.
+- Writers: the site inserts into `publication_sources`, `publication_source_jobs`,
+  `batch_publications`, `publication_withdrawals` and `reported_identity_claims`; the worker writes
+  the rest. New job kind `publish`; new candidate source `published-batches`.
+- API: `POST /api/v1/verification-batches/{id}/publish` and `/withdraw`; batch items have
+  `publication`; a theorem record has `reported_credit` and `published_from`.
+
 ## 0403_module_records.sql (engine, 7 Dec 2026)
 
 - New table `module_records` (`key`, `environment_id`, `environment_image`, `module`,
