@@ -386,7 +386,7 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/verification-batches/{id}/publish": {"post": {
             "tags": ["submissions"], "operationId": "publishVerificationBatchItems",
             "summary": "Publish passing items of a batch from a public repository at a commit",
-            "description": "QED checks that the repository at that commit holds every file of each item with the same bytes (by git blob id), on a branch or tag, under a licence it recognises. It then runs the same files publicly and lists the theorem under the repository's project, with the reported contributors as reported credit. Each item's publication in the answer says where it stands and what to do next. An item is published from one source, and a repeated request changes nothing. Without items, every item that passed as requested is published.",
+            "description": "QED checks that the repository at that commit holds every file of each item with the same bytes (by git blob id), on a branch or tag, under a licence it recognises. QED then publishes the item's own private verification, which a log entry binds to the repository and commit, and lists the theorem under the repository's project, with the reported contributors as reported credit. Nothing runs again. Each item's publication in the answer says where it stands and what to do next. An item has one publication in progress or done; one refused at a source may be published from another, and a repeated request changes nothing. Without items, every item that passed as requested is published.",
             "security": [{"qedVerificationToken": []}],
             "parameters": [path_param("id", "Batch ID")],
             "requestBody": request(publish_items),
@@ -401,7 +401,7 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/verification-batches/{id}/withdraw": {"post": {
             "tags": ["submissions"], "operationId": "withdrawVerificationBatchItems",
             "summary": "Withdraw published items at their source's request",
-            "description": "The theorem leaves the site and QED stops serving the files. No verdict, attestation or log entry changes. The reason is kept with the request and never shown on a public page.",
+            "description": "Once every client that published the same files withdrew them, the theorem leaves the site and QED stops serving the files. No verdict, attestation or log entry changes. The reason is kept with the request and never shown on a public page.",
             "security": [{"qedVerificationToken": []}],
             "parameters": [path_param("id", "Batch ID")],
             "requestBody": request(withdraw_items),

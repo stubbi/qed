@@ -285,15 +285,24 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(error(&r).0, "publication_source_conflict");
 
-    // The worker confirms the source and queues the public run.
-    let source_id: Uuid = sqlx::query_scalar("select id from publication_sources")
-        .fetch_one(pool)
+    // The worker confirms the source and publishes the private pass.
+    let (source_id, publish_job): (Uuid, Uuid) = sqlx::query_as(
+        "select source_id, job_id from publication_source_jobs order by created_at limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("update jobs set state = 'running' where id = $1")
+        .bind(publish_job)
+        .execute(pool)
         .await
         .unwrap();
-    let check = publications::begin_check(pool, source_id)
+    let publications::Begin::Check(check) = publications::begin_check(pool, source_id, publish_job)
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("the check begins")
+    };
     let files = BTreeMap::from([
         (
             "statements/good.lean".to_string(),
@@ -304,6 +313,9 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
             qed_core::git::blob_id(PROOF.as_bytes()),
         ),
     ]);
+    // Before the worker publishes it, nothing of the item is on the site.
+    let r = a.get("/api/v1/theorems/publication-test.proofs/main").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     publications::confirm(
         pool,
         source_id,
@@ -316,6 +328,7 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
             notice: Some((
                 "NOTICE",
                 "Each proof is credited to the GitHub account in its header.",
+                &qed_core::git::blob_id(b"notice"),
             )),
             files: 3,
             lean_files: &files,
@@ -328,26 +341,13 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
         .unwrap()
         .unwrap();
     publications::settle(pool, &source, 10).await.unwrap();
-    let (candidate, project): (Uuid, Uuid) = sqlx::query_as(
-        "select id, project_id from candidates where source_id = 'published-batches'",
+    let public: Uuid = sqlx::query_scalar(
+        "select v.id from verifications v join candidates c on c.id = v.candidate_id
+         where c.source_id = 'published-batches' and v.visibility = 'public'",
     )
     .fetch_one(pool)
     .await
     .unwrap();
-    let verify: Uuid = sqlx::query_scalar(
-        "select id from jobs where kind = 'verify' and payload->>'candidate' = $1",
-    )
-    .bind(candidate.to_string())
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    // Before the public run, nothing of the item is on the site.
-    let r = a.get("/api/v1/theorems/publication-test.proofs/main").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
-    let public = finish(pool, candidate, verify, Some(project), |r| {
-        attestation(r, "good", "published-batches", "pass")
-    })
-    .await;
 
     let r = a
         .get(&format!("/api/v1/verification-batches/{batch}"))
@@ -408,7 +408,10 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
         t["reported_credit"][0]["url"],
         "https://github.com/alice-proves"
     );
-    assert_eq!(t["reported_credit"][0]["reported_by"], "Proof observer");
+    assert_eq!(
+        t["reported_credit"][0]["reported_by"],
+        json!(["Proof observer"])
+    );
     assert_eq!(t["pair_files"]["proof"]["path"], "proofs/good.lean");
     let page = a.get("/t/publication-test.proofs/main").await;
     assert_eq!(page.status, StatusCode::OK);
@@ -426,6 +429,37 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
             .contains("Each proof is credited to the GitHub account in its header.")
     );
     assert!(page.body.contains("Apache-2.0"));
+
+    // The public verification shows the record its log entry seals, which names its attestation.
+    let r = a.get(&format!("/api/v1/verifications/{public}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        violations(&doc, "/api/v1/verifications/{id}", "get", r.status, &r.body),
+        Vec::<String>::new()
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        v["publication"]["record"]["attestation_sha256"],
+        v["attestation_sha256"]
+    );
+    assert_eq!(v["publication"]["record"]["repository"], REPO);
+    let seq = v["log"]["seq"].as_i64().unwrap();
+    let r = a.get(&format!("/api/v1/log/entries/{seq}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let e: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(e["seals"], "publication");
+    assert_eq!(e["attestation_sha256"], v["publication"]["record_sha256"]);
+    let r = a.get("/api/v1/log/entries?after=0").await;
+    let page: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seals"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["attestation", "attestation", "publication"]
+    );
 
     // The source asks for a withdrawal: the theorem leaves the site; the verification stays.
     let withdraw = format!("/api/v1/verification-batches/{batch}/withdraw");

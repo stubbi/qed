@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 8] = [
+const EVIDENCE: [&str; 9] = [
     "verifications",
     "declarations",
     "statements",
@@ -22,14 +22,16 @@ const EVIDENCE: [&str; 8] = [
     "log_head_anchors",
     "signing_keys",
     "module_records",
+    "publication_records",
 ];
 /// What the worker appends when it records a run.
-const WORKER_APPENDS: [&str; 5] = [
+const WORKER_APPENDS: [&str; 6] = [
     "verifications",
     "declarations",
     "statements",
     "log_entries",
     "module_records",
+    "publication_records",
 ];
 /// What the signer reads, and what it appends.
 const SIGNER_READS: [&str; 6] = [

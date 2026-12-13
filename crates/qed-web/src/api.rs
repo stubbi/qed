@@ -1114,6 +1114,12 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
+    let publication = qed_core::db::batch_publications::record_of(&st.db, v.id)
+        .await?
+        .map(|(record, record_sha256)| r::PublicationEvidence {
+            record,
+            record_sha256,
+        });
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
     let ks = if sealed {
         kernels::from_json(&v.kernels)
@@ -1175,6 +1181,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         declarations: v.declarations,
         attestation_sha256: v.attestation_sha256.clone(),
         attestation: v.attestation.clone(),
+        publication,
         log: r::LogPosition {
             seq: v.log_seq,
             entry_sha256: v.entry_sha256.clone(),
@@ -1553,7 +1560,7 @@ pub async fn entries_json(
     Ok(r::LogEntryPage {
         entries: es.iter().map(entry_json).collect(),
         next_after: next,
-        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it.",
+        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it. An entry that seals a publication holds the SHA-256 of the publication record its verification shows, and that record names the attestation.",
     })
 }
 
@@ -1562,6 +1569,11 @@ pub fn entry_json(e: &qlog::Entry) -> r::LogEntry {
         seq: e.seq,
         prev: e.prev.clone(),
         attestation_sha256: e.attestation_sha256.clone(),
+        seals: if e.publication {
+            "publication"
+        } else {
+            "attestation"
+        },
         entry_sha256: e.entry_sha256.clone(),
         verification_id: e.verification_id,
         result: e.result.clone(),

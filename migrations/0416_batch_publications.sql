@@ -1,9 +1,11 @@
 -- Publication of verified batch items from a public source
--- (docs/decisions/0045-publish-verified-batch-items.md). Additive: new tables only.
+-- (docs/decisions/0045-publish-verified-batch-items.md). New tables, and one change to an
+-- existing one: an attestation may now be carried by one private and one public verification.
 
 -- One check of a repository at a commit. Its result serves every item that names them.
 -- `check_id` names the attempt under way: its work directory and Kubernetes objects are
--- `qed-run-<check_id>`, so the reaper keeps them while the check is queued.
+-- `qed-run-<check_id>`, so the reaper keeps them while `check_job`, the one job that checks the
+-- source at a time, runs.
 create table publication_sources (
     id              uuid primary key default gen_random_uuid(),
     repository      text not null check (repository ~ '^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'),
@@ -18,8 +20,10 @@ create table publication_sources (
     licence_sha256  text check (licence_sha256 ~ '^[0-9a-f]{64}$'),
     notice_path     text,
     notice_text     text check (length(notice_text) <= 65536),
+    notice_blob     text check (notice_blob ~ '^[0-9a-f]{40}$'),
     files           integer,
     check_id        uuid,
+    check_job       uuid references jobs(id),
     checked_at      timestamptz,
     created_at      timestamptz not null default now(),
     unique (repo_key, commit)
@@ -44,23 +48,48 @@ create table publication_source_jobs (
 create index publication_source_jobs_source on publication_source_jobs (source_id, created_at);
 
 -- A batch item a client asked QED to publish, from one source. `state` is the worker's progress;
--- once it is `verifying`, the public candidate's runs say the rest.
+-- `published` names the public verification it recorded. An item has at most one publication that
+-- is not `source_refused`: a refused one may be asked again from another source.
 create table batch_publications (
-    batch_id      uuid not null,
-    ordinal       integer not null,
-    source_id     uuid not null references publication_sources(id),
-    state         text not null default 'checking_source'
-                  check (state in ('checking_source', 'source_refused', 'waiting', 'not_listable', 'verifying')),
-    reason        text,
-    detail        text,
-    candidate_id  uuid references candidates(id),
-    requested_at  timestamptz not null default now(),
-    updated_at    timestamptz not null default now(),
-    primary key (batch_id, ordinal),
-    foreign key (batch_id, ordinal) references verification_batch_items(batch_id, ordinal)
+    batch_id         uuid not null,
+    ordinal          integer not null,
+    source_id        uuid not null references publication_sources(id),
+    state            text not null default 'checking_source'
+                     check (state in ('checking_source', 'source_refused', 'waiting', 'not_listable', 'published')),
+    reason           text,
+    detail           text,
+    candidate_id     uuid references candidates(id),
+    verification_id  uuid references verifications(id),
+    requested_at     timestamptz not null default now(),
+    updated_at       timestamptz not null default now(),
+    primary key (batch_id, ordinal, source_id),
+    foreign key (batch_id, ordinal) references verification_batch_items(batch_id, ordinal),
+    check ((state = 'published') = (verification_id is not null))
 );
+create unique index batch_publications_live on batch_publications (batch_id, ordinal)
+    where state <> 'source_refused';
 create index batch_publications_pending on batch_publications (source_id) where state = 'checking_source';
+create index batch_publications_waiting on batch_publications (source_id) where state = 'waiting';
 create index batch_publications_candidate on batch_publications (candidate_id) where candidate_id is not null;
+
+-- The publication of a private pass: the public verification that carries the private one's sealed
+-- attestation, and the record its log entry seals (`qed.publication/v1`: the attestation's
+-- SHA-256, the repository and commit, each file's path, role, git blob id and SHA-256, the licence
+-- and notice blob ids, and when QED read the source). Evidence: appended once, never changed.
+create table publication_records (
+    verification_id          uuid primary key references verifications(id),
+    private_verification_id  uuid not null unique references verifications(id),
+    source_id                uuid not null references publication_sources(id),
+    record                   jsonb not null,
+    record_sha256            text not null unique check (record_sha256 ~ '^[0-9a-f]{64}$'),
+    created_at               timestamptz not null default now()
+);
+revoke update, delete on publication_records from qed_worker_access;
+
+-- The public verification of a publication carries the private verification's attestation and
+-- its digest, so an attestation is unique per visibility instead of overall.
+alter table verifications drop constraint verifications_attestation_sha256_key;
+create unique index verifications_attestation_visibility on verifications (attestation_sha256, visibility);
 
 -- Contributors a client reported for a published item. A GitHub login has an identity
 -- (`github:<login in lower case>`); another provider's handle stays text.
@@ -96,7 +125,7 @@ create table publication_withdrawals (
     requested_at  timestamptz not null default now(),
     applied_at    timestamptz,
     primary key (batch_id, ordinal),
-    foreign key (batch_id, ordinal) references batch_publications(batch_id, ordinal)
+    foreign key (batch_id, ordinal) references verification_batch_items(batch_id, ordinal)
 );
 
 -- The site records publication requests, withdrawals and claims. The worker writes the rest.

@@ -791,14 +791,13 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .or_else(|| t.source_licence.clone())
             .unwrap_or_else(|| "not stated".into()),
         credit: t.candidate_credit.as_ref().and_then(credit_text),
-        reported_by: {
-            let mut by: Vec<&str> = reported_credit
-                .iter()
-                .map(|c| c.reported_by.as_str())
-                .collect();
-            by.dedup();
-            by.join(", ")
-        },
+        reported_by: reported_credit
+            .iter()
+            .flat_map(|c| c.reported_by.iter().map(String::as_str))
+            .collect::<std::collections::BTreeSet<&str>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", "),
         reported_credit: reported_credit
             .iter()
             .map(|c| {

@@ -1,6 +1,7 @@
 //! Publication against a real Postgres, through the roles the site and the worker use in
-//! production: a pass is published and listed, refusals say why, nothing private shows before
-//! publication, reported contributors become claimable identities, and a withdrawal changes no
+//! production: a private pass is published by a public copy of its verification and a log entry
+//! that seals the publication, refusals say why, nothing private shows before publication or
+//! changes with it, reported contributors become claimable identities, and a withdrawal changes no
 //! evidence.
 
 use std::collections::BTreeMap;
@@ -100,7 +101,27 @@ fn attestation(
     a.seal().unwrap()
 }
 
-/// Finish the private job of an item with a sealed run.
+/// The declaration a pair's run lists: its target, resting on `axioms`.
+fn declaration(axioms: &[&str]) -> crate::db::record::DeclarationRow {
+    crate::db::record::DeclarationRow {
+        name: "QedSubmission.solution".into(),
+        kind: "theorem".into(),
+        module: Some("QedSubmission".into()),
+        line: Some(2),
+        type_text: "True".into(),
+        type_sha256: "a".repeat(64),
+        statement_sha256: "b".repeat(64),
+        value_sha256: None,
+        axioms: axioms.iter().map(|a| a.to_string()).collect(),
+        docstring: None,
+        uses: vec![],
+        sorry_in_statement: false,
+        sorry_in_proof: false,
+    }
+}
+
+/// Finish the private job of an item with a sealed run. Item `sorry`'s declaration rests on
+/// `sorryAx`, though its claim names no such axiom.
 async fn finish(pool: &PgPool, candidate: Uuid, key: &str, result: RunResult, polarity: &str) {
     let job: Uuid =
         sqlx::query_scalar("select job_id from verification_batch_items where candidate_id = $1")
@@ -113,6 +134,11 @@ async fn finish(pool: &PgPool, candidate: Uuid, key: &str, result: RunResult, po
         .await
         .unwrap();
     let att = attestation(run, key, "verification-requests", result, polarity);
+    let axioms: &[&str] = if key == "sorry" {
+        &["sorryAx"]
+    } else {
+        &["propext"]
+    };
     let mut tx = pool.begin().await.unwrap();
     crate::db::record::record(
         &mut tx,
@@ -120,7 +146,7 @@ async fn finish(pool: &PgPool, candidate: Uuid, key: &str, result: RunResult, po
         Some(CandidateInput::initial(candidate)),
         None,
         &att,
-        &[],
+        &[declaration(axioms)],
         &[],
     )
     .await
@@ -178,28 +204,8 @@ async fn setup() -> Option<Setup> {
         .unwrap();
         tokens.push(token);
     }
-    let keys = ["pass", "fail", "disproof", "running", "differs"];
-    let (id, _) = batches::submit(
-        &web,
-        &tokens[0],
-        &batch("2e5b7247-030f-435a-8b56-3641e59461b0", &keys),
-    )
-    .await
-    .unwrap();
-    let status = batches::status(&web, &tokens[0], id).await.unwrap();
-    let items: BTreeMap<String, Uuid> =
-        status.items.iter().map(|i| (i.key.clone(), i.id)).collect();
-    finish(&pool, items["pass"], "pass", RunResult::Pass, "proof").await;
-    finish(&pool, items["fail"], "fail", RunResult::Fail, "proof").await;
-    finish(
-        &pool,
-        items["disproof"],
-        "disproof",
-        RunResult::Pass,
-        "disproof",
-    )
-    .await;
-    finish(&pool, items["differs"], "differs", RunResult::Pass, "proof").await;
+    let keys = ["pass", "fail", "disproof", "running", "differs", "sorry"];
+    let id = submitted(&pool, &web, &tokens[0], BATCH, &keys).await;
     let other = tokens.pop().unwrap();
     Some(Setup {
         pool,
@@ -209,6 +215,26 @@ async fn setup() -> Option<Setup> {
         other,
         batch: id,
     })
+}
+
+const BATCH: &str = "2e5b7247-030f-435a-8b56-3641e59461b0";
+
+/// A batch of `keys` submitted with `token`, each item finished as its key says.
+async fn submitted(pool: &PgPool, web: &PgPool, token: &str, request: &str, keys: &[&str]) -> Uuid {
+    let (id, _) = batches::submit(web, token, &batch(request, keys))
+        .await
+        .unwrap();
+    let status = batches::status(web, token, id).await.unwrap();
+    for item in &status.items {
+        let (result, polarity) = match item.key.as_str() {
+            "running" => continue,
+            "fail" => (RunResult::Fail, "proof"),
+            "disproof" => (RunResult::Pass, "disproof"),
+            _ => (RunResult::Pass, "proof"),
+        };
+        finish(pool, item.id, &item.key, result, polarity).await;
+    }
+    id
 }
 
 fn request(items: Option<&[&str]>) -> Request {
@@ -234,7 +260,7 @@ async fn publication(s: &Setup, key: &str) -> Option<Publication> {
 /// The repository's files at the commit: the right bytes for every item but `differs`.
 fn files() -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
-    for key in ["pass", "fail", "disproof", "running", "differs"] {
+    for key in ["pass", "fail", "disproof", "running", "differs", "sorry"] {
         files.insert(
             format!("statements/{key}.lean"),
             crate::git::blob_id(STATEMENT.as_bytes()),
@@ -251,12 +277,30 @@ fn files() -> BTreeMap<String, String> {
     files
 }
 
-async fn confirm_source(s: &Setup) -> Source {
-    let id: Uuid = sqlx::query_scalar("select id from publication_sources")
-        .fetch_one(&s.pool)
+/// The check of the source of `commit` that its first `publish` job begins.
+async fn begin(s: &Setup, commit: &str) -> (Uuid, Uuid) {
+    let (id, job): (Uuid, Uuid) = sqlx::query_as(
+        "select s.id, sj.job_id from publication_sources s
+         join publication_source_jobs sj on sj.source_id = s.id
+         where s.commit = $1 order by sj.created_at limit 1",
+    )
+    .bind(commit)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query("update jobs set state = 'running' where id = $1")
+        .bind(job)
+        .execute(&s.pool)
         .await
         .unwrap();
-    let check = begin_check(&s.worker, id).await.unwrap().unwrap();
+    let Begin::Check(check) = begin_check(&s.worker, id, job).await.unwrap() else {
+        panic!("the check begins")
+    };
+    (id, check)
+}
+
+async fn confirm_source(s: &Setup) -> Source {
+    let (id, check) = begin(s, &commit()).await;
     let files = files();
     assert!(
         confirm(
@@ -270,7 +314,8 @@ async fn confirm_source(s: &Setup) -> Source {
                 licence_sha256: &crate::sha256_hex(b"Apache License Version 2.0"),
                 notice: Some((
                     "NOTICE",
-                    "Each proof is credited to the GitHub account in its header."
+                    "Each proof is credited to the GitHub account in its header.",
+                    &crate::git::blob_id(b"notice"),
                 )),
                 files: files.len() + 2,
                 lean_files: &files,
@@ -328,8 +373,18 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
     assert_eq!(job, ("publish".into(), "S".into()));
 
     let source = confirm_source(&s).await;
+    let private: (Uuid, Uuid, String, Value) = sqlx::query_as(
+        "select v.id, r.id, v.attestation_sha256, to_jsonb(r.*) - 'updated_at'
+         from verification_batch_items i join runs r on r.candidate_id = i.candidate_id
+         join verifications v on v.id = r.verification_id
+         where i.batch_id = $1 and i.client_key = 'pass'",
+    )
+    .bind(s.batch)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
     let settled = settle(&s.worker, &source, 100).await.unwrap();
-    assert_eq!(settled.get("verifying"), Some(&1));
+    assert_eq!(settled.get("published"), Some(&1));
     assert_eq!(settled.get("source_refused"), Some(&1));
     let refused = publication(&s, "differs").await.unwrap();
     assert_eq!(
@@ -337,22 +392,24 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
         ("source_refused", Some("file_differs"))
     );
     assert!(
-        refused.message.contains("proofs/differs.lean"),
+        refused
+            .message
+            .starts_with("proofs/differs.lean has other bytes"),
         "{}",
         refused.message
     );
 
     // The public candidate sits in the repository's project, with the item's bytes, the source as
-    // its origin, no owner, and a verify job.
-    let (candidate, project, slug, payload, owner): (Uuid, Uuid, String, Value, Option<Uuid>) = sqlx::query_as(
-        "select c.id, c.project_id, p.slug, c.payload, c.owner_id from candidates c join projects p on p.id = c.project_id
+    // its origin, no owner and no job: nothing runs again.
+    let (candidate, project, slug, payload, owner, state): (Uuid, Uuid, String, Value, Option<Uuid>, String) = sqlx::query_as(
+        "select c.id, c.project_id, p.slug, c.payload, c.owner_id, c.state from candidates c join projects p on p.id = c.project_id
          where c.source_id = 'published-batches' and c.visibility = 'public'",
     )
     .fetch_one(&s.pool)
     .await
     .unwrap();
     assert_eq!(slug, "lefttosolve2.open-math-agents");
-    assert_eq!(owner, None);
+    assert_eq!((owner, state.as_str()), (None, "verified"));
     assert_eq!(
         payload["spec"]["origin"],
         json!({"repo": REPO, "commit": commit()})
@@ -365,14 +422,171 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
         .await
         .unwrap();
     assert_eq!(licence.as_deref(), Some("Apache-2.0"));
-    let verify: Uuid = sqlx::query_scalar(
-        "select id from jobs where kind = 'verify' and payload->>'candidate' = $1",
+    let verify_jobs: i64 = sqlx::query_scalar("select count(*) from jobs where kind = 'verify'")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(verify_jobs, 6, "no job beyond the batch's own");
+
+    // The public verification carries the private attestation; the private rows are as they were.
+    let p = publication(&s, "pass").await.unwrap();
+    assert_eq!(p.state, "published", "{}", p.message);
+    assert_eq!(
+        p.theorem.as_deref(),
+        Some("/t/lefttosolve2.open-math-agents/main")
+    );
+    assert_eq!(p.licence.as_deref(), Some("Apache-2.0"));
+    let public = p.verification_id.unwrap();
+    let (sha, visibility, run_id, of): (String, String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "select attestation_sha256, visibility, run_id, candidate_id from verifications where id = $1",
     )
-    .bind(candidate.to_string())
+    .bind(public)
     .fetch_one(&s.pool)
     .await
     .unwrap();
-    assert_eq!(publication(&s, "pass").await.unwrap().state, "verifying");
+    assert_eq!(
+        (sha.as_str(), visibility.as_str(), run_id, of),
+        (
+            private.2.as_str(),
+            "public",
+            Some(private.1),
+            Some(candidate)
+        )
+    );
+    let still: (Uuid, Uuid, String, Value) = sqlx::query_as(
+        "select v.id, r.id, v.attestation_sha256, to_jsonb(r.*) - 'updated_at'
+         from runs r join verifications v on v.id = r.verification_id where r.id = $1",
+    )
+    .bind(private.1)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        still, private,
+        "the private run and verification are untouched"
+    );
+    let private_visibility: String =
+        sqlx::query_scalar("select visibility from verifications where id = $1")
+            .bind(private.0)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(private_visibility, "private");
+
+    // The log seals the publication: its record names the attestation, the repository, the
+    // commit and each file, and hashes to the entry.
+    let (record, record_sha, sealed): (Value, String, String) = sqlx::query_as(
+        "select p.record, p.record_sha256, e.attestation_sha256 from publication_records p
+         join log_entries e on e.verification_id = p.verification_id where p.verification_id = $1",
+    )
+    .bind(public)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(sealed, record_sha);
+    let record: rules::PublicationRecord = serde_json::from_value(record).unwrap();
+    assert_eq!(record.sha256().unwrap(), record_sha);
+    assert_eq!(record.attestation_sha256, private.2);
+    assert_eq!(
+        (record.repository.as_str(), record.commit.as_str()),
+        (REPO, commit().as_str())
+    );
+    assert_eq!(
+        record
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.blob.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "statements/pass.lean",
+                crate::git::blob_id(STATEMENT.as_bytes())
+            ),
+            ("proofs/pass.lean", crate::git::blob_id(PROOF.as_bytes())),
+        ]
+    );
+    assert_eq!(record.licence.spdx, "Apache-2.0");
+    assert_eq!(record.notice.unwrap().blob, crate::git::blob_id(b"notice"));
+    assert_eq!(
+        record_of(&s.pool, public).await.unwrap().map(|r| r.1),
+        Some(record_sha.clone())
+    );
+    crate::db::record::check_log(&s.pool).await.unwrap();
+    // The backup's walk of the log reads the publication's entry as the private run's objects.
+    let (seq, digest): (i64, String) =
+        sqlx::query_as("select seq, entry_sha256 from log_entries order by seq desc limit 1")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    let head = crate::log::LogSigner::generate().sign_head(seq as u64, &digest);
+    let mut connection = s.pool.acquire().await.unwrap();
+    let objects = crate::db::backup::blob_hashes(&mut connection, &head, 100)
+        .await
+        .unwrap();
+    let private_attestation: Attestation = serde_json::from_value(
+        sqlx::query_scalar("select attestation from verifications where id = $1")
+            .bind(private.0)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(objects.contains(&crate::sha256_hex(
+        &private_attestation.canonical_bytes().unwrap()
+    )));
+    drop(connection);
+    let shown = confirmed_source(&s.pool, candidate).await.unwrap().unwrap();
+    assert_eq!(shown.notice_path.as_deref(), Some("NOTICE"));
+
+    // An item whose declaration rests on sorryAx lists nothing: its publication is taken back
+    // whole, and it says why.
+    let sorry = publication(&s, "sorry").await;
+    assert_eq!(sorry, None, "not requested yet");
+    assert!(
+        publish(&s.web, &s.token, s.batch, &request(Some(&["sorry"])))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        settle(&s.worker, &source, 100)
+            .await
+            .unwrap()
+            .get("not_listable"),
+        Some(&1)
+    );
+    let sorry = publication(&s, "sorry").await.unwrap();
+    assert_eq!(
+        (sorry.state.as_str(), sorry.reason.as_deref()),
+        ("not_listable", Some("incomplete"))
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "select (select count(*) from candidates where visibility = 'public'),
+                (select count(*) from verifications where visibility = 'public')",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+
+    // A refused item may be asked again from another source; the refused source again is a
+    // repeat.
+    assert!(
+        !publish(&s.web, &s.token, s.batch, &request(Some(&["differs"])))
+            .await
+            .unwrap()
+    );
+    let mut elsewhere = request(Some(&["differs"]));
+    elsewhere.source.commit = "e".repeat(40);
+    assert!(
+        publish(&s.web, &s.token, s.batch, &elsewhere)
+            .await
+            .unwrap()
+    );
+    let again = publication(&s, "differs").await.unwrap();
+    assert_eq!(
+        (again.state.as_str(), again.commit.as_str()),
+        ("checking_source", "e".repeat(40).as_str())
+    );
 
     // Reported contributors: an unclaimed GitHub identity, and text for another provider. The
     // client is only the reporter.
@@ -384,7 +598,7 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
         ("github", "alice")
     );
     assert_eq!(credit[0].claimed_by, None);
-    assert_eq!(credit[0].reported_by, "Observer 0");
+    assert_eq!(credit[0].reported_by, ["Observer 0"]);
     let github: (String, String) =
         sqlx::query_as("select kind, display_name from identities where handle = 'github:alice'")
             .fetch_one(&s.pool)
@@ -399,59 +613,6 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
     .await
     .unwrap();
     assert_eq!(owned, 0, "publication grants nobody ownership");
-
-    // The worker runs the same bytes publicly; record.rs lists the theorem under the project.
-    let run = Uuid::new_v4();
-    crate::db::runs::create_run(
-        &s.pool,
-        run,
-        Some(candidate),
-        Some(verify),
-        "pair",
-        "qed",
-        "test",
-    )
-    .await
-    .unwrap();
-    let att = attestation(run, "pass", rules::SOURCE, RunResult::Pass, "proof");
-    let decl = crate::db::record::DeclarationRow {
-        name: "QedSubmission.solution".into(),
-        kind: "theorem".into(),
-        module: Some("QedSubmission".into()),
-        line: Some(2),
-        type_text: "True".into(),
-        type_sha256: "a".repeat(64),
-        statement_sha256: "b".repeat(64),
-        value_sha256: None,
-        axioms: vec![],
-        docstring: None,
-        uses: vec![],
-        sorry_in_statement: false,
-        sorry_in_proof: false,
-    };
-    let mut tx = s.pool.begin().await.unwrap();
-    let recorded = crate::db::record::record(
-        &mut tx,
-        run,
-        Some(CandidateInput::initial(candidate)),
-        Some(project),
-        &att,
-        &[decl],
-        &[],
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    let p = publication(&s, "pass").await.unwrap();
-    assert_eq!(p.state, "published", "{}", p.message);
-    assert_eq!(
-        p.theorem.as_deref(),
-        Some("/t/lefttosolve2.open-math-agents/main")
-    );
-    assert_eq!(p.verification_id, Some(recorded.verification_id));
-    assert_eq!(p.licence.as_deref(), Some("Apache-2.0"));
-    let shown = confirmed_source(&s.pool, candidate).await.unwrap().unwrap();
-    assert_eq!(shown.notice_path.as_deref(), Some("NOTICE"));
 
     // When Alice signs in with GitHub, under any letter case, her account claims the identity.
     let account: Uuid = sqlx::query_scalar(
@@ -512,11 +673,48 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
     .unwrap();
     assert_eq!(by, bob);
 
-    // A withdrawal hides the theorem and the source text and changes no evidence.
-    let before: (String, String) =
-        sqlx::query_as("select attestation_sha256, result from verifications where id = $1")
-            .bind(recorded.verification_id)
+    // Another client publishes the same files at the same source: it shares the candidate and its
+    // public verification, and is credited as a second reporter of the same contributor.
+    let other_batch = submitted(
+        &s.pool,
+        &s.web,
+        &s.other,
+        "6b1d0f43-6a43-4f0e-9a55-1c3f1d2b9e01",
+        &["pass"],
+    )
+    .await;
+    assert!(
+        publish(&s.web, &s.other, other_batch, &request(None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        settle(&s.worker, &source, 100)
+            .await
+            .unwrap()
+            .get("published"),
+        Some(&1)
+    );
+    let shared: Option<Uuid> =
+        sqlx::query_scalar("select verification_id from batch_publications where batch_id = $1")
+            .bind(other_batch)
             .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(shared, Some(public));
+    let alice = credits(&s.pool, candidate)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.handle == "alice")
+        .unwrap();
+    assert_eq!(alice.reported_by, ["Observer 0", "Observer 1"]);
+
+    // A withdrawal by one client leaves the theorem the other still publishes; the last one
+    // hides the theorem and the source text. No evidence changes.
+    let before: Vec<(Uuid, String, String)> =
+        sqlx::query_as("select id, attestation_sha256, result from verifications order by id")
+            .fetch_all(&s.pool)
             .await
             .unwrap();
     let w = Withdrawal {
@@ -524,9 +722,25 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
         reason: "The author asked for removal.".into(),
     };
     assert!(withdraw(&s.web, &s.token, s.batch, &w).await.unwrap());
+    assert!(
+        !withdraw(&s.web, &s.token, s.batch, &w).await.unwrap(),
+        "a repeat records nothing"
+    );
     assert_eq!(publication(&s, "pass").await.unwrap().state, "withdrawing");
     assert_eq!(apply_withdrawals(&s.worker, source.id).await.unwrap(), 1);
     assert_eq!(publication(&s, "pass").await.unwrap().state, "withdrawn");
+    let listed = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, String>(
+            "select t.visibility from theorems t join candidates c on c.project_id = t.project_id where c.id = $1",
+        )
+        .bind(candidate)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(listed(s.pool.clone()).await, "public");
+    assert!(withdraw(&s.web, &s.other, other_batch, &w).await.unwrap());
+    assert_eq!(apply_withdrawals(&s.worker, source.id).await.unwrap(), 1);
     let (visibility, state, text): (String, String, Value) = sqlx::query_as(
         "select t.visibility, c.state, c.payload->'spec'->'solution'->'text' from theorems t, candidates c where c.id = $1",
     )
@@ -538,14 +752,37 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
         (visibility.as_str(), state.as_str(), text),
         ("private", "skipped", json!(""))
     );
-    let after: (String, String) =
-        sqlx::query_as("select attestation_sha256, result from verifications where id = $1")
-            .bind(recorded.verification_id)
-            .fetch_one(&s.pool)
+    let after: Vec<(Uuid, String, String)> =
+        sqlx::query_as("select id, attestation_sha256, result from verifications order by id")
+            .fetch_all(&s.pool)
             .await
             .unwrap();
     assert_eq!(before, after);
     crate::db::record::check_log(&s.pool).await.unwrap();
+
+    // A withdrawn file is never published again.
+    let third = submitted(
+        &s.pool,
+        &s.web,
+        &s.other,
+        "0c5e0a4e-58a4-4d43-a2b8-7a5f1f3e2c11",
+        &["pass"],
+    )
+    .await;
+    assert!(
+        publish(&s.web, &s.other, third, &request(None))
+            .await
+            .unwrap()
+    );
+    settle(&s.worker, &source, 100).await.unwrap();
+    let state: (String, Option<String>) =
+        sqlx::query_as("select state, reason from batch_publications where batch_id = $1")
+            .bind(third)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("not_listable".into(), Some("withdrawn".into())));
+    assert_eq!(listed(s.pool.clone()).await, "private");
 }
 
 #[tokio::test]
@@ -593,7 +830,7 @@ async fn items_that_did_not_pass_as_requested_are_refused_and_nothing_is_recorde
             .fetch_all(&s.pool)
             .await
             .unwrap();
-    assert_eq!(recorded, vec![0, 4]);
+    assert_eq!(recorded, vec![0, 4, 5]);
     assert!(
         !publish(&s.web, &s.token, s.batch, &request(None))
             .await
@@ -630,10 +867,6 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
             .await
             .unwrap()
     );
-    let id: Uuid = sqlx::query_scalar("select id from publication_sources")
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
     // The check's job gave up: the item says so, and asking again queues another.
     sqlx::query("update jobs set state = 'failed' where kind = 'publish'")
         .execute(&s.pool)
@@ -652,7 +885,18 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
         publication(&s, "pass").await.unwrap().state,
         "checking_source"
     );
-    let check = begin_check(&s.worker, id).await.unwrap().unwrap();
+    let (id, check) = begin(&s, &commit()).await;
+    // One job checks a source at a time.
+    let other: Uuid = sqlx::query_scalar(
+        "select job_id from publication_source_jobs order by created_at desc limit 1",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        begin_check(&s.worker, id, other).await.unwrap(),
+        Begin::Busy
+    );
     assert!(
         refuse(
             &s.worker,
@@ -664,20 +908,50 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
         .await
         .unwrap()
     );
-    // A second attempt of a settled source records nothing.
-    assert!(begin_check(&s.worker, id).await.unwrap().is_none());
-    let source = source(&s.worker, id).await.unwrap().unwrap();
-    assert_eq!(
-        settle(&s.worker, &source, 100)
-            .await
-            .unwrap()
-            .get("source_refused"),
-        Some(&1)
-    );
+    // The refusal reaches the item at once, and a second attempt records nothing.
     let p = publication(&s, "pass").await.unwrap();
     assert_eq!(
         (p.state.as_str(), p.reason.as_deref()),
         ("source_refused", Some("licence_unrecognised"))
+    );
+    assert_eq!(
+        p.message,
+        "QED does not recognise the licence in LICENSE. Publish it from a repository and commit that hold the item's files."
+    );
+    assert_eq!(
+        begin_check(&s.worker, id, other).await.unwrap(),
+        Begin::Settled
+    );
+    assert!(!refuse(&s.worker, id, check, "x", "y").await.unwrap());
+    // A new item from the refused source is refused at once, with no job.
+    let jobs = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("select count(*) from jobs where kind = 'publish'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = jobs(s.pool.clone()).await;
+    assert!(
+        publish(&s.web, &s.token, s.batch, &request(Some(&["differs"])))
+            .await
+            .unwrap()
+    );
+    assert_eq!(jobs(s.pool.clone()).await, before);
+    assert_eq!(
+        publication(&s, "differs").await.unwrap().reason.as_deref(),
+        Some("licence_unrecognised")
+    );
+    // Both may be asked again from another source.
+    let mut elsewhere = request(Some(&["pass", "differs"]));
+    elsewhere.source.commit = "e".repeat(40);
+    assert!(
+        publish(&s.web, &s.token, s.batch, &elsewhere)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        publication(&s, "pass").await.unwrap().state,
+        "checking_source"
     );
     let public: i64 =
         sqlx::query_scalar("select count(*) from candidates where visibility = 'public'")
@@ -685,6 +959,39 @@ async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_agai
             .await
             .unwrap();
     assert_eq!(public, 0);
+}
+
+/// A waiting item is decided again once QED can replay its environment's library.
+#[tokio::test]
+async fn waiting_items_are_read_again() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    assert!(
+        publish(&s.web, &s.token, s.batch, &request(Some(&["pass"])))
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "update batch_publications set state = 'waiting', reason = 'library_replay_required'",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let mut tx = s.worker.begin().await.unwrap();
+    assert_eq!(requeue_waiting(&mut tx, "another").await.unwrap(), 0);
+    assert_eq!(requeue_waiting(&mut tx, "test").await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        publication(&s, "pass").await.unwrap().state,
+        "checking_source"
+    );
+    let jobs: i64 = sqlx::query_scalar("select count(*) from publication_source_jobs")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 2);
 }
 
 #[test]
@@ -698,40 +1005,74 @@ fn every_state_says_what_happened_and_what_to_do() {
         ..Default::default()
     };
     let refused = shown(Shown {
-        source_state: "refused".into(),
-        source_reason: Some("commit_not_on_branch_or_tag".into()),
-        source_detail: Some("commit x is on no branch or tag".into()),
+        row_state: "source_refused".into(),
+        row_reason: Some("commit_not_on_branch_or_tag".into()),
+        row_detail: Some("commit x is on no branch or tag".into()),
         ..base.clone()
     });
     assert_eq!(refused.state, "source_refused");
-    assert!(
-        refused
-            .message
-            .ends_with("Publish from a repository and commit that hold the item's files.")
+    assert_eq!(
+        refused.message,
+        "Commit x is on no branch or tag. Publish it from a repository and commit that hold the item's files."
     );
+    let differs = shown(Shown {
+        row_state: "source_refused".into(),
+        row_reason: Some("file_differs".into()),
+        row_detail: Some("proofs/x.lean has other bytes".into()),
+        ..base.clone()
+    });
+    assert!(
+        differs
+            .message
+            .starts_with("proofs/x.lean has other bytes. ")
+    );
+    let unavailable = shown(Shown {
+        job_state: Some("failed".into()),
+        ..base.clone()
+    });
+    assert_eq!(unavailable.state, "source_unavailable");
     let waiting = shown(Shown {
         row_state: "waiting".into(),
         row_reason: Some("library_replay_required".into()),
-        row_detail: Some("runs in e take the library's compiled modules as given".into()),
+        row_detail: Some(rules::library_replay_required("e")),
         ..base.clone()
     });
     assert_eq!(waiting.reason.as_deref(), Some("library_replay_required"));
     assert!(
+        waiting.message.starts_with("Its run took"),
+        "{}",
+        waiting.message
+    );
+    assert!(
         waiting
             .message
-            .contains("as given. QED continues on its own.")
+            .ends_with("submit the item again in a new batch and publish the new item."),
+        "{}",
+        waiting.message
     );
-    let not_listed = shown(Shown {
-        row_state: "verifying".into(),
-        result: Some("pass".into()),
+    let published = shown(Shown {
+        row_state: "published".into(),
+        verification_id: Some(Uuid::nil()),
         theorem: Some("p/main".into()),
-        theorem_status: Some("unchecked".into()),
+        theorem_status: Some("verified".into()),
         theorem_public: Some(true),
         ..base.clone()
     });
     assert_eq!(
-        (not_listed.state.as_str(), not_listed.theorem),
-        ("not_listed", None)
+        (published.state.as_str(), published.theorem.as_deref()),
+        ("published", Some("/t/p/main"))
+    );
+    let not_listed = shown(Shown {
+        theorem_status: Some("failed".into()),
+        ..published_row(&base)
+    });
+    assert_eq!(
+        (
+            not_listed.state.as_str(),
+            not_listed.reason.as_deref(),
+            not_listed.theorem
+        ),
+        ("not_listed", Some("failed"), None)
     );
     let withdrawn = shown(Shown {
         withdrawal_requested: Some(Utc::now()),
@@ -739,4 +1080,14 @@ fn every_state_says_what_happened_and_what_to_do() {
         ..base
     });
     assert_eq!(withdrawn.state, "withdrawn");
+}
+
+fn published_row(base: &Shown) -> Shown {
+    Shown {
+        row_state: "published".into(),
+        verification_id: Some(Uuid::nil()),
+        theorem: Some("p/main".into()),
+        theorem_public: Some(true),
+        ..base.clone()
+    }
 }

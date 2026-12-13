@@ -411,7 +411,7 @@ pub fn publication_source_checked(result: &str) {
     PUBLICATION_SOURCE_CHECKS.with_label_values(&[result]).inc();
 }
 
-/// The worker moved `n` items to `state` (`verifying`, `source_refused`, `waiting`,
+/// The worker moved `n` items to `state` (`published`, `source_refused`, `waiting`,
 /// `not_listable`, `withdrawn`).
 pub fn publication_items(state: &str, n: usize) {
     PUBLICATION_ITEMS
@@ -577,11 +577,11 @@ mod tests {
     fn publication_metrics_are_exposed_from_startup() {
         super::init();
         super::publication_source_checked("refused");
-        super::publication_items("verifying", 3);
+        super::publication_items("published", 3);
         let text = super::render();
         assert!(text.contains("qed_publication_source_checks_total{result=\"fault\"} 0"));
         assert!(text.contains("qed_publication_source_checks_total{result=\"refused\"} 1"));
-        assert!(text.contains("qed_publication_items_total{state=\"verifying\"} 3"));
+        assert!(text.contains("qed_publication_items_total{state=\"published\"} 3"));
     }
 
     #[test]

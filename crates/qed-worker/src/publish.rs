@@ -1,13 +1,14 @@
 //! The `publish` job (ADR 0045): check a public source once, decide every item that waits for
 //! it, and apply the withdrawals of its items. The check runs one fetch step through the worker's
-//! executor; the decisions read only hashes and the sealed private evidence.
+//! executor; the decisions read only hashes and the sealed private evidence, and publish a passing
+//! item by recording a public copy of its private verification.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use qed_core::db::batch_publications as db;
+use qed_core::db::batch_publications::{self as db, Begin};
 use qed_core::db::jobs;
 use qed_verify::source_check::Checked;
 use uuid::Uuid;
@@ -17,6 +18,8 @@ use crate::verify::WorkDir;
 
 /// Items decided in one transaction.
 const PAGE: i64 = 500;
+/// How long a job waits while another job of its source checks it.
+const BUSY_SECS: i64 = 60;
 
 /// Run a `publish` job with the verifier's source check.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
@@ -36,7 +39,8 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
 }
 
 /// Run a `publish` job with `check`, which checks a source in a fresh work directory. An error is
-/// a fault: the job is tried again with backoff, and its items wait.
+/// a fault: the job is tried again with backoff, and its items wait. A check the cluster had no
+/// room for waits for room without using an attempt, as a run does.
 pub(crate) async fn run_with<F, Fut>(app: &App, job: &jobs::Job, check: F) -> anyhow::Result<()>
 where
     F: FnOnce(PathBuf, db::Source) -> Fut,
@@ -46,59 +50,41 @@ where
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("a publish job names its source"))?
         .parse()?;
-    let Some(mut source) = db::source(&app.pool, id).await? else {
+    let Some(source) = db::source(&app.pool, id).await? else {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
-    if source.state == "queued"
-        && let Some(check_id) = db::begin_check(&app.pool, id).await?
-    {
-        let work = WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
-        let (lost, heartbeat) = keep_lease(app, job.id);
-        let checked = check(work.path().to_path_buf(), source.clone()).await;
-        heartbeat.abort();
-        app.executor.finish(work.path()).await;
-        anyhow::ensure!(
-            !lost.load(Ordering::SeqCst),
-            "the job's lease was lost during the source check; another worker has it"
-        );
-        match checked {
-            Ok(Checked::Confirmed(c)) => {
-                let notice = c
-                    .notice
-                    .as_ref()
-                    .map(|n| (n.path.as_str(), n.text.as_str()));
-                db::confirm(
-                    &app.pool,
-                    id,
-                    check_id,
-                    &db::Confirmation {
-                        licence: c.licence.spdx,
-                        licence_path: &c.licence.path,
-                        licence_blob: &c.licence.blob,
-                        licence_sha256: &c.licence.sha256,
-                        notice,
-                        files: c.files,
-                        lean_files: &c.lean_files,
-                    },
-                )
-                .await?;
-                crate::metrics::publication_source_checked("confirmed");
-                tracing::info!(source = %id, files = c.files, licence = c.licence.spdx, "publication source confirmed");
+    if source.state == "queued" {
+        match db::begin_check(&app.pool, id, job.id).await? {
+            Begin::Busy => {
+                // The job that checks the source settles what it finds; this one comes back for
+                // what was asked after it began.
+                anyhow::ensure!(
+                    db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
+                    "the job's lease was lost while another job checked its source"
+                );
+                return Ok(());
             }
-            Ok(Checked::Refused { reason, detail }) => {
-                db::refuse(&app.pool, id, check_id, reason, &detail).await?;
-                crate::metrics::publication_source_checked("refused");
-                tracing::info!(source = %id, reason, detail, "publication source refused");
-            }
-            Err(error) => {
-                crate::metrics::publication_source_checked("fault");
-                return Err(error);
+            Begin::Settled => {}
+            Begin::Check(check_id) => {
+                let work =
+                    WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
+                let (lost, heartbeat) = keep_lease(app, job.id);
+                let checked = check(work.path().to_path_buf(), source.clone()).await;
+                heartbeat.abort();
+                app.executor.finish(work.path()).await;
+                anyhow::ensure!(
+                    !lost.load(Ordering::SeqCst),
+                    "the job's lease was lost during the source check; another worker has it"
+                );
+                if !record(app, job, id, check_id, checked).await? {
+                    return Ok(());
+                }
             }
         }
     }
     // Another job may have settled the source meanwhile; decide with what is recorded now.
-    source = db::source(&app.pool, id)
+    let source = db::source(&app.pool, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("publication source {id} is gone"))?;
     for (state, n) in db::settle(&app.pool, &source, PAGE).await? {
@@ -110,6 +96,77 @@ where
     }
     jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
     Ok(())
+}
+
+/// Record what a check found. False when the job waits for room instead and is done for now.
+async fn record(
+    app: &App,
+    job: &jobs::Job,
+    id: Uuid,
+    check_id: Uuid,
+    checked: anyhow::Result<Checked>,
+) -> anyhow::Result<bool> {
+    match checked {
+        Ok(Checked::Confirmed(c)) => {
+            let notice = c
+                .notice
+                .as_ref()
+                .map(|n| (n.path.as_str(), n.text.as_str(), n.blob.as_str()));
+            let recorded = db::confirm(
+                &app.pool,
+                id,
+                check_id,
+                &db::Confirmation {
+                    licence: c.licence.spdx,
+                    licence_path: &c.licence.path,
+                    licence_blob: &c.licence.blob,
+                    licence_sha256: &c.licence.sha256,
+                    notice,
+                    files: c.files,
+                    lean_files: &c.lean_files,
+                },
+            )
+            .await?;
+            if recorded {
+                crate::metrics::publication_source_checked("confirmed");
+                tracing::info!(source = %id, files = c.files, licence = c.licence.spdx, "publication source confirmed");
+            } else {
+                tracing::info!(source = %id, "publication source settled by another check meanwhile");
+            }
+        }
+        Ok(Checked::Refused { reason, detail }) => {
+            if db::refuse(&app.pool, id, check_id, reason, &detail).await? {
+                crate::metrics::publication_source_checked("refused");
+                tracing::info!(source = %id, reason, detail, "publication source refused");
+            } else {
+                tracing::info!(source = %id, "publication source settled by another check meanwhile");
+            }
+        }
+        Err(error) => {
+            if let Some(refusal) = crate::room::no_room(&error) {
+                let why = refusal.why.as_str();
+                let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
+                let waited = jobs::wait_for_room(
+                    &app.pool,
+                    job.id,
+                    &app.config.worker_id,
+                    why,
+                    refused_secs,
+                    app.config.room_wait_secs,
+                )
+                .await?;
+                anyhow::ensure!(
+                    waited.is_some(),
+                    "the job's lease was lost while its source check waited for room"
+                );
+                tracing::info!(source = %id, why, "no room in the cluster for a source check; the job waits");
+                return Ok(false);
+            }
+            crate::metrics::publication_source_checked("fault");
+            return Err(error);
+        }
+    }
+    Ok(true)
 }
 
 /// Renew the job's lease while the check runs; the flag says whether it was lost.
@@ -325,6 +382,81 @@ mod tests {
         let state: String =
             sqlx::query_scalar("select state from publication_sources where id = $1")
                 .bind(other)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "queued");
+    }
+
+    /// One job checks a source at a time: a second job of the same source waits without using an
+    /// attempt, and a check the cluster had no room for waits for room the same way.
+    #[tokio::test]
+    async fn a_second_job_and_a_check_without_room_wait_without_an_attempt() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(LocalExecutor::new(Sandbox::None)),
+            None,
+            "M=1",
+        );
+        let (source, first) = queued(&app, &"1".repeat(40)).await;
+        assert!(matches!(
+            db::begin_check(&app.pool, source, first.id).await.unwrap(),
+            Begin::Check(_)
+        ));
+        let second = jobs::enqueue(
+            &app.pool,
+            jobs::NewJob::new("publish", serde_json::json!({"source": source})),
+        )
+        .await
+        .unwrap();
+        let second = jobs::claim(
+            &app.pool,
+            "w",
+            &["publish".to_string()],
+            &["M".to_string()],
+            60,
+        )
+        .await
+        .unwrap()
+        .filter(|j| j.id == second)
+        .unwrap();
+        run_with(&app, &second, |_, _| async {
+            panic!("only one check runs")
+        })
+        .await
+        .unwrap();
+        let (state, attempts): (String, i32) =
+            sqlx::query_as("select state, attempts from jobs where id = $1")
+                .bind(second.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0));
+
+        // The first job's check finds no room: it waits too, and the source stays queued.
+        let refusal = crate::room::NoRoom::new(
+            "the quota of qed-verify has no room",
+            std::time::Duration::from_secs(1),
+        );
+        run_with(&app, &first, |_, _| async move { Err(refusal.into()) })
+            .await
+            .unwrap();
+        let (state, attempts): (String, i32) =
+            sqlx::query_as("select state, attempts from jobs where id = $1")
+                .bind(first.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0));
+        let state: String =
+            sqlx::query_scalar("select state from publication_sources where id = $1")
+                .bind(source)
                 .fetch_one(&pool)
                 .await
                 .unwrap();

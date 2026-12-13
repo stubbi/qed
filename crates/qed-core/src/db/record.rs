@@ -174,6 +174,18 @@ pub enum RecordIntent<'a> {
         job_id: Uuid,
         expected: Option<&'a ResearchDependencyEvidence>,
     },
+    /// A private batch pass published from a checked public source (ADR 0045): a public row that
+    /// carries the private verification's sealed attestation, whose log entry seals the
+    /// publication record. The private rows and the private run are left as they are.
+    Publication(Publication<'a>),
+}
+
+/// What a publication records besides its public verification.
+#[derive(Debug, Clone, Copy)]
+pub struct Publication<'a> {
+    pub record: &'a crate::publication::PublicationRecord,
+    pub private_verification_id: Uuid,
+    pub source_id: Uuid,
 }
 
 impl RecordIntent<'_> {
@@ -225,6 +237,17 @@ impl RecordIntent<'_> {
                     );
                 }
             }
+            Self::Publication(p) => anyhow::ensure!(
+                a.research_dependency.is_none()
+                    && capture.is_none()
+                    && matches!(&a.subject, Subject::Pair(pair) if pair.source == "verification-requests")
+                    && a.run.runner == "qed"
+                    && a.run.operated_by == "qed"
+                    && a.claim.result == RunResult::Pass
+                    && RunResult::of_steps(&a.steps) == a.claim.result
+                    && p.record.names(a),
+                "a publication carries a private QED pass of a pair that its record names"
+            ),
             Self::PrivateDependencyTrial { expected, .. } => {
                 let expected = expected.ok_or_else(|| {
                     anyhow::anyhow!("the selected dependency trial has no qualified report")
@@ -261,7 +284,7 @@ async fn private_dependency_owner(
     current: bool,
 ) -> anyhow::Result<Option<Uuid>> {
     let (owner_id, job_id) = match intent {
-        RecordIntent::Ordinary => return Ok(None),
+        RecordIntent::Ordinary | RecordIntent::Publication(_) => return Ok(None),
         RecordIntent::PrivateBaseCapture { owner_id, job_id }
         | RecordIntent::PrivateDependencyTrial {
             owner_id, job_id, ..
@@ -567,15 +590,22 @@ pub async fn record_with_intent(
         .execute(&mut **tx)
         .await?;
     }
-    let entry = append_log(tx, vid, &a.attestation_sha256).await?;
-    sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
-        .bind(run_id)
-        .bind(a.claim.result.as_str())
-        .bind(vid)
-        .bind(a.subject.digest()?)
-        .bind(trial_owner)
-        .execute(&mut **tx)
-        .await?;
+    let sealed = match intent {
+        RecordIntent::Publication(p) => record_publication(tx, vid, p).await?,
+        _ => a.attestation_sha256.clone(),
+    };
+    let entry = append_log(tx, vid, &sealed).await?;
+    // A publication has no run of its own: `run_id` names the private run, which stays as it is.
+    if !matches!(intent, RecordIntent::Publication(_)) {
+        sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
+            .bind(run_id)
+            .bind(a.claim.result.as_str())
+            .bind(vid)
+            .bind(a.subject.digest()?)
+            .bind(trial_owner)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(c) = candidate_id.filter(|_| update_projection) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
@@ -598,6 +628,28 @@ pub async fn record_with_intent(
         verification_id: vid,
         log_entry: entry,
     })
+}
+
+/// Store the record of publication `p`, whose public verification is `vid`, and return its
+/// SHA-256 for the log.
+async fn record_publication(
+    tx: &mut Transaction<'_, Postgres>,
+    vid: Uuid,
+    p: Publication<'_>,
+) -> anyhow::Result<String> {
+    let sha = p.record.sha256()?;
+    sqlx::query(
+        "insert into publication_records (verification_id, private_verification_id, source_id, record, record_sha256)
+         values ($1, $2, $3, $4, $5)",
+    )
+    .bind(vid)
+    .bind(p.private_verification_id)
+    .bind(p.source_id)
+    .bind(serde_json::to_value(p.record)?)
+    .bind(&sha)
+    .execute(&mut **tx)
+    .await?;
+    Ok(sha)
 }
 
 /// What a passing run lists for one theorem.
@@ -718,13 +770,17 @@ pub struct LogCheck {
 
 /// Re-check every link of the log, and that every entry's attestation, as stored with its
 /// verification, still has the digest the log sealed. An attestation edited in the database after
-/// the fact is found here.
+/// the fact is found here. An entry of a publication seals its record (ADR 0045): the record must
+/// hash to the entry and name the attestation its verification carries.
 pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
     let entries = all_entries(pool).await?;
     let head = crate::log::verify_chain(&entries)
         .map_err(|e| anyhow::anyhow!("the chain is broken: {e}"))?;
     let rows = sqlx::query(
-        "select e.seq, e.attestation_sha256, v.attestation from log_entries e join verifications v on v.id = e.verification_id order by e.seq",
+        "select e.seq, e.attestation_sha256, v.attestation, p.record, p.record_sha256
+         from log_entries e join verifications v on v.id = e.verification_id
+         left join publication_records p on p.verification_id = v.id
+         order by e.seq",
     )
     .fetch_all(pool)
     .await?;
@@ -744,6 +800,28 @@ pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
             att.check_seal(),
             "entry {seq}: the stored attestation's content does not match its own digest"
         );
+        let record: Option<serde_json::Value> = r.try_get("record")?;
+        let sealed = match record {
+            None => sealed,
+            Some(record) => {
+                let stored: Option<String> = r.try_get("record_sha256")?;
+                let record: crate::publication::PublicationRecord = serde_json::from_value(record)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "entry {seq}: the stored publication record does not parse: {e}"
+                        )
+                    })?;
+                anyhow::ensure!(
+                    stored.as_deref() == Some(sealed.as_str()) && record.sha256()? == sealed,
+                    "entry {seq}: the stored publication record is not the one the log sealed"
+                );
+                anyhow::ensure!(
+                    record.names(&att),
+                    "entry {seq}: the publication record names another attestation"
+                );
+                att.attestation_sha256.clone()
+            }
+        };
         anyhow::ensure!(
             att.attestation_sha256 == sealed,
             "entry {seq}: the stored attestation is not the one the log sealed"
