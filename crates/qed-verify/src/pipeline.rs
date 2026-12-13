@@ -2809,19 +2809,7 @@ async fn run_pair_inner(
                         StepKind::Build,
                         c,
                         true,
-                        |o, head, work| match (o.exit_code, o.signal) {
-                            (Some(0), _) => (StepVerdict::Ok, String::new()),
-                            (Some(_), None) => (
-                                StepVerdict::Rejected,
-                                format!("the proof does not compile: {}", first_error(head, work)),
-                            ),
-                            _ => (
-                                StepVerdict::Fault,
-                                "the compiler was killed (signal or memory limit) before it \
-                                 finished"
-                                    .into(),
-                            ),
-                        },
+                        classify_solution_build,
                         BTreeMap::new(),
                     )
                     .await;
@@ -4441,6 +4429,48 @@ async fn run_project_input(
     })
 }
 
+/// Whether a step's process was killed rather than ending on its own. The local sandbox reports the
+/// signal. A container runtime, gVisor's included, reports a process killed by signal N as exit
+/// status 128 + N (137 for SIGKILL, 139 for SIGSEGV) and no signal, so those statuses count too.
+/// Lean and Lake end a failed build with a small status of their own, never 128 or more.
+fn killed(o: &Outcome) -> bool {
+    o.signal.is_some() || o.exit_code.is_some_and(|c| !(0..128).contains(&c))
+}
+
+/// How a killed step ended, for its reason.
+fn ended(o: &Outcome) -> String {
+    match (o.signal, o.exit_code) {
+        (Some(s), _) => format!("signal {s}"),
+        (None, Some(c)) if c > 128 && c < 160 => format!("exit status {c}, signal {}", c - 128),
+        (None, Some(c)) => format!("exit status {c}"),
+        (None, None) => "no exit status".into(),
+    }
+}
+
+/// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
+/// was killed, by a signal or a memory limit, gave no verdict on the proof: that is a fault of the
+/// run, retried like any fault.
+fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!(
+                "the compiler was killed ({}) before it finished; this is no verdict on the proof",
+                ended(o)
+            ),
+        ),
+        (Some(_), None) => (
+            StepVerdict::Rejected,
+            format!("the proof does not compile: {}", first_error(head, work)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the compiler ended without an exit status".into(),
+        ),
+    }
+}
+
 /// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
 /// environment's read-only packages, or was killed, is a fault.
 fn classify_build(
@@ -4452,6 +4482,10 @@ fn classify_build(
 ) -> (StepVerdict, String) {
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!("the build was killed ({}) before it finished", ended(o)),
+        ),
         // Writing into the environment's read-only packages is QED's fault, never the project's.
         // A project can print this text too; that only turns its failure into a fault, which is
         // no verdict.
@@ -5133,6 +5167,38 @@ mod tests {
             let e = project_directory(&co, bad).unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn a_killed_compiler_is_a_fault_and_never_a_rejection() {
+        let w = Path::new("/w/run");
+        let ended = |exit_code: Option<i32>, signal: Option<i32>| Outcome {
+            exit_code,
+            signal,
+            ..Outcome::default()
+        };
+        // Production, 13 Dec 2026: gVisor reported SIGSEGV as exit status 139 and an abort as
+        // 128, with no log. Both were recorded as rejected proofs.
+        for status in [128, 134, 137, 139, 255, -1] {
+            let (v, why) = classify_solution_build(&ended(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "exit {status}: {why}");
+            assert!(why.contains("no verdict on the proof"), "{why}");
+            let (v, _) = classify_build("x", false, &ended(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "lake exit {status}");
+        }
+        let (v, why) = classify_solution_build(&ended(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        // Lean's own failure stays the proof's rejection.
+        let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
+        let (v, why) = classify_solution_build(&ended(Some(1), None), log, w);
+        assert_eq!(v, StepVerdict::Rejected);
+        assert!(why.contains("unknown identifier"), "{why}");
+        let (v, _) = classify_build("x", false, &ended(Some(1), None), b"error", w);
+        assert_eq!(v, StepVerdict::Rejected);
+        assert_eq!(
+            classify_solution_build(&ended(Some(0), None), b"", w).0,
+            StepVerdict::Ok
+        );
     }
 
     #[test]

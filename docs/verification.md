@@ -285,7 +285,9 @@ the counted steps only:
 - **fail**: some counted step is `rejected` (a kernel exit code 1, a statement mismatch, an axiom
   outside the permitted set, a file that does not compile);
 - **fault**: anything else (a time limit, a kernel crash, a sandbox error, an exit code that is not
-  0 or 1). A fault is no verdict.
+  0 or 1, a compiler or `lake build` killed by a signal). A container runtime, gVisor's included,
+  reports a process killed by signal N as exit status 128 + N, so a build step that ends with 128
+  or more is a fault, never a file that does not compile. A fault is no verdict.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
