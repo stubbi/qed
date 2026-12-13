@@ -251,6 +251,8 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/witness-runs"),
         ("post", "/api/v1/verification-batches"),
         ("get", "/api/v1/verification-batches/{id}"),
+        ("post", "/api/v1/verification-batches/{id}/publish"),
+        ("post", "/api/v1/verification-batches/{id}/withdraw"),
         (
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",

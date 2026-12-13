@@ -236,6 +236,43 @@ pub struct Credit {
     pub note: &'static str,
 }
 
+/// A contributor a verification client reported for a published item.
+#[derive(Serialize, JsonSchema)]
+pub struct ReportedCredit {
+    /// `github`, or the provider the client named.
+    pub provider: String,
+    /// As reported; a GitHub login in lower case.
+    pub handle: String,
+    /// The GitHub account, for a GitHub login.
+    pub url: Option<String>,
+    /// The QED account that claimed the login by signing in with it on GitHub.
+    pub claimed_by_url: Option<String>,
+    /// Who reported it: the verification client's name.
+    pub reported_by: String,
+}
+
+/// The repository and commit at which QED found a published item's files.
+#[derive(Serialize, JsonSchema)]
+pub struct PublishedFrom {
+    pub repository: String,
+    pub commit: String,
+    /// The SPDX identifier of the licence QED recognised at the repository's root.
+    pub licence: Option<String>,
+    pub licence_url: Option<String>,
+    /// The repository's notice file at that commit, as it reads.
+    pub notice: Option<RepositoryNotice>,
+    /// When QED read the repository at that commit.
+    pub checked_at: Option<String>,
+}
+
+/// A repository's notice file.
+#[derive(Serialize, JsonSchema)]
+pub struct RepositoryNotice {
+    pub path: String,
+    pub text: String,
+    pub url: Option<String>,
+}
+
 /// The repository QED built the theorem from: provenance, the same for every entry.
 #[derive(Serialize, JsonSchema)]
 pub struct Repository {
@@ -355,6 +392,12 @@ pub struct TheoremRecord {
     pub commit: Option<String>,
     pub pair_files: Option<PairFiles>,
     pub credit: Option<Credit>,
+    /// Contributors a verification client reported when it published the item, with who reported
+    /// them. QED did not check them, and they decide nothing about the verdict (ADR 0045).
+    pub reported_credit: Vec<ReportedCredit>,
+    /// Where QED confirmed a published item's files, byte for byte, before it ran them publicly
+    /// (ADR 0045). Null for a theorem that was not published from a verification batch.
+    pub published_from: Option<PublishedFrom>,
     pub repository: Repository,
     /// Every constant the statement and proof use.
     pub uses: Vec<String>,

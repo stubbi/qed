@@ -45,6 +45,8 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/status"),
     ("post", "/api/v1/verification-batches"),
     ("get", "/api/v1/verification-batches/{id}"),
+    ("post", "/api/v1/verification-batches/{id}/publish"),
+    ("post", "/api/v1/verification-batches/{id}/withdraw"),
     (
         "get",
         "/api/v1/verification-batches/{id}/items/{item}/verification",
@@ -185,6 +187,8 @@ pub fn document(origin: &str) -> Value {
     let batch_request = s.inp::<qed_source::verification::Batch>();
     let batch_evidence = s.out::<qed_core::db::verification_batches::Evidence>();
     let batch_reply = s.out::<qed_core::db::verification_batches::BatchStatus>();
+    let publish_items = s.inp::<qed_source::verification::PublicationRequest>();
+    let withdraw_items = s.inp::<qed_source::verification::WithdrawalRequest>();
     let native_revision = s.inp::<qed_source::Revision>();
     let native_draft = s.out::<crate::native::DraftReply>();
     let native_run = s.out::<crate::native::DraftRunReply>();
@@ -378,6 +382,36 @@ pub fn document(origin: &str) -> Value {
                                       "200": json_body("Existing batch", batch_reply.clone()),
                                       "400": err("Invalid or unsupported request"), "401": err("Verification client credential required"),
                                       "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted")}))
+        }},
+        "/api/v1/verification-batches/{id}/publish": {"post": {
+            "tags": ["submissions"], "operationId": "publishVerificationBatchItems",
+            "summary": "Publish passing items of a batch from a public repository at a commit",
+            "description": "QED checks that the repository at that commit holds every file of each item with the same bytes (by git blob id), on a branch or tag, under a licence it recognises. It then runs the same files publicly and lists the theorem under the repository's project, with the reported contributors as reported credit. Each item's publication in the answer says where it stands and what to do next. An item is published from one source, and a repeated request changes nothing. Without items, every item that passed as requested is published.",
+            "security": [{"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Batch ID")],
+            "requestBody": request(publish_items),
+            "responses": with(json!({"202": json_body("Items recorded for publication", batch_reply.clone()),
+                                      "200": json_body("Nothing new: every named item was already requested from this source", batch_reply.clone()),
+                                      "400": err("Invalid source or item list, or a key the batch lacks"),
+                                      "401": err("Verification client credential required"),
+                                      "404": err("Batch not found"),
+                                      "409": err("An item cannot be published (publication_not_eligible), or was requested from another source (publication_source_conflict)"),
+                                      "429": err("Too many admissions at once")}))
+        }},
+        "/api/v1/verification-batches/{id}/withdraw": {"post": {
+            "tags": ["submissions"], "operationId": "withdrawVerificationBatchItems",
+            "summary": "Withdraw published items at their source's request",
+            "description": "The theorem leaves the site and QED stops serving the files. No verdict, attestation or log entry changes. The reason is kept with the request and never shown on a public page.",
+            "security": [{"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Batch ID")],
+            "requestBody": request(withdraw_items),
+            "responses": with(json!({"202": json_body("Withdrawal recorded", batch_reply.clone()),
+                                      "200": json_body("Nothing new: every named item was already withdrawn", batch_reply.clone()),
+                                      "400": err("Invalid item list or reason, or a key the batch lacks"),
+                                      "401": err("Verification client credential required"),
+                                      "404": err("Batch not found"),
+                                      "409": err("An item was never requested for publication (publication_missing)"),
+                                      "429": err("Too many admissions at once")}))
         }},
         "/api/v1/verification-batches/{id}": {"get": {
             "tags": ["submissions"], "operationId": "getVerificationBatch",

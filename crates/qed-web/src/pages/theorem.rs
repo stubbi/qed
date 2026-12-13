@@ -135,6 +135,13 @@ pub struct TheoremPage {
     pub licence: String,
     /// Who the repository credits, as it records it.
     pub credit: Option<String>,
+    /// Contributors a verification client reported for a published item (ADR 0045): each handle
+    /// and the page of the account that claimed it, if one did.
+    pub reported_credit: Vec<(String, Option<String>)>,
+    /// Who reported them.
+    pub reported_by: String,
+    /// The repository's notice at the commit, for a published item: its path and text.
+    pub notice: Option<(String, String)>,
     /// The record's DOI, once registered.
     pub doi: Option<String>,
     /// Model reviews of the statement, shown apart from the verdict (ADR 0001).
@@ -302,6 +309,10 @@ fn link_view(l: &TheoremLink) -> LinkView {
 
 /// Build the page's view model. Shared with the markdown form.
 pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageError> {
+    let (reported_credit, published_from) = match t.candidate_id {
+        Some(c) => crate::api::published(st, c).await?,
+        None => (Vec::new(), None),
+    };
     let path = util::theorem_path(&t.project_slug, &t.name);
     let uses = t.uses.clone().unwrap_or_default();
     let dep_links = theorems::by_names(&st.db, &uses, t.project_id).await?;
@@ -773,12 +784,35 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         dependents: dependents.iter().map(link_view).collect(),
         dependents_total,
         related: related.iter().map(link_view).collect(),
-        licence: t
-            .project_licence
-            .clone()
+        licence: published_from
+            .as_ref()
+            .and_then(|p| p.licence.clone())
+            .or_else(|| t.project_licence.clone())
             .or_else(|| t.source_licence.clone())
             .unwrap_or_else(|| "not stated".into()),
         credit: t.candidate_credit.as_ref().and_then(credit_text),
+        reported_by: {
+            let mut by: Vec<&str> = reported_credit
+                .iter()
+                .map(|c| c.reported_by.as_str())
+                .collect();
+            by.dedup();
+            by.join(", ")
+        },
+        reported_credit: reported_credit
+            .iter()
+            .map(|c| {
+                let shown = if c.provider == "github" {
+                    format!("@{}", c.handle)
+                } else {
+                    format!("{} {}", c.provider, c.handle)
+                };
+                (shown, c.claimed_by_url.clone().or_else(|| c.url.clone()))
+            })
+            .collect(),
+        notice: published_from
+            .and_then(|p| p.notice)
+            .map(|n| (n.path, n.text)),
         doi,
         reviews,
         reviews_agree,
@@ -1046,6 +1080,14 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             p.axioms.join(", ")
         }
     ));
+    if !p.reported_credit.is_empty() {
+        let names: Vec<&str> = p.reported_credit.iter().map(|c| c.0.as_str()).collect();
+        md.push_str(&format!(
+            "## Reported credit\n\n{}, as {} reported it. QED did not check it.\n\n",
+            names.join(", "),
+            p.reported_by
+        ));
+    }
     md.push_str(&format!("## Environment\n\n- Toolchain: {}\n", p.toolchain));
     for pk in &p.packages {
         md.push_str(&format!("- {}: {}\n", pk.name, pk.rev));

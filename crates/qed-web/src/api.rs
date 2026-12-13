@@ -895,6 +895,10 @@ pub async fn theorem_json(
         reused_from: reused_from_ref(st, m.attestation_sha256, m.verification),
     })
     .collect();
+    let (reported_credit, published_from) = match t.candidate_id {
+        Some(c) => published(st, c).await?,
+        None => (Vec::new(), None),
+    };
     let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
         let p = up.get(key).and_then(|p| p.as_str())?;
         Some(r::PairFile {
@@ -996,6 +1000,8 @@ pub async fn theorem_json(
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
         }),
+        reported_credit,
+        published_from,
         repository: r::Repository {
             name: t.project_name.clone(),
             url: t.repository(),
@@ -1215,6 +1221,46 @@ async fn verification_or_run(
 }
 
 /// A public, sealed verification by id, with errors for people and agents.
+/// The reported credit and the confirmed source of a published item's public candidate (ADR
+/// 0045); nothing for any other candidate.
+pub async fn published(
+    st: &AppState,
+    candidate: Uuid,
+) -> Result<(Vec<r::ReportedCredit>, Option<r::PublishedFrom>), sqlx::Error> {
+    use qed_core::db::batch_publications as p;
+    let credit = p::credits(&st.db, candidate)
+        .await?
+        .into_iter()
+        .map(|c| r::ReportedCredit {
+            url: (c.provider == "github" && qed_core::read::owners::valid_login(&c.handle))
+                .then(|| format!("https://github.com/{}", c.handle)),
+            claimed_by_url: c.claimed_by.as_ref().map(|h| st.cfg.url(&format!("/@{h}"))),
+            provider: c.provider,
+            handle: c.handle,
+            reported_by: c.reported_by,
+        })
+        .collect();
+    let from = p::confirmed_source(&st.db, candidate).await?.map(|s| {
+        let file = |path: &str| util::source_url(&s.repository, &s.commit, path, None);
+        r::PublishedFrom {
+            licence_url: s.licence_path.as_deref().and_then(file),
+            notice: match (&s.notice_path, &s.notice_text) {
+                (Some(path), Some(text)) => Some(r::RepositoryNotice {
+                    url: file(path),
+                    path: path.clone(),
+                    text: text.clone(),
+                }),
+                _ => None,
+            },
+            checked_at: s.checked_at.as_ref().map(util::rfc3339),
+            licence: s.licence.clone(),
+            repository: s.repository.clone(),
+            commit: s.commit.clone(),
+        }
+    });
+    Ok((credit, from))
+}
+
 async fn sealed_verification(
     st: &AppState,
     id: &str,

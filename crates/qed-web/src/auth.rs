@@ -479,6 +479,18 @@ pub async fn github_callback(
             {
                 return failed(&st, e);
             }
+            // Credit reported for this login since the last sign-in (ADR 0045). A failure here
+            // costs no sign-in: the next one claims it.
+            if let Err(e) = qed_core::db::batch_publications::claim_reported(
+                &st.db,
+                account.id,
+                &subject,
+                &user.login,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "could not claim reported credit");
+            }
             signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
         }
         Ok(None) => {
