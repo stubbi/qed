@@ -73,8 +73,8 @@ by a key over its environment, its source and the modules compiled before it.
   statement module does. Never report a module record as a proof.
 - `status` says what the kernels did and nothing about axioms or `sorry`: `kernels_accepted`
   means every counted kernel of that run accepted the module, as many kernels as QED's listing
-  rule needs; `unchecked` means they replayed it on top of a library QED has not replayed, or
-  were fewer than the rule needs.
+  rule needs; `unchecked` means they replayed it on top of a library whose replay by the same
+  kernels the run does not name, or were fewer than the rule needs.
   `verification.result` is the run's own result: the kernels accepted the module whatever it was.
 - A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
   own private modules.
@@ -121,7 +121,7 @@ code `rate_limited`.
 | `verified` | The latest run passed in every kernel that counts for its Lean version, and the theorem uses only `propext`, `Classical.choice` and `Quot.sound` | Yes |
 | `conditional` | The latest run passed, and the theorem uses another axiom, named in `nonstandard_axioms` (for example `Lean.ofReduceBool` from `native_decide`, or an axiom the project declares). A kernel that does not support it declines | Yes, labelled |
 | `incomplete` | The theorem uses `sorry` | No |
-| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given before QED replayed that library; `note` says so | No |
+| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given and names no replay of that library by the same kernels; `note` says so | No |
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
