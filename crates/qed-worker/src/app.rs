@@ -42,6 +42,7 @@ impl App {
             kube_executor || config.environment_images.is_empty(),
             "QED_ENVIRONMENT_IMAGES requires the Kubernetes executor"
         );
+        config.pair_groups.check(&config.executor, &environments)?;
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
         // The site reads which toolchains QED can check from `environments`.
         for (env, _, reference_sha256) in environments.by_id.values() {
@@ -275,9 +276,10 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'";
+/// Running runs and running pair groups, whose volume is named after the group (ADR 0046).
+const RUNNING_RUNS_SQL: &str = jobs::RUNNING_RUNS;
 
-/// The runs that are running, by id.
+/// The runs that are running, by id, with the pair groups that are running.
 async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
     Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
         .fetch_all(pool)

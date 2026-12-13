@@ -30,6 +30,8 @@ pub struct Config {
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
     pub shared_module_replay: SharedModuleReplay,
+    /// Pair groups (ADR 0046); off by default.
+    pub pair_groups: crate::pair_group::Settings,
     /// Operator-only experiment at 5Gi on the same exact shared replay canary.
     pub replay_memory_canary: bool,
     /// Operator-only gzip1 trial on the same exact shared replay canary.
@@ -669,6 +671,7 @@ impl Config {
                 &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
             )?,
             shared_module_replay,
+            pair_groups: crate::pair_group::Settings::from_vars(&var)?,
             replay_memory_canary,
             stage_codec_canary,
             comparator_derive_canary,

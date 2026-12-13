@@ -225,6 +225,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         environments_dir: PathBuf::new(),
         environment_images: BTreeMap::new(),
         shared_module_replay: Default::default(),
+        pair_groups: Default::default(),
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: None,

@@ -27,6 +27,17 @@ pub struct DbObserver {
     seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
 }
 
+impl DbObserver {
+    /// The live record of run `run`.
+    pub fn new(pool: PgPool, run: Uuid) -> DbObserver {
+        DbObserver {
+            pool,
+            run,
+            seq: Default::default(),
+        }
+    }
+}
+
 #[async_trait]
 impl Observer for DbObserver {
     async fn step_started(&self, idx: u32, name: &str, kind: StepKind, command: &[String]) {
@@ -113,6 +124,46 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 /// is tried again after a backoff until its attempts run out. A run the cluster had no room for is
 /// not recorded: its job waits for room without using an attempt.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
+    // Both futures are large; boxing keeps them off the caller's stack.
+    if let Some(key) = crate::pair_group::lead(app, job).await {
+        return Box::pin(crate::pair_group::run(app, job, key)).await;
+    }
+    Box::pin(run_alone(app, job)).await
+}
+
+/// A verify job as a run of its own.
+pub(crate) async fn run_alone(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
+    let Some(p) = prepare(app, job).await? else {
+        return Ok(());
+    };
+    // From here every error leaves the run abandoned; the job's failure records the candidate's
+    // state (`jobs::fail`).
+    let r = Box::pin(run_created(app, job, &p)).await;
+    if r.is_err() {
+        runs::abandon(&app.pool, p.run_id).await?;
+    }
+    r
+}
+
+/// A job's candidate, its environment and the run just made for it.
+pub(crate) struct Prepared<'a> {
+    pub input: CandidateInput,
+    pub project_id: Option<Uuid>,
+    pub external_id: String,
+    pub spec: Spec,
+    pub env: &'a qed_verify::env::Environment,
+    pub reference: &'a qed_verify::env::Reference,
+    pub reference_sha256: &'a str,
+    pub run_id: Uuid,
+}
+
+/// Read a verify job's candidate, choose its environment and make its run. `None` when the job
+/// ended without a run (its inputs changed, no environment serves it, or it is no longer
+/// wanted); the job is then complete or skipped, as before.
+pub(crate) async fn prepare<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+) -> anyhow::Result<Option<Prepared<'a>>> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("a verify job names its candidate"))?
@@ -136,7 +187,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     };
     if input_generation != generation || state == "skipped" || state == "parked" {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     }
     let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
     if matches!(&spec, Spec::Source(_)) {
@@ -174,7 +225,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let Some((env, reference, reference_sha256)) = chosen else {
         if job.payload.get("registry_capture_retry").is_some() {
             jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-            return Ok(());
+            return Ok(None);
         }
         let have: Vec<&str> = app
             .environments
@@ -195,14 +246,14 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         };
         registry::skip_candidate_input(&app.pool, input, &why).await?;
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     };
     if let Some(retry) = job.payload.get("registry_capture_retry") {
         let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
         if !allowed {
             tracing::info!(job=%job.id, "registry recapture no longer authorized");
             jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-            return Ok(());
+            return Ok(None);
         }
     }
     registry::upsert_environment(
@@ -223,7 +274,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         .is_none()
     {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     }
     let run_id = Uuid::new_v4();
     let kind = match spec {
@@ -240,40 +291,31 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         &env.id,
     )
     .await?;
-    // From here every error leaves the run abandoned; the job's failure records the candidate's
-    // state (`jobs::fail`).
-    let r = run_created(
-        app,
-        job,
+    Ok(Some(Prepared {
         input,
         project_id,
-        &external_id,
-        &spec,
+        external_id,
+        spec,
         env,
         reference,
         reference_sha256,
         run_id,
-    )
-    .await;
-    if r.is_err() {
-        runs::abandon(&app.pool, run_id).await?;
-    }
-    r
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_created(
+pub(crate) async fn run_created(
     app: &App,
     job: &jobs::Job,
-    input: CandidateInput,
-    project_id: Option<Uuid>,
-    external_id: &str,
-    spec: &Spec,
-    env: &qed_verify::env::Environment,
-    reference: &qed_verify::env::Reference,
-    reference_sha256: &str,
-    run_id: Uuid,
+    p: &Prepared<'_>,
 ) -> anyhow::Result<()> {
+    let (input, spec, env, reference, reference_sha256, run_id) = (
+        p.input,
+        &p.spec,
+        p.env,
+        p.reference,
+        p.reference_sha256,
+        p.run_id,
+    );
     let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let work = work_dir.path().to_path_buf();
     // Renew the lease while the run goes on; if it is lost, nothing is written.
@@ -493,6 +535,77 @@ async fn run_created(
             None => record::RecordIntent::Ordinary,
         },
     };
+    let (recorded, marker) =
+        record_run(app, job, p, &out, record_intent, registry_source, started).await?;
+    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
+    // The immutable registry capture is a separate post-verdict operation. No
+    // storage or admission error changes a project's ordinary recorded result.
+    if let (Some((runtime, rule)), Some(capture)) = (registry_source, &out.registry_package) {
+        let stored = runtime
+            .store_verified_capture(
+                &app.pool,
+                input,
+                recorded.verification_id,
+                run_id,
+                att,
+                rule,
+                capture,
+                &work,
+            )
+            .await;
+        if let Err(error) = &stored {
+            tracing::warn!(run=%run_id, %error, "public registry package capture could not be stored");
+        }
+        if let Some(marker) = marker {
+            crate::registry_retry::finish_marker(
+                app,
+                marker,
+                recorded.verification_id,
+                stored.is_ok(),
+            )
+            .await;
+        }
+    }
+    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
+    // reuse: storing them can neither delay the verdict nor cost the job its lease.
+    let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {
+        0
+    } else {
+        record_reusable(app, &work, recorded.verification_id, att).await
+    };
+    if n > 0 {
+        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
+            Some(_) => "private",
+            None => "public",
+        };
+        crate::metrics::modules_recorded(visibility, n);
+    }
+    Ok(())
+}
+
+/// Record a finished run in one transaction: its attestation, its verdict and its log entry, and
+/// the end of its job, done or queued again after a fault. A selected registry source also leaves
+/// its capture marker in the same transaction. Nothing is written when the job's lease was lost.
+pub(crate) async fn record_run(
+    app: &App,
+    job: &jobs::Job,
+    p: &Prepared<'_>,
+    out: &RunOutput,
+    record_intent: record::RecordIntent<'_>,
+    registry_source: Option<(
+        &crate::registry_packages::RegistryRuntime,
+        &qed_core::package::RegistrySourceRule,
+    )>,
+    started: std::time::Instant,
+) -> anyhow::Result<(record::Recorded, Option<Uuid>)> {
+    let (input, project_id, external_id, env, run_id) = (
+        p.input,
+        p.project_id,
+        p.external_id.as_str(),
+        p.env,
+        p.run_id,
+    );
+    let att = &out.attestation;
     record_intent.check_attestation(att)?;
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
@@ -501,7 +614,7 @@ async fn run_created(
         jobs::lock_running(&mut tx, job.id, &app.config.worker_id).await?,
         "the job's lease was lost before the result was recorded"
     );
-    let rows = declaration_rows(&out);
+    let rows = declaration_rows(out);
     let recorded = record::record_with_intent(
         &mut tx,
         run_id,
@@ -561,65 +674,22 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
-    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
-    // The immutable registry capture is a separate post-verdict operation. No
-    // storage or admission error changes a project's ordinary recorded result.
-    if let (Some((runtime, rule)), Some(capture)) = (registry_source, &out.registry_package) {
-        let stored = runtime
-            .store_verified_capture(
-                &app.pool,
-                input,
-                recorded.verification_id,
-                run_id,
-                att,
-                rule,
-                capture,
-                &work,
-            )
-            .await;
-        if let Err(error) = &stored {
-            tracing::warn!(run=%run_id, %error, "public registry package capture could not be stored");
-        }
-        if let Some(marker) = marker {
-            crate::registry_retry::finish_marker(
-                app,
-                marker,
-                recorded.verification_id,
-                stored.is_ok(),
-            )
-            .await;
-        }
-    }
-    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
-    // reuse: storing them can neither delay the verdict nor cost the job its lease.
-    let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {
-        0
-    } else {
-        record_reusable(app, &work, recorded.verification_id, att).await
-    };
-    if n > 0 {
-        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
-            Some(_) => "private",
-            None => "public",
-        };
-        crate::metrics::modules_recorded(visibility, n);
-    }
-    Ok(())
+    Ok((recorded, marker))
 }
 
 /// A run's work directory, removed when the run is over, on every path out of it.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
-    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+    pub(crate) fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
         std::fs::create_dir_all(&path)?;
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok(WorkDir(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -636,7 +706,7 @@ impl Drop for WorkDir {
 /// and the whole database attempt use the remaining budget. PostgreSQL also bounds the insert
 /// and commit with transaction-local statement timeouts. Only confirmed commits are counted;
 /// an interrupted or failed attempt closes its connection without returning it to the pool.
-async fn record_reusable(
+pub(crate) async fn record_reusable(
     app: &App,
     work: &Path,
     verification: Uuid,
@@ -783,7 +853,7 @@ async fn cache_statement_timeout(
 /// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
 /// abandoned and no attempt is used. The job ends if the next backoff would exhaust
 /// `QED_ROOM_WAIT_SECS`, and its candidate is a fault that says why (`jobs::wait_for_room`).
-async fn wait_for_room(
+pub(crate) async fn wait_for_room(
     app: &App,
     job: &jobs::Job,
     run: Uuid,

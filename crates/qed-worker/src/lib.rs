@@ -10,6 +10,7 @@ pub mod ingest;
 pub mod kube;
 pub mod metrics;
 pub mod modules;
+pub mod pair_group;
 pub mod pisa;
 pub mod private_dependencies;
 pub mod registry_packages;
