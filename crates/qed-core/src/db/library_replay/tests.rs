@@ -327,16 +327,19 @@ async fn a_set_is_sealed_only_over_every_module_and_no_failure() {
                 .unwrap()
         );
     }
-    let set = seal(&pool, &t, &image_sha(), &modules)
+    let sealed = seal(&pool, &t, &image_sha(), &modules)
         .await
         .unwrap()
         .unwrap();
+    assert!(sealed.first, "this call sealed the set");
+    let set = sealed.set;
     assert_eq!(set.records.len(), 2);
     let again = seal(&pool, &t, &image_sha(), &modules)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(again.sha256().unwrap(), set.sha256().unwrap());
+    assert!(!again.first, "the set was sealed before");
+    assert_eq!(again.set.sha256().unwrap(), set.sha256().unwrap());
     let sets: i64 = sqlx::query_scalar("select count(*) from library_replay_sets")
         .fetch_one(&pool)
         .await

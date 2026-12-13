@@ -336,14 +336,15 @@ async fn seal(app: &App, rt: &Runtime) -> anyhow::Result<bool> {
         return Ok(true);
     }
     let id = &rt.identity;
-    let Some(set) = db::seal(&app.pool, &id.template(), &id.image_sha256, &id.modules).await?
+    let Some(db::Sealed { set, first }) =
+        db::seal(&app.pool, &id.template(), &id.image_sha256, &id.modules).await?
     else {
         return Ok(false);
     };
     app.blobs.put(qed_core::canonical::to_vec_of(&set)?).await?;
     rt.pending.store(false, Ordering::SeqCst);
     rt.sealed.store(true, Ordering::SeqCst);
-    tracing::info!(environment = %id.environment, set = %set.sha256()?,
+    tracing::info!(environment = %id.environment, set = %set.sha256()?, first,
         roots = set.records.len(), "library replay set sealed; runs in this image can list");
     Ok(true)
 }

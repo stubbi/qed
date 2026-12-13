@@ -1400,6 +1400,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .set
     }
 
     /// A passing library run that counts no kernel only because it names no replay QED holds for

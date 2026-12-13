@@ -245,16 +245,24 @@ pub async fn roots(
         .collect()
 }
 
+/// A replay set [`seal`] returned, and whether that call stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub set: LibraryReplaySet,
+    /// This call inserted the set; false when it was stored before, with the same SHA-256.
+    pub first: bool,
+}
+
 /// Seal the set of passing roots that covers every one of `modules`, when there is one and no root
 /// failed ([`cover`]). `template` gives everything but the records. The set is stored once under
-/// its SHA-256; sealing the same roots again returns the same set. Returns `None` when the roots
-/// do not cover the image yet.
+/// its SHA-256, in a transaction; sealing the same roots again returns the same set, with
+/// `first` false. Returns `None` when the roots do not cover the image yet.
 pub async fn seal(
     pool: &PgPool,
     template: &LibraryReplaySet,
     image_sha256: &str,
     modules: &[String],
-) -> anyhow::Result<Option<LibraryReplaySet>> {
+) -> anyhow::Result<Option<Sealed>> {
     anyhow::ensure!(
         template.schema == SET_SCHEMA
             && crate::library_replay::image_sha256(&template.image) == Some(image_sha256)
@@ -272,10 +280,12 @@ pub async fn seal(
         ..template.clone()
     };
     let sha = set.sha256()?;
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let inserted: Option<String> = sqlx::query_scalar(
         "insert into library_replay_sets
             (sha256, image_sha256, kernels_sha256, modules_sha256, environment_id, set)
-         values ($1, $2, $3, $4, $5, $6) on conflict (sha256) do nothing",
+         values ($1, $2, $3, $4, $5, $6) on conflict (sha256) do nothing
+         returning sha256",
     )
     .bind(&sha)
     .bind(image_sha256)
@@ -283,9 +293,13 @@ pub async fn seal(
     .bind(&set.modules_sha256)
     .bind(&set.environment)
     .bind(serde_json::to_value(&set)?)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(Some(set))
+    let first = inserted.is_some();
+    // When this call sealed the set, the publication of batch items (#266) adds here, in the same
+    // transaction: `batch_publications::requeue_waiting(&mut tx, &set.environment)`.
+    tx.commit().await?;
+    Ok(Some(Sealed { set, first }))
 }
 
 /// The first set sealed for this image, kernel profile and module list, while no root of the

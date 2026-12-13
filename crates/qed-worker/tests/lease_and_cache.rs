@@ -780,6 +780,7 @@ async fn seal_library(
         .await
         .unwrap()
         .expect("sealed")
+        .set
 }
 
 /// A run in a library environment names the sealed replay set of its image (ADR 0048): before the
