@@ -1,0 +1,132 @@
+# 0043: Replay a library image's own modules, root by root, and list on it
+
+Status: proposed, 13 Dec 2026. Amends ADR 0021, decision 3 (a run that took a library as given
+lists only on a recorded environment replay), and ADR 0005, decision 4 (the single-part rule, for
+library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is a bridge for the
+legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
+the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
+packages, and step 44 supersedes its listing rule.
+
+## Context
+
+Since ADR 0021, a run in `v4.33.1-fc-9097e2f9` replays only its own modules and takes the
+library's compiled modules as given. It is judged with no counted kernel and lists nothing until
+QED records a passing replay of that library image, by the same kernels, that the run's
+attestation names. Nothing could produce that record (#158): `qed-verify env-replay` reads an
+environment file, runs neither `qed-modcheck` nor the single-part check, records no image or
+kernel profile, and the environment's row keeps one result. 66,260 Left to Solve proofs are being
+verified in that environment.
+
+Measured on the pinned image (`ghcr.io/stubbi/qed-env@sha256:ab24a654…`): its one layer listed as
+it streamed, and its `.olean` parts unpacked and read with this change's `qed-modcheck`:
+
+| | |
+| --- | --- |
+| Modules in `lib/lean` | 10,877: Mathlib 8,312, Formal Conjectures 1,901 (+267 `FormalConjecturesForMathlib`, +19 `FormalConjecturesUtil`), Batteries 192, Aesop 132, Qq 14, Plausible 13, ProofWidgets 13, ImportGraph 10, LeanSearchClient 4 |
+| Compiled bytes | 1.95 GB of `.olean`, 5.97 GB with `.olean.server` and `.olean.private` |
+| Modules in parts | all 10,877: each has `.olean`, `.olean.server`, `.olean.private`, `.ir`, `.ir.sig` |
+| Modules with modules under them | 168; `Mathlib` has 8,311, `Mathlib.Tactic` 360, `FormalConjecturesForMathlib` 266, `Batteries` 191, `Aesop` 131 |
+| Of those, the largest that declares something | `Mathlib.Topology.Order`, 43 under it, 355 constants; the five above have no constant |
+| Constants in the modules' last parts | 612,940: Mathlib 569,995, Formal Conjectures with its two helper libraries 23,565, Batteries 10,150, Aesop 6,504, the rest 2,726 |
+| `qed-modcheck --report` on all 10,877 modules | accepts every one: three `.olean` parts each, and each first part says it is of the module system; 18.5 s natively in 37 processes of 300 modules |
+
+Three facts follow.
+
+1. **Every library module is a module of the module system.** The run's rule, a module in parts
+   faults (ADR 0005, decision 4), would fault every root. Lean v4.33.1's import
+   (`readModuleDataPartsOfMod`, `Lean/Environment.lean`) reads `.olean.server` and
+   `.olean.private` only when the first part says the module is of the module system, and then
+   needs both; QED's kernels (`replayFromImports`) replay the last part they find. They read the
+   same data exactly when a module has one part and says it is not of the module system, or three
+   and says it is. `n12_split_module_parts` is a module whose parts and header disagree.
+2. **A kernel target is a prefix.** `qed-leanchecker M` and `qed-lean4lean M` replay `M` and every
+   module in `M`'s directory (ADR 0022, `QedModules.under`). No name replays `Mathlib` alone: it
+   brings the 8,311 modules under it, hours of replay in one step.
+3. **The step limit binds.** A step may run 30 minutes in 10 GiB. One process per module imports
+   that module's closure each time: 25 to 30 s for a module that imports Formal Conjectures under
+   gVisor (ADR 0026), much less for most of Mathlib.
+
+## Decision
+
+1. **Roots.** The worker lists the image's modules from the mounted volume and splits them, in the
+   order of their names' components, into roots of at most `N` modules
+   (`qed_verify::library_replay::split`). A subtree that fits is one target; consecutive targets
+   share a root while they fit (`first..last`). A module with more than `N` modules under it gets a
+   root `=M` of its own, which checks that `M` declares nothing, and the modules under it are split
+   further. The same modules and `N` give the same roots.
+2. **The checks of a run's modules, for each root** (`pipeline::run_library_root`):
+   - `check:library-parts`, trusted: each module's `.olean` is a regular file, and it has either no
+     other part or all four (`.olean.server`, `.olean.private`, `.ir`, `.ir.sig`). Anything else
+     is a fault.
+   - `check:modules`: `qed-modcheck --report` on every module of the root. It refuses, as before, a
+     module whose names and constants disagree in any part (n18, n19), and now also a module whose
+     first part's header disagrees with its parts (n12): one part must say it is not of the module
+     system, three must say they are. It reads the first part alone before the others, since
+     Lean's reader trusts the layout of parts read together. It writes one line per module: its
+     parts, its header, the constants of its last part. The trusted side checks that the report
+     names exactly the root's modules, agrees with the files, and, for `=M`, that `M` has no
+     constant. A refusal is a rejection; a report that disagrees is a fault.
+   - Every counted module kernel on the root's targets: one process per target (`per-module`), or
+     every target in one process with one import (`shared`, ADR 0026, same verdicts).
+3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
+   `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
+   SHA-256 of `qed-modcheck`, and each counted module kernel with its command and the SHA-256 of
+   its binary. A row of `library_replays` is one root: image, kernels, root, the SHA-256 of its
+   modules. Running a root again with the same key reuses the row. Its record,
+   `qed.library-replay/v1`, is in the blob store under its SHA-256.
+4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
+   changes). A fault is tried again after a backoff, three attempts in all, and then stays. A root
+   the cluster had no room for waits without using an attempt. A root whose worker stopped is
+   taken over when its lease runs out, and ends as a fault after its last attempt. A failed root
+   stops the replay: no run in the image can list.
+5. **The set.** Once passing roots cover every module of the image and no root failed, the worker
+   seals a set (`library_replay_sets`, `qed.library-replay-set/v1`): the image, the kernels and
+   their binaries, the module list's SHA-256 and each passing root's record. Every later run in
+   that image names the first such set in its attestation (`library_replay`). The listing gate
+   (`listing::names_library_replay`) counts the run's kernels only when the set names the run's
+   image and kernel profile and every counted module kernel that accepted the run has the binary
+   the set names. When the run is recorded, `db::library_replay::set_holds` checks again that the
+   database holds that set and no root of the replay failed.
+6. **Off until asked.** `QED_LIBRARY_REPLAY` is off. Set to
+   `<environment>:<image-sha256>:<per-module|shared>:<modules-per-root>`, it replays that one
+   admitted image, one root at a time, each as a run of its own: step pods under gVisor in
+   `qed-verify`, with the step limit and memory of a run. While roots are left the job loops lease
+   one run fewer, so the replay does not wait behind the verification queue and the queue keeps
+   the rest of the room. Naming the digest keeps a newly admitted image from being replayed before
+   stubbi/cloud asks for it. Runs name a sealed set whether or not the setting is on.
+
+## What the replay takes as given
+
+The toolchain's compiled modules (`Init`, `Std`, `Lean`, `Lake`), from the checksum-pinned release,
+as every profile does; Lean's reader of compiled files; and what no kernel checks in any profile,
+such as environment extensions. A `=M` root replays nothing: `M` has no constant for a kernel to
+check. What a kernel's replay of `M` adds besides is the import of `M`'s closure, which refuses one
+name declared twice across it; every run that imports `M` does that import in its own kernel step.
+
+## Consequences
+
+- With `per-module` and 48 modules per root, the pinned image has 260 roots: five `=M` roots
+  (`Mathlib`, `Mathlib.Tactic`, `Batteries`, `Aesop`, `FormalConjecturesForMathlib`), 48 roots of
+  Formal Conjectures, 4,789 kernel targets. A bound under 44 makes `Mathlib.Topology.Order` a
+  `=M` root that declares something, which faults, and no set is sealed.
+- Estimated from the measurements above (not run): 260 `check:modules` steps and 510 kernel
+  steps. Per kernel, about 2,200 Formal Conjectures processes at 16 to 33 s (an import of most of
+  Mathlib, 15 to 30 s with one library directory, and a replay of 1 to 3 s) and 2,600 Mathlib
+  targets at 3 to 10 s each plus 1 to 3 s per module: 14 to 35 hours. The two kernels of a root
+  run at once on one node, so the replay holds one run's room, most of a cpx52, for 16 to 38
+  hours: 16 to 38 cpx52-hours, €2 to €6. `shared` with 300 modules per root (45 roots) would take
+  4 to 10 hours, once ADR 0026's memory qualification has passed for it.
+- A run sealed before the set exists names none and stays unlisted. Its listing needs a
+  re-verification after the set is sealed. The proofs in the queue list without one only if the
+  replay is sealed before they run.
+- Any change to a counted kernel binary, to `qed-modcheck` or to the profile's name is a new
+  replay of the whole image. Until it is sealed, new runs in the image list nothing; runs recorded
+  before keep their listings.
+- `qed-modcheck`'s new refusal applies to runs too. Where module kernels count, a run's module in
+  parts faults before the check, as before. Where fresh kernels count (the core v4.33.1
+  environment), `n14_parts_written_during_build` is now refused at `check:modules` instead of by
+  the kernels: still a failure, decided by another step. A run that left stale parts beside a
+  module rebuilt without the module system would now fail there; QED builds every run from a
+  checkout that holds no compiled file, so only a build that writes such files itself does that.
+- `qed-verify env-replay` and `record-env-replay` stay for core environments; nothing reads the
+  environment row's `profile.replay` for listing.
