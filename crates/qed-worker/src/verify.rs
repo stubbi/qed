@@ -610,16 +610,16 @@ async fn run_created(
 }
 
 /// A run's work directory, removed when the run is over, on every path out of it.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
-    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+    pub(crate) fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
         std::fs::create_dir_all(&path)?;
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok(WorkDir(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

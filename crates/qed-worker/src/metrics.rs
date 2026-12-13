@@ -319,6 +319,11 @@ pub fn init() {
     LazyLock::force(&LEFT_BEHIND);
     LazyLock::force(&ROOM_READ_AT);
     LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
+    // Every result exists from start-up, so an alert on faults sees a zero before the first one.
+    for result in ["confirmed", "refused", "fault"] {
+        PUBLICATION_SOURCE_CHECKS.with_label_values(&[result]);
+    }
+    LazyLock::force(&PUBLICATION_ITEMS);
 }
 
 /// The outcome of one challenge module's lookup: `reused`, `built`, `refused`, `error` or
@@ -374,6 +379,44 @@ pub fn room_held_outside_qed(held: bool) {
 /// The worker read the quotas at `unix_seconds`.
 pub fn room_read(unix_seconds: i64) {
     ROOM_READ_AT.set(unix_seconds);
+}
+
+static PUBLICATION_SOURCE_CHECKS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_publication_source_checks_total",
+                "Checks of a public repository at a commit for publication, by result: confirmed, refused or fault",
+            ),
+            &["result"],
+        )
+        .expect("valid metric"),
+    )
+});
+static PUBLICATION_ITEMS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_publication_items_total",
+                "Batch items the worker decided for publication, by the state it gave them",
+            ),
+            &["state"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// A publication source check ended: `confirmed`, `refused` or `fault`.
+pub fn publication_source_checked(result: &str) {
+    PUBLICATION_SOURCE_CHECKS.with_label_values(&[result]).inc();
+}
+
+/// The worker moved `n` items to `state` (`verifying`, `source_refused`, `waiting`,
+/// `not_listable`, `withdrawn`).
+pub fn publication_items(state: &str, n: usize) {
+    PUBLICATION_ITEMS
+        .with_label_values(&[state])
+        .inc_by(n as u64);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -530,6 +573,17 @@ pub(crate) fn init_registry_capture_outcomes() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publication_metrics_are_exposed_from_startup() {
+        super::init();
+        super::publication_source_checked("refused");
+        super::publication_items("verifying", 3);
+        let text = super::render();
+        assert!(text.contains("qed_publication_source_checks_total{result=\"fault\"} 0"));
+        assert!(text.contains("qed_publication_source_checks_total{result=\"refused\"} 1"));
+        assert!(text.contains("qed_publication_items_total{state=\"verifying\"} 3"));
+    }
+
     #[test]
     fn capture_outcomes_are_exposed_from_startup() {
         super::init_registry_capture_outcomes();
