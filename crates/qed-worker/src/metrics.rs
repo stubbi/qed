@@ -307,9 +307,9 @@ static STAGING_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
         IntCounterVec::new(
             Opts::new(
                 "qed_verify_staging_failures_total",
-                "Copies of a Kubernetes step's files to or from its volume that did not complete, \
-                 by phase and cause: storage (the worker's request to the staging bucket failed), \
-                 collector (the collect Job did not succeed) or other",
+                "Copies of a Kubernetes step's files to or from its volume that did not complete \
+                 and faulted the step, by phase and cause: storage (the worker's request to the \
+                 staging bucket failed), collector (the collect Job did not succeed) or other",
             ),
             &["phase", "cause"],
         )

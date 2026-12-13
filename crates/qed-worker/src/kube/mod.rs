@@ -1302,7 +1302,11 @@ impl KubeExecutor {
             )
             .await;
         let phase = measurement.finish();
-        staging_failure(phase.phase, &staged);
+        // Only a lost output that faults the step counts. A step that failed is judged by its exit
+        // code, and its outputs are not read.
+        if outcome.exit_code == Some(0) {
+            staging_failure(phase.phase, &staged);
+        }
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
         match staged {
@@ -1514,10 +1518,10 @@ fn fault(why: String) -> Outcome {
     }
 }
 
-/// Count a copy to or from a run's volume that did not complete, by what failed: the worker's own
-/// request to the staging bucket, the `collect` Job, or anything else (an archive that does not
-/// check out, the worker's disk, the API server). A refusal for room is none of these: its run
-/// waits without a verdict.
+/// Count a copy to or from a run's volume that did not complete and so faults its step, by what
+/// failed: the worker's own request to the staging bucket, the `collect` Job, or anything else (an
+/// archive that does not check out, the worker's disk, the API server). A refusal for room is none
+/// of these: its run waits without a verdict.
 fn staging_failure<T>(phase: StagingPhase, result: &anyhow::Result<Result<T, String>>) {
     let cause = match result {
         Ok(Ok(_)) => return,

@@ -3227,6 +3227,16 @@ fn writes_its_module(vol: &Path) -> i32 {
     0
 }
 
+/// A build as a simulated step that Lean rejects: it writes a partial module and exits 1.
+fn fails_to_compile(vol: &Path) -> i32 {
+    writes_its_module(vol);
+    1
+}
+
+/// The tests that fail the staging bucket on purpose, one at a time, so that each reads only its
+/// own change of the process-wide counter.
+static STAGING_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Run da472352 on 13 Dec 2026: steps exited 0 while the object store answered 503. Wherever the
 /// copy back stops (the worker's plan, the collector's upload, the worker's download), the step is
 /// a fault, nothing it wrote reaches the run's directory, and the failure is counted by its cause.
@@ -3238,6 +3248,7 @@ async fn outputs_the_object_store_lost_make_the_step_a_fault() {
         (Method::PUT, "-out/index", "collector"),
         (Method::GET, "-out/000000", "storage"),
     ] {
+        let _counter = STAGING_COUNTER.lock().await;
         let setup = setup_simulated(writes_its_module);
         setup.staging.fail(method.clone(), key);
         let before = crate::metrics::staging_failures("out", cause);
@@ -3264,11 +3275,36 @@ async fn outputs_the_object_store_lost_make_the_step_a_fault() {
     }
 }
 
+/// A step that exited non-zero is judged by its exit code, and its outputs are not read: a copy
+/// back the object store lost does not fault it and is not counted.
+#[tokio::test]
+async fn outputs_lost_after_a_failed_step_are_not_counted() {
+    let _counter = STAGING_COUNTER.lock().await;
+    let setup = setup_simulated(fails_to_compile);
+    setup.staging.fail(Method::PUT, "-out.plan");
+    let before = crate::metrics::staging_failures("out", "storage");
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert_eq!(out.exit_code, Some(1));
+    assert!(out.sandbox_error.is_none(), "{out:?}");
+    assert!(!setup.dir.join("out/out.olean").exists());
+    assert_eq!(crate::metrics::staging_failures("out", "storage"), before);
+    let attempt = &out.kubernetes_timing.unwrap().attempts[0];
+    assert_eq!(
+        attempt.staging.last().map(|p| p.phase),
+        Some(StagingPhase::Out)
+    );
+}
+
 /// The copy back works: the module reaches the run's directory and nothing is counted.
 #[tokio::test]
 async fn outputs_collected_reach_the_run_directory() {
+    // Other tests count `other` failures at any time; only the tests holding this lock fail the
+    // bucket or the collector.
+    let _counter = STAGING_COUNTER.lock().await;
     let setup = setup_simulated(writes_its_module);
-    let before = crate::metrics::staging_failures("out", "other");
+    let count =
+        || ["storage", "collector"].map(|cause| crate::metrics::staging_failures("out", cause));
+    let before = count();
     let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
     assert!(out.ok(), "{out:?}");
     assert_eq!(
@@ -3276,7 +3312,12 @@ async fn outputs_collected_reach_the_run_directory() {
         b"compiled"
     );
     assert!(out.special_files.is_empty());
-    assert_eq!(crate::metrics::staging_failures("out", "other"), before);
+    assert!(
+        out.kubernetes_timing.unwrap().attempts[0]
+            .stage_out_archive
+            .is_some()
+    );
+    assert_eq!(count(), before);
 }
 
 fn leaves_a_fifo_for_its_module(vol: &Path) -> i32 {
