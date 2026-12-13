@@ -376,7 +376,7 @@ fn classify_library_kernel(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
             clip(line)
         ),
         None => {
-            let last = lines().filter(|l| !l.trim().is_empty()).last();
+            let last = lines().rev().find(|l| !l.trim().is_empty());
             format!(
                 "the kernel exited with 1 and its log shows no kernel verdict, which is no \
                  verdict: {}",
