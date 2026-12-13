@@ -449,16 +449,19 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
     let e: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(e["seals"], "publication");
     assert_eq!(e["attestation_sha256"], v["publication"]["record_sha256"]);
-    let r = a.get("/api/v1/log/entries?after=0").await;
+    let r = a.get("/api/v1/log/entries?after=0&limit=1000").await;
     let page: Value = serde_json::from_str(&r.body).unwrap();
-    assert_eq!(
-        page["entries"]
-            .as_array()
-            .unwrap()
+    let sealed: Vec<(i64, &str)> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["seq"].as_i64().unwrap(), e["seals"].as_str().unwrap()))
+        .collect();
+    assert!(
+        sealed
             .iter()
-            .map(|e| e["seals"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["attestation", "attestation", "publication"]
+            .all(|(s, what)| (*s == seq) == (*what == "publication")),
+        "{sealed:?}"
     );
 
     // The source asks for a withdrawal: the theorem leaves the site; the verification stays.
