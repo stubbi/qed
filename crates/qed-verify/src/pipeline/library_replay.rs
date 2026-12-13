@@ -299,6 +299,9 @@ fn read_report(report: &Path, root: &Root, parts: &BTreeMap<String, bool>) -> Re
     Ok(seen.values().map(|l| l.constants).sum())
 }
 
+// A change to the rules below that can change a root's verdict raises
+// `crate::library_replay::RULES`, so that the image is replayed again under them.
+//
 // A root's pass or fail is final and decides every run in the image (ADR 0048), so a library root
 // counts exit 1 as a rejection only when the log shows the verdict. Lean's programs also exit 1 on
 // an uncaught exception that is no verdict (a file that could not be read under memory pressure,

@@ -77,10 +77,14 @@ Three facts follow.
      step rejects only on a verdict its log shows (decision 4).
 3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
    `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
-   SHA-256 of `qed-modcheck`, and each counted module kernel's descriptor (name, family, version,
-   `from`, command) with the SHA-256 of its binary. A row of `library_replays` is one root: image, kernels, root, the SHA-256 of its
-   modules. Running a root again with the same key reuses the row. Its record,
-   `qed.library-replay/v1`, is in the blob store under its SHA-256.
+   SHA-256 of `qed-modcheck`, each counted module kernel's descriptor (name, family, version,
+   `from`, command) with the SHA-256 of its binary, and the version of QED's own rules that judge
+   a root (`library_replay::RULES`: the listing and split of the modules, the parts check, the
+   reading of `qed-modcheck`'s report with the `=M` rule, and the classifiers of a root's steps).
+   A change to those rules that can change a root's verdict raises the version. A row of
+   `library_replays` is one root: image, kernels, root, the SHA-256 of its modules. Running a root
+   again with the same key reuses the row. Its record, `qed.library-replay/v1`, is in the blob
+   store under its SHA-256.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
    changes), so a root fails only on a verdict its log shows (`pipeline::library_replay`):
    `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the
@@ -98,13 +102,15 @@ Three facts follow.
    ends without a set, no other root runs, and the job loops leave it no room. Its rows stay, and
    a later plan whose roots coincide (another `N` or mode) reuses them.
 
-   A root that failed wrongly, by a fault in a kernel or in `qed-modcheck`, keeps its row and its
-   record, which show what ran. No command changes a root's verdict or runs the root again under
-   the same key: a person may change code and configuration, never a verdict (AGENTS.md,
-   principle 3). The way back is a new key. A pull request fixes the cause in a counted kernel, in
-   `qed-modcheck` or in a counted kernel's descriptor. The verify image built from it gives a new
-   `kernels_sha256`, and the worker replays every root of the image under that key and seals a new
-   set if they pass.
+   A root that failed wrongly, by a fault in a kernel, in `qed-modcheck` or in QED's own rules,
+   keeps its row and its record, which show what ran. No command changes a root's verdict or runs
+   the root again under the same key: a person may change code and configuration, never a verdict
+   (AGENTS.md, principle 3). The way back is a new key. A pull request fixes the cause in a
+   counted kernel, in `qed-modcheck`, in a counted kernel's descriptor, or in QED's rules, whose
+   version it raises. The images built from it give a new `kernels_sha256`, and the worker
+   replays every root of the image under that key and seals a new set if they pass. A fix that
+   closes a hole in QED's rules raises the version too, so runs stop naming a set sealed under the
+   old rules until the new replay is sealed.
 5. **The set.** Once passing roots cover every module of the image and no root failed, the worker
    seals a set (`library_replay_sets`, `qed.library-replay-set/v1`): the image, the kernels and
    their binaries, the module list's SHA-256 and each passing root's record. Every later run in

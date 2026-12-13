@@ -379,13 +379,23 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
     }
 }
 
+/// The version of QED's own rules that turn a replay's output into a root's verdict: the listing
+/// and split of the modules (`library_modules`, `split`), the parts check (`module_parts`), the
+/// reading of `qed-modcheck`'s report with the `=M` rule, and the classifiers of a root's steps
+/// (`pipeline::library_replay`). It is part of `kernels_sha256`. Raise it with every change to
+/// them that can turn a root's pass, fail or fault into another, so that the image is replayed
+/// again under the new rules (ADR 0048).
+pub const RULES: u32 = 1;
+
 /// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
-/// and each counted module kernel and the module check with the SHA-256 of its binary. A replay
-/// by other binaries is another replay (ADR 0048).
+/// each counted module kernel and the module check with the SHA-256 of its binary, and the
+/// version of QED's own rules ([`RULES`]). A replay by other binaries or rules is another replay
+/// (ADR 0048).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayKernels {
     pub schema: String,
+    pub rules: u32,
     pub kernel_profile: String,
     pub toolchain: String,
     pub lean_githash: String,
@@ -471,6 +481,7 @@ impl ReplayKernels {
         }
         Ok(ReplayKernels {
             schema: KERNELS_SCHEMA.into(),
+            rules: RULES,
             kernel_profile: env.kernel_profile.clone(),
             toolchain: env.toolchain.clone(),
             lean_githash: lean_githash.into(),

@@ -250,9 +250,9 @@ the module's environment from the last part's imports, `qed-leanchecker` from th
 `qed-modcheck` also refuses a module with one part whose header says it belongs to the module
 system, a module in parts whose first part says it does not, and a module whose parts carry
 different headers (`isModule` or imports; ADR 0048). Lean writes every part with one header. It
-reads the first part alone before it reads the others together. Where module kernels count, a run's module in parts faults before the check; where
-fresh kernels count, the check refuses `n14_parts_written_during_build` before the kernels reject
-what the import loaded.
+reads the first part alone before it reads the others together. Where module kernels count, a
+run's module in parts faults before the check; where fresh kernels count, the check refuses
+`n14_parts_written_during_build` before the kernels reject what the import loaded.
 
 So where counted kernels read modules, the counted step `check:modules` runs `qed-modcheck` (built
 with `qed-export` for each toolchain) on every run module after the build. It reads every part with
@@ -307,16 +307,18 @@ and the step memory of a run.
 - **Records.** A root's record (`qed.library-replay/v1`) holds its modules, the steps and the
   result, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
-  SHA-256 of `qed-modcheck` and each counted module kernel with its command and the SHA-256 of
-  its binary), the root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
+  SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
+  binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
+  root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
   is tried again, three attempts in all; a wait for room uses no attempt. A failed root stops the
   replay, and no run in the image lists. So a root fails only on a verdict its log shows:
   `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
   the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
   check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
   A root that faulted on each of its attempts stops the replay too: no set can cover the image,
-  and the held verify jobs run without one. A root that failed wrongly keeps its row; the way back is a fix that changes `kernels_sha256`,
-  and a new replay under it (ADR 0048).
+  and the held verify jobs run without one. A root that failed wrongly keeps its row; the way
+  back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and a new replay under it
+  (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
   seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
   kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run

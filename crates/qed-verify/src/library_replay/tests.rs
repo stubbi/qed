@@ -372,6 +372,13 @@ fn a_replay_is_bound_to_its_binaries_and_module_check() {
         base
     );
     assert_ne!(ReplayKernels::of(&env, "other").unwrap().sha256(), base);
+    // QED's own rules that judge a root are part of the key: raising them replays the image again.
+    assert_eq!(k.rules, RULES);
+    let newer_rules = ReplayKernels {
+        rules: RULES + 1,
+        ..k.clone()
+    };
+    assert_ne!(newer_rules.sha256(), base);
     let mut other_binary = env.clone();
     other_binary.kernels[1] = kernel(
         "lean4lean",
