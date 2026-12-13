@@ -44,6 +44,7 @@ fn run(input: &str, packages: BTreeMap<String, String>) -> Value {
     let a = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: "library-test".into(),
             external_id: "x-1".into(),

@@ -1,0 +1,394 @@
+//! The replay rows and sets against Postgres. Needs `DATABASE_URL`.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::db::testdb;
+use crate::library_replay::{LibraryReplaySet, SET_SCHEMA, modules_sha256};
+
+const ENV: &str = "v4.33.1-fc-test";
+
+fn image() -> String {
+    format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64))
+}
+
+fn image_sha() -> String {
+    "a".repeat(64)
+}
+
+fn kernels_sha() -> String {
+    "b".repeat(64)
+}
+
+pub(crate) async fn environment(pool: &PgPool, id: &str) {
+    let packages = serde_json::json!({"mathlib": "0".repeat(40)});
+    let none = serde_json::json!([]);
+    crate::db::registry::upsert_environment(
+        pool,
+        &crate::db::registry::EnvironmentRow {
+            id,
+            toolchain: "leanprover/lean4:v4.33.1",
+            packages: &packages,
+            image_digest: None,
+            kernels: &none,
+            kernel_profile: "v4.33-module-replay+v4.36-advisory",
+            reference_sha256: "r",
+        },
+    )
+    .await
+    .unwrap();
+}
+
+struct Planned {
+    root: String,
+    modules: Vec<String>,
+    modules_sha256: String,
+    image: String,
+    kernels: String,
+}
+
+impl Planned {
+    fn new(root: &str, modules: &[&str]) -> Planned {
+        let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
+        Planned {
+            root: root.into(),
+            modules_sha256: modules_sha256(&modules),
+            modules,
+            image: image_sha(),
+            kernels: kernels_sha(),
+        }
+    }
+
+    fn row(&self) -> Root<'_> {
+        Root {
+            image_sha256: &self.image,
+            kernels_sha256: &self.kernels,
+            root: &self.root,
+            modules_sha256: &self.modules_sha256,
+            environment_id: ENV,
+            kernel_profile: "v4.33-module-replay+v4.36-advisory",
+            modules: &self.modules,
+            mode: "per-module",
+        }
+    }
+}
+
+fn record(root: &str, result: &str) -> (String, Value) {
+    let v = serde_json::json!({"schema": crate::library_replay::RECORD_SCHEMA, "root": root,
+        "result": result});
+    (crate::canonical::sha256_of(&v).unwrap(), v)
+}
+
+async fn run_after_now(pool: &PgPool) {
+    // The trigger lets a fault or a wait change; only pass and fail rows are final.
+    sqlx::query("update library_replays set run_after = now() where state in ('fault', 'waiting')")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn template(modules: &[String]) -> LibraryReplaySet {
+    LibraryReplaySet {
+        schema: SET_SCHEMA.into(),
+        environment: ENV.into(),
+        image: image(),
+        kernel_profile: "v4.33-module-replay+v4.36-advisory".into(),
+        kernels_sha256: kernels_sha(),
+        kernels: BTreeMap::from([("lean-4.33.1".to_string(), "c".repeat(64))]),
+        modules: modules.len() as u64,
+        modules_sha256: modules_sha256(modules),
+        records: vec![],
+    }
+}
+
+#[tokio::test]
+async fn a_root_runs_once_and_its_verdict_is_final() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A", "A.B"]);
+    let run = Uuid::new_v4();
+    assert_eq!(
+        claim(&pool, &a.row(), run, "w1", 60).await.unwrap(),
+        Some(1)
+    );
+    // Running under a live lease: nobody else takes it, and neither does the same worker again.
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(heartbeat(&pool, run, "w1", 60).await.unwrap());
+    assert!(!heartbeat(&pool, run, "w2", 60).await.unwrap());
+    let (sha, rec) = record("A", "pass");
+    // Only the lease holder writes the verdict.
+    assert!(
+        !finish(&pool, run, "w2", "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !finish(&pool, Uuid::new_v4(), "w1", "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    assert!(
+        finish(&pool, run, "w1", "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    // Idempotent per key: a pass is not run again.
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w1", 60)
+            .await
+            .unwrap(),
+        None
+    );
+    let changed = sqlx::query("update library_replays set state = 'fault' where root = 'A'")
+        .execute(&pool)
+        .await;
+    assert!(changed.is_err(), "a pass is final");
+    let removed = sqlx::query("delete from library_replays where root = 'A'")
+        .execute(&pool)
+        .await;
+    assert!(removed.is_err(), "a pass is never removed");
+    // The same name over other modules is another root.
+    let other = Planned::new("A", &["A"]);
+    assert_eq!(
+        claim(&pool, &other.row(), Uuid::new_v4(), "w1", 60)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(
+        finish(&pool, run, "w1", "skipped", "", &sha, &rec)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_fault_is_tried_again_a_bounded_number_of_times_and_a_wait_is_free() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let first = Uuid::new_v4();
+    assert_eq!(
+        claim(&pool, &a.row(), first, "w", 60).await.unwrap(),
+        Some(1)
+    );
+    // No room: put back without using the attempt, and not claimable before its time.
+    assert!(put_back(&pool, first, "w", "no room", 300).await.unwrap());
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w", 60)
+            .await
+            .unwrap(),
+        None
+    );
+    run_after_now(&pool).await;
+    let mut run = Uuid::new_v4();
+    assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(1));
+    for attempt in 1..=MAX_ATTEMPTS {
+        let (sha, rec) = record("A", "fault");
+        assert!(
+            finish(&pool, run, "w", "fault", "time limit", &sha, &rec)
+                .await
+                .unwrap()
+        );
+        // A fault waits for its backoff.
+        assert_eq!(
+            claim(&pool, &a.row(), Uuid::new_v4(), "w", 60)
+                .await
+                .unwrap(),
+            None
+        );
+        run_after_now(&pool).await;
+        run = Uuid::new_v4();
+        let next = claim(&pool, &a.row(), run, "w", 60).await.unwrap();
+        if attempt < MAX_ATTEMPTS {
+            assert_eq!(next, Some(attempt + 1));
+        } else {
+            assert_eq!(next, None, "the fault stays after {MAX_ATTEMPTS} attempts");
+        }
+    }
+    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome.state, "fault");
+    assert!(!rows[0].claimable);
+    let previous: Option<String> =
+        sqlx::query_scalar("select previous_record_sha256 from library_replays")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        previous.is_some(),
+        "the fault before the last is kept by its digest"
+    );
+}
+
+#[tokio::test]
+async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let dead = Uuid::new_v4();
+    assert_eq!(
+        claim(&pool, &a.row(), dead, "w1", 60).await.unwrap(),
+        Some(1)
+    );
+    let expire = "update library_replays set lease_expires_at = now() - interval '1 second'
+                  where state = 'running'";
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    let running: Vec<String> = sqlx::query_scalar(RUNNING_RUNS_SQL)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        running,
+        [dead.to_string()],
+        "the reaper keeps a running root's run"
+    );
+    let live = Uuid::new_v4();
+    assert_eq!(
+        claim(&pool, &a.row(), live, "w2", 60).await.unwrap(),
+        Some(2)
+    );
+    let (sha, rec) = record("A", "pass");
+    assert!(
+        !finish(&pool, dead, "w1", "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    // The last attempt's worker stops too: the root ends as a fault instead of running forever.
+    sqlx::query("update library_replays set attempts = $1")
+        .bind(MAX_ATTEMPTS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w3", 60)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        1
+    );
+    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    assert_eq!(rows[0].outcome.state, "fault");
+    assert!(
+        sqlx::query_scalar::<_, String>(RUNNING_RUNS_SQL)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_set_is_sealed_only_over_every_module_and_no_failure() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let modules: Vec<String> = ["A", "A.B", "C"].iter().map(|m| m.to_string()).collect();
+    let t = template(&modules);
+    let a = Planned::new("A", &["A", "A.B"]);
+    let c = Planned::new("C", &["C"]);
+    for p in [&a, &c] {
+        let run = Uuid::new_v4();
+        claim(&pool, &p.row(), run, "w", 60).await.unwrap().unwrap();
+        if p.root == "C" {
+            assert!(
+                seal(&pool, &t, &image_sha(), &modules)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (sha, rec) = record(&p.root, "pass");
+        assert!(
+            finish(&pool, run, "w", "pass", "", &sha, &rec)
+                .await
+                .unwrap()
+        );
+    }
+    let set = seal(&pool, &t, &image_sha(), &modules)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.records.len(), 2);
+    let again = seal(&pool, &t, &image_sha(), &modules)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.sha256().unwrap(), set.sha256().unwrap());
+    let sets: i64 = sqlx::query_scalar("select count(*) from library_replay_sets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sets, 1);
+    let current = current_set(&pool, &image_sha(), &kernels_sha(), &t.modules_sha256)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current, set);
+    let r = set.reference().unwrap();
+    assert!(set_holds(&pool, &r).await.unwrap());
+    // A reference that differs from the stored set in any field does not hold.
+    let mut other = r.clone();
+    other.kernels.insert("lean-4.33.1".into(), "d".repeat(64));
+    assert!(!set_holds(&pool, &other).await.unwrap());
+    let mut unknown = r.clone();
+    unknown.set_sha256 = "f".repeat(64);
+    assert!(!set_holds(&pool, &unknown).await.unwrap());
+    // A template for another image is refused.
+    let mut wrong = t.clone();
+    wrong.modules += 1;
+    assert!(seal(&pool, &wrong, &image_sha(), &modules).await.is_err());
+    // A failed root of the same replay takes the set back.
+    let z = Planned::new("Z", &["Z"]);
+    let run = Uuid::new_v4();
+    claim(&pool, &z.row(), run, "w", 60).await.unwrap().unwrap();
+    let (sha, rec) = record("Z", "fail");
+    assert!(
+        finish(
+            &pool,
+            run,
+            "w",
+            "fail",
+            "kernel:lean-4.33.1 rejected",
+            &sha,
+            &rec
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        current_set(&pool, &image_sha(), &kernels_sha(), &t.modules_sha256)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!set_holds(&pool, &r).await.unwrap());
+    assert!(
+        seal(&pool, &t, &image_sha(), &modules)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

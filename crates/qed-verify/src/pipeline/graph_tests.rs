@@ -427,6 +427,7 @@ async fn run_with_options(
         comparator_derive_canary,
         warm_placement_canary: false,
         pair_readers_prestage_canary,
+        library_replay: None,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -1166,6 +1167,7 @@ async fn kernels_run_at_once_in_their_places() {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::{self, CanonicalError};
+pub use crate::library_replay::LibraryReplayRef;
 use crate::run::{RunResult, StepRecord, StepVerdict};
 
 pub const SCHEMA: &str = "qed.attestation/v3";
@@ -274,6 +275,13 @@ fn deserialize_research_dependency<'de, D: serde::Deserializer<'de>>(
     ResearchDependencyEvidence::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_library_replay<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LibraryReplayRef>, D::Error> {
+    // The absent field is the ordinary form; an explicit null names no replay and is refused.
+    LibraryReplayRef::deserialize(deserializer).map(Some)
+}
+
 /// A sealed attestation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attestation {
@@ -286,6 +294,14 @@ pub struct Attestation {
         deserialize_with = "deserialize_research_dependency"
     )]
     pub research_dependency: Option<ResearchDependencyEvidence>,
+    /// The passing replay of the library image's own modules that the run rests on (ADR 0043).
+    /// Left out when the run names none, so that earlier attestations keep their digests.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_library_replay"
+    )]
+    pub library_replay: Option<LibraryReplayRef>,
     pub steps: Vec<StepRecord>,
     pub evidence: Evidence,
     pub claim: Claim,
@@ -324,6 +340,9 @@ impl Attestation {
         {
             return Err(SealError::ResearchDependency);
         }
+        if self.library_replay.as_ref().is_some_and(|r| !r.valid()) {
+            return Err(SealError::LibraryReplay);
+        }
         self.attestation_sha256 = self.compute_digest()?;
         Ok(self)
     }
@@ -333,6 +352,10 @@ impl Attestation {
         self.research_dependency
             .as_ref()
             .is_none_or(ResearchDependencyEvidence::valid)
+            && self
+                .library_replay
+                .as_ref()
+                .is_none_or(LibraryReplayRef::valid)
             && matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
     }
 
@@ -353,6 +376,8 @@ pub enum SealError {
     Schema(String),
     #[error("the research dependency evidence identity is invalid")]
     ResearchDependency,
+    #[error("the library replay the run names is not well formed")]
+    LibraryReplay,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -386,6 +411,7 @@ pub(crate) mod tests {
         Attestation {
             schema: SCHEMA.into(),
             research_dependency: None,
+            library_replay: None,
             subject: Subject::Pair(PairSubject {
                 source: "catalogue".into(),
                 external_id: "x-1".into(),
@@ -490,6 +516,36 @@ pub(crate) mod tests {
             "schema": "qed.research-dependency/v1", "bundle_sha256": "a".repeat(64),
             "check_report_sha256": "b".repeat(64), "unknown": true,
         });
+        assert!(serde_json::from_value::<Attestation>(raw).is_err());
+    }
+
+    #[test]
+    fn a_library_replay_is_sealed_without_changing_old_seals() {
+        let ordinary = sample().seal().unwrap();
+        let raw = serde_json::to_value(&ordinary).unwrap();
+        assert!(raw.get("library_replay").is_none());
+        let mut named = ordinary.clone();
+        named.library_replay = Some(crate::library_replay::tests::set().reference().unwrap());
+        let named = named.seal().unwrap();
+        assert!(named.check_seal());
+        assert_ne!(named.attestation_sha256, ordinary.attestation_sha256);
+        let mut raw = serde_json::to_value(&named).unwrap();
+        raw.as_object_mut().unwrap().remove("library_replay");
+        let dropped: Attestation = serde_json::from_value(raw).unwrap();
+        assert!(!dropped.check_seal(), "removing the replay breaks the seal");
+    }
+
+    #[test]
+    fn a_library_replay_must_be_well_formed() {
+        let mut bad = sample();
+        let mut r = crate::library_replay::tests::set().reference().unwrap();
+        r.set_sha256 = "short".into();
+        bad.library_replay = Some(r);
+        assert!(matches!(bad.clone().seal(), Err(SealError::LibraryReplay)));
+        bad.attestation_sha256 = bad.compute_digest().unwrap();
+        assert!(!bad.check_seal());
+        let mut raw = serde_json::to_value(sample()).unwrap();
+        raw["library_replay"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<Attestation>(raw).is_err());
     }
 

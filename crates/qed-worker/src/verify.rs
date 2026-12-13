@@ -418,6 +418,7 @@ async fn run_created(
         pair_readers_prestage_canary: !private_policy
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
+        library_replay: None,
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks && !private_policy)

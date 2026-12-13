@@ -222,6 +222,9 @@ pub struct Context<'a> {
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
+    /// The passing replay of the library image's own modules, which the trusted worker found for
+    /// this environment and the attestation names (ADR 0043). `None` names none.
+    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
 }
 
 /// What a run produced.
@@ -3183,6 +3186,7 @@ async fn run_pair_inner(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: dependency_record.clone(),
+        library_replay: ctx.library_replay.clone(),
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -4404,6 +4408,7 @@ async fn run_project_input(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
+        library_replay: ctx.library_replay.clone(),
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {

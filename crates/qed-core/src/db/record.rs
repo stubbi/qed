@@ -451,7 +451,15 @@ pub async fn record_with_intent(
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
-    let counted = if a.claim.result == RunResult::Pass {
+    // A run that took its library's compiled modules from an image whose replay it names counts
+    // its kernels only when QED holds that replay (ADR 0043).
+    let replay_held = match &a.library_replay {
+        Some(r) if listing::takes_library_modules(a) && listing::names_library_replay(a) => {
+            super::library_replay::set_holds(&mut **tx, r).await?
+        }
+        _ => true,
+    };
+    let counted = if a.claim.result == RunResult::Pass && replay_held {
         listing::counted_kernels(a)
     } else {
         Vec::new()
@@ -1237,6 +1245,141 @@ mod tests {
         assert!(core.environment.packages.is_empty());
         assert!(!crate::listing::took_library_as_given(&core));
         assert_eq!(crate::listing::counted_kernels(&core).len(), 2);
+    }
+
+    /// A library run whose counted module kernels are the kernels of the replay set it names.
+    fn library_run(set: &crate::library_replay::LibraryReplaySet, named: bool) -> Attestation {
+        let mut steps = v433(StepVerdict::Ok);
+        for s in steps.iter_mut().filter(|s| s.counts) {
+            s.outputs
+                .insert("input".into(), serde_json::json!("module"));
+            let name = s.name.strip_prefix("kernel:").unwrap();
+            s.outputs
+                .insert("binary_sha256".into(), serde_json::json!(set.kernels[name]));
+        }
+        let mut a = project_run("c1", &set.environment, steps);
+        a.environment
+            .packages
+            .insert("mathlib".into(), "a".repeat(40));
+        a.environment
+            .images
+            .insert("environment".into(), set.image.clone());
+        a.environment.kernel_profile = set.kernel_profile.clone();
+        a.library_replay = named.then(|| set.reference().unwrap());
+        a.seal().unwrap()
+    }
+
+    /// A library run that names a replay of its own image by its own kernel binaries counts its
+    /// kernels (ADR 0043). Any difference in what the replay was of, or by, takes that back.
+    #[test]
+    fn a_library_run_that_names_its_replay_counts_its_kernels() {
+        let set = crate::library_replay::tests::set();
+        let named = library_run(&set, true);
+        assert!(crate::listing::takes_library_modules(&named));
+        assert!(crate::listing::names_library_replay(&named));
+        assert!(!crate::listing::took_library_as_given(&named));
+        let counted = crate::listing::counted_kernels(&named);
+        assert_eq!(counted.len(), 2);
+        assert_eq!(crate::listing::judge(&[], &counted).status, "verified");
+
+        assert!(crate::listing::took_library_as_given(&library_run(
+            &set, false
+        )));
+        let changes: [fn(&mut Attestation); 5] = [
+            |a| {
+                a.environment.images.insert(
+                    "environment".into(),
+                    format!("ghcr.io/stubbi/qed-env@sha256:{}", "9".repeat(64)),
+                );
+            },
+            |a| a.environment.kernel_profile = "v4.33-fresh+v4.36-advisory".into(),
+            |a| {
+                a.steps[1]
+                    .outputs
+                    .insert("binary_sha256".into(), serde_json::json!("9".repeat(64)));
+            },
+            |a| {
+                a.steps[1].outputs.remove("binary_sha256");
+            },
+            |a| a.steps[1].name = "kernel:lean4lean-4.36".into(),
+        ];
+        for change in changes {
+            let mut a = named.clone();
+            change(&mut a);
+            let a = a.seal().unwrap();
+            assert!(
+                crate::listing::took_library_as_given(&a),
+                "{:?}",
+                a.steps[1]
+            );
+            assert!(crate::listing::counted_kernels(&a).is_empty());
+        }
+    }
+
+    /// The record path lists a library run only on a replay set the database holds.
+    #[tokio::test]
+    async fn a_library_run_lists_only_on_a_replay_the_database_holds() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let local = crate::library_replay::tests::set();
+        crate::db::library_replay::tests::environment(&pool, &local.environment).await;
+        let rows = [theorem_row("Demo.t", None, "True")];
+        // A set nobody recorded: the run's kernels count for nothing.
+        record_run(&pool, pid, &library_run(&local, true), &rows).await;
+        assert_eq!(theorem(&pool, "Demo.t").await.unwrap().0, "unchecked");
+        let assert_note = |pool: sqlx::PgPool, v: Uuid, want: bool| async move {
+            assert_eq!(
+                crate::read::verifications::took_library_as_given(&pool, v)
+                    .await
+                    .unwrap(),
+                want
+            );
+        };
+        let v = theorem(&pool, "Demo.t").await.unwrap().1;
+        assert_note(pool.clone(), v, true).await;
+
+        // The replay passes over every module, and the worker seals the set.
+        let modules: Vec<String> = vec!["A".into(), "B".into()];
+        let image = crate::library_replay::image_sha256(&local.image)
+            .unwrap()
+            .to_string();
+        let root = crate::db::library_replay::Root {
+            image_sha256: &image,
+            kernels_sha256: &local.kernels_sha256,
+            root: "A..B",
+            modules_sha256: &local.modules_sha256,
+            environment_id: &local.environment,
+            kernel_profile: &local.kernel_profile,
+            modules: &modules,
+            mode: "per-module",
+        };
+        let run = Uuid::new_v4();
+        crate::db::library_replay::claim(&pool, &root, run, "w", 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = serde_json::json!({"root": "A..B", "result": "pass"});
+        let sha = crate::canonical::sha256_of(&record).unwrap();
+        assert!(
+            crate::db::library_replay::finish(&pool, run, "w", "pass", "", &sha, &record)
+                .await
+                .unwrap()
+        );
+        let template = crate::library_replay::LibraryReplaySet {
+            records: vec![],
+            ..local.clone()
+        };
+        let sealed = crate::db::library_replay::seal(&pool, &template, &image, &modules)
+            .await
+            .unwrap()
+            .unwrap();
+        record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
+        let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
+        assert_eq!(status, "verified");
+        assert_note(pool.clone(), v, false).await;
     }
 
     #[tokio::test]

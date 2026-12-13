@@ -281,6 +281,7 @@ async fn run(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let out = match &spec {
@@ -399,6 +400,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 comparator_derive_canary: false,
                 warm_placement_canary: false,
                 pair_readers_prestage_canary: false,
+                library_replay: None,
                 modules: None,
             };
             let roots = if roots.is_empty() {

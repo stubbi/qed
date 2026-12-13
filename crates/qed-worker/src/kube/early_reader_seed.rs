@@ -447,6 +447,7 @@ mod tests {
             comparator_derive_canary: true,
             warm_placement_canary: false,
             pair_readers_prestage_canary: true,
+            library_replay: None,
             modules: None,
         };
         let result = run_pair(&ctx, &pair).await.unwrap();
