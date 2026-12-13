@@ -347,6 +347,10 @@ pub async fn set_holds<'e, E: sqlx::PgExecutor<'e>>(
 /// The longest a held verify job waits before it is claimed again, if no worker lets it go first.
 pub const HOLD_SECS: i64 = 6 * 3600;
 
+/// What a held job and its candidate say, around the environment's ID.
+const HOLD_WHY: &str = "waiting for QED's replay of the library of environment ";
+const HOLD_WHY_END: &str = ": a run in it is listed only once that replay is sealed";
+
 const HOLD_JOB: &str = "with held as (
         update jobs set state = 'queued', attempts = greatest(attempts - 1, 0),
                run_after = now() + make_interval(secs => $4), last_error = $5,
@@ -382,10 +386,7 @@ pub async fn hold_job(
     worker: &str,
     environment_id: &str,
 ) -> anyhow::Result<bool> {
-    let why = format!(
-        "waiting for QED's replay of the library of environment {environment_id}: a run in it \
-         is listed only once that replay is sealed"
-    );
+    let why = format!("{HOLD_WHY}{environment_id}{HOLD_WHY_END}");
     let held: i64 = sqlx::query_scalar(HOLD_JOB)
         .bind(job_id)
         .bind(worker)
@@ -398,22 +399,32 @@ pub async fn hold_job(
 }
 
 /// Let held verify jobs go: every job held for an environment other than `pending`, whose replay
-/// is still pending, is due at once. A job claimed or put back since its hold is left as it is.
-/// Returns how many jobs are due.
+/// is still pending, is due at once, and its queued candidate no longer says it waits for the
+/// replay. A job claimed or put back since its hold is left as it is. Returns how many jobs are due.
 pub async fn release_holds(pool: &PgPool, pending: Option<&str>) -> anyhow::Result<u64> {
     let due: i64 = sqlx::query_scalar(
         "with released as (
             delete from library_replay_holds where environment_id is distinct from $1
-            returning job_id, until
+            returning job_id, environment_id, until
          ), due as (
             update jobs j set run_after = now(), last_error = null, updated_at = now()
             from released r
             where j.id = r.job_id and j.state = 'queued' and j.run_after = r.until
-            returning j.id
+            returning j.payload, r.environment_id
+         ), candidate as (
+            update candidates c set reason = null, updated_at = now()
+            from due d
+            where c.id = case
+                      when pg_input_is_valid(d.payload->>'candidate', 'uuid')
+                      then (d.payload->>'candidate')::uuid end
+              and c.state = 'queued' and c.reason = $2 || d.environment_id || $3
+            returning c.id
          )
          select count(*) from due",
     )
     .bind(pending)
+    .bind(HOLD_WHY)
+    .bind(HOLD_WHY_END)
     .fetch_one(pool)
     .await?;
     Ok(due as u64)

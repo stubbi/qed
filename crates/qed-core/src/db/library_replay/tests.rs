@@ -478,6 +478,15 @@ async fn a_held_job_waits_for_its_replay_and_is_let_go() {
     assert_eq!(release_holds(&pool, None).await.unwrap(), 1);
     let (s, attempts, due, why) = state(held).await;
     assert_eq!((s.as_str(), attempts, due, why), ("queued", 0, true, None));
+    let reason: Option<String> = sqlx::query_scalar("select reason from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reason, None,
+        "the candidate no longer says it waits for the replay"
+    );
     assert!(!state(other).await.2, "a job put back since is left alone");
     assert_eq!(claim().await.unwrap().unwrap().id, held);
     let holds: i64 = sqlx::query_scalar("select count(*) from library_replay_holds")
