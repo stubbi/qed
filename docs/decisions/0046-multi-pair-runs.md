@@ -85,6 +85,18 @@ group's size. It checks each candidate again as it reads it. Its cost under the 
 not grow with an account's backlog: 444 blocks with 60,000 ready items of one account, against
 362,357 blocks for a join over them (`claiming_followers_reads_only_the_groups_size`).
 
+The schema change keeps `jobs` readable while it applies. Times are measured with 366,260 jobs,
+66,260 of them queued private statement pairs with 13 kB payloads:
+- Migration 0417 only adds the columns: its exclusive lock lasts 1.4 ms. Before the split, the
+  backfill and both indexes ran under that lock for 4.4 to 4.8 s.
+- 0418 backfills the keys of the jobs queued before it, reading each payload once. It takes
+  3.3 s and locks only those rows, which claims skip.
+- 0419 and 0420 build the indexes. Writes wait 71 ms for the first and about 0.3 s for the
+  second; reads do not wait. They are plain builds: `create index concurrently` waits for every
+  transaction with an older snapshot, and a second `qed-worker migrate` waiting for the
+  migrator's advisory lock is one, so the two deadlock. The test harness, which migrates many
+  schemas at once, showed this.
+
 Every run counts as the run it is against the room of ADR 0029 and a worker's slots:
 - The worker checks the lead's own exclusions before it claims any follower; a lead that cannot
   group runs alone and claims none.
@@ -188,12 +200,14 @@ sealed.
   which is shorter than its own, or the batch ran out of memory), the member's run in the group
   counts for nothing. That command and every later command of the member fail at once and reach
   no batch, its commands waiting in a batch leave it, and the other members stop waiting for it.
-  The worker puts the member back in the queue at once (`jobs::requeue_alone`): its group run
-  is abandoned, its attempt is not used, it leaves its group and never joins one again. The
-  normal claim then runs it alone, in a run and a work directory of its own, within the room and
-  a slot of the worker that claims it. The run alone starts from nothing the batch left, so it
-  gets exactly what a pair alone gets, and no executor has to reset anything. A member that made
-  a batch fail therefore costs each other member of that batch at most one run alone, once. This holds for advisory steps too: a fault there
+  When the group run ends, the worker puts the member back in the queue (`jobs::requeue_alone`):
+  its group run is abandoned, its attempt is not used, it leaves its group and never joins one
+  again. The normal claim then runs it alone, in a run and a work directory of its own, within
+  the room and a slot of the worker that claims it. The run alone starts from nothing the batch
+  left, so it gets exactly what a pair alone gets, and no executor has to reset anything. Until
+  step 3 does the first precondition below, a room refusal in the same group run, or a worker
+  stopping before the group ends, puts the member back without the mark, so it may join a later
+  group. This holds for advisory steps too: a fault there
   does not fault the run, so a retry of the job would never come, and the kernel strip would show
   "no verdict" where the pair alone has one. A group therefore never leaves a member a fault,
   counted or advisory, that the pair alone would not have. It costs a whole pair per member a
@@ -383,7 +397,20 @@ nodes full and queues short, which is what the lower bound needs.
    CI installs a pinned bubblewrap and runs `tests/batch.rs` as a user other than root with
    `QED_REQUIRE_SANDBOX_TESTS` set. Qualify under the pinned runsc: the namespaces,
    `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
-   production. Saves case A, then case B once #195 reports.
+   production, and record that runsc reports `f_favail` for the volume. Saves case A, then case
+   B once #195 reports. Before any executor shares a sandbox, step 3 also does these (review of
+   #274, round 2):
+   - **Mark a member alone when the group sends it alone.** Write `alone_only` and put the member
+     back as soon as `PairGroup` marks it, not when the whole group run ends. The path through a
+     room refusal (`wait_for_room`) and the release on shutdown (`release_held`) must keep the
+     mark too. Then a member that made a batch fail costs each other member of that batch at most
+     one run alone, once, and waits no hours for its run alone to start.
+   - **Bound the held logs per worker.** A held log is at most about 10 MiB, one per member per
+     shared batch in flight, in the worker's `/tmp`, an emptyDir of 2 GiB whose overflow evicts the
+     pod. At N = 50 with six steps at once that is up to 3 GiB per group. Cap the held bytes per
+     worker below the emptyDir's size and treat a log over the cap as one that could not be held
+     (the pair runs alone), or forward each member's log from the report directory's copy instead
+     of holding a second one. State the bound in this ADR.
 4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
    whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
    memory and the volume, so only a pass from such a batch is recorded; any other result is checked
