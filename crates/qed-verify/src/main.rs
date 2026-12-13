@@ -192,15 +192,12 @@ enum Cmd {
         /// The plan's SHA-256, from the worker; a plan with other bytes runs nothing.
         #[arg(long)]
         plan_sha256: String,
-        /// An empty directory that no member binds, for the report and the members' logs.
+        /// An empty directory that every member's sandbox hides, for the report and the logs.
         #[arg(long)]
         report: PathBuf,
         /// Seconds the batch may take; a member starts only with its whole limit left.
         #[arg(long)]
         seconds: u64,
-        /// `nested` (bubblewrap in a user namespace, no privilege) or `none`.
-        #[arg(long, default_value = "nested")]
-        sandbox: String,
     },
     /// Move a run's files into or out of its volume, as a plan from the worker says (what a
     /// `collect` Job runs; docs/verification.md, "Kubernetes").
@@ -375,15 +372,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             );
         }
         Cmd::Batch {
-            plan,
+            plan: plan_file,
             plan_sha256,
             report,
             seconds,
-            sandbox,
         } => {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
             let bytes = qed_verify::local::read_capped(
-                &plan,
+                &plan_file,
                 qed_verify::batch::MAX_PLAN_BYTES as u64 + 1,
             )?;
             anyhow::ensure!(
@@ -391,13 +387,17 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 "the batch plan does not have the SHA-256 the worker named; nothing was run"
             );
             let plan = qed_verify::batch::Plan::parse(&bytes)?;
-            let sandbox = match sandbox.as_str() {
-                "nested" => Sandbox::Nested,
-                "none" => Sandbox::None,
-                other => anyhow::bail!("unknown batch sandbox {other:?}; use nested or none"),
-            };
+            // The members always run in nested sandboxes: the report names the sandbox, and the
+            // worker reads no report of another.
             let done = tokio::task::spawn_blocking(move || {
-                qed_verify::batch::supervise(&plan, &plan_sha256, sandbox, &report, until)
+                qed_verify::batch::supervise(
+                    &plan,
+                    &plan_sha256,
+                    Sandbox::Nested,
+                    &report,
+                    &[plan_file.as_path()],
+                    until,
+                )
             })
             .await??;
             println!("{} members", done.members.len());

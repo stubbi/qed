@@ -227,6 +227,44 @@ impl Sandbox {
 /// Covered with an empty tmpfs inside the sandbox.
 const COVERED: [&str; 5] = ["/home", "/root", "/tmp", "/run", "/var/tmp"];
 
+/// Whether `path` is under a directory every bubblewrap sandbox covers with an empty tmpfs.
+pub fn covered(path: &Path) -> bool {
+    COVERED.iter().any(|c| path.starts_with(c))
+}
+
+/// The directories of [`Command::hide`] a nested sandbox covers itself (those not already
+/// covered), checked so that hiding fails closed: each is a real directory, never a link, and
+/// none of the command's own paths equals or contains one.
+pub fn nested_hidden(cmd: &Command) -> anyhow::Result<Vec<PathBuf>> {
+    let mut hidden = Vec::new();
+    for h in &cmd.hide {
+        anyhow::ensure!(
+            h.is_absolute() && h.parent().is_some(),
+            "{} cannot be hidden",
+            h.display()
+        );
+        if let Some(b) = cmd
+            .ro
+            .iter()
+            .chain(&cmd.rw)
+            .chain(&cmd.scratch)
+            .find(|b| h.starts_with(b))
+        {
+            anyhow::bail!(
+                "the step binds {}, which holds {}, a path it must not see",
+                b.display(),
+                h.display()
+            );
+        }
+        let is_dir = std::fs::symlink_metadata(h).is_ok_and(|m| m.file_type().is_dir());
+        anyhow::ensure!(is_dir, "{} is not a directory to hide", h.display());
+        if !covered(h) {
+            hidden.push(h.clone());
+        }
+    }
+    Ok(hidden)
+}
+
 fn ancestors_to_create(path: &Path, covered: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut cur = PathBuf::new();
@@ -382,11 +420,12 @@ fn write_measurement(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The bubblewrap command line for `cmd`.
 pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
-    sandbox_argv(cmd, Sandbox::Bwrap)
+    sandbox_argv(cmd, Sandbox::Bwrap, &[])
 }
 
-/// The bubblewrap command line for `cmd` in `sandbox`, [`Sandbox::Bwrap`] or [`Sandbox::Nested`].
-fn sandbox_argv(cmd: &Command, sandbox: Sandbox) -> Vec<String> {
+/// The bubblewrap command line for `cmd` in `sandbox`, [`Sandbox::Bwrap`] or [`Sandbox::Nested`],
+/// with `hidden` from [`nested_hidden`] covered in a nested sandbox.
+fn sandbox_argv(cmd: &Command, sandbox: Sandbox, hidden: &[PathBuf]) -> Vec<String> {
     let nested = sandbox == Sandbox::Nested;
     let mut a: Vec<String> = vec!["bwrap".into()];
     if nested {
@@ -441,17 +480,8 @@ fn sandbox_argv(cmd: &Command, sandbox: Sandbox) -> Vec<String> {
             a.extend(["--perms".into(), "0755".into(), "--tmpfs".into(), c.into()]);
         }
     }
-    let hidden: Vec<PathBuf> = if nested {
-        // A directory under one already covered is hidden with it.
-        cmd.hide
-            .iter()
-            .filter(|p| p.is_dir() && !COVERED.iter().any(|c| p.starts_with(c)))
-            .cloned()
-            .collect()
-    } else {
-        vec![]
-    };
-    for h in &hidden {
+    let hidden = if nested { hidden } else { &[] };
+    for h in hidden {
         a.extend([
             "--perms".into(),
             "0755".into(),
@@ -694,7 +724,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     };
     let cmd = &cmd;
     let argv = match sandbox {
-        Sandbox::Nested => sandbox_argv(cmd, Sandbox::Nested),
+        Sandbox::Nested => sandbox_argv(cmd, Sandbox::Nested, &nested_hidden(cmd)?),
         Sandbox::Bwrap => {
             let mut a = bwrap_argv(cmd);
             if let Some(f) = &resolv
@@ -1092,7 +1122,7 @@ mod tests {
             network: true,
             ..Default::default()
         };
-        let a = sandbox_argv(&c, Sandbox::Nested);
+        let a = sandbox_argv(&c, Sandbox::Nested, &nested_hidden(&c).unwrap());
         let at = |w: &[&str]| a.windows(w.len()).position(|x| x == w);
         let hidden = at(&["--tmpfs", "/etc"]).expect("the hidden directory is covered");
         assert_eq!(
@@ -1119,11 +1149,52 @@ mod tests {
             !a.iter().any(|x| x == "setpriv" || x == "--info-fd"),
             "{a:?}"
         );
-        let plain = sandbox_argv(&c, Sandbox::Bwrap);
+        let plain = sandbox_argv(&c, Sandbox::Bwrap, &nested_hidden(&c).unwrap());
         assert!(
             !plain.windows(2).any(|x| x == ["--tmpfs", "/etc"]),
             "only a nested sandbox reads `hide`"
         );
+    }
+
+    /// Review of #268, round 1, finding 3: what a member must not see is never skipped. A path to
+    /// hide that is a file, a link or missing, or that one of the member's own paths holds,
+    /// stops the sandbox before anything runs.
+    #[test]
+    fn hiding_fails_closed() {
+        let dir = tempfile::tempdir_in("/var/lib")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = dir.path().join("group");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("plan.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&root, dir.path().join("link")).unwrap();
+        let member = |hide: &Path, ro: &[&Path]| Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/"),
+            ro: ro.iter().map(|p| p.to_path_buf()).collect(),
+            hide: vec![hide.to_path_buf()],
+            ..Default::default()
+        };
+        let expected: Vec<PathBuf> = if covered(&root) {
+            vec![]
+        } else {
+            vec![root.clone()]
+        };
+        assert_eq!(nested_hidden(&member(&root, &[])).unwrap(), expected);
+        for bad in ["plan.json", "link", "missing"] {
+            assert!(
+                nested_hidden(&member(&dir.path().join(bad), &[])).is_err(),
+                "{bad}"
+            );
+        }
+        for ancestor in [Path::new("/"), dir.path(), &root] {
+            assert!(
+                nested_hidden(&member(&root, &[ancestor])).is_err(),
+                "{}",
+                ancestor.display()
+            );
+        }
+        assert!(nested_hidden(&member(Path::new("/"), &[])).is_err());
     }
 
     #[test]

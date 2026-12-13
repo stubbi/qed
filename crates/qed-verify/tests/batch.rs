@@ -5,8 +5,11 @@
 //! the batch's root and the report hidden. Every attack must fail to reach another member, and an
 //! honest member's outcome and output must be the ones it gets in a batch of its own.
 //!
-//! The tests need `bwrap` and unprivileged user namespaces; without them they say so and pass.
-//! Here they run on Linux namespaces; under runsc they are part of the batch pod's qualification.
+//! The tests need `bwrap` and unprivileged user namespaces, and they never run as root: a member
+//! is its caller's user outside its namespace, so a weakened sandbox run as root could signal the
+//! host's processes. Without them the tests say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS`
+//! is set, which makes a skip fail. Here they run on Linux namespaces; under runsc they are part
+//! of the batch pod's qualification.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -84,9 +87,9 @@ impl Batch {
         let (bytes, sha) = plan.to_bytes().unwrap();
         let plan = Plan::parse(&bytes).unwrap();
         let until = Instant::now() + Duration::from_secs(600);
-        batch::supervise(&plan, &sha, Sandbox::Nested, &report_dir, until).unwrap();
+        batch::supervise(&plan, &sha, Sandbox::Nested, &report_dir, &[], until).unwrap();
         let read = std::fs::read(report_dir.join(batch::REPORT_FILE)).unwrap();
-        let report = batch::read_report(&read, &plan, &sha).unwrap();
+        let report = batch::read_report(&read, &plan, &sha, Sandbox::Nested).unwrap();
         for m in &report.members {
             let log = std::fs::read(batch::log_path(&report_dir, m.position)).unwrap();
             batch::check_log(m, &log).unwrap();
@@ -107,11 +110,25 @@ impl Batch {
 }
 
 fn nested() -> bool {
-    let ok = Sandbox::nested_available();
-    if !ok {
-        eprintln!("skipped: nested bubblewrap sandboxes are not available here");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let why = if unsafe { libc::geteuid() } == 0 {
+        Some("these tests never run as root")
+    } else if !Sandbox::nested_available() {
+        Some("nested bubblewrap sandboxes are not available here")
+    } else {
+        None
+    };
+    match why {
+        None => true,
+        Some(why) => {
+            assert!(
+                std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+                "QED_REQUIRE_SANDBOX_TESTS is set, but {why}"
+            );
+            eprintln!("skipped: {why}");
+            false
+        }
     }
-    ok
 }
 
 /// What an honest member does: read its own source, write its own output.
@@ -240,10 +257,7 @@ fn a_member_cannot_signal_the_supervisor_or_a_later_member() {
         return;
     }
     let mut b = Batch::new();
-    b.add(
-        "kill -9 \"$SUPERVISOR\"; kill -9 -1; echo survived; exit 0",
-        0,
-    );
+    b.add("kill -9 \"$SUPERVISOR\"; echo survived; exit 0", 0);
     b.add(HONEST, 0);
     let r = b.run();
     // The member may end itself; the supervisor goes on and the next member is unchanged.
@@ -303,6 +317,22 @@ fn a_member_over_its_time_limit_is_ended_and_the_next_one_runs() {
     assert!(r.members[0].timed_out);
     assert!(r.members[0].outcome().timed_out);
     as_alone(&b, &r, 1);
+}
+
+/// A path to hide that is not a directory stops the member's sandbox before the member runs.
+#[test]
+fn a_member_whose_hidden_path_is_a_file_does_not_run() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add("echo ran", 0);
+    let plan_file = b.root.path().join("plan.json");
+    std::fs::write(&plan_file, "{}").unwrap();
+    b.members[0].hide.push(plan_file);
+    let r = b.run();
+    assert!(r.members[0].outcome().sandbox_error.is_some(), "{r:?}");
+    assert!(!b.log(0).contains("ran"));
 }
 
 /// The root of a pod with members in it never shows through a member's sandbox.

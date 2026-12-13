@@ -22,7 +22,7 @@ const HOLD: Duration = Duration::from_millis(100);
 const BIN: &str = "/opt/graph-test/bin";
 
 /// What a command of [`Fake`] is, from its arguments.
-fn step_of(cmd: &Command) -> &'static str {
+pub(super) fn step_of(cmd: &Command) -> &'static str {
     let out = cmd
         .stdout_to
         .as_ref()

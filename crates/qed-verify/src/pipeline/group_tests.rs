@@ -7,12 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use qed_core::attestation::Attestation;
 use qed_core::blob::LocalBlobStore;
-use qed_core::run::RunResult;
+use qed_core::run::{RunResult, StepVerdict};
 use tokio::sync::mpsc::Sender;
 
 use super::graph_tests::{
     Fake, Script, a_module_kernel_rejects, all_exit_0, blanked, environment,
-    faults_the_challenges_export, pair, rejects_the_modules, rejects_the_proof,
+    faults_the_challenges_export, pair, rejects_the_modules, rejects_the_proof, step_of,
     the_export_kernel_runs_out_of_memory,
 };
 use super::*;
@@ -21,16 +21,33 @@ use crate::group::{PairGroup, run_pair_group};
 const WINDOW: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(20);
 
-/// One outcome per member: a pass, three ways to fail, a fault, and a pass whose advisory kernel
-/// ran out of memory.
-const SCRIPTS: [Script; 6] = [
+fn the_comparator_says_no(step: &str) -> i32 {
+    i32::from(step == "compare:comparator")
+}
+
+/// One outcome per member: a pass, three ways to fail, a fault, a pass whose advisory kernel ran
+/// out of memory, and two passes whose advisory comparator says no, once with a rejection it
+/// names and once without.
+const SCRIPTS: [Script; 8] = [
     all_exit_0,
     rejects_the_proof,
     rejects_the_modules,
     faults_the_challenges_export,
     a_module_kernel_rejects,
     the_export_kernel_runs_out_of_memory,
+    the_comparator_says_no,
+    the_comparator_says_no,
 ];
+
+/// What member `k`'s comparator prints last: a rejection it names for an even `k`, anything else
+/// for an odd one, which is no verdict in a log not known to be complete.
+fn comparator_line(k: usize) -> String {
+    if k.is_multiple_of(2) {
+        format!("error: Challenge and solution theorem statement do not match: member {k}\n")
+    } else {
+        format!("error: member {k} could not read its input\n")
+    }
+}
 
 fn fake(places: usize, script: Script) -> Fake {
     Fake {
@@ -43,14 +60,15 @@ fn fake(places: usize, script: Script) -> Fake {
 }
 
 /// Sends each command to the fake of the member whose work directory it names, so that each
-/// member ends as its own script says.
+/// member ends as its own script says, with its own comparator line. Like the Kubernetes
+/// executor, it never knows a log to be complete.
 struct ByMember {
     places: usize,
-    members: Vec<(PathBuf, Fake)>,
+    members: Vec<(PathBuf, Fake, usize)>,
 }
 
 impl ByMember {
-    fn of(&self, cmd: &Command) -> &Fake {
+    fn of(&self, cmd: &Command) -> &(PathBuf, Fake, usize) {
         let names = |work: &Path| {
             cmd.ro
                 .iter()
@@ -62,19 +80,24 @@ impl ByMember {
                     .iter()
                     .any(|a| a.contains(&work.display().to_string()))
         };
-        &self
-            .members
+        self.members
             .iter()
-            .find(|(work, _)| names(work))
+            .find(|(work, _, _)| names(work))
             .unwrap_or_else(|| panic!("a command that names no member: {:?}", cmd.argv))
-            .1
     }
 }
 
 #[async_trait]
 impl Executor for ByMember {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        self.of(&cmd).run(cmd, log).await
+        let (_, fake, k) = self.of(&cmd);
+        let comparator = step_of(&cmd) == "compare:comparator";
+        let mut o = fake.run(cmd, log.clone()).await?;
+        if comparator {
+            log.send(comparator_line(*k).into_bytes()).await?;
+        }
+        o.log_incomplete = true;
+        Ok(o)
     }
     fn steps_at_once(&self) -> usize {
         self.places
@@ -137,14 +160,12 @@ async fn alone(root: &Path, places: usize, scripts: &[Script]) -> Vec<Attestatio
     let blobs = LocalBlobStore::new(root.join("blobs"));
     let mut out = Vec::new();
     for (k, script) in scripts.iter().enumerate() {
-        let executor = fake(places, *script);
-        let ctx = context(
-            &env,
-            &reference,
-            &executor,
-            &blobs,
-            root.join(format!("alone-{k}")),
-        );
+        let work = root.join(format!("alone-{k}"));
+        let executor = ByMember {
+            places,
+            members: vec![(work.clone(), fake(places, *script), k)],
+        };
+        let ctx = context(&env, &reference, &executor, &blobs, work);
         out.push(run_pair(&ctx, &pair()).await.unwrap().attestation);
     }
     out
@@ -167,7 +188,8 @@ async fn grouped(
         members: works
             .iter()
             .zip(scripts)
-            .map(|(w, s)| (w.clone(), fake(places, *s)))
+            .enumerate()
+            .map(|(k, (w, s))| (w.clone(), fake(places, *s), k))
             .collect(),
     };
     let group = PairGroup::new(&inner, scripts.len(), WINDOW, SETTLE);
@@ -189,7 +211,7 @@ async fn grouped(
     let commands = inner
         .members
         .into_iter()
-        .map(|(_, f)| f.commands.into_inner().unwrap())
+        .map(|(_, f, _)| f.commands.into_inner().unwrap())
         .collect();
     (attestations, commands)
 }
@@ -220,9 +242,22 @@ async fn members_get_what_they_get_alone(places: usize) {
             RunResult::Fault,
             RunResult::Fail,
             RunResult::Pass,
+            RunResult::Pass,
+            RunResult::Pass,
         ],
-        "the scripts no longer cover a pass, fails, a fault and an advisory fault"
+        "the scripts no longer cover a pass, fails, a fault and advisory faults"
     );
+    let comparator = |a: &Attestation| {
+        let s = a
+            .steps
+            .iter()
+            .find(|s| s.name == "compare:comparator")
+            .unwrap();
+        (s.verdict, s.reason.clone())
+    };
+    assert_eq!(comparator(&solo[6]).0, StepVerdict::Rejected);
+    assert!(comparator(&solo[6]).1.contains("member 6"));
+    assert_eq!(comparator(&solo[7]).0, StepVerdict::Fault);
     for (k, (alone, member)) in solo.iter().zip(&group).enumerate() {
         assert_eq!(
             compared(member),
