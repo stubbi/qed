@@ -95,8 +95,8 @@ kernels of one run share a pod still holds. A batch starts when:
 
 1. every member still running has a command waiting for it; or
 2. every member still running has a command waiting for some batch, and no member has sent a
-   command for `QED_PAIR_GROUP_SETTLE` (2 s by default), so none is about to add one; or
-3. `QED_PAIR_GROUP_WINDOW` (30 s by default) has passed since its first command.
+   command for `QED_PAIR_GROUP_SETTLE_MS` (2,000 by default), so none is about to add one; or
+3. `QED_PAIR_GROUP_WINDOW_SECS` (30 by default) has passed since its first command.
 
 The third rule bounds every wait, so a member that takes another branch of the step graph only
 makes batches smaller. Members move through the graph in step with each other because each batch
@@ -205,9 +205,9 @@ claim and one attach for N pairs instead of N.
 | --- | --- | --- |
 | `QED_PAIR_GROUP_SIZE` | 1 | Members of a group; 1 is off |
 | `QED_PAIR_GROUP_ENVIRONMENTS` | empty | Environments whose pairs may be grouped |
-| `QED_PAIR_GROUP_WINDOW` | 30 s | Longest wait of a batch for more members |
-| `QED_PAIR_GROUP_SETTLE` | 2 s | Quiet time after which waiting batches start |
-| `QED_PAIR_GROUP_STEP_SECS` | 600 | A member command's limit in a group |
+| `QED_PAIR_GROUP_WINDOW_SECS` | 30 | Longest wait of a batch for more members (1 to 600) |
+| `QED_PAIR_GROUP_SETTLE_MS` | 2000 | Quiet time after which waiting batches start (at most the window) |
+| `QED_PAIR_GROUP_STEP_SECS` | 600 | A member command's limit in a batch pod (step 3) |
 
 stubbi/cloud turns groups on for `v4.33.1-fc-9097e2f9` after the qualification below. Turning
 them off is setting the size back to 1; runs in flight finish as they started.
@@ -317,12 +317,15 @@ nodes full and queues short, which is what the lower bound needs.
 
 ## Order of work
 
-1. **This change, the verifier side.** `PairGroup`, `run_pair_group`, `Executor::run_batch`,
+1. **The verifier side** (#268). `PairGroup`, `run_pair_group`, `Executor::run_batch`,
    `outputs.batch`, the supervisor `qed-verify batch` with `Sandbox::Nested`, and the tests
-   below. Nothing in the worker calls it yet, so production does not change.
-2. **The worker.** Claiming a group (one room of ADR 0029 per group run, which counts as one run),
-   the group's volume, the five settings, recording each member in its own transaction, retrying
-   a faulted member alone. Saves nothing until step 3.
+   below. Nothing in the worker calls it, so production does not change.
+2. **The worker.** Claiming a group (`jobs.run_group`: a group counts as one run against the
+   room of ADR 0029, and its volume as a running run's), the group's volume (one work directory,
+   `qed-run-<group>`, with a directory per member), the size, environments, window and settling
+   settings, recording each member in its own transaction, and retrying a faulted member alone.
+   A worker with the Kubernetes executor refuses a size above 1 until step 3, since without the
+   batch Job every member's command would run as a Job of its own. Saves nothing until step 3.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
    for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Before it,
    CI installs a pinned bubblewrap and runs `tests/batch.rs` as a user other than root with

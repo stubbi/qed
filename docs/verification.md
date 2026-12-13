@@ -648,10 +648,24 @@ commands for repeating them with the current verifier image.
 
 ### Pair groups
 
-ADR 0046 verifies compatible pairs in groups: private pairs of one account, in one environment,
-each the first attempt of its job and none re-checking a verdict. This section describes the
-verifier side, which is built. The worker does not form groups yet, and the Kubernetes executor
-has no batch Job yet, so no production run is grouped.
+ADR 0046 verifies compatible pairs in groups: private statement pairs of one account's
+verification batches, in one environment, each the first attempt of its job and none re-checking
+a verdict or selected for a canary, capture or trial. The verifier side and the worker are built.
+The Kubernetes executor has no batch Job yet, and a worker with it refuses a group size above 1,
+so no production run is grouped.
+
+**The worker** (`crates/qed-worker/src/pair_group.rs`). With `QED_PAIR_GROUP_SIZE` above 1, a
+worker that claims a verify job that may lead a group (`jobs::group_key`) claims up to size - 1
+more ready jobs with the same account, environment and cost class (`jobs::claim_group`), and marks
+them all with one `jobs.run_group`. The budget of "Waiting for room" and the elastic counts take a
+group as one run, a claim of a job alone clears its group, and the reaper and the room see the
+group's volume as a running run's. Each member is prepared as a run alone is (its candidate, its
+environment, its run row); a member that must run alone after all (a recheck, a canary, a capture
+or trial) runs alone after the group, and a group left with one member runs as a run alone. The
+members run in one work directory, `qed-run-<group>`, one volume, each in `m<k>`, with their leases
+renewed together. Each member's run is recorded in a transaction of its own by the same code as a
+run alone (`verify::record_run`), and a member whose lease was lost records nothing. A member that
+faults is queued again; its next attempt is not its first, so it runs alone.
 
 **Each member runs the pair pipeline unchanged.** `qed_verify::group::run_pair_group` runs
 `run_pair` for every member at once, each with its own context, work directory, record and
