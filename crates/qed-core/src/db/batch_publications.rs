@@ -550,7 +550,8 @@ pub enum Begin {
     Check(Uuid),
     /// Another running job checks it; this one waits for that check.
     Busy,
-    /// The source is no longer queued.
+    /// The source is not queued: confirmed, refused for its own files, or refused for what GitHub
+    /// showed with nothing asked for since.
     Settled,
 }
 
@@ -569,9 +570,11 @@ fn rechecked(reason: &str) -> bool {
     RECHECKED.contains(&reason)
 }
 
-/// Start job `job`'s attempt to check a queued source. One job checks a source at a time: another
-/// job takes over only once the one that holds the check no longer runs. A source refused for a
-/// reason in [`RECHECKED`] is queued again first when an item asked for since waits for it.
+/// Start job `job`'s attempt to check its source, when the source is queued. Every `publish` job
+/// calls it, whatever the source's state. One job checks a source at a time: another job takes
+/// over only once the one that holds the check no longer runs. An item asked for again since a
+/// refusal in [`RECHECKED`] waits for the source again, and a source refused for such a reason is
+/// queued again first when an item asked for since waits for it.
 pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<Begin> {
     let mut tx = pool.begin().await?;
     lock_source(&mut tx, id).await?;

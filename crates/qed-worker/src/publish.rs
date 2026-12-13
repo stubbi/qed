@@ -54,32 +54,32 @@ where
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
-    if source.state == "queued" {
-        match db::begin_check(&app.pool, id, job.id).await? {
-            Begin::Busy => {
-                // The job that checks the source settles what it finds; this one comes back for
-                // what was asked after it began.
-                anyhow::ensure!(
-                    db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
-                    "the job's lease was lost while another job checked its source"
-                );
+    // Every job asks, whatever the source's state: `begin_check` is what queues again a source
+    // refused for what GitHub showed, and what takes up again an item asked for again since its
+    // refusal. A source that is not queued answers `Settled`.
+    match db::begin_check(&app.pool, id, job.id).await? {
+        Begin::Busy => {
+            // The job that checks the source settles what it finds; this one comes back for
+            // what was asked after it began.
+            anyhow::ensure!(
+                db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
+                "the job's lease was lost while another job checked its source"
+            );
+            return Ok(());
+        }
+        Begin::Settled => {}
+        Begin::Check(check_id) => {
+            let work = WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
+            let (lost, heartbeat) = keep_lease(app, job.id);
+            let checked = check(work.path().to_path_buf(), source.clone()).await;
+            heartbeat.abort();
+            app.executor.finish(work.path()).await;
+            anyhow::ensure!(
+                !lost.load(Ordering::SeqCst),
+                "the job's lease was lost during the source check; another worker has it"
+            );
+            if !record(app, job, id, check_id, checked).await? {
                 return Ok(());
-            }
-            Begin::Settled => {}
-            Begin::Check(check_id) => {
-                let work =
-                    WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
-                let (lost, heartbeat) = keep_lease(app, job.id);
-                let checked = check(work.path().to_path_buf(), source.clone()).await;
-                heartbeat.abort();
-                app.executor.finish(work.path()).await;
-                anyhow::ensure!(
-                    !lost.load(Ordering::SeqCst),
-                    "the job's lease was lost during the source check; another worker has it"
-                );
-                if !record(app, job, id, check_id, checked).await? {
-                    return Ok(());
-                }
             }
         }
     }
@@ -540,6 +540,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done, "done");
+        // Refused for what GitHub showed with nothing asked for since: the next job does not
+        // check it.
+        let again = jobs::enqueue(
+            &app.pool,
+            jobs::NewJob::new("publish", serde_json::json!({"source": source})),
+        )
+        .await
+        .unwrap();
+        let again = jobs::claim(
+            &app.pool,
+            "w",
+            &["publish".to_string()],
+            &["M".to_string()],
+            60,
+        )
+        .await
+        .unwrap()
+        .filter(|j| j.id == again)
+        .unwrap();
+        run_with(&app, &again, |_, _| async {
+            panic!("nothing was asked for since the refusal")
+        })
+        .await
+        .unwrap();
 
         // A confirmed source: `a`, refused there before the source was confirmed and asked for
         // again, is decided with no check (it has no sealed pass).
