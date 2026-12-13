@@ -460,6 +460,7 @@ mod tests {
         Attestation {
             schema: SCHEMA.into(),
             research_dependency: None,
+            library_replay: None,
             subject: Subject::Pair(PairSubject {
                 source: "s".into(),
                 external_id: "e".into(),

@@ -196,6 +196,7 @@ fi"#
             roots: vec![],
             exporter: root.join("tools/qed-export"),
             module_check: Some(root.join("tools/qed-modcheck")),
+            module_check_parts: false,
             reference: root.join("reference.json"),
             kernel_profile: "fake-module-replay".into(),
             kernels: vec![kernel("kernel-a", true), kernel("kernel-b", false)],
@@ -277,6 +278,7 @@ fi"#
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
+            library_replay: None,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

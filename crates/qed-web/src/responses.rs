@@ -698,8 +698,9 @@ pub struct ModuleRecord {
     pub imports: Vec<String>,
     /// What the kernels did, and nothing more. kernels_accepted: every counted kernel of the run
     /// replayed the module and accepted it, and they meet the kernel count of QED's listing rule.
-    /// unchecked: they replayed it on top of a library QED has not replayed, or were fewer than
-    /// the rule needs. Neither says anything of the axioms or sorry the module holds.
+    /// unchecked: they replayed it on top of a library whose replay by the same kernels the run
+    /// does not name, or were fewer than the rule needs. Neither says anything of the axioms or
+    /// sorry the module holds.
     #[schemars(extend("enum" = ["kernels_accepted", "unchecked"]))]
     pub status: String,
     pub compiled: CompiledModule,

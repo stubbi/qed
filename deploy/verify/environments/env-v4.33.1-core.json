@@ -12,6 +12,7 @@
  ],
  "exporter": "/opt/qed-export/v4.33.1/bin/qed-export",
  "module_check": "/opt/qed-export/v4.33.1/bin/qed-modcheck",
+ "module_check_parts": true,
  "reference": "/opt/qed/environments/reference-v4.33.1.json",
  "kernel_profile": "v4.33-fresh+v4.36-advisory",
  "kernels": [

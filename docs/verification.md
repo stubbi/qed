@@ -243,6 +243,17 @@ swapped, `Fake.b := True` was checked while importers read `Fake.b ≡ ¬Fake.b`
 then to an axiom, the kernels accepted the axiom while importers read the theorem
 (`n19_name_twice`).
 
+A module's parts must be read alike too. Lean v4.33.1's import reads `.olean.server` and
+`.olean.private` only when the module's first part says it belongs to the module system, and then
+needs both; the counted kernels replay the last part they find. Lean's import and lean4lean build
+the module's environment from the last part's imports, `qed-leanchecker` from the first part's. So
+`qed-modcheck` also refuses a module with one part whose header says it belongs to the module
+system, a module in parts whose first part says it does not, and a module whose parts carry
+different headers (`isModule` or imports; ADR 0048). Lean writes every part with one header. It
+reads the first part alone before it reads the others together. Where module kernels count, a
+run's module in parts faults before the check; where fresh kernels count, the check refuses
+`n14_parts_written_during_build` before the kernels reject what the import loaded.
+
 So where counted kernels read modules, the counted step `check:modules` runs `qed-modcheck` (built
 with `qed-export` for each toolchain) on every run module after the build. It reads every part with
 Lean's own reader and rejects the run when a module's two lists differ in length, disagree on a name
@@ -253,10 +264,10 @@ read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages and the toolchain's
 compiled modules (`Init`, `Std`, `Lean`, `Lake`) are taken as given. The packages were built from
-source into the environment image and are meant to rest on the environment replay (see
-[What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
-That replay cannot yet replay a library image, so no module-replay run in one is listed (ADR 0021).
-The toolchain's modules come from the checksum-pinned Lean release in the verifier image.
+source into the environment image and rest on the library replay ([Library replay](#library-replay)):
+a module-replay run in a library environment is listed only when its attestation names a sealed
+replay of its library image by its own counted kernels (ADR 0021, ADR 0048). The toolchain's
+modules come from the checksum-pinned Lean release in the verifier image.
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
@@ -267,18 +278,69 @@ and path and named `owner.repo` on GitHub (ADR 0004). A library the operator dec
 (`name=Mathlib` in `QED_PROJECTS`) is listed under that registered project (`mathlib`), and so are
 later commits and submissions of the library's repository.
 
-### Environment replay
+### Library replay
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
-compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
-kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays
-each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export
-of every declaration under the roots goes through each of them. The local environment replay
-starts one process per root by default, including when the binary supports shared imports.
-`qed-worker record-env-replay` stores the result (its SHA-256, result, roots and each step) on the environment's row in
-`environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
-and no attestation names a replay. So runs in a library environment whose counted kernels replay
-modules (v4.33.1) are not listed (ADR 0021, stubbi/qed#158).
+compiled modules. The library replay checks those modules once per library image and kernel
+profile, root by root (ADR 0048, stubbi/qed#158). The worker runs it when `QED_LIBRARY_REPLAY`
+names the image; each root is a run of its own in the cluster, with the step pods, the step limit
+and the step memory of a run.
+
+- **Roots.** The worker lists every `.olean` of the image's library directories from the mounted
+  volume and names each module as Lean's `String.toName` reads it back, with `«»` around a part
+  that is not a plain identifier (`FormalConjectures.ErdosProblems.«1»`). A link, a special file,
+  a part without its `.olean` or a name part with another character ends the listing, and the
+  image gets no replay. The modules are split, by their names' components, into roots of at most
+  `N` modules (`qed_verify::library_replay::split`). The counted kernels take each name as a prefix
+  (ADR 0022), so a root's targets are subtrees. A module with more than `N` modules under it is a
+  root `=M` of its own, which checks that `M` declares nothing; the modules under it are split
+  further.
+- **Checks.** `check:library-parts`, trusted: each module's `.olean` is a regular file and it has
+  no other part or all four (`.olean.server`, `.olean.private`, `.ir`, `.ir.sig`); anything else
+  is a fault. The production library is built with the module system, so all its modules have five
+  parts, and the run's single-part rule does not apply to it. `check:modules`: `qed-modcheck
+  --report` on every module of the root refuses names and constants or parts that disagree (n12,
+  n18, n19) and reports each module's parts, header and the constants of its last part; the
+  trusted side checks that the report names exactly the root's modules and agrees with the files,
+  and that a `=M` module has no constant. Then every counted module kernel on the root's targets,
+  one process per target (`per-module`) or one process for all (`shared`, ADR 0026).
+- **Records.** A root's record (`qed.library-replay/v1`) holds its modules, the steps and the
+  result, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
+  image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
+  SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
+  binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
+  root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
+  is tried again, three attempts in all; a wait for room uses no attempt. A failed root stops the
+  replay, and no run in the image lists. So a root fails only on a verdict its log shows:
+  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
+  the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
+  check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
+  A root that faulted on each of its attempts stops the replay too: no set can cover the image,
+  and the held verify jobs run without one. A root that failed wrongly keeps its row; the way
+  back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and a new replay under it
+  (ADR 0048).
+- **The set.** When passing roots cover every module of the image and no root failed, the worker
+  seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
+  kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run
+  in the image names it in its attestation (`library_replay`). Its kernels count only when the set
+  names the run's image and profile and each counted module kernel that accepted the run has the
+  binary the set names (`listing::names_library_replay`), and the record path checks that the
+  database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
+  A run recorded before the set existed names none and is not listed. A run that names no set QED
+  holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
+  conditional or open theorem. While roots are left, the worker holds the verify jobs of the
+  image's environment until the replay ends, without using their attempts.
+
+A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
+replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
+twice in it. Every run that imports `M` does that import in its own kernel step. The public part of
+a module-system module is read by no kernel check: the kernels replay the private part, and Lean's
+import gives every kernel the private constants of its imports (`Environment.checked` is
+`base.private`), since QED imports at the private level and a run's own modules are not of the
+module system.
+
+`qed-verify env-replay` and `qed-worker record-env-replay` remain for core environments. They
+record on the environment's row in `environments.profile`, which nothing reads for listing.
 
 ### Step verdicts and the run's result
 
@@ -978,11 +1040,11 @@ run wrote, the project's and its fetched packages'. Each has one part, under a r
 does not have ([What a run may bring](#what-a-run-may-bring)), and binds each name to the constant
 the kernels check ([The names and constants of a module](#the-names-and-constants-of-a-module)).
 The declarations of the environment's own packages come from the environment's compiled modules,
-which QED builds from source into the environment image. The environment replay (see
-[Environment replay](#environment-replay)) is meant to check them once; it cannot yet replay a
-library image, and until a passing replay is recorded, library declarations in this profile rest on
-that build and the run's declarations are not listed (ADR 0021). Lean's reader of compiled files does not
-validate them; the kernels use it for the run's modules too. The advisory export kernels re-check
+which QED builds from source into the environment image. The library replay (see
+[Library replay](#library-replay)) checks them once per image and kernel profile; a run's
+declarations are listed only when its attestation names a sealed replay of its image (ADR 0021,
+ADR 0048). Lean's reader of compiled files does not validate them; the kernels use it for the run's
+modules too. The advisory export kernels re-check
 the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
 
 **Whole-closure replay (`fresh`).** Neither counted kernel reads an export on v4.33.1. Both have
@@ -1029,7 +1091,7 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
 | conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A source can give its own axiom that name. QED explains `T._native.native_decide.ax_1_1` as `native_decide`'s only when it states `Decidable.decide p = Bool.true`, `T` uses it, and its source line is inside `T`, at the tactic. A source's own axiom that `T` uses must come before `T`, and an earlier `T` cannot use a later axiom. For any other axiom the page says that the run's source declares it. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
-| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel (ADR 0021) | never |
+| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
 con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
@@ -1154,9 +1216,14 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 - `claim`: result, reason, polarity, theorem, target, axioms, conditional, the verdict of every
   kernel, and for a project each comparator configuration it compared with every named theorem's
   result;
-- `run`: runner, operator, run id, start and end, host, limits.
+- `run`: runner, operator, run id, start and end, host, limits;
+- `library_replay`, only in a library environment whose replay is sealed: the replay set's
+  SHA-256, the image, the kernel profile, `kernels_sha256`, each counted module kernel with the
+  SHA-256 of its binary, and the number and SHA-256 of the image's modules (ADR 0048). It is left
+  out otherwise, so earlier attestations keep their digests.
 
-`seal()` refuses an attestation whose result does not follow from its steps.
+`seal()` refuses an attestation whose result does not follow from its steps, or whose
+`library_replay` is not well formed.
 
 ## The log
 

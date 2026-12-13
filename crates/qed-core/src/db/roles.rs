@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 8] = [
+const EVIDENCE: [&str; 9] = [
     "verifications",
     "declarations",
     "statements",
@@ -22,15 +22,20 @@ const EVIDENCE: [&str; 8] = [
     "log_head_anchors",
     "signing_keys",
     "module_records",
+    "library_replay_sets",
 ];
-/// What the worker appends when it records a run.
-const WORKER_APPENDS: [&str; 5] = [
+/// What the worker appends when it records a run, and the sets of a library's replay.
+const WORKER_APPENDS: [&str; 6] = [
     "verifications",
     "declarations",
     "statements",
     "log_entries",
     "module_records",
+    "library_replay_sets",
 ];
+/// The rows of a library's replay: the worker writes and updates them, and never removes one
+/// (`migrations/0415_library_replays.sql`).
+const WORKER_KEEPS: &str = "library_replays";
 /// What the signer reads, and what it appends.
 const SIGNER_READS: [&str; 6] = [
     "_sqlx_migrations",
@@ -151,6 +156,9 @@ async fn the_worker_appends_evidence_and_never_changes_it() {
         "delete from statements",
         "update module_records set compiled_sha256 = key",
         "delete from module_records",
+        "update library_replay_sets set set = '{}'::jsonb",
+        "delete from library_replay_sets",
+        "delete from library_replays",
         "truncate verifications cascade",
         "insert into log_heads (seq, head, key_id, signature) values (1, 'h', 'k', 's')",
         "insert into signing_keys (key_id, public_key, public_key_pem) values ('k', 'p', 'p')",
@@ -315,6 +323,7 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let library_request = table == "registry_library_requests";
         let signer_attempts = table == "log_rekor_attempts";
         let package_index = table.starts_with("registry_package_");
+        let kept = table == WORKER_KEEPS;
         let package_policy = matches!(
             table.as_str(),
             "registry_package_active_policy" | "registry_package_capture_retries"
@@ -325,7 +334,8 @@ async fn every_relation_has_the_privileges_of_its_kind() {
             && !artifact
             && !library_request
             && !package_index
-            && !signer_attempts;
+            && !signer_attempts
+            && !kept;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -351,11 +361,12 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (_, "select") => !signer_attempts,
                     (WORKER, "insert") => {
                         ordinary
+                            || kept
                             || artifact
                             || (package_index && writable)
                             || WORKER_APPENDS.contains(&table.as_str())
                     }
-                    (WORKER, "update") => ordinary || artifact_writer || package_policy,
+                    (WORKER, "update") => ordinary || kept || artifact_writer || package_policy,
                     (WORKER, "delete") => ordinary,
                     (WEB, "insert" | "update" | "delete") => web_writes(table, privilege),
                     // Only the summary views it refreshes: MAINTAIN on a table allows LOCK TABLE.
