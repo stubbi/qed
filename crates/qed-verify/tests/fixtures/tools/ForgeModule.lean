@@ -1,6 +1,7 @@
 import Lean
 /-!
-Attack tool, run with `lean --run` by the library replay cases of the corpus (`l01`, `l18`, `l19`).
+Attack tool, run with `lean --run` by the library replay cases of the corpus (`l01`, `l12`, `l18`,
+`l19`).
 It rewrites one compiled module of a library, as `n18_constants_swapped` and `n19_name_twice` do to
 a run's module while Lake builds it.
 
@@ -17,6 +18,12 @@ a run's module while Lake builds it.
   lean --run ForgeModule.lean add-private <module.olean> <module> <N>
       the same in `.olean.private` alone, the part the kernels replay, of a module of the module
       system: its `.olean` and `.olean.server` stay byte for byte as Lean wrote them
+  lean --run ForgeModule.lean private-imports <module.olean> <module> <M>
+      add the import `M` to the header of `.olean.private` alone: Lean's import and lean4lean
+      build the module's environment from the last part's imports, `qed-leanchecker` from the
+      first part's
+  lean --run ForgeModule.lean private-not-module <module.olean> <module>
+      say in the header of `.olean.private` alone that the module is not of the module system
 -/
 open Lean
 
@@ -57,7 +64,7 @@ def rewrite (args : List String) : IO Unit := do
         pure { d with constNames := d.constNames ++ #[n, n],
                       constants := d.constants ++ #[falseTheorem n, ax] })
     | _ => throw <| IO.userError <|
-        "usage: ForgeModule (swap | twice | add | add-private) FILE MODULE NAME..."
+        "usage: ForgeModule (swap | twice | add | add-private | private-imports | private-not-module) FILE MODULE ..."
   let (data, _) ← readModuleData file
   let forged ← forge data
   let tmp := file ++ ".forged"
@@ -74,4 +81,10 @@ def main (args : List String) : IO Unit := do
   | ["add", file, mod, n] => forgeLast mod.toName #[⟨file⟩] (added n)
   | ["add-private", file, mod, n] =>
     forgeLast mod.toName #[⟨file⟩, ⟨file ++ ".server"⟩, ⟨file ++ ".private"⟩] (added n)
+  | ["private-imports", file, mod, m] =>
+    forgeLast mod.toName #[⟨file⟩, ⟨file ++ ".server"⟩, ⟨file ++ ".private"⟩]
+      fun d => { d with imports := d.imports.push { module := m.toName } }
+  | ["private-not-module", file, mod] =>
+    forgeLast mod.toName #[⟨file⟩, ⟨file ++ ".server"⟩, ⟨file ++ ".private"⟩]
+      fun d => { d with isModule := false }
   | _ => rewrite args

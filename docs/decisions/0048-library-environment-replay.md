@@ -36,9 +36,13 @@ Three facts follow.
    faults (ADR 0005, decision 4), would fault every root. Lean v4.33.1's import
    (`readModuleDataPartsOfMod`, `Lean/Environment.lean`) reads `.olean.server` and
    `.olean.private` only when the first part says the module is of the module system, and then
-   needs both; QED's kernels (`replayFromImports`) replay the last part they find. They read the
-   same data exactly when a module has one part and says it is not of the module system, or three
-   and says it is. `n12_split_module_parts` is a module whose parts and header disagree.
+   needs both; QED's kernels (`replayFromImports`) replay the last part they find. The import
+   and `qed-lean4lean` build the module's environment from its last part's imports,
+   `qed-leanchecker` from its first part's. They read the same data exactly when a module has one
+   part and says it is not of the module system, or three that say it is and carry the same
+   imports. Lean writes every part with the module's one header (`mkModuleData`).
+   `n12_split_module_parts` is a module whose parts and header disagree;
+   `l12_library_parts_import_differently` is one whose parts import differently.
 2. **A kernel target is a prefix.** `qed-leanchecker M` and `qed-lean4lean M` replay `M` and every
    module in `M`'s directory (ADR 0022, `QedModules.under`). No name replays `Mathlib` alone: it
    brings the 8,311 modules under it, hours of replay in one step.
@@ -61,7 +65,8 @@ Three facts follow.
    - `check:modules`: `qed-modcheck --report` on every module of the root. It refuses, as before, a
      module whose names and constants disagree in any part (n18, n19), and now also a module whose
      first part's header disagrees with its parts (n12): one part must say it is not of the module
-     system, three must say they are. It reads the first part alone before the others, since
+     system, three must say they are, and every part must carry the first part's header, its
+     `isModule` and its imports. It reads the first part alone before the others, since
      Lean's reader trusts the layout of parts read together. It writes one line per module: its
      parts, its header, the constants of its last part. The trusted side checks that the report
      names exactly the root's modules, agrees with the files, and, for `=M`, that `M` has no

@@ -245,10 +245,12 @@ then to an axiom, the kernels accepted the axiom while importers read the theore
 
 A module's parts must be read alike too. Lean v4.33.1's import reads `.olean.server` and
 `.olean.private` only when the module's first part says it belongs to the module system, and then
-needs both; the counted kernels replay the last part they find. So `qed-modcheck` also refuses a
-module with one part whose header says it belongs to the module system, and a module in parts
-whose first part says it does not (ADR 0048). It reads the first part alone before it reads the
-others together. Where module kernels count, a run's module in parts faults before the check; where
+needs both; the counted kernels replay the last part they find. Lean's import and lean4lean build
+the module's environment from the last part's imports, `qed-leanchecker` from the first part's. So
+`qed-modcheck` also refuses a module with one part whose header says it belongs to the module
+system, a module in parts whose first part says it does not, and a module whose parts carry
+different headers (`isModule` or imports; ADR 0048). Lean writes every part with one header. It
+reads the first part alone before it reads the others together. Where module kernels count, a run's module in parts faults before the check; where
 fresh kernels count, the check refuses `n14_parts_written_during_build` before the kernels reject
 what the import loaded.
 

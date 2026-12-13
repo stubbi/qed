@@ -1791,6 +1791,45 @@ fn l12_library_module_split_parts() {
     library_refused(&records, RunResult::Fail, "a module's parts disagree");
 }
 
+/// A module of the module system whose private part imports `Base` and whose public parts import
+/// nothing. Lean's import and lean4lean build the module's environment from its last part's
+/// imports, `qed-leanchecker` from its first part's, so the counted kernels would check its
+/// constants in environments no importer agrees on. Lean writes every part with one header; the
+/// module check refuses parts whose imports differ.
+#[test]
+fn l12_library_parts_import_differently() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Base", PLAIN), ("Sys", SYSTEM), ("Use", USES)]);
+        let file = lib.join("Sys.olean");
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["private-imports", file.to_str().unwrap(), "Sys", "Base"],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fail, "a module's parts disagree");
+}
+
+/// A module of the module system whose private part says it is not of the module system: the
+/// module check refuses parts whose headers differ.
+#[test]
+fn l12_library_parts_disagree_on_the_module_system() {
+    let Some(records) = replay_library(100, |env, lib| {
+        library_of(env, lib, &[("Base", PLAIN), ("Sys", SYSTEM), ("Use", USES)]);
+        let file = lib.join("Sys.olean");
+        lean_tool(
+            env,
+            "ForgeModule.lean",
+            &["private-not-module", file.to_str().unwrap(), "Sys"],
+        );
+    }) else {
+        return;
+    };
+    library_refused(&records, RunResult::Fail, "a module's parts disagree");
+}
+
 /// n12 inside a library without the IR parts: a module with some parts but not all five faults
 /// before any program reads it.
 #[test]
