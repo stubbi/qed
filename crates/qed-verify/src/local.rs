@@ -1072,6 +1072,22 @@ pub enum SealError {
     Copy(String),
 }
 
+/// What it means that `src` could not be opened for sealing. The step that wrote it can cause a
+/// link (`ELOOP`), a file where a directory belongs (`ENOTDIR`), a directory (`EISDIR`), a socket
+/// (`ENXIO`) and permissions it set (`EACCES`, `EPERM`): those are what it left. Nothing there is
+/// [`SealError::Missing`]. Every other error is the host's (`EMFILE`, `ENFILE`, `EIO`, `ENOMEM`,
+/// `ENOSPC` and the rest), so QED could not make the copy.
+fn open_error(src: &Path, e: std::io::Error) -> SealError {
+    let path = src.display();
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => SealError::Missing(path.to_string()),
+        Some(
+            libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO | libc::EACCES | libc::EPERM,
+        ) => SealError::Unusable(format!("{path} is a link or cannot be opened ({e})")),
+        _ => SealError::Copy(format!("{path}: {e}")),
+    }
+}
+
 /// Copy a file a sandboxed step wrote into a directory it cannot write, refusing links, pipes,
 /// directories, files with more than one name and files over `max_bytes`. Returns the SHA-256.
 pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<String, SealError> {
@@ -1083,10 +1099,7 @@ pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<String, SealE
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(src)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => SealError::Missing(path.to_string()),
-            _ => SealError::Unusable(format!("{path} is a link or cannot be opened ({e})")),
-        })?;
+        .map_err(|e| open_error(src, e))?;
     let md = f.metadata().map_err(copy)?;
     if !md.file_type().is_file() {
         return Err(SealError::Unusable(format!("{path} is not a regular file")));
@@ -1350,6 +1363,46 @@ mod tests {
             seal_file(&good, &d.path().join("sealed/good"), 1 << 20),
             Err(SealError::Copy(_))
         ));
+        // A file where a directory belongs, and a socket, are the step's doing.
+        let socket = d.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for bad in [good.join("out.olean"), socket] {
+            assert!(
+                matches!(
+                    seal_file(&bad, &d.path().join("sealed/w"), 1 << 20),
+                    Err(SealError::Unusable(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An open error the step can cause is its rejection; one of the host's is QED's fault.
+    #[test]
+    fn seal_tells_the_steps_open_errors_from_the_hosts() {
+        let src = Path::new("/work/build/solution/out.olean");
+        let of = |errno| open_error(src, std::io::Error::from_raw_os_error(errno));
+        assert!(matches!(of(libc::ENOENT), SealError::Missing(_)));
+        for errno in [
+            libc::ELOOP,
+            libc::ENOTDIR,
+            libc::EISDIR,
+            libc::ENXIO,
+            libc::EACCES,
+            libc::EPERM,
+        ] {
+            assert!(matches!(of(errno), SealError::Unusable(_)), "{errno}");
+        }
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EIO,
+            libc::ENOMEM,
+            libc::ENOSPC,
+            libc::EINTR,
+        ] {
+            assert!(matches!(of(errno), SealError::Copy(_)), "{errno}");
+        }
     }
 
     #[test]

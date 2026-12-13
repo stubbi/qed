@@ -307,7 +307,9 @@ the counted steps only:
   reported success, but its module was not found; this is no verdict on the proof". The file can
   cause that too, by ending its own compiler with exit 0 before Lean writes the module
   (`n21_exits_0_early`); a fault is retried and never becomes a pass, so it gains nothing from it.
-  A challenge build whose module cannot be sealed faults, whatever the cause.
+  A module QED cannot open or copy for a reason of the host (too many open files, an I/O error, a
+  full disk) is a fault too. A challenge build whose module cannot be sealed faults, whatever the
+  cause.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
