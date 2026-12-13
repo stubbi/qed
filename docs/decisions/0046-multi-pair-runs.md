@@ -72,12 +72,30 @@ group when all of these hold:
   0013's owner). Public candidates are never grouped. Items of different accounts never share a
   group, so nothing one client sent is ever on a volume or in a pod with another client's inputs;
 - none re-checks a verdict (ADR 0023: such runs build every module), and none is selected for a
-  canary, a dependency capture or a dependency trial.
+  canary, a dependency capture or a dependency trial;
+- all have the lead's priority, so a group never mixes items an operator moved ahead with the
+  backlog behind them;
+- none has left a group before (`jobs.alone_only`).
 
 A group has at most `QED_PAIR_GROUP_SIZE` members (default 1: no groups). The worker never waits
-for more items: it groups what is ready when it claims. Each member keeps its own job, lease,
-heartbeat, run row, observer, attestation and log entry, recorded in its own transaction as
-today. A member whose lease is lost records nothing; the others go on.
+for more items: it groups what is ready when it claims. When a batch with a statement pair is
+accepted, each such job records its group key (`jobs.group_owner`, `jobs.group_environment`).
+The follower claim reads the partial index `jobs_groupable` in claim order and stops at the
+group's size. It checks each candidate again as it reads it. Its cost under the claim lock does
+not grow with an account's backlog: 444 blocks with 60,000 ready items of one account, against
+362,357 blocks for a join over them (`claiming_followers_reads_only_the_groups_size`).
+
+Every run counts as the run it is against the room of ADR 0029 and a worker's slots:
+- The worker checks the lead's own exclusions before it claims any follower; a lead that cannot
+  group runs alone and claims none.
+- A follower that cannot group goes back to the queue (`jobs::requeue_alone`). It does not use
+  its attempt, it never joins a group again, and the normal claim then runs it alone.
+- A lead left without followers leaves its group before it runs.
+
+Each member keeps its own job, lease, run row, observer, attestation and log entry, recorded in
+its own transaction as today. Each member's lease is renewed until its own record is written,
+and every member's verdict is recorded before any member's compiled modules. A member whose lease
+is lost records nothing; the others go on.
 
 ### 2. Each member runs the pair pipeline unchanged
 
@@ -111,9 +129,12 @@ the batch, the plan and a report directory. The supervisor:
 
 1. reads the plan, a versioned JSON file (`qed.batch-plan/v1`) the worker wrote and staged, and
    runs nothing unless its bytes have the SHA-256 the worker named, every member hides the
-   report directory and the plan, and no member's own paths contain a directory it hides;
+   report directory and the plan, no member's own paths contain a directory it hides, every
+   member hides what each other member writes or binds back from under a hidden directory, and
+   no member binds into what another writes;
 2. for each member in turn, checks that every filesystem the member writes has the free space
-   the plan reserves for it and that the pod has the member's time limit left; otherwise it does
+   (bytes and inodes) the plan reserves for it and that the pod has the member's time limit
+   left; otherwise it does
    not start the member and says why, which is a fault of that member;
 3. runs the member's command in a sandbox of its own (`Sandbox::Nested`: bubblewrap with new
    user, pid, ipc, uts, network and cgroup namespaces, user and group 65534 inside, no further
@@ -128,7 +149,7 @@ the batch, the plan and a report directory. The supervisor:
 4. waits for it within its time limit. When the member's first process ends, or the limit
    passes, every process of the member's pid namespace ends with it before the next member
    starts. A member that ends without success while a filesystem it writes is below its reserve
-   faults: Lean exits 1 on a full volume, and a full volume is no verdict;
+   of bytes or inodes faults: Lean exits 1 on a full volume, and a full volume is no verdict;
 5. writes one entry per member to `qed.batch-report/v1` in the report directory: exit code or
    signal, whether the limit passed, wall time, why it did not start or its sandbox did not run,
    and the size and SHA-256 of the member's log, which it writes beside the report with the
@@ -167,15 +188,20 @@ sealed.
   which is shorter than its own, or the batch ran out of memory), the member's run in the group
   counts for nothing. That command and every later command of the member fail at once and reach
   no batch, its commands waiting in a batch leave it, and the other members stop waiting for it.
-  The worker abandons the member's group run and runs the pair again alone at once
-  (`verify::run_alone`), in a run and a work directory of its own, under the member's lease and
-  attempt. The run alone starts from nothing the batch left, so it gets exactly what a pair alone
-  gets, and no executor has to reset anything. This holds for advisory steps too: a fault there
+  The worker puts the member back in the queue at once (`jobs::requeue_alone`): its group run
+  is abandoned, its attempt is not used, it leaves its group and never joins one again. The
+  normal claim then runs it alone, in a run and a work directory of its own, within the room and
+  a slot of the worker that claims it. The run alone starts from nothing the batch left, so it
+  gets exactly what a pair alone gets, and no executor has to reset anything. A member that made
+  a batch fail therefore costs each other member of that batch at most one run alone, once. This holds for advisory steps too: a fault there
   does not fault the run, so a retry of the job would never come, and the kernel strip would show
   "no verdict" where the pair alone has one. A group therefore never leaves a member a fault,
   counted or advisory, that the pair alone would not have. It costs a whole pair per member a
-  batch failed, which `qed_pair_group_reruns_alone_total` counts and step 3's measurements weigh.
-  The member's held log is dropped, so the abandoned run gets no step log from the batch. An
+  batch failed. `qed_pair_group_reruns_alone_total` over `qed_pair_group_members_total` gives the
+  share, and step 3's measurements weigh it. The member's held log is dropped, so the abandoned
+  run gets no step log from the batch, and neither does a batch that ran beside the one that
+  failed it. Held logs wait in unnamed temporary files, so a batch of many members holds little
+  memory; a log that cannot be held makes the outcome not the member's own. An
   executor whose batches share no sandbox (the default `run_batch`) has run each command alone
   already, and its outcomes stand. Decided 13 Dec 2026, in review of step 2.
 - **Rejected: running only the failed step again alone, inside the member's run.** That is what
@@ -347,7 +373,7 @@ nodes full and queues short, which is what the lower bound needs.
    room of ADR 0029, and its volume as a running run's), the group's volume (one work directory,
    `qed-run-<group>`, with a directory per member), the size, environments, window and settling
    settings, recording each member in its own transaction, running a member a shared batch
-   failed again alone at once, and retrying a faulted member alone. A pending library replay
+   failed back to the queue to run alone, and retrying a faulted member alone. A pending library replay
    (ADR 0048) holds the members of a group as it holds a run alone, and each member names the
    replay set as a run alone does.
    A worker with the Kubernetes executor refuses a size above 1 until step 3, since without the
