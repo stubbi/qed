@@ -219,6 +219,21 @@ impl SharedModuleReplay {
     }
 }
 
+/// A configured fast path setting that no run can use, named by its variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InactiveSetting {
+    pub setting: &'static str,
+    /// `library_not_admitted`, `replay_selector_inactive`, `verifier_mismatch` or
+    /// `comparator_derive_inactive`.
+    pub reason: &'static str,
+}
+
+impl InactiveSetting {
+    fn new(setting: &'static str, reason: &'static str) -> Self {
+        Self { setting, reason }
+    }
+}
+
 /// Independent placement-only selector. No other canary uses this allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SpreadAllowlist {
@@ -529,6 +544,72 @@ impl Config {
             .library()
             .filter(|_| self.warm_placement_canary)
             .map(|(id, image)| (id.to_owned(), image.to_owned()))
+    }
+
+    /// Configured fast path settings that this worker's own pins keep from every run, and why.
+    /// A pin that moves without its setting would otherwise turn the setting off silently, as the
+    /// comparator derivation did when the verifier pin moved on 9 Dec (ADR 0047). The worker
+    /// logs each one and exports it as `qed_fast_path_inactive`. It never refuses to start for
+    /// one: a new verifier pin must not stop the worker.
+    pub fn inactive_fast_path_settings(&self) -> Vec<InactiveSetting> {
+        let mut inactive = Vec::new();
+        let scope_admitted = self
+            .shared_module_replay
+            .library()
+            .is_none_or(|(id, image)| {
+                self.environment_images.get(id).map(String::as_str) == Some(image)
+            });
+        if !scope_admitted {
+            inactive.push(InactiveSetting::new(
+                "QED_SHARED_MODULE_REPLAY",
+                "library_not_admitted",
+            ));
+        }
+        let dependents = [
+            ("QED_REPLAY_MEMORY_CANARY", self.replay_memory_canary),
+            ("QED_STAGE_CODEC_CANARY", self.stage_codec_canary),
+            (
+                "QED_COMPARATOR_DERIVE_CANARY",
+                self.comparator_derive_canary.is_some(),
+            ),
+            ("QED_WARM_PLACEMENT_CANARY", self.warm_placement_canary),
+            (
+                "QED_PAIR_READERS_PRESTAGE_CANARY",
+                self.pair_readers_prestage_canary,
+            ),
+            (
+                "QED_FAST_TERMINAL_POLL_CANARY",
+                self.fast_terminal_poll_canary,
+            ),
+            (
+                "QED_EARLY_READER_SEED_CANARY",
+                self.early_reader_seed_canary,
+            ),
+        ];
+        for (setting, configured) in dependents {
+            if configured && !scope_admitted {
+                inactive.push(InactiveSetting::new(setting, "replay_selector_inactive"));
+            }
+        }
+        // `bind_verify_image` gives every environment this pin, so a mismatch here is a
+        // mismatch for every run.
+        if self
+            .comparator_derive_canary
+            .as_ref()
+            .is_some_and(|image| image != &self.verify_image)
+        {
+            inactive.push(InactiveSetting::new(
+                "QED_COMPARATOR_DERIVE_CANARY",
+                "verifier_mismatch",
+            ));
+            if self.early_reader_seed_canary {
+                inactive.push(InactiveSetting::new(
+                    "QED_EARLY_READER_SEED_CANARY",
+                    "comparator_derive_inactive",
+                ));
+            }
+        }
+        inactive
     }
 
     pub fn from_env() -> anyhow::Result<Config> {
@@ -1655,6 +1736,110 @@ mod tests {
                 SharedModuleReplay::parse(&malformed).is_err(),
                 "{malformed}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_configured_fast_path_setting_that_applies_to_no_run_is_reported() -> anyhow::Result<()> {
+        let id = "v4.33.1-fc-9097e2f9";
+        let digest = "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef";
+        let library = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        let current = format!(
+            "ghcr.io/stubbi/qed-verify:main-20261209223111-cdfdd99@sha256:{}",
+            "e".repeat(64)
+        );
+        let stale = format!(
+            "ghcr.io/stubbi/qed-verify:main-20261208140100-84663aa@sha256:{}",
+            "b".repeat(64)
+        );
+        let config = |shared: &str, derive: Option<&str>, images: &str, seed: bool| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_EXECUTOR" => Some("kube".into()),
+                "QED_ENVIRONMENT_IMAGES" => Some(images.into()),
+                "QED_VERIFY_IMAGE" => Some(current.clone()),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                "QED_REPLAY_MEMORY_CANARY" => Some("5Gi".into()),
+                "QED_COMPARATOR_DERIVE_CANARY" => derive.map(str::to_owned),
+                "QED_PAIR_READERS_PRESTAGE_CANARY" => Some("on".into()),
+                "QED_EARLY_READER_SEED_CANARY" => seed.then(|| "on".into()),
+                _ => None,
+            })
+        };
+        let admitted = format!("{id}={library}");
+        let selectors = [
+            format!("env:{id}:{digest}"),
+            format!("canary:{id}:{digest}:{}", "c".repeat(64)),
+        ];
+        for selector in &selectors {
+            assert!(
+                config(selector, Some(&current), &admitted, true)?
+                    .inactive_fast_path_settings()
+                    .is_empty()
+            );
+            assert!(
+                config(selector, None, &admitted, false)?
+                    .inactive_fast_path_settings()
+                    .is_empty()
+            );
+            // The production state from 9 Dec: the verifier pin moved and the setting did not.
+            assert_eq!(
+                config(selector, Some(&stale), &admitted, true)?.inactive_fast_path_settings(),
+                [
+                    InactiveSetting::new("QED_COMPARATOR_DERIVE_CANARY", "verifier_mismatch"),
+                    InactiveSetting::new(
+                        "QED_EARLY_READER_SEED_CANARY",
+                        "comparator_derive_inactive"
+                    ),
+                ]
+            );
+            assert_eq!(
+                config(selector, Some(&stale), &admitted, false)?.inactive_fast_path_settings(),
+                [InactiveSetting::new(
+                    "QED_COMPARATOR_DERIVE_CANARY",
+                    "verifier_mismatch"
+                )]
+            );
+            // The library pin moved and the selector did not, or was never admitted.
+            for images in [
+                format!("{id}=ghcr.io/stubbi/qed-env@sha256:{}", "d".repeat(64)),
+                format!("v4.33.1-fc-other={library}"),
+                String::new(),
+            ] {
+                assert_eq!(
+                    config(selector, Some(&current), &images, true)?.inactive_fast_path_settings(),
+                    [
+                        InactiveSetting::new("QED_SHARED_MODULE_REPLAY", "library_not_admitted"),
+                        InactiveSetting::new(
+                            "QED_REPLAY_MEMORY_CANARY",
+                            "replay_selector_inactive"
+                        ),
+                        InactiveSetting::new(
+                            "QED_COMPARATOR_DERIVE_CANARY",
+                            "replay_selector_inactive"
+                        ),
+                        InactiveSetting::new(
+                            "QED_PAIR_READERS_PRESTAGE_CANARY",
+                            "replay_selector_inactive"
+                        ),
+                        InactiveSetting::new(
+                            "QED_EARLY_READER_SEED_CANARY",
+                            "replay_selector_inactive"
+                        ),
+                    ],
+                    "{images}"
+                );
+            }
+        }
+        // Off and `all` name no library, so nothing they name can be stale.
+        for shared in ["off", "all"] {
+            let plain = Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                _ => None,
+            })?;
+            assert!(plain.inactive_fast_path_settings().is_empty());
         }
         Ok(())
     }
