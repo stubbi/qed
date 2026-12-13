@@ -1,7 +1,9 @@
-//! A repository's theorems land in its own project, and nothing a submission brings can rename,
-//! repoint or join another project. Needs `DATABASE_URL`; skipped without it.
+//! A repository's theorems land in its own project, or in the one the operator registered for it,
+//! and nothing a submission brings can rename, repoint or join another project. Needs
+//! `DATABASE_URL`; skipped without it.
 
 use async_trait::async_trait;
+use qed_worker::declared::{self, Repositories};
 use qed_worker::ingest::{self, Discovery, ProjectInfo, SourceAdapter, SourceInfo};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -72,6 +74,11 @@ async fn project_of_candidate(pool: &PgPool, external_id: &str) -> (uuid::Uuid, 
 
 const MATHLIB: &str = "https://github.com/leanprover-community/mathlib4";
 
+/// A submission of the repository at `url`, at its root.
+fn candidate(url: &str, commit: &str) -> anyhow::Result<ingest::Found> {
+    ingest::git_repo::project_candidate_at("submissions", url, commit, None, &[], json!({}))
+}
+
 fn mathlib() -> ProjectInfo {
     ProjectInfo::registered("mathlib", "Mathlib", Some(MATHLIB)).unwrap()
 }
@@ -96,8 +103,7 @@ async fn a_repository_named_like_a_project_cannot_take_it_over() {
         "https://github.com/leanprover/community-mathlib4",
         "https://gitlab.com/leanprover-community/mathlib4",
     ] {
-        let f =
-            ingest::git_repo::project_candidate("submissions", url, &commit, json!({})).unwrap();
+        let f = candidate(url, &commit).unwrap();
         let d = Discovery {
             candidates: vec![f],
             cursor: json!({}),
@@ -136,7 +142,7 @@ async fn the_same_repository_is_one_project_whatever_its_url_looks_like() {
     let (mathlib_id, ..) = project(&pool, "mathlib").await.unwrap();
     let commit = "b".repeat(40);
     let url = "https://github.com/LeanProver-Community/Mathlib4.git";
-    let f = ingest::git_repo::project_candidate("submissions", url, &commit, json!({})).unwrap();
+    let f = candidate(url, &commit).unwrap();
     let d = Discovery {
         candidates: vec![f],
         cursor: json!({}),
@@ -199,8 +205,7 @@ async fn two_workers_storing_one_new_repository_make_one_project() {
         let pool = pool.clone();
         tasks.push(tokio::spawn(async move {
             let commit = format!("{i:x}").repeat(40)[..40].to_string();
-            let f = ingest::git_repo::project_candidate("submissions", url, &commit, json!({}))
-                .unwrap();
+            let f = candidate(url, &commit).unwrap();
             let d = Discovery {
                 candidates: vec![f],
                 cursor: json!({}),
@@ -220,4 +225,49 @@ async fn two_workers_storing_one_new_repository_make_one_project() {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn a_declared_name_registers_the_repositorys_project() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let store = |lines: String| {
+        let pool = pool.clone();
+        async move {
+            let adapter = Repositories::new(&declared::parse(&lines)?)?;
+            let d = adapter.discover(&json!({}), None).await?;
+            ingest::store(&pool, &adapter, &d).await
+        }
+    };
+    let a = "a".repeat(40);
+    store(format!("{MATHLIB} {a} v4.33.1-core XL name=Mathlib"))
+        .await
+        .unwrap();
+    let (id, name, url) = project(&pool, "mathlib").await.unwrap();
+    assert_eq!((name.as_str(), url.as_deref()), ("Mathlib", Some(MATHLIB)));
+    assert_eq!(
+        project_of_candidate(&pool, &format!("{MATHLIB}@{a}")).await,
+        (id, "mathlib".to_string())
+    );
+
+    // A later commit, declared or submitted without the name, lands in the same project.
+    let b = "b".repeat(40);
+    store(format!("{MATHLIB} {b} v4.33.1-core XL"))
+        .await
+        .unwrap();
+    assert_eq!(
+        project_of_candidate(&pool, &format!("{MATHLIB}@{b}")).await,
+        (id, "mathlib".to_string())
+    );
+
+    // Another repository cannot take the name.
+    let e = store(format!(
+        "https://github.com/anyone/mathlib {a} v4.33.1-core name=mathlib"
+    ))
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("mathlib"), "{e}");
+    assert_eq!(project(&pool, "mathlib").await.unwrap().0, id);
 }

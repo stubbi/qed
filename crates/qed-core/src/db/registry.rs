@@ -431,41 +431,6 @@ pub async fn candidate(pool: &PgPool, id: Uuid) -> anyhow::Result<Candidate> {
     .await?)
 }
 
-/// An entry of a source's catalogue: a problem, a section, a statement. It is a description, never a
-/// verdict.
-#[derive(Debug, Clone, Copy)]
-pub struct CatalogueRow<'a> {
-    pub external_id: &'a str,
-    pub kind: &'a str,
-    pub parent: Option<&'a str>,
-    pub title: Option<&'a str>,
-    pub data: &'a Value,
-    pub content_sha256: Option<&'a str>,
-}
-
-pub async fn upsert_catalogue_item(
-    pool: &PgPool,
-    source_id: &str,
-    c: &CatalogueRow<'_>,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "insert into catalogue_items (source_id, external_id, kind, parent_external_id, title, data, content_sha256)
-         values ($1, $2, $3, $4, $5, $6, $7)
-         on conflict (source_id, external_id) do update set kind = excluded.kind, parent_external_id = excluded.parent_external_id,
-             title = excluded.title, data = excluded.data, content_sha256 = excluded.content_sha256, updated_at = now()",
-    )
-    .bind(source_id)
-    .bind(c.external_id)
-    .bind(c.kind)
-    .bind(c.parent)
-    .bind(c.title)
-    .bind(c.data)
-    .bind(c.content_sha256)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 pub async fn cursor(pool: &PgPool, source_id: &str) -> anyhow::Result<Value> {
     let r = sqlx::query("select cursor from source_cursors where source_id = $1")
         .bind(source_id)
