@@ -56,10 +56,13 @@ The scan reads source text, so these counts are estimates. Of the 200 items fini
    another order, so that only a permutation would match; a theorem at fewer or fixed universes
    (`Sort 0`, `t.{u, u}`); a parameter list that names one parameter twice; a type that mentions a
    level parameter its own list does not declare. A renaming is also refused when a name on either
-   side is not one plain part (a letter or `_`, then letters, digits, `_`, `'`, `!` or `?`). QED's
-   parser quotes other parts (`«a.b»`) and spells the two-part `«1a».«2b»` and the one-part
-   `1a».«2b` alike. A reader that does not quote spells the two-part `a.b` and the one-part
-   `«a.b»` alike. Names a theorem keeps as the target's need not be plain.
+   side is not one plain part in QED's sense (`export::plain_name`: a character Rust counts as
+   alphabetic, or `_`, then characters it counts as alphanumeric, `_`, `'`, `!` or `?`). This is
+   not Lean's rule for quoting, which quotes `«λ»` and `«ж»` and does not quote `℘`; it is the set of
+   one-part names that both of QED's readers spell the same way. QED's parser quotes other parts
+   (`«a.b»`) and spells the two-part `«1a».«2b»` and the one-part `1a».«2b` alike. A reader that does
+   not quote spells the two-part `a.b` and the one-part `«a.b»` alike. A name that is not plain is
+   allowed only when nothing is renamed, that is when the theorem's list is the target's.
 3. **Position is the declared list's.** QED reads the `i`-th parameter of the theorem's list as the
    `i`-th of the target's, in the order the exports list them, which is the order `t.{…}`
    instantiates. It does not guess an order from the names. A list that Lean stored in another
@@ -69,8 +72,11 @@ The scan reads source text, so these counts are estimates. Of the 200 items fini
    a pair's statement is the challenge's. The sealed solution export keeps the theorem's own names.
    When the names differ, the analyze step's outputs say which were read as which
    (`universe_parameters`, with `own` and `read_as`), and its log has a line for it; the comparator
-   step's outputs record the same pair for its copy. A run without a renaming records exactly what
-   it recorded before, so its digests do not change.
+   step's outputs record the same pair for its copy. A passing run without a renaming records
+   exactly what it recorded before, so its digests do not change. A rejection can read
+   differently: a theorem with another number of universe parameters (`a06_universe_specialised`)
+   was rejected with "does not state …" and is now rejected with "has universe parameters […],
+   the target […]", because the count is checked first.
 5. **The comparator's copy.** QED already gives `lake comparator` a copy of the solution export in
    which the theorem is renamed to the target. In that copy QED now also renames the theorem's
    universe parameters to the target's, in its type and in its proof, by adding new level and
@@ -83,7 +89,8 @@ The scan reads source text, so these counts are estimates. Of the 200 items fini
    any export that had the name. The copy now refuses only an export that declares a constant of
    the target's name, and otherwise names the proof with the entry the export has. Lean adds such
    entries to honest exports: a `match` in the target's statement makes `main.match_1`. Where the
-   comparator is advisory, an error stays "not applicable".
+   comparator is advisory, an error stays "not applicable", except under the derivation canary of
+   ADR 0035, where it was and stays a fault.
 7. **The same-name style is unchanged.** There a solution declares the challenge's theorem again,
    under its name, for `lake comparator`, which compares universe parameters by name.
 

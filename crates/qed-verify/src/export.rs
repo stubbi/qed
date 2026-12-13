@@ -1471,11 +1471,13 @@ fn escape_part(part: &str) -> String {
     }
 }
 
-/// Whether `name` is one part that Lean prints without quoting: a letter or `_`, then letters,
-/// digits, `_`, `'`, `!` or `?`. QED's parser quotes every other part, so it spells no other name
-/// like this one. A reader that joins parts with `.` and quotes nothing does: it spells `«».u` (an
-/// empty part, then `u`) as `u`. The comparator's copy therefore tells names apart by their parts
-/// ([`crate::comparator_derivation::Names`]).
+/// Whether `name` is one part that both of QED's readers of an export spell the same way: a
+/// character Rust counts as alphabetic, or `_`, then characters it counts as alphanumeric, `_`,
+/// `'`, `!` or `?`, and so no `.`, `«` or `»`. This is QED's rule, not Lean's: Lean quotes `«λ»`
+/// and `«ж»`, which this accepts, and not `℘`, which this refuses. QED's parser quotes every part
+/// this refuses, so it spells no other name like one this accepts. A reader that joins parts with
+/// `.` and quotes nothing does: it spells `«».u` (an empty part, then `u`) as `u`. The comparator's
+/// copy therefore tells names apart by their parts ([`crate::comparator_derivation::Names`]).
 pub(crate) fn plain_name(name: &str) -> bool {
     name.chars()
         .next()
@@ -1915,6 +1917,8 @@ mod tests {
             ("u_1", true),
             ("u₁", true),
             ("α'", true),
+            ("λ", true),
+            ("℘", false),
             ("x.y", false),
             ("«x.y»", false),
             ("1a", false),

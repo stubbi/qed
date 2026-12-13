@@ -832,20 +832,23 @@ fn a_proof_by_type_of_with_other_universe_names_passes() {
     );
 }
 
-/// A `match` in the statement makes Lean add `QED.Statement.main.match_1`, so the proof's export
-/// has the target's name. The proof passes, and a comparator that counts runs on it.
+/// A `match` in the statement, or a pattern such as `(a, b)`, makes Lean add
+/// `QED.Statement.main.match_1`, so the proof's export has the target's name. The proof passes, and
+/// a comparator that counts runs on it.
 #[test]
 fn a_proof_whose_export_has_the_targets_name_passes() {
-    let Some(a) = plain("good_match") else {
-        return;
-    };
-    counted_comparator_ran(&a);
-    assert_eq!(
-        (a.claim.result, a.claim.polarity.as_deref()),
-        (RunResult::Pass, Some("proof")),
-        "{}",
-        a.claim.reason
-    );
+    for dir in ["good_match", "good_match_pair"] {
+        let Some(a) = plain(dir) else {
+            return;
+        };
+        counted_comparator_ran(&a);
+        assert_eq!(
+            (a.claim.result, a.claim.polarity.as_deref()),
+            (RunResult::Pass, Some("proof")),
+            "{dir}: {}",
+            a.claim.reason
+        );
+    }
 }
 
 #[test]
