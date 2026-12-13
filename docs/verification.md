@@ -260,8 +260,9 @@ when they are missing, and the environment is read-only. `lake build --no-build`
 when its image is built. A build that tries to write there ends in a fault, never in a rejection.
 
 Each repository's theorems are listed under its own project, found by the repository's host, owner
-and path and named `owner.repo` on GitHub (ADR 0004). A library's release tags share the project the
-operator registered for it, and so do submissions of the library's repository.
+and path and named `owner.repo` on GitHub (ADR 0004). A library the operator declares with a name
+(`name=Mathlib` in `QED_PROJECTS`) is listed under that registered project (`mathlib`), and so are
+later commits and submissions of the library's repository.
 
 ### Environment replay
 

@@ -100,7 +100,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
-| `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>]`. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
+| `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>] [path=<directory>] [licence=<SPDX id>] [name=<Name>]`. The cost class defaults to `M`. `path=` names the Lake project's directory (ADR 0009). `licence=` is recorded on a project that has none yet. `name=Mathlib` lists the repository under the registered project `mathlib`, shown as `Mathlib`. In lower case the name must follow ADR 0004's rule for registered names (a-z, 0-9 and `-`, no ending of `-` and 12 hex digits), and it cannot be combined with `path=`. A repository that already has a project keeps it, so give the name on its first line. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
 | `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_REGION` (`nbg1`), `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_PREFIX` | none | S3-compatible blob store; used when the bucket is set. Credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 | `QED_STAGING_BUCKET` | `QED_ARTIFACTS_BUCKET` | Bucket for Kubernetes transfers under `tmp/runs/`. Uses the artifacts endpoint, region and AWS credentials. Configure expiry for temporary objects |
@@ -352,7 +352,7 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 scripts/dev-db.sh                                   # or any Postgres; tests use DATABASE_URL
 export DATABASE_URL=postgres://qed@127.0.0.1:5433/qed
 qed-worker migrate
-qed-worker submit-project --source-id submissions --repo … --commit … --environment …
+qed-worker submit-project --source-id submissions --repo … --commit … --environment … --cost-class M
 QED_CLASSES=S=0,M=1 qed-worker drain
 qed-worker sign-head && qed-worker verify-log
 ```

@@ -3,8 +3,8 @@
 //! nothing twice, the source's cursor only after the runs are queued, and a fault tried again once
 //! per sweep. Needs `DATABASE_URL`; skipped without it.
 
-use async_trait::async_trait;
-use qed_worker::ingest::{self, Discovery, SourceAdapter, SourceInfo};
+use qed_worker::declared::{self, Repositories};
+use qed_worker::ingest::{self, Discovery, SourceAdapter};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -31,44 +31,17 @@ async fn pool() -> Option<PgPool> {
     Some(pool)
 }
 
-/// The source of declared projects, as `declared::enqueue` stores them.
-struct Repositories;
-
-#[async_trait]
-impl SourceAdapter for Repositories {
-    fn info(&self) -> SourceInfo {
-        SourceInfo {
-            id: "repositories".into(),
-            name: "Repositories".into(),
-            kind: "repository".into(),
-            url: None,
-            licence: None,
-        }
-    }
-    async fn discover(&self, _: &Value, _: Option<usize>) -> anyhow::Result<Discovery> {
-        unreachable!("the tests store discoveries they build")
-    }
-}
-
-/// One declared project in a directory of its repository, at a commit of `digit`s.
-fn discovery(digit: char, cursor: Value) -> Discovery {
-    let mut f = ingest::git_repo::project_candidate_at(
-        "repositories",
-        "https://github.com/owner/proofs",
-        &digit.to_string().repeat(40),
-        Some("projects/eth"),
-        &["comparator.json".to_string()],
-        json!({"declared": true}),
-    )
-    .unwrap();
-    f.environment = Some("v4.33.1-mathlib-0df444a3".into());
-    f.licence = Some("MIT".into());
-    f.cost_class = Some("L");
-    Discovery {
-        project: None,
-        candidates: vec![f],
-        cursor,
-    }
+/// One declared project in a directory of its repository, at a commit of `digit`s, as
+/// `declared::enqueue` stores it, with `cursor` as the source's next cursor.
+async fn declared_project(digit: char, cursor: Value) -> (Repositories, Discovery) {
+    let line = format!(
+        "https://github.com/owner/proofs {} v4.33.1-mathlib-0df444a3 L path=projects/eth licence=MIT",
+        digit.to_string().repeat(40)
+    );
+    let adapter = Repositories::new(&declared::parse(&line).unwrap()).unwrap();
+    let mut d = adapter.discover(&json!({}), None).await.unwrap();
+    d.cursor = cursor;
+    (adapter, d)
 }
 
 #[tokio::test]
@@ -77,8 +50,8 @@ async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_th
         eprintln!("DATABASE_URL is not set: skipping");
         return;
     };
-    let d = discovery('a', json!({"declared": 1}));
-    let todo = ingest::store(&pool, &Repositories, &d).await.unwrap();
+    let (adapter, d) = declared_project('a', json!({"declared": 1})).await;
+    let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
     assert_eq!(todo.len(), 1);
     let (class, env, key, licence): (String, Option<String>, String, Option<String>) =
         sqlx::query_as(
@@ -96,7 +69,7 @@ async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_th
 
     // The same discovery again changes nothing: the candidate still waits for its run (the job's
     // idempotency key keeps it to one run).
-    assert_eq!(ingest::store(&pool, &Repositories, &d).await.unwrap(), todo);
+    assert_eq!(ingest::store(&pool, &adapter, &d).await.unwrap(), todo);
 
     // The cursor moves only once the runs are queued, and a stale cursor is refused.
     let initial = json!({});
@@ -105,7 +78,7 @@ async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_th
         .await
         .unwrap();
     assert!(
-        ingest::store_and_enqueue(&pool, &Repositories, &initial, &d)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .is_err()
     );
@@ -120,7 +93,7 @@ async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_th
         .await
         .unwrap();
     assert_eq!(
-        ingest::store_and_enqueue(&pool, &Repositories, &initial, &d)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .unwrap(),
         1
@@ -132,7 +105,7 @@ async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_th
         d.cursor
     );
     assert!(
-        ingest::store_and_enqueue(&pool, &Repositories, &initial, &d)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .is_err()
     );
@@ -144,8 +117,8 @@ async fn a_fault_is_tried_again_once_per_sweep() {
         eprintln!("DATABASE_URL is not set: skipping");
         return;
     };
-    let d = discovery('b', json!({}));
-    let todo = ingest::store(&pool, &Repositories, &d).await.unwrap();
+    let (adapter, d) = declared_project('b', json!({})).await;
+    let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
     let c = todo[0];
     let fault = || async {
         sqlx::query("update candidates set state = 'fault' where id = $1")
