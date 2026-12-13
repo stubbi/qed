@@ -100,6 +100,14 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/verification-batches/{id}", get(verification_batches::get))
         .route(
+            "/verification-batches/{id}/publish",
+            post(verification_batches::publish),
+        )
+        .route(
+            "/verification-batches/{id}/withdraw",
+            post(verification_batches::withdraw),
+        )
+        .route(
             "/verification-batches/{id}/items/{item}/verification",
             get(verification_batches::evidence),
         )

@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 9] = [
+const EVIDENCE: [&str; 10] = [
     "verifications",
     "declarations",
     "statements",
@@ -23,15 +23,18 @@ const EVIDENCE: [&str; 9] = [
     "signing_keys",
     "module_records",
     "library_replay_sets",
+    "publication_records",
 ];
-/// What the worker appends when it records a run, and the sets of a library's replay.
-const WORKER_APPENDS: [&str; 6] = [
+/// What the worker appends when it records a run or a publication, and the sets of a library's
+/// replay.
+const WORKER_APPENDS: [&str; 7] = [
     "verifications",
     "declarations",
     "statements",
     "log_entries",
     "module_records",
     "library_replay_sets",
+    "publication_records",
 ];
 /// The rows of a library's replay: the worker writes and updates them, and never removes one
 /// (`migrations/0415_library_replays.sql`).
@@ -90,6 +93,36 @@ const WEB_WRITES: [(&str, &[&str]); 31] = [
     ("verification_batch_items", &["insert"]),
     ("witness_runs", &["insert"]),
 ];
+
+/// Tables the site inserts into by column only, and the columns: it records a publication request,
+/// and never what the worker decides of it (ADR 0045).
+const WEB_INSERTS_COLUMNS: [(&str, &[&str]); 5] = [
+    (
+        "batch_publications",
+        &[
+            "batch_id",
+            "ordinal",
+            "source_id",
+            "state",
+            "reason",
+            "detail",
+        ],
+    ),
+    ("publication_source_jobs", &["job_id", "source_id"]),
+    ("publication_sources", &["repository", "repo_key", "commit"]),
+    (
+        "publication_withdrawals",
+        &["batch_id", "ordinal", "reason"],
+    ),
+    (
+        "reported_identity_claims",
+        &["identity_id", "account_id", "github_id"],
+    ),
+];
+
+/// Columns the site updates by column only: when a client asked again for an item that a source
+/// refused for what GitHub showed (ADR 0045).
+const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 1] = [("batch_publications", &["requested_at"])];
 
 /// Whether the site may `privilege` on `table`.
 fn web_writes(table: &str, privilege: &str) -> bool {
@@ -283,6 +316,50 @@ async fn the_signer_appends_heads_and_reads_nothing_else() {
     super::wait_for_schema(&signer, std::time::Duration::ZERO)
         .await
         .unwrap();
+}
+
+/// The site inserts the columns of a publication request and no other, and updates only when a
+/// request was made.
+#[tokio::test]
+async fn the_site_writes_publication_requests_by_column() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (table, allowed) in WEB_INSERTS_COLUMNS {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "select column_name::text from information_schema.columns
+             where table_schema = current_schema() and table_name = $1",
+        )
+        .bind(table)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(!columns.is_empty(), "{table}");
+        let updated = WEB_UPDATES_COLUMNS
+            .iter()
+            .find(|(t, _)| *t == table)
+            .map_or(&[][..], |(_, c)| *c);
+        for column in columns {
+            for (privilege, allowed) in [("insert", allowed), ("update", updated)] {
+                let has: bool = sqlx::query_scalar(
+                    "select has_column_privilege($1, format('%I', $2::text), $3, $4)",
+                )
+                .bind(WEB)
+                .bind(table)
+                .bind(&column)
+                .bind(privilege)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if has != allowed.contains(&column.as_str()) {
+                    wrong.push(format!("{privilege} {table}.{column}: {has}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Every relation of the schema has the privileges of its kind, so that a later migration that

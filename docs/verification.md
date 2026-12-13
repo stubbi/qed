@@ -45,6 +45,14 @@ asked for, and the list of its ancestors, which only orders a project's runs
 ([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
 
+Publishing a verified batch item reads a public repository as well ([Publication
+sources](#publication-sources), ADR 0045). That step runs git and nothing from the repository.
+The trusted side hashes every git object it reads, so it believes a commit's trees only once they
+hash to the commit, and a file's bytes only once they hash to the blob id the trees give its path.
+It takes one fact from git without a hash: whether the commit is on a branch or tag of the
+repository. Neither that nor anything else of the step decides a verdict. A published item's
+verdict is its private run's, whose sealed attestation the public verification carries.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -1194,6 +1202,93 @@ takes the revision file written by the CLI. The candidate form for a private wor
 evidence and declarations. Publication creates a separate public listing from sealed evidence.
 Draft candidates and runs stay private while verification is in progress.
 
+## Publication sources
+
+A client publishes a batch item that passed from a public GitHub repository and commit that hold
+its files (ADR 0045). A `publish` job checks each repository and commit once, with one step that
+the executor runs like any fetch step, in a pod with egress to the git hosts only. One job checks a
+source at a time; another job of the same source waits without using an attempt, and a step the
+cluster has no room for waits for room as a run does.
+
+| Step | What it does | Network |
+| --- | --- | --- |
+| `fetch:publication-source` | `git ls-remote` of the repository, then `git fetch --filter=blob:none --depth=1` of the commit into a bare repository, then writes the raw commit object, every tree object of the commit (`git cat-file --batch`), and each root licence or notice file the commit has as a regular file, fetched by its blob id. A second fetch, into another bare repository, of the repository's branches and tags alone (`--filter=tree:0`), whose history `git rev-list --all` lists, says whether the commit is in it | git host only |
+
+Hooks are off, redirects are not followed, git may use only HTTPS (`GIT_ALLOW_PROTOCOL`), nothing
+is checked out, no submodule is fetched, and nothing from the repository runs. Every git command
+that fails ends the step with its exit code; none is ignored. The lookup never names the commit to
+git: in a partial clone git fetches a missing object by its hash, and GitHub serves a fork's
+commits, and pull request heads, through the parent repository's URL
+(`an_unknown_licence_and_a_commit_off_every_branch_are_refused` in `source_check.rs` reproduces
+this with a local server). Both repositories are bare, so a branch named like git's default one is
+fetched too (`a_commit_on_a_branch_gives_its_files_licence_and_notice` uses `main` and `master`).
+The tests run with git 2.43 and with Debian's 2.39.5, the verify image's git
+(`QED_TEST_GIT_EXEC_PATH`).
+
+The worker then reads the step's files with bounded sizes (`qed_verify::source_check::read`,
+`qed_core::git`):
+
+1. the commit object must hash to the commit (`sha1("commit <n>\0" + bytes)`), and names the root
+   tree;
+2. the tree objects stream from the step's file: each must hash to its id, and every tree the walk
+   from the root reaches must be present. The walk keeps the path and blob id of every `.lean`
+   file and of the root's licence and notice files, and counts the rest. Links, submodules and
+   names that are not a path part are never read as files, and a tree that names an entry twice
+   is a fault. Each tree's bytes are dropped once the last directory that holds it was read. The
+   bounds (`qed_core::git::LIMITS`) are 64 MiB of tree objects, 2,000,000 entries, 4,096 bytes per
+   path, and 1,000,000 kept paths of 64 MiB together; a commit past one is refused as
+   `repository_too_large`. At the bounds the walk peaked at 218 MiB (the worker has 1,536 MiB);
+3. the first licence file at the root (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or
+   `COPYING`) must be a regular file of at most 1 MiB whose bytes hash to the blob id its path has,
+   and all of its text must be one licence QED recognises (`qed_core::licence::recognise`): it
+   matches the licence's SPDX template, with its variable and optional parts, once case, quotes,
+   dashes, brackets, white space, rules, boxes of `*`, a URL's trailing `/` and the Free Software
+   Foundation's addresses are made uniform, and nothing is left but copyright lines and a title.
+   The Apache License may end with its boilerplate notice filled in and the appendix's
+   instructions left out. A text that holds a licence and more is none. An `SPDX-License-Identifier`
+   line counts when it names one recognised licence and the rest is its text or copyright lines;
+4. if the root has a notice (`NOTICE`, `NOTICE.md` or `NOTICE.txt`), it must be a regular file of at
+   most 64 KiB of UTF-8 without NUL whose bytes hash to its blob id. QED never confirms a source
+   without its notice: a notice it cannot show refuses the source (`notice_unreadable`).
+
+A root file the trees name that the step did not write, or that does not hash, is a fault, as are
+a commit QED cannot fetch, objects that do not hash, or a step that faults: the source is tried
+again. A repository that does not exist, is not public or has moved, a commit it does not have, a
+commit on no branch or tag, and a licence or notice QED cannot read refuse the source, and every
+item that waits for it, in one transaction. The first four describe what GitHub showed, which may
+change: a later request for that source, a request for a new item or again for a refused one,
+is checked again. An item refused at a source may be published from another.
+
+For each item, the worker takes the challenge files and the solution file from the item's
+candidate, checks that they are exactly the inputs its sealed attestation names, each with the
+SHA-256 and length the attestation gives the same path and role, computes its git blob id, and
+compares it with the blob id of that path. Every file must match. Then the listing rule decides,
+on the sealed private pass: a pass that took a library's compiled modules as given and names no
+replay of them waits (ADR 0021), and any other judgement than `verified` is not listable. A run
+that reused a module another private run compiled names that run (ADR 0023) and is not published:
+a public record never names a private run. An item whose files another item already published at
+that source shares that publication and records nothing of its own run.
+
+A published item's private verification is published as it is (ADR 0045). `record.rs`, with the
+intent `Publication`, adds a public verification that carries the private one's sealed attestation
+and its SHA-256, linked to a public candidate under the repository's own project, copies its
+declarations, and lists the theorem with the listing rule. Its log entry seals a publication
+record (`qed.publication/v1`, kept in `publication_records`): the attestation's SHA-256, the
+repository, the commit, each file's path, role, git blob id and SHA-256, the licence's path, blob
+id and identifier, the notice's path and blob id, and when QED read the source. So the binding of
+the verified bytes to the repository and commit is in the signed log. Nothing runs again, and the
+private verification, its run and its log entry stay as they are. The attestation's subject still
+names the batch's source, `verification-requests`, and the item's private id; the `spec.json` QED
+serves for the public verification names the same, so a witness reproduces that subject. Its steps
+and their logs are the private run's. A publication that would list nothing is recorded in a
+savepoint and taken back whole. A re-check of the public candidate runs the candidate's own spec,
+and a rejection in the same environment takes the listing back, matched by the candidate.
+
+What this trusts: SHA-1 as git uses it (a file made to collide with another would make QED name a
+repository that holds other bytes; the verified bytes are still the attestation's, by SHA-256);
+git's answer that the commit is on a branch or tag, which the trusted side cannot recompute without
+the whole history; and the text that recognises a licence. None of them decides a verdict.
+
 ## Attestations
 
 An attestation (`qed.attestation/v3`, `crates/qed-core/src/attestation.rs`) is canonical JSON:
@@ -1230,6 +1325,11 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 Every recorded verification appends one entry in the same transaction that writes the verification:
 `entry_sha256 = sha256(canonical {attestation_sha256, prev, seq})`, starting from 64 zeros. A
 transaction-level advisory lock serialises appends. A private run is logged by its hashes only.
+The entry of a published batch item's public verification seals its publication record instead:
+its `attestation_sha256` is the SHA-256 of the record's canonical JSON, and the record names the
+attestation, which the private run's earlier entry sealed ([Publication
+sources](#publication-sources)). The API marks such an entry `seals: publication` and shows the
+record with the verification; `verify-log` and the backup check both.
 The worker's database role may insert verifications and log entries but not update or delete
 them, and may not write heads, anchors or keys; only the signer's role may append those (ADR 0016).
 

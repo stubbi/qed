@@ -396,6 +396,64 @@ async fn a_set_is_sealed_only_over_every_module_and_no_failure() {
     );
 }
 
+/// Sealing a replay set reads the publications that wait in its environment again, once: a set
+/// sealed before, sealed again, reads nothing (ADR 0045).
+#[tokio::test]
+async fn sealing_a_set_reads_its_waiting_publications_again_once() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let source = crate::db::batch_publications::tests::waiting_item(&pool, ENV).await;
+    let state = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, i64)>(
+                "select bp.state, (select count(*) from publication_source_jobs sj where sj.source_id = $1)
+                 from batch_publications bp where bp.source_id = $1",
+            )
+            .bind(source)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(state().await, ("waiting".into(), 1));
+    let modules: Vec<String> = vec!["A".into()];
+    let t = template(&modules);
+    let a = Planned::new("A", &["A"]);
+    let run = Uuid::new_v4();
+    claim(&pool, &a.row(), run, "w", 60).await.unwrap().unwrap();
+    let (sha, rec) = record("A", "pass");
+    assert!(
+        finish(&pool, run, "w", "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    assert!(
+        seal(&pool, &t, &image_sha(), &modules)
+            .await
+            .unwrap()
+            .unwrap()
+            .first
+    );
+    assert_eq!(state().await, ("checking_source".into(), 2));
+    sqlx::query("update batch_publications set state = 'waiting' where source_id = $1")
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !seal(&pool, &t, &image_sha(), &modules)
+            .await
+            .unwrap()
+            .unwrap()
+            .first
+    );
+    assert_eq!(state().await, ("waiting".into(), 2));
+}
+
 /// A verify job held for a pending replay waits without using an attempt, says why, and is due at
 /// once when the worker lets the holds go. A job claimed or put back since its hold is left alone.
 #[tokio::test]

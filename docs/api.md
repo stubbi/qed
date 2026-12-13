@@ -40,7 +40,8 @@ A provisioned verification client has a separate, revocable `qedv_` credential w
 allocation and approved environment IDs. It does not grant native publication or GitHub access.
 All items are private. The caller can report contributors by provider and handle. QED stores the reported attribution
 with the source reference immediately; it does not authenticate an account from that claim.
-The private pilot does not yet publish these results.
+An item becomes public only when its client publishes it from a public repository that holds its
+files ([Publishing batch items](#publishing-batch-items)).
 
 | Request | Result |
 | --- | --- |
@@ -55,6 +56,69 @@ QED checks the report against the owner's sealed attempt before returning bytes.
 missing, unreadable or inconsistent with the sealed evidence returns `404`. A completed or
 incomplete trial report is evidence of that attempt, not a new verdict. The default evidence
 response remains JSON. One report download at a time is permitted per web process.
+
+### Publishing batch items
+
+A client publishes the pairs of its batch that passed as requested, from the public GitHub
+repository and commit that hold their files (ADR 0045):
+
+| Request | Result |
+| --- | --- |
+| `POST /api/v1/verification-batches/{id}/publish` | Record the items for publication and return the batch status, `202`. A repeat changes nothing and returns `200`. |
+| `POST /api/v1/verification-batches/{id}/withdraw` | Withdraw published items at their source's request, with a reason kept off public pages; `202`, or `200` for a repeat. |
+
+```json
+{"source": {"repository": "https://github.com/<owner>/<repo>",
+            "commit": "<the full 40-character commit>"},
+ "items": ["proof-1", "proof-2"]}
+```
+
+Without `items`, every item that passed as requested is published. QED then checks the
+repository at that commit once, for every item that names it: the commit must be on a branch or
+tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
+show, and each challenge file and the solution file must sit at its path with the same bytes (QED
+compares git blob ids it computes from the item's sealed inputs with those of the commit's trees).
+QED then publishes the item's own private verification: a public verification carries the same
+sealed attestation, and a log entry seals a publication record that binds the attestation's
+SHA-256 to the repository, the commit and each file's blob id (`GET /api/v1/verifications/{id}`
+shows it as `publication`). Nothing runs again. The theorem is listed under the repository's
+project, with the repository, commit, licence and notice on the page, and the reported
+contributors as reported credit. A reported GitHub login is claimed when its owner signs in to QED
+with GitHub. The client owns nothing it published. The attestation's subject still names the
+batch's source, `verification-requests`, and the item's private id.
+
+Each item of the batch status has `publication`: null until requested, then `state`, `reason`,
+`message`, `repository`, `commit`, `requested_at`, `licence`, `theorem` and `verification_id`.
+An item has one publication in progress or done at a time; one refused at a source may be
+published again from another. A source refused because GitHub did not show the repository or the
+commit (`repository_not_found`, `repository_moved`, `commit_not_found`,
+`commit_not_on_branch_or_tag`) is checked again when a client asks for it again.
+
+| `state` | Meaning |
+| --- | --- |
+| `checking_source` | QED has not compared the item with the repository yet |
+| `source_unavailable` | QED could not read the repository at that commit; publish again to retry |
+| `source_refused` | `reason` is `repository_not_found`, `repository_moved`, `commit_not_found`, `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`, `repository_too_large`, `file_missing`, `file_differs` or `inputs_differ`, and `message` says which file or why; publish it from another source, or, for the first four, publish it again to have QED check again |
+| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (ADR 0021). Once QED has replayed the library, submit the item again in a new batch and publish the new item |
+| `not_listable` | The item's pass lists nothing under the listing rules (`reason` is its status), its run reused a module another private run compiled (`private_module_reused`), or the source asked for its theorem to be withdrawn (`withdrawn`) |
+| `published` | QED lists the theorem at `theorem`; `verification_id` is the public verification |
+| `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
+| `withdrawing`, `withdrawn` | The source asked for a withdrawal |
+
+A withdrawal hides the theorem once every client that published the same files withdrew them.
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `bad_request` | The source or item list is malformed, or names a key the batch lacks |
+| `401` | `verification_authentication_required` | No current `qedv_` credential |
+| `404` | `not_found` | The batch is another client's |
+| `409` | `publication_not_eligible` | A named item did not finish, did not pass, passed with another polarity or is no pair; the message names it |
+| `409` | `publication_source_conflict` | An item was already requested from another repository or commit |
+| `409` | `publication_missing` | A withdrawal names an item that was never requested |
+
+```sh
+qed publish --batch <batch-id> --repository https://github.com/<owner>/<repo> --commit <sha> --json
+```
 
 Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
 items, an explicit environment ID and an input per item. A same-name pair checks exactly one

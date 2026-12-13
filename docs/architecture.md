@@ -67,8 +67,10 @@ image digests of every component.
 - `qed-worker`: the projects declared in `QED_PROJECTS`, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
   verification orchestration, re-verification sweeps (once per new environment unless its runs
   take a library as given, a daily sample,
-  and a retry of faulted runs every six hours and when a new worker or verifier starts). It parses what verification steps return and, in
-  production, holds no signing key.
+  and a retry of faulted runs every six hours and when a new worker or verifier starts), and
+  `publish` jobs that check a public repository at a commit for batch items and publish their
+  private verifications (ADR 0045).
+  It parses what verification steps return and, in production, holds no signing key.
 - `qed-signer` (`qed-worker sign`): signs the log head every hour and anchors it in Rekor. It is
   the only process with the key. It re-checks the chain and every head it anchors before it signs
   (ADR 0015).

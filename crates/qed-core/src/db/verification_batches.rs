@@ -20,6 +20,15 @@ pub enum Error {
     UnsupportedEnvironment,
     #[error("source repository is not supported")]
     UnsupportedRepository,
+    /// An item cannot be published: its key, then why.
+    #[error("item {0} cannot be published: it {1}")]
+    NotEligible(String, String),
+    /// An item was already requested for publication from another source.
+    #[error("item {0} was already requested for publication from {1}")]
+    SourceConflict(String, String),
+    /// An item has no publication to withdraw.
+    #[error("item {0} has not been requested for publication")]
+    NotPublished(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -48,7 +57,7 @@ struct Client {
     bytes_per_hour: i64,
 }
 
-fn token_hash(token: &str) -> Result<String, Error> {
+pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
         .strip_prefix("qedv_")
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -148,6 +157,9 @@ pub struct ItemStatus {
     pub requested_polarity: Option<String>,
     pub polarity: Option<String>,
     pub matches_requested_claim: Option<bool>,
+    /// Null until the item is requested for publication (ADR 0045).
+    #[sqlx(skip)]
+    pub publication: Option<super::batch_publications::Publication>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -158,7 +170,7 @@ pub struct BatchStatus {
 
 /// Serialize admission and operator changes per client across replicas without
 /// giving the website UPDATE privileges on client grants or credentials.
-async fn client_lock(
+pub(super) async fn client_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: Uuid,
 ) -> Result<(), Error> {
@@ -167,6 +179,30 @@ async fn client_lock(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// The client a current credential belongs to, with the client's lock taken in `tx`. The
+/// credential is checked again under the lock, as `submit` does, so a revocation is never missed.
+pub(super) async fn locked_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token: &str,
+) -> Result<Uuid, Error> {
+    const CURRENT: &str = "select t.owner_id from verification_client_tokens t join verification_clients c on c.owner_id=t.owner_id where t.token_sha256=$1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()";
+    let token_sha256 = token_hash(token)?;
+    let owner: Uuid = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    client_lock(tx, owner).await?;
+    let still: Option<Uuid> = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if still != Some(owner) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(owner)
 }
 
 pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
@@ -291,6 +327,11 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         .bind(id).bind(owner).fetch_all(pool).await?;
     if items.is_empty() {
         return Err(Error::Missing);
+    }
+    let mut items = items;
+    let mut shown = super::batch_publications::for_batch(pool, id).await?;
+    for item in &mut items {
+        item.publication = shown.remove(&item.key);
     }
     Ok(BatchStatus { id, items })
 }

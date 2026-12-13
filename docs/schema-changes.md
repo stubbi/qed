@@ -3,6 +3,44 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0416_batch_publications.sql (engine, 13 Dec 2026)
+
+Publication of verified batch items (ADR 0045). New tables, and one constraint of an existing
+table relaxed; no column or row is removed.
+
+- `publication_sources`: one check of a GitHub repository at a commit (`repository`, `repo_key`,
+  `commit`, unique by key and commit), its `state` (`queued`, `confirmed`, `refused`), `reason` and
+  `detail`, the licence QED recognised (`licence`, `licence_path`, `licence_blob`,
+  `licence_sha256`), the notice (`notice_path`, `notice_text`, `notice_blob`), the number of files,
+  the attempt under way (`check_id`; the reaper keeps `qed-run-<check_id>`), the one job that
+  checks it (`check_job`) and `checked_at`.
+- `publication_source_files`: the blob id of every `.lean` file of a confirmed check.
+- `publication_source_jobs`: the `publish` jobs of a source; the latest says whether its check
+  gave up.
+- `batch_publications`: a batch item requested for publication from a source, the worker's
+  `state` (`checking_source`, `source_refused`, `waiting`, `not_listable`, `published`), `reason`,
+  `detail`, the public candidate and, once `published`, the public verification. Keyed by item and
+  source; a unique index allows one publication per item that is not `source_refused`.
+- `publication_records` (evidence; the worker appends, nobody updates): a published item's public
+  verification, the private verification it carries, the source, and the `qed.publication/v1`
+  record its log entry seals with that record's SHA-256. A private verification is published once.
+- `verifications`: the unique constraint on `attestation_sha256` becomes a unique index on
+  `(attestation_sha256, visibility)`, so the public verification of a publication carries the
+  private one's attestation.
+- `reported_credits`: contributors a client reported for a published item's public candidate,
+  with the GitHub identity (`github:<login>`) where there is one, and the reporter.
+- `reported_identity_claims`: a reported GitHub identity claimed by the account that signed in
+  with that login, with GitHub's numeric ID.
+- `publication_withdrawals`: a source's request to withdraw an item, and when the worker applied it.
+- Writers: the site inserts into `publication_sources` (`repository`, `repo_key`, `commit`),
+  `publication_source_jobs`, `batch_publications` (no `candidate_id` or `verification_id`),
+  `publication_withdrawals` and `reported_identity_claims`, by column, and updates
+  `batch_publications.requested_at` when a client asks again for an item refused for what GitHub
+  showed; the worker writes the rest. New job kind `publish`; new candidate source `published-batches`.
+- API: `POST /api/v1/verification-batches/{id}/publish` and `/withdraw`; batch items have
+  `publication`; a theorem record has `reported_credit` and `published_from`; a verification has
+  `publication`; a log entry has `seals`.
+
 ## 0403_module_records.sql (engine, 7 Dec 2026)
 
 - New table `module_records` (`key`, `environment_id`, `environment_image`, `module`,

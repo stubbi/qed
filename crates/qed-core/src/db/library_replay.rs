@@ -296,8 +296,11 @@ pub async fn seal(
     .fetch_optional(&mut *tx)
     .await?;
     let first = inserted.is_some();
-    // When this call sealed the set, the publication of batch items (#266) adds here, in the same
-    // transaction: `batch_publications::requeue_waiting(&mut tx, &set.environment)`.
+    // Publications that wait for a replay of this environment's library are decided again, once,
+    // when its set is first sealed (ADR 0045, section 2).
+    if first {
+        super::batch_publications::requeue_waiting(&mut tx, &set.environment).await?;
+    }
     tx.commit().await?;
     Ok(Some(Sealed { set, first }))
 }

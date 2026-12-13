@@ -11,7 +11,9 @@ fn policy() -> ElasticClasses {
     .unwrap()
 }
 fn kinds() -> Vec<String> {
-    ["verify", "sweep", "ingest"].map(String::from).to_vec()
+    ["verify", "sweep", "ingest", "publish"]
+        .map(String::from)
+        .to_vec()
 }
 
 async fn add(pool: &PgPool, class: &str, kind: &str, priority: i32) -> Uuid {

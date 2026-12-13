@@ -8,12 +8,15 @@ pub mod blob;
 pub mod canonical;
 #[cfg(feature = "db")]
 pub mod db;
+pub mod git;
 pub mod library_replay;
+pub mod licence;
 pub mod listing;
 pub mod log;
 pub mod module;
 pub mod package;
 pub mod project;
+pub mod publication;
 pub mod rekor;
 pub mod run;
 pub mod shutdown;

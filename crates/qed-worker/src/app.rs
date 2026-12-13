@@ -187,6 +187,7 @@ async fn job_loop(
         "verify".to_string(),
         "ingest".to_string(),
         "sweep".to_string(),
+        "publish".to_string(),
     ];
     while slots > 0 && !*stop.borrow() {
         while let Some(result) = running.try_join_next() {
@@ -283,6 +284,7 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     let result = match job.kind.as_str() {
         "verify" => crate::verify::run(&app, &job).await,
         "sweep" => crate::sweep::run(&app, &job).await,
+        "publish" => crate::publish::run(&app, &job).await,
         other => Err(anyhow::anyhow!("unknown job kind {other}")),
     };
     if let Err(error) = result {
@@ -294,13 +296,20 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-/// The runs that are running, by id ([`qed_core::db::runs::RUNNING_SQL`]).
+/// The runs that are running, by id ([`qed_core::db::runs::RUNNING_SQL`]), and the publication
+/// source checks under way, whose work directories are named the same way.
 pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
-    Ok(sqlx::query_scalar(qed_core::db::runs::RUNNING_SQL)
+    let mut running: HashSet<String> = sqlx::query_scalar(qed_core::db::runs::RUNNING_SQL)
         .fetch_all(pool)
         .await?
         .into_iter()
-        .collect())
+        .collect();
+    running.extend(
+        sqlx::query_scalar::<_, String>(qed_core::db::batch_publications::CHECKS_UNDER_WAY_SQL)
+            .fetch_all(pool)
+            .await?,
+    );
+    Ok(running)
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run

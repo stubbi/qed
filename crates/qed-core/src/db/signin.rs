@@ -278,6 +278,18 @@ pub async fn link(
         .bind(login)
         .execute(&mut **tx)
         .await?;
+        let holds: bool = sqlx::query_scalar(
+            "select exists (select 1 from account_logins
+                            where provider = 'github' and subject = $1 and identity_id = $2)",
+        )
+        .bind(subject)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        // Credit reported for this login goes to the account that holds the GitHub account.
+        if holds {
+            super::batch_publications::claim_reported(&mut **tx, id, subject, login).await?;
+        }
     }
     if let Some(email) = &proof.email {
         sqlx::query("insert into account_emails (email, identity_id) values ($1, $2) on conflict do nothing")

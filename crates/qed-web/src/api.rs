@@ -895,6 +895,10 @@ pub async fn theorem_json(
         reused_from: reused_from_ref(st, m.attestation_sha256, m.verification),
     })
     .collect();
+    let (reported_credit, published_from) = match t.candidate_id {
+        Some(c) => published(st, c).await?,
+        None => (Vec::new(), None),
+    };
     let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
         let p = up.get(key).and_then(|p| p.as_str())?;
         Some(r::PairFile {
@@ -996,6 +1000,8 @@ pub async fn theorem_json(
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
         }),
+        reported_credit,
+        published_from,
         repository: r::Repository {
             name: t.project_name.clone(),
             url: t.repository(),
@@ -1108,6 +1114,12 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
+    let publication = qed_core::db::batch_publications::record_of(&st.db, v.id)
+        .await?
+        .map(|(record, record_sha256)| r::PublicationEvidence {
+            record,
+            record_sha256,
+        });
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
     let ks = if sealed {
         kernels::from_json(&v.kernels)
@@ -1169,6 +1181,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         declarations: v.declarations,
         attestation_sha256: v.attestation_sha256.clone(),
         attestation: v.attestation.clone(),
+        publication,
         log: r::LogPosition {
             seq: v.log_seq,
             entry_sha256: v.entry_sha256.clone(),
@@ -1212,6 +1225,46 @@ async fn verification_or_run(
         }
         other => other,
     }
+}
+
+/// The reported credit and the confirmed source of a published item's public candidate (ADR
+/// 0045); nothing for any other candidate.
+pub async fn published(
+    st: &AppState,
+    candidate: Uuid,
+) -> Result<(Vec<r::ReportedCredit>, Option<r::PublishedFrom>), sqlx::Error> {
+    use qed_core::db::batch_publications as p;
+    let credit = p::credits(&st.db, candidate)
+        .await?
+        .into_iter()
+        .map(|c| r::ReportedCredit {
+            url: (c.provider == "github" && qed_core::read::owners::valid_login(&c.handle))
+                .then(|| format!("https://github.com/{}", c.handle)),
+            claimed_by_url: c.claimed_by.as_ref().map(|h| st.cfg.url(&format!("/@{h}"))),
+            provider: c.provider,
+            handle: c.handle,
+            reported_by: c.reported_by,
+        })
+        .collect();
+    let from = p::confirmed_source(&st.db, candidate).await?.map(|s| {
+        let file = |path: &str| util::source_url(&s.repository, &s.commit, path, None);
+        r::PublishedFrom {
+            licence_url: s.licence_path.as_deref().and_then(file),
+            notice: match (&s.notice_path, &s.notice_text) {
+                (Some(path), Some(text)) => Some(r::RepositoryNotice {
+                    url: file(path),
+                    path: path.clone(),
+                    text: text.clone(),
+                }),
+                _ => None,
+            },
+            checked_at: s.checked_at.as_ref().map(util::rfc3339),
+            licence: s.licence.clone(),
+            repository: s.repository.clone(),
+            commit: s.commit.clone(),
+        }
+    });
+    Ok((credit, from))
 }
 
 /// A public, sealed verification by id, with errors for people and agents.
@@ -1274,13 +1327,39 @@ pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFi
     out
 }
 
-/// The spec a run checked, as the worker read it from the candidate.
+/// The spec a run checked: the candidate's, as the worker read it, with the source, external id
+/// and origin the run's attestation names. They differ for a published batch item, whose public
+/// verification carries the batch's run (ADR 0045); a witness that runs this spec then reproduces
+/// the attested subject.
 fn spec_of(v: &verifications::Verification) -> Option<Value> {
-    v.candidate_payload
+    let mut spec = v
+        .candidate_payload
         .as_ref()
         .and_then(|p| p.get("spec"))
         .filter(|s| s.is_object())
-        .cloned()
+        .cloned()?;
+    let subject = v
+        .attestation
+        .get("subject")
+        .filter(|s| s.get("kind").and_then(Value::as_str) == Some("pair"));
+    if let (Some(subject), Some(map)) = (subject, spec.as_object_mut())
+        && map.get("kind").and_then(Value::as_str) == Some("pair")
+    {
+        for key in ["source", "external_id"] {
+            if let Some(value) = subject.get(key) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+        match subject.get("origin").filter(|o| !o.is_null()) {
+            Some(origin) => {
+                map.insert("origin".into(), origin.clone());
+            }
+            None => {
+                map.remove("origin");
+            }
+        }
+    }
+    Some(spec)
 }
 
 /// The environment a run used, as its attestation records it: the environment record, and each
@@ -1507,7 +1586,7 @@ pub async fn entries_json(
     Ok(r::LogEntryPage {
         entries: es.iter().map(entry_json).collect(),
         next_after: next,
-        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it.",
+        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it. An entry that seals a publication holds the SHA-256 of the publication record its verification shows, and that record names the attestation.",
     })
 }
 
@@ -1516,6 +1595,11 @@ pub fn entry_json(e: &qlog::Entry) -> r::LogEntry {
         seq: e.seq,
         prev: e.prev.clone(),
         attestation_sha256: e.attestation_sha256.clone(),
+        seals: if e.publication {
+            "publication"
+        } else {
+            "attestation"
+        },
         entry_sha256: e.entry_sha256.clone(),
         verification_id: e.verification_id,
         result: e.result.clone(),

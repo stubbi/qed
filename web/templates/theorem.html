@@ -153,8 +153,10 @@
         {%- for r in reused %}
         <dt>Reused</dt><dd><code>{{ r.0 }}</code>, compiled in an earlier run: {% if let Some(h) = r.2 %}<a href="{{ h }}">attestation <code>{{ r.1 }}</code></a>{% else %}attestation <code>{{ r.1 }}</code>{% endif %}. Later checks use the reused module if they run. The latest run shows their results.</dd>
         {%- endfor %}
-        <dt>Licence</dt><dd>{{ licence }}</dd>
+        <dt>Licence</dt><dd>{% if let Some(h) = licence_href %}<a href="{{ h }}">{{ licence }}</a>{% else %}{{ licence }}{% endif %}</dd>
         {%- if let Some(c) = credit %}<dt>Credit</dt><dd>{{ c }} <span class="rc-muted">(the repository's record)</span></dd>{% endif %}
+        {%- if !reported_credit.is_empty() %}<dt>Reported credit</dt><dd>{% for c in reported_credit %}{% if let Some(h) = c.1 %}<a href="{{ h }}">{{ c.0 }}</a>{% else %}{{ c.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %} <span class="rc-muted">(reported by {{ reported_by }}, not checked by QED)</span></dd>{% endif %}
+        {%- if let Some(n) = notice %}<dt>Notice</dt><dd><details class="rc-more"><summary>{{ n.0 }}</summary><pre class="rc-code rc-wrap" tabindex="0">{{ n.1 }}</pre></details></dd>{% endif %}
         <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
         {%- for p in packages %}
         <dt>{{ p.name }}</dt><dd>{% if let Some(h) = p.href %}<a href="{{ h }}" title="{{ p.rev }}"><code>{{ p.short }}</code></a>{% else %}<code title="{{ p.rev }}">{{ p.short }}</code>{% endif %}</dd>

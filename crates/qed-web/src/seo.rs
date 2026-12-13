@@ -481,7 +481,14 @@ pub async fn export_log(State(st): State<Shared>) -> Response {
             break;
         }
         for e in &es {
-            out.push_str(&json!({"seq": e.seq, "prev": e.prev, "attestation_sha256": e.attestation_sha256, "entry_sha256": e.entry_sha256, "verification_id": e.verification_id, "logged_at": util::rfc3339(&e.created_at)}).to_string());
+            // `seals` says whether `attestation_sha256` is an attestation's digest or a publication
+            // record's, which the verification's JSON shows (ADR 0045).
+            let seals = if e.publication {
+                "publication"
+            } else {
+                "attestation"
+            };
+            out.push_str(&json!({"seq": e.seq, "prev": e.prev, "attestation_sha256": e.attestation_sha256, "seals": seals, "entry_sha256": e.entry_sha256, "verification_id": e.verification_id, "logged_at": util::rfc3339(&e.created_at)}).to_string());
             out.push('\n');
         }
         after = es.last().map(|e| e.seq).unwrap_or(after);

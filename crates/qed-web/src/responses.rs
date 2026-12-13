@@ -236,6 +236,43 @@ pub struct Credit {
     pub note: &'static str,
 }
 
+/// A contributor a verification client reported for a published item.
+#[derive(Serialize, JsonSchema)]
+pub struct ReportedCredit {
+    /// `github`, or the provider the client named.
+    pub provider: String,
+    /// As reported; a GitHub login in lower case.
+    pub handle: String,
+    /// The GitHub account, for a GitHub login.
+    pub url: Option<String>,
+    /// The QED account that claimed the login by signing in with it on GitHub.
+    pub claimed_by_url: Option<String>,
+    /// Who reported it: each verification client's name, once.
+    pub reported_by: Vec<String>,
+}
+
+/// The repository and commit at which QED found a published item's files.
+#[derive(Serialize, JsonSchema)]
+pub struct PublishedFrom {
+    pub repository: String,
+    pub commit: String,
+    /// The SPDX identifier of the licence QED recognised at the repository's root.
+    pub licence: Option<String>,
+    pub licence_url: Option<String>,
+    /// The repository's notice file at that commit, as it reads.
+    pub notice: Option<RepositoryNotice>,
+    /// When QED read the repository at that commit.
+    pub checked_at: Option<String>,
+}
+
+/// A repository's notice file.
+#[derive(Serialize, JsonSchema)]
+pub struct RepositoryNotice {
+    pub path: String,
+    pub text: String,
+    pub url: Option<String>,
+}
+
 /// The repository QED built the theorem from: provenance, the same for every entry.
 #[derive(Serialize, JsonSchema)]
 pub struct Repository {
@@ -355,6 +392,13 @@ pub struct TheoremRecord {
     pub commit: Option<String>,
     pub pair_files: Option<PairFiles>,
     pub credit: Option<Credit>,
+    /// Contributors a verification client reported when it published the item, with who reported
+    /// them. QED did not check them, and they decide nothing about the verdict (ADR 0045).
+    pub reported_credit: Vec<ReportedCredit>,
+    /// Where QED confirmed a published item's files, byte for byte, before it published the
+    /// item's verification (ADR 0045). Null for a theorem that was not published from a
+    /// verification batch.
+    pub published_from: Option<PublishedFrom>,
     pub repository: Repository,
     /// Every constant the statement and proof use.
     pub uses: Vec<String>,
@@ -454,6 +498,10 @@ pub struct VerificationRecord {
     pub declarations: i64,
     pub attestation_sha256: String,
     pub attestation: Value,
+    /// For a published batch item's public verification (ADR 0045): the record its log entry
+    /// seals, which names this attestation by its SHA-256 and binds it to the repository and
+    /// commit where QED found the same files. Null for any other verification.
+    pub publication: Option<PublicationEvidence>,
     pub log: LogPosition,
     pub head: Option<LogHead>,
     pub witnesses: Vec<WitnessSummary>,
@@ -508,7 +556,11 @@ pub struct LogHead {
 pub struct LogEntry {
     pub seq: i64,
     pub prev: String,
+    /// The digest the entry seals: an attestation's SHA-256, or, where `seals` is `publication`,
+    /// the SHA-256 of a publication record that names the attestation.
     pub attestation_sha256: String,
+    #[schemars(extend("enum" = ["attestation", "publication"]))]
+    pub seals: &'static str,
     pub entry_sha256: String,
     /// Null for a private run: the log holds its hashes only.
     #[schemars(with = "Option<String>", extend("format" = "uuid"))]
@@ -516,6 +568,17 @@ pub struct LogEntry {
     pub result: String,
     pub logged_at: String,
     pub fixture: bool,
+}
+
+/// What the log entry of a published item's public verification seals.
+#[derive(Serialize, JsonSchema)]
+pub struct PublicationEvidence {
+    /// The `qed.publication/v1` record: the attestation's SHA-256, the repository and commit,
+    /// each file's path, role, git blob id and SHA-256, the licence and notice blob ids, and when
+    /// QED read the repository.
+    pub record: Value,
+    /// The SHA-256 of the record's canonical JSON (RFC 8785): the entry's `attestation_sha256`.
+    pub record_sha256: String,
 }
 
 /// Entries of the log, oldest first.
