@@ -248,7 +248,7 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     let expire = "update library_replays set lease_expires_at = now() - interval '1 second'
                   where state = 'running'";
     sqlx::query(expire).execute(&pool).await.unwrap();
-    let running: Vec<String> = sqlx::query_scalar(RUNNING_RUNS_SQL)
+    let running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -290,7 +290,7 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
     assert_eq!(rows[0].outcome.state, "fault");
     assert!(
-        sqlx::query_scalar::<_, String>(RUNNING_RUNS_SQL)
+        sqlx::query_scalar::<_, String>(crate::db::runs::RUNNING_SQL)
             .fetch_all(&pool)
             .await
             .unwrap()

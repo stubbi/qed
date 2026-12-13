@@ -285,14 +285,9 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-/// Running verification runs, and running roots of a library replay, whose Jobs and volumes are
-/// labelled with their run id too.
-const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'
-     union all select run_id::text from library_replays where state = 'running'";
-
-/// The runs that are running, by id.
+/// The runs that are running, by id ([`qed_core::db::runs::RUNNING_SQL`]).
 pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
-    Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
+    Ok(sqlx::query_scalar(qed_core::db::runs::RUNNING_SQL)
         .fetch_all(pool)
         .await?
         .into_iter()
@@ -616,7 +611,8 @@ mod tests {
         .await?;
         sqlx::query("analyze runs").execute(&pool).await?;
         let plan: serde_json::Value = sqlx::query_scalar(&format!(
-            "explain (analyze, buffers, format json) {RUNNING_RUNS_SQL}"
+            "explain (analyze, buffers, format json) {}",
+            qed_core::db::runs::RUNNING_SQL
         ))
         .fetch_one(&pool)
         .await?;

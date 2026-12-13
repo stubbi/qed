@@ -344,9 +344,5 @@ pub async fn set_holds<'e, E: sqlx::PgExecutor<'e>>(
     Ok(set.reference()? == *r)
 }
 
-/// The executor runs of roots that are running, which the reaper keeps (`SQL`, as text ids).
-pub const RUNNING_RUNS_SQL: &str =
-    "select run_id::text from library_replays where state = 'running'";
-
 #[cfg(test)]
 pub(crate) mod tests;
