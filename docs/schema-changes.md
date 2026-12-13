@@ -3,7 +3,7 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
-## 0415_batch_publications.sql (engine, 13 Dec 2026)
+## 0416_batch_publications.sql (engine, 13 Dec 2026)
 
 Publication of verified batch items (ADR 0045). New tables only.
 
