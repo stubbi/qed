@@ -1,0 +1,336 @@
+# 0046: Verify compatible pairs in groups
+
+Status: proposed, 13 Dec 2026. Builds on ADR 0017 ("group work by compatible qualified
+environment behind the queue"), ADR 0018 (changes behind the executor port), ADR 0023, ADR 0024,
+ADR 0026 and ADR 0029. Amends ADR 0006 and ADR 0024 ("every step keeps a pod of its own") for the
+members of a pair group, and ADR 0018, decision 2, for the batch pod below. A change to the trust
+boundary: two reviewers per round.
+
+## Context
+
+An observer is sending 66,260 statement pairs in environment `v4.33.1-fc-9097e2f9` through the
+private verification-batch API (ADR 0017). Each pair has 1 to 16 small challenge modules and one
+solution file that declares `OMA.solution` (or `OMA.disproof`). Every solution declares the same
+name, so two solutions cannot share one Lean environment. The owner's goal is the whole cohort
+within about 10 days and EUR 500 of compute beyond today's, with every kernel of the profile
+(counted-kernels-only is not approved).
+
+The production pilot of 13 Dec 2026, three runs at a time, gave per step the container's own wall
+time and the step's elapsed time (scheduling, container start, collector Jobs and copies included).
+Pair A, two challenge modules:
+
+| Step | Container | Step elapsed |
+| --- | --- | --- |
+| `build:challenge`, two modules | 56 s, 22 s | 134.4 s, 49.3 s |
+| `export:challenge` | 23 s | 49.7 s |
+| `build:solution` | 21 s | 46.3 s |
+| `check:modules` | 0 s | 14.3 s |
+| `export:solution` | 32 s | 65.3 s |
+| `kernel:lean-4.33.1`, `kernel:lean4lean-4.33.1` | 52 s, 50 s | 63.5 s, 105.5 s |
+| five advisory v4.36 export kernels | 59 s | 132.4 s |
+| **13 steps** | **315 s** | **660.9 s** |
+
+Pair B (three challenge modules) had one container that waited 226 s to start and a build that
+waited 31 s to be scheduled. Both pairs together: 868 s of container time, 1,921 s of step
+elapsed time. About half of every pair is waiting for a pod. The comparator's step is not in the
+list; this record takes it as 40 s of work (ADR 0024 estimated 54 s, #190 measured 10.5 s on a
+small pair).
+
+Inside the containers most of the time is the import. Under runsc one `import Mathlib` makes about
+364,000 system calls and takes 18.4 s of CPU against 0.6 s natively (#173). On #190's hosted
+runsc runs, a solution build took 6.34 s against 6.16 s for importing alone, and the export and
+both counted replays were within 0.3 s of their import-only controls. The mapped `.olean` pages
+come from the node's page cache; the sandbox's own memory file peaked at 77 MiB (#173).
+
+Production nodes (`cpx52`, EUR 0.161 an hour) have 12 vCPU and 22.3 GiB a pod can request
+(ADR 0024). A step that imports the library requests `QED_STEP_MEMORY`, 10 GiB, and one CPU, so
+two of them fill a node's memory while ten of its CPUs stay idle.
+
+## Decision
+
+### 1. A group is formed behind the queue
+
+The worker groups queued verify jobs; the API and the client do not change. Jobs may share a
+group when all of these hold:
+
+- each is a pair (`Spec::Pair`, style `statement`) and the first attempt of its job;
+- all run in the same environment (its id fixes the toolchain, the libraries, the kernel profile
+  and the verifier and library image digests the worker records);
+- all candidates are private and belong to one account (ADR 0013's owner). Public candidates and
+  the items of different accounts never share a group, so nothing one client sent is ever on a
+  volume or in a pod with another client's inputs;
+- none re-checks a verdict (ADR 0023: such runs build every module), and none is selected for a
+  canary, a dependency capture or a dependency trial.
+
+A group has at most `QED_PAIR_GROUP_SIZE` members (default 1: no groups). The worker never waits
+for more items: it groups what is ready when it claims. Each member keeps its own job, lease,
+heartbeat, run row, observer, attestation and log entry, recorded in its own transaction as
+today. A member whose lease is lost records nothing; the others go on.
+
+### 2. Each member runs the pair pipeline unchanged
+
+`qed_verify::group::run_pair_group` runs `run_pair` for every member at once, each with its own
+`Context`: its own work directory, run id, observer and module registry. The only thing members
+share is the executor. Each member's executor is a handle of one `PairGroup`, which collects the
+commands members send and passes them to the real executor in batches
+(`Executor::run_batch`). Every check, every step, every command line and every verdict rule is
+the one a pair alone gets, because it is the same code.
+
+A batch holds at most one command of each member, and only commands with the same `Stage` (the
+pod's network and admission class) and the same memory class (the full step limit, or a measured
+request). So a member's two counted kernels never share a batch, and ADR 0024's rule that no two
+kernels of one run share a pod still holds. A batch starts when:
+
+1. every member still running has a command waiting for it; or
+2. every member still running has a command waiting for some batch, so no member can add one; or
+3. `QED_PAIR_GROUP_WINDOW` (30 s by default) has passed since its first command.
+
+The third rule bounds every wait, so a member that takes another branch of the step graph only
+makes batches smaller. Members move through the graph in step with each other because each batch
+ends for all its members at once.
+
+### 3. A batch pod runs its members one after another, each in a sandbox of its own
+
+In Kubernetes a batch is one Job, made like a step's Job today (RuntimeClass `gvisor-qed`, no
+service account token, no Secret, read-only root, uid 65534, the step's network policy), whose
+container runs the trusted supervisor `qed-verify batch`. The pod mounts every member's paths for
+the batch and a report directory. The supervisor:
+
+1. reads the plan, a versioned JSON file (`qed.batch-plan/v1`) the worker wrote and staged;
+2. for each member in turn, checks that the volume has the free space the plan reserves for the
+   member (its largest output) and that the pod has the member's time limit left; otherwise it
+   does not start the member and says why, which is a fault of that member;
+3. runs the member's command in a sandbox of its own (`Sandbox::Nested`: bubblewrap with new
+   user, pid, ipc, uts, network and cgroup namespaces, user and group 65534 inside, no further
+   user namespaces, the root read-only, empty tmpfs over `/tmp` and the home directories, and
+   only that member's own read-only, writable and scratch paths bound, at the paths a step pod
+   of its own mounts);
+4. waits for it within its time limit. When the member's first process ends, or the limit
+   passes, every process of the member's pid namespace ends with it before the next member
+   starts;
+5. writes one entry per member to `qed.batch-report/v1` in the report directory, which no
+   member's sandbox binds: exit code or signal, whether the limit passed, wall time, why it did
+   not start, and the size and SHA-256 of the member's log, which it writes beside the report.
+
+Only one member runs at a time, so a member has the pod's whole memory and CPU, as a step pod of
+its own has. Memory does not grow with the group's size. This amends ADR 0018, decision 2: the
+batch pod's gVisor sandbox serves several commands, all of one account, and each command still gets
+a fresh sandbox of its own inside it, which ends with the command.
+
+**What the trusted side reads.** The batch pod's own exit code comes from the API server, as for
+every step. When it is not 0, or the report is missing, larger than 1 MiB, does not echo the
+plan's SHA-256 or does not name every member of the plan exactly once, every member of the batch
+faults. Otherwise each member's outcome is its entry in the report, and its log is its log file,
+stored and shown as today (untrusted, as every log is). The worker then copies each member's
+outputs back and hashes them itself, as for a step of its own.
+
+### 4. Records
+
+Each member's attestation has the existing format and schema. Each step a batch ran records
+`outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, and the step's
+`sandbox` names the batch sandbox. The id lets an auditor see which steps shared a pod. Nothing in
+a member's record names another member's inputs, candidate or account.
+
+### 5. Faults, limits and retries
+
+- A fault of a member (its own, or every member's because the batch pod failed) ends its run as a
+  fault and queues its job again, as today. The next attempt is not the first, so it runs alone,
+  with the full limits. A member can therefore make the other members of its batch fault (by
+  crashing the sandbox, filling the pod's deadline or the volume), never change their verdicts,
+  and the faulted members get a run of their own.
+- In a group, a member's command has `QED_PAIR_GROUP_STEP_SECS` (default 600 s, below the step's
+  1,800 s). Reaching it is a fault, which is no verdict; the member's retry runs alone with the
+  full 1,800 s. The batch pod's deadline is the sum of its members' limits plus the startup
+  margin.
+- A crashed compiler is a fault. `build:solution` ending with a signal, or with an exit code of
+  128 or more and no compiler error in its log (Kubernetes reports a `SIGSEGV` as 139), is a
+  fault in every run. The pilot recorded two such crashes as failed proofs; this record fixes
+  that for single runs too.
+
+### 6. Group size
+
+Memory does not depend on N (one member at a time). N is bounded by:
+
+- time: a batch takes about N times one member's command, so `N × QED_PAIR_GROUP_STEP_SECS` plus
+  the margin must fit a Job's deadline the worker accepts, and the group's latency grows with N.
+  The first qualification uses N = 10; N = 50 after the measurements below;
+- the run's volume: each member keeps two exports (70 to 83 MB each) and its compiled modules, so
+  `QED_VERIFY_VOLUME_SIZE` needs about 200 MB per member: 10 GiB for N = 50;
+- staging: a batch's input and output archives grow with N; each member still moves its own
+  exports, about 5 s each (ADR 0024).
+
+Small groups cost nothing in correctness. A lone ready item runs as a group of one, which is a
+run of its own.
+
+### 7. Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `QED_PAIR_GROUP_SIZE` | 1 | Members of a group; 1 is off |
+| `QED_PAIR_GROUP_ENVIRONMENTS` | empty | Environments whose pairs may be grouped |
+| `QED_PAIR_GROUP_WINDOW` | 30 s | Longest wait of a batch for more members |
+| `QED_PAIR_GROUP_STEP_SECS` | 600 | A member command's limit in a group |
+
+stubbi/cloud turns groups on for `v4.33.1-fc-9097e2f9` after the qualification below. Turning
+them off is setting the size back to 1; runs in flight finish as they started.
+
+## Solutions with the same names
+
+Each member has a work directory of its own inside the group's volume, with the paths a pair alone
+has: `in/solution/QedSubmission.lean`, `build/solution/out.olean`,
+`sealed/solution/QedSubmission.olean`, `exports/solution.ndjson`. Each member's solution is built,
+sealed and exported as the module `QedSubmission` in its own tree, against its own sealed
+challenge modules, with a `LEAN_PATH` that names only that tree. No process sees two members'
+trees, so two `OMA.solution` declarations never meet in one environment. Challenge modules are
+built per member as today; a module that an earlier run recorded is reused through ADR 0023, so
+pairs that share statements build them once across the cohort.
+
+## What one pod shared by N members changes in the threat model
+
+Today every command is the only workload of its pod's gVisor sandbox. In a batch pod:
+
+1. **Isolation between members rests on gVisor's namespaces as well as on gVisor.** A member's
+   code (its macros and `initialize` blocks, which run while Lean elaborates it) runs in a user, pid, mount, ipc and
+   network namespace that gVisor implements inside the pod. It sees only its own paths, cannot see
+   or signal the supervisor or another member, and has ended, with every process it started,
+   before the next member starts. ADR 0006 measured that bubblewrap's user, pid, ipc, uts, cgroup
+   and mount namespaces work under runsc and that `--unshare-net` failed there; qualification
+   must show the network namespace works with the pinned runsc, or this record needs an amendment
+   before production.
+2. **A member's exit code comes from QED's supervisor, inside the pod.** The supervisor runs no
+   submitted code and holds no credential. A member cannot write the report (no member binds its
+   directory) or reach the supervisor's memory (another pid and user namespace). The API server
+   still reports the pod's exit code, and a pod that did not end cleanly faults every member.
+3. **The blast radius of a sandbox compromise grows from one command to one batch.** Code that
+   takes over the Sentry of a batch pod can change every member's files and report in that pod.
+   Today the same compromise reaches one step of one pair. A host escape already reached every pod
+   on its node. Groups hold one account's items, so a compromise reaches only inputs that account
+   sent.
+4. **Members share the pod's resources over time.** One member at a time removes contention: the
+   next starts after the last process of the one before has ended. A member can leave files only
+   in its own writable paths, and the supervisor checks the volume's free space before each member.
+   Anything a member does to the pod as a whole (a crash of the sandbox, its deadline) is a fault
+   of every member, retried alone.
+5. **Nothing a member writes is read as a verdict.** The trusted side reads, per member, the same
+   three things as today: its exports, its exit code (now from the report) and the hashes it
+   computes over files it copied back itself.
+
+Cross-member attacks the corpus adds (`crates/qed-verify/tests/batch.rs`, run in real
+sandboxes): a member that reads another member's source; overwrites another's compiled module or
+export; writes the report; leaves a process behind to change a later member's output; signals
+the supervisor; fills `/tmp`; and makes a later member fail. Each must fail to reach the other
+member, and the other member's outcome must equal its outcome alone.
+
+## Where the time goes
+
+A model from pair A, per pair, in node-seconds reserved: a pod's share of a node is the larger of
+its memory request over 22.3 GiB and its CPU request over 12, times its duration. The 8 steps that
+import the library (two challenge builds, both exports, the module check, both counted kernels)
+request 10 GiB, a share of 0.448; their container time is 256 s and their overhead 272 s
+(34 s a step, of which about 10 s per pair is the two exports' copies, which grow with N). The 5
+advisory readers and the comparator request about 1.3 GiB and one CPU, a share of 0.083; their
+container time is 99 s (59 s plus 40 s) and their overhead 88 s.
+
+With N members per batch, one at a time (P = 1):
+
+    node-s per pair = h × (262/N + 10 + 256) + 0.083 × (88/N + 99)
+
+| Case | N = 1 | N = 10 | N = 50 |
+| --- | --- | --- | --- |
+| A. Batches, steps request 10 GiB (h = 0.448) | 252 | 140 | 130 |
+| B. Batches, a batch pod requests 6 GiB (h = 0.269) | 158 | 88 | 81 |
+| C. B, and 8 members at once in a 10 GiB, 8 CPU pod | 158 | 54 | 35 |
+| C, with challenge reuse and one import per batch pod | | | 20 |
+
+Case A, N = 1 is today: 252 node-s reserved against the brief's 600 node-s a pair observed, so
+about 42% of node time is reserved by a pod; the rest is nodes waiting for pods. The table assumes
+that share stays. Case C at N = 10: 17.5 + 22.2 + 5.9 + 8.3. Its last row takes away the two
+challenge builds' 78 s (ADR 0023 reuse across a cohort with shared statements) and about 20 s of
+import from each of the five remaining import-bearing processes.
+
+What follows from it:
+
+- Batches alone (case A) cut the cost by 1.8 to 1.9 times: the pod overhead goes, the work stays,
+  and the 10 GiB request per step keeps ten of a node's twelve CPUs idle.
+- A batch pod's memory can be sized for one member (case B, 2.9 to 3.1 times) because one member
+  runs at a time. 6 GiB holds the closure an import maps (#173: a limit below what an import reads
+  makes it read again); #195 measures 5, 8 and 10 GiB for the counted kernels. Until it reports,
+  the batch pod keeps 10 GiB.
+- The owner's 7 to 10 times needs several members at once in a pod (case C, 4.7 to 7.2 times),
+  sharing the library's page cache and the node's CPUs, and then reuse and one import per pod.
+
+At EUR 0.161 an hour and the same 42% reserved share, the cohort costs about EUR 250 in case C
+with N = 50 (84 node-s a pair) and about EUR 570 in case B with N = 50 (193 node-s). Ten days for
+66,260 pairs is 276 pairs an hour: about 6.4 nodes at 84 node-s a pair, or 16 days on 4 nodes.
+
+## Order of work
+
+1. **This change, the verifier side.** `PairGroup`, `run_pair_group`, `Executor::run_batch`,
+   `outputs.batch`, the supervisor `qed-verify batch` with `Sandbox::Nested`, the crash fault,
+   and the tests below. Nothing in the worker calls it yet, so production does not change.
+2. **The worker.** Claiming a group (one room of ADR 0029 per group run, which counts as one run),
+   the group's volume, the four settings, recording each member in its own transaction, retrying
+   a faulted member alone. Saves nothing until step 3.
+3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
+   for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Qualify under
+   the pinned runsc: the namespaces, `--unshare-net`, the attack tests, then the same 100 pairs
+   alone and in groups of 10 in production. Saves case A, then case B once #195 reports.
+4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
+   whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
+   memory and the volume, so only a pass from such a batch is recorded; any other result is checked
+   again in a batch with P = 1, and a fault there runs alone. Needs its own amendment. Saves case C.
+5. **One import per batch pod**, if the measurements still show import time dominating: a trusted
+   process that imports the library modules and forks a fresh process per member before any
+   member file is read (ADR 0018's trusted import snapshot). Needs Lean-side changes to the build,
+   the exporter and both counted kernels, and its own record. ADR 0026 does not apply across
+   members: a process that read one member's unvalidated compiled module must never check
+   another's.
+
+## What will be measured
+
+On the same pinned inputs, alone and in groups of 10 and 50: per batch, the Job's scheduling,
+container start and collector intervals; per member, its command's wall time from the report, the
+nested sandbox's start, and staged bytes; the batch pod's peak cgroup memory; node-seconds per pair
+from requests and durations; and the verdict, statement hash, axioms and every kernel's verdict of
+each pair alone and in a group, which must be equal. A fault rate in groups above the rate alone,
+or one differing verdict, stops the rollout.
+
+## Tests
+
+- `group_tests.rs` (pipeline): members with different outcomes (pass, a rejected proof, a
+  rejected module check, a faulted export, a kernel out of memory) run in one group; each
+  member's attestation equals its attestation alone, apart from times, logs and `outputs.batch`.
+  The same holds with one place and with eight, and in a group of one.
+- `group.rs`: the batch rules (one command per member, a batch per stage and memory class, the
+  three starting rules, a member that leaves), and that no batch waits forever.
+- `batch.rs` and `tests/batch.rs`: the plan and report formats and their bounds, the report read
+  back against its plan, and the cross-member attacks above in real bubblewrap sandboxes.
+- `pipeline.rs`: a crashed solution build is a fault.
+
+## Related work
+
+- Depends on ADR 0023 (merged) for challenge reuse across groups, and on #195 and #190 for the
+  batch pod's memory and the import measurements of step 5.
+- ADR 0025 (#171): groups keep its decision 4 for each member command (a sandbox per command, the
+  same network and admission rules, files moved under gVisor). Its pair p50 under 120 s is a
+  latency budget for one pair; groups trade a pair's latency for cost and form only from a queue
+  with a backlog.
+- ADR 0040 (#203, #209, #216, #219): a group run reserves placement as one run; fewer, longer runs
+  need fewer reservations. Groups do not depend on it.
+- #222 (pod-free tiny steps), #212 (pod watch wake), #198 (gzip collectors), #244 (export input
+  prestage), #173 (exclusive file access): each saves time per Job. Groups pay a Job once per
+  batch, so these matter N times less for grouped pairs and as much as before for pairs alone.
+- ADR 0028, 0030, 0031 (#172, #179, #180) and #205, #210: independent. Runs with a dependency
+  capture or trial are never grouped.
+- #150 (non-retryable input-policy faults): a member that faults on its input in a group is
+  retried alone only when its fault is retryable.
+
+## Consequences
+
+- A grouped pair waits for its group: its latency grows with N. Single submissions without a
+  backlog run as today.
+- The supervisor and the nested sandbox become part of the trust boundary and of
+  `docs/verification.md`; the verifier image gains bubblewrap in step 3.
+- A member can cost the other members of its batch a run of their own. It cannot change their
+  verdicts, and it only shares batches with its own account's items.
+- The step records of grouped runs carry `outputs.batch`; their `sandbox` names the batch sandbox.
