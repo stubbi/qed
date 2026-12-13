@@ -933,7 +933,9 @@ async fn a_link_or_a_fifo_in_place_of_the_module_is_still_a_rejection() {
         let build = r.step("build:solution");
         assert_eq!(build.verdict, StepVerdict::Rejected, "{}", build.reason);
         assert!(
-            build.reason.starts_with("the compiled module cannot be used: ")
+            build
+                .reason
+                .starts_with("the compiled module cannot be used: ")
                 && build.reason.contains(word),
             "{}",
             build.reason

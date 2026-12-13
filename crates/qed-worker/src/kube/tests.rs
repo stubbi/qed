@@ -378,7 +378,11 @@ fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
     for sub in ["in", "out"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    std::fs::write(dir.join("in/QedSubmission.lean"), b"theorem x : True := trivial\n").unwrap();
+    std::fs::write(
+        dir.join("in/QedSubmission.lean"),
+        b"theorem x : True := trivial\n",
+    )
+    .unwrap();
     let staging = Arc::new(MemoryStaging::default());
     let cluster = Arc::new(FakeCluster {
         volumes: root.path().join("volumes"),

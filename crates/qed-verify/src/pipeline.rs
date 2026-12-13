@@ -4514,11 +4514,7 @@ fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
 /// does a file that ends its own compiler early with exit 0 (`#eval IO.Process.exit 0`,
 /// `n21_exits_0_early`). Neither is a verdict on the proof, and a fault is retried and never becomes
 /// a pass, so the file gains nothing from it. A copy QED itself cannot make is a fault too.
-fn seal_module(
-    outcome: &Outcome,
-    src: &Path,
-    dst: &Path,
-) -> Result<String, (StepVerdict, String)> {
+fn seal_module(outcome: &Outcome, src: &Path, dst: &Path) -> Result<String, (StepVerdict, String)> {
     let unusable = |why: String| {
         (
             StepVerdict::Rejected,
