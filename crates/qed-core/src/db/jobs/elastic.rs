@@ -52,7 +52,8 @@ impl ElasticClasses {
             return Ok(0);
         };
         let active: i64 = sqlx::query_scalar(
-            "select count(*) from jobs where state = 'running' and cost_class = 'S'",
+            "select count(distinct coalesce(run_group, id)) from jobs
+             where state = 'running' and cost_class = 'S'",
         )
         .fetch_one(pool)
         .await?;
@@ -79,7 +80,8 @@ pub struct ElasticClaim {
 const ELASTIC_CLAIM: &str = "
     update jobs set state = 'running', locked_by = $1, locked_at = statement_timestamp(),
                     lease_expires_at = statement_timestamp() + make_interval(secs => $3),
-                    attempts = attempts + 1, waiting_since = null, updated_at = statement_timestamp()
+                    attempts = attempts + 1, waiting_since = null, run_group = null,
+                    updated_at = statement_timestamp()
     where id = (
         select reserved.id
         from unnest($4::text[]) as classes(cost_class)
@@ -103,7 +105,9 @@ const ELASTIC_CLAIM: &str = "
     )
     returning id, kind, payload, attempts, max_attempts";
 
-const RUNNING_COUNTS: &str = "select cost_class, count(*), count(*) filter (where kind = 'verify')
+/// Running runs per class: the members of a pair group are one run.
+const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
+        count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
      from jobs where state = 'running' group by cost_class";
 
 async fn take(

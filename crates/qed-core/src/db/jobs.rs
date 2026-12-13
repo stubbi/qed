@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 mod elastic;
 pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
+mod group;
+pub use group::{GroupKey, RUNNING_RUNS, claim_group, group_key};
 
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
@@ -153,7 +155,7 @@ macro_rules! claim_sql {
         concat!(
             "update jobs set state = 'running', locked_by = $1, locked_at = statement_timestamp(),
                     lease_expires_at = statement_timestamp() + make_interval(secs => $3), attempts = attempts + 1,
-                    waiting_since = null, updated_at = statement_timestamp()
+                    waiting_since = null, run_group = null, updated_at = statement_timestamp()
              where id = (
                  select id from jobs
                  where state = 'queued' and run_after <= statement_timestamp()
@@ -170,9 +172,9 @@ macro_rules! claim_sql {
 const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
 
-/// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify jobs run, across
-/// all workers: the room the cluster's quotas leave for runs. `None` sets no budget. Other kinds
-/// are claimed either way.
+/// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
+/// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
+/// run ([`claim_group`]). `None` sets no budget. Other kinds are claimed either way.
 pub async fn claim_within(
     pool: &PgPool,
     worker: &str,
@@ -187,7 +189,8 @@ pub async fn claim_within(
     let statement = if let Some(budget) = verify_budget {
         // Read the count after the lock, so it sees every claim committed under it.
         let within: bool = sqlx::query_scalar(
-            "select count(*) < $1 from jobs where state = 'running' and kind = 'verify'",
+            "select count(distinct coalesce(run_group, id)) < $1 from jobs
+             where state = 'running' and kind = 'verify'",
         )
         .bind(budget)
         .fetch_one(&mut *tx)
