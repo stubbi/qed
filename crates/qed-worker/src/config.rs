@@ -30,19 +30,19 @@ pub struct Config {
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
     pub shared_module_replay: SharedModuleReplay,
-    /// Operator-only experiment at 5Gi on the same exact shared replay canary.
+    /// Operator-only experiment at 5Gi in the scope of the shared replay selector.
     pub replay_memory_canary: bool,
-    /// Operator-only gzip1 trial on the same exact shared replay canary.
+    /// Operator-only gzip1 trial in the scope of the shared replay selector.
     pub stage_codec_canary: bool,
     /// Exact verifier image qualified for local advisory comparator derivation.
     pub comparator_derive_canary: Option<String>,
-    /// Exact operator-selected first-placement observation and soft hint.
+    /// Operator-selected first-placement observation and soft hint, in the replay selector's scope.
     pub warm_placement_canary: bool,
     /// Independent exact first-placement spread experiment.
     pub first_placement_spread: SpreadAllowlist,
     /// Operator-only batching of prepared advisory export-reader inputs.
     pub pair_readers_prestage_canary: bool,
-    /// Operator-only bounded terminal observation for the exact Kubernetes pair.
+    /// Operator-only bounded terminal observation in the replay selector's scope.
     pub fast_terminal_poll_canary: bool,
     /// Optional predictions in the initial pair archive.
     pub early_reader_seed_canary: bool,
@@ -103,6 +103,7 @@ pub enum LogKey {
 }
 
 /// Shared import replay is off until its bounded-memory and production qualification passes.
+/// The two scoped forms also scope every fast path setting that depends on this one (ADR 0047).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SharedModuleReplay {
     #[default]
@@ -112,6 +113,11 @@ pub enum SharedModuleReplay {
         environment: String,
         library_image: String,
         pair_input_sha256: String,
+    },
+    /// Every pair run in one pinned library environment image, and nothing else (ADR 0047).
+    Environment {
+        environment: String,
+        library_image: String,
     },
     /// Operator enablement after qualification. The kernel must still declare capability.
     All,
@@ -126,9 +132,16 @@ impl SharedModuleReplay {
         }
         let invalid = || {
             anyhow::anyhow!(
-                "QED_SHARED_MODULE_REPLAY must be off, all, or canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>"
+                "QED_SHARED_MODULE_REPLAY must be off, all, canary:<environment-id>:<library-image-sha256>:<pair-input-sha256> or env:<environment-id>:<library-image-sha256>"
             )
         };
+        if let Some(value) = value.strip_prefix("env:") {
+            let (environment, library_digest) = value.split_once(':').ok_or_else(invalid)?;
+            return Ok(Self::Environment {
+                environment: environment.into(),
+                library_image: Self::library_image(environment, library_digest)?,
+            });
+        }
         let value = value.strip_prefix("canary:").ok_or_else(invalid)?;
         let (environment, value) = value.split_once(':').ok_or_else(invalid)?;
         let (library_digest, pair_input_sha256) = value.split_once(':').ok_or_else(invalid)?;
@@ -139,19 +152,45 @@ impl SharedModuleReplay {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
             "QED_SHARED_MODULE_REPLAY: the pair fingerprint must be lowercase SHA-256"
         );
-        let library_image = format!("ghcr.io/stubbi/qed-env@sha256:{library_digest}");
-        // Reuse the admission config's exact environment ID and image-digest validation.
+        Ok(Self::Canary {
+            environment: environment.into(),
+            library_image: Self::library_image(environment, library_digest)?,
+            pair_input_sha256: pair_input_sha256.into(),
+        })
+    }
+
+    /// Reuse the admission config's exact environment ID and image-digest validation.
+    fn library_image(environment: &str, digest: &str) -> anyhow::Result<String> {
+        let library_image = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
         let images = parse_environment_images(&format!("{environment}={library_image}"))
             .map_err(|e| anyhow::anyhow!("QED_SHARED_MODULE_REPLAY: {e}"))?;
         anyhow::ensure!(
             images.len() == 1 && images.get(environment) == Some(&library_image),
             "QED_SHARED_MODULE_REPLAY: specify exactly one environment and image digest"
         );
-        Ok(Self::Canary {
-            environment: environment.into(),
-            library_image,
-            pair_input_sha256: pair_input_sha256.into(),
-        })
+        Ok(library_image)
+    }
+
+    /// One exact pair or every pair of one library image. The settings that depend on this
+    /// one accept only these two forms, never `off` or `all`.
+    pub fn is_scoped(&self) -> bool {
+        self.library().is_some()
+    }
+
+    /// The environment ID and admitted library image a scoped selector names.
+    pub fn library(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Canary {
+                environment,
+                library_image,
+                ..
+            }
+            | Self::Environment {
+                environment,
+                library_image,
+            } => Some((environment, library_image)),
+            Self::Off | Self::All => None,
+        }
     }
 
     pub fn allows(&self, env: &Environment, spec: &Spec) -> bool {
@@ -167,6 +206,14 @@ impl SharedModuleReplay {
                     && env.images.get("environment") == Some(library_image)
                     && matches!(spec, Spec::Pair(pair)
                         if pair.replay_input_sha256().is_ok_and(|sha| sha == *pair_input_sha256))
+            }
+            Self::Environment {
+                environment,
+                library_image,
+            } => {
+                env.id == *environment
+                    && env.images.get("environment") == Some(library_image)
+                    && matches!(spec, Spec::Pair(_))
             }
         }
     }
@@ -418,20 +465,14 @@ impl Config {
     pub fn allows_replay_memory_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.replay_memory_canary
             && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
     }
 
     pub fn allows_stage_codec_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.stage_codec_canary
             && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
     }
 
@@ -439,10 +480,7 @@ impl Config {
         self.comparator_derive_canary.as_ref().is_some_and(|image| {
             image == &self.verify_image && env.images.get("verify") == Some(image)
         }) && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
             && matches!(spec, Spec::Pair(p) if p.style == qed_verify::spec::PairStyle::Statement)
             && env.comparator.as_ref().is_some_and(|cmp| !cmp.counts)
@@ -451,20 +489,14 @@ impl Config {
     pub fn allows_warm_placement_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.warm_placement_canary
             && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
     }
 
     pub fn allows_pair_readers_prestage_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.pair_readers_prestage_canary
             && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
             && matches!(spec, Spec::Pair(p) if p.style == qed_verify::spec::PairStyle::Statement)
             && env.comparator.as_ref().is_some_and(|cmp| !cmp.counts)
@@ -481,10 +513,7 @@ impl Config {
     pub fn allows_fast_terminal_poll_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.fast_terminal_poll_canary
             && self.executor == "kube"
-            && matches!(
-                &self.shared_module_replay,
-                SharedModuleReplay::Canary { .. }
-            )
+            && self.shared_module_replay.is_scoped()
             && self.shared_module_replay.allows(env, spec)
     }
 
@@ -492,6 +521,14 @@ impl Config {
         self.early_reader_seed_canary
             && self.allows_pair_readers_prestage_canary(env, spec)
             && self.allows_comparator_derive_canary(env, spec)
+    }
+
+    /// The library whose warm nodes the placement hint prefers: the replay selector's own.
+    pub fn warm_library(&self) -> Option<(String, String)> {
+        self.shared_module_replay
+            .library()
+            .filter(|_| self.warm_placement_canary)
+            .map(|(id, image)| (id.to_owned(), image.to_owned()))
     }
 
     pub fn from_env() -> anyhow::Result<Config> {
@@ -531,9 +568,8 @@ impl Config {
             None => false,
             Some("5Gi") => {
                 anyhow::ensure!(
-                    executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
-                    "QED_REPLAY_MEMORY_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                    executor == "kube" && shared_module_replay.is_scoped(),
+                    "QED_REPLAY_MEMORY_CANARY requires the kube executor and a canary: or env: QED_SHARED_MODULE_REPLAY selector"
                 );
                 true
             }
@@ -544,9 +580,9 @@ impl Config {
             Some("gzip1") => {
                 anyhow::ensure!(
                     executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                        && shared_module_replay.is_scoped()
                         && var("QED_STAGE_CODEC").as_deref().unwrap_or("raw") == "raw",
-                    "QED_STAGE_CODEC_CANARY requires the kube executor, exact QED_SHARED_MODULE_REPLAY canary and raw global codec"
+                    "QED_STAGE_CODEC_CANARY requires the kube executor, a canary: or env: QED_SHARED_MODULE_REPLAY selector and raw global codec"
                 );
                 true
             }
@@ -565,7 +601,7 @@ impl Config {
         if let Some(image) = &comparator_derive_canary {
             anyhow::ensure!(
                 executor == "kube"
-                    && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                    && shared_module_replay.is_scoped()
                     && image.split_once("@sha256:").is_some_and(|(name, digest)| {
                         !name.is_empty()
                             && !name.contains('@')
@@ -575,16 +611,15 @@ impl Config {
                                 .bytes()
                                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                     }),
-                "QED_COMPARATOR_DERIVE_CANARY requires the exact shared Kubernetes canary and immutable verifier reference"
+                "QED_COMPARATOR_DERIVE_CANARY requires the kube executor, a canary: or env: QED_SHARED_MODULE_REPLAY selector and an immutable verifier reference"
             );
         }
         let warm_placement_canary = match var("QED_WARM_PLACEMENT_CANARY").as_deref() {
             None => false,
             Some("on") => {
                 anyhow::ensure!(
-                    executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
-                    "QED_WARM_PLACEMENT_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                    executor == "kube" && shared_module_replay.is_scoped(),
+                    "QED_WARM_PLACEMENT_CANARY requires the kube executor and a canary: or env: QED_SHARED_MODULE_REPLAY selector"
                 );
                 true
             }
@@ -595,9 +630,8 @@ impl Config {
             None => false,
             Some("on") => {
                 anyhow::ensure!(
-                    executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
-                    "QED_PAIR_READERS_PRESTAGE_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                    executor == "kube" && shared_module_replay.is_scoped(),
+                    "QED_PAIR_READERS_PRESTAGE_CANARY requires the kube executor and a canary: or env: QED_SHARED_MODULE_REPLAY selector"
                 );
                 true
             }
@@ -607,9 +641,8 @@ impl Config {
             None => false,
             Some("on") => {
                 anyhow::ensure!(
-                    executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
-                    "QED_FAST_TERMINAL_POLL_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                    executor == "kube" && shared_module_replay.is_scoped(),
+                    "QED_FAST_TERMINAL_POLL_CANARY requires the kube executor and a canary: or env: QED_SHARED_MODULE_REPLAY selector"
                 );
                 true
             }
@@ -620,10 +653,10 @@ impl Config {
             Some("on") => {
                 anyhow::ensure!(
                     executor == "kube"
-                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. })
+                        && shared_module_replay.is_scoped()
                         && pair_readers_prestage_canary
                         && comparator_derive_canary.is_some(),
-                    "QED_EARLY_READER_SEED_CANARY requires the exact shared Kubernetes canary, reader preparation and qualified comparator pin"
+                    "QED_EARLY_READER_SEED_CANARY requires the kube executor, a canary: or env: QED_SHARED_MODULE_REPLAY selector, reader preparation and a qualified comparator pin"
                 );
                 true
             }
@@ -1426,6 +1459,230 @@ mod tests {
         ] {
             assert!(config(Some(malformed)).is_err(), "{malformed}");
         }
+        Ok(())
+    }
+
+    /// The fast path settings of production, in the order `selected` reports them.
+    fn selected(config: &Config, env: &Environment, spec: &Spec) -> [bool; 8] {
+        [
+            config.shared_module_replay.allows(env, spec),
+            config.allows_replay_memory_canary(env, spec),
+            config.allows_stage_codec_canary(env, spec),
+            config.allows_comparator_derive_canary(env, spec),
+            config.allows_warm_placement_canary(env, spec),
+            config.allows_pair_readers_prestage_canary(env, spec),
+            config.allows_fast_terminal_poll_canary(env, spec),
+            config.allows_early_reader_seed_canary(env, spec),
+        ]
+    }
+
+    #[test]
+    fn environment_scope_selects_every_pair_of_the_exact_library_image_and_nothing_else()
+    -> anyhow::Result<()> {
+        use qed_verify::spec::{PairSpec, PairStyle, ProjectSpec};
+        let mut env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))?;
+        env.id = "v4.33.1-fc-9097e2f9".into();
+        let digest = "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef";
+        let library = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        env.images.insert("environment".into(), library.clone());
+        let verify = format!(
+            "ghcr.io/stubbi/qed-verify:main-20261209223111-cdfdd99@sha256:{}",
+            "e".repeat(64)
+        );
+        env.images.insert("verify".into(), verify.clone());
+        env.comparator
+            .as_mut()
+            .expect("fixture has a comparator")
+            .counts = false;
+        let base: PairSpec = serde_json::from_value(serde_json::json!({
+            "source": "requests", "external_id": "item-0",
+            "challenge": [{"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"}],
+            "solution": {"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target": "T", "target_module": "Statement", "candidates": ["S"]
+        }))?;
+        let mut pairs = vec![base.clone()];
+        let mut other = base.clone();
+        other.solution.text.push_str("\ntheorem S2 : True := T");
+        pairs.push(other);
+        let mut other = base.clone();
+        other.challenge[0].text = "theorem T : 1 = 1 := rfl".into();
+        other.external_id = "item-2".into();
+        pairs.push(other);
+        let pairs: Vec<Spec> = pairs.into_iter().map(Spec::Pair).collect();
+        let selector = format!("env:{}:{digest}", env.id);
+        let admitted = format!("{}={library}", env.id);
+        let config = |shared: &str, derive: Option<&str>, images: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_EXECUTOR" => Some("kube".into()),
+                "QED_ENVIRONMENT_IMAGES" => Some(images.into()),
+                "QED_VERIFY_IMAGE" => Some(verify.clone()),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                "QED_REPLAY_MEMORY_CANARY" => Some("5Gi".into()),
+                "QED_STAGE_CODEC_CANARY" => Some("gzip1".into()),
+                "QED_COMPARATOR_DERIVE_CANARY" => derive.map(str::to_owned),
+                "QED_WARM_PLACEMENT_CANARY" => Some("on".into()),
+                "QED_PAIR_READERS_PRESTAGE_CANARY" => Some("on".into()),
+                "QED_FAST_TERMINAL_POLL_CANARY" => Some("on".into()),
+                "QED_EARLY_READER_SEED_CANARY" => derive.map(|_| "on".into()),
+                _ => None,
+            })
+        };
+        let scoped = config(&selector, Some(&verify), &admitted)?;
+        assert_eq!(
+            scoped.shared_module_replay,
+            SharedModuleReplay::Environment {
+                environment: env.id.clone(),
+                library_image: library.clone(),
+            }
+        );
+        for spec in &pairs {
+            assert_eq!(selected(&scoped, &env, spec), [true; 8]);
+        }
+        // The pair-shape conditions of each setting still apply inside the scope.
+        let Spec::Pair(mut same_name) = pairs[0].clone() else {
+            unreachable!()
+        };
+        same_name.style = PairStyle::SameName;
+        assert_eq!(
+            selected(&scoped, &env, &Spec::Pair(same_name)),
+            [true, true, true, false, true, false, true, false]
+        );
+
+        // Anything outside the exact environment image keeps the ordinary path.
+        let mut outside = Vec::new();
+        let mut other = env.clone();
+        other.id = "v4.33.1-fc-other".into();
+        outside.push(other);
+        let mut other = env.clone();
+        other.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        outside.push(other);
+        let mut other = env.clone();
+        other.images.remove("environment");
+        outside.push(other);
+        let mut core = env.clone();
+        core.id = "v4.33.1-core".into();
+        core.images.remove("environment");
+        outside.push(core);
+        for other in &outside {
+            for spec in &pairs {
+                assert_eq!(selected(&scoped, other, spec), [false; 8], "{}", other.id);
+            }
+        }
+        let project = Spec::Project(ProjectSpec {
+            source: "requests".into(),
+            external_id: "project".into(),
+            repo: "https://github.com/example/project".into(),
+            commit: "a".repeat(40),
+            path: None,
+            comparators: vec![],
+        });
+        assert_eq!(selected(&scoped, &env, &project), [false; 8]);
+
+        // Unset, every pair keeps the ordinary path; the exact pair form still selects one pair.
+        let unset = Config::from_env_values(|name| {
+            (name == "DATABASE_URL").then(|| "postgresql://localhost/qed".into())
+        })?;
+        assert_eq!(unset.shared_module_replay, SharedModuleReplay::Off);
+        for spec in &pairs {
+            assert_eq!(selected(&unset, &env, spec), [false; 8]);
+        }
+        let Spec::Pair(first) = &pairs[0] else {
+            unreachable!()
+        };
+        let exact = format!(
+            "canary:{}:{digest}:{}",
+            env.id,
+            first.replay_input_sha256()?
+        );
+        let exact = config(&exact, Some(&verify), &admitted)?;
+        assert_eq!(selected(&exact, &env, &pairs[0]), [true; 8]);
+        for spec in &pairs[1..] {
+            assert_eq!(selected(&exact, &env, spec), [false; 8]);
+        }
+
+        // A bare `all` stays refused for every setting that depends on the selector.
+        assert!(config("all", Some(&verify), &admitted).is_err());
+        for (setting, value) in [
+            ("QED_REPLAY_MEMORY_CANARY", "all"),
+            ("QED_STAGE_CODEC_CANARY", "all"),
+            ("QED_COMPARATOR_DERIVE_CANARY", "all"),
+            ("QED_WARM_PLACEMENT_CANARY", "all"),
+            ("QED_PAIR_READERS_PRESTAGE_CANARY", "all"),
+            ("QED_FAST_TERMINAL_POLL_CANARY", "all"),
+            ("QED_EARLY_READER_SEED_CANARY", "all"),
+        ] {
+            for shared in [selector.as_str(), "all"] {
+                let refused = Config::from_env_values(|name| match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                    "QED_EXECUTOR" => Some("kube".into()),
+                    "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                    n if n == setting => Some(value.into()),
+                    _ => None,
+                });
+                assert!(refused.is_err(), "{setting}={value} with {shared}");
+            }
+        }
+        // The dependent settings stay Kubernetes-only.
+        let local = Config::from_env_values(|name| match name {
+            "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+            "QED_EXECUTOR" => Some("local".into()),
+            "QED_SHARED_MODULE_REPLAY" => Some(selector.clone()),
+            "QED_FAST_TERMINAL_POLL_CANARY" => Some("on".into()),
+            _ => None,
+        });
+        assert!(local.is_err());
+
+        for malformed in [
+            "env:".to_string(),
+            format!("env:{}", env.id),
+            format!("env:{}:", env.id),
+            format!("env:{}:abc", env.id),
+            format!("env:{}:{}", env.id, digest.to_ascii_uppercase()),
+            format!("env:{}:sha256:{digest}", env.id),
+            format!("env:{}:{digest}:{}", env.id, "c".repeat(64)),
+            format!("env:{digest}"),
+            format!("env:../x:{digest}"),
+            format!("env:*:{digest}"),
+            format!("environment:{}:{digest}", env.id),
+        ] {
+            assert!(
+                SharedModuleReplay::parse(&malformed).is_err(),
+                "{malformed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_placement_prefers_the_library_of_the_replay_selector() -> anyhow::Result<()> {
+        let id = "v4.33.1-fc-9097e2f9";
+        let digest = "a".repeat(64);
+        let library = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        let config = |shared: &str, warm: bool| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".into()),
+                "QED_EXECUTOR" => Some("kube".into()),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                "QED_WARM_PLACEMENT_CANARY" => warm.then(|| "on".into()),
+                _ => None,
+            })
+        };
+        let expected = Some((id.to_string(), library));
+        for shared in [
+            format!("env:{id}:{digest}"),
+            format!("canary:{id}:{digest}:{}", "b".repeat(64)),
+        ] {
+            assert_eq!(config(&shared, true)?.warm_library(), expected);
+            assert_eq!(config(&shared, false)?.warm_library(), None);
+        }
+        assert_eq!(config("off", false)?.warm_library(), None);
+        assert_eq!(config("all", false)?.warm_library(), None);
         Ok(())
     }
 
