@@ -379,6 +379,26 @@ async fn each_condition_of_the_claim_keeps_an_item_out() {
         edit(&pool, sql, job).await;
         out.push(job);
     }
+    // A key that disagrees with its candidate: another account's item under this account's key,
+    // and an item of another environment under this environment's key (review of #274, round 2,
+    // security L4).
+    let b = account(&pool, "b").await;
+    let other_owner = item(&pool, b, "e1", "statement").await;
+    edit(
+        &pool,
+        &format!("update jobs set group_owner = '{a}' where id = $1"),
+        other_owner,
+    )
+    .await;
+    out.push(other_owner);
+    let other_environment = item(&pool, a, "e2", "statement").await;
+    edit(
+        &pool,
+        "update jobs set group_environment = 'e1' where id = $1",
+        other_environment,
+    )
+    .await;
+    out.push(other_environment);
     let (_, followers) = lead_and_followers(&pool, lead).await;
     assert_eq!(followers, [good]);
     for job in out {
