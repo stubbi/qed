@@ -543,6 +543,7 @@ impl<'a> Recorder<'a> {
                     (StepVerdict::Fault, out_of_memory(limit))
                 } else {
                     let recent;
+                    let joined;
                     let diagnostic = if kind == StepKind::Compare {
                         recent = capture.recent(256 * 1024);
                         if capture.total() > recent.len() as u64 {
@@ -560,6 +561,11 @@ impl<'a> Recorder<'a> {
                         // The captured prefix may be from the unsuccessful first attempt. The
                         // verdict is the second attempt's; its diagnostics remain in the log.
                         &[]
+                    } else if kind == StepKind::Build {
+                        // Lake prints a failed job's log last, after a line for every module it
+                        // built, so a build is classified from both ends of its log.
+                        joined = head_and_tail(&head, &capture.recent(256 * 1024), capture.total());
+                        joined.as_slice()
                     } else {
                         head.as_slice()
                     };
@@ -4453,6 +4459,28 @@ fn ended(o: &Outcome) -> String {
     }
 }
 
+/// The first 256 KiB of a step's log and, when the log is longer, its last 256 KiB from the first
+/// complete line, so a diagnostic printed at either end is read.
+fn head_and_tail(head: &[u8], recent: &[u8], total: u64) -> Vec<u8> {
+    if total <= head.len() as u64 {
+        return head.to_vec();
+    }
+    let tail = if total > recent.len() as u64 {
+        // The cut can fall in the middle of a line.
+        recent
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(&[][..], |newline| &recent[newline + 1..])
+    } else {
+        recent
+    };
+    let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
+    out.extend_from_slice(head);
+    out.push(b'\n');
+    out.extend_from_slice(tail);
+    out
+}
+
 /// The first status of 128 or more that Lake logged for a `lean` it ran ("Lean exited with code
 /// 139"). Lake reports a child killed by signal N as 128 + N.
 fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
@@ -4489,7 +4517,8 @@ fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
 }
 
 /// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
-/// environment's read-only packages, or was killed, is a fault.
+/// environment's read-only packages, or that ended or saw a `lean` end with a signal or a status of
+/// 128 or more, is a fault.
 fn classify_build(
     what: &str,
     native: bool,
@@ -5226,11 +5255,18 @@ mod tests {
         let (v, why) = classify_build("x", false, &outcome(Some(1), None), lake, w);
         assert_eq!(v, StepVerdict::Fault, "{why}");
         assert!(why.contains("exit status 139"), "{why}");
-        let low = b"error: P/A.lean: Lean exited with code 1\n";
-        assert_eq!(
-            classify_build("x", false, &outcome(Some(1), None), low, w).0,
-            StepVerdict::Rejected
-        );
+        for (code, verdict) in [
+            (1, StepVerdict::Rejected),
+            (127, StepVerdict::Rejected),
+            (128, StepVerdict::Fault),
+        ] {
+            let line = format!("error: P/A.lean: Lean exited with code {code}\n");
+            assert_eq!(
+                classify_build("x", false, &outcome(Some(1), None), line.as_bytes(), w).0,
+                verdict,
+                "Lean exited with code {code}"
+            );
+        }
         // Lean's own failure stays the proof's rejection, up to status 127.
         let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
         for status in [1, 2, 127] {
@@ -5244,6 +5280,22 @@ mod tests {
             classify_solution_build(&outcome(Some(0), None), b"", w).0,
             StepVerdict::Ok
         );
+    }
+
+    #[test]
+    fn a_build_is_classified_from_both_ends_of_its_log() {
+        let head = b"one\ntwo\n";
+        assert_eq!(head_and_tail(head, head, head.len() as u64), head.to_vec());
+        // A log longer than both windows: the tail starts at its first complete line.
+        let joined = head_and_tail(head, b"tial\nerror: Lean exited with code 139\n", 1 << 20);
+        assert_eq!(
+            joined,
+            b"one\ntwo\n\nerror: Lean exited with code 139\n".to_vec()
+        );
+        assert_eq!(lean_child_ended_abnormally(&joined), Some(139));
+        // A log longer than the head that fits the tail window keeps the whole tail.
+        let joined = head_and_tail(b"one\n", b"one\ntwo\n", 8);
+        assert_eq!(joined, b"one\n\none\ntwo\n".to_vec());
     }
 
     #[test]

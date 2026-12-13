@@ -36,9 +36,9 @@ read from a checkout are bounded and choose what to check, never a verdict: `lea
 `lake-manifest.json` and comparator configurations ([Comparator configurations in a
 project](#comparator-configurations-in-a-project)). Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
-line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
-file system a fault, and so is one where Lake logged a `lean` that ended with exit status 128 or
-more ("Lean exited with code 139"), and `fetch:source` reads the commit it checked out, which must equal the one
+line to tell a fault from a rejection, the build steps make a failure a fault when it wrote to a
+read-only file system or when Lake logged a `lean` that ended with exit status 128 or more ("Lean
+exited with code 139"), reading the first and the last 256 KiB of the log, and `fetch:source` reads the commit it checked out, which must equal the one
 asked for, and the list of its ancestors, which only orders a project's runs
 ([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
@@ -290,7 +290,7 @@ the counted steps only:
   A container runtime, gVisor's included, reports a process killed by signal N as exit status
   128 + N, so a build that ends that way gave no verdict on the file. A file can also end its own
   build with such a status; that only turns its own failure into a fault. A fault is no verdict.
-  A build that ends with exit status 1 to 127 is the file's rejection.
+  Otherwise a build that ends with exit status 1 to 127 is the file's rejection.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
@@ -1211,7 +1211,8 @@ they are not a production throughput result.
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
-  `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false`,
+  `n09_theorem_keyword_macro`, `n20_exits_as_if_killed` (a wrong proof that ends its own build with
+  exit status 139; it must fault, never pass); the project attacks `n10_dependency_adds_false`,
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
   `n14_parts_written_during_build`, `n15_root_written_during_build`,
   `n16_comparison_weaker_statement` (a solution module that states less than its challenge under the
