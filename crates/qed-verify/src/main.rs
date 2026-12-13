@@ -410,9 +410,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             scratch,
         } => {
             let http = qed_verify::collect::ReqwestHttp::new()?;
-            let done =
-                qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await?;
-            println!("{done}");
+            match qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await {
+                Ok(done) => println!("{done}"),
+                // The exit code tells the worker what failed (`collect::Failure`).
+                Err(e) => {
+                    eprintln!("qed-verify collect: {e:#}");
+                    std::process::exit(qed_verify::collect::exit_code(&e));
+                }
+            }
         }
         Cmd::EnvReplay {
             env,
