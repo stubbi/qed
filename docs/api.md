@@ -27,7 +27,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/fields` | Field and area ids with counts |
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, queue, workers, candidates and the newest signed head |
+| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to five roots that have not passed with their attempts and reasons, and up to three earlier keys |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
@@ -46,7 +46,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | Request | Result |
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
-| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
+| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library (`library_replays` in `GET /api/v1/status` shows where that replay stands), and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 

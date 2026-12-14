@@ -544,3 +544,52 @@ pub fn summaries(origin: &str) -> Vec<(String, String, String)> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use qed_core::db::library_replay::{MAX_ATTEMPTS, MAX_INTERRUPTIONS};
+    use qed_core::read::library_replay::{NOT_PASSED, OLDER_KEYS, REASON_CHARS, URL_REMOVED};
+
+    /// The status's library replay fields name the limits the code applies, so that a change of a
+    /// limit cannot leave the document describing the old one.
+    #[test]
+    fn the_library_replay_fields_name_the_limits_the_code_applies() {
+        let doc = super::document("https://qedsquare.com");
+        let schemas = &doc["components"]["schemas"];
+        let says = |schema: &str, field: &str, want: &str| {
+            let said = schemas[schema]["properties"][field]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                said.contains(want),
+                "{schema}.{field} says {said:?}, not {want:?}"
+            );
+        };
+        says(
+            "LibraryReplay",
+            "older",
+            &format!("Up to {OLDER_KEYS} keys"),
+        );
+        says(
+            "LibraryReplayCurrent",
+            "not_passed",
+            &format!("Up to {NOT_PASSED} roots"),
+        );
+        says(
+            "LibraryReplayRoot",
+            "reason",
+            &format!("longer than {REASON_CHARS} characters"),
+        );
+        says("LibraryReplayRoot", "reason", URL_REMOVED);
+        says(
+            "LibraryReplayRoot",
+            "attempts",
+            &format!("of {MAX_ATTEMPTS}."),
+        );
+        says(
+            "LibraryReplayRoot",
+            "interruptions",
+            &format!("The first {MAX_INTERRUPTIONS} use no attempt"),
+        );
+    }
+}

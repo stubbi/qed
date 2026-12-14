@@ -693,6 +693,93 @@ pub struct Status {
     pub verifications_last_day: i64,
     pub log_head: Option<LogHead>,
     pub fixtures: bool,
+    /// QED's replay of each library image's own modules, root by root (ADR 0048), by environment.
+    /// A run in a library environment is listed only once a set of passing roots covers every
+    /// module of its image. Empty when no library image was replayed.
+    pub library_replays: Vec<LibraryReplay>,
+}
+
+/// The replay of one library image. A replay is keyed by the image and the kernels that replay
+/// it; a new kernel profile replays every root again under a new key.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplay {
+    /// The environment whose library image this is.
+    pub environment: String,
+    /// The image's digest, 64 hexadecimal digits.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub image_sha256: String,
+    /// The key the image is replayed under now: the one whose newest root started last.
+    pub current: LibraryReplayCurrent,
+    /// Up to 3 keys before the current one, newest first.
+    pub older: Vec<LibraryReplayKey>,
+}
+
+/// The current key of a library image's replay.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayCurrent {
+    /// SHA-256 of `qed.library-replay-kernels/v1`: the kernel profile, the toolchain, the module
+    /// check, each counted module kernel with the SHA-256 of its binary, and the version of QED's
+    /// rules for a root.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub kernels_sha256: String,
+    /// Roots by state. A root gets its row when a worker first claims it, so roots not claimed
+    /// yet are not counted.
+    pub roots: Vec<LibraryReplayStateCount>,
+    /// True when QED sealed a set of passing roots that covers every module of the image under
+    /// this key.
+    pub sealed: bool,
+    /// The SHA-256 of the first set sealed under this key, as a run's attestation names it in
+    /// `library_replay.set_sha256`; null when none is sealed.
+    pub set_sha256: Option<String>,
+    /// When a root under this key last changed, in RFC 3339.
+    pub updated_at: String,
+    /// Up to 5 roots under this key that have not passed, the most recently updated first.
+    pub not_passed: Vec<LibraryReplayRoot>,
+}
+
+/// An earlier key of a library image's replay.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayKey {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub kernels_sha256: String,
+    pub roots: Vec<LibraryReplayStateCount>,
+    /// When a root under this key last changed, in RFC 3339.
+    pub updated_at: String,
+}
+
+/// Roots in one state.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayStateCount {
+    /// running, waiting (for room, or after its run was cut off), pass, fail or fault.
+    #[schemars(extend("enum" = ["running", "waiting", "pass", "fail", "fault"]))]
+    pub state: String,
+    pub count: i64,
+}
+
+/// A root of a library replay that has not passed.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayRoot {
+    /// The root: a module with every module under it, `first..last` for consecutive such targets,
+    /// or `=M` for a module checked to declare nothing.
+    pub root: String,
+    /// A fail is final and stops the replay. A fault is tried again after a backoff, up to 3
+    /// attempts; then it stays and the replay ends without a set.
+    #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
+    pub state: String,
+    /// Attempts used, of 3.
+    pub attempts: i32,
+    /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
+    /// the cluster had no room for a step's retry with 16 GiB. The first 40 use no attempt.
+    pub interruptions: i32,
+    /// Why the root ended or waits, as the worker recorded it; null while it runs. URLs are
+    /// replaced with `<url>`, and a reason longer than 400 characters is cut and ends in `…`.
+    pub reason: Option<String>,
+    /// When the root's last run started, in RFC 3339.
+    pub started_at: String,
+    /// When that run ended with a record, in RFC 3339; null while the root runs or waits.
+    pub finished_at: Option<String>,
+    /// When the root last changed, in RFC 3339.
+    pub updated_at: String,
 }
 
 /// What went wrong with one field of a request.
