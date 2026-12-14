@@ -6,6 +6,10 @@ use std::time::Duration;
 
 /// The largest group: a verification batch holds at most 100 items (ADR 0017).
 pub const MAX_SIZE: usize = 100;
+/// The bounds of a member command's limit in a batch pod: no pod deadline is below a minute, and a
+/// step's default limit is half an hour. A member's limit is the lesser of this and its own.
+const MIN_STEP_SECS: u64 = 60;
+const MAX_STEP_SECS: u64 = 1800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -17,6 +21,9 @@ pub struct Settings {
     pub window: Duration,
     /// Quiet time after which waiting batches start (`QED_PAIR_GROUP_SETTLE_MS`).
     pub settle: Duration,
+    /// A member command's limit in a batch pod (`QED_PAIR_GROUP_STEP_SECS`). A member that reaches
+    /// it before its own limit runs its pair again alone, with the full limits.
+    pub step: Duration,
 }
 
 impl Default for Settings {
@@ -26,6 +33,7 @@ impl Default for Settings {
             environments: BTreeSet::new(),
             window: Duration::from_secs(30),
             settle: Duration::from_secs(2),
+            step: Duration::from_secs(600),
         }
     }
 }
@@ -58,6 +66,11 @@ impl Settings {
             settle <= window * 1000,
             "QED_PAIR_GROUP_SETTLE_MS must be at most the window, not {settle}"
         );
+        let step = number("QED_PAIR_GROUP_STEP_SECS", d.step.as_secs())?;
+        anyhow::ensure!(
+            (MIN_STEP_SECS..=MAX_STEP_SECS).contains(&step),
+            "QED_PAIR_GROUP_STEP_SECS must be {MIN_STEP_SECS} to {MAX_STEP_SECS}, not {step}"
+        );
         let environments: BTreeSet<String> = var("QED_PAIR_GROUP_ENVIRONMENTS")
             .unwrap_or_default()
             .split(',')
@@ -74,6 +87,7 @@ impl Settings {
             environments,
             window: Duration::from_secs(window),
             settle: Duration::from_millis(settle),
+            step: Duration::from_secs(step),
         })
     }
 
@@ -82,14 +96,8 @@ impl Settings {
         self.size > 1 && self.environments.contains(environment)
     }
 
-    /// Refuse at start what cannot work: an environment the worker does not have, or the
-    /// Kubernetes executor, which runs a batch's commands as Jobs of their own until it has the
-    /// batch Job (ADR 0046, step 3).
-    pub fn check(
-        &self,
-        executor: &str,
-        environments: &crate::config::Environments,
-    ) -> anyhow::Result<()> {
+    /// Refuse at start what cannot work: an environment the worker does not have.
+    pub fn check(&self, environments: &crate::config::Environments) -> anyhow::Result<()> {
         if self.size == 1 {
             return Ok(());
         }
@@ -99,8 +107,19 @@ impl Settings {
                 "QED_PAIR_GROUP_ENVIRONMENTS names {id}, which this worker does not have"
             );
         }
+        Ok(())
+    }
+
+    /// Refuse a Kubernetes executor whose batches do not share a pod: every member's command would
+    /// run as a Job of its own, which costs what the members alone cost and saves nothing (ADR
+    /// 0046, step 3).
+    pub fn check_executor(
+        &self,
+        name: &str,
+        executor: &dyn qed_verify::pipeline::Executor,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            executor != "kube",
+            self.size == 1 || name != "kube" || executor.batches_share_a_sandbox(),
             "QED_PAIR_GROUP_SIZE above 1 needs the Kubernetes batch Job (ADR 0046, step 3); \
              without it every member's command would run as a Job of its own"
         );
@@ -139,9 +158,15 @@ mod tests {
         assert_eq!(s.size, 50);
         assert!(s.groups("v4.33.1-fc-9097e2f9") && s.groups("other") && !s.groups("v4.36.0"));
         assert_eq!(
-            (s.window, s.settle),
-            (Duration::from_secs(20), Duration::from_millis(500))
+            (s.window, s.settle, s.step),
+            (
+                Duration::from_secs(20),
+                Duration::from_millis(500),
+                Duration::from_secs(600)
+            )
         );
+        let step = parse(&[("QED_PAIR_GROUP_STEP_SECS", "900")]).unwrap();
+        assert_eq!(step.step, Duration::from_secs(900));
         for bad in [
             vec![("QED_PAIR_GROUP_SIZE", "2")],
             vec![("QED_PAIR_GROUP_SIZE", "0")],
@@ -158,8 +183,51 @@ mod tests {
                 ("QED_PAIR_GROUP_WINDOW_SECS", "1"),
                 ("QED_PAIR_GROUP_SETTLE_MS", "1001"),
             ],
+            vec![("QED_PAIR_GROUP_STEP_SECS", "59")],
+            vec![("QED_PAIR_GROUP_STEP_SECS", "1801")],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    struct Batches(bool);
+
+    #[async_trait::async_trait]
+    impl qed_verify::pipeline::Executor for Batches {
+        async fn run(
+            &self,
+            _cmd: qed_verify::local::Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<qed_verify::local::Outcome> {
+            anyhow::bail!("not run")
+        }
+        fn batches_share_a_sandbox(&self) -> bool {
+            self.0
+        }
+        fn sandbox(&self) -> String {
+            "test".into()
+        }
+        fn image(&self) -> String {
+            "test".into()
+        }
+        fn host(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// A Kubernetes executor whose batches ran each command as a Job of its own would group pairs
+    /// for no saving: the worker refuses it above size 1.
+    #[test]
+    fn a_kubernetes_executor_groups_only_with_its_batch_pod() {
+        let on = parse(&[
+            ("QED_PAIR_GROUP_SIZE", "10"),
+            ("QED_PAIR_GROUP_ENVIRONMENTS", "e"),
+        ])
+        .unwrap();
+        assert!(on.check_executor("kube", &Batches(false)).is_err());
+        assert!(on.check_executor("kube", &Batches(true)).is_ok());
+        assert!(on.check_executor("local", &Batches(false)).is_ok());
+        let off = Settings::default();
+        assert!(off.check_executor("kube", &Batches(false)).is_ok());
     }
 }

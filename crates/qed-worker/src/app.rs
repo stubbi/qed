@@ -49,7 +49,7 @@ impl App {
             kube_executor || config.environment_images.is_empty(),
             "QED_ENVIRONMENT_IMAGES requires the Kubernetes executor"
         );
-        config.pair_groups.check(&config.executor, &environments)?;
+        config.pair_groups.check(&environments)?;
         let inactive = config.inactive_fast_path_settings();
         for s in &inactive {
             tracing::warn!(
@@ -114,6 +114,9 @@ impl App {
             }
             other => anyhow::bail!("unknown QED_EXECUTOR {other:?}; use local or kube"),
         };
+        config
+            .pair_groups
+            .check_executor(&config.executor, executor.as_ref())?;
         let signer = log_signer(&config)?;
         let rekor = transparency_log(&config)?;
         let registry_packages = config.registry_policy.clone().and_then(|policy| {

@@ -324,6 +324,7 @@ async fn setup_with(size: usize, shared: bool) -> Option<Setup> {
         environments: ["room-test".to_string()].into(),
         window: std::time::Duration::from_secs(5),
         settle: std::time::Duration::from_millis(20),
+        ..Settings::default()
     };
     Some(Setup {
         _root: root,

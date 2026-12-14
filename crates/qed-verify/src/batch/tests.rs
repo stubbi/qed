@@ -223,6 +223,32 @@ fn a_member_without_its_time_or_space_does_not_start_and_faults() {
     }
 }
 
+/// The worker copies each member's standard output back from where the plan put it, so every
+/// member has that file after the batch: what it wrote, or an empty file when it did not start or
+/// could not run.
+#[test]
+fn every_member_with_a_standard_output_file_has_it_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let report_dir = dir.path().join("report");
+    std::fs::create_dir(&report_dir).unwrap();
+    let out = |k: usize| dir.path().join(format!("m{k}.stdout"));
+    let mut wrote = member(&["sh", "-c", "echo exported"], &[]);
+    wrote.stdout_to = Some(out(0));
+    let mut missing = member(&["/nonexistent/qed-member"], &[]);
+    missing.stdout_to = Some(out(1));
+    let mut late = member(&["sh", "-c", "echo never"], &[]);
+    late.stdout_to = Some(out(2));
+    late.timeout_ms = 3_600_000;
+    let plan = Plan::new(vec![wrote, missing, late]);
+    let (_, sha) = plan.to_bytes().unwrap();
+    let report = supervise(&plan, &sha, &report_dir, far()).unwrap();
+    assert_eq!(std::fs::read(out(0)).unwrap(), b"exported\n");
+    assert!(report.members[1].outcome().sandbox_error.is_some());
+    assert_eq!(std::fs::read(out(1)).unwrap(), b"");
+    assert!(report.members[2].not_started.is_some());
+    assert_eq!(std::fs::read(out(2)).unwrap(), b"");
+}
+
 /// Whether the filesystem of `path` has a fixed table of inodes, read here apart from the
 /// supervisor's own reading.
 fn inode_table(path: &Path) -> bool {

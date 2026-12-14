@@ -9,6 +9,7 @@
 //! API server, never from the step.
 
 mod assignment_observation;
+mod batch;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
 mod first_spread;
@@ -183,6 +184,7 @@ impl KubeExecutor {
             stage_codec_canary: config.stage_codec_canary,
             warm_library: config.warm_library(),
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
+            batch_step: config.pair_groups.step,
         };
         if config.replay_memory_canary {
             anyhow::ensure!(
@@ -1625,6 +1627,30 @@ impl KubeExecutor {
 impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         self.run_with_policy(cmd, log, &RunPolicy::default()).await
+    }
+
+    /// A batch of a pair group runs in one pod, each member in a sandbox of its own (ADR 0046,
+    /// decision 3).
+    async fn run_batch(
+        &self,
+        batch: Vec<qed_verify::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        self.run_shared(batch).await
+    }
+
+    fn batches_share_a_sandbox(&self) -> bool {
+        true
+    }
+
+    /// The batch pod is a Job like a step's, and each member's sandbox inside it shows the member
+    /// only its own paths, as a step's own pod does. The prefix `job:` says so: a build there can
+    /// read nothing of the run but its own source and the modules sealed before it (ADR 0023).
+    fn batch_sandbox(&self) -> String {
+        format!(
+            "job:{}+{}",
+            self.settings.runtime_class,
+            local::Sandbox::Nested.short()
+        )
     }
 
     async fn finish(&self, work: &Path) {

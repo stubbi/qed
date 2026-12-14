@@ -13,7 +13,10 @@ use crate::local::{self, Outcome, Sandbox};
 /// Run every member of `plan` in turn in `sandbox`, and write the report and the members' logs to
 /// `report_dir`, which must be empty. Nothing runs unless `report_dir` and every path in `secret`
 /// (the plan's own file) are hidden from every member. A member starts only with its whole time
-/// limit left before `until` and its reserve free where it writes.
+/// limit left before `until` and its reserve free where it writes. A member whose standard output
+/// goes to a file has that file afterwards, empty when it did not start or its sandbox did not
+/// open it, so that the worker's copy back finds every member's file and one member's fault is
+/// never another's.
 pub fn supervise(
     plan: &Plan,
     plan_sha256: &str,
@@ -81,6 +84,7 @@ pub(super) fn supervise_with(
                     .write(true)
                     .create_new(true)
                     .open(log_path(report_dir, position))?;
+                stdout_file(planned)?;
                 MemberResult {
                     position,
                     not_started: Some(why),
@@ -168,6 +172,26 @@ pub(super) fn free_of(bavail: u64, frsize: u64, files: u64, favail: u64) -> Free
     }
 }
 
+/// Make the member's standard output file, empty, unless its sandbox made it. Only the supervisor
+/// writes there: every member hides the directory.
+fn stdout_file(planned: &PlannedCommand) -> anyhow::Result<()> {
+    let Some(path) = &planned.stdout_to else {
+        return Ok(());
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(anyhow::anyhow!(
+            "the standard output file {} cannot be made: {e}",
+            path.display()
+        )),
+    }
+}
+
 fn run_member(
     position: usize,
     planned: &PlannedCommand,
@@ -186,6 +210,7 @@ fn run_member(
             Some(format!("the member's sandbox could not run: {e}")),
         ),
     };
+    stdout_file(planned)?;
     // A member that wrote to a full volume fails the way a wrong proof does (Lean exits 1 on
     // ENOSPC). Another member, or a volume sized for the group, can fill it, so an unsuccessful
     // end below the reserve is a fault, which is no verdict.

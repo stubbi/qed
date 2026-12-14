@@ -26,6 +26,11 @@ pub const VOLUME_MOUNT: &str = "/volume";
 /// Where a step whose standard output goes to a file writes it; the step's own directory on the
 /// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
 pub const STEP_OUT: &str = "/qed-step";
+/// Where a batch pod mounts its own directory on the volume ([`batch_dir`]): the plan, the report
+/// with the members' logs, and each member's standard output (ADR 0046, decision 3).
+pub const BATCH_DIR: &str = "/qed-batch";
+/// How much longer a batch pod may live than its supervisor: its container's start and the report.
+const BATCH_POD_MARGIN: Duration = Duration::from_secs(300);
 
 pub(super) const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
 /// How much longer a Job may live than its pod: the time to find a node and pull the image.
@@ -110,6 +115,8 @@ pub struct JobSettings {
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
+    /// A member command's limit in a batch pod (`QED_PAIR_GROUP_STEP_SECS`, ADR 0046).
+    pub batch_step: Duration,
 }
 
 impl JobSettings {
@@ -130,8 +137,14 @@ impl JobSettings {
 
     /// A step's copy Jobs run in turn with it and can need more memory than a small step.
     pub(super) fn step_reservation_of(&self, cmd: &Command) -> anyhow::Result<u64> {
-        Ok(self.step_memory_of(cmd)?.max(bytes(COLLECT_MEMORY)?))
+        reservation(self.step_memory_of(cmd)?)
     }
+}
+
+/// What a pod of `memory` bytes holds of its run's memory: its copy Jobs run in turn with it and
+/// can need more than it.
+pub(super) fn reservation(memory: u64) -> anyhow::Result<u64> {
+    Ok(memory.max(bytes(COLLECT_MEMORY)?))
 }
 
 /// A quantity rounded up to the unit used by pod requests and the run's memory semaphore.
@@ -560,6 +573,113 @@ pub fn step_dir(seq: u32) -> String {
     format!(".qed/steps/{seq}")
 }
 
+/// A batch's own directory on the volume, mounted at [`BATCH_DIR`] in its pod.
+pub fn batch_dir(seq: u32) -> String {
+    format!(".qed/batches/{seq}")
+}
+
+/// A member of a batch pod: its command as the plan names it, and its mounts of the run's volume.
+pub struct BatchMember {
+    pub cmd: Command,
+    pub mounts: Vec<Mount>,
+}
+
+/// What a batch pod may take: `seconds` for its supervisor, and the margin for its start.
+pub(super) fn batch_pod_deadline(seconds: u64) -> Duration {
+    Duration::from_secs(seconds) + BATCH_POD_MARGIN
+}
+
+/// The Job of one batch of a pair group (ADR 0046, decision 3): `qed-verify batch` with the plan
+/// of SHA-256 `plan_sha256` in [`BATCH_DIR`], allowed `seconds`. The pod is made as a step's pod is
+/// and requests `memory`, enough for its largest member, since the members run one after another.
+/// It mounts every member's paths where a step pod of the member's own would, each member's
+/// scratch directories as empty directories of their own, the environment image the members share,
+/// and the batch's own directory.
+#[allow(clippy::too_many_arguments)]
+pub fn batch_job(
+    s: &JobSettings,
+    name: &str,
+    run: &str,
+    claim: &str,
+    seq: u32,
+    members: &[BatchMember],
+    plan_sha256: &str,
+    seconds: u64,
+    memory: u64,
+) -> anyhow::Result<Job> {
+    let first = members
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("a batch has no member"))?;
+    let label = step_label(&first.cmd);
+    anyhow::ensure!(
+        !first.cmd.network,
+        "a batch pod has no network; a step with one runs alone"
+    );
+    let library = step_environment(s, &first.cmd)?;
+    let mut mounts: Vec<&Mount> = Vec::new();
+    for m in members {
+        anyhow::ensure!(
+            step_label(&m.cmd) == label,
+            "the members of a batch share one network and admission class"
+        );
+        anyhow::ensure!(
+            step_environment(s, &m.cmd)? == library,
+            "the members of a batch read one environment"
+        );
+        mounts.extend(&m.mounts);
+    }
+    // Parents first, as for a step.
+    mounts.sort_by_key(|m| m.path.components().count());
+    let mut volume_mounts: Vec<Value> = mounts
+        .iter()
+        .map(|m| json!({"name": "run", "mountPath": m.path.display().to_string(), "subPath": m.sub, "readOnly": !m.writable}))
+        .collect();
+    volume_mounts.push(json!({"name": "run", "mountPath": BATCH_DIR, "subPath": batch_dir(seq), "readOnly": false}));
+    volume_mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    if let Some((id, _)) = library {
+        volume_mounts.push(json!({
+            "name": "environment", "mountPath": crate::config::environment_root(id),
+            "subPath": format!("opt/env/{id}"), "readOnly": true
+        }));
+    }
+    let mut volumes = Vec::new();
+    for (k, m) in members.iter().enumerate() {
+        for (i, p) in m.cmd.scratch.iter().enumerate() {
+            let name = format!("scratch-{k}-{i}");
+            volume_mounts.push(
+                json!({"name": name, "mountPath": p.display().to_string(), "readOnly": false}),
+            );
+            volumes.push(json!({"name": name, "emptyDir": {"sizeLimit": "1Gi"}}));
+        }
+    }
+    if let Some((_, image)) = library {
+        volumes.push(json!({
+            "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
+        }));
+    }
+    let memory = format!("{}Mi", memory.div_ceil(1 << 20));
+    let container = json!({
+        "name": "batch",
+        "image": s.image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": [VERIFY_BIN, "batch", "--plan", format!("{BATCH_DIR}/plan.json"),
+            "--plan-sha256", plan_sha256, "--report", format!("{BATCH_DIR}/report"),
+            "--seconds", seconds.to_string()],
+        "workingDir": "/tmp",
+        "env": [{"name": "HOME", "value": "/tmp"}],
+        "resources": {"requests": {"cpu": s.step_cpu, "memory": memory, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": memory, "ephemeral-storage": "8Gi"}},
+        "securityContext": container_security(),
+        "volumeMounts": volume_mounts,
+    });
+    let deadline = batch_pod_deadline(seconds);
+    let mut pod = pod_spec(s, deadline, container, claim, "4Gi");
+    if let Some(all) = pod["volumes"].as_array_mut() {
+        all.extend(volumes);
+    }
+    job(s, name, run, label, deadline, pod)
+}
+
 /// A `collect` Job: `qed-verify collect` with the plan at `plan_url`, the whole volume mounted.
 pub fn collect_job(
     s: &JobSettings,
@@ -616,6 +736,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         stage_codec_canary: false,
         warm_library: None,
         pull_secret: None,
+        batch_step: Duration::from_secs(600),
     }
 }
 

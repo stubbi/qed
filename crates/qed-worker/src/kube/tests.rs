@@ -6,6 +6,7 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod batch;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -129,6 +130,9 @@ struct FakeCluster {
     /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
     /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
     simulate: Option<fn(&Path) -> i32>,
+    /// Run after a batch pod's supervisor with the batch's directory on the volume; a code it
+    /// gives is the pod's exit code instead.
+    after_batch: Option<fn(&Path) -> Option<i32>>,
 }
 
 impl FakeCluster {
@@ -280,6 +284,15 @@ impl Cluster for FakeCluster {
         let (code, text) =
             if j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] == "collect" {
                 self.run_collect(&vol, &pod["containers"][0]).await
+            } else if pod["containers"][0]["command"][1] == "batch" {
+                let (mut code, text) = match &self.runsc {
+                    Some(runsc) => runsc.run(&vol, pod),
+                    None => batch::supervise_without_sandbox(&vol, pod),
+                };
+                if let Some(after) = self.after_batch {
+                    code = after(&batch::batch_dir_on(&vol, pod)).unwrap_or(code);
+                }
+                (code, text)
             } else if let Some(step) = self.simulate {
                 (step(&vol), String::new())
             } else {
@@ -354,6 +367,7 @@ fn setup_with(
         runsc,
         deleted: Mutex::new(vec![]),
         simulate: None,
+        after_batch: None,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -395,6 +409,7 @@ fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
         runsc: None,
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
+        after_batch: None,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -2658,6 +2673,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         runsc: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
+        after_batch: None,
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
