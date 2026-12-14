@@ -36,8 +36,9 @@ pub struct LibraryReplayRecord {
     /// The attempt this record ends (ADR 0048, decision 4). The worker's replay loop sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
-    /// Runs of the root cut off without a record before this one: its worker stopped, or the
-    /// cluster had no room for a step's retry with more memory. The worker's replay loop sets it.
+    /// Runs of the root cut off without a record before this one: its worker stopped, whether it
+    /// was told to or killed, or the cluster had no room for a step's retry with more memory. The
+    /// worker's replay loop sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruptions: Option<u32>,
 }

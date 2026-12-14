@@ -806,3 +806,65 @@ async fn a_roots_steps_may_run_again_with_more_memory() {
         16 << 30
     );
 }
+
+/// A root's run cut off because its worker was told to stop (a deploy, SIGTERM) is put back
+/// without a record. It counts as an interruption, so the root's passing record says so. From the
+/// round-2 security review of stubbi/qed#279.
+#[tokio::test]
+async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    let root = &rt.plan[0];
+    let sha = root.modules_sha256();
+    let row = db::Root {
+        image_sha256: &rt.identity.image_sha256,
+        kernels_sha256: &rt.identity.kernels_sha256,
+        root: &root.root,
+        modules_sha256: &sha,
+        environment_id: &rt.identity.environment,
+        kernel_profile: &rt.identity.kernels.kernel_profile,
+        modules: &root.modules,
+        mode: rt.mode.as_str(),
+    };
+    let run_id = Uuid::new_v4();
+    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let (stop, cancel) = tokio::sync::watch::channel(false);
+    stop.send(true).unwrap();
+    run_root(&app, &rt, root, run_id, claim, cancel)
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("select state from library_replays where root = $1")
+        .bind(&root.root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if state == "pass" {
+        // The root finished before the stop reached it; nothing was cut off.
+        return;
+    }
+    assert_eq!(state, "waiting", "the run was cut off");
+    sqlx::query("update library_replays set run_after = now() where state = 'waiting'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_all(&app, &rt).await;
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where root = $1")
+            .bind(&root.root)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["result"], "pass");
+    assert_eq!(
+        record["interruptions"], 1,
+        "one run of the root was cut off when its worker stopped"
+    );
+    assert_eq!(record["attempt"], 1);
+}

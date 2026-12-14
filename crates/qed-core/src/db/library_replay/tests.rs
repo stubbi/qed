@@ -771,9 +771,11 @@ async fn a_retry_without_room_uses_an_interruption() {
 
 /// A new key leaves the old key's rows as they are. One left running by a worker that stopped
 /// would keep its run's Jobs and volume from the reaper forever, so the replay under the new key
-/// ends it. A row whose worker is alive, and a row of another image, are left alone.
+/// puts it back as interrupted: the stop says nothing about the root, and a return to the old key
+/// runs it on the same attempt. A row whose worker is alive, and a row of another image, are left
+/// alone.
 #[tokio::test]
-async fn a_root_left_running_under_other_kernels_is_ended() {
+async fn a_root_left_running_under_other_kernels_is_put_back() {
     let Some(pool) = testdb::pool().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -816,11 +818,228 @@ async fn a_root_left_running_under_other_kernels_is_ended() {
     let mut kept = vec![runs[1].to_string(), runs[2].to_string()];
     kept.sort();
     assert_eq!(running, kept);
-    let (state, reason): (String, String) =
-        sqlx::query_as("select state, reason from library_replays where root = 'A'")
+    let (state, attempts, interruptions, reason): (String, i32, i32, String) = sqlx::query_as(
+        "select state, attempts, interruptions, reason from library_replays where root = 'A'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), attempts, interruptions), ("waiting", 0, 1));
+    assert!(reason.contains("other kernels"), "{reason}");
+}
+
+/// A stop seen under other kernels uses no attempt of the root (a revert of a key change, then
+/// its revert). From the round-2 security review of stubbi/qed#279.
+#[tokio::test]
+async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "new", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "update library_replays set lease_expires_at = now() - interval '1 second'
+         where state = 'running'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The reverted worker replays the image under other kernels.
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &"c".repeat(64))
+            .await
+            .unwrap(),
+        1
+    );
+    run_after_now(&pool).await;
+    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "new-again", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        again,
+        Claim {
+            attempt: 1,
+            interruptions: 1
+        }
+    );
+}
+
+/// Interruptions counted under other kernels count against the cap like any other. A root put
+/// back that way with none left still ends in a recorded fault once its own key's worker stops on
+/// its last attempt.
+#[tokio::test]
+async fn interruptions_seen_under_other_kernels_still_end_in_a_recorded_fault() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "w", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let expire = "update library_replays set lease_expires_at = now() - interval '1 second'
+                  where state = 'running'";
+    sqlx::query("update library_replays set attempts = $1, interruptions = $2")
+        .bind(MAX_ATTEMPTS)
+        .bind(MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &"c".repeat(64))
+            .await
+            .unwrap(),
+        1
+    );
+    run_after_now(&pool).await;
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60)
+            .await
+            .unwrap(),
+        Some(MAX_ATTEMPTS),
+        "the same attempt runs again"
+    );
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w3", 60)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        1
+    );
+    let (state, record): (String, Option<Value>) =
+        sqlx::query_as("select state, record from library_replays")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(state, "fault");
-    assert!(reason.contains("other kernels"), "{reason}");
+    assert_eq!(record.unwrap()["schema"], ABANDONED_SCHEMA);
+}
+
+/// `end_abandoned` under one key touches only expired `running` rows of its image. Settled and
+/// waiting rows of other keys keep their state, attempts and record. From the round-2 security
+/// review of stubbi/qed#279.
+#[tokio::test]
+async fn end_abandoned_leaves_settled_and_waiting_rows_of_other_keys() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let old = |root: &str| Planned {
+        kernels: "c".repeat(64),
+        ..Planned::new(root, &[root])
+    };
+    let rows = [old("P"), old("F"), old("Q"), old("W"), old("L")];
+    let mut runs = Vec::new();
+    for p in &rows {
+        let run = Uuid::new_v4();
+        claim(&pool, &p.row(), run, "old", 600)
+            .await
+            .unwrap()
+            .unwrap();
+        runs.push(run);
+    }
+    for (i, state) in [(0, "pass"), (1, "fail"), (2, "fault")] {
+        let (sha, rec) = record(&rows[i].root, state);
+        assert!(
+            finish(&pool, runs[i], "old", state, "r", &sha, &rec)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(put_back(&pool, runs[3], "old", "no room", 0).await.unwrap());
+    let snapshot = || async {
+        sqlx::query_as::<_, (String, String, i32, i32, Option<String>)>(
+            "select root, state, attempts, interruptions, record_sha256 from library_replays
+             order by root",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot().await;
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(snapshot().await, before);
+}
+
+/// A worker told to stop puts its root back (`run_root`'s `cancel`). That run was cut off without
+/// a record, so it counts as an interruption, and it uses no attempt. From the round-2 security
+/// review of stubbi/qed#279.
+#[tokio::test]
+async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let run = Uuid::new_v4();
+    super::claim(&pool, &a.row(), run, "w", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        put_back_stopped(&pool, run, "w", "the worker stopped")
+            .await
+            .unwrap()
+    );
+    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        again,
+        Claim {
+            attempt: 1,
+            interruptions: 1
+        },
+        "the first run was cut off when its worker stopped"
+    );
+    // With no interruption left, a stopping worker still puts the root back: the run cannot be
+    // recorded, and the stop is not the root's.
+    sqlx::query("update library_replays set interruptions = $1")
+        .bind(MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let run = Uuid::new_v4();
+    sqlx::query("update library_replays set run_id = $1")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        put_back_stopped(&pool, run, "w2", "the worker stopped")
+            .await
+            .unwrap()
+    );
+    let (state, attempts, interruptions): (String, i32, i32) =
+        sqlx::query_as("select state, attempts, interruptions from library_replays")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), attempts, interruptions),
+        ("waiting", 0, MAX_INTERRUPTIONS + 1)
+    );
 }

@@ -17,12 +17,14 @@ use crate::library_replay::{LibraryReplayRef, LibraryReplaySet, RootOutcome, SET
 /// Attempts that reach a verdict or a fault before a root's fault stays.
 pub const MAX_ATTEMPTS: i32 = 3;
 
-/// Runs of a root that use no attempt though they ended without a record: its worker stopped
-/// renewing the lease and the next took the root over, or the cluster had no room for a step's
-/// retry with more memory than a step asks for. Neither says anything about the root, so the root
-/// runs again on the same attempt. Each later interruption uses an attempt, so a root that itself
+/// Runs of a root that use no attempt though they ended without a record. Its worker stopped:
+/// told to, it puts the root back ([`put_back_stopped`]); killed, the next worker takes the root
+/// over when the lease runs out, or puts it back if it replays other kernels ([`end_abandoned`]).
+/// Or the cluster had no room for a step's retry with more memory than a step asks for. None of
+/// these says anything about the root, so the root runs again on the same attempt. Once a root's
+/// interruptions are used, a takeover or a refused retry uses an attempt, so a root that itself
 /// stops the worker ends as a recorded fault after `MAX_INTERRUPTIONS + MAX_ATTEMPTS` runs (ADR
-/// 0048, decision 4).
+/// 0048, decision 4). A stop the worker was told of, or saw under other kernels, never uses one.
 ///
 /// Forty is a backstop, sized for the worst hours measured. The model: restarts come at random, at
 /// a mean interval `m`, so a run of `d` minutes is cut off with probability `1 - exp(-d / m)`, and
@@ -37,8 +39,7 @@ pub const MAX_ATTEMPTS: i32 = 3;
 /// attempts.
 pub const MAX_INTERRUPTIONS: i32 = 40;
 
-/// The record of a root no worker finished: its last attempt's worker stopped renewing the lease,
-/// or the worker now replays the image under other kernels.
+/// The record of a root no worker finished: its last attempt's worker stopped renewing the lease.
 pub const ABANDONED_SCHEMA: &str = "qed.library-replay-abandoned/v1";
 
 /// One root of a replay, as the worker plans it.
@@ -228,21 +229,60 @@ pub async fn put_back_interrupted(
     Ok(r.rows_affected() == 1)
 }
 
-/// End as a fault every root of the image whose worker stopped renewing its lease, where nothing
-/// else would ever end it: under `kernels_sha256`, a root with neither an interruption nor an
-/// attempt left; under any other kernels, every one, since this worker replays the image under
-/// `kernels_sha256` only. A row left running keeps its run's Jobs and volume from the reaper. Its
-/// record is the reason. Returns how many.
+/// Put back a running root whose worker was told to stop (a deploy, SIGTERM) before the root
+/// ended. The run is cut off without a record, so it counts as an interruption and uses no
+/// attempt, with or without interruptions left: the stop is not the root's, and the run cannot be
+/// recorded. It may be claimed again at once. False when the root is no longer this worker's.
+pub async fn put_back_stopped(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker: &str,
+    why: &str,
+) -> anyhow::Result<bool> {
+    let why: String = why.chars().take(4000).collect();
+    let r = sqlx::query(
+        "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
+                interruptions = interruptions + 1,
+                reason = $3, worker = null, lease_expires_at = null,
+                run_after = now(), updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running'",
+    )
+    .bind(run_id)
+    .bind(worker)
+    .bind(&why)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Settle every root of the image whose worker stopped renewing its lease, where nothing else
+/// would. Under `kernels_sha256`, a root with neither an interruption nor an attempt left ends as
+/// a fault, with the reason as its record. Under any other kernels, which this worker never
+/// replays, every such root goes back as interrupted, `waiting` without using an attempt: the stop
+/// says nothing about the root, and a return to those kernels runs it on the same attempt. Either
+/// way the row leaves `running`, so the reaper frees its run's Jobs and volume. Returns how many.
 pub async fn end_abandoned(
     pool: &PgPool,
     image_sha256: &str,
     kernels_sha256: &str,
 ) -> anyhow::Result<u64> {
-    let rows: Vec<(Uuid, String, String, i32, bool)> = sqlx::query_as(
-        "select run_id, root, modules_sha256, interruptions, kernels_sha256 = $2
-         from library_replays
-         where image_sha256 = $1 and state = 'running' and lease_expires_at < now()
-           and (kernels_sha256 <> $2 or (attempts >= $3 and interruptions >= $4))",
+    let put_back = sqlx::query(
+        "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
+                interruptions = interruptions + 1,
+                reason = 'the worker stopped renewing its lease, and the image is now replayed \
+                          under other kernels',
+                worker = null, lease_expires_at = null, run_after = now(), updated_at = now()
+         where image_sha256 = $1 and kernels_sha256 <> $2 and state = 'running'
+           and lease_expires_at < now()",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .execute(pool)
+    .await?;
+    let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+        "select run_id, root, modules_sha256, interruptions from library_replays
+         where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
+           and lease_expires_at < now() and attempts >= $3 and interruptions >= $4",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
@@ -250,19 +290,13 @@ pub async fn end_abandoned(
     .bind(MAX_INTERRUPTIONS)
     .fetch_all(pool)
     .await?;
-    let mut ended = 0;
-    for (run_id, root, modules_sha256, interruptions, current) in rows {
-        let reason = if current {
-            format!(
-                "the root's run was cut off without a record {} times, the last time when its \
-                 worker stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts",
-                interruptions + 1
-            )
-        } else {
-            "the worker stopped renewing its lease, and the image is now replayed under other \
-             kernels"
-                .to_string()
-        };
+    let mut ended = put_back.rows_affected();
+    for (run_id, root, modules_sha256, interruptions) in rows {
+        let reason = format!(
+            "the root's run was cut off without a record {} times, the last time when its worker \
+             stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts",
+            interruptions + 1
+        );
         let record = serde_json::json!({
             "schema": ABANDONED_SCHEMA, "root": root,
             "modules_sha256": modules_sha256, "result": "fault", "reason": reason,
@@ -290,7 +324,7 @@ pub async fn end_abandoned(
 pub struct RootRow {
     pub outcome: RootOutcome,
     pub attempts: i32,
-    /// Runs of the root cut off without a record for a reason outside it ([`MAX_INTERRUPTIONS`]).
+    /// Runs of the root cut off without a record ([`MAX_INTERRUPTIONS`]).
     pub interruptions: i32,
     pub claimable: bool,
 }

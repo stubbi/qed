@@ -229,7 +229,7 @@ const AFTER_ERROR: Duration = Duration::from_secs(30);
 const ROOM_BACKOFF_SECS: i64 = 60;
 
 /// Run the replay's roots one at a time until `stop`. On `cancel` a running root is put back
-/// without using its attempt.
+/// without using its attempt, as an interruption.
 pub async fn replay_loop(
     app: Arc<App>,
     rt: Arc<Runtime>,
@@ -265,7 +265,8 @@ async fn next(
     let ended = db::end_abandoned(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     if ended > 0 {
         tracing::warn!(environment = %id.environment, ended,
-            "library replay roots whose last attempt's worker stopped are faults");
+            "library replay roots a stopped worker left running are faults, or waiting under \
+             their own kernels");
     }
     let rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let sealed = seal(app, rt).await?;
@@ -459,7 +460,7 @@ async fn run_root(
     hb.abort();
     app.executor.finish(work_dir.path()).await;
     let Some(ran) = ran else {
-        db::put_back(&app.pool, run_id, &worker, "the worker stopped", 0).await?;
+        db::put_back_stopped(&app.pool, run_id, &worker, "the worker stopped").await?;
         return Ok(());
     };
     if let Some(refusal) = executor.refused() {
