@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 pub const NOBODY: u32 = 65534;
 /// Maximum chunks buffered between a step's output reader and its consumer.
 pub const LOG_QUEUE_CHUNKS: usize = 16;
-/// The first bytes of a step's output that its classifier reads.
-pub const LOG_HEAD_BYTES: usize = 256 * 1024;
 /// Only the exact counted replay canary uses this lower tier and its full-limit retry.
 pub const REPLAY_MEMORY_CANARY_BYTES: u64 = 5 << 30;
 pub const REPLAY_MEMORY_FULL_BYTES: u64 = 10 << 30;
@@ -157,7 +155,9 @@ where
     let drain = async {
         let mut head = Vec::new();
         while let Some(chunk) = rx.recv().await {
-            let keep = chunk.len().min(LOG_HEAD_BYTES.saturating_sub(head.len()));
+            let keep = chunk
+                .len()
+                .min((256usize * 1024).saturating_sub(head.len()));
             head.extend_from_slice(&chunk[..keep]);
             let _ = log.send(chunk).await;
         }
