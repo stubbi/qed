@@ -627,9 +627,7 @@ fn check_completed(
         );
         if k.counts {
             ensure!(
-                k.argv == [binary.clone(), "--fresh".into(), "{root}".into()]
-                    && s.command == [binary.clone(), "--fresh".into(), ROOT_MODULE.into()]
-                    && s.outputs.get("input").and_then(Value::as_str) == Some("fresh"),
+                super::replayed_fresh_root(k, s)?,
                 "base counted kernel {} did not replay the full fresh root",
                 k.name
             );

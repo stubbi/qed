@@ -1837,6 +1837,28 @@ fn kernel_commands(mut commands: Vec<Vec<String>>) -> Vec<String> {
     argv
 }
 
+/// Whether kernel step `s` is the counted fresh kernel `k` replaying the whole closure of
+/// [`crate::env::ROOT_MODULE`] (the registry capture, the dependency capture and its trial): its
+/// command is `k`'s own argv with `{root}` replaced by the root, argument for argument. A kernel
+/// whose argv does not name `--fresh` and `{root}` once each is refused.
+pub(super) fn replayed_fresh_root(k: &KernelSpec, s: &StepRecord) -> anyhow::Result<bool> {
+    let count = |arg: &str| k.argv.iter().filter(|a| *a == arg).count();
+    anyhow::ensure!(
+        k.input == KernelInput::Fresh && k.counts && count("--fresh") == 1 && count("{root}") == 1,
+        "kernel {} is not a counted fresh kernel that names `--fresh` and `{{root}}` once each",
+        k.name
+    );
+    let expected: Vec<&str> = k
+        .argv
+        .iter()
+        .map(|a| match a.as_str() {
+            "{root}" => crate::env::ROOT_MODULE,
+            a => a,
+        })
+        .collect();
+    Ok(s.command == expected && s.outputs.get("input").and_then(Value::as_str) == Some("fresh"))
+}
+
 /// Whether counted kernels read the run's compiled modules (module or fresh replay).
 fn reads_modules(env: &Environment) -> bool {
     env.kernels
@@ -5674,6 +5696,116 @@ mod tests {
             why.ends_with("second final diagnostic"),
             "keep ordinary diagnostic behavior: {why}"
         );
+    }
+
+    /// The registry capture, the dependency capture and its trial accept a counted fresh kernel's
+    /// step only as the environment's own command for `QedRoot`, argument for argument.
+    #[test]
+    fn a_fresh_root_replay_is_the_kernels_own_command() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let step = |command: Vec<String>, input: &str| StepRecord {
+            idx: 1,
+            name: "kernel:k".into(),
+            kind: StepKind::Kernel,
+            command,
+            image: String::new(),
+            sandbox: String::new(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: Some(0),
+            signal: None,
+            verdict: StepVerdict::Ok,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: BTreeMap::from([("input".into(), json!(input))]),
+        };
+        let root = |k: &KernelSpec| -> Vec<String> {
+            k.argv
+                .iter()
+                .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                .collect()
+        };
+        let counted: Vec<&KernelSpec> = core.kernels.iter().filter(|k| k.counts).collect();
+        assert_eq!(counted.len(), 2);
+        for k in &counted {
+            assert!(
+                replayed_fresh_root(k, &step(root(k), "fresh")).unwrap(),
+                "{}",
+                k.name
+            );
+            assert!(!replayed_fresh_root(k, &step(root(k), "module")).unwrap());
+        }
+        let l4l = counted
+            .iter()
+            .find(|k| k.argv[0].ends_with("/qed-lean4lean"))
+            .unwrap();
+        let good = root(l4l);
+        assert_eq!(
+            good,
+            [
+                l4l.argv[0].as_str(),
+                "--config:whnf=1000000000",
+                "--fresh",
+                crate::env::ROOT_MODULE
+            ]
+        );
+        let edit = |f: &dyn Fn(&mut Vec<String>)| {
+            let mut c = good.clone();
+            f(&mut c);
+            replayed_fresh_root(l4l, &step(c, "fresh")).unwrap()
+        };
+        assert!(
+            !edit(&|c| c.push("--config:whnf=1".into())),
+            "an extra argument"
+        );
+        assert!(!edit(&|c| c.insert(1, "-v".into())), "an extra flag");
+        assert!(
+            !edit(&|c| {
+                c.remove(1);
+            }),
+            "a missing argument"
+        );
+        assert!(!edit(&|c| c.swap(1, 2)), "a reordered argument");
+        assert!(
+            !edit(&|c| c[1] = "--config:whnf=100000".into()),
+            "a changed fuel"
+        );
+        assert!(!edit(&|c| c[3] = "Other".into()), "another root");
+        assert!(!edit(&|c| c[0] = "/bin/true".into()), "another binary");
+        // A kernel that names `--fresh` or `{root}` other than once is not a fresh root replay.
+        let spec = |f: &dyn Fn(&mut KernelSpec)| {
+            let mut k = (*l4l).clone();
+            f(&mut k);
+            replayed_fresh_root(&k, &step(good.clone(), "fresh"))
+        };
+        for (why, f) in [
+            (
+                "--fresh twice",
+                &(|k: &mut KernelSpec| k.argv.push("--fresh".into())) as &dyn Fn(&mut KernelSpec),
+            ),
+            ("--fresh missing", &|k: &mut KernelSpec| {
+                k.argv.retain(|a| a != "--fresh")
+            }),
+            ("{root} twice", &|k: &mut KernelSpec| {
+                k.argv.push("{root}".into())
+            }),
+            ("{root} missing", &|k: &mut KernelSpec| {
+                k.argv.retain(|a| a != "{root}")
+            }),
+            ("a module kernel", &|k: &mut KernelSpec| {
+                k.input = KernelInput::Module
+            }),
+            ("an advisory kernel", &|k: &mut KernelSpec| k.counts = false),
+        ] {
+            assert!(spec(f).is_err(), "{why}");
+        }
     }
 
     #[test]
