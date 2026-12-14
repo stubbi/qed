@@ -314,8 +314,10 @@ and the step memory of a run.
   n18, n19) and reports each module's parts, header and the constants of its last part; the
   trusted side checks that the report names exactly the root's modules and agrees with the files,
   and that a `=M` module has no constant. Then every counted module kernel on the root's targets,
-  one process per target (`per-module`) or one process for all (`shared`, ADR 0026). The module
-  check and each kernel step that use all of the step memory run once more with 16 GiB, the most
+  one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
+  step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
+  image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
+  The module check and each kernel step that use all of the step memory run once more with 16 GiB, the most
   the namespace's LimitRange allows a container, within the run's memory, before the step is a
   fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
   time, and a step that fell back is judged without its log, so a rejection found there is a
@@ -324,7 +326,7 @@ and the step memory of a run.
   result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
   SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
-  binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
+  binary, and the version of QED's own rules that run and judge a root, `library_replay::RULES`), the
   root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
   is tried again, three attempts in all; a wait for room uses no attempt. A run cut off without a
   record for a reason outside the root is an interruption: a worker told to stop puts the root

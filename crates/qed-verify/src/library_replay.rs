@@ -381,14 +381,19 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 
 /// The version of QED's own rules that turn a replay's output into a root's verdict: the listing
 /// and split of the modules (`library_modules`, `split`), the parts check (`module_parts`), the
-/// reading of `qed-modcheck`'s report with the `=M` rule, and the classifiers of a root's steps
-/// (`pipeline::library_replay`). It is part of `kernels_sha256`. Raise it with every change to
-/// them that can turn a root's pass, fail or fault into another, so that the image is replayed
-/// again under the new rules (ADR 0048).
+/// reading of `qed-modcheck`'s report with the `=M` rule, and the steps of a root with what they
+/// mount and the classifiers that judge them (`pipeline::library_replay`). It is part of
+/// `kernels_sha256`. Raise it with every change to them that can turn a root's pass, fail or
+/// fault into another, so that the image is replayed again under the new rules (ADR 0048).
 ///
 /// 2: a root's kernel step reads lean4lean's `at <declaration>: (kernel) …` lines, so a lean4lean
 /// rejection is a fail and its stops are faults (14 Dec 2026).
-pub const RULES: u32 = 2;
+///
+/// 3: a root's kernel steps mount the root's empty `scratch` directory read-only, so that the
+/// Kubernetes executor finds the run directory to run them in. Under 2 each of them faulted in
+/// the cluster before it ran, and a root that faulted three times stays a fault under its key
+/// (14 Dec 2026).
+pub const RULES: u32 = 3;
 
 /// The memory a root's `check:modules` or kernel step runs with once more after it used all of
 /// the step memory (`QED_STEP_MEMORY`, 10Gi in production): the most the LimitRange of namespace

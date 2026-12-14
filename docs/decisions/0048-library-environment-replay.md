@@ -9,7 +9,8 @@ packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026: a root's
 all of the step memory run once more with 16 GiB (decisions 2 and 6); a root's record names its
 attempt (decision 3); a run cut off by a worker that stopped, or by no room for that retry, uses
 no attempt of its root, up to a cap of its own, and a root reads lean4lean's error lines as it
-reads qed-leanchecker's (decision 4).
+reads qed-leanchecker's (decision 4). Amended again 14 Dec 2026: a root's kernel steps mount the
+root's empty `scratch` directory (decision 2), under `RULES` 3 (decision 3).
 
 ## Context
 
@@ -78,7 +79,13 @@ Three facts follow.
      one, or a report that disagrees, is a fault.
    - Every counted module kernel on the root's targets: one process per target (`per-module`), or
      every target in one process with one import (`shared`, ADR 0026, same verdicts). A kernel
-     step rejects only on a verdict its log shows (decision 4).
+     step rejects only on a verdict its log shows (decision 4). Each kernel step, and its
+     fallback, also mounts the root's empty `scratch` directory read-only. A root's lean path is
+     all the image's, and the Kubernetes executor runs a step in the run directory that one of
+     its paths names (`kube::spec::run_dir`). Without the mount every kernel step of the replay
+     of v4.33.1-fc-9097e2f9 faulted before it ran: "the step names no path under
+     /var/lib/qed/work" (14 Dec 2026). Local runs have no such check, so the roots had passed
+     there.
    - `check:modules` and each kernel step that uses all of the step memory (10 GiB) run once
      more with 16 GiB, the most the LimitRange of namespace qed-verify allows a container
      (`library_replay::ROOT_RETRY_MEMORY_BYTES`), before the step counts as a fault. The retry
@@ -97,8 +104,12 @@ Three facts follow.
    SHA-256 of `qed-modcheck`, each counted module kernel's descriptor (name, family, version,
    `from`, command) with the SHA-256 of its binary, and the version of QED's own rules that judge
    a root (`library_replay::RULES`: the listing and split of the modules, the parts check, the
-   reading of `qed-modcheck`'s report with the `=M` rule, and the classifiers of a root's steps).
-   A change to those rules that can change a root's verdict raises the version. A row of
+   reading of `qed-modcheck`'s report with the `=M` rule, and the steps of a root with what they
+   mount and the classifiers that judge them). A change to those rules that can change a root's
+   verdict raises the version. Version 2 reads lean4lean's lines (decision 4). Version 3 gives
+   each kernel step its `scratch` mount (decision 2). Under version 2 a root faulted on each of
+   its three attempts, which ends the replay under that key for good, so the fix needs a new key
+   for the image to be replayed again. A row of
    `library_replays` is one root: image, kernels, root, the SHA-256 of its modules. Running a root
    again with the same key reuses the row. Its record, `qed.library-replay/v2`, is in the blob
    store under its SHA-256. It names the attempt it ends and how many runs of the root were cut

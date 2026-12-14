@@ -146,6 +146,9 @@ pub async fn run_library_root(
         .await;
         for k in &mut prepared.commands {
             k.cmd.retry_memory = Some(crate::library_replay::ROOT_RETRY_MEMORY_BYTES);
+            // The Kubernetes executor runs a step in the run directory one of its paths names,
+            // and a root's lean path is all the image's. The fallback keeps this mount.
+            k.cmd.ro.push(w.join("scratch"));
         }
         let replayed = dispatch_kernels_judged(&rec, prepared, classify_library_kernel).await;
         rec.record_all(replayed)?;
