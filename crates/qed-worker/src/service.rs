@@ -156,13 +156,7 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
 /// runs left in the cluster, so that the next worker finds the quota free. What fails here the
 /// lease expiry and the next worker's reaper recover.
 async fn release(app: &app::App) {
-    let worker = &app.config.worker_id;
-    match tokio::time::timeout(
-        RELEASE_WAIT,
-        qed_core::db::jobs::release_held(&app.pool, worker, STOPPED),
-    )
-    .await
-    {
+    match tokio::time::timeout(RELEASE_WAIT, app::release_held(app, STOPPED)).await {
         Ok(Ok(0)) => return,
         Ok(Ok(n)) => tracing::info!(released = n, "put back the jobs that were still running"),
         Ok(Err(error)) => {

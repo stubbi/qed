@@ -41,7 +41,10 @@ fn identity(name: &str) -> String {
 /// With `shared`, its batches share a sandbox, and a batch gives the solution build of
 /// `batch fails` no outcome. With a pool, it notes for each command of a run alone the group its
 /// job names while it runs, which must be none: a run alone counts as the run it is. `finish`
-/// takes `finish_takes`.
+/// takes `finish_takes`. Each command that reads a `loud` solution logs `log_chunks` chunks of
+/// 64 KiB. After a batch failed,
+/// the next batch is refused for room with `refuse_after_failure`; with a job in `watched`, it
+/// first waits up to 10 s for that job to leave its group and notes what the job shows.
 #[derive(Default)]
 struct Steps {
     dirs: Mutex<Vec<PathBuf>>,
@@ -50,6 +53,34 @@ struct Steps {
     pool: Option<PgPool>,
     alone_groups: Mutex<Vec<Option<Uuid>>>,
     finish_takes: std::time::Duration,
+    log_chunks: usize,
+    refuse_after_failure: bool,
+    watched: Mutex<Option<Uuid>>,
+    batch_failed: std::sync::atomic::AtomicBool,
+    seen_during_group: Mutex<Vec<Shown>>,
+}
+
+/// What a job shows: its state, attempts, group, mark, and its abandoned runs.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct Shown {
+    state: String,
+    attempts: i32,
+    run_group: Option<Uuid>,
+    alone_only: bool,
+    abandoned: i64,
+}
+
+async fn shown(pool: &PgPool, job: Uuid) -> Shown {
+    sqlx::query_as(
+        "select state, attempts, run_group, alone_only,
+                (select count(*) from runs r where r.job_id = j.id and r.state = 'abandoned')
+                    as abandoned
+         from jobs j where id = $1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 impl Steps {
@@ -64,7 +95,7 @@ impl Steps {
 
 #[async_trait]
 impl Executor for Steps {
-    async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         let dir = cmd
             .rw
             .iter()
@@ -118,12 +149,41 @@ impl Executor for Steps {
             };
             std::fs::write(p, identity(name))?;
         }
+        if Self::solution(&cmd).contains("loud") {
+            for _ in 0..self.log_chunks {
+                let _ = log.send(vec![b'x'; 64 << 10]).await;
+            }
+        }
         Ok(outcome)
     }
     async fn run_batch(
         &self,
         batch: Vec<qed_verify::group::BatchCommand>,
     ) -> Vec<anyhow::Result<Outcome>> {
+        use std::sync::atomic::Ordering;
+        if self.batch_failed.load(Ordering::SeqCst) {
+            let watched = *self.watched.lock().unwrap();
+            if let (Some(pool), Some(job)) = (&self.pool, watched)
+                && self.seen_during_group.lock().unwrap().is_empty()
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let seen = loop {
+                    let seen = shown(pool, job).await;
+                    if seen.state != "running" || std::time::Instant::now() > deadline {
+                        break seen;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                self.seen_during_group.lock().unwrap().push(seen);
+            }
+            if self.refuse_after_failure {
+                let refusal = crate::room::NoRoom::new(
+                    "the quota has no room for a pod",
+                    std::time::Duration::from_secs(1),
+                );
+                return batch.iter().map(|_| Err(refusal.clone().into())).collect();
+            }
+        }
         let mut out = Vec::new();
         for c in batch {
             let builds_solution = c
@@ -134,6 +194,7 @@ impl Executor for Steps {
             out.push(
                 if self.shared && builds_solution && Self::solution(&c.cmd).contains("batch fails")
                 {
+                    self.batch_failed.store(true, Ordering::SeqCst);
                     Err(anyhow::anyhow!("the batch pod failed"))
                 } else {
                     self.run(c.cmd, c.log).await
@@ -452,6 +513,202 @@ async fn a_member_a_shared_batch_failed_goes_back_to_run_alone() {
     assert_no_run_alone_counted_in_a_group(&s);
 }
 
+/// Review of #274, round 2 (correctness L2, security L2): a member that a shared batch gave no
+/// outcome of its own goes back to the queue, marked to run alone, as soon as the group sends it
+/// alone, while the other members' runs go on. Its group run is abandoned then too.
+#[tokio::test]
+async fn a_member_a_shared_batch_failed_goes_back_before_its_group_ends() {
+    let Some(s) = setup_with(3, true).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    *s.steps.watched.lock().unwrap() = Some(jobs[1]);
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let seen = s.steps.seen_during_group.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [Shown {
+            state: "queued".into(),
+            attempts: 0,
+            run_group: None,
+            alone_only: true,
+            abandoned: 1,
+        }],
+        "while the group still ran"
+    );
+    for job in [jobs[0], jobs[2]] {
+        assert_eq!(ended(&s.pool, job).await.0, "done");
+    }
+    assert!(
+        s.app.sent_alone.held().is_empty(),
+        "it is back in the queue"
+    );
+}
+
+/// Review of #274, round 2 (security L2): a worker that stops while a member its group sent alone
+/// is not back in the queue yet puts it back with its mark. The others go back as they would.
+#[tokio::test]
+async fn a_worker_that_stops_keeps_the_mark_of_a_member_sent_alone() {
+    let Some(s) = setup(2).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "proves it").await,
+    ];
+    for _ in jobs {
+        claim(&s).await;
+    }
+    s.app.sent_alone.note(jobs[0]);
+    assert_eq!(
+        crate::app::release_held(&s.app, "stopped").await.unwrap(),
+        2
+    );
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, _, _) = ended(&s.pool, job).await;
+        assert_eq!((state.as_str(), attempts), ("queued", 0), "job {k}");
+        assert_eq!(member_state(&s.pool, job).await.1, k == 0, "job {k}");
+    }
+}
+
+/// The group's news reaches the worker at once: a member sent alone for a cause other than the
+/// room is noted before anything is awaited, once, and waits to be put back. A refusal for room
+/// is the cluster's: that member waits for room with the others, unless another batch failed it
+/// too.
+#[test]
+fn a_member_sent_alone_is_noted_at_once_and_a_room_refusal_is_not() {
+    use qed_verify::group::SentAlone as _;
+    let jobs: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let noted = super::SentAlone::default();
+    let sending = super::SendBack::new(jobs.clone(), &noted);
+    let no_room: anyhow::Error =
+        crate::room::NoRoom::new("no room", std::time::Duration::from_secs(1)).into();
+    sending.sent_alone(0, "the batch gave no outcome: no room", Some(&no_room));
+    assert!(noted.held().is_empty());
+    let failed = anyhow::anyhow!("the batch pod failed");
+    sending.sent_alone(1, "the batch gave no outcome", Some(&failed));
+    sending.sent_alone(1, "its sandbox in the batch did not run", None);
+    assert_eq!(noted.held(), [jobs[1]]);
+    sending.sent_alone(0, "it reached the batch's time limit", None);
+    let mut held = noted.held();
+    held.sort();
+    let mut expected = vec![jobs[0], jobs[1]];
+    expected.sort();
+    assert_eq!(held, expected);
+    assert_eq!(sending.alone(), [true, true, false]);
+    let waiting: Vec<usize> = sending.lock().waiting.iter().map(|(k, _)| *k).collect();
+    assert_eq!(waiting, [1, 0]);
+}
+
+/// A worker holds at most 1 GiB of members' logs, half of production's 2 GiB `/tmp`, whatever
+/// its slots: each group run gets an equal share.
+#[test]
+fn held_logs_stay_within_the_workers_bound() {
+    let production: std::collections::BTreeMap<String, usize> = [
+        ("S".to_string(), 1),
+        ("M".to_string(), 6),
+        ("L".to_string(), 1),
+        ("XL".to_string(), 0),
+    ]
+    .into();
+    assert_eq!(super::held_log_share(&production), 128 << 20);
+    for slots in [0, 1, 3, 8, 100, 4096] {
+        let classes = [("M".to_string(), slots)].into();
+        let share = super::held_log_share(&classes);
+        assert!(
+            share * slots.max(1) as u64 <= super::HELD_LOGS_PER_WORKER,
+            "{slots}"
+        );
+    }
+}
+
+/// Review of #274, round 2 (correctness L3, security L2): a room refusal later in the group run
+/// puts the other members back to wait for room, and the member a shared batch sent alone keeps
+/// its mark: it goes back to run alone, without a wait for room.
+#[tokio::test]
+async fn a_room_refusal_keeps_the_mark_of_a_member_sent_alone() {
+    let Some(mut s) = setup_with(3, true).await else {
+        return;
+    };
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        shared: true,
+        pool: Some(s.pool.clone()),
+        refuse_after_failure: true,
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, alone_only, room_waits): (String, i32, bool, i32) = sqlx::query_as(
+            "select state, attempts, alone_only, room_waits from jobs where id = $1",
+        )
+        .bind(job)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0), "member {k}");
+        if k == 1 {
+            assert_eq!((alone_only, room_waits), (true, 0), "member {k}");
+        } else {
+            assert_eq!((alone_only, room_waits), (false, 1), "member {k}");
+        }
+    }
+}
+
+/// Review of #274, round 2 (correctness L5, security L3(b)), and of #278, round 1 (security L1):
+/// a worker holds at most its share of members' logs per group run, an equal slice per member. A
+/// log that would pass its member's slice cannot be held, and that member goes back to run
+/// alone; the quiet member beside it keeps its group run.
+#[tokio::test]
+async fn a_loud_member_runs_alone_and_a_quiet_one_keeps_its_group() {
+    let Some(mut s) = setup_with(2, true).await else {
+        return;
+    };
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        shared: true,
+        pool: Some(s.pool.clone()),
+        log_chunks: 3,
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    // 4,096 slots leave each group run 256 KiB of the worker's held logs: 128 KiB per member,
+    // less than the loud member's 192 KiB log.
+    s.app.config.classes = [("M".to_string(), 4096)].into();
+    let a = account(&s.pool, "a").await;
+    let quiet = item(&s.pool, a, "proves it").await;
+    let loud = item(&s.pool, a, "loud, proves it").await;
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let (state, attempts, result, _) = ended(&s.pool, quiet).await;
+    let (_, alone_only) = member_state(&s.pool, quiet).await;
+    assert_eq!(
+        (state.as_str(), attempts, result.as_deref(), alone_only),
+        ("done", 1, Some("pass"), false)
+    );
+    let (state, attempts, result, _) = ended(&s.pool, loud).await;
+    let (_, alone_only) = member_state(&s.pool, loud).await;
+    assert_eq!(
+        (state.as_str(), attempts, result, alone_only),
+        ("queued", 0, None, true)
+    );
+}
+
 /// The group a job names and whether it must run alone.
 async fn member_state(pool: &PgPool, job: Uuid) -> (Option<Uuid>, bool) {
     sqlx::query_as("select run_group, alone_only from jobs where id = $1")
@@ -689,4 +946,100 @@ async fn items_of_two_accounts_run_apart() {
     crate::verify::run(&s.app, &lead).await.unwrap();
     let (state, attempts, _, _) = ended(&s.pool, other).await;
     assert_eq!((state.as_str(), attempts), ("queued", 0));
+}
+
+/// Fail the first put-back of a member in this test's schema. A sequence counts the tries, since
+/// a failed statement rolls back any table write.
+async fn fail_the_first_put_back(pool: &PgPool) {
+    for sql in [
+        "create sequence put_back_tries",
+        "create function fail_the_first_put_back() returns trigger language plpgsql as $$
+         begin
+           if new.alone_only and not old.alone_only
+              and nextval('put_back_tries') = 1 then
+             raise exception 'injected failure of the first put-back';
+           end if;
+           return new;
+         end $$",
+        "create trigger fail_the_first_put_back before update on jobs for each row
+         execute function fail_the_first_put_back()",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+}
+
+/// Review of #278, round 2 (correctness L1): a member whose early put-back failed goes back marked
+/// when the group run ends.
+#[tokio::test]
+async fn a_failed_early_put_back_is_retried_when_the_group_ends() {
+    let Some(s) = setup_with(3, true).await else {
+        return;
+    };
+    fail_the_first_put_back(&s.pool).await;
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let tries: i64 = sqlx::query_scalar("select last_value from put_back_tries")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(tries, 2, "the early put-back and its retry");
+    assert_eq!(
+        shown(&s.pool, jobs[1]).await,
+        Shown {
+            state: "queued".into(),
+            attempts: 0,
+            run_group: None,
+            alone_only: true,
+            abandoned: 1,
+        }
+    );
+    for job in [jobs[0], jobs[2]] {
+        assert_eq!(ended(&s.pool, job).await.0, "done");
+    }
+    assert!(s.app.sent_alone.held().is_empty());
+}
+
+/// Review of #278, round 2 (correctness L1): with a room refusal later in the group run, a member
+/// whose early put-back failed still goes back marked, without a wait for room.
+#[tokio::test]
+async fn a_failed_early_put_back_keeps_its_mark_through_a_room_refusal() {
+    let Some(mut s) = setup_with(3, true).await else {
+        return;
+    };
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        shared: true,
+        pool: Some(s.pool.clone()),
+        refuse_after_failure: true,
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    fail_the_first_put_back(&s.pool).await;
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, alone_only, room_waits): (String, i32, bool, i32) = sqlx::query_as(
+            "select state, attempts, alone_only, room_waits from jobs where id = $1",
+        )
+        .bind(job)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0), "member {k}");
+        let expected = if k == 1 { (true, 0) } else { (false, 1) };
+        assert_eq!((alone_only, room_waits), expected, "member {k}");
+    }
+    assert!(s.app.sent_alone.held().is_empty());
 }

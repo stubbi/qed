@@ -176,9 +176,10 @@ pub async fn leave_group(pool: &PgPool, job: Uuid, worker: &str) -> anyhow::Resu
 
 const REQUEUE_ALONE: &str = "with back as (
         update jobs set state = 'queued', attempts = greatest(attempts - 1, 0),
-               run_after = statement_timestamp(), locked_by = null, lease_expires_at = null,
-               run_group = null, alone_only = true, updated_at = statement_timestamp()
-        where id = $1 and locked_by = $2 and state = 'running'
+               run_after = least(run_after, statement_timestamp()), locked_by = null,
+               lease_expires_at = null, run_group = null, alone_only = true,
+               updated_at = statement_timestamp()
+        where id = $1 and locked_by = $2 and state = 'running' and run_group = $3
         returning id, payload
      ), left_behind as (
         update runs set state = 'abandoned', finished_at = now(), updated_at = now()
@@ -199,12 +200,20 @@ const REQUEUE_ALONE: &str = "with back as (
 /// Put back a member that leaves its group before its verdict, to run alone: it could not run in
 /// the group, or a batch that shared a sandbox gave it no outcome of its own. It goes back to the
 /// queue without using the attempt it was claimed for, its run in the group is abandoned, and it
-/// never joins a group again. The normal claim then runs it as a run of its own, within the
-/// room and a slot of the worker that claims it. Returns whether `worker` still held it.
-pub async fn requeue_alone(pool: &PgPool, job: Uuid, worker: &str) -> anyhow::Result<bool> {
+/// never joins a group again. It keeps its place in the queue, so its run alone waits for no item
+/// accepted after it. The normal claim then runs it as a run of its own, within the room and a
+/// slot of the worker that claims it. Returns whether `worker` still held it in `group`: a claim
+/// of the job alone, even by the same worker, is never put back.
+pub async fn requeue_alone(
+    pool: &PgPool,
+    job: Uuid,
+    worker: &str,
+    group: Uuid,
+) -> anyhow::Result<bool> {
     let back: i64 = sqlx::query_scalar(REQUEUE_ALONE)
         .bind(job)
         .bind(worker)
+        .bind(group)
         .fetch_one(pool)
         .await?;
     Ok(back == 1)
