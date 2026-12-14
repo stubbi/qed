@@ -26,6 +26,10 @@ pub(super) fn batch_dir_on(vol: &Path, pod: &Value) -> PathBuf {
     vol.join(mount["subPath"].as_str().unwrap())
 }
 
+/// What the fake cluster does after a batch pod's supervisor, with the batch's directory on the
+/// volume; a code it gives is the pod's exit code instead.
+type AfterBatch = fn(&Path) -> Option<i32>;
+
 /// A member whose command is this finds no room on the volume: the supervisor does not start it.
 const NO_ROOM: &str = "/qed-test/no-room";
 
@@ -115,7 +119,7 @@ pub(super) fn supervise_without_sandbox(vol: &Path, pod: &Value) -> (i32, String
 
 /// A group's run directory with `members` members, each `m<k>` with `in/source.txt` holding
 /// `secret-<k>`, an empty `out/` and `exports/`.
-fn setup_group(members: usize, after_batch: Option<fn(&Path) -> Option<i32>>) -> Setup {
+fn setup_group(members: usize, after_batch: Option<AfterBatch>) -> Setup {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -475,7 +479,7 @@ fn another_log(dir: &Path) -> Option<i32> {
 /// outcome, so the group runs each pair again alone.
 #[tokio::test]
 async fn a_batch_pod_or_report_that_does_not_check_out_gives_no_member_an_outcome() {
-    let cases: [(fn(&Path) -> Option<i32>, &str); 6] = [
+    let cases: [(AfterBatch, &str); 6] = [
         (failed, "did not succeed"),
         (no_report, "left no report"),
         (another_sandbox, "ran in"),
@@ -536,7 +540,7 @@ async fn a_batch_that_cannot_share_a_pod_makes_no_job() {
 /// record the batch and the sandbox; a pod that fails sends both to run alone.
 #[tokio::test]
 async fn a_pair_group_shares_one_pod_per_batch() {
-    for after in [None, Some(failed as fn(&Path) -> Option<i32>)] {
+    for after in [None, Some(failed as AfterBatch)] {
         let s = setup_group(2, after);
         let d = &s.dir;
         assert!(s.exec.batches_share_a_sandbox());

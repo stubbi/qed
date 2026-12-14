@@ -441,7 +441,7 @@ nodes full and queues short, which is what the lower bound needs.
    - **Bound the held logs per worker.** At most 1 GiB per worker, an equal share per group run
      (decision 5, "Held logs are bounded per worker").
 
-   The batch Job (`crates/qed-worker/src/kube/batch.rs`) settles what decision 3 left open. A
+   The batch Job (#281, `crates/qed-worker/src/kube/batch.rs`) settles what decision 3 left open. A
    member keeps 1 GiB and 10,000 inodes free on each filesystem it writes. The supervisor may take
    each member's limit and 15 s more (its sandbox's start, the end of its output, its log), and the
    pod 300 s more than the supervisor (its start, the report). The pod requests the largest
