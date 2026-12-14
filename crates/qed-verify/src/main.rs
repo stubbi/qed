@@ -541,6 +541,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 scratch: vec![],
                 prestage: None,
                 memory: None,
+                retry_memory: None,
                 replay_memory_canary: false,
                 replay_retry_deadline: None,
                 stage_codec_canary: false,

@@ -2440,6 +2440,67 @@ async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
     assert_eq!(cluster.jobs("step").len(), 3);
 }
 
+/// A library replay root's step that used all of the step memory runs once more with the memory
+/// the pipeline names for it, above the step memory and up to the run's (ADR 0048). A second
+/// overrun is reported at the larger limit.
+#[tokio::test]
+async fn a_step_runs_again_above_the_step_memory_when_its_command_asks() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    let more = |name: &str| Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &[name], &[], None)
+    };
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, log) = run(&exec, more("a")).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (None, Some(10 << 30))
+    );
+    assert!(
+        log.contains("[qed: the step used all of its 10240 MiB; it runs again with 16384 MiB]"),
+        "{log}"
+    );
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "16384Mi"]);
+
+    *cluster.out_of_memory.lock().unwrap() = 2;
+    let (o, _) = run(&exec, more("b")).await;
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (Some(16 << 30), Some(10 << 30))
+    );
+
+    // Without it, a step at the step memory runs once.
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, _) = run(&exec, step_in(&dir, &["c"], &[], None)).await;
+    assert_eq!(o.out_of_memory, Some(10 << 30));
+    assert_eq!(cluster.jobs("step").len(), 5);
+}
+
+/// The run's memory bounds the retry: its steps share one node and one budget (ADR 0024).
+#[tokio::test]
+async fn a_retry_above_the_step_memory_stays_within_the_runs_memory() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "12Gi".into();
+    });
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["a"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "12288Mi"]);
+}
+
 /// What a step writes only to its scratch directories is not copied back: no Job but its own.
 #[tokio::test]
 async fn a_step_with_only_scratch_to_write_copies_nothing_back() {
@@ -2952,6 +3013,19 @@ fn room_executor(
     KubeExecutor,
     PathBuf,
 ) {
+    room_executor_with(cluster, |_| {})
+}
+
+fn room_executor_with(
+    cluster: RoomCluster,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> (
+    tempfile::TempDir,
+    Arc<RoomCluster>,
+    Arc<MemoryStaging>,
+    KubeExecutor,
+    PathBuf,
+) {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -2963,8 +3037,9 @@ fn room_executor(
     std::fs::write(dir.join("in/a.txt"), b"x").unwrap();
     let cluster = Arc::new(cluster);
     let staging = Arc::new(MemoryStaging::default());
-    let exec =
-        KubeExecutor::with(cluster.clone(), staging.clone(), spec::test_settings(&work)).unwrap();
+    let mut settings = spec::test_settings(&work);
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     (root, cluster, staging, exec, dir)
 }
 
@@ -3114,6 +3189,41 @@ async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_e
     assert_eq!(timings.attempts[1].memory_limit_bytes, 14 << 30);
     assert_eq!(timings.attempts[1].job_out_of_memory, None);
     assert!(timings.attempts[1].job_elapsed_ms.is_some());
+}
+
+/// A retry with more than the step memory needs a node with that much free. Its refusal says how
+/// much, so that a library replay root counts it (ADR 0048); a retry within the step memory is
+/// refused as before.
+#[tokio::test]
+async fn a_refused_retry_above_the_step_memory_says_how_much() {
+    for (retry_memory, memory, marked) in [
+        (Some(16 << 30), None, Some(16 << 30)),
+        (None, Some(2 << 30), None),
+    ] {
+        let (_root, _, _, exec, dir) = room_executor_with(
+            RoomCluster {
+                refuse_jobs: Some("-0002-step"),
+                oom_first_step: true,
+                ..Default::default()
+            },
+            |s| {
+                s.step_memory = "10Gi".into();
+                s.run_memory = "20Gi".into();
+            },
+        );
+        let watched = crate::room::Watched::new(&exec);
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let cmd = Command {
+            retry_memory,
+            ..step_in(&dir, &["in"], &[], memory)
+        };
+        let error = watched.run(cmd, log).await.unwrap_err();
+        let refusal = watched.refused().unwrap();
+        assert_eq!(refusal.retry_memory, marked);
+        assert!(refusal.why.ends_with("-0002-step"), "{}", refusal.why);
+        let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
+        assert_eq!(timings.attempts.len(), 2);
+    }
 }
 
 /// Successful work does not count toward the limit on time refused for room.

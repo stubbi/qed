@@ -366,7 +366,9 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 - **Many faults.** Look at the reason of the first faulted step. "out of memory: the step used all
   of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
-  has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). Where
+  has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). A
+  library replay root's module check and kernel steps run once more with 16 GiB, bounded by
+  `QED_RUN_MEMORY`, so their limit in the reason is that (ADR 0048). Where
   that keeps happening, set `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at
   `QED_STEP_MEMORY` runs out, raise `QED_STEP_MEMORY` toward the namespace's LimitRange, and
   `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.

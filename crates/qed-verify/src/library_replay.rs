@@ -385,7 +385,17 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 /// (`pipeline::library_replay`). It is part of `kernels_sha256`. Raise it with every change to
 /// them that can turn a root's pass, fail or fault into another, so that the image is replayed
 /// again under the new rules (ADR 0048).
-pub const RULES: u32 = 1;
+///
+/// 2: a root's kernel step reads lean4lean's `at <declaration>: (kernel) …` lines, so a lean4lean
+/// rejection is a fail and its stops are faults (14 Dec 2026).
+pub const RULES: u32 = 2;
+
+/// The memory a root's `check:modules` or kernel step runs with once more after it used all of
+/// the step memory (`QED_STEP_MEMORY`, 10Gi in production): the most the LimitRange of namespace
+/// qed-verify allows a container (stubbi/cloud `deploy/apps/qed/namespaces.yaml`). The Kubernetes
+/// executor bounds it by the run's memory (`QED_RUN_MEMORY`, 20Gi), so the step waits for the
+/// root's other kernel step to end. A step that runs out of this too is a fault, as before.
+pub const ROOT_RETRY_MEMORY_BYTES: u64 = 16 << 30;
 
 /// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
 /// each counted module kernel and the module check with the SHA-256 of its binary, and the

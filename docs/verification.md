@@ -42,8 +42,11 @@ line to tell a fault from a rejection, the build steps make a failure a fault wh
 read-only file system or when Lake logged a `lean` that ended with exit status 128 or more ("Lean
 exited with code 139"), reading the first and the last 256 KiB of the log, and `fetch:source` reads the commit it checked out, which must equal the one
 asked for, and the list of its ancestors, which only orders a project's runs
-([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
-fails.
+([Re-verification](#re-verification)). A library replay root's `check:modules` and kernel steps
+read the first 256 KiB of their log on exit 1 to tell a rejection from a fault. They check the
+modules of the library image stubbi/cloud pins, not a submission's, and a pass still needs exit 0
+([Library replay](#library-replay), ADR 0048). The attack `n03_log_injection` prints a passing
+run's log while it compiles; it still fails.
 
 Publishing a verified batch item reads a public repository as well ([Publication
 sources](#publication-sources), ADR 0045). That step runs git and nothing from the repository.
@@ -311,18 +314,35 @@ and the step memory of a run.
   n18, n19) and reports each module's parts, header and the constants of its last part; the
   trusted side checks that the report names exactly the root's modules and agrees with the files,
   and that a `=M` module has no constant. Then every counted module kernel on the root's targets,
-  one process per target (`per-module`) or one process for all (`shared`, ADR 0026).
-- **Records.** A root's record (`qed.library-replay/v1`) holds its modules, the steps and the
-  result, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
+  one process per target (`per-module`) or one process for all (`shared`, ADR 0026). The module
+  check and each kernel step that use all of the step memory run once more with 16 GiB, the most
+  the namespace's LimitRange allows a container, within the run's memory, before the step is a
+  fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
+  time, and a step that fell back is judged without its log, so a rejection found there is a
+  fault.
+- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the
+  result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
   SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
   binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
   root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
-  is tried again, three attempts in all; a wait for room uses no attempt. A failed root stops the
+  is tried again, three attempts in all; a wait for room uses no attempt. A run cut off without a
+  record for a reason outside the root is an interruption: a worker told to stop puts the root
+  back; a killed worker's root is taken over when its lease runs out, or put back by a worker that
+  replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first 40 of a
+  root use no attempt; after that a takeover or a refused retry uses one, so a root that itself
+  stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under other
+  kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet (ADR
+  0048, decision 4). A failed root stops the
   replay, and no run in the image lists. So a root fails only on a verdict its log shows:
-  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
-  the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
-  check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
+  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not one of
+  the kernel's stops, the import refusing a name declared twice, or the replay's check of an
+  inductive type. qed-leanchecker prints the kernel's error at the start of a line, lean4lean
+  after `at <declaration>: `, and its error is read from the first `: (kernel) ` of any line,
+  since a name may hold a newline. The stops are the kernel running out of time, memory or stack,
+  and lean4lean's `deep recursion: <loop>` and `lean4lean does not support '<reduction>'
+  reduction`; in lean4lean's line a stop must be the whole message. Exit 1 without a verdict, as
+  on a file Lean could not read, is a fault, and a verdict on any line wins over a stop.
   A root that faulted on each of its attempts stops the replay too: no set can cover the image,
   and the held verify jobs run without one. A root that failed wrongly keeps its row; the way
   back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and a new replay under it

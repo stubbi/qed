@@ -50,6 +50,11 @@ pub struct Command {
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,
+    /// Trusted pipeline metadata: the memory, in bytes, a step that used all of its memory runs
+    /// with once more, where that is more than the step memory. The Kubernetes executor bounds it
+    /// by the run's memory; a local sandbox has no memory limit and ignores it. Only a library
+    /// replay root's steps set it (ADR 0048).
+    pub retry_memory: Option<u64>,
     /// Trusted pipeline-only canary. A reduced-memory failure cannot settle a counted replay.
     pub replay_memory_canary: bool,
     /// Trusted absolute deadline for a full-limit retry of this replay canary.
@@ -139,6 +144,18 @@ impl Outcome {
             && !self.copy_back_failed
             && self.out_of_memory.is_none()
     }
+}
+
+/// What the log of a step that used all of `used` bytes of memory says before the step runs again
+/// with `again` bytes. It starts with a newline: the killed attempt's last line may lack its own,
+/// and a root's kernel step reads the lines of its log (ADR 0048).
+pub fn memory_retry_notice(used: u64, again: u64) -> Vec<u8> {
+    format!(
+        "\n[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
+        used >> 20,
+        again >> 20
+    )
+    .into_bytes()
 }
 
 /// Capture the final invocation's diagnostic prefix while preserving every byte in the

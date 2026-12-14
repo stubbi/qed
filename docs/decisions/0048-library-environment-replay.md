@@ -5,7 +5,11 @@ lists only on a recorded environment replay), and ADR 0005, decision 4 (the sing
 library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is a bridge for the
 legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
-packages, and step 44 supersedes its listing rule.
+packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026: a root's steps that use
+all of the step memory run once more with 16 GiB (decisions 2 and 6); a root's record names its
+attempt (decision 3); a run cut off by a worker that stopped, or by no room for that retry, uses
+no attempt of its root, up to a cap of its own, and a root reads lean4lean's error lines as it
+reads qed-leanchecker's (decision 4).
 
 ## Context
 
@@ -75,6 +79,19 @@ Three facts follow.
    - Every counted module kernel on the root's targets: one process per target (`per-module`), or
      every target in one process with one import (`shared`, ADR 0026, same verdicts). A kernel
      step rejects only on a verdict its log shows (decision 4).
+   - `check:modules` and each kernel step that uses all of the step memory (10 GiB) run once
+     more with 16 GiB, the most the LimitRange of namespace qed-verify allows a container
+     (`library_replay::ROOT_RETRY_MEMORY_BYTES`), before the step counts as a fault. The retry
+     shares the run's 20 GiB with the root's other kernel step and waits for it to end. A retry
+     the cluster has no room for is an interruption (decision 4). In `shared` mode the retry runs
+     inside the same executor call, before ADR 0026's fallback to one process per module, and
+     that fallback gets what is left of the step's 30 minutes after the 10 GiB attempt, the wait
+     and the 16 GiB attempt. With less left than the executor can enforce, no fallback runs and the
+     step is a fault. Root 18 may need it: in
+     `FormalConjectures.ErdosProblems.«231»` a `decide +kernel` proof over all 3^8 words made
+     both kernels grow past 5.1 GiB at 110 to 150 MiB per CPU-second, still growing when a
+     5.25 GiB limit ended them. Its peak is not measured. The kernels' commands and binaries stay
+     as they are.
 3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
    `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
    SHA-256 of `qed-modcheck`, each counted module kernel's descriptor (name, family, version,
@@ -83,21 +100,73 @@ Three facts follow.
    reading of `qed-modcheck`'s report with the `=M` rule, and the classifiers of a root's steps).
    A change to those rules that can change a root's verdict raises the version. A row of
    `library_replays` is one root: image, kernels, root, the SHA-256 of its modules. Running a root
-   again with the same key reuses the row. Its record, `qed.library-replay/v1`, is in the blob
-   store under its SHA-256.
+   again with the same key reuses the row. Its record, `qed.library-replay/v2`, is in the blob
+   store under its SHA-256. It names the attempt it ends and how many runs of the root were cut
+   off before it (decision 4), so a sealed set shows how each root passed.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
    changes), so a root fails only on a verdict its log shows (`pipeline::library_replay`):
    `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the
    errors about the kernel's own resources (`deterministic timeout`, `excessive memory
    consumption`, `deep recursion detected`, `interrupted`), the import refusing a name declared
-   twice, or the replay's check of an inductive type's constructors and recursors. Lean's programs
-   also exit 1 on an uncaught exception that is no verdict, such as a file they could not read
-   under memory pressure (ADR 0026) or a module they could not find. That, and every other ending
-   without a verdict, is a fault. Only the first 256 KiB of a step's log are read, so a verdict
-   past them is a fault too. A fault is tried again after a backoff, three attempts in all, and
-   then stays. A root the cluster had no room for waits without using an attempt. A root whose
-   worker stopped is taken over when its lease runs out, and ends as a fault after its last
-   attempt. A failed root stops the replay: no run in the image can list. So does a root that
+   twice, or the replay's check of an inductive type's constructors and recursors.
+   qed-leanchecker prints the kernel's error at the start of a line. lean4lean prints it after the
+   declaration, `at <declaration>: (kernel) …`, under `lean4lean found a problem in M:`, and the
+   error is read from the first `: (kernel) ` of any line: Lean prints a newline of a name inside
+   `«…»`, so the error can start a line of its own. There a stop is the whole message, and
+   lean4lean's own stops count too: `deep recursion: <loop>` and `lean4lean does not support
+   '<reduction>' reduction`. Any other kernel error is a verdict. A line that is a verdict in
+   either reading is a verdict, and a verdict on any line of the step wins over a stop. Lean's programs also exit 1
+   on an uncaught exception that is no verdict, such as a file they could not read under memory
+   pressure (ADR 0026) or a module they could not find. That, and every other ending without a
+   verdict, is a fault. Only the first 256 KiB of a step's log are read, so a verdict past them is
+   a fault too.
+
+   Reading the log is acceptable here, where it is not for a run (ADR 0050). A root's modules are
+   those of the library image that stubbi/cloud pins by digest and the worker lists itself, not a
+   submission's. The log only chooses between a fail and a fault, which both leave the image
+   without a set; a pass needs exit 0. The ways a log can mislead still apply, and each gives a
+   fault or a fail, never a pass. A name's text, newline or kernel text, cannot hide lean4lean's
+   verdict, since every line is read; it can make a stop read as a verdict: a fail, whose way
+   back is a new key, as below. The log can still lose a verdict, and the step is then a fault:
+   qed-leanchecker rethrows the kernel's error, and Lean's runtime prints an uncaught exception
+   only up to its first NUL byte, so a NUL in a declaration's name can cut the message off
+   (lean4lean prints its errors whole); in the cluster the log is read back from the pod and may
+   lack its start after a rotation (`log_incomplete`); a verdict past the first 256 KiB is not
+   read; a chunk of standard output inside `: (kernel) `, or right after it and starting with the
+   text of a stop, would hide it; and a step that fell back to one process per module (ADR 0026,
+   `shared` mode) is judged without its log, so a rejection found by the fallback reads as a
+   fault.
+
+   A fault is tried again after a backoff, three attempts in all, and then stays. A root the
+   cluster had no room for waits without using an attempt. A run of a root can also be cut off
+   without a record for a reason outside the root, an interruption:
+   - its worker is told to stop (a deploy, SIGTERM) and puts the root back;
+   - its worker is killed, and the next takes the root over when the lease runs out, or, if the
+     next replays the image under other kernels, puts the root back, so that the reaper frees
+     the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
+   - the cluster has no room for a step's 16 GiB retry (decision 2), which the root would meet
+     again on its next run.
+
+   Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
+   (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
+   uses an attempt, and a root whose worker stops on its last attempt ends as a fault. A stop the
+   worker was told of, or saw under other kernels, never uses an attempt, and still counts. A root
+   that itself stops the worker therefore ends in a recorded fault after 43 runs. Each of those
+   runs ends in a worker restart, and each restart abandons the worker's other runs, at most two
+   while the replay holds a run's room; each abandoned verify job uses one of its five attempts.
+
+   The cap is a backstop. Both replays so far ended without a set within 35 to 50 minutes, most
+   likely because worker restarts used up a root's three attempts, and the restarts' cause is not
+   known yet. From 07:43 to 10:14 on 14 Dec 2026 seven worker processes started, one every 21.5
+   minutes, with gaps of 12 to 20 minutes. If restarts come at random at a mean interval `m`, a
+   run of `d` minutes is cut off with probability `1 - exp(-d / m)`, and a root ends as a fault
+   after 43 cut-off runs in a row. At one restart every 21.5 minutes a 26-minute Formal
+   Conjectures root reaches the cap about once in 4 million, and root 18, about 50 minutes with
+   its 16 GiB retry, 1 time in 83. At one every 16 minutes root 18 reaches it 1 time in 7. So a
+   replay with roots of that length waits for the restarts' cause to be fixed, and runs with
+   `shared` roots of a few minutes (decision 6).
+
+   A failed root stops the replay: no run in the image can list. So does a root that
    faulted on each of its three attempts, since no set can cover the plan without it: the replay
    ends without a set, no other root runs, and the job loops leave it no room. Its rows stay, and
    a later plan whose roots coincide (another `N` or mode) reuses them.
@@ -122,8 +191,9 @@ Three facts follow.
 6. **Off until asked.** `QED_LIBRARY_REPLAY` is off. Set to
    `<environment>:<image-sha256>:<per-module|shared>:<modules-per-root>`, it replays that one
    admitted image, one root at a time, each as a run of its own: step pods under gVisor in
-   `qed-verify`, with the step limit and memory of a run. While roots are left the job loops lease
-   one run fewer, so the replay does not wait behind the verification queue. Naming the digest
+   `qed-verify`, with the step limit and the run memory of a run, and a step memory of 10 GiB
+   that a root's step may raise to 16 GiB once (decision 2). While roots are left the job loops
+   lease one run fewer, so the replay does not wait behind the verification queue. Naming the digest
    keeps a newly admitted image from being replayed before stubbi/cloud asks for it. Runs name a
    sealed set whether or not the setting is on.
 7. **The queue waits for the replay.** While roots are left, none failed and no set is sealed, a

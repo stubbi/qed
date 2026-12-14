@@ -1,7 +1,7 @@
 //! The replay of a library image's own modules (ADR 0048): what a run in a library environment
 //! names so that its declarations are judged with its counted kernels.
 //!
-//! A library image is replayed root by root. Each root's record (`qed.library-replay/v1`, written
+//! A library image is replayed root by root. Each root's record (`qed.library-replay/v2`, written
 //! by `qed_verify::pipeline::run_library_root`) says which modules it covered and what every step
 //! did. Once passing records cover every module of the image and no record failed, the worker seals
 //! a replay set (`qed.library-replay-set/v1`) that lists them. A run's attestation names that set
@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical::{self, CanonicalError};
 
-/// The record of one root.
-pub const RECORD_SCHEMA: &str = "qed.library-replay/v1";
+/// The record of one root. Version 2 adds the attempt and the interruptions before it.
+pub const RECORD_SCHEMA: &str = "qed.library-replay/v2";
 /// The sealed list of passing roots that covers a whole image.
 pub const SET_SCHEMA: &str = "qed.library-replay-set/v1";
 /// What binds a replay to the programs that checked it (`qed_verify::library_replay`).
