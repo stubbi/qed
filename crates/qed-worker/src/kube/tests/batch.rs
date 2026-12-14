@@ -120,6 +120,14 @@ pub(super) fn supervise_without_sandbox(vol: &Path, pod: &Value) -> (i32, String
 /// A group's run directory with `members` members, each `m<k>` with `in/source.txt` holding
 /// `secret-<k>`, an empty `out/` and `exports/`.
 fn setup_group(members: usize, after_batch: Option<AfterBatch>) -> Setup {
+    setup_group_with(members, after_batch, |_| {})
+}
+
+fn setup_group_with(
+    members: usize,
+    after_batch: Option<AfterBatch>,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> Setup {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -150,6 +158,7 @@ fn setup_group(members: usize, after_batch: Option<AfterBatch>) -> Setup {
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
     settings.chunk_bytes = 1 << 16;
+    adjust(&mut settings);
     let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     Setup {
         _root: root,
@@ -182,7 +191,11 @@ async fn batch(exec: &dyn Executor, cmds: Vec<Command>) -> Vec<(anyhow::Result<O
     let mut receivers = Vec::new();
     for cmd in cmds {
         let (log, rx) = tokio::sync::mpsc::channel(LOG_QUEUE_CHUNKS);
-        commands.push(BatchCommand { cmd, log });
+        commands.push(BatchCommand {
+            cmd,
+            log,
+            batch: "b".into(),
+        });
         receivers.push(rx);
     }
     let logs = futures::future::join_all(receivers.into_iter().map(|mut rx| async move {
@@ -339,6 +352,8 @@ async fn a_batch_runs_its_members_in_one_pod_between_one_copy_in_and_one_copy_ou
     );
     assert_eq!(pod["activeDeadlineSeconds"], 765 + 300);
     assert_eq!(c["resources"]["requests"]["memory"], "14336Mi");
+    // One step's 8Gi and member 0's scratch directory.
+    assert_eq!(c["resources"]["limits"]["ephemeral-storage"], "9Gi");
     let mut mounts: Vec<(String, String, bool)> = c["volumeMounts"]
         .as_array()
         .unwrap()
@@ -503,12 +518,27 @@ async fn a_batch_pod_or_report_that_does_not_check_out_gives_no_member_an_outcom
     }
 }
 
-/// What a batch pod never runs, and members that would see or write each other's paths, are
-/// refused before any Job: every member then runs its pair again alone.
+/// What a batch pod never runs, members that would see or write each other's paths, and members
+/// of two environments are refused before any Job: every member then runs its pair again alone.
 #[tokio::test]
 async fn a_batch_that_cannot_share_a_pod_makes_no_job() {
-    let s = setup_group(2, None);
+    let s = setup_group_with(2, None, |s| {
+        for id in ["e1", "e2"] {
+            s.environment_images
+                .insert(id.into(), format!("ghcr.io/stubbi/qed-env@sha256:{id}"));
+        }
+    });
     let d = &s.dir;
+    let library = |k: usize, id: &str| {
+        let mut c = member(d, k, "true");
+        c.ro.push(crate::config::environment_root(id).join("lib"));
+        c
+    };
+    let ran = batch(&s.exec, vec![library(0, "e1"), library(1, "e2")]).await;
+    for (outcome, _) in &ran {
+        let error = format!("{:#}", outcome.as_ref().unwrap_err());
+        assert!(error.contains("one environment"), "{error}");
+    }
     let mut fetch = member(d, 1, "true");
     fetch.network = true;
     let mut other_run = member(d, 1, "true");
@@ -570,9 +600,10 @@ async fn a_pair_group_shares_one_pod_per_batch() {
                     assert_eq!(log, text);
                     let placed = o.batch.as_ref().unwrap();
                     assert_eq!((placed.members, placed.position), (2, k));
-                    assert_eq!(placed.sandbox, "job:gvisor-qed+bwrap-userns");
+                    // Review of #281, round 1 (M2): no module built here is recorded for reuse.
+                    assert_eq!(placed.sandbox, "batch:gvisor-qed+bwrap-userns");
                     assert!(
-                        placed
+                        !placed
                             .sandbox
                             .starts_with(qed_core::module::JOB_SANDBOX_PREFIX)
                     );
@@ -586,5 +617,44 @@ async fn a_pair_group_shares_one_pod_per_batch() {
                 assert!(group.runs_alone(0).is_some() && group.runs_alone(1).is_some());
             }
         }
+    }
+}
+
+/// Review of #281, round 1 (security H1): two batch pods of one group never run at once on the
+/// group's volume. A member's free space is checked before it starts and after it ends without
+/// success; a member of another pod could otherwise fill the volume while this one writes and free
+/// it before the check, and a full volume would read as a failed build.
+#[tokio::test]
+async fn review_two_batch_pods_of_one_group_never_run_at_once_on_its_volume() {
+    for (run_memory, production) in [("10Gi", false), ("20Gi", true)] {
+        let cluster = Arc::new(HoldingCluster::new(
+            Duration::from_millis(800),
+            Duration::from_millis(50),
+        ));
+        let (_root, exec, dir) = holding(cluster.clone(), |s| {
+            s.step_memory = "10Gi".into();
+            s.run_memory = run_memory.into();
+            s.run_steps = 6;
+        });
+        let member = |k: usize, w: &str| {
+            let p = dir.join(format!("m{k}/{w}"));
+            std::fs::create_dir_all(&p).unwrap();
+            Command {
+                argv: vec!["/bin/true".into()],
+                cwd: p.clone(),
+                rw: vec![p],
+                timeout: Duration::from_secs(60),
+                stage: Stage::Build,
+                ..Default::default()
+            }
+        };
+        let (x, y) = (member(0, "build/c1"), member(1, "build/solution"));
+        tokio::join!(batch(&exec, vec![x]), batch(&exec, vec![y]));
+        assert_eq!(cluster.jobs("batch").len(), 2, "{run_memory}");
+        assert!(
+            !cluster.overlapped("batch"),
+            "two batch pods of one group ran at once on its volume (QED_RUN_MEMORY {run_memory}, \
+             production: {production})"
+        );
     }
 }

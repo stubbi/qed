@@ -105,7 +105,10 @@ of its own:
 - the run built the module itself, as a Kubernetes Job (step `sandbox` `job:…`): a reused module is
   not recorded again. The Kubernetes executor mounts a step's own paths and nothing else of the
   run. A local sandbox (`bwrap`, which binds `/` read-only, or `none`) shows a build the other
-  challenge sources, so nothing built there is recorded;
+  challenge sources, so nothing built there is recorded. Nor is a module built in a batch pod of a
+  pair group (ADR 0046, step `sandbox` `batch:…`): there another member runs before the module is
+  copied back, and a member that got out of its own sandbox could change it, so a module of one
+  account's group could reach every account's runs of its source;
 - its sealed file, read again from the run's directory, hashes to the step's `olean_sha256`, is at
   most 64 MiB, and is stored in the blob store.
 

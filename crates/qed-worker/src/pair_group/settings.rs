@@ -11,6 +11,20 @@ pub const MAX_SIZE: usize = 100;
 const MIN_STEP_SECS: u64 = 60;
 const MAX_STEP_SECS: u64 = 1800;
 
+/// What one member may add to its batch's one copy back at most: its largest step's outputs. The
+/// largest is an export, up to 83 MB (79 MiB) for the pairs of `v4.33.1-fc-9097e2f9` (ADR 0046),
+/// with its describe files; 128 MiB leaves a third more. An environment whose exports are larger
+/// needs its own measurement before it groups.
+pub const MEMBER_BATCH_OUTPUT_BYTES: u64 = 128 << 20;
+/// What one member needs of the worker's work directory at once: its files stay until its group
+/// run ends, and at the copy back of its solution export the worker holds the challenge export,
+/// and the solution export twice, as the archive and as extracted: 3 × 83 MB, about 250 MB.
+pub const MEMBER_WORK_BYTES: u64 = 256 << 20;
+/// The worker's work directory: stubbi/cloud `deploy/apps/qed/worker.yaml` gives `QED_WORK_ROOT`
+/// an emptyDir with `sizeLimit: 20Gi`; past it the kubelet evicts the worker and every run on it
+/// is lost. Lower this before that emptyDir shrinks.
+pub const WORK_BYTES: u64 = 20 << 30;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Members of a group, the lead included; 1 is off (`QED_PAIR_GROUP_SIZE`).
@@ -107,6 +121,38 @@ impl Settings {
                 "QED_PAIR_GROUP_ENVIRONMENTS names {id}, which this worker does not have"
             );
         }
+        Ok(())
+    }
+
+    /// Refuse a group size whose batch pods cannot fit what they copy back (ADR 0046, decision
+    /// 6): `size` members' outputs in one copy back of at most `max_output_bytes`
+    /// (`QED_VERIFY_MAX_OUTPUT_BYTES`), and a group run per slot of the worker (`slots`, the sum
+    /// of `QED_CLASSES`), each with `size` members' files, in its work directory. With 4 GiB and 8
+    /// slots: 32 members for the copy back, 10 for the work directory.
+    pub fn check_batch_pods(&self, max_output_bytes: u64, slots: usize) -> anyhow::Result<()> {
+        if self.size == 1 {
+            return Ok(());
+        }
+        let size = self.size as u64;
+        anyhow::ensure!(
+            size * MEMBER_BATCH_OUTPUT_BYTES <= max_output_bytes,
+            "QED_PAIR_GROUP_SIZE {size} needs {} MiB in one batch's copy back, {} MiB a member, and \
+             QED_VERIFY_MAX_OUTPUT_BYTES allows {} MiB; lower the size to {} or raise the limit",
+            (size * MEMBER_BATCH_OUTPUT_BYTES) >> 20,
+            MEMBER_BATCH_OUTPUT_BYTES >> 20,
+            max_output_bytes >> 20,
+            max_output_bytes / MEMBER_BATCH_OUTPUT_BYTES
+        );
+        let slots = slots.max(1) as u64;
+        anyhow::ensure!(
+            slots * size * MEMBER_WORK_BYTES <= WORK_BYTES,
+            "QED_PAIR_GROUP_SIZE {size} with {slots} slots needs {} MiB of the worker's work \
+             directory, {} MiB a member, and it has {} MiB; lower the size to {} or the slots",
+            (slots * size * MEMBER_WORK_BYTES) >> 20,
+            MEMBER_WORK_BYTES >> 20,
+            WORK_BYTES >> 20,
+            WORK_BYTES / (slots * MEMBER_WORK_BYTES)
+        );
         Ok(())
     }
 
@@ -213,6 +259,39 @@ mod tests {
         fn host(&self) -> String {
             "test".into()
         }
+    }
+
+    /// Review of #281, round 1 (M1): a size whose batches cannot fit their one copy back or
+    /// the worker's work directory is refused at start.
+    #[test]
+    fn a_size_must_fit_the_copy_back_and_the_work_directory() {
+        let size = |n: &str| {
+            parse(&[
+                ("QED_PAIR_GROUP_SIZE", n),
+                ("QED_PAIR_GROUP_ENVIRONMENTS", "e"),
+            ])
+            .unwrap()
+        };
+        // Production: 4 GiB of outputs, eight slots (`S=1,M=6,L=1`).
+        assert!(size("10").check_batch_pods(4 << 30, 8).is_ok());
+        let error = size("11")
+            .check_batch_pods(4 << 30, 8)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("work directory") && error.contains("to 10"),
+            "{error}"
+        );
+        assert!(size("32").check_batch_pods(4 << 30, 2).is_ok());
+        let error = size("33")
+            .check_batch_pods(4 << 30, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("copy back") && error.contains("to 32"),
+            "{error}"
+        );
+        assert!(Settings::default().check_batch_pods(0, 100).is_ok());
     }
 
     /// A Kubernetes executor whose batches ran each command as a Job of its own would group pairs

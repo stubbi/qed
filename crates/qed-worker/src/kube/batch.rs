@@ -8,6 +8,11 @@
 //! its entry in the report, read only when the pod's own exit code, from the API server, is 0 and
 //! the report is for this plan and this sandbox, with a log that matches it. Anything else gives no
 //! member an outcome, and the group runs each pair again alone.
+//!
+//! At most one batch pod of a group runs on its volume at a time. The supervisor checks a member's
+//! free space before it starts and after an unsuccessful end, and a full volume is no verdict; that
+//! holds only while no other submitted code writes the volume. Members of one pod run one after
+//! another, and the run's batch pods take turns.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +27,9 @@ use tokio::sync::mpsc::{Sender, channel};
 
 use super::spec::{self, BATCH_DIR, BatchMember};
 use super::stage_timing::StageMeasurement;
-use super::{KubeExecutor, RunPolicy, elapsed_ms, places, short, stage_codec, staging_failure};
+use super::{
+    KubeExecutor, RunPolicy, StagingCause, elapsed_ms, places, short, stage_codec, staging_failure,
+};
 
 /// What each filesystem a member writes must have free before it starts, and below which its
 /// unsuccessful end is a fault: more than one step of a pair writes, an export of 70 to 83 MB
@@ -45,6 +52,38 @@ struct Ran {
     logs: Vec<PathBuf>,
 }
 
+/// Why a batch gave its members no outcome: the error, and its cause for
+/// `qed_pair_group_batch_failures_total` (`metrics::BATCH_FAILURE_CAUSES`).
+struct Failed {
+    cause: &'static str,
+    error: anyhow::Error,
+}
+
+fn failed(cause: &'static str) -> impl FnOnce(anyhow::Error) -> Failed {
+    move |error| Failed { cause, error }
+}
+
+/// What the worker's log says of a batch, learned as it runs.
+#[derive(Default)]
+struct Seen {
+    run: String,
+    job: String,
+    pod_wait_ms: Option<u64>,
+    /// The batch's own directory in the run's directory on the worker, removed when it ends.
+    local_dir: Option<PathBuf>,
+}
+
+/// A batch as the worker planned it, before any Job.
+struct Prepared {
+    dir: PathBuf,
+    members: Vec<Planned>,
+    plan: Plan,
+    plan_bytes: Vec<u8>,
+    plan_sha256: String,
+    /// What the pod requests: its largest member's memory.
+    memory: u64,
+}
+
 impl KubeExecutor {
     /// Run `batch` in one pod. The outcomes follow the commands' order; each member's log goes to
     /// its own channel once its outcome is known to be its own.
@@ -53,20 +92,29 @@ impl KubeExecutor {
         batch: Vec<BatchCommand>,
     ) -> Vec<anyhow::Result<Outcome>> {
         let n = batch.len();
+        let id = batch.first().map(|c| c.batch.clone()).unwrap_or_default();
         let (cmds, logs): (Vec<Command>, Vec<Sender<Vec<u8>>>) =
             batch.into_iter().map(|c| (c.cmd, c.log)).unzip();
         let started = Instant::now();
         let mut timing = KubernetesAttemptTiming::default();
-        let mut local_dir = None;
-        let result = self
-            .shared_attempt(&cmds, &mut timing, &mut local_dir)
-            .await;
+        let mut seen = Seen::default();
+        let result = match self.prepare(&cmds).map_err(failed("plan")) {
+            Ok(prepared) => {
+                timing.memory_limit_bytes = prepared.memory;
+                self.on_volume(&prepared, &mut timing, &mut seen).await
+            }
+            Err(failed) => Err(failed),
+        };
         timing.total_elapsed_ms = elapsed_ms(started);
         // The batch's phases are measured for the batch, not for a member: a member's record never
         // carries what the other members' files weigh.
         tracing::info!(
+            batch = %id,
+            run = %seen.run,
+            job = %seen.job,
             members = n,
             ok = result.is_ok(),
+            pod_wait_ms = seen.pod_wait_ms,
             timing = %serde_json::to_string(&timing).unwrap_or_default(),
             "batch pod"
         );
@@ -75,29 +123,37 @@ impl KubeExecutor {
                 let mut outcomes = Vec::with_capacity(n);
                 for ((outcome, log), tx) in ran.outcomes.into_iter().zip(ran.logs).zip(logs) {
                     if let Err(error) = forward(&log, &tx).await {
-                        tracing::warn!(%error, "a member's log from its batch pod could not be read");
+                        tracing::warn!(batch = %id, %error, "a member's log from its batch pod could not be read");
                     }
                     outcomes.push(Ok(outcome));
                 }
                 outcomes
             }
-            Err(error) => {
-                tracing::warn!(members = n, error = %format!("{error:#}"), "a batch pod gave its members no outcome");
+            Err(Failed { cause, error }) => {
+                // A refusal for room is no failure of the batch: its members wait for room.
+                if crate::room::no_room(&error).is_none() {
+                    crate::metrics::pair_group_batch_failed(cause);
+                }
+                tracing::warn!(
+                    batch = %id,
+                    run = %seen.run,
+                    job = %seen.job,
+                    members = n,
+                    cause,
+                    error = %format!("{error:#}"),
+                    "a batch pod gave its members no outcome"
+                );
                 (0..n).map(|_| Err(same_error(&error))).collect()
             }
         };
-        if let Some(dir) = local_dir {
+        if let Some(dir) = seen.local_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
         outcomes
     }
 
-    async fn shared_attempt(
-        &self,
-        cmds: &[Command],
-        timing: &mut KubernetesAttemptTiming,
-        local_dir: &mut Option<PathBuf>,
-    ) -> anyhow::Result<Ran> {
+    /// The batch's plan, refused before any Job when its members cannot share a pod.
+    fn prepare(&self, cmds: &[Command]) -> anyhow::Result<Prepared> {
         let first = cmds
             .first()
             .ok_or_else(|| anyhow::anyhow!("a batch has no command"))?;
@@ -107,8 +163,8 @@ impl KubeExecutor {
                 self.settings.work_root.display()
             )
         })?;
-        let planned = self.plan(&dir, cmds)?;
-        let plan = Plan::new(planned.iter().map(|m| m.planned.clone()).collect());
+        let members = self.plan(&dir, cmds)?;
+        let plan = Plan::new(members.iter().map(|m| m.planned.clone()).collect());
         let (plan_bytes, plan_sha256) = plan.to_bytes()?;
         // The supervisor refuses a plan in which a member could see another's paths. So does the
         // worker, before such a plan costs a pod.
@@ -117,19 +173,44 @@ impl KubeExecutor {
         for c in cmds {
             memory = memory.max(self.settings.step_memory_of(c)?);
         }
-        timing.memory_limit_bytes = memory;
+        Ok(Prepared {
+            dir,
+            members,
+            plan,
+            plan_bytes,
+            plan_sha256,
+            memory,
+        })
+    }
 
+    /// Copy the batch onto the volume, run its pod, copy it back and read the report.
+    async fn on_volume(
+        &self,
+        prepared: &Prepared,
+        timing: &mut KubernetesAttemptTiming,
+        seen: &mut Seen,
+    ) -> Result<Ran, Failed> {
+        let Prepared {
+            dir,
+            members: planned,
+            plan,
+            plan_bytes,
+            plan_sha256,
+            memory,
+        } = prepared;
         let codec = stage_codec::choose(
             self.settings.stage_codec,
             self.settings.stage_codec_canary,
             false,
-        )?;
+        )
+        .map_err(failed("plan"))?;
         let start = Instant::now();
         let run = self
-            .volume_of(&dir, codec, false, &RunPolicy::default())
+            .volume_of(dir, codec, false, &RunPolicy::default())
             .await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
-        let run = run?;
+        let run = run.map_err(failed("copy_in"))?;
+        seen.run = run.id.clone();
         let seq = {
             let mut vol = run.volume.lock().await;
             vol.seq += 1;
@@ -137,16 +218,19 @@ impl KubeExecutor {
         };
         let batch_rel = spec::batch_dir(seq);
         let local_batch = dir.join(&batch_rel);
-        *local_dir = Some(local_batch.clone());
-        std::fs::create_dir_all(local_batch.join("report"))?;
-        for k in 0..planned.len() {
-            std::fs::create_dir_all(local_batch.join(format!("m{k}")))?;
-        }
-        std::fs::write(local_batch.join("plan.json"), &plan_bytes)?;
+        seen.local_dir = Some(local_batch.clone());
+        let made = || -> std::io::Result<()> {
+            std::fs::create_dir_all(local_batch.join("report"))?;
+            for k in 0..planned.len() {
+                std::fs::create_dir_all(local_batch.join(format!("m{k}")))?;
+            }
+            std::fs::write(local_batch.join("plan.json"), plan_bytes)
+        };
+        made().map_err(|e| failed("copy_in")(e.into()))?;
 
         let mut reads = BTreeSet::new();
         let mut writes = BTreeSet::new();
-        for m in &planned {
+        for m in planned {
             for mount in &m.member.mounts {
                 if mount.writable {
                     writes.insert(mount.sub.clone());
@@ -166,7 +250,8 @@ impl KubeExecutor {
 
         // The run's share of memory, then the paths, as for a step.
         let start = Instant::now();
-        let _memory = run.steps.memory(spec::reservation(memory)?).await;
+        let reservation = spec::reservation(*memory).map_err(failed("plan"))?;
+        let _memory = run.steps.memory(reservation).await;
         timing.memory_wait_ms = Some(elapsed_ms(start));
         let start = Instant::now();
         let claimed = run
@@ -178,7 +263,7 @@ impl KubeExecutor {
         let mut measurement = StageMeasurement::new(StagingPhase::In);
         let staged = self
             .stage_in(
-                &dir,
+                dir,
                 &run,
                 &claimed,
                 seq,
@@ -194,10 +279,12 @@ impl KubeExecutor {
         staging_failure(phase.phase, &staged);
         timing.stage_in_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
-        match staged? {
+        match staged.map_err(failed("copy_in"))? {
             Ok(size) => timing.add_stage_in_archive(size),
             Err(why) => {
-                anyhow::bail!("the batch's inputs could not be copied to its volume: {why}")
+                return Err(failed("copy_in")(anyhow::anyhow!(
+                    "the batch's inputs could not be copied to its volume: {why}"
+                )));
             }
         }
         claimed.staged();
@@ -211,6 +298,7 @@ impl KubeExecutor {
             })
             .collect();
         let name = format!("qed-{}-{seq:04}-batch", short(&run.id));
+        seen.job = name.clone();
         let job = spec::batch_job(
             &self.settings,
             &name,
@@ -218,11 +306,18 @@ impl KubeExecutor {
             &run.claim,
             seq,
             &members,
-            &plan_sha256,
+            plan_sha256,
             seconds,
-            memory,
-        )?;
+            *memory,
+        )
+        .map_err(failed("plan"))?;
         let wait = spec::batch_pod_deadline(seconds) + Duration::from_secs(900);
+        // One batch pod of the run at a time: a member's free space holds only while no other
+        // submitted code writes the volume. The copies to and from the volume are QED's own and
+        // may run beside another pod.
+        let start = Instant::now();
+        let pod_turn = run.batch_pod.lock().await;
+        seen.pod_wait_ms = Some(elapsed_ms(start));
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let run_ref = &run;
         let timing_ref = &mut *timing;
@@ -241,7 +336,8 @@ impl KubeExecutor {
             }
         };
         let (outcome, ()) = tokio::join!(ran, drain);
-        let outcome = outcome?;
+        drop(pod_turn);
+        let outcome = outcome.map_err(failed("pod"))?;
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
         timing.pod_timing = outcome.kubernetes_pod_timing.clone();
@@ -250,11 +346,11 @@ impl KubeExecutor {
         timing.job_timed_out = Some(outcome.timed_out);
         timing.job_out_of_memory = Some(outcome.out_of_memory.is_some());
         if !outcome.ok() {
-            anyhow::bail!(
+            return Err(failed("pod")(anyhow::anyhow!(
                 "the batch pod did not succeed ({}): {}",
                 pod_failure(&outcome),
                 String::from_utf8_lossy(&supervisor).trim()
-            );
+            )));
         }
 
         // One copy back for the batch: what the members wrote, each member's standard output
@@ -268,15 +364,19 @@ impl KubeExecutor {
                     .map(|to| (format!("{batch_rel}/m{k}/stdout"), to))
             })
             .collect();
-        let max_file_bytes = if cmds.iter().any(|c| c.max_file_bytes == 0) {
+        let max_file_bytes = if planned.iter().any(|m| m.member.cmd.max_file_bytes == 0) {
             0
         } else {
-            cmds.iter().map(|c| c.max_file_bytes).max().unwrap_or(0)
+            planned
+                .iter()
+                .map(|m| m.member.cmd.max_file_bytes)
+                .max()
+                .unwrap_or(0)
         };
         let mut measurement = StageMeasurement::new(StagingPhase::Out);
         let staged = self
             .stage_out(
-                &dir,
+                dir,
                 &run,
                 seq,
                 &writes,
@@ -290,51 +390,64 @@ impl KubeExecutor {
         staging_failure(phase.phase, &staged);
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
-        let special = match staged? {
+        let special = match staged.map_err(failed("copy_out"))? {
             Ok((size, special)) => {
                 timing.stage_out_archive = Some(size);
                 special
             }
-            Err(why) => anyhow::bail!(
-                "what the batch's members wrote, its report and its logs could not be copied \
-                 back: {why}"
-            ),
+            Err(why) => {
+                let cause = match why.cause {
+                    StagingCause::Outputs => "outputs",
+                    _ => "copy_out",
+                };
+                return Err(failed(cause)(anyhow::anyhow!(
+                    "what the batch's members wrote, its report and its logs could not be copied \
+                     back: {why}"
+                )));
+            }
         };
 
         let report_dir = local_batch.join("report");
-        let bytes = local::read_capped(
-            &report_dir.join(batch::REPORT_FILE),
-            batch::MAX_REPORT_BYTES as u64 + 1,
-        )
-        .map_err(|e| anyhow::anyhow!("the batch pod left no report: {e}"))?;
-        let report = batch::read_report(&bytes, &plan, &plan_sha256, Sandbox::Nested)?;
-        let mut outcomes = Vec::with_capacity(report.members.len());
-        let mut logs = Vec::with_capacity(report.members.len());
-        for (m, member) in report.members.iter().zip(&planned) {
-            let path = batch::log_path(&report_dir, m.position);
-            let log = local::read_capped(&path, batch::MAX_MEMBER_LOG_BYTES + 1)
-                .map_err(|e| anyhow::anyhow!("member {}'s log cannot be read: {e}", m.position))?;
-            batch::check_log(m, &log)?;
-            let writes = member.writes();
-            outcomes.push(Outcome {
-                special_files: special
-                    .iter()
-                    .filter(|p| writes.iter().any(|w| p.starts_with(w)))
-                    .cloned()
-                    .collect(),
-                ..m.outcome()
-            });
-            logs.push(path);
-        }
-        Ok(Ran { outcomes, logs })
+        let read = || -> anyhow::Result<Ran> {
+            let bytes = local::read_capped(
+                &report_dir.join(batch::REPORT_FILE),
+                batch::MAX_REPORT_BYTES as u64 + 1,
+            )
+            .map_err(|e| anyhow::anyhow!("the batch pod left no report: {e}"))?;
+            let report = batch::read_report(&bytes, plan, plan_sha256, Sandbox::Nested)?;
+            let mut outcomes = Vec::with_capacity(report.members.len());
+            let mut logs = Vec::with_capacity(report.members.len());
+            for (m, member) in report.members.iter().zip(planned) {
+                let path = batch::log_path(&report_dir, m.position);
+                let log =
+                    local::read_capped(&path, batch::MAX_MEMBER_LOG_BYTES + 1).map_err(|e| {
+                        anyhow::anyhow!("member {}'s log cannot be read: {e}", m.position)
+                    })?;
+                batch::check_log(m, &log)?;
+                let writes = member.writes();
+                outcomes.push(Outcome {
+                    special_files: special
+                        .iter()
+                        .filter(|p| writes.iter().any(|w| p.starts_with(w)))
+                        .cloned()
+                        .collect(),
+                    ..m.outcome()
+                });
+                logs.push(path);
+            }
+            Ok(Ran { outcomes, logs })
+        };
+        read().map_err(failed("report"))
     }
 
     /// Each member's command as the batch pod runs it, with its mounts. A member's limit is the
     /// lesser of its own and `QED_PAIR_GROUP_STEP_SECS`, and its standard output goes to its own
     /// file in [`BATCH_DIR`]. A prepared copy is dropped: it only copies a pair's first inputs
-    /// sooner, and the batch copies every member's inputs at once.
+    /// sooner, and the batch copies every member's inputs at once. The members share one pod, so
+    /// they share its network and admission class, its memory class and its environment image.
     fn plan(&self, dir: &Path, cmds: &[Command]) -> anyhow::Result<Vec<Planned>> {
         let first = &cmds[0];
+        let environment = spec::step_environment(&self.settings, first)?;
         let hide = [dir.to_path_buf(), PathBuf::from(BATCH_DIR)];
         let mut planned: Vec<Planned> = Vec::with_capacity(cmds.len());
         for (k, cmd) in cmds.iter().enumerate() {
@@ -345,6 +458,10 @@ impl KubeExecutor {
             anyhow::ensure!(
                 cmd.stage == first.stage && cmd.memory.is_some() == first.memory.is_some(),
                 "the members of a batch share one pod class"
+            );
+            anyhow::ensure!(
+                spec::step_environment(&self.settings, cmd)? == environment,
+                "the members of a batch read one environment"
             );
             let mut c = Command {
                 prestage: None,

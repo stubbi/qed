@@ -95,6 +95,8 @@ fn not_its_own(timeout: Duration, outcome: &anyhow::Result<Outcome>) -> Option<S
 pub struct BatchCommand {
     pub cmd: Command,
     pub log: Sender<Vec<u8>>,
+    /// The batch's id, as its steps record it in `outputs.batch`, for the executor's logs.
+    pub batch: String,
 }
 
 /// Commands batch together only within one pod class: the same network and admission stage, and
@@ -403,6 +405,7 @@ impl<'a> PairGroup<'a> {
                 commands.push(BatchCommand {
                     cmd: e.cmd,
                     log: e.log,
+                    batch: id.clone(),
                 });
             }
             let mut outcomes = self.inner.run_batch(commands).await.into_iter();
@@ -426,6 +429,7 @@ impl<'a> PairGroup<'a> {
             commands.push(BatchCommand {
                 cmd: e.cmd,
                 log: tx,
+                batch: id.clone(),
             });
             held.push(hold(rx, &self.held, e.member));
         }

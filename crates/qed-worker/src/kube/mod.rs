@@ -82,6 +82,10 @@ struct Run {
     prestage_checked: tokio::sync::Mutex<HashSet<Prestage>>,
     steps: places::Steps,
     placement: places::Placement,
+    /// At most one batch pod of a group runs on its volume at a time (ADR 0046, threat model item
+    /// 4): a member's free space is checked before it starts and after it ends, which holds only
+    /// while no other submitted code writes the volume.
+    batch_pod: tokio::sync::Mutex<()>,
 }
 
 /// What the executor knows of one run's volume.
@@ -339,6 +343,7 @@ impl KubeExecutor {
             prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
+            batch_pod: tokio::sync::Mutex::new(()),
         });
         // Two first steps of a run at once both get the one that went in first. Check the
         // winning codec too; a concurrent mismatch may not stage anything on this volume.
@@ -1642,12 +1647,13 @@ impl Executor for KubeExecutor {
         true
     }
 
-    /// The batch pod is a Job like a step's, and each member's sandbox inside it shows the member
-    /// only its own paths, as a step's own pod does. The prefix `job:` says so: a build there can
-    /// read nothing of the run but its own source and the modules sealed before it (ADR 0023).
+    /// The batch pod's gVisor sandbox and each member's own inside it. Not `job:`: another member
+    /// runs before a member's outputs are copied back, so its modules are never recorded for reuse
+    /// across accounts (ADR 0023, `module::BATCH_SANDBOX_PREFIX`).
     fn batch_sandbox(&self) -> String {
         format!(
-            "job:{}+{}",
+            "{}{}+{}",
+            qed_core::module::BATCH_SANDBOX_PREFIX,
             self.settings.runtime_class,
             local::Sandbox::Nested.short()
         )

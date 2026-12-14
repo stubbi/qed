@@ -422,7 +422,7 @@ pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
 /// The one environment image a step reads, if any. Paths come from the
 /// loaded profile. Reject an unknown or writable library path rather than
 /// silently running without the pinned dependency environment.
-fn step_environment<'a>(
+pub(super) fn step_environment<'a>(
     s: &'a JobSettings,
     cmd: &Command,
 ) -> anyhow::Result<Option<(&'a str, &'a str)>> {
@@ -643,8 +643,12 @@ pub fn batch_job(
         }));
     }
     let mut volumes = Vec::new();
+    // The pod keeps each member's scratch directories until it ends, so its ephemeral storage
+    // grows by their limit, 1Gi each, beyond what one step may use.
+    let mut storage_gib = 8;
     for (k, m) in members.iter().enumerate() {
         for (i, p) in m.cmd.scratch.iter().enumerate() {
+            storage_gib += 1;
             let name = format!("scratch-{k}-{i}");
             volume_mounts.push(
                 json!({"name": name, "mountPath": p.display().to_string(), "readOnly": false}),
@@ -668,7 +672,7 @@ pub fn batch_job(
         "workingDir": "/tmp",
         "env": [{"name": "HOME", "value": "/tmp"}],
         "resources": {"requests": {"cpu": s.step_cpu, "memory": memory, "ephemeral-storage": "1Gi"},
-                      "limits": {"memory": memory, "ephemeral-storage": "8Gi"}},
+                      "limits": {"memory": memory, "ephemeral-storage": format!("{storage_gib}Gi")}},
         "securityContext": container_security(),
         "volumeMounts": volume_mounts,
     });

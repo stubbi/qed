@@ -765,7 +765,8 @@ impl Cluster for HoldingCluster {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
         self.made.lock().unwrap().insert(name.clone(), start);
-        let step = name.ends_with("-step");
+        // A batch pod takes a step's time.
+        let step = name.ends_with("-step") || name.ends_with("-batch");
         if self.await_readback && step {
             let read = Arc::new(tokio::sync::Notify::new());
             self.readback
