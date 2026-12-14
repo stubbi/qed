@@ -359,26 +359,13 @@ the counted steps only:
 - **fail**: some counted step is `rejected` (a kernel exit code 1, a statement mismatch, an axiom
   outside the permitted set, a file that does not compile);
 - **fault**: anything else (a time limit, a kernel crash, a sandbox error, a kernel exit code that
-  is not 0 or 1, a kernel that stops without a verdict, a compiler or `lake build` that ends by a
-  signal or with exit status 128 or more, a step whose outputs the executor could not bring back,
-  a solution build that exits 0 and leaves no module).
+  is not 0 or 1, a compiler or `lake build` that ends by a signal or with exit status 128 or more,
+  a step whose outputs the executor could not bring back, a solution build that exits 0 and leaves
+  no module).
   A container runtime, gVisor's included, reports a process killed by signal N as exit status
   128 + N, so a build that ends that way gave no verdict on the file. A file can also end its own
   build with such a status; that only turns its own failure into a fault. A fault is no verdict.
   Otherwise a build that ends with exit status 1 to 127 is the file's rejection.
-
-  A kernel that stops without a verdict exits 1, as a kernel that rejects does (ADR 0050). Its
-  step is a fault when QED read the whole log, one line of it is a stop, and every other line is
-  one that the kernels print without a verdict (`pipeline::kernel_log`). A stop is Lean's whole
-  message for a kernel out of time, memory or recursion depth, such as `(kernel) deterministic
-  timeout`, lean4lean's for its fuel of nested inductive types, or lean4lean's `does not support
-  'reduceBool …' reduction`, on its own line, after `uncaught exception: ` or after lean4lean's
-  `at <declaration>: `. The lines without a verdict are lean4lean's time for a slow declaration
-  and its count of checked declarations, the kernels' header before a module's error, and Lean's
-  `while replaying declaration '<name>':`. Any other line keeps the rejection, and so does a log
-  cut at 256 KiB or one that arrived incomplete. A declaration's name can hold any text, so a
-  submission can add lines to the log. It cannot take away the line of its rejection. The step's
-  reason is the first other line, or else the stop.
 
   The pipeline reads a step's outputs only when the step ended with exit 0, within its time and
   memory, and with no sandbox error (`Outcome::ok`). After exit 0, a sandbox error is an executor
@@ -1081,7 +1068,8 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   such bound when it replays a module, and a `decide +kernel` search in continuation-passing style
   needs more. QED runs lean4lean with `--config:whnf=1000000000`, which at the measured 100,000
   unfoldings per second outlasts the step's time limit (ADR 0050). The other fuel fields keep
-  their defaults. Running out of fuel is a stop without a verdict, a fault, never a rejection.
+  their defaults. A counted kernel that gives up on its own, as lean4lean does when a fuel
+  counter runs out, exits 1, and QED records a rejection; that is a known gap (ADR 0050).
   In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
