@@ -116,9 +116,21 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
 
 FROM debian
-# git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts. bubblewrap
+# runs each member of a batch pod in a sandbox of its own (docs/decisions/0046-multi-pair-runs.md):
+# the snapshot's package, checked against the SHA-256 measured when the pin moved, the same file CI
+# runs the batch sandbox tests with (scripts/install-ci-tools.sh). It is installed in this stage
+# only, so the stages that build the kernels and qed-modcheck do not change with it.
+ARG BUBBLEWRAP_VERSION=0.8.0-2+deb12u1
+ARG BUBBLEWRAP_SHA256=3cc9134a3286ad01a323dcd924ba123eb634cefaeec82d774257e06308aeaadb
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 git=1:2.39.5-0+deb12u3 \
+ && apt-get download "bubblewrap=${BUBBLEWRAP_VERSION}" \
+ && echo "${BUBBLEWRAP_SHA256}  bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" | sha256sum -c - \
+ && dpkg -i "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" \
+ && rm "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" \
+ && [[ "$(bwrap --version)" == "bubblewrap ${BUBBLEWRAP_VERSION%%-*}" && ! -u /usr/bin/bwrap ]] \
  && rm -rf /var/lib/apt/lists/*
 # Separate toolchain layers: a new version must not make nodes pull the other one again.
 COPY --from=lean /opt/lean/v4.33.1 /opt/lean/v4.33.1

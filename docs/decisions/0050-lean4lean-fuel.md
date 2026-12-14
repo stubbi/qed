@@ -66,8 +66,9 @@ defaults: no measurement needed more.
   their records and the command they ran with.
 - A known gap remains. A kernel that stops without a verdict, out of fuel or recursion depth, still
   exits 1. A run's kernel step records that as a rejection. A library replay root records it as a
-  fault, since `classify_library_kernel` finds no verdict line in lean4lean's
-  `at <declaration>: (kernel) …`. Reading the kernel's log to tell the two apart is unsafe: the log
+  fault: since ADR 0048's amendment of 14 Dec 2026 it reads lean4lean's
+  `at <declaration>: (kernel) …` lines, a stop as a fault and any other kernel error as a
+  rejection. Reading a run's kernel log to tell the two apart is unsafe: that log
   is the submission's to shape, through its declarations' names. The follow-up has QED's patched
   kernel mains decide from the exception's constructor (`deterministicTimeout`, `excessiveMemory`,
   `deepRecursion`, `interrupted`, or anything else) and report no verdict with an exit code of its

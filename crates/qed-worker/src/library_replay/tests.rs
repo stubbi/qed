@@ -139,7 +139,15 @@ fn environment(root: &Path) -> (Environment, Reference) {
 /// An App on `pool` whose only environment is the stand-in library, replayed with `max` modules
 /// per root.
 async fn app(pool: &sqlx::PgPool, root: &Path, max: usize) -> (App, Arc<Runtime>) {
-    let executor = Arc::new(LocalExecutor::new(Sandbox::None));
+    app_with(pool, root, max, Arc::new(LocalExecutor::new(Sandbox::None))).await
+}
+
+async fn app_with(
+    pool: &sqlx::PgPool,
+    root: &Path,
+    max: usize,
+    executor: Arc<dyn qed_verify::pipeline::Executor>,
+) -> (App, Arc<Runtime>) {
     let mut app = crate::testing::app(pool, root, executor, None, "M=1");
     let (env, reference) = environment(root);
     qed_core::db::registry::upsert_environment(
@@ -447,7 +455,13 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
     // A worker that stops while a root runs puts it back without using the attempt.
     let (stop, cancel) = tokio::sync::watch::channel(false);
     stop.send(true).unwrap();
-    run_root(&app, &rt, root, run_id, cancel).await.unwrap();
+    let claim = db::Claim {
+        attempt: 1,
+        interruptions: 0,
+    };
+    run_root(&app, &rt, root, run_id, claim, cancel)
+        .await
+        .unwrap();
     let rows = db::roots(
         &pool,
         &rt.identity.image_sha256,
@@ -577,4 +591,280 @@ async fn a_root_that_faults_for_good_ends_the_replay_and_lets_its_jobs_go() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!t.path().join("kernel-a.log").exists());
     assert!(named_set(&app, &env).await.is_none());
+}
+
+/// Production's worker restarted every 10 to 60 minutes on 13 and 14 Dec 2026, and each restart
+/// left the running root to the next worker. Restarts say nothing about a root: after three in a
+/// row on the same root, the next worker still runs it, and the replay seals its set.
+#[tokio::test]
+async fn worker_restarts_during_a_root_do_not_end_the_replay() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    let root = &rt.plan[0];
+    let sha = root.modules_sha256();
+    let row = db::Root {
+        image_sha256: &rt.identity.image_sha256,
+        kernels_sha256: &rt.identity.kernels_sha256,
+        root: &root.root,
+        modules_sha256: &sha,
+        environment_id: &rt.identity.environment,
+        kernel_profile: &rt.identity.kernels.kernel_profile,
+        modules: &root.modules,
+        mode: rt.mode.as_str(),
+    };
+    // Each stopped worker claimed the root and never renewed its lease again.
+    for stopped in 0..db::MAX_ATTEMPTS {
+        let worker = format!("stopped-{stopped}");
+        assert!(
+            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        sqlx::query(
+            "update library_replays set lease_expires_at = now() - interval '1 second'
+             where state = 'running'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    run_all(&app, &rt).await;
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(named_set(&app, &env).await.is_some(), "the set is sealed");
+    // The passing record says on which attempt it ran, and after how many cut-off runs.
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where root = $1")
+            .bind(&root.root)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["schema"], "qed.library-replay/v2");
+    assert_eq!(record["attempt"], 1);
+    assert_eq!(record["interruptions"], db::MAX_ATTEMPTS);
+}
+
+/// Runs each step locally, except `kernel-a`, whose retry with more memory than a step asks for
+/// finds no room in the cluster.
+struct NoRoomForRetry {
+    local: LocalExecutor,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for NoRoomForRetry {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        if cmd.argv.iter().any(|a| a.ends_with("kernel-a")) {
+            return Err(crate::room::NoRoom {
+                retry_memory: cmd.retry_memory,
+                ..crate::room::NoRoom::new(
+                    "no node took the step's pod in time",
+                    std::time::Duration::ZERO,
+                )
+            }
+            .into());
+        }
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A root whose step ran out of the step memory and found no room for its retry with 16 GiB would
+/// repeat that without end. It goes back without using an attempt while it has interruptions
+/// left; then the run ends with its record, a fault.
+#[tokio::test]
+async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_used() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(NoRoomForRetry {
+        local: LocalExecutor::new(Sandbox::None),
+    });
+    let (app, rt) = app_with(&pool, t.path(), 3, executor).await;
+    let root = &rt.plan[0];
+    assert!(!root.targets.is_empty(), "its kernels run");
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let row = || {
+        let pool = pool.clone();
+        let name = root.root.clone();
+        async move {
+            sqlx::query_as::<_, (String, i32, i32)>(
+                "select state, attempts, interruptions from library_replays where root = $1",
+            )
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(row().await, ("waiting".to_string(), 0, 1));
+    sqlx::query("update library_replays set interruptions = $1, run_after = now()")
+        .bind(db::MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(row().await, ("fault".to_string(), 1, db::MAX_INTERRUPTIONS));
+    let reason: String = sqlx::query_scalar("select reason from library_replays where root = $1")
+        .bind(&root.root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(reason.contains("no node took the step's pod"), "{reason}");
+}
+
+/// Runs each step locally and keeps the memory it may run with once more.
+struct RetryMemories {
+    local: LocalExecutor,
+    seen: std::sync::Mutex<Vec<(Vec<String>, Option<u64>)>>,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for RetryMemories {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((cmd.argv.clone(), cmd.retry_memory));
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A root's module check and kernel steps may run once more with 16 GiB when they use all of the
+/// step memory (ADR 0048, decision 2): every step the executor runs for a root says so.
+#[tokio::test]
+async fn a_roots_steps_may_run_again_with_more_memory() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(RetryMemories {
+        local: LocalExecutor::new(Sandbox::None),
+        seen: Default::default(),
+    });
+    let (app, rt) = app_with(&pool, t.path(), 3, executor.clone()).await;
+    run_all(&app, &rt).await;
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+    let seen = executor.seen.lock().unwrap();
+    let ran = |tool: &str| {
+        seen.iter()
+            .filter(|(argv, _)| argv.iter().any(|a| a.ends_with(tool)))
+            .count()
+    };
+    assert_eq!(ran("qed-modcheck"), rt.plan.len());
+    assert!(ran("kernel-a") > 0 && ran("kernel-b") > 0, "{seen:?}");
+    for (argv, more) in seen.iter() {
+        assert_eq!(
+            *more,
+            Some(qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(
+        qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES,
+        16 << 30
+    );
+}
+
+/// A root's run cut off because its worker was told to stop (a deploy, SIGTERM) is put back
+/// without a record. It counts as an interruption, so the root's passing record says so. From the
+/// round-2 security review of stubbi/qed#279.
+#[tokio::test]
+async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    let root = &rt.plan[0];
+    let sha = root.modules_sha256();
+    let row = db::Root {
+        image_sha256: &rt.identity.image_sha256,
+        kernels_sha256: &rt.identity.kernels_sha256,
+        root: &root.root,
+        modules_sha256: &sha,
+        environment_id: &rt.identity.environment,
+        kernel_profile: &rt.identity.kernels.kernel_profile,
+        modules: &root.modules,
+        mode: rt.mode.as_str(),
+    };
+    let run_id = Uuid::new_v4();
+    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let (stop, cancel) = tokio::sync::watch::channel(false);
+    stop.send(true).unwrap();
+    run_root(&app, &rt, root, run_id, claim, cancel)
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("select state from library_replays where root = $1")
+        .bind(&root.root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if state == "pass" {
+        // The root finished before the stop reached it; nothing was cut off.
+        return;
+    }
+    assert_eq!(state, "waiting", "the run was cut off");
+    sqlx::query("update library_replays set run_after = now() where state = 'waiting'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_all(&app, &rt).await;
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where root = $1")
+            .bind(&root.root)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["result"], "pass");
+    assert_eq!(
+        record["interruptions"], 1,
+        "one run of the root was cut off when its worker stopped"
+    );
+    assert_eq!(record["attempt"], 1);
 }

@@ -17,17 +17,29 @@ use std::time::{Duration, Instant};
 use qed_verify::batch::{self, MemberResult, Plan, PlannedCommand, Report};
 use qed_verify::local::Sandbox;
 
-/// A batch root that no sandbox covers by default, where one can be made, so that `hide` is what
-/// hides it.
+/// A batch root that no sandbox covers by default, so that `hide` is what hides it, as it hides a
+/// run's directory in a batch pod: under `QED_BATCH_TEST_ROOT` when it is set, or wherever one can
+/// be made. When the tests are required, a root under a covered directory would test less than the
+/// pod needs, and fails.
 fn batch_root() -> tempfile::TempDir {
-    for base in ["/var/lib", "/srv", "/opt"] {
+    let bases: Vec<PathBuf> = match std::env::var_os("QED_BATCH_TEST_ROOT") {
+        Some(base) => vec![base.into()],
+        None => ["/var/lib", "/srv", "/opt"].map(PathBuf::from).to_vec(),
+    };
+    for base in bases {
         if let Ok(dir) = tempfile::Builder::new()
             .prefix("qed-batch-")
             .tempdir_in(base)
+            && !qed_verify::local::covered(dir.path())
         {
             return dir;
         }
     }
+    assert!(
+        std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+        "QED_REQUIRE_SANDBOX_TESTS is set, but no batch root can be made outside the directories \
+         every sandbox covers; set QED_BATCH_TEST_ROOT to a writable one"
+    );
     tempfile::tempdir().unwrap()
 }
 
@@ -359,6 +371,78 @@ fn a_link_left_in_one_batch_never_reaches_the_next() {
     as_alone(&second, &r, 0);
 }
 
+/// Review of #280, round 1, L1: CVE-2026-87766. bubblewrap before 0.12.0 follows a parent link
+/// when it makes what it mounts under the new root, and a link to `/oldroot/...` reaches the host
+/// there, as the user who started it: in a batch pod the supervisor, which owns the report. A link
+/// one member left in its writable directory never gets that far: every bind under a hidden
+/// directory must be its own canonical path, so the later sandbox is refused before bubblewrap
+/// runs, and nothing reaches the report directory.
+#[test]
+fn a_link_into_oldroot_left_in_one_batch_never_reaches_the_report() {
+    if !nested() {
+        return;
+    }
+    let mut first = Batch::new();
+    let target = first.root.path().join("report-2");
+    first.add(
+        &format!(
+            "ln -s /oldroot{} x && ln -s /oldroot{}/m0.log y && echo planted",
+            target.display(),
+            target.display()
+        ),
+        0,
+    );
+    first.run();
+    assert!(first.log(0).contains("planted"));
+    let mut second = first.next("report-2");
+    second.add(HONEST, 0);
+    let out = second.dir(0).join("out");
+    second.members[0]
+        .ro
+        .extend([out.join("x/sub"), out.join("y")]);
+    let r = second.run();
+    let error = r.members[0].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("cannot be resolved"), "{r:?}");
+    let mut left: Vec<String> = std::fs::read_dir(&target)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["m0.log", "report.json"],
+        "only the supervisor wrote the report directory"
+    );
+    assert_eq!(std::fs::read(batch::log_path(&target, 0)).unwrap(), b"");
+}
+
+/// Review of #280, round 1, L2: a member ended at its time limit leaves nothing running. A writer
+/// it started in a session of its own, with its output closed, writes nothing more once the
+/// member's limit has ended it.
+#[test]
+fn nothing_a_member_starts_outlives_its_time_limit() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "setsid sh -c 'while :; do echo x >> leak; sleep 0.05; done' </dev/null >/dev/null 2>&1 & \
+         sleep 600",
+        0,
+    );
+    b.members[0].timeout_ms = 1_000;
+    b.add("sleep 1; echo done", 0);
+    let r = b.run();
+    assert!(r.members[0].timed_out, "{r:?}");
+    assert_eq!(r.members[1].exit_code, Some(0));
+    let leak = b.dir(0).join("out/leak");
+    let size = || std::fs::metadata(&leak).map(|m| m.len()).unwrap_or(0);
+    assert!(size() > 0, "the writer ran while its member did");
+    let ended = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(), ended, "a process outlived its member's time limit");
+}
+
 /// Inodes free to an unprivileged writer on the filesystem of `path`.
 fn free_inodes(path: &std::path::Path) -> u64 {
     use std::os::unix::ffi::OsStrExt;
@@ -430,4 +514,85 @@ fn hidden_directories_are_hidden_even_outside_the_covered_ones() {
     b.run();
     let listing: Vec<String> = b.log(1).lines().map(str::to_string).collect();
     assert_eq!(listing, ["m1"], "member 1 sees more than its own tree");
+}
+
+/// `qed-verify batch` with `plan` at its path in `b`'s root and `sha` as the SHA-256 the worker
+/// named, as a batch pod runs it.
+fn batch_command(b: &Batch, plan: &std::path::Path, sha: &str) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_qed-verify"))
+        .arg("batch")
+        .arg("--plan")
+        .arg(plan)
+        .args(["--plan-sha256", sha, "--report"])
+        .arg(b.report_dir())
+        .args(["--seconds", "600"])
+        .output()
+        .unwrap()
+}
+
+/// What a batch pod runs runs nothing unless the plan has the SHA-256 the worker named, and then
+/// writes a report that the worker reads back against that plan, with each member's log.
+#[test]
+fn the_batch_command_runs_only_the_plan_the_worker_named() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 1);
+    b.add(HONEST, 0);
+    std::fs::create_dir_all(b.report_dir()).unwrap();
+    let plan = Plan::new(b.members.clone());
+    let (bytes, sha) = plan.to_bytes().unwrap();
+    let plan_file = b.root.path().join("plan.json");
+    std::fs::write(&plan_file, &bytes).unwrap();
+
+    let other = batch_command(&b, &plan_file, &"0".repeat(64));
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("nothing was run"));
+    assert!(!b.report_dir().join(batch::REPORT_FILE).exists());
+    assert_eq!(b.output(0, "result"), None);
+
+    let ran = batch_command(&b, &plan_file, &sha);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "2 members");
+    let read = std::fs::read(b.report_dir().join(batch::REPORT_FILE)).unwrap();
+    let report = batch::read_report(&read, &plan, &sha, Sandbox::Nested).unwrap();
+    for m in &report.members {
+        let log = std::fs::read(batch::log_path(&b.report_dir(), m.position)).unwrap();
+        batch::check_log(m, &log).unwrap();
+    }
+    as_alone(&b, &report, 0);
+    as_alone(&b, &report, 1);
+}
+
+/// A plan that a member could read runs nothing: the supervisor checks it hides the plan's file,
+/// not only the report.
+#[test]
+fn the_batch_command_runs_nothing_when_a_member_could_see_the_plan() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 0);
+    std::fs::create_dir_all(b.report_dir()).unwrap();
+    let in_sight = b.root.path().join("plans");
+    std::fs::create_dir_all(&in_sight).unwrap();
+    b.members[0].hide = vec![b.report_dir()];
+    let (bytes, sha) = Plan::new(b.members.clone()).to_bytes().unwrap();
+    let plan_file = in_sight.join("plan.json");
+    std::fs::write(&plan_file, &bytes).unwrap();
+
+    let out = batch_command(&b, &plan_file, &sha);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could see") && stderr.contains("nothing was run"),
+        "{stderr}"
+    );
+    assert!(!b.report_dir().join(batch::REPORT_FILE).exists());
+    assert_eq!(b.output(0, "result"), None);
 }

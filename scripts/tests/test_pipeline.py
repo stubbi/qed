@@ -726,6 +726,68 @@ class Tools(unittest.TestCase):
         self.assertEqual({p for p, _ in packages}, {"pyyaml", "zizmor"})
         self.assertIn("--require-hashes", text)
 
+    def test_the_batch_sandbox_tests_use_the_verifier_images_bubblewrap(self):
+        script = (ROOT / "scripts" / "install-ci-tools.sh").read_text()
+        dockerfile = (ROOT / "deploy" / "verify" / "Dockerfile").read_text()
+        for name in ("BUBBLEWRAP_VERSION", "BUBBLEWRAP_SHA256", "DEBIAN_SNAPSHOT"):
+            pinned = re.search(rf"^ARG {name}=(\S+)$", dockerfile, re.M)
+            installed = re.search(rf"^{name}=(\S+)$", script, re.M)
+            self.assertIsNotNone(pinned, name)
+            self.assertIsNotNone(installed, name)
+            self.assertEqual(installed[1], pinned[1], name)
+        self.assertRegex(dockerfile, r"\nARG BUBBLEWRAP_SHA256=[0-9a-f]{64}\n")
+        install = script[script.index("  bubblewrap)\n") : script.index("\n    ;;\n", script.index("  bubblewrap)\n"))]
+        self.assertIn("https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/pool/main/b/bubblewrap/"
+                      "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb", install)
+        self.assertIn('"$BUBBLEWRAP_SHA256"', install)
+        self.assertIn('sudo dpkg -i "$work/bubblewrap.deb"', install)
+        self.assertIn('echo "${BUBBLEWRAP_SHA256}  bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" | sha256sum -c -',
+                      dockerfile)
+
+    def test_bubblewrap_installs_only_on_a_ci_runner(self):
+        # It runs sudo dpkg and may load an unconfined AppArmor profile for /usr/bin/bwrap.
+        with tempfile.TemporaryDirectory() as tmp:
+            fakes = Path(tmp) / "bin"
+            fakes.mkdir()
+            calls = Path(tmp) / "calls"
+            for name in ("sudo", "curl", "dpkg", "apparmor_parser"):
+                fake = fakes / name
+                fake.write_text(f'#!/bin/sh\necho {name} "$@" >>"{calls}"\nexit 1\n')
+                fake.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+            env.update(PATH=f"{fakes}:{os.environ['PATH']}", TOOLS_DIR=str(Path(tmp) / "tools"))
+            result = subprocess.run(["bash", "scripts/install-ci-tools.sh", "bubblewrap"], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only on a GitHub Actions runner", result.stderr)
+            self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else "")
+
+    def test_bubblewrap_is_installed_in_the_final_stage_only(self):
+        # The stages before it build the kernels and qed-modcheck, whose SHA-256 key the library
+        # replay (docs/decisions/0048-library-environment-replay.md).
+        dockerfile = (ROOT / "deploy" / "verify" / "Dockerfile").read_text()
+        final = dockerfile.rindex("\nFROM ")
+        self.assertNotIn("bubblewrap", dockerfile[:final].lower())
+        self.assertNotIn("bwrap", dockerfile[:final].lower())
+        self.assertIn('dpkg -i "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb"', dockerfile[final:])
+
+    def test_ci_requires_the_batch_sandbox_tests_as_a_user_other_than_root(self):
+        steps = WORKFLOWS["ci.yaml"]["jobs"]["rust"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        install = runs.index("scripts/install-ci-tools.sh bubblewrap")
+        tests = [i for i, run in enumerate(runs) if "cargo test -p qed-verify --test batch --locked" in run]
+        self.assertEqual(len(tests), 1)
+        step = steps[tests[0]]
+        self.assertLess(install, tests[0])
+        self.assertEqual(step.get("env", {}).get("QED_REQUIRE_SANDBOX_TESTS"), "1")
+        lines = step["run"].splitlines()
+        self.assertEqual(lines[0], '[[ "$(id -u)" != 0 ]]')
+        test_line = next(line for line in lines if "cargo test" in line)
+        self.assertNotIn("sudo", test_line)
+        root = re.search(r"QED_BATCH_TEST_ROOT=(\S+) cargo test", test_line)
+        self.assertIsNotNone(root, "the batch root is outside the directories every sandbox covers")
+        self.assertFalse(root[1].startswith(("/home", "/root", "/tmp", "/run", "/var/tmp")), root[1])
+
     def test_workflows_install_nothing_unpinned(self):
         for file in WORKFLOWS:
             text = (WORKFLOW_DIR / file).read_text()
