@@ -777,8 +777,10 @@ attempt is not its first, so it runs alone. While the library replay of an envir
 (ADR 0048), a job there leads no group and is held as a run alone is. Each member names the replay
 set of its library image, as a run alone does. A member that a batch sharing a sandbox gave no
 outcome of its own goes back to the queue the same way to run alone, and its group run is
-abandoned. It goes back as soon as the group sends it alone, while the other members go on, so
-its run alone need not wait for the group run to end. Its mark to run alone holds through a room
+abandoned. It goes back as soon as the group sends it alone, while the other members go on, and
+keeps its place in the queue, so its run alone waits neither for the group run to end nor
+behind the items its account sent later. The put-back matches only the job's claim in its group,
+so it never takes a run alone of the same job. Its mark to run alone holds through a room
 refusal later in the group run, and through a worker that stops: the worker notes the member
 before anything is awaited, and `jobs::release_held` puts it back marked. A member whose batch
 the cluster refused for room waits for room with the others, as every member of a refused run
@@ -815,7 +817,9 @@ the outcome is known to be the member's own, so the abandoned run gets no log fr
 nor from a batch that ran beside the one that failed it; a log that cannot be held makes the
 outcome not the member's own. A worker holds at most 1 GiB of such logs in its `/tmp`, an equal
 share per slot, since a worker runs at most one group run per slot: 128 MiB per group run with
-eight slots. A log that would pass its group's share cannot be held. A step a batch ran records
+eight slots. Each member holds at most an equal slice of its group's share across its batches in
+flight; a log that would pass its member's slice cannot be held, so only that member runs alone.
+Every member a batch sends alone is marked and told before any log of the batch is forwarded. A step a batch ran records
 the batch's sandbox (`Executor::batch_sandbox`). A replay's per-module retry (ADR 0026) counts
 only the member's own wall time in the batch against the step's limit, never its wait for the
 batch. `room::Watched` passes batches to the executor's own `run_batch` and remembers a refusal
