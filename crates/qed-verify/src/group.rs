@@ -1058,6 +1058,35 @@ mod tests {
         assert_eq!(group.held.total(), 0);
     }
 
+    /// Review of #278, round 2 (security L1): a held log counts against its member's slice, never
+    /// against the slice of whichever member has its place in another batch. Here the two
+    /// members have opposite places in two batches held at once.
+    #[tokio::test]
+    async fn a_held_log_counts_against_its_member_not_its_place() {
+        let inner = Together {
+            batches: tokio::sync::Barrier::new(2),
+        };
+        // Two members: a slice of 100 bytes each.
+        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, 200);
+        let (quiet, loud) = (group.member(0), group.member(1));
+        // The build batch is [loud, quiet], the replay batch [quiet, loud].
+        let (l_build, q_build, q_replay, l_replay) = tokio::join!(
+            try_send(&loud, "loud:90", Stage::Build),
+            try_send(&quiet, "quiet:0", Stage::Build),
+            try_send(&quiet, "quiet:60", Stage::Replay),
+            try_send(&loud, "loud:0", Stage::Replay),
+        );
+        for r in [&l_build, &q_build, &q_replay, &l_replay] {
+            assert!(
+                r.is_ok(),
+                "a member within its slice was sent alone: {:?}",
+                r.as_ref().err().map(|e| e.to_string())
+            );
+        }
+        assert!(group.runs_alone(0).is_none() && group.runs_alone(1).is_none());
+        assert_eq!(group.held.total(), 0);
+    }
+
     /// A member sent to run alone after its log was held gives its held bytes back.
     #[tokio::test]
     async fn a_member_sent_alone_gives_its_held_bytes_back() {

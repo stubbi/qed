@@ -505,6 +505,9 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
         if sent_back[k] {
             continue;
         }
+        // Keep this before the lease check. After a first put-back that committed but lost its
+        // reply, the lease reads as lost, and that arm calls `fail`, which matches only the job,
+        // the worker and `running`: it could fail a run alone of the same job on this worker.
         if alone[k] {
             send_back(app, group, k, &m.job, SENT_ALONE, &leases).await;
             leases.done(k);

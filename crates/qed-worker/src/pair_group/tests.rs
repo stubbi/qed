@@ -947,3 +947,99 @@ async fn items_of_two_accounts_run_apart() {
     let (state, attempts, _, _) = ended(&s.pool, other).await;
     assert_eq!((state.as_str(), attempts), ("queued", 0));
 }
+
+/// Fail the first put-back of a member in this test's schema. A sequence counts the tries, since
+/// a failed statement rolls back any table write.
+async fn fail_the_first_put_back(pool: &PgPool) {
+    for sql in [
+        "create sequence put_back_tries",
+        "create function fail_the_first_put_back() returns trigger language plpgsql as $$
+         begin
+           if new.alone_only and not old.alone_only
+              and nextval('put_back_tries') = 1 then
+             raise exception 'injected failure of the first put-back';
+           end if;
+           return new;
+         end $$",
+        "create trigger fail_the_first_put_back before update on jobs for each row
+         execute function fail_the_first_put_back()",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+}
+
+/// Review of #278, round 2 (correctness L1): a member whose early put-back failed goes back marked
+/// when the group run ends.
+#[tokio::test]
+async fn a_failed_early_put_back_is_retried_when_the_group_ends() {
+    let Some(s) = setup_with(3, true).await else {
+        return;
+    };
+    fail_the_first_put_back(&s.pool).await;
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    let tries: i64 = sqlx::query_scalar("select last_value from put_back_tries")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(tries, 2, "the early put-back and its retry");
+    assert_eq!(
+        shown(&s.pool, jobs[1]).await,
+        Shown {
+            state: "queued".into(),
+            attempts: 0,
+            run_group: None,
+            alone_only: true,
+            abandoned: 1,
+        }
+    );
+    for job in [jobs[0], jobs[2]] {
+        assert_eq!(ended(&s.pool, job).await.0, "done");
+    }
+    assert!(s.app.sent_alone.held().is_empty());
+}
+
+/// Review of #278, round 2 (correctness L1): with a room refusal later in the group run, a member
+/// whose early put-back failed still goes back marked, without a wait for room.
+#[tokio::test]
+async fn a_failed_early_put_back_keeps_its_mark_through_a_room_refusal() {
+    let Some(mut s) = setup_with(3, true).await else {
+        return;
+    };
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        shared: true,
+        pool: Some(s.pool.clone()),
+        refuse_after_failure: true,
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    fail_the_first_put_back(&s.pool).await;
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "batch fails").await,
+        item(&s.pool, a, "rejected").await,
+    ];
+    let lead = claim(&s).await;
+    crate::verify::run(&s.app, &lead).await.unwrap();
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, alone_only, room_waits): (String, i32, bool, i32) = sqlx::query_as(
+            "select state, attempts, alone_only, room_waits from jobs where id = $1",
+        )
+        .bind(job)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0), "member {k}");
+        let expected = if k == 1 { (true, 0) } else { (false, 1) };
+        assert_eq!((alone_only, room_waits), expected, "member {k}");
+    }
+    assert!(s.app.sent_alone.held().is_empty());
+}
