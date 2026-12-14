@@ -91,6 +91,63 @@ fn reuse_descriptions_do_not_claim_that_later_checks_ran() {
     }
 }
 
+/// Two library images' replays for the status: one sealed under its current key with an older key
+/// before it, one with roots that have not passed, a fault with its reason and a running root.
+async fn library_replays(pool: &sqlx::PgPool) {
+    let rows = [
+        ("a", "1", "Mathlib.Data", "pass", None, 600),
+        ("a", "2", "Mathlib.Data", "pass", None, 60),
+        ("a", "2", "Mathlib.Order", "pass", None, 50),
+        (
+            "b",
+            "3",
+            "FormalConjectures.ErdosProblems.«1»..FormalConjectures.ErdosProblems.«99»",
+            "fault",
+            Some("kernel:qed-lean4lean: time limit: the step did not finish within 1800s"),
+            40,
+        ),
+        ("b", "3", "=Mathlib", "pass", None, 30),
+        ("b", "3", "Mathlib.Topology", "running", None, 5),
+    ];
+    for (image, kernels, root, state, reason, mins) in rows {
+        let ended = matches!(state, "pass" | "fail" | "fault");
+        sqlx::query(
+            "insert into library_replays
+                (image_sha256, kernels_sha256, root, modules_sha256, environment_id,
+                 kernel_profile, modules, mode, state, attempts, run_id, worker, lease_expires_at,
+                 reason, record_sha256, record, started_at, finished_at, updated_at)
+             values (repeat($1, 64), repeat($2, 64), $3, encode(sha256(convert_to($3, 'UTF8')), 'hex'),
+                     'v4.33.1-0df444a3', 'v4.33-module-replay+v4.36-advisory', array[$3],
+                     'per-module', $4, 1, gen_random_uuid(),
+                     case when $6 then null else 'qed-worker-0' end,
+                     case when $6 then null else now() + interval '10 minutes' end,
+                     $5, case when $6 then repeat('c', 64) end, case when $6 then '{}'::jsonb end,
+                     now() - make_interval(mins => $7),
+                     case when $6 then now() - make_interval(mins => $7 - 1) end,
+                     now() - make_interval(mins => $7 - 1))",
+        )
+        .bind(image)
+        .bind(kernels)
+        .bind(root)
+        .bind(state)
+        .bind(reason)
+        .bind(ended)
+        .bind(mins)
+        .execute(pool)
+        .await
+        .expect("insert a library replay row");
+    }
+    sqlx::query(
+        "insert into library_replay_sets
+            (sha256, image_sha256, kernels_sha256, modules_sha256, environment_id, set)
+         values (repeat('e', 64), repeat('a', 64), repeat('2', 64), repeat('d', 64),
+                 'v4.33.1-0df444a3', '{}')",
+    )
+    .execute(pool)
+    .await
+    .expect("insert a library replay set");
+}
+
 #[tokio::test]
 async fn answers_match_the_generated_schemas() {
     let Some(db) = fresh_db().await else {
@@ -134,6 +191,14 @@ async fn answers_match_the_generated_schemas() {
             .fetch_one(&db.pool)
             .await
             .expect("a seeded module record");
+    library_replays(&db.pool).await;
+    let status: Value =
+        serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert_eq!(
+        status["library_replays"].as_array().map(Vec::len),
+        Some(2),
+        "the status shows both replays, so their schema is checked: {status}"
+    );
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
     let mut calls = vec![
