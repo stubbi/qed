@@ -670,10 +670,7 @@ mod tests {
     /// profile derived from it (ADR 0050).
     #[test]
     fn the_counted_lean4lean_has_the_fuel_leans_kernel_does_not_bound() {
-        const FUEL: [&str; 2] = [
-            "--config:whnf=1000000000",
-            "--config:lazyDelta=1000000000",
-        ];
+        const FUEL: [&str; 2] = ["--config:whnf=1000000000", "--config:lazyDelta=1000000000"];
         let core: Environment = serde_json::from_str(include_str!(
             "../../../deploy/verify/environments/env-v4.33.1-core.json"
         ))
