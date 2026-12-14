@@ -317,6 +317,8 @@ and the step memory of a run.
   one process per target (`per-module`) or one process for all (`shared`, ADR 0026). The module
   check and each kernel step that use all of the step memory run once more with 16 GiB, the most
   the namespace's LimitRange allows a container, within the run's memory, before the step is a
+  fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
+  time, and a step that fell back is judged without its log, so a rejection found there is a
   fault.
 - **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the
   result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
@@ -325,11 +327,13 @@ and the step memory of a run.
   binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
   root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
   is tried again, three attempts in all; a wait for room uses no attempt. A run cut off without a
-  record for a reason outside the root, a worker that stopped (the next takes the root over when
-  the lease runs out) or no room for a step's 16 GiB retry, is an interruption: the first 40 of a
-  root use no attempt, later ones use one each, so a root that itself stops the worker ends as a
-  fault after 43 runs. The cap is a backstop for restarts whose cause is not fixed yet (ADR 0048,
-  decision 4). A failed root stops the
+  record for a reason outside the root is an interruption: a worker told to stop puts the root
+  back; a killed worker's root is taken over when its lease runs out, or put back by a worker that
+  replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first 40 of a
+  root use no attempt; after that a takeover or a refused retry uses one, so a root that itself
+  stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under other
+  kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet (ADR
+  0048, decision 4). A failed root stops the
   replay, and no run in the image lists. So a root fails only on a verdict its log shows:
   `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not one of
   the kernel's stops, the import refusing a name declared twice, or the replay's check of an

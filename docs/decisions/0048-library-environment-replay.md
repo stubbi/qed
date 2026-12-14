@@ -83,7 +83,11 @@ Three facts follow.
      more with 16 GiB, the most the LimitRange of namespace qed-verify allows a container
      (`library_replay::ROOT_RETRY_MEMORY_BYTES`), before the step counts as a fault. The retry
      shares the run's 20 GiB with the root's other kernel step and waits for it to end. A retry
-     the cluster has no room for is an interruption (decision 4). Root 18 may need it: in
+     the cluster has no room for is an interruption (decision 4). In `shared` mode the retry runs
+     inside the same executor call, before ADR 0026's fallback to one process per module, and
+     that fallback gets what is left of the step's 30 minutes after the 10 GiB attempt, the wait
+     and the 16 GiB attempt. With less left than the executor can enforce, no fallback runs and the
+     step is a fault. Root 18 may need it: in
      `FormalConjectures.ErdosProblems.«231»` a `decide +kernel` proof over all 3^8 words made
      both kernels grow past 5.1 GiB at 110 to 150 MiB per CPU-second, still growing when a
      5.25 GiB limit ended them. Its peak is not measured. The kernels' commands and binaries stay
@@ -128,19 +132,28 @@ Three facts follow.
    only up to its first NUL byte, so a NUL in a declaration's name can cut the message off
    (lean4lean prints its errors whole); in the cluster the log is read back from the pod and may
    lack its start after a rotation (`log_incomplete`); a verdict past the first 256 KiB is not
-   read; and a chunk of standard output inside `: (kernel) ` would hide it.
+   read; a chunk of standard output inside `: (kernel) `, or right after it and starting with the
+   text of a stop, would hide it; and a step that fell back to one process per module (ADR 0026,
+   `shared` mode) is judged without its log, so a rejection found by the fallback reads as a
+   fault.
 
    A fault is tried again after a backoff, three attempts in all, and then stays. A root the
    cluster had no room for waits without using an attempt. A run of a root can also be cut off
-   without a record for a reason outside the root: its worker stops, and the next takes the root
-   over when the lease runs out, or the cluster has no room for a step's 16 GiB retry (decision
-   2), which the root would meet again on its next run. Such a run says nothing about the root,
-   so the first 40 interruptions of a root use no attempt
-   (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, each interruption uses an
-   attempt, and a root whose worker stops on its last attempt ends as a fault. A root that itself
-   stops the worker therefore ends in a recorded fault after 43 runs. Each of those runs ends in a
-   worker restart, and each restart abandons the worker's other runs, at most two while the
-   replay holds a run's room; each abandoned verify job uses one of its five attempts.
+   without a record for a reason outside the root, an interruption:
+   - its worker is told to stop (a deploy, SIGTERM) and puts the root back;
+   - its worker is killed, and the next takes the root over when the lease runs out, or, if the
+     next replays the image under other kernels, puts the root back, so that the reaper frees
+     the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
+   - the cluster has no room for a step's 16 GiB retry (decision 2), which the root would meet
+     again on its next run.
+
+   Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
+   (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
+   uses an attempt, and a root whose worker stops on its last attempt ends as a fault. A stop the
+   worker was told of, or saw under other kernels, never uses an attempt, and still counts. A root
+   that itself stops the worker therefore ends in a recorded fault after 43 runs. Each of those
+   runs ends in a worker restart, and each restart abandons the worker's other runs, at most two
+   while the replay holds a run's room; each abandoned verify job uses one of its five attempts.
 
    The cap is a backstop. Both replays so far ended without a set within 35 to 50 minutes, most
    likely because worker restarts used up a root's three attempts, and the restarts' cause is not
