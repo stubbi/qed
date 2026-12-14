@@ -305,16 +305,47 @@ fn read_report(report: &Path, root: &Root, parts: &BTreeMap<String, bool>) -> Re
 // A root's pass or fail is final and decides every run in the image (ADR 0048), so a library root
 // counts exit 1 as a rejection only when the log shows the verdict. Lean's programs also exit 1 on
 // an uncaught exception that is no verdict (a file that could not be read under memory pressure,
-// ADR 0026; a module not found) and when the kernel runs out of time, memory or stack. Those are
-// faults, which the worker tries again. Only the first 256 KiB of a step's log are read: a verdict
-// past them is a fault too, never a pass.
+// ADR 0026; a module not found) and when the kernel stops before deciding: out of time, memory or
+// stack, or on a reduction lean4lean does not support. Those are faults, which the worker tries
+// again. Only the first 256 KiB of a step's log are read: a verdict past them is a fault too.
+//
+// The log decides between a rejection and a fault, never a pass, which only exit 0 gives. A run's
+// kernel step reads no log, since the submission shapes it through its declarations' names (ADR
+// 0050). A root's log shows the modules of the library image that stubbi/cloud pins by digest.
+// Where a name could still shape it, the reading takes the stricter outcome: any kernel error that
+// is not one of the stops below is a verdict, and a verdict on any line wins.
 
-/// Kernel errors about the kernel's own resources: no verdict on a module.
+/// qed-leanchecker's kernel errors about the kernel's own resources, at the start of a line: no
+/// verdict on a module.
 const RESOURCE_ERRORS: [&str; 4] = [
     "(kernel) deterministic timeout",
     "(kernel) excessive memory consumption",
     "(kernel) deep recursion detected",
     "(kernel) interrupted",
+];
+
+/// lean4lean's stops without a verdict, each its whole message after `at <declaration>: `: Lean's
+/// errors about the kernel's own resources (`Kernel.Exception.toMessageData`, v4.33.1).
+const LEAN4LEAN_STOPS: [&str; 4] = [
+    "(kernel) deterministic timeout",
+    "(kernel) excessive memory consumption detected",
+    "(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
+    "(kernel) interrupted",
+];
+
+/// lean4lean's own stops, thrown as `.other` (61ff34d): `deep recursion: <loop>` when a structural
+/// loop runs out of fuel (`Inductive/Add.lean`), and `native_decide`'s reductions, which it does
+/// not implement (`TypeChecker.lean`). The variable part is one name.
+const LEAN4LEAN_OWN_STOPS: [(&str, &str); 3] = [
+    ("(kernel) deep recursion: ", ""),
+    (
+        "(kernel) lean4lean does not support 'reduceBool ",
+        "' reduction",
+    ),
+    (
+        "(kernel) lean4lean does not support 'reduceNat ",
+        "' reduction",
+    ),
 ];
 
 /// The replay's own checks that an inductive type's constructors and recursors are those the
@@ -331,15 +362,21 @@ const REPLAY_CHECKS: [&str; 4] = [
 enum KernelLine {
     /// The kernel, the import or the replay refused a module's data.
     Verdict,
-    /// The kernel ran out of a resource.
-    Resource,
+    /// The kernel stopped before deciding.
+    Stop,
 }
 
 fn kernel_line(line: &str) -> Option<KernelLine> {
     let l = line.trim_end();
     let l = l.strip_prefix("uncaught exception: ").unwrap_or(l);
-    if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
-        Some(KernelLine::Resource)
+    if let Some(message) = lean4lean_error(l) {
+        Some(if lean4lean_stop(message) {
+            KernelLine::Stop
+        } else {
+            KernelLine::Verdict
+        })
+    } else if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
+        Some(KernelLine::Stop)
     } else if l.starts_with("(kernel) ")
         || (l.starts_with("import ") && l.contains(" failed, environment already contains '"))
         || REPLAY_CHECKS.iter().any(|c| l.starts_with(c))
@@ -348,6 +385,29 @@ fn kernel_line(line: &str) -> Option<KernelLine> {
     } else {
         None
     }
+}
+
+/// The kernel's error in lean4lean's line for a declaration it could not add, which follows
+/// `lean4lean found a problem in M:`: `at <declaration>: (kernel) …` (`Lean4Lean/Replay.lean`).
+/// The error starts at the first `: (kernel) `, so a name that holds that text adds to the error
+/// and never shortens it.
+fn lean4lean_error(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("at ")?;
+    let at = rest.find(": (kernel) ")?;
+    Some(&rest[at + 2..])
+}
+
+/// Whether lean4lean's error is one of its stops: the whole message, with nothing before or after.
+fn lean4lean_stop(message: &str) -> bool {
+    LEAN4LEAN_STOPS.contains(&message)
+        || LEAN4LEAN_OWN_STOPS.iter().any(|(start, end)| {
+            message
+                .strip_prefix(start)
+                .and_then(|m| m.strip_suffix(end))
+                .is_some_and(|name| {
+                    !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains(':')
+                })
+        })
 }
 
 /// A library root's kernel step: exit 1 is a rejection only with a kernel verdict in its log, and
@@ -360,7 +420,7 @@ fn classify_library_kernel(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
     let text = String::from_utf8_lossy(head);
     let lines = || text.lines();
     let clip = |l: &str| l.trim().chars().take(300).collect::<String>();
-    let mut resource = None;
+    let mut stop = None;
     for line in lines() {
         match kernel_line(line) {
             Some(KernelLine::Verdict) => {
@@ -369,13 +429,13 @@ fn classify_library_kernel(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
                     format!("the kernel rejected it (exit 1): {}", clip(line)),
                 );
             }
-            Some(KernelLine::Resource) => resource = resource.or(Some(line)),
+            Some(KernelLine::Stop) => stop = stop.or(Some(line)),
             None => {}
         }
     }
-    let why = match resource {
+    let why = match stop {
         Some(line) => format!(
-            "the kernel ran out of time, memory or stack (exit 1), which is no verdict: {}",
+            "the kernel stopped before deciding (exit 1), which is no verdict: {}",
             clip(line)
         ),
         None => {

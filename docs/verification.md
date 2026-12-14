@@ -42,7 +42,10 @@ line to tell a fault from a rejection, the build steps make a failure a fault wh
 read-only file system or when Lake logged a `lean` that ended with exit status 128 or more ("Lean
 exited with code 139"), reading the first and the last 256 KiB of the log, and `fetch:source` reads the commit it checked out, which must equal the one
 asked for, and the list of its ancestors, which only orders a project's runs
-([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
+([Re-verification](#re-verification)). A library replay root's `check:modules` and kernel steps
+read the first 256 KiB of their log on exit 1 to tell a rejection from a fault. They check the
+modules of the library image stubbi/cloud pins, not a submission's, and a pass still needs exit 0
+([Library replay](#library-replay), ADR 0048). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
 
 Publishing a verified batch item reads a public repository as well ([Publication
@@ -323,9 +326,13 @@ and the step memory of a run.
   stopped run left no record, and later ones use one each, so a root that itself stops the worker
   ends as a fault after 13 runs (ADR 0048, decision 4). A failed root stops the
   replay, and no run in the image lists. So a root fails only on a verdict its log shows:
-  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
-  the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's
-  check of an inductive type. Exit 1 without one, as on a file Lean could not read, is a fault.
+  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not one of
+  the kernel's stops, the import refusing a name declared twice, or the replay's check of an
+  inductive type. qed-leanchecker prints the kernel's error at the start of a line, lean4lean
+  after `at <declaration>: `. The stops are the kernel running out of time, memory or stack, and
+  lean4lean's `deep recursion: <loop>` and `lean4lean does not support '<reduction>' reduction`;
+  in lean4lean's line a stop must be the whole message. Exit 1 without a verdict, as on a file
+  Lean could not read, is a fault, and a verdict on any line wins over a stop.
   A root that faulted on each of its attempts stops the replay too: no set can cover the image,
   and the held verify jobs run without one. A root that failed wrongly keeps its row; the way
   back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and a new replay under it

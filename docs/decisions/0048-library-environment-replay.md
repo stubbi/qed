@@ -6,7 +6,8 @@ library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is
 legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
 packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026, decision 4: a worker
-that stops uses no attempt of its root, up to a cap of its own.
+that stops uses no attempt of its root, up to a cap of its own, and a root reads lean4lean's
+error lines as it reads qed-leanchecker's.
 
 ## Context
 
@@ -91,22 +92,39 @@ Three facts follow.
    `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the
    errors about the kernel's own resources (`deterministic timeout`, `excessive memory
    consumption`, `deep recursion detected`, `interrupted`), the import refusing a name declared
-   twice, or the replay's check of an inductive type's constructors and recursors. Lean's programs
-   also exit 1 on an uncaught exception that is no verdict, such as a file they could not read
-   under memory pressure (ADR 0026) or a module they could not find. That, and every other ending
-   without a verdict, is a fault. Only the first 256 KiB of a step's log are read, so a verdict
-   past them is a fault too. A fault is tried again after a backoff, three attempts in all, and
-   then stays. A root the cluster had no room for waits without using an attempt. A root whose
-   worker stopped is taken over when its lease runs out. The stopped run left no record and says
-   nothing about the root, so the first ten takeovers of a root use no attempt
-   (`db::library_replay::MAX_TAKEOVERS`). Each later takeover uses one, and a root whose worker
-   stops on its last attempt ends as a fault. A root that itself stops the worker therefore ends
-   in a recorded fault after 13 runs. The number comes from production: from 22:18 on 13 Dec
-   2026 to 10:14 the next day 20 worker processes started, one every 36 minutes on average, for a
-   reason not yet known. Both replays so far ended without a set within 35 to 50 minutes, most
-   likely because restarts used up a root's three attempts. A restart cuts off about half of the
-   runs of a 26-minute root, and 13 cut-off runs in a row happen to such a root about once in
-   5,700: for the 48 Formal Conjectures roots, below 1%.
+   twice, or the replay's check of an inductive type's constructors and recursors.
+   qed-leanchecker prints the kernel's error at the start of a line. lean4lean prints it after the
+   declaration, `at <declaration>: (kernel) …`, under `lean4lean found a problem in M:`. There a
+   stop is the whole message, and lean4lean's own stops count too: `deep recursion: <loop>` and
+   `lean4lean does not support '<reduction>' reduction`. Any other kernel error is a verdict, and
+   a verdict on any line of the step wins over a stop. Lean's programs also exit 1 on an uncaught
+   exception that is no verdict, such as a file they could not read under memory pressure (ADR
+   0026) or a module they could not find. That, and every other ending without a verdict, is a
+   fault. Only the first 256 KiB of a step's log are read, so a verdict past them is a fault too.
+
+   Reading the log is acceptable here, where it is not for a run (ADR 0050). A root's modules are
+   those of the library image that stubbi/cloud pins by digest and the worker lists itself, not a
+   submission's. The log only chooses between a fail and a fault, which both leave the image
+   without a set; a pass needs exit 0. The ways a log can mislead still apply, and each gives a
+   fault or a fail, never a pass. qed-leanchecker rethrows the kernel's error, and Lean's runtime
+   prints an uncaught exception only up to its first NUL byte, so a NUL in a declaration's name
+   can cut the kernel's message off: the step is a fault. lean4lean prints its errors whole. In
+   the cluster the log is read back from the pod and may lack its start after a rotation
+   (`log_incomplete`), so a verdict there can be missing: a fault again. A name that holds a
+   newline or kernel text can make a stop read as a verdict: a fail, whose way back is a new key,
+   as below.
+
+   A fault is tried again after a backoff, three attempts in all, and then stays. A root the
+   cluster had no room for waits without using an attempt. A root whose worker stopped is taken
+   over when its lease runs out. The stopped run left no record and says nothing about the root,
+   so the first ten takeovers of a root use no attempt (`db::library_replay::MAX_TAKEOVERS`). Each
+   later takeover uses one, and a root whose worker stops on its last attempt ends as a fault. A
+   root that itself stops the worker therefore ends in a recorded fault after 13 runs. The number
+   comes from production: from 22:18 on 13 Dec 2026 to 10:14 the next day 20 worker processes
+   started, one every 36 minutes on average, for a reason not yet known. Both replays so far ended
+   without a set within 35 to 50 minutes, most likely because restarts used up a root's three
+   attempts. A restart cuts off about half of the runs of a 26-minute root, and 13 cut-off runs in
+   a row happen to such a root about once in 5,700: for the 48 Formal Conjectures roots, below 1%.
 
    A failed root stops the replay: no run in the image can list. So does a root that
    faulted on each of its three attempts, since no set can cover the plan without it: the replay
