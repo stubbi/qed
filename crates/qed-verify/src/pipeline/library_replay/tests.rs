@@ -305,7 +305,12 @@ fn no_log_makes_a_pass() {
             ),
             "{log:?}"
         );
-        for o in [exited(2), exited(137), signalled.clone(), Outcome::default()] {
+        for o in [
+            exited(2),
+            exited(137),
+            signalled.clone(),
+            Outcome::default(),
+        ] {
             assert_eq!(kernel(&o, log).0, StepVerdict::Fault, "{log:?} {o:?}");
         }
         assert_eq!(kernel(&exited(0), log).0, StepVerdict::Ok, "{log:?}");

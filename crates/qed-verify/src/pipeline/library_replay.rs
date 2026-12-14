@@ -317,8 +317,11 @@ fn read_report(report: &Path, root: &Root, parts: &BTreeMap<String, bool>) -> Re
 // The log decides between a rejection and a fault, never a pass, which only exit 0 gives. A run's
 // kernel step reads no log, since the submission shapes it through its declarations' names (ADR
 // 0050). A root's log shows the modules of the library image that stubbi/cloud pins by digest.
-// Where a name could still shape it, the reading takes the stricter outcome: any kernel error that
-// is not one of the stops below is a verdict, and a verdict on any line wins.
+// Where a name could still shape it, the reading takes the stricter outcome: a line that reads both
+// ways is a verdict, any kernel error that is not one of the stops below is a verdict, and a
+// verdict on any line wins. A name can still hide a verdict only where the log loses it: a NUL
+// that ends qed-leanchecker's uncaught exception, a log cut at its start or past its first
+// 256 KiB. The step is then a fault (ADR 0048, decision 4).
 
 /// qed-leanchecker's kernel errors about the kernel's own resources, at the start of a line: no
 /// verdict on a module.
@@ -371,16 +374,19 @@ enum KernelLine {
     Stop,
 }
 
+/// A line read as each kernel prints its errors. Where both readings apply, the stricter one
+/// counts: a verdict over a stop.
 fn kernel_line(line: &str) -> Option<KernelLine> {
     let l = line.trim_end();
     let l = l.strip_prefix("uncaught exception: ").unwrap_or(l);
-    if let Some(message) = lean4lean_error(l) {
-        Some(if lean4lean_stop(message) {
+    let lean4lean = lean4lean_error(l).map(|message| {
+        if lean4lean_stop(message) {
             KernelLine::Stop
         } else {
             KernelLine::Verdict
-        })
-    } else if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
+        }
+    });
+    let leanchecker = if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
         Some(KernelLine::Stop)
     } else if l.starts_with("(kernel) ")
         || (l.starts_with("import ") && l.contains(" failed, environment already contains '"))
@@ -389,17 +395,23 @@ fn kernel_line(line: &str) -> Option<KernelLine> {
         Some(KernelLine::Verdict)
     } else {
         None
+    };
+    match (lean4lean, leanchecker) {
+        (Some(KernelLine::Verdict), _) | (_, Some(KernelLine::Verdict)) => {
+            Some(KernelLine::Verdict)
+        }
+        (a, b) => a.or(b),
     }
 }
 
 /// The kernel's error in lean4lean's line for a declaration it could not add, which follows
 /// `lean4lean found a problem in M:`: `at <declaration>: (kernel) …` (`Lean4Lean/Replay.lean`).
-/// The error starts at the first `: (kernel) `, so a name that holds that text adds to the error
-/// and never shortens it.
+/// The error starts at the first `: (kernel) ` of the line. Lean prints a name part that holds a
+/// newline with the newline inside `«…»`, so the error can start a line that does not start with
+/// `at `, and it is read there too. Text of a name before the error can only lengthen it.
 fn lean4lean_error(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("at ")?;
-    let at = rest.find(": (kernel) ")?;
-    Some(&rest[at + 2..])
+    let at = line.find(": (kernel) ")?;
+    Some(&line[at + 2..])
 }
 
 /// Whether lean4lean's error is one of its stops: the whole message, with nothing before or after.
