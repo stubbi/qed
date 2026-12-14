@@ -1069,7 +1069,8 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   needs more. QED runs lean4lean with `--config:whnf=1000000000`, which at the measured 100,000
   unfoldings per second outlasts the step's time limit (ADR 0050). The other fuel fields keep
   their defaults. A counted kernel that gives up on its own, as lean4lean does when a fuel
-  counter runs out, exits 1, and QED records a rejection; that is a known gap (ADR 0050).
+  counter runs out, exits 1. A run's kernel step records a rejection, and a library replay root
+  records a fault; that is a known gap (ADR 0050).
   In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's

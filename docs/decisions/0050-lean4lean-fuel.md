@@ -52,18 +52,25 @@ defaults: no measurement needed more.
 - Raising the fuel cannot make lean4lean accept a wrong proof. Running out only throws, and the
   type checker catches nothing, so the fuel never decides which way a check goes. It lets
   lean4lean finish a computation that Lean's kernel finishes. A computation that needs more than
-  10^9 unfoldings in one `whnf` call takes longer than the step's 30 minutes at the measured rate,
-  and ends as a time limit.
+  10^9 unfoldings in one `whnf` call takes longer than the step's 30 minutes at the measured rate.
+  A step past its time limit is a fault, where lean4lean used to stop within seconds: the job is
+  tried 5 times, and then the fault sweep runs it every 6 hours, except for candidates from
+  `verification-requests`.
+- `whnfEager`, the fuel of arguments wrapped in `eagerReduce`, stays at 1,000,000. No measurement
+  needed more.
 - The attestation records each kernel's command, so a run names the fuel it ran with.
 - `kernels_sha256` covers each counted module kernel's command, so it changes. The library replay
   of `v4.33.1-fc-9097e2f9` starts again from its first root under the new key, and the verify jobs
-  of that environment wait for it (stubbi/cloud estimates 16 to 38 hours). That is intended: a run
+  of that environment wait for it (stubbi/qed#270 estimates 16 to 38 hours). That is intended: a run
   recorded before a replay set is sealed lists nothing (ADR 0048). Earlier runs and replay rows keep
   their records and the command they ran with.
 - A known gap remains. A kernel that stops without a verdict, out of fuel or recursion depth, still
-  exits 1, and QED still records that as a rejection. Reading the kernel's log to tell the two
-  apart is unsafe: the log is the submission's to shape, through its declarations' names. The
-  follow-up has QED's patched kernel mains decide from the exception's constructor
-  (`deterministicTimeout`, `excessiveMemory`, `deepRecursion`, `interrupted`, or anything else)
-  and report no verdict with an exit code of its own, so the trusted side again reads only an exit
-  code.
+  exits 1. A run's kernel step records that as a rejection. A library replay root records it as a
+  fault, since `classify_library_kernel` finds no verdict line in lean4lean's
+  `at <declaration>: (kernel) …`. Reading the kernel's log to tell the two apart is unsafe: the log
+  is the submission's to shape, through its declarations' names. The follow-up has QED's patched
+  kernel mains decide from the exception's constructor (`deterministicTimeout`, `excessiveMemory`,
+  `deepRecursion`, `interrupted`, or anything else) and report no verdict with an exit code of its
+  own, so the trusted side again reads only an exit code. It must also count as no verdict
+  lean4lean's own stops that it throws as `.other` with fixed text: `deep recursion: …`
+  (`Inductive/Add.lean`) and `lean4lean does not support … reduction`.
