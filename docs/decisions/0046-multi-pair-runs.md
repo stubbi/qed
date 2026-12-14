@@ -200,14 +200,23 @@ sealed.
   which is shorter than its own, or the batch ran out of memory), the member's run in the group
   counts for nothing. That command and every later command of the member fail at once and reach
   no batch, its commands waiting in a batch leave it, and the other members stop waiting for it.
-  When the group run ends, the worker puts the member back in the queue (`jobs::requeue_alone`):
-  its group run is abandoned, its attempt is not used, it leaves its group and never joins one
-  again. The normal claim then runs it alone, in a run and a work directory of its own, within
-  the room and a slot of the worker that claims it. The run alone starts from nothing the batch
-  left, so it gets exactly what a pair alone gets, and no executor has to reset anything. Until
-  step 3 does the first precondition below, a room refusal in the same group run, or a worker
-  stopping before the group ends, puts the member back without the mark, so it may join a later
-  group. This holds for advisory steps too: a fault there
+  The group tells the worker before it answers the command (`group::SentAlone`), and the worker
+  puts the member back in the queue at once, while the other members go on
+  (`jobs::requeue_alone`): its group run is abandoned, its attempt is not used, it leaves its
+  group and never joins one again (`jobs.alone_only`), and its lease is no longer renewed. The
+  normal claim then runs it alone, in a run and a work directory of its own, within the room and
+  a slot of the worker that claims it, without waiting for the group run to end. The run alone
+  starts from nothing the batch left, so it gets exactly what a pair alone gets, and no executor
+  has to reset anything. Nothing at the group run's end touches such a member's job again, since
+  it may be running alone by then, even on the same worker. The mark holds on every way back to
+  the queue. A room refusal later in the group run sends the other members to wait for room and
+  this member back to run alone. A worker that stops notes the member when its group sends it
+  alone, before anything is awaited, and `jobs::release_held` puts it back marked even when the
+  stop cut its put-back short. A wait for room, a lease that ran out and a retried fault keep the
+  mark too. A room refusal says nothing about a member: a member whose batch the cluster refused
+  waits for room with the others when the group run ends, as every member of a refused run does,
+  unless another batch failed it too. So a member that made a batch fail costs each other member
+  of that batch at most one run alone, once. This holds for advisory steps too: a fault there
   does not fault the run, so a retry of the job would never come, and the kernel strip would show
   "no verdict" where the pair alone has one. A group therefore never leaves a member a fault,
   counted or advisory, that the pair alone would not have. It costs a whole pair per member a
@@ -218,6 +227,23 @@ sealed.
   memory; a log that cannot be held makes the outcome not the member's own. An
   executor whose batches share no sandbox (the default `run_batch`) has run each command alone
   already, and its outcomes stand. Decided 13 Dec 2026, in review of step 2.
+- **Held logs are bounded per worker.** A worker holds at most 1 GiB of members' logs from shared
+  batches (`pair_group::HELD_LOGS_PER_WORKER`), in its `/tmp`. Production gives that `/tmp` an
+  emptyDir of 2 GiB, past which the kubelet evicts the pod and every run on it is lost. A worker
+  runs at most one group run per slot, so each group run holds at most 1 GiB over the worker's
+  slots: 128 MiB with production's eight (`QED_CLASSES`). A held log is at most twice
+  `batch::MAX_MEMBER_LOG_BYTES`, about 10 MiB, one per member per shared batch in flight; at
+  N = 50 with six batches at once that would be up to 3 GiB for one group without the share. A
+  log that would pass its group's share cannot be held, so its member runs alone, and the bytes a
+  batch held come back when it ends. Build output is the submitter's (`#eval`), so one account's
+  logs could otherwise get the worker evicted; with a share per group they cannot make another
+  group's member run alone either. Honest logs are small: at 128 MiB a group of 50 with six
+  batches in flight has about 440 KiB per log. Rejected: forwarding each member's log from the
+  report directory's copy instead of holding a second one. That copy comes from step 3's batch
+  Job, which does not exist yet; it would change the executor port from a stream of log chunks to
+  files for every executor; and the copy on the worker would need a bound of its own. The share
+  is a change inside `PairGroup` that holds for every executor. Decided 14 Dec 2026, step 3
+  precondition.
 - **Rejected: running only the failed step again alone, inside the member's run.** That is what
   step 1 (#268) did. The step ran again on the paths the batch attempt had written: its standard
   output file, which the local sandbox opens with `create_new`, and its writable directories.
@@ -398,19 +424,15 @@ nodes full and queues short, which is what the lower bound needs.
    `QED_REQUIRE_SANDBOX_TESTS` set. Qualify under the pinned runsc: the namespaces,
    `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
    production, and record that runsc reports `f_favail` for the volume. Saves case A, then case
-   B once #195 reports. Before any executor shares a sandbox, step 3 also does these (review of
-   #274, round 2):
-   - **Mark a member alone when the group sends it alone.** Write `alone_only` and put the member
-     back as soon as `PairGroup` marks it, not when the whole group run ends. The path through a
-     room refusal (`wait_for_room`) and the release on shutdown (`release_held`) must keep the
-     mark too. Then a member that made a batch fail costs each other member of that batch at most
+   B once #195 reports. Before any executor shares a sandbox, step 3 needed these (review of
+   #274, round 2). #278 does both:
+   - **Mark a member alone when the group sends it alone.** The worker writes `alone_only` and
+     puts the member back as soon as `PairGroup` marks it, while the other members go on. A room
+     refusal in the group run and the release on shutdown (`release_held`) keep the mark
+     (decision 5). A member that made a batch fail costs each other member of that batch at most
      one run alone, once, and waits no hours for its run alone to start.
-   - **Bound the held logs per worker.** A held log is at most about 10 MiB, one per member per
-     shared batch in flight, in the worker's `/tmp`, an emptyDir of 2 GiB whose overflow evicts the
-     pod. At N = 50 with six steps at once that is up to 3 GiB per group. Cap the held bytes per
-     worker below the emptyDir's size and treat a log over the cap as one that could not be held
-     (the pair runs alone), or forward each member's log from the report directory's copy instead
-     of holding a second one. State the bound in this ADR.
+   - **Bound the held logs per worker.** At most 1 GiB per worker, an equal share per group run
+     (decision 5, "Held logs are bounded per worker").
 4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
    whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
    memory and the volume, so only a pass from such a batch is recorded; any other result is checked
@@ -443,8 +465,12 @@ stops the rollout.
 - `group.rs`: the batch rules (one command per member, a batch per stage, the three starting
   rules, a member that leaves), that no batch waits longer than the window, and that a member a
   shared batch gave no outcome of its own sends nothing more to batches and must run alone,
-  while an outcome of its own stands. The worker's tests run such a member's pair again alone,
-  in a run of its own, and abandon its group run.
+  while an outcome of its own stands. The group tells the caller of each such command before it
+  answers it, and a log that would pass the group's held bytes sends its member alone and gives
+  every byte back. The worker's tests run such a member's pair again alone, in a run of its own,
+  and abandon its group run; put it back while the other members still run; keep its mark
+  through a room refusal in the group run and a worker that stops; and send a member alone whose
+  log passes its group's share.
 - `batch.rs`: the plan's and the report's formats and bounds, a report read back against its
   plan and sandbox, a member without its time or space that does not start, an unsuccessful end
   on a full volume that faults, a member's outcome read as a step of its own with its log's end

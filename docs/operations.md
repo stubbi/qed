@@ -141,7 +141,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_EARLY_READER_SEED_CANARY` | unset | Proposed `on` trial for the runs that get the advisory reader batch and the comparator derivation (ADR 0039). Predicts configuration files only in the initial checked archive; ordinary later preparation remains authoritative. |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request. Every step requests `QED_STEP_MEMORY` except the advisory export kernels, which request their measured need (ADR 0024) |
 | `QED_STEP_MEMORY_MIN` | `1Gi` | The least a step with a measured need requests; set it to `QED_STEP_MEMORY` to give every step the same |
-| `QED_PAIR_GROUP_SIZE` | `1` (off) | Members of a pair group, 1 to 100 (ADR 0046). Above 1 the worker groups first attempts of one account's private statement pairs in the environments of `QED_PAIR_GROUP_ENVIRONMENTS`. Refused with the Kubernetes executor until it has the batch Job |
+| `QED_PAIR_GROUP_SIZE` | `1` (off) | Members of a pair group, 1 to 100 (ADR 0046). Above 1 the worker groups first attempts of one account's private statement pairs in the environments of `QED_PAIR_GROUP_ENVIRONMENTS`. Refused with the Kubernetes executor until it has the batch Job. Members' logs of shared batches take at most 1 GiB of the worker's `/tmp` |
 | `QED_PAIR_GROUP_ENVIRONMENTS` | empty | Comma-separated environment ids whose pairs may be grouped; required above size 1, and each must be one the worker has |
 | `QED_PAIR_GROUP_WINDOW_SECS` | `30` | Longest wait of a group's batch for more members, 1 to 600 |
 | `QED_PAIR_GROUP_SETTLE_MS` | `2000` | Quiet time after which a group's waiting batches start, at most the window |
