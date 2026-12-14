@@ -468,6 +468,7 @@ mod tests {
             .map(|_| qed_verify::group::BatchCommand {
                 cmd: cmd(),
                 log: tokio::sync::mpsc::channel(1).0,
+                batch: "b".into(),
             })
             .collect()
     }

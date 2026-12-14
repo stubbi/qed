@@ -9,6 +9,7 @@
 //! API server, never from the step.
 
 mod assignment_observation;
+mod batch;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
 mod first_spread;
@@ -81,6 +82,14 @@ struct Run {
     prestage_checked: tokio::sync::Mutex<HashSet<Prestage>>,
     steps: places::Steps,
     placement: places::Placement,
+    /// At most one batch pod of a group runs on its volume at a time (ADR 0046, threat model item
+    /// 4): a member's free space is checked before it starts and after it ends, which holds only
+    /// while no other submitted code writes the volume.
+    batch_pod: tokio::sync::Mutex<()>,
+    /// A batch pod of the run that may still run on its volume: the worker did not see it end (an
+    /// error from the API server, its own wait ran out). It may run until its deadline, so no
+    /// later batch pod of the run starts beside it, and their members run alone.
+    batch_pod_lost: Mutex<Option<batch::LostPod>>,
 }
 
 /// What the executor knows of one run's volume.
@@ -183,6 +192,7 @@ impl KubeExecutor {
             stage_codec_canary: config.stage_codec_canary,
             warm_library: config.warm_library(),
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
+            batch_step: config.pair_groups.step,
         };
         if config.replay_memory_canary {
             anyhow::ensure!(
@@ -337,6 +347,8 @@ impl KubeExecutor {
             prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
+            batch_pod: tokio::sync::Mutex::new(()),
+            batch_pod_lost: Mutex::new(None),
         });
         // Two first steps of a run at once both get the one that went in first. Check the
         // winning codec too; a concurrent mismatch may not stage anything on this volume.
@@ -1633,6 +1645,31 @@ impl KubeExecutor {
 impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         self.run_with_policy(cmd, log, &RunPolicy::default()).await
+    }
+
+    /// A batch of a pair group runs in one pod, each member in a sandbox of its own (ADR 0046,
+    /// decision 3).
+    async fn run_batch(
+        &self,
+        batch: Vec<qed_verify::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        self.run_shared(batch).await
+    }
+
+    fn batches_share_a_sandbox(&self) -> bool {
+        true
+    }
+
+    /// The batch pod's gVisor sandbox and each member's own inside it. Not `job:`: another member
+    /// runs before a member's outputs are copied back, so its modules are never recorded for reuse
+    /// across accounts (ADR 0023, `module::BATCH_SANDBOX_PREFIX`).
+    fn batch_sandbox(&self) -> String {
+        format!(
+            "{}{}+{}",
+            qed_core::module::BATCH_SANDBOX_PREFIX,
+            self.settings.runtime_class,
+            local::Sandbox::Nested.short()
+        )
     }
 
     async fn finish(&self, work: &Path) {

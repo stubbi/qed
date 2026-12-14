@@ -234,6 +234,32 @@ static PAIR_GROUP_RERUNS_ALONE: LazyLock<IntCounter> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+/// Why a batch pod gave its members no outcome ([`pair_group_batch_failed`]).
+pub const BATCH_FAILURE_CAUSES: [&str; 7] = [
+    "plan", "copy_in", "lost", "pod", "outputs", "copy_out", "report",
+];
+static PAIR_GROUP_BATCH_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_pair_group_batch_failures_total",
+                "Batches of pair groups run in one Kubernetes pod that gave their members no \
+                 outcome, so that each member's pair runs again alone (ADR 0046, decision 5), by \
+                 cause: plan (refused before any Job), copy_in, lost (an earlier batch pod of \
+                 the group may still run on its volume), pod (the pod did not succeed), \
+                 outputs (the one copy back refused what the members wrote together, for example \
+                 past QED_VERIFY_MAX_OUTPUT_BYTES), copy_out (the copy back failed otherwise) or \
+                 report (the report or a log did not check out)",
+            ),
+            &["cause"],
+        )
+        .expect("valid metric"),
+    );
+    for cause in BATCH_FAILURE_CAUSES {
+        counter.with_label_values(&[cause]);
+    }
+    counter
+});
 static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -502,6 +528,11 @@ pub fn pair_group_members(n: u64) {
 /// A member of a pair group runs again alone (ADR 0046, decision 5).
 pub fn pair_group_reruns_alone() {
     PAIR_GROUP_RERUNS_ALONE.inc();
+}
+
+/// A batch pod gave its members no outcome, for `cause`, one of [`BATCH_FAILURE_CAUSES`].
+pub fn pair_group_batch_failed(cause: &'static str) {
+    PAIR_GROUP_BATCH_FAILURES.with_label_values(&[cause]).inc();
 }
 
 /// `n` jobs that waited for room were `queued` again or `ended`.
@@ -842,6 +873,7 @@ mod tests {
         super::room_wait("queued");
         super::pair_group_reruns_alone();
         super::pair_group_members(3);
+        super::pair_group_batch_failed("outputs");
         let claims = crate::room::ResourceRoom {
             hard: 8,
             left_behind: 7,
@@ -865,6 +897,9 @@ mod tests {
         assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
         assert!(text.contains("qed_pair_group_reruns_alone_total 1"));
         assert!(text.contains("qed_pair_group_members_total 3"));
+        assert!(text.contains("qed_pair_group_batch_failures_total{cause=\"outputs\"} 1"));
+        // Every cause is exposed from the start; other tests of this process may count some.
+        assert!(text.contains("qed_pair_group_batch_failures_total{cause=\"report\"}"));
         assert!(text.contains("qed_jobs_waiting_for_room 76"));
         assert!(text.contains("qed_jobs_waiting_for_room_longest_seconds 246"));
         assert!(text.contains("qed_verify_run_slots 1"));

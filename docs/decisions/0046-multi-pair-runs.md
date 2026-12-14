@@ -187,7 +187,7 @@ own.
 
 Each member's attestation has the existing format and schema. Each step a batch ran records
 `outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, and the step's
-`sandbox` names the batch sandbox. The id lets an auditor see which steps shared a pod. Nothing in
+`sandbox` names the batch sandbox (`batch:gvisor-qed+bwrap-userns` in Kubernetes). The id lets an auditor see which steps shared a pod. Nothing in
 a member's record names another member's inputs, candidate or account. A member whose pair ran
 again alone (decision 5) has the record of a pair alone; its group run is abandoned and never
 sealed.
@@ -286,7 +286,24 @@ Memory does not depend on N (one member at a time). N is bounded by:
 - the run's volume: each member keeps two exports (70 to 83 MB each) and its compiled modules, so
   `QED_VERIFY_VOLUME_SIZE` needs about 200 MB per member: 10 GiB for N = 50;
 - staging: a batch's input and output archives grow with N; each member still moves its own
-  exports, about 5 s each (ADR 0024).
+  exports, about 5 s each (ADR 0024);
+- the batch's one copy back: `QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) bounds what all members wrote
+  together. A member's largest step writes an export of up to 83 MB (79 MiB) for
+  `v4.33.1-fc-9097e2f9`; the worker counts 128 MiB a member, so 32 members fit 4 GiB;
+- the worker's work directory, an emptyDir of 20 GiB whose overflow evicts the worker and every run
+  on it: each member's files stay until its group run ends, and at the copy back of its solution
+  export the worker holds the challenge export and the solution export twice (archive and
+  extraction), about 250 MB. Beside the group runs, one run alone may be copying back a step's
+  outputs, which the work directory also holds twice: up to 2 × `QED_VERIFY_MAX_OUTPUT_BYTES`,
+  8 GiB for a project's build. The worker counts that one copy back, 256 MiB a member and a group
+  run per slot: with `QED_CLASSES` `S=1,M=6,L=1` (8 slots), (20 GiB − 8 GiB) / (8 × 256 MiB) = 6
+  members fit.
+
+The worker refuses at start a size above either bound (`Settings::check_batch_pods`), with the
+size that fits. The first qualification's N = 10 needs a work directory of 28 GiB
+(8 × 10 × 256 MiB + 8 GiB, the emptyDir in stubbi/cloud and `pair_group::settings::WORK_BYTES`
+raised together), or a worker with at most 4 slots. N = 50 needs a larger output limit and a larger
+work directory, or fewer slots.
 
 Small groups cost nothing in correctness. A lone ready item runs as a group of one, which is a
 run of its own.
@@ -336,15 +353,27 @@ Today every command is the only workload of its pod's gVisor sandbox. In a batch
    directory) or reach the supervisor's memory (another pid and user namespace). The API server
    still reports the pod's exit code, and a pod that did not end cleanly faults every member.
 3. **The blast radius of a sandbox compromise grows from one command to one batch.** Code that
-   takes over the Sentry of a batch pod can change every member's files and report in that pod.
-   Today the same compromise reaches one step of one pair. A host escape already reached every pod
-   on its node. Groups hold one account's items, so a compromise reaches only inputs that account
-   sent.
-4. **Members share the pod's resources over time.** One member at a time removes contention: the
-   next starts after the last process of the one before has ended. A member can leave files only
-   in its own writable paths, and the supervisor checks the volume's free space before each member.
-   Anything a member does to the pod as a whole (a crash of the sandbox, its deadline) is a fault
-   of every member, retried alone.
+   takes over the Sentry of a batch pod, or gets out of its member's bubblewrap sandbox, can change
+   every member's files and report in that pod. Today the same compromise reaches one step of one
+   pair. A host escape already reached every pod on its node. Groups hold one account's items, so
+   a compromise reaches only inputs that account sent. Records reach further than inputs: a
+   challenge module recorded for reuse is reused by every account's runs of its source (ADR 0023).
+   So no module built in a batch pod is recorded: its steps record the sandbox
+   `batch:gvisor-qed+bwrap-userns`, which ADR 0023 does not count as isolated. Group members still
+   reuse modules that runs alone recorded.
+4. **Members share the pod's resources, and the group's volume, over time.** One member at a time
+   removes contention: the next starts after the last process of the one before has ended. A member
+   can leave files only in its own writable paths, and the supervisor checks the volume's free
+   space before each member and after one that ends without success; a member below its reserve
+   then faults. That check holds only while no other submitted code writes the volume, so a
+   group's batch pods take turns on it: at most one runs at a time, while the copies to and from
+   the volume, which are QED's own, may run beside it. Otherwise a member of one pod could fill the
+   volume while a member of another wrote, free it before that one's check, and turn its full
+   volume into a failed build. A turn ends when the worker has seen the pod's container end. A pod
+   whose end it did not see (an error from the API server, its own wait running out) may run until
+   its deadline, so no later batch pod of the group starts at all: their members run alone, or
+   wait for room after a refusal for room. Anything a member does to the pod as a whole (a crash of the
+   sandbox, its deadline) is a fault of every member, retried alone.
 5. **Nothing a member writes is read as a verdict.** The trusted side reads, per member, the same
    three things as today: its exports, its exit code (now from the report) and the hashes it
    computes over files it copied back itself.
@@ -444,6 +473,49 @@ nodes full and queues short, which is what the lower bound needs.
      one run alone, once, and waits no hours for its run alone to start.
    - **Bound the held logs per worker.** At most 1 GiB per worker, an equal share per group run
      (decision 5, "Held logs are bounded per worker").
+
+   The batch Job (#281, `crates/qed-worker/src/kube/batch.rs`) settles what decision 3 left open. A
+   member keeps 1 GiB and 10,000 inodes free on each filesystem it writes. The supervisor may take
+   each member's limit and 15 s more (its sandbox's start, the end of its output, its log), and the
+   pod 300 s more than the supervisor (its start, the report). The pod requests the largest
+   member's memory. A prepared copy-in is dropped: the batch copies every member's inputs at once.
+   The supervisor leaves every member's standard output file, empty when the member did not run,
+   so that the one copy back never fails for one member's fault. The pod's ephemeral storage is one
+   step's 8 GiB and 1 GiB for each member's scratch directory, which it keeps until it ends. A
+   group's batch pods take turns on its volume (threat model, item 4); the batches' copies run
+   beside them. This costs latency: a group's batches of different classes (the counted kernels,
+   the advisory readers) no longer run their pods at once. Each pod still reserves only its own
+   share of a node for its own time, so the node-seconds of "Where the time goes" do not change,
+   but a group run holds its slot and its volume longer, and more group runs at once keep the
+   nodes full. A step a batch pod ran records `batch:gvisor-qed+bwrap-userns`, and no module built
+   there is recorded for reuse (threat model, item 3); grouped pairs still reuse modules that runs
+   alone recorded. A batch that gives its members no outcome counts in
+   `qed_pair_group_batch_failures_total` by cause; `outputs` is the one copy back refusing what the
+   members wrote together. The worker refuses a group size above 1 with a Kubernetes executor
+   whose batches do not share a pod, and a size its batch pods' copy back or its work directory
+   cannot hold (decision 6). Before stubbi/cloud sets a size above 1:
+   - Under the runsc stubbi/cloud pins, with a verifier image that has bubblewrap, on a machine
+     that is thrown away: `QED_FAKE_CLUSTER_RUNSC=<runsc> QED_FAKE_CLUSTER_ROOTFS=<the unpacked
+     image> cargo test -p qed-worker --lib kube::tests::batch` (the batch pod with real nested
+     sandboxes), and `tests/batch.rs` run inside a runsc sandbox as uid 65534 with
+     `QED_REQUIRE_SANDBOX_TESTS` set (each namespace, `--unshare-net`, `--disable-userns` and every
+     attack). ADR 0006 saw `--unshare-net` fail under runsc with bubblewrap 0.9.0; if it still
+     fails, every member's sandbox fails, every pair runs alone, and this record needs an
+     amendment before production.
+   - The nested sandbox needs runsc to leave the pod's seccomp profile unapplied, as stubbi/cloud
+     runs it today: containerd's `RuntimeDefault` refuses `unshare`, `mount` and the namespace
+     flags of `clone` without `CAP_SYS_ADMIN`, which the pod drops. With `--oci-seccomp`
+     (stubbi/cloud#157) every member's sandbox would fail and every pair would run alone; that
+     change needs a profile for batch pods first.
+   - In one batch pod in the cluster: what `statvfs` reports for the volume and the scratch
+     directories (`f_favail`, `f_files`), the pod's peak memory with bubblewrap's `/tmp`, and each
+     member's use of its scratch directory against the pod's ephemeral storage.
+   - On the worker, per group run: the peak of its work directory (the 20 GiB emptyDir) at the
+     copy back of the solution exports, against decision 6's 256 MiB a member, and the alert on
+     `qed_pair_group_batch_failures_total` that stubbi/cloud adds before it raises the size.
+   - In production: the same 100 pairs alone and in groups of 10 (`QED_PAIR_GROUP_SIZE=10`,
+     `QED_PAIR_GROUP_ENVIRONMENTS=v4.33.1-fc-9097e2f9`), compared and measured as "What will be
+     measured" says.
 4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
    whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
    memory and the volume, so only a pass from such a batch is recorded; any other result is checked

@@ -6,6 +6,7 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod batch;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -129,6 +130,9 @@ struct FakeCluster {
     /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
     /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
     simulate: Option<fn(&Path) -> i32>,
+    /// Run after a batch pod's supervisor with the batch's directory on the volume; a code it
+    /// gives is the pod's exit code instead.
+    after_batch: Option<fn(&Path) -> Option<i32>>,
 }
 
 impl FakeCluster {
@@ -280,6 +284,15 @@ impl Cluster for FakeCluster {
         let (code, text) =
             if j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] == "collect" {
                 self.run_collect(&vol, &pod["containers"][0]).await
+            } else if pod["containers"][0]["command"][1] == "batch" {
+                let (mut code, text) = match &self.runsc {
+                    Some(runsc) => runsc.run(&vol, pod),
+                    None => batch::supervise_without_sandbox(&vol, pod),
+                };
+                if let Some(after) = self.after_batch {
+                    code = after(&batch::batch_dir_on(&vol, pod)).unwrap_or(code);
+                }
+                (code, text)
             } else if let Some(step) = self.simulate {
                 (step(&vol), String::new())
             } else {
@@ -354,6 +367,7 @@ fn setup_with(
         runsc,
         deleted: Mutex::new(vec![]),
         simulate: None,
+        after_batch: None,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -395,6 +409,7 @@ fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
         runsc: None,
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
+        after_batch: None,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -686,6 +701,11 @@ struct HoldingCluster {
     /// Optional fixture: keep each step alive until the executor actually reads its node.
     await_readback: bool,
     readback: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// Review of #281, round 2: the first this many batch pods are made, then the API server does
+    /// not answer while their pods go on for a step's time.
+    lose_batches: Mutex<usize>,
+    /// The lost batch pods are lost to a refusal for room.
+    lose_for_room: Mutex<bool>,
 }
 
 impl HoldingCluster {
@@ -702,6 +722,8 @@ impl HoldingCluster {
             placement_calls: std::sync::atomic::AtomicUsize::new(0),
             await_readback: false,
             readback: Mutex::default(),
+            lose_batches: Mutex::new(0),
+            lose_for_room: Mutex::new(false),
         }
     }
 
@@ -750,7 +772,32 @@ impl Cluster for HoldingCluster {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
         self.made.lock().unwrap().insert(name.clone(), start);
-        let step = name.ends_with("-step");
+        // A batch pod takes a step's time.
+        let step = name.ends_with("-step") || name.ends_with("-batch");
+        let lost = name.ends_with("-batch") && {
+            let mut left = self.lose_batches.lock().unwrap();
+            let lost = *left > 0;
+            *left = left.saturating_sub(1);
+            lost
+        };
+        if lost {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.jobs.lock().unwrap().push(Held {
+                name,
+                start,
+                end: start + self.step,
+                job: serde_json::to_value(job)?,
+                fast_terminal_poll,
+            });
+            if *self.lose_for_room.lock().unwrap() {
+                return Err(crate::room::NoRoom::new(
+                    "no node had room for the step's pod",
+                    Duration::from_secs(60),
+                )
+                .into());
+            }
+            anyhow::bail!("the API server did not answer while the pod ran");
+        }
         if self.await_readback && step {
             let read = Arc::new(tokio::sync::Notify::new());
             self.readback
@@ -2719,6 +2766,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         runsc: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
+        after_batch: None,
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
