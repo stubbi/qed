@@ -5,11 +5,15 @@
 #
 #   scripts/install-ci-tools.sh <tool>...
 #
-# Tools: actionlint, buildx, cargo-deny, cosign, hadolint, shellcheck, syft, and python: a virtual
+# Tools: actionlint, bubblewrap, buildx, cargo-deny, cosign, hadolint, shellcheck, syft, and python: a virtual
 # environment with the hash-pinned packages of scripts/ci/requirements.txt (PyYAML for the pipeline
 # tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image. The SHA-256 of each archive is the one its release publishes, except shellcheck's,
 # whose release publishes none; that one was taken from the download on 2 December 2026. Move a
 # pin in a commit of its own that says what changed upstream.
+#
+# bubblewrap is the verifier image's (deploy/verify/Dockerfile): the same Debian package from the
+# same snapshot, with the SHA-256 the snapshot's signed index gives it. The batch sandbox runs
+# `bwrap` from /usr/bin, so it goes there with sudo, on a machine that is thrown away after the job.
 
 set -euo pipefail
 
@@ -28,6 +32,9 @@ SHELLCHECK=0.11.0
 SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
 SYFT=1.57.2
 SYFT_SHA256=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+BUBBLEWRAP_VERSION=0.8.0-2+deb12u1
+BUBBLEWRAP_SHA256=3cc9134a3286ad01a323dcd924ba123eb634cefaeec82d774257e06308aeaadb
+DEBIAN_SNAPSHOT=20261123T000000Z
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tools="${TOOLS_DIR:-${RUNNER_TEMP:?set TOOLS_DIR or RUNNER_TEMP}/tools}"
@@ -88,6 +95,24 @@ for tool in "$@"; do
     fetch syft.tar.gz "https://github.com/anchore/syft/releases/download/v$SYFT/syft_${SYFT}_linux_amd64.tar.gz" \
       "$SYFT_SHA256"
     tar -xzf "$work/syft.tar.gz" -C "$bin" syft
+    ;;
+  bubblewrap)
+    fetch bubblewrap.deb \
+      "https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/pool/main/b/bubblewrap/bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" \
+      "$BUBBLEWRAP_SHA256"
+    sudo dpkg -i "$work/bubblewrap.deb" >/dev/null
+    # Ubuntu 24.04 gives a user namespace no privilege inside unless AppArmor allows its program.
+    # Allow this one program, as Ubuntu's own profiles do for others.
+    if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
+      printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+        'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' |
+        sudo tee /etc/apparmor.d/bwrap >/dev/null
+      sudo apparmor_parser --replace /etc/apparmor.d/bwrap
+    fi
+    [[ "$(/usr/bin/bwrap --version)" == "bubblewrap ${BUBBLEWRAP_VERSION%%-*}" ]] || {
+      echo "FAIL: /usr/bin/bwrap is not bubblewrap ${BUBBLEWRAP_VERSION%%-*}" >&2
+      exit 1
+    }
     ;;
   python)
     python3 -m venv "$tools/venv"

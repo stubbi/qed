@@ -17,17 +17,29 @@ use std::time::{Duration, Instant};
 use qed_verify::batch::{self, MemberResult, Plan, PlannedCommand, Report};
 use qed_verify::local::Sandbox;
 
-/// A batch root that no sandbox covers by default, where one can be made, so that `hide` is what
-/// hides it.
+/// A batch root that no sandbox covers by default, so that `hide` is what hides it, as it hides a
+/// run's directory in a batch pod: under `QED_BATCH_TEST_ROOT` when it is set, or wherever one can
+/// be made. When the tests are required, a root under a covered directory would test less than the
+/// pod needs, and fails.
 fn batch_root() -> tempfile::TempDir {
-    for base in ["/var/lib", "/srv", "/opt"] {
+    let bases: Vec<PathBuf> = match std::env::var_os("QED_BATCH_TEST_ROOT") {
+        Some(base) => vec![base.into()],
+        None => ["/var/lib", "/srv", "/opt"].map(PathBuf::from).to_vec(),
+    };
+    for base in bases {
         if let Ok(dir) = tempfile::Builder::new()
             .prefix("qed-batch-")
             .tempdir_in(base)
+            && !qed_verify::local::covered(dir.path())
         {
             return dir;
         }
     }
+    assert!(
+        std::env::var_os("QED_REQUIRE_SANDBOX_TESTS").is_none(),
+        "QED_REQUIRE_SANDBOX_TESTS is set, but no batch root can be made outside the directories \
+         every sandbox covers; set QED_BATCH_TEST_ROOT to a writable one"
+    );
     tempfile::tempdir().unwrap()
 }
 
@@ -430,4 +442,85 @@ fn hidden_directories_are_hidden_even_outside_the_covered_ones() {
     b.run();
     let listing: Vec<String> = b.log(1).lines().map(str::to_string).collect();
     assert_eq!(listing, ["m1"], "member 1 sees more than its own tree");
+}
+
+/// `qed-verify batch` with `plan` at its path in `b`'s root and `sha` as the SHA-256 the worker
+/// named, as a batch pod runs it.
+fn batch_command(b: &Batch, plan: &std::path::Path, sha: &str) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_qed-verify"))
+        .arg("batch")
+        .arg("--plan")
+        .arg(plan)
+        .args(["--plan-sha256", sha, "--report"])
+        .arg(b.report_dir())
+        .args(["--seconds", "600"])
+        .output()
+        .unwrap()
+}
+
+/// What a batch pod runs runs nothing unless the plan has the SHA-256 the worker named, and then
+/// writes a report that the worker reads back against that plan, with each member's log.
+#[test]
+fn the_batch_command_runs_only_the_plan_the_worker_named() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 1);
+    b.add(HONEST, 0);
+    std::fs::create_dir_all(b.report_dir()).unwrap();
+    let plan = Plan::new(b.members.clone());
+    let (bytes, sha) = plan.to_bytes().unwrap();
+    let plan_file = b.root.path().join("plan.json");
+    std::fs::write(&plan_file, &bytes).unwrap();
+
+    let other = batch_command(&b, &plan_file, &"0".repeat(64));
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("nothing was run"));
+    assert!(!b.report_dir().join(batch::REPORT_FILE).exists());
+    assert_eq!(b.output(0, "result"), None);
+
+    let ran = batch_command(&b, &plan_file, &sha);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "2 members");
+    let read = std::fs::read(b.report_dir().join(batch::REPORT_FILE)).unwrap();
+    let report = batch::read_report(&read, &plan, &sha, Sandbox::Nested).unwrap();
+    for m in &report.members {
+        let log = std::fs::read(batch::log_path(&b.report_dir(), m.position)).unwrap();
+        batch::check_log(m, &log).unwrap();
+    }
+    as_alone(&b, &report, 0);
+    as_alone(&b, &report, 1);
+}
+
+/// A plan that a member could read runs nothing: the supervisor checks it hides the plan's file,
+/// not only the report.
+#[test]
+fn the_batch_command_runs_nothing_when_a_member_could_see_the_plan() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(HONEST, 0);
+    std::fs::create_dir_all(b.report_dir()).unwrap();
+    let in_sight = b.root.path().join("plans");
+    std::fs::create_dir_all(&in_sight).unwrap();
+    b.members[0].hide = vec![b.report_dir()];
+    let (bytes, sha) = Plan::new(b.members.clone()).to_bytes().unwrap();
+    let plan_file = in_sight.join("plan.json");
+    std::fs::write(&plan_file, &bytes).unwrap();
+
+    let out = batch_command(&b, &plan_file, &sha);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could see") && stderr.contains("nothing was run"),
+        "{stderr}"
+    );
+    assert!(!b.report_dir().join(batch::REPORT_FILE).exists());
+    assert_eq!(b.output(0, "result"), None);
 }

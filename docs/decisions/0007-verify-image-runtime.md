@@ -30,11 +30,16 @@ even one that changes only the site, every release would look like a new verifie
 1. The final stage of `deploy/verify/Dockerfile` is Debian bookworm-slim, pinned by digest, with
    `git` and CA certificates at pinned versions from a snapshot.debian.org time. It keeps Debian's
    `/bin/sh` and runs as `65534:65534`. Its Rust stage is rust 1.100.1 on bookworm: the compiler CI
-   tests with, and no newer glibc than the runtime has.
+   tests with, and no newer glibc than the runtime has. Since ADR 0046 the final stage also has
+   bubblewrap, for the sandbox of each member of a batch pod: the snapshot's package at a pinned
+   version, checked against its SHA-256, not setuid. Only the final stage installs it, so the
+   stages that build the kernels and `qed-modcheck` do not change with it.
 2. `scripts/smoke-image.sh` checks the image the way step pods use it: it runs as 65534:65534 on a
    read-only root with no capabilities and no network; `qed-verify --version` names the commit and
    tag; `/bin/sh`, `git`, and `lean` and `lake` of both toolchains start; the exporters and the
-   kernels the environments name are there.
+   kernels the environments name are there; bubblewrap is the pinned package and not setuid. It
+   logs the SHA-256 of `qed-modcheck` and of the counted module kernels, which key the library
+   replay (ADR 0048).
 3. The Images workflow publishes the verify image only when one of its own inputs changed since the
    last successful release: `VERIFY_PATHS` in `.github/workflows/images.yaml` (the workspace
    manifests and lock file, `crates/qed-core` without its database modules `db` and `read`,

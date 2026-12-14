@@ -868,9 +868,16 @@ makes a user namespace, runs past its limit, or hides a path that is a file. Eac
 fails to reach the other members, and an honest member after it ends as it does alone. They need
 `bwrap` and unprivileged user namespaces, and they never run as root: a member is its caller's
 user outside its namespace, so a weakened sandbox run as root could signal the host's processes.
-Without them they say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS` is set. CI does not run
-them yet (its runner has no pinned bubblewrap); that comes before the batch Job. Their results so
-far are native Linux namespaces, not runsc.
+Without them they say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS` is set. CI sets it and runs
+them as the runner's user, which is not root, with the verifier image's bubblewrap (the Debian
+package `bubblewrap` 0.8.0-2+deb12u1 from the image's snapshot, checked by SHA-256 in both
+`deploy/verify/Dockerfile` and `scripts/install-ci-tools.sh`), under a batch root outside the
+directories every sandbox covers (`QED_BATCH_TEST_ROOT`), as a run's directory in a pod is. They
+also run `qed-verify batch` itself, which runs nothing for a plan with another SHA-256 or one a
+member could see. Their results so far are native Linux namespaces, not runsc. The verifier image
+installs bubblewrap in its final stage only, so the stages that build the kernels and
+`qed-modcheck` do not change with it; its smoke test checks the version, that `bwrap` is not
+setuid, and logs the SHA-256 of `qed-modcheck` and of the counted module kernels.
 
 **What a batch pod changes, once built** (ADR 0046, "What one pod shared by N members changes"):
 members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a
