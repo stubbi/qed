@@ -318,7 +318,10 @@ and the step memory of a run.
   SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
   binary, and the version of QED's own rules that judge a root, `library_replay::RULES`), the
   root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
-  is tried again, three attempts in all; a wait for room uses no attempt. A failed root stops the
+  is tried again, three attempts in all; a wait for room uses no attempt. A root whose worker
+  stopped is taken over when its lease runs out; its first ten takeovers use no attempt, since the
+  stopped run left no record, and later ones use one each, so a root that itself stops the worker
+  ends as a fault after 13 runs (ADR 0048, decision 4). A failed root stops the
   replay, and no run in the image lists. So a root fails only on a verdict its log shows:
   `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not about
   the kernel's time, memory or stack, the import refusing a name declared twice, or the replay's

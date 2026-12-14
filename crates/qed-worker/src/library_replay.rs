@@ -349,6 +349,15 @@ async fn next(
         if let Some(attempt) =
             db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await?
         {
+            // A running row is claimable only once its worker stopped renewing the lease.
+            if let Some(r) = by_key
+                .get(&(root.root.as_str(), sha.as_str()))
+                .filter(|r| r.outcome.state == "running")
+            {
+                tracing::warn!(environment = %id.environment, root = %root.root, attempt,
+                    takeovers = r.takeovers + 1,
+                    "library replay root taken over from a worker that stopped");
+            }
             tracing::info!(environment = %id.environment, root = %root.root, attempt,
                 modules = root.modules.len(), run = %run_id, "library replay root claimed");
             run_root(app, rt, root, run_id, cancel).await?;

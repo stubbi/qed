@@ -308,7 +308,7 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     let live = Uuid::new_v4();
     assert_eq!(
         claim(&pool, &a.row(), live, "w2", 60).await.unwrap(),
-        Some(2)
+        Some(1)
     );
     let (sha, rec) = record("A", "pass");
     assert!(
@@ -316,15 +316,36 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
             .await
             .unwrap()
     );
-    // The last attempt's worker stops too: the root ends as a fault instead of running forever.
-    sqlx::query("update library_replays set attempts = $1")
-        .bind(MAX_ATTEMPTS)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Every worker stops. Once the root has no takeover left that keeps its attempt, each
+    // takeover uses one, and a stop on the last attempt ends the root as a fault instead of
+    // running it forever.
+    for takeover in 2..MAX_TAKEOVERS + MAX_ATTEMPTS {
+        sqlx::query(expire).execute(&pool).await.unwrap();
+        let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+        assert!(rows[0].claimable, "takeover {takeover}");
+        let attempt = (takeover - MAX_TAKEOVERS).max(0) + 1;
+        assert_eq!(
+            claim(
+                &pool,
+                &a.row(),
+                Uuid::new_v4(),
+                &format!("w{}", takeover + 1),
+                60
+            )
+            .await
+            .unwrap(),
+            Some(attempt),
+            "takeover {takeover}"
+        );
+    }
     sqlx::query(expire).execute(&pool).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
     assert_eq!(
-        claim(&pool, &a.row(), Uuid::new_v4(), "w3", 60)
+        (rows[0].attempts, rows[0].takeovers, rows[0].claimable),
+        (MAX_ATTEMPTS, MAX_TAKEOVERS + MAX_ATTEMPTS - 1, false)
+    );
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w-last", 60)
             .await
             .unwrap(),
         None
@@ -337,6 +358,17 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     );
     let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
     assert_eq!(rows[0].outcome.state, "fault");
+    let reason: String = sqlx::query_scalar("select reason from library_replays")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let runs = MAX_TAKEOVERS + MAX_ATTEMPTS;
+    assert!(
+        reason.starts_with(&format!(
+            "the worker stopped renewing its lease {runs} times"
+        )),
+        "{reason}"
+    );
     assert!(
         sqlx::query_scalar::<_, String>(crate::db::runs::RUNNING_SQL)
             .fetch_all(&pool)

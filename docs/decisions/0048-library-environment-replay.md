@@ -5,7 +5,8 @@ lists only on a recorded environment replay), and ADR 0005, decision 4 (the sing
 library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is a bridge for the
 legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
-packages, and step 44 supersedes its listing rule.
+packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026, decision 4: a worker
+that stops uses no attempt of its root, up to a cap of its own.
 
 ## Context
 
@@ -96,8 +97,18 @@ Three facts follow.
    without a verdict, is a fault. Only the first 256 KiB of a step's log are read, so a verdict
    past them is a fault too. A fault is tried again after a backoff, three attempts in all, and
    then stays. A root the cluster had no room for waits without using an attempt. A root whose
-   worker stopped is taken over when its lease runs out, and ends as a fault after its last
-   attempt. A failed root stops the replay: no run in the image can list. So does a root that
+   worker stopped is taken over when its lease runs out. The stopped run left no record and says
+   nothing about the root, so the first ten takeovers of a root use no attempt
+   (`db::library_replay::MAX_TAKEOVERS`). Each later takeover uses one, and a root whose worker
+   stops on its last attempt ends as a fault. A root that itself stops the worker therefore ends
+   in a recorded fault after 13 runs. The number comes from production: from 22:18 on 13 Dec
+   2026 to 10:14 the next day 20 worker processes started, one every 36 minutes on average, for a
+   reason not yet known. Both replays so far ended without a set within 35 to 50 minutes, most
+   likely because restarts used up a root's three attempts. A restart cuts off about half of the
+   runs of a 26-minute root, and 13 cut-off runs in a row happen to such a root about once in
+   5,700: for the 48 Formal Conjectures roots, below 1%.
+
+   A failed root stops the replay: no run in the image can list. So does a root that
    faulted on each of its three attempts, since no set can cover the plan without it: the replay
    ends without a set, no other root runs, and the job loops leave it no room. Its rows stay, and
    a later plan whose roots coincide (another `N` or mode) reuses them.

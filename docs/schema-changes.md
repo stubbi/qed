@@ -3,6 +3,12 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0422_library_replay_takeovers.sql (engine, 14 Dec 2026)
+
+- New column `library_replays.takeovers` (integer, default 0): how often a worker took the root
+  over from one that stopped renewing its lease. The first ten takeovers use no attempt (ADR 0048,
+  decision 4). Writer: worker.
+
 ## 0421_batch_publications_refused.sql (engine, 13 Dec 2026)
 
 - New partial index `batch_publications_refused` on `batch_publications (source_id)` where

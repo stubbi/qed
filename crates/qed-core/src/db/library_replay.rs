@@ -4,8 +4,8 @@
 //! The worker claims a root with a lease, renews it while the root's steps run, and ends the row
 //! in `pass`, `fail` or `fault` with the root's record. A claim is fenced by the row's `run_id`:
 //! a worker whose lease ran out writes nothing. A wait for room puts the row back without using an
-//! attempt. A pass or a fail is final; a fault is tried again after a backoff until
-//! [`MAX_ATTEMPTS`] attempts ran.
+//! attempt, and so do the first [`MAX_TAKEOVERS`] takeovers of a root whose worker stopped. A pass
+//! or a fail is final; a fault is tried again after a backoff until [`MAX_ATTEMPTS`] attempts ran.
 
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -15,6 +15,17 @@ use crate::library_replay::{LibraryReplayRef, LibraryReplaySet, RootOutcome, SET
 
 /// Attempts that reach a verdict or a fault before a root's fault stays.
 pub const MAX_ATTEMPTS: i32 = 3;
+
+/// Takeovers of a root that use no attempt. A worker that stops while a root runs leaves no
+/// record, so its run says nothing about the root; the next worker runs the root again on the
+/// same attempt. Each later takeover uses an attempt, so a root that itself stops the worker ends
+/// as a recorded fault after `MAX_TAKEOVERS + MAX_ATTEMPTS` runs (ADR 0048, decision 4).
+///
+/// Ten, from production: 20 worker processes started from 22:18 on 13 Dec 2026 to 10:14 the next
+/// day, one every 36 minutes on average, for a reason not yet known. A restart then cuts off about
+/// half of the runs of a 26-minute root, and 13 cut-off runs in a row happen to such a root about
+/// once in 5,700 (0.51^13): for the 48 Formal Conjectures roots of the pinned image, below 1%.
+pub const MAX_TAKEOVERS: i32 = 10;
 
 /// The record of a root no worker finished: its last attempt's worker stopped renewing the lease.
 pub const ABANDONED_SCHEMA: &str = "qed.library-replay-abandoned/v1";
@@ -39,20 +50,26 @@ const CLAIM: &str = "insert into library_replays as r
      values ($1, $2, $3, $4, $5, $6, $7, $8, 'running', 1, $9, $10,
              now() + make_interval(secs => $11), now(), now())
      on conflict (image_sha256, kernels_sha256, root, modules_sha256) do update set
-        state = 'running', attempts = r.attempts + 1, run_id = excluded.run_id,
+        state = 'running',
+        attempts = r.attempts
+            + case when r.state = 'running' and r.takeovers < $13 then 0 else 1 end,
+        takeovers = r.takeovers + case when r.state = 'running' then 1 else 0 end,
+        run_id = excluded.run_id,
         worker = excluded.worker, lease_expires_at = excluded.lease_expires_at,
         mode = excluded.mode, reason = null,
         previous_record_sha256 = coalesce(r.record_sha256, r.previous_record_sha256),
         record_sha256 = null, record = null, finished_at = null,
         started_at = now(), updated_at = now()
-     where r.attempts < $12 and r.run_after <= now()
-       and (r.state in ('waiting', 'fault')
-            or (r.state = 'running' and r.lease_expires_at < now()))
+     where r.run_after <= now()
+       and ((r.state in ('waiting', 'fault') and r.attempts < $12)
+            or (r.state = 'running' and r.lease_expires_at < now()
+                and (r.takeovers < $13 or r.attempts < $12)))
      returning r.attempts";
 
 /// Claim `root` for `worker` under `run_id`: a new row, or one that waits, faulted with attempts
-/// left, or whose worker stopped renewing its lease. Returns the attempt, or `None` when the root
-/// is not this worker's to run now.
+/// left, or whose worker stopped renewing its lease. A takeover keeps the stopped run's attempt
+/// while the root has takeovers left ([`MAX_TAKEOVERS`]), and uses one after that. Returns the
+/// attempt, or `None` when the root is not this worker's to run now.
 pub async fn claim(
     pool: &PgPool,
     root: &Root<'_>,
@@ -73,6 +90,7 @@ pub async fn claim(
         .bind(worker)
         .bind(lease_secs as f64)
         .bind(MAX_ATTEMPTS)
+        .bind(MAX_TAKEOVERS)
         .fetch_optional(pool)
         .await?)
 }
@@ -160,26 +178,31 @@ pub async fn put_back(
 }
 
 /// End as a fault every root of the replay whose worker stopped renewing its lease and that has
-/// no attempt left: nothing else would ever end it. Its record is the reason. Returns how many.
+/// neither a takeover nor an attempt left: nothing else would ever end it. Its record is the
+/// reason. Returns how many.
 pub async fn end_abandoned(
     pool: &PgPool,
     image_sha256: &str,
     kernels_sha256: &str,
 ) -> anyhow::Result<u64> {
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "select run_id, root, modules_sha256 from library_replays
+    let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+        "select run_id, root, modules_sha256, takeovers from library_replays
          where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
-           and lease_expires_at < now() and attempts >= $3",
+           and lease_expires_at < now() and attempts >= $3 and takeovers >= $4",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
     .bind(MAX_ATTEMPTS)
+    .bind(MAX_TAKEOVERS)
     .fetch_all(pool)
     .await?;
     let mut ended = 0;
-    for (run_id, root, modules_sha256) in rows {
-        let reason =
-            format!("the worker stopped renewing its lease on the last of {MAX_ATTEMPTS} attempts");
+    for (run_id, root, modules_sha256, takeovers) in rows {
+        let reason = format!(
+            "the worker stopped renewing its lease {} times while the root ran, the last time on \
+             the last of {MAX_ATTEMPTS} attempts",
+            takeovers + 1
+        );
         let record = serde_json::json!({
             "schema": ABANDONED_SCHEMA, "root": root,
             "modules_sha256": modules_sha256, "result": "fault", "reason": reason,
@@ -207,6 +230,8 @@ pub async fn end_abandoned(
 pub struct RootRow {
     pub outcome: RootOutcome,
     pub attempts: i32,
+    /// Times a worker took the root over from one that stopped.
+    pub takeovers: i32,
     pub claimable: bool,
 }
 
@@ -216,16 +241,18 @@ pub async fn roots(
     kernels_sha256: &str,
 ) -> anyhow::Result<Vec<RootRow>> {
     let rows = sqlx::query(
-        "select root, modules_sha256, modules, state, record_sha256, attempts,
-                attempts < $3 and run_after <= now()
-                  and (state in ('waiting', 'fault')
-                       or (state = 'running' and lease_expires_at < now())) as claimable
+        "select root, modules_sha256, modules, state, record_sha256, attempts, takeovers,
+                run_after <= now()
+                  and ((state in ('waiting', 'fault') and attempts < $3)
+                       or (state = 'running' and lease_expires_at < now()
+                           and (takeovers < $4 or attempts < $3))) as claimable
          from library_replays where image_sha256 = $1 and kernels_sha256 = $2
          order by root, modules_sha256",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
     .bind(MAX_ATTEMPTS)
+    .bind(MAX_TAKEOVERS)
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -239,6 +266,7 @@ pub async fn roots(
                     record_sha256: r.try_get("record_sha256")?,
                 },
                 attempts: r.try_get("attempts")?,
+                takeovers: r.try_get("takeovers")?,
                 claimable: r.try_get("claimable")?,
             })
         })
