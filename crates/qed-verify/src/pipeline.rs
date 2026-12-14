@@ -52,6 +52,7 @@ pub use registry_dependencies::{
     RegistryDependencySelection,
 };
 pub use registry_project::RegistryProducerProfile;
+mod kernel_log;
 mod library_replay;
 mod replay_fallback;
 pub use library_replay::{LibraryReplayRecord, run_library_root};
@@ -520,8 +521,9 @@ impl<'a> Recorder<'a> {
             // The live queue has room for the header before source output begins.
             let mut live = live_tx.try_send(header).ok().map(|()| live_tx);
             while let Some(chunk) = rx.recv().await {
-                if head.len() < 256 * 1024 {
-                    head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
+                if head.len() < local::LOG_HEAD_BYTES {
+                    let keep = chunk.len().min(local::LOG_HEAD_BYTES - head.len());
+                    head.extend_from_slice(&chunk[..keep]);
                 }
                 capture.push(&chunk);
                 if let Some(sender) = &live
@@ -857,26 +859,54 @@ fn mkdir(p: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A kernel step's verdict from its exit and its log. Exit 1 is a rejection, except where the
+/// whole log shows the kernel stopping without a verdict and nothing else (`kernel_log`, ADR 0050).
+/// That needs the whole log: the head holds at most [`local::LOG_HEAD_BYTES`] of it, and an
+/// incomplete log may have lost a rejection.
 fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
-    // A captured retry head starts with the final process's own bytes, not a command header.
-    // Keep the ordinary path's existing treatment of the head.
-    let first = String::from_utf8_lossy(head)
-        .lines()
-        .skip(usize::from(o.retry_log_head.is_none()))
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.chars().take(200).collect::<String>())
-        .unwrap_or_default();
-    let detail = if first.is_empty() {
-        String::new()
+    // The head is the kernel's own output: the step's `$ command` header is not in it.
+    let text = String::from_utf8_lossy(head);
+    let whole = head.len() < local::LOG_HEAD_BYTES && !o.log_incomplete;
+    // Where the log was cut, its last line may be a part of one.
+    let read = if whole {
+        &text[..]
     } else {
-        format!(": {first}")
+        text.rfind('\n').map_or("", |end| &text[..=end])
     };
+    let log = kernel_log::read(read);
+    let clip = |l: &str| l.trim().chars().take(200).collect::<String>();
+    let detail = log
+        .first
+        .map(|l| format!(": {}", clip(l)))
+        .unwrap_or_default();
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
-        (Some(1), _) => (
-            StepVerdict::Rejected,
-            format!("the kernel rejected it (exit 1){detail}"),
-        ),
+        (Some(1), _) => match (log.other, log.stop) {
+            (Some(line), _) => (
+                StepVerdict::Rejected,
+                format!("the kernel rejected it (exit 1): {}", clip(line)),
+            ),
+            (None, Some(line)) if whole => (
+                StepVerdict::Fault,
+                format!(
+                    "the kernel stopped without a verdict (exit 1), which is no verdict on the \
+                     proof: {}",
+                    clip(line)
+                ),
+            ),
+            (None, Some(line)) => (
+                StepVerdict::Rejected,
+                format!(
+                    "the kernel rejected it (exit 1); its log shows a stop without a verdict, but \
+                     QED read only part of the log: {}",
+                    clip(line)
+                ),
+            ),
+            (None, None) => (
+                StepVerdict::Rejected,
+                "the kernel rejected it (exit 1)".into(),
+            ),
+        },
         (Some(c), _) => (
             StepVerdict::Fault,
             format!("the kernel exited with {c}, which is no verdict{detail}"),
@@ -5654,8 +5684,11 @@ mod tests {
         );
     }
 
+    /// The head a kernel step is judged by is the kernel's own output, the final retry's or the
+    /// only run's: the step's `$ command` header goes to the stored log only. Its first line can be
+    /// the error.
     #[test]
-    fn the_final_memory_retry_diagnostic_can_be_its_first_line() {
+    fn a_kernel_error_can_be_the_first_line() {
         let body = b"first final diagnostic\nsecond final diagnostic\n";
         let outcome = Outcome {
             exit_code: Some(1),
@@ -5664,16 +5697,13 @@ mod tests {
         };
         let (verdict, why) = classify_kernel(&outcome, body, Path::new("/"));
         assert_eq!(verdict, StepVerdict::Rejected);
-        assert!(why.ends_with("first final diagnostic"), "{why}");
+        assert!(why.ends_with(": first final diagnostic"), "{why}");
         let original = Outcome {
             retry_log_head: None,
             ..outcome
         };
         let (_, why) = classify_kernel(&original, body, Path::new("/"));
-        assert!(
-            why.ends_with("second final diagnostic"),
-            "keep ordinary diagnostic behavior: {why}"
-        );
+        assert!(why.ends_with(": first final diagnostic"), "{why}");
     }
 
     #[test]
@@ -5702,6 +5732,150 @@ mod tests {
         assert_eq!(
             classify_kernel(&o(None, Some(9)), b"", Path::new("/")).0,
             StepVerdict::Fault
+        );
+    }
+
+    /// lean4lean ends with exit 1 when one of its fuel counters runs out, as Lean's kernel does when
+    /// it runs out of time, memory or recursion depth. That is no verdict on the proof (ADR 0050).
+    /// The logs are the production `qed-lean4lean`'s (61ff34d) on `decide +kernel` proofs that
+    /// Lean's own kernel accepts, in per-module replay, in `--fresh` replay and with a recursion
+    /// depth of 20, and Lean's `leanchecker`'s form of the same stop.
+    #[test]
+    fn a_kernel_that_stops_without_a_verdict_faults() {
+        let exit_1 = Outcome {
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        let run = |log: &str| classify_kernel(&exit_1, log.as_bytes(), Path::new("/"));
+        for (log, stop) in [
+            (
+                "OMAReductions.R1_H2_R1:thmDecl OMA.R1_H2_R1.reject_148_147._proof_1_1: lean4lean \
+                 took 1144\nchecked 186 declarations\nlean4lean found a problem in \
+                 QedSubmission:\nat OMA.SumDistinct9.b153_152_147_c0._proof_1: (kernel) \
+                 deterministic timeout\nQedSubmission:thmDecl \
+                 OMA.SumDistinct9.b153_152_149_c0._proof_1: lean4lean took 2826\n",
+                "at OMA.SumDistinct9.b153_152_147_c0._proof_1: (kernel) deterministic timeout",
+            ),
+            (
+                "uncaught exception: at walk_ok._proof_1_1: (kernel) deterministic timeout\n",
+                "uncaught exception: at walk_ok._proof_1_1: (kernel) deterministic timeout",
+            ),
+            (
+                "uncaught exception: at Nat.modCore_lt: (kernel) deep recursion detected, use \
+                 `set_option maxRecDepth <num>` to increase the limit\n",
+                "uncaught exception: at Nat.modCore_lt: (kernel) deep recursion detected, use \
+                 `set_option maxRecDepth <num>` to increase the limit",
+            ),
+            (
+                "leanchecker found a problem in QedSubmission\nuncaught exception: while replaying \
+                 declaration 'A':\nwhile replaying declaration 'B':\n(kernel) deterministic \
+                 timeout\n",
+                "(kernel) deterministic timeout",
+            ),
+            (
+                "lean4lean found a problem in M:\nat T: (kernel) lean4lean does not support \
+                 'reduceBool T._nativeDecide_1' reduction\n",
+                "at T: (kernel) lean4lean does not support 'reduceBool T._nativeDecide_1' \
+                 reduction",
+            ),
+        ] {
+            let (verdict, why) = run(log);
+            assert_eq!(verdict, StepVerdict::Fault, "{why}");
+            assert_eq!(
+                why,
+                format!(
+                    "the kernel stopped without a verdict (exit 1), which is no verdict on the \
+                     proof: {}",
+                    stop.chars().take(200).collect::<String>()
+                )
+            );
+        }
+        // A rejection decides, beside a stop too: a kernel given several modules goes on after
+        // one it could not check. The reason is the rejection's line, never a timing line.
+        for (log, refusal) in [
+            (
+                "M:thmDecl A.x: lean4lean took 3000\nlean4lean found a problem in A:\nat A.x: \
+                 (kernel) deterministic timeout\nlean4lean found a problem in B:\nat B.y: \
+                 (kernel) declaration type mismatch, 'B.y' has type\n  True\nbut it is expected \
+                 to have type\n  False\n",
+                "at B.y: (kernel) declaration type mismatch, 'B.y' has type",
+            ),
+            (
+                "leanchecker found a problem in M\nuncaught exception: while replaying declaration \
+                 'M.bad':\n(kernel) unknown constant 'M.missing'\n",
+                "(kernel) unknown constant 'M.missing'",
+            ),
+            (
+                "lean4lean found a problem in M:\nInvalid constructor M.T.mk\n",
+                "Invalid constructor M.T.mk",
+            ),
+        ] {
+            let (verdict, why) = run(log);
+            assert_eq!(verdict, StepVerdict::Rejected, "{why}");
+            assert_eq!(why, format!("the kernel rejected it (exit 1): {refusal}"));
+        }
+        // A name can hold any line, a stop's included. Printed lines add a stop and cannot hide
+        // the rejection's own line: the first line that is neither quiet nor a stop.
+        let timed = "x: lean4lean took 1\nat y: (kernel) deterministic timeout\nM:thmDecl z";
+        let failed = "y: (kernel) deterministic timeout\nM:thmDecl w";
+        let (verdict, why) = run(&format!(
+            "M:thmDecl {timed}: lean4lean took 1200\nlean4lean found a problem in M:\nat \
+             {failed}: (kernel) declaration has free variables '{failed}'\n"
+        ));
+        assert_eq!(verdict, StepVerdict::Rejected, "{why}");
+        assert_eq!(
+            why,
+            "the kernel rejected it (exit 1): M:thmDecl w: (kernel) declaration has free \
+             variables 'y: (kernel) deterministic timeout"
+        );
+        let (verdict, _) = run(
+            "lean4lean found a problem in M:\nat a»\nat x: (kernel) deterministic timeout\nb: \
+             (kernel) declaration type mismatch, 'a»\nat x: (kernel) deterministic timeout\nb' \
+             has type\n",
+        );
+        assert_eq!(verdict, StepVerdict::Rejected);
+        // Exit 1 with no error keeps its old reading, without a timing line for a reason.
+        let (verdict, why) = run("M:thmDecl M.x: lean4lean took 1200\nchecked 25 declarations\n");
+        assert_eq!(verdict, StepVerdict::Rejected);
+        assert_eq!(why, "the kernel rejected it (exit 1)");
+        // A stop counts only in a whole log: a rejection may follow where QED did not read.
+        let stop = "lean4lean found a problem in M:\nat X: (kernel) deterministic timeout\n";
+        let cut = format!(
+            "{stop}{}",
+            "M:thmDecl M.x: lean4lean took 1200\n".repeat(8000)
+        );
+        assert!(cut.len() > local::LOG_HEAD_BYTES);
+        let (verdict, why) = run(&cut[..local::LOG_HEAD_BYTES]);
+        assert_eq!(verdict, StepVerdict::Rejected, "{why}");
+        assert_eq!(
+            why,
+            "the kernel rejected it (exit 1); its log shows a stop without a verdict, but QED \
+             read only part of the log: at X: (kernel) deterministic timeout"
+        );
+        let incomplete = Outcome {
+            exit_code: Some(1),
+            log_incomplete: true,
+            ..Default::default()
+        };
+        let (verdict, _) = classify_kernel(&incomplete, stop.as_bytes(), Path::new("/"));
+        assert_eq!(verdict, StepVerdict::Rejected);
+        // Other endings are judged as before, whatever the log says, and name its first error.
+        let ended = |code| Outcome {
+            exit_code: Some(code),
+            ..Default::default()
+        };
+        let panicked = b"M:thmDecl M.x: lean4lean took 1200\nINTERNAL PANIC: out of memory\n";
+        assert_eq!(
+            classify_kernel(&ended(0), stop.as_bytes(), Path::new("/")).0,
+            StepVerdict::Ok
+        );
+        assert_eq!(
+            classify_kernel(&ended(134), panicked, Path::new("/")),
+            (
+                StepVerdict::Fault,
+                "the kernel exited with 134, which is no verdict: INTERNAL PANIC: out of memory"
+                    .into()
+            )
         );
     }
 
