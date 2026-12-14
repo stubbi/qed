@@ -261,3 +261,104 @@ fn a_lean4lean_error_without_a_kernel_message_is_a_fault() {
     assert_eq!(verdict, StepVerdict::Fault);
     assert!(why.contains("shows no kernel verdict"), "{why}");
 }
+
+/// Logs a library's declaration names could shape: names that hold a NUL, a newline, kernel text
+/// or a stop; a log whose start is lost; a chunk of stdout inside a line of stderr. From the
+/// round-1 security review of stubbi/qed#279.
+const SHAPED_LOGS: [&str; 12] = [
+    "",
+    "lean4lean found a problem in Fake:\nat Fake.a: (kernel) deterministic timeout\n",
+    "lean4lean found a problem in Fake:\nat Fake.«a\nb»: (kernel) declaration type mismatch\n",
+    "lean4lean found a problem in Fake:\nat Fake.«a\n(kernel) deterministic timeout\nb»: (kernel) \
+     application type mismatch\n",
+    "lean4lean found a problem in Fake:\nat Fake.«x\0y»: (kernel) application type mismatch\n",
+    "uncaught exception: at «w: (kernel) deterministic timeout",
+    "at «w: (kernel) deterministic timeout»: (kernel) deterministic timeout\n",
+    "while replaying declaration 't»':\n(kernel) deterministic timeout\n",
+    "at Fake.a: (kernel) appFake:thmDecl Fake.s: lean4lean took 1200\nlication type mismatch\n",
+    "ication type mismatch\n  f a\nargument has type\n",
+    "Fake:thmDecl «x\nat y: (kernel) deterministic timeout»: lean4lean took 1200\nchecked 3 \
+     declarations\n",
+    "uncaught exception: \u{0}(kernel) declaration type mismatch\n",
+];
+
+/// No log makes a root's kernel step or module check pass: on exit 1 the log chooses between a
+/// rejection and a fault, and every other ending is decided without it.
+#[test]
+fn no_log_makes_a_pass() {
+    let signalled = Outcome {
+        signal: Some(9),
+        ..Default::default()
+    };
+    for log in SHAPED_LOGS {
+        assert!(
+            matches!(
+                kernel(&exited(1), log).0,
+                StepVerdict::Rejected | StepVerdict::Fault
+            ),
+            "{log:?}"
+        );
+        assert!(
+            matches!(
+                module_check(&exited(1), log).0,
+                StepVerdict::Rejected | StepVerdict::Fault
+            ),
+            "{log:?}"
+        );
+        for o in [exited(2), exited(137), signalled.clone(), Outcome::default()] {
+            assert_eq!(kernel(&o, log).0, StepVerdict::Fault, "{log:?} {o:?}");
+        }
+        assert_eq!(kernel(&exited(0), log).0, StepVerdict::Ok, "{log:?}");
+    }
+}
+
+/// How `RULES` 1 read a line of a kernel's log, kept to show what `RULES` 2 changed.
+fn rules_1_kernel_line(line: &str) -> Option<KernelLine> {
+    let l = line.trim_end();
+    let l = l.strip_prefix("uncaught exception: ").unwrap_or(l);
+    if RESOURCE_ERRORS.iter().any(|e| l.starts_with(e)) {
+        Some(KernelLine::Stop)
+    } else if l.starts_with("(kernel) ")
+        || (l.starts_with("import ") && l.contains(" failed, environment already contains '"))
+        || REPLAY_CHECKS.iter().any(|c| l.starts_with(c))
+    {
+        Some(KernelLine::Verdict)
+    } else {
+        None
+    }
+}
+
+/// `RULES` 2 reads every line `RULES` 1 read as a verdict as a verdict, and every stop as a stop:
+/// it only moves a root from a fault to a rejection.
+#[test]
+fn rules_2_only_adds_rejections() {
+    let mut lines: Vec<&str> = SHAPED_LOGS.iter().flat_map(|l| l.lines()).collect();
+    lines.extend([
+        "(kernel) deterministic timeout",
+        "uncaught exception: (kernel) interrupted",
+        "(kernel) declaration has metavariables 'x'",
+        "uncaught exception: import A failed, environment already contains 'x' from B",
+        "No such recursor X.rec",
+        "at (kernel) deterministic timeout",
+        "at x: (kernel) deep recursion: a",
+        "uncaught exception: at x: (kernel) deterministic timeout",
+        "(kernel) unknown constant 'a: (kernel) deterministic timeout'",
+        "(kernel) unexpected use of primitive name a: (kernel) deterministic timeout",
+    ]);
+    for line in lines {
+        if let Some(old) = rules_1_kernel_line(line) {
+            assert_eq!(kernel_line(line), Some(old), "{line:?}");
+        }
+    }
+}
+
+/// Lean prints a name part that holds a newline with the newline inside `«…»` (Lean v4.33.1). The
+/// kernel's error then starts on a line of its own that does not start with `at `, and it is
+/// still the verdict, whatever the name says before it.
+#[test]
+fn a_newline_in_a_lean4lean_name_keeps_the_rejection() {
+    for log in [SHAPED_LOGS[2], SHAPED_LOGS[3]] {
+        let (verdict, why) = kernel(&exited(1), log);
+        assert_eq!(verdict, StepVerdict::Rejected, "{why}");
+    }
+}
