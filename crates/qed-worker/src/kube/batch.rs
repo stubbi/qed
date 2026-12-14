@@ -12,7 +12,8 @@
 //! At most one batch pod of a group runs on its volume at a time. The supervisor checks a member's
 //! free space before it starts and after an unsuccessful end, and a full volume is no verdict; that
 //! holds only while no other submitted code writes the volume. Members of one pod run one after
-//! another, and the run's batch pods take turns.
+//! another, and the run's batch pods take turns. A turn ends when the worker saw the pod's container
+//! end; after a pod whose end it did not see, the group starts no other batch pod.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,31 @@ struct Failed {
 
 fn failed(cause: &'static str) -> impl FnOnce(anyhow::Error) -> Failed {
     move |error| Failed { cause, error }
+}
+
+/// A batch pod whose end the worker did not see, and so may still run on the group's volume.
+pub(super) struct LostPod {
+    why: String,
+    /// The refusal for room that lost it, if one did: the later batches wait for room as well.
+    no_room: Option<crate::room::NoRoom>,
+}
+
+/// Refuse a batch of `run` while an earlier batch pod of it may still run on its volume. A
+/// member's free space holds only while no other submitted code writes the volume, and such a pod
+/// may run until its deadline.
+fn after_lost(run: &super::Run) -> anyhow::Result<()> {
+    let lost = run.batch_pod_lost.lock().unwrap_or_else(|e| e.into_inner());
+    match lost.as_ref() {
+        None => Ok(()),
+        Some(LostPod {
+            no_room: Some(refusal),
+            ..
+        }) => Err(refusal.clone().into()),
+        Some(LostPod { why, .. }) => anyhow::bail!(
+            "an earlier batch pod of this group may still run on the group's volume ({why}); no \
+             batch pod starts beside it, and the members run alone"
+        ),
+    }
 }
 
 /// What the worker's log says of a batch, learned as it runs.
@@ -211,6 +237,7 @@ impl KubeExecutor {
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = run.map_err(failed("copy_in"))?;
         seen.run = run.id.clone();
+        after_lost(&run).map_err(failed("lost"))?;
         let seq = {
             let mut vol = run.volume.lock().await;
             vol.seq += 1;
@@ -318,6 +345,7 @@ impl KubeExecutor {
         let start = Instant::now();
         let pod_turn = run.batch_pod.lock().await;
         seen.pod_wait_ms = Some(elapsed_ms(start));
+        after_lost(&run).map_err(failed("lost"))?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let run_ref = &run;
         let timing_ref = &mut *timing;
@@ -336,6 +364,22 @@ impl KubeExecutor {
             }
         };
         let (outcome, ()) = tokio::join!(ran, drain);
+        // The turn ends with the pod only when the worker saw its container end. Otherwise the
+        // pod may run until its deadline, and the group starts no other batch pod.
+        let ended = matches!(&outcome, Ok(o) if o.exit_code.is_some() || o.signal.is_some());
+        if !ended {
+            let lost = match &outcome {
+                Err(e) => LostPod {
+                    why: format!("{name}: {e:#}"),
+                    no_room: crate::room::no_room(e).cloned(),
+                },
+                Ok(o) => LostPod {
+                    why: format!("{name}: {}", pod_failure(o)),
+                    no_room: None,
+                },
+            };
+            *run.batch_pod_lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(lost);
+        }
         drop(pod_turn);
         let outcome = outcome.map_err(failed("pod"))?;
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);

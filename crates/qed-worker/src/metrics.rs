@@ -235,8 +235,9 @@ static PAIR_GROUP_RERUNS_ALONE: LazyLock<IntCounter> = LazyLock::new(|| {
     )
 });
 /// Why a batch pod gave its members no outcome ([`pair_group_batch_failed`]).
-pub const BATCH_FAILURE_CAUSES: [&str; 6] =
-    ["plan", "copy_in", "pod", "outputs", "copy_out", "report"];
+pub const BATCH_FAILURE_CAUSES: [&str; 7] = [
+    "plan", "copy_in", "lost", "pod", "outputs", "copy_out", "report",
+];
 static PAIR_GROUP_BATCH_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let counter = register(
         IntCounterVec::new(
@@ -244,7 +245,8 @@ static PAIR_GROUP_BATCH_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
                 "qed_pair_group_batch_failures_total",
                 "Batches of pair groups run in one Kubernetes pod that gave their members no \
                  outcome, so that each member's pair runs again alone (ADR 0046, decision 5), by \
-                 cause: plan (refused before any Job), copy_in, pod (the pod did not succeed), \
+                 cause: plan (refused before any Job), copy_in, lost (an earlier batch pod of \
+                 the group may still run on its volume), pod (the pod did not succeed), \
                  outputs (the one copy back refused what the members wrote together, for example \
                  past QED_VERIFY_MAX_OUTPUT_BYTES), copy_out (the copy back failed otherwise) or \
                  report (the report or a log did not check out)",

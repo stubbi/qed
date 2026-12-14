@@ -701,6 +701,11 @@ struct HoldingCluster {
     /// Optional fixture: keep each step alive until the executor actually reads its node.
     await_readback: bool,
     readback: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// Review of #281, round 2: the first this many batch pods are made, then the API server does
+    /// not answer while their pods go on for a step's time.
+    lose_batches: Mutex<usize>,
+    /// The lost batch pods are lost to a refusal for room.
+    lose_for_room: Mutex<bool>,
 }
 
 impl HoldingCluster {
@@ -717,6 +722,8 @@ impl HoldingCluster {
             placement_calls: std::sync::atomic::AtomicUsize::new(0),
             await_readback: false,
             readback: Mutex::default(),
+            lose_batches: Mutex::new(0),
+            lose_for_room: Mutex::new(false),
         }
     }
 
@@ -767,6 +774,30 @@ impl Cluster for HoldingCluster {
         self.made.lock().unwrap().insert(name.clone(), start);
         // A batch pod takes a step's time.
         let step = name.ends_with("-step") || name.ends_with("-batch");
+        let lost = name.ends_with("-batch") && {
+            let mut left = self.lose_batches.lock().unwrap();
+            let lost = *left > 0;
+            *left = left.saturating_sub(1);
+            lost
+        };
+        if lost {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.jobs.lock().unwrap().push(Held {
+                name,
+                start,
+                end: start + self.step,
+                job: serde_json::to_value(job)?,
+                fast_terminal_poll,
+            });
+            if *self.lose_for_room.lock().unwrap() {
+                return Err(crate::room::NoRoom::new(
+                    "no node had room for the step's pod",
+                    Duration::from_secs(60),
+                )
+                .into());
+            }
+            anyhow::bail!("the API server did not answer while the pod ran");
+        }
         if self.await_readback && step {
             let read = Arc::new(tokio::sync::Notify::new());
             self.readback

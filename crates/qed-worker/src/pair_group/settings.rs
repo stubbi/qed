@@ -18,7 +18,9 @@ const MAX_STEP_SECS: u64 = 1800;
 pub const MEMBER_BATCH_OUTPUT_BYTES: u64 = 128 << 20;
 /// What one member needs of the worker's work directory at once: its files stay until its group
 /// run ends, and at the copy back of its solution export the worker holds the challenge export,
-/// and the solution export twice, as the archive and as extracted: 3 × 83 MB, about 250 MB.
+/// and the solution export twice, as the archive and as extracted: 3 × 83 MB, about 250 MB. Beside
+/// the group runs, one run alone may be copying back a step's outputs, which the work directory
+/// holds twice the same way: up to 2 × `QED_VERIFY_MAX_OUTPUT_BYTES` (a project's build).
 pub const MEMBER_WORK_BYTES: u64 = 256 << 20;
 /// The worker's work directory: stubbi/cloud `deploy/apps/qed/worker.yaml` gives `QED_WORK_ROOT`
 /// an emptyDir with `sizeLimit: 20Gi`; past it the kubelet evicts the worker and every run on it
@@ -126,9 +128,10 @@ impl Settings {
 
     /// Refuse a group size whose batch pods cannot fit what they copy back (ADR 0046, decision
     /// 6): `size` members' outputs in one copy back of at most `max_output_bytes`
-    /// (`QED_VERIFY_MAX_OUTPUT_BYTES`), and a group run per slot of the worker (`slots`, the sum
-    /// of `QED_CLASSES`), each with `size` members' files, in its work directory. With 4 GiB and 8
-    /// slots: 32 members for the copy back, 10 for the work directory.
+    /// (`QED_VERIFY_MAX_OUTPUT_BYTES`), and, in the work directory, one run alone's copy back of
+    /// `2 × max_output_bytes` beside a group run per slot of the worker (`slots`, the sum of
+    /// `QED_CLASSES`), each with `size` members' files. With 4 GiB and 8 slots: 32 members for the
+    /// copy back; (20 GiB − 8 GiB) / (8 × 256 MiB) = 6 for the work directory.
     pub fn check_batch_pods(&self, max_output_bytes: u64, slots: usize) -> anyhow::Result<()> {
         if self.size == 1 {
             return Ok(());
@@ -144,14 +147,17 @@ impl Settings {
             max_output_bytes / MEMBER_BATCH_OUTPUT_BYTES
         );
         let slots = slots.max(1) as u64;
+        let for_groups = WORK_BYTES.saturating_sub(max_output_bytes.saturating_mul(2));
         anyhow::ensure!(
-            slots * size * MEMBER_WORK_BYTES <= WORK_BYTES,
+            slots * size * MEMBER_WORK_BYTES <= for_groups,
             "QED_PAIR_GROUP_SIZE {size} with {slots} slots needs {} MiB of the worker's work \
-             directory, {} MiB a member, and it has {} MiB; lower the size to {} or the slots",
+             directory, {} MiB a member, and it has {} MiB for group runs beside one run alone's \
+             copy back of {} MiB; lower the size to {} or the slots",
             (slots * size * MEMBER_WORK_BYTES) >> 20,
             MEMBER_WORK_BYTES >> 20,
-            WORK_BYTES >> 20,
-            WORK_BYTES / (slots * MEMBER_WORK_BYTES)
+            for_groups >> 20,
+            max_output_bytes.saturating_mul(2) >> 20,
+            for_groups / (slots * MEMBER_WORK_BYTES)
         );
         Ok(())
     }
@@ -272,17 +278,22 @@ mod tests {
             ])
             .unwrap()
         };
-        // Production: 4 GiB of outputs, eight slots (`S=1,M=6,L=1`).
-        assert!(size("10").check_batch_pods(4 << 30, 8).is_ok());
-        let error = size("11")
+        // Production: 4 GiB of outputs, eight slots (`S=1,M=6,L=1`). One run alone's copy back,
+        // archive and extraction, may take 8 GiB of the 20; 12 GiB is left for 8 group runs.
+        assert!(size("6").check_batch_pods(4 << 30, 8).is_ok());
+        let error = size("7")
             .check_batch_pods(4 << 30, 8)
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("work directory") && error.contains("to 10"),
+            error.contains("work directory") && error.contains("to 6"),
             "{error}"
         );
-        assert!(size("32").check_batch_pods(4 << 30, 2).is_ok());
+        // Review of #281, round 2 (correctness L1): 10 members fit eight slots only beside no
+        // copy back at all, which the bound does not assume.
+        assert!(size("10").check_batch_pods(4 << 30, 8).is_err());
+        assert!(size("10").check_batch_pods(4 << 30, 4).is_ok());
+        assert!(size("32").check_batch_pods(4 << 30, 1).is_ok());
         let error = size("33")
             .check_batch_pods(4 << 30, 1)
             .unwrap_err()
@@ -291,6 +302,8 @@ mod tests {
             error.contains("copy back") && error.contains("to 32"),
             "{error}"
         );
+        // An output limit whose copy back alone fills the work directory leaves no group room.
+        assert!(size("2").check_batch_pods(16 << 30, 1).is_err());
         assert!(Settings::default().check_batch_pods(0, 100).is_ok());
     }
 

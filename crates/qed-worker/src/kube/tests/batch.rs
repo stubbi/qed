@@ -658,3 +658,89 @@ async fn review_two_batch_pods_of_one_group_never_run_at_once_on_its_volume() {
         );
     }
 }
+
+/// Review of #281, round 2 (security, correctness): a group's turn on its volume ends when its
+/// batch pod has ended, not when the worker stops waiting for it. Here the API server fails while
+/// the first pod still runs; the next batch pod of the group must not start beside it. A pod whose
+/// end the worker did not see may run until its deadline, so the group's later batches make no
+/// pod at all: their members run alone.
+#[tokio::test]
+async fn review_a_batch_pod_the_worker_lost_still_holds_the_volume() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(800),
+        Duration::from_millis(50),
+    ));
+    *cluster.lose_batches.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+        s.run_steps = 6;
+    });
+    let member = |k: usize, w: &str| {
+        let p = dir.join(format!("m{k}/{w}"));
+        std::fs::create_dir_all(&p).unwrap();
+        Command {
+            argv: vec!["/bin/true".into()],
+            cwd: p.clone(),
+            rw: vec![p],
+            timeout: Duration::from_secs(60),
+            stage: Stage::Build,
+            ..Default::default()
+        }
+    };
+    let (x, y) = (member(0, "build/c1"), member(1, "build/solution"));
+    let (lost, later) = tokio::join!(batch(&exec, vec![x]), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        batch(&exec, vec![y]).await
+    });
+    assert!(lost[0].0.is_err(), "the first batch pod was lost");
+    let error = format!("{:#}", later[0].0.as_ref().unwrap_err());
+    assert!(
+        error.contains("may still run on the group's volume"),
+        "{error}"
+    );
+    assert_eq!(
+        cluster.jobs("batch").len(),
+        1,
+        "no batch pod of the group starts after one the worker lost"
+    );
+    assert!(
+        !cluster.overlapped("batch"),
+        "a batch pod of the group started while one the worker lost still ran on its volume"
+    );
+}
+
+/// A batch pod lost to a refusal for room leaves the group's later batches waiting for room, as a
+/// refused run does, rather than sending their members alone.
+#[tokio::test]
+async fn after_a_batch_pod_refused_for_room_the_later_batches_wait_for_room() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(800),
+        Duration::from_millis(50),
+    ));
+    *cluster.lose_batches.lock().unwrap() = 1;
+    *cluster.lose_for_room.lock().unwrap() = true;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    let member = |k: usize| {
+        let p = dir.join(format!("m{k}/build"));
+        std::fs::create_dir_all(&p).unwrap();
+        Command {
+            argv: vec!["/bin/true".into()],
+            cwd: p.clone(),
+            rw: vec![p],
+            timeout: Duration::from_secs(60),
+            stage: Stage::Build,
+            ..Default::default()
+        }
+    };
+    let lost = batch(&exec, vec![member(0)]).await;
+    let later = batch(&exec, vec![member(1)]).await;
+    for (outcome, _) in lost.iter().chain(&later) {
+        let error = outcome.as_ref().unwrap_err();
+        assert!(crate::room::no_room(error).is_some(), "{error:#}");
+    }
+    assert_eq!(cluster.jobs("batch").len(), 1);
+}

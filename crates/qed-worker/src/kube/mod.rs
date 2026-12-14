@@ -86,6 +86,10 @@ struct Run {
     /// 4): a member's free space is checked before it starts and after it ends, which holds only
     /// while no other submitted code writes the volume.
     batch_pod: tokio::sync::Mutex<()>,
+    /// A batch pod of the run that may still run on its volume: the worker did not see it end (an
+    /// error from the API server, its own wait ran out). It may run until its deadline, so no
+    /// later batch pod of the run starts beside it, and their members run alone.
+    batch_pod_lost: Mutex<Option<batch::LostPod>>,
 }
 
 /// What the executor knows of one run's volume.
@@ -344,6 +348,7 @@ impl KubeExecutor {
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
             batch_pod: tokio::sync::Mutex::new(()),
+            batch_pod_lost: Mutex::new(None),
         });
         // Two first steps of a run at once both get the one that went in first. Check the
         // winning codec too; a concurrent mismatch may not stage anything on this volume.

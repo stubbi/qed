@@ -936,7 +936,10 @@ each member's outcome is its entry, its log goes to its step, and the special fi
 its own. The supervisor leaves every member's standard output file, empty when the member did not
 start or its sandbox did not run, so one member's fault never fails another's copy back. A group's
 batch pods take turns on its volume, one at a time; the copies to and from it, QED's own, may run
-beside a pod. A member's free space is checked before it starts and after an unsuccessful end, and
+beside a pod. A turn ends when the worker has seen the pod's container end; after a pod whose end
+it did not see (an error from the API server, its own wait running out), which may run until its
+deadline, no later batch pod of the group starts, and their members run alone (or wait for room
+after a refusal for room). A member's free space is checked before it starts and after an unsuccessful end, and
 that holds only while no other submitted code writes the volume: a member of another pod could
 otherwise fill it while this one writes, free it before the check, and make a full volume read as
 a failed build. A step a batch pod ran records the sandbox `batch:gvisor-qed+bwrap-userns`, which

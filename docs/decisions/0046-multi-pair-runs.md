@@ -293,11 +293,17 @@ Memory does not depend on N (one member at a time). N is bounded by:
 - the worker's work directory, an emptyDir of 20 GiB whose overflow evicts the worker and every run
   on it: each member's files stay until its group run ends, and at the copy back of its solution
   export the worker holds the challenge export and the solution export twice (archive and
-  extraction), about 250 MB. The worker counts 256 MiB a member and a group run per slot, so with
-  `QED_CLASSES` `S=1,M=6,L=1` (8 slots) 10 members fit.
+  extraction), about 250 MB. Beside the group runs, one run alone may be copying back a step's
+  outputs, which the work directory also holds twice: up to 2 × `QED_VERIFY_MAX_OUTPUT_BYTES`,
+  8 GiB for a project's build. The worker counts that one copy back, 256 MiB a member and a group
+  run per slot: with `QED_CLASSES` `S=1,M=6,L=1` (8 slots), (20 GiB − 8 GiB) / (8 × 256 MiB) = 6
+  members fit.
 
 The worker refuses at start a size above either bound (`Settings::check_batch_pods`), with the
-size that fits. N = 50 needs a larger output limit and a larger work directory, or fewer slots.
+size that fits. The first qualification's N = 10 needs a work directory of 28 GiB
+(8 × 10 × 256 MiB + 8 GiB, the emptyDir in stubbi/cloud and `pair_group::settings::WORK_BYTES`
+raised together), or a worker with at most 4 slots. N = 50 needs a larger output limit and a larger
+work directory, or fewer slots.
 
 Small groups cost nothing in correctness. A lone ready item runs as a group of one, which is a
 run of its own.
@@ -363,7 +369,10 @@ Today every command is the only workload of its pod's gVisor sandbox. In a batch
    group's batch pods take turns on it: at most one runs at a time, while the copies to and from
    the volume, which are QED's own, may run beside it. Otherwise a member of one pod could fill the
    volume while a member of another wrote, free it before that one's check, and turn its full
-   volume into a failed build. Anything a member does to the pod as a whole (a crash of the
+   volume into a failed build. A turn ends when the worker has seen the pod's container end. A pod
+   whose end it did not see (an error from the API server, its own wait running out) may run until
+   its deadline, so no later batch pod of the group starts at all: their members run alone, or
+   wait for room after a refusal for room. Anything a member does to the pod as a whole (a crash of the
    sandbox, its deadline) is a fault of every member, retried alone.
 5. **Nothing a member writes is read as a verdict.** The trusted side reads, per member, the same
    three things as today: its exports, its exit code (now from the report) and the hashes it
