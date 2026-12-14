@@ -103,6 +103,20 @@ jobs:
       - name: Test
         run: cargo test --all --locked
 
+      # The batch pod's sandbox (docs/decisions/0046-multi-pair-runs.md), with the verifier image's
+      # bubblewrap, as the runner's user, which is not root, and under a directory that no sandbox
+      # covers by default, as a run's directory in a pod is not. A test that would skip fails here.
+      - name: Install the verifier image's bubblewrap
+        run: scripts/install-ci-tools.sh bubblewrap
+
+      - name: Test the batch pod's sandboxes
+        env:
+          QED_REQUIRE_SANDBOX_TESTS: "1"
+        run: |
+          [[ "$(id -u)" != 0 ]]
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/qed-batch
+          QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test -p qed-verify --test batch --locked
+
       - name: Check live run interactions
         run: |
           node --check web/static/site.js
