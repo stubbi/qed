@@ -346,6 +346,14 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 - **Jobs stuck in `running`.** Housekeeping releases expired leases every 15 seconds and marks the runs
   they left behind abandoned. A job stuck longer than its lease means no worker is running
   housekeeping.
+- **A library replay ends without a set.** `GET /api/v1/status` shows each replayed library image
+  under `library_replays`: its roots by state under the current kernels, whether a set is sealed,
+  and up to five roots that have not passed, with their attempts, interruptions and reasons
+  (ADR 0048). A `fail` is final and stops the replay; its way back is a new key. A `fault` with 3
+  attempts stays and ends the replay as well. A high `interruptions` count points at worker
+  restarts, or at a cluster without room for a step's 16 GiB retry. The reason there is cut at
+  400 characters and shows no URL; the root's full record is in the blob store under the row's
+  `record_sha256`.
 - **Jobs waiting for room.** A batch item `queued` with `waiting_for_room_since` and a candidate
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
