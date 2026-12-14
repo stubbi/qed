@@ -1110,13 +1110,15 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
 
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
   last on that toolchain). lean4lean bounds its work with fuel (`Lean4Lean/FuelConfig.lean`): by
-  default one `whnf` call unfolds at most 100,000 definitions at its head. Lean's kernel has no
-  such bound when it replays a module, and a `decide +kernel` search in continuation-passing style
-  needs more. QED runs lean4lean with `--config:whnf=1000000000`, which at the measured 100,000
-  unfoldings per second outlasts the step's time limit (ADR 0050). The other fuel fields keep
-  their defaults. A counted kernel that gives up on its own, as lean4lean does when a fuel
-  counter runs out, exits 1. A run's kernel step records a rejection, and a library replay root
-  records a fault; that is a known gap (ADR 0050).
+  default one `whnf` call unfolds at most 100,000 definitions at its head, and one lazy delta
+  reduction takes at most 1,000 steps. Lean's kernel bounds neither when it replays a module. A
+  `decide +kernel` search in continuation-passing style needs more of the first. Checking by
+  definitional equality that entry 138 of a `![…]` vector is a given number needs more of the
+  second. QED runs lean4lean with `--config:whnf=1000000000` and `--config:lazyDelta=1000000000`.
+  At the measured 100,000 unfoldings per second, either bound outlasts the step's time limit
+  (ADR 0050). The other fuel fields keep their defaults. A counted kernel that gives up on its
+  own, as lean4lean does when a fuel counter runs out, exits 1. A run's kernel step records a
+  rejection, and a library replay root records a fault; that is a known gap (ADR 0050).
   In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
