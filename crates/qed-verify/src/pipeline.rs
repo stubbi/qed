@@ -5753,10 +5753,12 @@ mod tests {
             [
                 l4l.argv[0].as_str(),
                 "--config:whnf=1000000000",
+                "--config:lazyDelta=1000000000",
                 "--fresh",
                 crate::env::ROOT_MODULE
             ]
         );
+        let root_at = good.len() - 1;
         let edit = |f: &dyn Fn(&mut Vec<String>)| {
             let mut c = good.clone();
             f(&mut c);
@@ -5778,7 +5780,11 @@ mod tests {
             !edit(&|c| c[1] = "--config:whnf=100000".into()),
             "a changed fuel"
         );
-        assert!(!edit(&|c| c[3] = "Other".into()), "another root");
+        assert!(
+            !edit(&|c| c[2] = "--config:lazyDelta=1000".into()),
+            "a changed lazy delta fuel"
+        );
+        assert!(!edit(&|c| c[root_at] = "Other".into()), "another root");
         assert!(!edit(&|c| c[0] = "/bin/true".into()), "another binary");
         // A kernel that names `--fresh` or `{root}` other than once is not a fresh root replay.
         let spec = |f: &dyn Fn(&mut KernelSpec)| {

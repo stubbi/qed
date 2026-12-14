@@ -664,12 +664,16 @@ mod tests {
         assert!(odd.library_profile().is_err());
     }
 
-    /// lean4lean bounds the head unfoldings of one `whnf` call, at 100,000 by default; Lean's kernel
-    /// does not bound them in a replay. The counted lean4lean runs with more fuel, in the core
-    /// profile and in the library profile derived from it (ADR 0050).
+    /// lean4lean bounds the head unfoldings of one `whnf` call, at 100,000 by default, and the
+    /// steps of one lazy delta reduction, at 1,000; Lean's kernel bounds neither in a replay. The
+    /// counted lean4lean runs with more of both fuels, in the core profile and in the library
+    /// profile derived from it (ADR 0050).
     #[test]
     fn the_counted_lean4lean_has_the_fuel_leans_kernel_does_not_bound() {
-        const FUEL: &str = "--config:whnf=1000000000";
+        const FUEL: [&str; 2] = [
+            "--config:whnf=1000000000",
+            "--config:lazyDelta=1000000000",
+        ];
         let core: Environment = serde_json::from_str(include_str!(
             "../../../deploy/verify/environments/env-v4.33.1-core.json"
         ))
@@ -683,16 +687,18 @@ mod tests {
             assert_eq!(lean4lean.len(), 1);
             let k = lean4lean[0];
             assert!(k.counts, "{}", k.name);
-            assert_eq!(
-                k.argv.iter().filter(|a| *a == FUEL).count(),
-                1,
-                "{:?}",
-                k.argv
-            );
+            for fuel in FUEL {
+                assert_eq!(
+                    k.argv.iter().filter(|a| *a == fuel).count(),
+                    1,
+                    "{fuel}: {:?}",
+                    k.argv
+                );
+            }
             assert!(
                 !k.argv
                     .iter()
-                    .any(|a| a.starts_with("--config") && a != FUEL),
+                    .any(|a| a.starts_with("--config") && !FUEL.contains(&a.as_str())),
                 "only the fuel a measurement asked for: {:?}",
                 k.argv
             );
