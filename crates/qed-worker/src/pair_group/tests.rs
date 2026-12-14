@@ -41,7 +41,8 @@ fn identity(name: &str) -> String {
 /// With `shared`, its batches share a sandbox, and a batch gives the solution build of
 /// `batch fails` no outcome. With a pool, it notes for each command of a run alone the group its
 /// job names while it runs, which must be none: a run alone counts as the run it is. `finish`
-/// takes `finish_takes`. Each command logs `log_chunks` chunks of 64 KiB. After a batch failed,
+/// takes `finish_takes`. Each command that reads a `loud` solution logs `log_chunks` chunks of
+/// 64 KiB. After a batch failed,
 /// the next batch is refused for room with `refuse_after_failure`; with a job in `watched`, it
 /// first waits up to 10 s for that job to leave its group and notes what the job shows.
 #[derive(Default)]
@@ -148,8 +149,10 @@ impl Executor for Steps {
             };
             std::fs::write(p, identity(name))?;
         }
-        for _ in 0..self.log_chunks {
-            let _ = log.send(vec![b'x'; 64 << 10]).await;
+        if Self::solution(&cmd).contains("loud") {
+            for _ in 0..self.log_chunks {
+                let _ = log.send(vec![b'x'; 64 << 10]).await;
+            }
         }
         Ok(outcome)
     }
@@ -667,11 +670,12 @@ async fn a_room_refusal_keeps_the_mark_of_a_member_sent_alone() {
     }
 }
 
-/// Review of #274, round 2 (correctness L5, security L3(b)): a worker holds at most its share of
-/// members' logs per group run. A log that would pass the share cannot be held, and its member
-/// goes back to run alone; the bytes a batch held are free again once it ends.
+/// Review of #274, round 2 (correctness L5, security L3(b)), and of #278, round 1 (security L1):
+/// a worker holds at most its share of members' logs per group run, an equal slice per member. A
+/// log that would pass its member's slice cannot be held, and that member goes back to run
+/// alone; the quiet member beside it keeps its group run.
 #[tokio::test]
-async fn a_log_over_the_groups_share_sends_its_member_alone() {
+async fn a_loud_member_runs_alone_and_a_quiet_one_keeps_its_group() {
     let Some(mut s) = setup_with(2, true).await else {
         return;
     };
@@ -683,29 +687,25 @@ async fn a_log_over_the_groups_share_sends_its_member_alone() {
         ..Default::default()
     });
     s.app.executor = s.steps.clone();
-    // 4,096 slots leave each group run 256 KiB of the worker's held logs: one member's 192 KiB
-    // log at a time.
+    // 4,096 slots leave each group run 256 KiB of the worker's held logs: 128 KiB per member,
+    // less than the loud member's 192 KiB log.
     s.app.config.classes = [("M".to_string(), 4096)].into();
     let a = account(&s.pool, "a").await;
-    let jobs = [
-        item(&s.pool, a, "proves it").await,
-        item(&s.pool, a, "also proves it").await,
-    ];
+    let quiet = item(&s.pool, a, "proves it").await;
+    let loud = item(&s.pool, a, "loud, proves it").await;
     let lead = claim(&s).await;
     crate::verify::run(&s.app, &lead).await.unwrap();
-    let mut states = Vec::new();
-    for job in jobs {
-        let (state, attempts, result, _) = ended(&s.pool, job).await;
-        let (_, alone_only) = member_state(&s.pool, job).await;
-        states.push((state, attempts, result, alone_only));
-    }
-    states.sort();
+    let (state, attempts, result, _) = ended(&s.pool, quiet).await;
+    let (_, alone_only) = member_state(&s.pool, quiet).await;
     assert_eq!(
-        states,
-        [
-            ("done".to_string(), 1, Some("pass".to_string()), false),
-            ("queued".to_string(), 0, None, true),
-        ]
+        (state.as_str(), attempts, result.as_deref(), alone_only),
+        ("done", 1, Some("pass"), false)
+    );
+    let (state, attempts, result, _) = ended(&s.pool, loud).await;
+    let (_, alone_only) = member_state(&s.pool, loud).await;
+    assert_eq!(
+        (state.as_str(), attempts, result, alone_only),
+        ("queued", 0, None, true)
     );
 }
 

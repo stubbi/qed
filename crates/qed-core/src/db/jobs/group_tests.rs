@@ -477,8 +477,14 @@ async fn a_member_that_leaves_its_group_runs_alone_and_counts_as_its_own_run() {
     )
     .await
     .unwrap();
-    assert!(!requeue_alone(&pool, member, "other").await.unwrap());
-    assert!(requeue_alone(&pool, member, "w").await.unwrap());
+    let group = group_of(&pool, member).await.unwrap();
+    assert!(!requeue_alone(&pool, member, "other", group).await.unwrap());
+    assert!(
+        !requeue_alone(&pool, member, "w", Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+    assert!(requeue_alone(&pool, member, "w", group).await.unwrap());
     let (state, attempts, alone): (String, i32, bool) =
         sqlx::query_as("select state, attempts, alone_only from jobs where id = $1")
             .bind(member)
@@ -533,7 +539,8 @@ async fn a_mark_to_run_alone_survives_every_way_back_to_the_queue() {
     let (_, followers) = lead_and_followers(&pool, lead).await;
     assert_eq!(followers, [member]);
     assert!(complete(&pool, lead, "w").await.unwrap());
-    assert!(requeue_alone(&pool, member, "w").await.unwrap());
+    let group = group_of(&pool, member).await.unwrap();
+    assert!(requeue_alone(&pool, member, "w", group).await.unwrap());
     let claim_member = || async {
         edit(
             &pool,
@@ -576,6 +583,97 @@ async fn a_mark_to_run_alone_survives_every_way_back_to_the_queue() {
     claim_member().await;
     assert!(retry_fault(&pool, member, "w", "a fault").await.unwrap());
     assert!(marked().await, "a retried fault");
+}
+
+/// Review of #278, round 1 (security): the group's end puts back again a member whose early
+/// put-back reported an error. When that write had committed, the same worker may already run the
+/// member alone; the second put-back must not take that run's job away.
+#[tokio::test]
+async fn rv278_a_second_put_back_leaves_the_members_run_alone() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let lead = item(&pool, a, "e1", "statement").await;
+    let member = item(&pool, a, "e1", "statement").await;
+    let (_, followers) = lead_and_followers(&pool, lead).await;
+    assert_eq!(followers, [member]);
+    assert!(complete(&pool, lead, "w").await.unwrap());
+    let group = group_of(&pool, member).await.unwrap();
+    // The early put-back committed; the group saw an error and keeps the member to retry.
+    assert!(requeue_alone(&pool, member, "w", group).await.unwrap());
+    // The same worker's next slot claims the member and runs it alone.
+    edit(
+        &pool,
+        "update jobs set run_after = now() - interval '1 minute' where id = $1",
+        member,
+    )
+    .await;
+    let job = claim_within(&pool, "w", &verify(), &m(), 60, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.id, member);
+    assert!(group_key(&pool, "w", &job).await.unwrap().is_none());
+    // The group run ends and retries the put-back.
+    let retried = requeue_alone(&pool, member, "w", group).await.unwrap();
+    let state: String = sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !retried && state == "running",
+        "the retry put back the job of the run alone (retried {retried}, state {state})"
+    );
+}
+
+/// Review of #278, round 1 (correctness L1): a member sent alone keeps its place in the queue, in
+/// the fixed claim and in the elastic one: it is claimed before items of its account accepted
+/// after it, so that its run alone waits for no backlog.
+#[tokio::test]
+async fn a_member_sent_alone_keeps_its_place_in_the_queue() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let lead = item(&pool, a, "e1", "statement").await;
+    let first = item(&pool, a, "e1", "statement").await;
+    let second = item(&pool, a, "e1", "statement").await;
+    for (job, ago) in [(first, 50), (second, 40)] {
+        sqlx::query("update jobs set run_after = now() - make_interval(secs => $2) where id = $1")
+            .bind(job)
+            .bind(ago as f64)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let (_, followers) = lead_and_followers(&pool, lead).await;
+    assert_eq!(followers, [first, second]);
+    let group = group_of(&pool, first).await.unwrap();
+    let backlog = item(&pool, a, "e1", "statement").await;
+    edit(
+        &pool,
+        "update jobs set run_after = now() - interval '10 seconds' where id = $1",
+        backlog,
+    )
+    .await;
+    for job in [first, second] {
+        assert!(requeue_alone(&pool, job, "w", group).await.unwrap());
+    }
+    let fixed = claim_within(&pool, "w", &verify(), &m(), 60, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixed.id, first, "the fixed claim");
+    let classes =
+        crate::db::jobs::ElasticClasses::new(&[("S".to_string(), 1), ("M".to_string(), 6)].into())
+            .unwrap();
+    let elastic = crate::db::jobs::claim_elastic(&pool, "w", &verify(), &classes, 60, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(elastic.job.id, second, "the elastic claim");
 }
 
 /// The follower claim runs under the claim lock of every worker. With 60,000 ready items of one

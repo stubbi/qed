@@ -33,8 +33,10 @@ mod settings;
 pub use settings::Settings;
 
 /// The bytes of members' logs from shared batches a worker holds at most, in its `/tmp`, until
-/// each outcome is known to be the member's own (ADR 0046, decision 5). Production's `/tmp` is an
-/// emptyDir of 2 GiB, past which the kubelet evicts the pod; this leaves half of it.
+/// each outcome is known to be the member's own (ADR 0046, decision 5). The bound depends on
+/// stubbi/cloud `deploy/apps/qed/worker.yaml`, which gives the worker's `/tmp` an emptyDir with
+/// `sizeLimit: 2Gi`; past it the kubelet evicts the pod and every run on it is lost. This leaves
+/// half of it. Lower this before that emptyDir shrinks.
 pub const HELD_LOGS_PER_WORKER: u64 = 1 << 30;
 const _: () = assert!(
     HELD_LOGS_PER_WORKER < 2 << 30,
@@ -43,7 +45,8 @@ const _: () = assert!(
 
 /// One group run's share of [`HELD_LOGS_PER_WORKER`], for a worker with these slots per cost
 /// class (`QED_CLASSES`). A worker runs at most one group run per slot, so the shares never add up
-/// to more, and one group's logs never make a member of another group run alone.
+/// to more, and one group's logs never make a member of another group run alone. `PairGroup`
+/// splits the share equally among the members.
 pub fn held_log_share(classes: &std::collections::BTreeMap<String, usize>) -> u64 {
     let slots: usize = classes.values().sum();
     HELD_LOGS_PER_WORKER / slots.max(1) as u64
@@ -151,7 +154,7 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
         pair,
     }];
     for job in followers {
-        if let Some(member) = follower(app, job).await {
+        if let Some(member) = follower(app, job, group).await {
             members.push(member);
         }
     }
@@ -168,7 +171,7 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
 /// A claimed follower ready to run in the group. One that cannot run in it goes back to the
 /// queue to run alone; one that ended or waits for its library replay is left as `inspect` left
 /// it.
-async fn follower(app: &App, job: jobs::Job) -> Option<Member<'_>> {
+async fn follower(app: &App, job: jobs::Job, group: Uuid) -> Option<Member<'_>> {
     let inspected = match verify::inspect(app, &job).await {
         Ok(Some(inspected)) => inspected,
         Ok(None) => return None,
@@ -178,7 +181,7 @@ async fn follower(app: &App, job: jobs::Job) -> Option<Member<'_>> {
         }
     };
     let Some(pair) = group_pair(app, &inspected).await else {
-        put_back(app, &job, "it cannot run in a pair group").await;
+        put_back(app, &job, group, "it cannot run in a pair group").await;
         return None;
     };
     match verify::create(app, &job, inspected).await {
@@ -213,10 +216,11 @@ async fn leave_and_run_alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> an
     alone(app, job, p).await
 }
 
-/// Put a member back in the queue to run alone, without using its attempt. Returns whether it
-/// went back (`false`: another worker has it), or `None` when the write failed.
-async fn put_back(app: &App, job: &jobs::Job, why: &str) -> Option<bool> {
-    match jobs::requeue_alone(&app.pool, job.id, &app.config.worker_id).await {
+/// Put a member of `group` back in the queue to run alone, without using its attempt. Returns
+/// whether it went back (`false`: it is no longer held in the group, maybe by another worker or by
+/// a run alone that followed a put-back whose reply was lost), or `None` when the write failed.
+async fn put_back(app: &App, job: &jobs::Job, group: Uuid, why: &str) -> Option<bool> {
+    match jobs::requeue_alone(&app.pool, job.id, &app.config.worker_id, group).await {
         Ok(true) => {
             tracing::info!(job = %job.id, why, "a member of a pair group goes back to the queue to run alone");
             Some(true)
@@ -233,10 +237,17 @@ async fn put_back(app: &App, job: &jobs::Job, why: &str) -> Option<bool> {
 }
 
 /// Put back a member that a shared batch sent to run alone, and stop renewing its lease. Returns
-/// whether this worker is done with the job: it went back, or another worker has it. After a
-/// failed write the job stays noted in [`SentAlone`] and its lease is still renewed.
-async fn send_back(app: &App, k: usize, job: &jobs::Job, why: &str, leases: &Leases) -> bool {
-    let Some(back) = put_back(app, job, why).await else {
+/// whether this worker is done with the job: it went back, or it is no longer held in the group.
+/// After a failed write the job stays noted in [`SentAlone`] and its lease is still renewed.
+async fn send_back(
+    app: &App,
+    group: Uuid,
+    k: usize,
+    job: &jobs::Job,
+    why: &str,
+    leases: &Leases,
+) -> bool {
+    let Some(back) = put_back(app, job, group, why).await else {
         return false;
     };
     if back {
@@ -295,6 +306,7 @@ impl<'a> SendBack<'a> {
     async fn put_back_each(
         &self,
         app: &App,
+        group: Uuid,
         members: &[Member<'_>],
         leases: &Leases,
         ended: &AtomicBool,
@@ -304,7 +316,7 @@ impl<'a> SendBack<'a> {
             let last = ended.load(Ordering::SeqCst);
             let waiting = std::mem::take(&mut self.lock().waiting);
             for (k, why) in waiting {
-                done[k] = send_back(app, k, &members[k].job, &why, leases).await;
+                done[k] = send_back(app, group, k, &members[k].job, &why, leases).await;
             }
             if last {
                 return done;
@@ -462,12 +474,13 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
             sending.end(&ended);
             outs
         },
-        sending.put_back_each(app, members, &leases, &ended),
+        sending.put_back_each(app, group, members, &leases, &ended),
     );
     app.executor.finish(work.path()).await;
     // A member already back in the queue may be running alone by now, even on this worker: nothing
     // here touches its job again. One whose put-back failed goes back now, still marked, whatever
-    // else its run met.
+    // else its run met; the put-back matches only the job's claim in this group, so it never takes
+    // a run alone that followed a first write whose reply was lost.
     let alone = sending.alone();
     if let Some(refusal) = executor.refused() {
         for (k, m) in members.iter().enumerate() {
@@ -475,7 +488,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
                 continue;
             }
             if alone[k] {
-                send_back(app, k, &m.job, SENT_ALONE, &leases).await;
+                send_back(app, group, k, &m.job, SENT_ALONE, &leases).await;
             } else if let Err(error) =
                 verify::wait_for_room(app, &m.job, m.prepared.run_id, &refusal).await
             {
@@ -493,7 +506,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
             continue;
         }
         if alone[k] {
-            send_back(app, k, &m.job, SENT_ALONE, &leases).await;
+            send_back(app, group, k, &m.job, SENT_ALONE, &leases).await;
             leases.done(k);
             continue;
         }
@@ -502,7 +515,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
                 "the job's lease was lost during the run; another worker has it"
             )),
             MemberRun::RunAlone(why) => {
-                send_back(app, k, &m.job, &why, &leases).await;
+                send_back(app, group, k, &m.job, &why, &leases).await;
                 leases.done(k);
                 continue;
             }

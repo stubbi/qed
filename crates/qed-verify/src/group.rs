@@ -15,8 +15,9 @@
 //! the caller at once ([`SentAlone`]), so that the pair need not wait for the other members.
 //!
 //! A shared batch's member logs are held on disk until each outcome is known to be the member's
-//! own, within the group's share of held bytes. A log that would pass the share cannot be held, and
-//! its member runs alone.
+//! own. Each member holds at most an equal slice of the group's share of held bytes, across its
+//! batches in flight. A log that would pass the member's slice cannot be held, and that member
+//! runs alone; no member's logs can send another member alone.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -222,7 +223,7 @@ impl<'a> PairGroup<'a> {
     /// A group of `members` members, at least one. A batch waits at most `window` for more
     /// members, and starts early once every member waits and none has sent a command for
     /// `settle`. The members' logs of shared batches in flight hold at most `held_log_bytes` on
-    /// disk together.
+    /// disk together, each member an equal slice of it.
     pub fn new(
         inner: &'a dyn Executor,
         members: usize,
@@ -241,10 +242,7 @@ impl<'a> PairGroup<'a> {
                 next: 0,
                 last_event: Instant::now(),
             }),
-            held: HeldBytes {
-                limit: held_log_bytes,
-                used: AtomicU64::new(0),
-            },
+            held: HeldBytes::new(held_log_bytes, members),
             sent_alone: None,
         }
     }
@@ -429,13 +427,16 @@ impl<'a> PairGroup<'a> {
                 cmd: e.cmd,
                 log: tx,
             });
-            held.push(hold(rx, &self.held));
+            held.push(hold(rx, &self.held, e.member));
         }
         let (outcomes, logs) = tokio::join!(
             self.inner.run_batch(commands),
             futures::future::join_all(held)
         );
         let mut outcomes = outcomes.into_iter();
+        // Every member this batch sends alone is marked and told before any log is forwarded: a
+        // forward can wait, and a stop during that wait would put an untold member back unmarked.
+        let mut own = Vec::with_capacity(size);
         for (position, ((member, timeout, log, reply), held)) in
             members.into_iter().zip(logs).enumerate()
         {
@@ -445,16 +446,19 @@ impl<'a> PairGroup<'a> {
                     .err()
                     .map(|e| format!("its log from the batch could not be held: {e}"))
             });
-            if let Some(why) = why {
-                let waiting = self.lock().run_alone(member, why.clone());
-                if let Some(to) = self.sent_alone {
-                    to.sent_alone(member, &why, outcome.as_ref().err());
-                }
-                for r in waiting.into_iter().chain([reply]) {
-                    let _ = r.send(Err(runs_alone(&why)));
-                }
+            let Some(why) = why else {
+                own.push((position, member, log, reply, held, outcome));
                 continue;
+            };
+            let waiting = self.lock().run_alone(member, why.clone());
+            if let Some(to) = self.sent_alone {
+                to.sent_alone(member, &why, outcome.as_ref().err());
             }
+            for r in waiting.into_iter().chain([reply]) {
+                let _ = r.send(Err(runs_alone(&why)));
+            }
+        }
+        for (position, member, log, reply, held, outcome) in own {
             // A batch beside this one may have sent the member to run alone meanwhile: its run
             // counts for nothing, so it gets neither this outcome nor this log.
             if let Some(why) = self.runs_alone(member) {
@@ -480,51 +484,72 @@ fn fewer() -> anyhow::Result<Outcome> {
     ))
 }
 
-/// The bytes a group's held logs take on disk, at most `limit` together.
+/// The bytes a group's held logs take on disk. Each member holds at most an equal slice of the
+/// group's share, across its batches in flight, so that only a member's own logs can send it
+/// alone and the members together hold at most the share.
 struct HeldBytes {
-    limit: u64,
-    used: AtomicU64,
+    slice: u64,
+    used: Vec<AtomicU64>,
 }
 
 impl HeldBytes {
-    /// Take `n` bytes, if the limit leaves them.
-    fn take(&self, n: usize) -> bool {
-        self.used
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                used.checked_add(n as u64)
-                    .filter(|&total| total <= self.limit)
-            })
-            .is_ok()
+    fn new(share: u64, members: usize) -> HeldBytes {
+        let members = members.max(1);
+        HeldBytes {
+            slice: share / members as u64,
+            used: (0..members).map(|_| AtomicU64::new(0)).collect(),
+        }
     }
 
-    fn give_back(&self, n: usize) {
-        self.used.fetch_sub(n as u64, Ordering::SeqCst);
+    /// Take `n` bytes for `member`, if its slice leaves them.
+    fn take(&self, member: usize, n: usize) -> bool {
+        self.used.get(member).is_some_and(|used| {
+            used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(n as u64)
+                    .filter(|&total| total <= self.slice)
+            })
+            .is_ok()
+        })
+    }
+
+    fn give_back(&self, member: usize, n: usize) {
+        if let Some(used) = self.used.get(member) {
+            used.fetch_sub(n as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// The bytes all members hold.
+    #[cfg(test)]
+    fn total(&self) -> u64 {
+        self.used.iter().map(|u| u.load(Ordering::SeqCst)).sum()
     }
 }
 
 /// A member's log from a shared batch, held in an unnamed temporary file, so that a batch of many
 /// members with long logs holds no more memory than one log's chunk in flight. Its bytes count
-/// against the group's [`HeldBytes`] until it is dropped.
+/// against the member's slice of the group's [`HeldBytes`] until it is dropped.
 struct Held<'g> {
     file: tokio::fs::File,
     kept: usize,
     dropped: usize,
     bytes: &'g HeldBytes,
+    member: usize,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.bytes.give_back(self.kept);
+        self.bytes.give_back(self.member, self.kept);
     }
 }
 
-/// Hold a member's log from a shared batch, up to [`HELD_LOG_BYTES`], with a marker for the rest.
-/// The log is drained to its end even when the file fails or the group's held bytes would pass
-/// their limit, so that the batch never waits on it; a log that could not be held makes the
+/// Hold `member`'s log from a shared batch, up to [`HELD_LOG_BYTES`], with a marker for the rest.
+/// The log is drained to its end even when the file fails or the member's slice of held bytes
+/// would be passed, so that the batch never waits on it; a log that could not be held makes the
 /// outcome not the member's own.
 async fn hold<'g>(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     bytes: &'g HeldBytes,
+    member: usize,
 ) -> std::io::Result<Held<'g>> {
     use tokio::io::AsyncWriteExt;
     let mut held = tempfile::tempfile().map(|file| Held {
@@ -532,15 +557,17 @@ async fn hold<'g>(
         kept: 0,
         dropped: 0,
         bytes,
+        member,
     });
     while let Some(chunk) = rx.recv().await {
         let Ok(h) = &mut held else { continue };
         if h.kept + chunk.len() > HELD_LOG_BYTES {
             h.dropped += chunk.len();
-        } else if !bytes.take(chunk.len()) {
+        } else if !bytes.take(member, chunk.len()) {
             held = Err(std::io::Error::other(format!(
-                "the group's logs in flight would pass the {} bytes it may hold",
-                bytes.limit
+                "the member's logs in flight would pass the {} bytes each member of its group \
+                 may hold",
+                bytes.slice
             )));
         } else {
             h.kept += chunk.len();
@@ -904,14 +931,11 @@ mod tests {
             }
             drop(tx);
         };
-        let bytes = HeldBytes {
-            limit: UNBOUNDED,
-            used: AtomicU64::new(0),
-        };
-        let (held, ()) = tokio::join!(hold(rx, &bytes), send);
+        let bytes = HeldBytes::new(UNBOUNDED, 1);
+        let (held, ()) = tokio::join!(hold(rx, &bytes, 0), send);
         let held = held.unwrap();
         assert_eq!(held.on_disk(), count * chunk.len());
-        assert_eq!(bytes.used.load(Ordering::SeqCst), held.on_disk() as u64);
+        assert_eq!(bytes.total(), held.on_disk() as u64);
         let (out, mut back) = tokio::sync::mpsc::channel(4);
         let read = async {
             let mut all = Vec::new();
@@ -929,7 +953,7 @@ mod tests {
             read
         );
         forwarded.unwrap();
-        assert_eq!(bytes.used.load(Ordering::SeqCst), 0, "the bytes came back");
+        assert_eq!(bytes.total(), 0, "the bytes came back");
         let (logged, note) = all.split_at(count * chunk.len());
         assert!(logged.chunks(chunk.len()).all(|c| c == chunk.as_slice()));
         assert_eq!(
@@ -944,36 +968,94 @@ mod tests {
     /// The length of the line `Faulty` logs for each command.
     const LINE: u64 = b"in the batch\n".len() as u64;
 
-    /// Review of #274, round 2 (correctness L5, security L3(b)): a group holds its members' logs
-    /// within its bytes. A log that would pass them cannot be held, so its member runs alone, and
-    /// every byte comes back once its batch has ended, so a later batch holds logs again.
+    /// Logs as many bytes as each command's name ends with (`name:bytes`), waits a moment so that
+    /// the group holds them, then waits until `batches` batches have logged, so that their logs
+    /// are all held at once.
+    struct Together {
+        batches: tokio::sync::Barrier,
+    }
+
+    #[async_trait]
+    impl Executor for Together {
+        async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            anyhow::bail!("{} ran alone", cmd.argv[0])
+        }
+        fn batches_share_a_sandbox(&self) -> bool {
+            true
+        }
+        fn batch_sandbox(&self) -> String {
+            "test-batch".into()
+        }
+        async fn run_batch(&self, batch: Vec<BatchCommand>) -> Vec<anyhow::Result<Outcome>> {
+            for c in &batch {
+                let bytes = c.cmd.argv[0].rsplit(':').next().unwrap_or_default();
+                let bytes: usize = bytes.parse().unwrap_or(0);
+                if bytes > 0 {
+                    let _ = c.log.send(vec![b'x'; bytes]).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.batches.wait().await;
+            batch
+                .iter()
+                .map(|_| {
+                    Ok(Outcome {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    })
+                })
+                .collect()
+        }
+        fn sandbox(&self) -> String {
+            "test".into()
+        }
+        fn image(&self) -> String {
+            "test".into()
+        }
+        fn host(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// Review of #274, round 2 (correctness L5, security L3(b)), and of #278, round 1 (security
+    /// L1): each member holds at most its slice of the group's held bytes, across its batches in
+    /// flight. Logs that would pass it send that member alone and no other; every byte comes back
+    /// once its batch has ended, so a later batch holds logs again.
     #[tokio::test]
-    async fn a_log_that_would_pass_the_groups_held_bytes_sends_its_member_alone() {
-        let inner = Faulty::default();
-        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, LINE + LINE / 2);
+    async fn a_members_logs_in_flight_count_against_its_own_slice() {
+        let inner = Together {
+            batches: tokio::sync::Barrier::new(2),
+        };
+        // Two members: a slice of 100 bytes each.
+        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, 200);
         let (a, b) = (group.member(0), group.member(1));
-        let (x, y) = tokio::join!(
-            try_send(&a, "a", Stage::Build),
-            try_send(&b, "b", Stage::Build)
+        let (a1, a2, b1, b2) = tokio::join!(
+            try_send(&a, "a:60", Stage::Build),
+            try_send(&a, "a:60", Stage::Replay),
+            try_send(&b, "b:90", Stage::Build),
+            try_send(&b, "b:0", Stage::Replay),
         );
-        let (held, alone) = match (x, y) {
-            (Ok(o), Err(e)) => (o, e),
-            (Err(e), Ok(o)) => (o, e),
-            other => panic!("one log fits, the other does not: {other:?}"),
+        assert!(b1.is_ok() && b2.is_ok(), "{b1:?} {b2:?}");
+        // The batch that did not fail member 0 may answer it before the other marks it.
+        let alone: Vec<String> = [a1, a2]
+            .into_iter()
+            .filter_map(|r| r.err().map(|e| e.to_string()))
+            .collect();
+        assert!(
+            alone.iter().any(|e| e.contains("could not be held")),
+            "{alone:?}"
+        );
+        assert!(group.runs_alone(0).is_some() && group.runs_alone(1).is_none());
+        assert_eq!(group.held.total(), 0);
+        let inner = Together {
+            batches: tokio::sync::Barrier::new(1),
         };
-        assert_eq!(held.exit_code, Some(0));
-        let alone = alone.to_string();
-        assert!(alone.contains("could not be held"), "{alone}");
-        assert!(alone.ends_with("the pair runs again alone"), "{alone}");
-        assert_eq!(group.held.used.load(Ordering::SeqCst), 0);
-        let stays = if group.runs_alone(0).is_some() {
-            &b
-        } else {
-            &a
-        };
-        let later = try_send(stays, "later", Stage::Build).await.unwrap();
-        assert_eq!(later.batch.unwrap().members, 1);
-        assert_eq!(group.held.used.load(Ordering::SeqCst), 0);
+        let group = PairGroup::new(&inner, 1, Duration::from_secs(600), SETTLE, 100);
+        let a = group.member(0);
+        for _ in 0..3 {
+            try_send(&a, "a:100", Stage::Build).await.unwrap();
+        }
+        assert_eq!(group.held.total(), 0);
     }
 
     /// A member sent to run alone after its log was held gives its held bytes back.
@@ -987,7 +1069,7 @@ mod tests {
             try_send(&b, "b", Stage::Build)
         );
         assert!(x.is_err() && y.is_ok());
-        assert_eq!(group.held.used.load(Ordering::SeqCst), 0);
+        assert_eq!(group.held.total(), 0);
         try_send(&b, "b", Stage::Build).await.unwrap();
     }
 
@@ -1046,6 +1128,109 @@ mod tests {
             told.iter().any(|(_, why, _)| why.contains("no time left")),
             "{told:?}"
         );
+    }
+
+    /// Review of #278, round 1 (security): the group tells which member a shared batch sent alone,
+    /// never the member's place in that batch. Here member 1 is first in the batch.
+    #[tokio::test]
+    async fn rv278_the_group_tells_the_member_not_its_place_in_the_batch() {
+        let inner = Faulty::default();
+        let told = Told::default();
+        let group =
+            PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, UNBOUNDED).telling(&told);
+        let (a, b) = (group.member(0), group.member(1));
+        let (failed, kept) = tokio::join!(
+            try_send(&b, "no-outcome", Stage::Build),
+            try_send(&a, "a", Stage::Build)
+        );
+        assert!(failed.is_err() && kept.is_ok());
+        let told: Vec<usize> = told.0.lock().unwrap().iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(told, [1]);
+    }
+
+    /// Review of #278, round 1 (security): one member's long log does not send a quiet member of
+    /// its batch alone. The member whose own log takes the group's held bytes is the one that runs
+    /// alone, so that it carries the mark and shares no later batch.
+    #[tokio::test]
+    async fn rv278_a_loud_member_does_not_send_a_quiet_member_alone() {
+        struct Loud;
+        #[async_trait]
+        impl Executor for Loud {
+            async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+                anyhow::bail!("{} ran alone", cmd.argv[0])
+            }
+            fn batches_share_a_sandbox(&self) -> bool {
+                true
+            }
+            fn batch_sandbox(&self) -> String {
+                "test-batch".into()
+            }
+            async fn run_batch(&self, batch: Vec<BatchCommand>) -> Vec<anyhow::Result<Outcome>> {
+                let mut out = Vec::new();
+                for c in batch {
+                    let n = if c.cmd.argv[0] == "loud" { 1_995 } else { 13 };
+                    let _ = c.log.send(vec![b'x'; n]).await;
+                    out.push(Ok(Outcome {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }));
+                }
+                out
+            }
+            fn sandbox(&self) -> String {
+                "test".into()
+            }
+            fn image(&self) -> String {
+                "test".into()
+            }
+            fn host(&self) -> String {
+                "test".into()
+            }
+        }
+        let inner = Loud;
+        let group = PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, 2_000);
+        let (loud, quiet) = (group.member(0), group.member(1));
+        let (l, q) = tokio::join!(
+            try_send(&loud, "loud", Stage::Build),
+            try_send(&quiet, "quiet", Stage::Build)
+        );
+        assert!(
+            q.is_ok(),
+            "the quiet member was sent alone: {:?}",
+            q.err().map(|e| e.to_string())
+        );
+        assert!(
+            l.is_err() && group.runs_alone(0).is_some(),
+            "the loud member keeps sharing batches"
+        );
+    }
+
+    /// Review of #278, round 1 (security L4): a shared batch tells every member it sends alone
+    /// before it forwards any member's held log, so that no wait on a forward delays a mark.
+    #[tokio::test]
+    async fn a_batch_tells_who_runs_alone_before_it_forwards_any_log() {
+        let inner = Faulty::default();
+        let told = Told::default();
+        let group =
+            PairGroup::new(&inner, 2, Duration::from_secs(600), SETTLE, UNBOUNDED).telling(&told);
+        let (a, b) = (group.member(0), group.member(1));
+        // Member 0 is first in the batch, and nothing reads its log: its forward waits for ever.
+        let (stuck, _never_read) = tokio::sync::mpsc::channel(1);
+        stuck.send(vec![]).await.unwrap();
+        let run = async {
+            tokio::join!(
+                a.run(cmd("a", Stage::Build), stuck),
+                try_send(&b, "no-outcome", Stage::Build)
+            )
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), run)
+                .await
+                .is_err(),
+            "member 0's forward did not wait"
+        );
+        let told: Vec<usize> = told.0.lock().unwrap().iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(told, [1]);
     }
 
     async fn try_send(
