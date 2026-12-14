@@ -39,6 +39,7 @@
    "shared_module_imports": true,
    "argv": [
     "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+    "--config:whnf=1000000000",
     "--fresh",
     "{root}"
    ],

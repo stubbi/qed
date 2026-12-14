@@ -626,7 +626,13 @@ mod tests {
             );
             if c.input == KernelInput::Fresh {
                 assert_eq!(k.input, KernelInput::Module);
-                assert_eq!(k.argv, [c.argv[0].clone(), "{modules}".to_string()]);
+                let replay: Vec<&str> = c
+                    .argv
+                    .iter()
+                    .filter(|a| *a != "--fresh")
+                    .map(|a| if a == "{root}" { MODULES } else { a })
+                    .collect();
+                assert_eq!(k.argv, replay);
                 assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             } else {
                 assert_eq!(k, c);
@@ -656,6 +662,42 @@ mod tests {
         let mut odd = core.clone();
         odd.kernel_profile = "v4.33-closure".into();
         assert!(odd.library_profile().is_err());
+    }
+
+    /// lean4lean bounds the head unfoldings of one `whnf` call, at 100,000 by default; Lean's kernel
+    /// does not bound them in a replay. The counted lean4lean runs with more fuel, in the core
+    /// profile and in the library profile derived from it (ADR 0050).
+    #[test]
+    fn the_counted_lean4lean_has_the_fuel_leans_kernel_does_not_bound() {
+        const FUEL: &str = "--config:whnf=1000000000";
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, library) = core.library_profile().unwrap();
+        for kernels in [&core.kernels, &library] {
+            let lean4lean: Vec<&KernelSpec> = kernels
+                .iter()
+                .filter(|k| k.argv[0].ends_with("/qed-lean4lean"))
+                .collect();
+            assert_eq!(lean4lean.len(), 1);
+            let k = lean4lean[0];
+            assert!(k.counts, "{}", k.name);
+            assert_eq!(
+                k.argv.iter().filter(|a| *a == FUEL).count(),
+                1,
+                "{:?}",
+                k.argv
+            );
+            assert!(
+                !k.argv
+                    .iter()
+                    .any(|a| a.starts_with("--config") && a != FUEL),
+                "only the fuel a measurement asked for: {:?}",
+                k.argv
+            );
+            k.check_placeholders().unwrap();
+        }
     }
 
     /// A capable library profile supports replaying all modules in one process when opted in;
@@ -711,7 +753,14 @@ mod tests {
         assert_eq!(module_kernels.len(), 2);
         for k in module_kernels {
             assert!(!k.shared_module_imports);
-            assert_eq!(k.argv, [k.argv[0].clone(), "{module}".into()]);
+            let fresh = core.kernels.iter().find(|c| c.name == k.name).unwrap();
+            let replay: Vec<&str> = fresh
+                .argv
+                .iter()
+                .filter(|a| *a != "--fresh")
+                .map(|a| if a == "{root}" { MODULE } else { a })
+                .collect();
+            assert_eq!(k.argv, replay);
             assert!(k.note.ends_with("this run takes as given"));
             k.check_placeholders().unwrap();
         }

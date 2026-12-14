@@ -174,10 +174,7 @@ fn completed(
         );
         match k.input {
             KernelInput::Fresh => ensure!(
-                k.counts
-                    && k.argv == [binary.clone(), "--fresh".into(), "{root}".into()]
-                    && s.command == [binary.clone(), "--fresh".into(), ROOT_MODULE.into()]
-                    && s.outputs.get("input").and_then(serde_json::Value::as_str) == Some("fresh"),
+                super::replayed_fresh_root(k, s)?,
                 "fresh counted kernel did not replay the complete root"
             ),
             KernelInput::Export => {

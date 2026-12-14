@@ -24,7 +24,7 @@ use crate::{
     dependency_coverage::{
         BaseAxiomEvidence, ObservedModuleDeclarations, checked_base_declarations,
     },
-    env::{KernelInput, ROOT_MODULE},
+    env::KernelInput,
     export::Limits,
     import_coverage::check_covered_imports,
     import_observation::{Mode, Observer, Root, RootRole},
@@ -428,8 +428,7 @@ fn check_kernels(
         if k.counts {
             match trial.mode {
                 DependencyTrialMode::Full => ensure!(
-                    s.command == [binary.clone(), "--fresh".into(), ROOT_MODULE.into()]
-                        && s.outputs.get("input").and_then(Value::as_str) == Some("fresh"),
+                    super::replayed_fresh_root(k, s)?,
                     "full comparison did not replay the fresh root"
                 ),
                 DependencyTrialMode::Incremental => {
