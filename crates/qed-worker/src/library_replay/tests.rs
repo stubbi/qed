@@ -455,7 +455,13 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
     // A worker that stops while a root runs puts it back without using the attempt.
     let (stop, cancel) = tokio::sync::watch::channel(false);
     stop.send(true).unwrap();
-    run_root(&app, &rt, root, run_id, cancel).await.unwrap();
+    let claim = db::Claim {
+        attempt: 1,
+        interruptions: 0,
+    };
+    run_root(&app, &rt, root, run_id, claim, cancel)
+        .await
+        .unwrap();
     let rows = db::roots(
         &pool,
         &rt.identity.image_sha256,
@@ -632,6 +638,102 @@ async fn worker_restarts_during_a_root_do_not_end_the_replay() {
     assert!(s.values().all(|v| v == "pass"), "{s:?}");
     let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
     assert!(named_set(&app, &env).await.is_some(), "the set is sealed");
+    // The passing record says on which attempt it ran, and after how many cut-off runs.
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where root = $1")
+            .bind(&root.root)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["schema"], "qed.library-replay/v2");
+    assert_eq!(record["attempt"], 1);
+    assert_eq!(record["interruptions"], db::MAX_ATTEMPTS);
+}
+
+/// Runs each step locally, except `kernel-a`, whose retry with more memory than a step asks for
+/// finds no room in the cluster.
+struct NoRoomForRetry {
+    local: LocalExecutor,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for NoRoomForRetry {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        if cmd.argv.iter().any(|a| a.ends_with("kernel-a")) {
+            return Err(crate::room::NoRoom {
+                retry_memory: cmd.retry_memory,
+                ..crate::room::NoRoom::new(
+                    "no node took the step's pod in time",
+                    std::time::Duration::ZERO,
+                )
+            }
+            .into());
+        }
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A root whose step ran out of the step memory and found no room for its retry with 16 GiB would
+/// repeat that without end. It goes back without using an attempt while it has interruptions
+/// left; then the run ends with its record, a fault.
+#[tokio::test]
+async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_used() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(NoRoomForRetry {
+        local: LocalExecutor::new(Sandbox::None),
+    });
+    let (app, rt) = app_with(&pool, t.path(), 3, executor).await;
+    let root = &rt.plan[0];
+    assert!(!root.targets.is_empty(), "its kernels run");
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let row = || {
+        let pool = pool.clone();
+        let name = root.root.clone();
+        async move {
+            sqlx::query_as::<_, (String, i32, i32)>(
+                "select state, attempts, interruptions from library_replays where root = $1",
+            )
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(row().await, ("waiting".to_string(), 0, 1));
+    sqlx::query("update library_replays set interruptions = $1, run_after = now()")
+        .bind(db::MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(row().await, ("fault".to_string(), 1, db::MAX_INTERRUPTIONS));
+    let reason: String = sqlx::query_scalar("select reason from library_replays where root = $1")
+        .bind(&root.root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(reason.contains("no node took the step's pod"), "{reason}");
 }
 
 /// Runs each step locally and keeps the memory it may run with once more.

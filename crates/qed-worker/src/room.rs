@@ -26,6 +26,10 @@ pub struct NoRoom {
     pub why: String,
     /// Time spent waiting for the refused operation, excluding successful work and cleanup.
     pub waited: Duration,
+    /// The memory of a refused step that ran out of the step memory and asked for more to run
+    /// again (`Command::retry_memory`), in bytes. A library replay root counts such a refusal as
+    /// an interruption (ADR 0048).
+    pub retry_memory: Option<u64>,
 }
 
 impl NoRoom {
@@ -33,6 +37,7 @@ impl NoRoom {
         Self {
             why: why.into(),
             waited,
+            retry_memory: None,
         }
     }
 }

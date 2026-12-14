@@ -4,8 +4,9 @@
 //! The worker claims a root with a lease, renews it while the root's steps run, and ends the row
 //! in `pass`, `fail` or `fault` with the root's record. A claim is fenced by the row's `run_id`:
 //! a worker whose lease ran out writes nothing. A wait for room puts the row back without using an
-//! attempt, and so do the first [`MAX_TAKEOVERS`] takeovers of a root whose worker stopped. A pass
-//! or a fail is final; a fault is tried again after a backoff until [`MAX_ATTEMPTS`] attempts ran.
+//! attempt, and so do the first [`MAX_INTERRUPTIONS`] runs of a root cut off for a reason outside
+//! it. A pass or a fail is final; a fault is tried again after a backoff until [`MAX_ATTEMPTS`]
+//! attempts ran.
 
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -16,18 +17,28 @@ use crate::library_replay::{LibraryReplayRef, LibraryReplaySet, RootOutcome, SET
 /// Attempts that reach a verdict or a fault before a root's fault stays.
 pub const MAX_ATTEMPTS: i32 = 3;
 
-/// Takeovers of a root that use no attempt. A worker that stops while a root runs leaves no
-/// record, so its run says nothing about the root; the next worker runs the root again on the
-/// same attempt. Each later takeover uses an attempt, so a root that itself stops the worker ends
-/// as a recorded fault after `MAX_TAKEOVERS + MAX_ATTEMPTS` runs (ADR 0048, decision 4).
+/// Runs of a root that use no attempt though they ended without a record: its worker stopped
+/// renewing the lease and the next took the root over, or the cluster had no room for a step's
+/// retry with more memory than a step asks for. Neither says anything about the root, so the root
+/// runs again on the same attempt. Each later interruption uses an attempt, so a root that itself
+/// stops the worker ends as a recorded fault after `MAX_INTERRUPTIONS + MAX_ATTEMPTS` runs (ADR
+/// 0048, decision 4).
 ///
-/// Ten, from production: 20 worker processes started from 22:18 on 13 Dec 2026 to 10:14 the next
-/// day, one every 36 minutes on average, for a reason not yet known. A restart then cuts off about
-/// half of the runs of a 26-minute root, and 13 cut-off runs in a row happen to such a root about
-/// once in 5,700 (0.51^13): for the 48 Formal Conjectures roots of the pinned image, below 1%.
-pub const MAX_TAKEOVERS: i32 = 10;
+/// Forty is a backstop, sized for the worst hours measured. The model: restarts come at random, at
+/// a mean interval `m`, so a run of `d` minutes is cut off with probability `1 - exp(-d / m)`, and
+/// a root ends as a fault after 43 cut-off runs in a row. From 07:43 to 10:14 on 14 Dec 2026 seven
+/// worker processes started, one every 21.5 minutes (gaps of 12 to 20 minutes), for a reason not
+/// yet known. At that rate a 26-minute Formal Conjectures root reaches the cap about once in 4
+/// million runs of it, and root 18, about 50 minutes with its 16 GiB retry, 1 time in 83. At one
+/// restart every 16 minutes root 18 would reach it 1 time in 7. So the replay rests on fixing the
+/// restarts and on short roots (`shared` mode), not on this cap. Each extra interruption a root
+/// itself causes costs a worker restart, and each restart abandons the worker's other runs, at
+/// most two while the replay holds a run's room; each abandoned verify job uses one of its five
+/// attempts.
+pub const MAX_INTERRUPTIONS: i32 = 40;
 
-/// The record of a root no worker finished: its last attempt's worker stopped renewing the lease.
+/// The record of a root no worker finished: its last attempt's worker stopped renewing the lease,
+/// or the worker now replays the image under other kernels.
 pub const ABANDONED_SCHEMA: &str = "qed.library-replay-abandoned/v1";
 
 /// One root of a replay, as the worker plans it.
@@ -52,8 +63,8 @@ const CLAIM: &str = "insert into library_replays as r
      on conflict (image_sha256, kernels_sha256, root, modules_sha256) do update set
         state = 'running',
         attempts = r.attempts
-            + case when r.state = 'running' and r.takeovers < $13 then 0 else 1 end,
-        takeovers = r.takeovers + case when r.state = 'running' then 1 else 0 end,
+            + case when r.state = 'running' and r.interruptions < $13 then 0 else 1 end,
+        interruptions = r.interruptions + case when r.state = 'running' then 1 else 0 end,
         run_id = excluded.run_id,
         worker = excluded.worker, lease_expires_at = excluded.lease_expires_at,
         mode = excluded.mode, reason = null,
@@ -63,21 +74,28 @@ const CLAIM: &str = "insert into library_replays as r
      where r.run_after <= now()
        and ((r.state in ('waiting', 'fault') and r.attempts < $12)
             or (r.state = 'running' and r.lease_expires_at < now()
-                and (r.takeovers < $13 or r.attempts < $12)))
-     returning r.attempts";
+                and (r.interruptions < $13 or r.attempts < $12)))
+     returning r.attempts, r.interruptions";
+
+/// A claimed root: the attempt it runs, and how many of its runs were cut off before this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub attempt: i32,
+    pub interruptions: i32,
+}
 
 /// Claim `root` for `worker` under `run_id`: a new row, or one that waits, faulted with attempts
 /// left, or whose worker stopped renewing its lease. A takeover keeps the stopped run's attempt
-/// while the root has takeovers left ([`MAX_TAKEOVERS`]), and uses one after that. Returns the
-/// attempt, or `None` when the root is not this worker's to run now.
+/// while the root has interruptions left ([`MAX_INTERRUPTIONS`]), and uses one after that.
+/// Returns `None` when the root is not this worker's to run now.
 pub async fn claim(
     pool: &PgPool,
     root: &Root<'_>,
     run_id: Uuid,
     worker: &str,
     lease_secs: i64,
-) -> anyhow::Result<Option<i32>> {
-    Ok(sqlx::query_scalar(CLAIM)
+) -> anyhow::Result<Option<Claim>> {
+    let claimed: Option<(i32, i32)> = sqlx::query_as(CLAIM)
         .bind(root.image_sha256)
         .bind(root.kernels_sha256)
         .bind(root.root)
@@ -90,9 +108,13 @@ pub async fn claim(
         .bind(worker)
         .bind(lease_secs as f64)
         .bind(MAX_ATTEMPTS)
-        .bind(MAX_TAKEOVERS)
+        .bind(MAX_INTERRUPTIONS)
         .fetch_optional(pool)
-        .await?)
+        .await?;
+    Ok(claimed.map(|(attempt, interruptions)| Claim {
+        attempt,
+        interruptions,
+    }))
 }
 
 /// Renew the lease of a running root. False when it is no longer this worker's.
@@ -177,32 +199,70 @@ pub async fn put_back(
     Ok(r.rows_affected() == 1)
 }
 
-/// End as a fault every root of the replay whose worker stopped renewing its lease and that has
-/// neither a takeover nor an attempt left: nothing else would ever end it. Its record is the
-/// reason. Returns how many.
+/// Put a running root back after the cluster had no room for a step's retry with more memory than
+/// a step asks for. That says nothing about the root, so it uses no attempt while the root has
+/// interruptions left ([`MAX_INTERRUPTIONS`]), and counts as one. False when the root has none
+/// left, or is no longer this worker's: the run then ends with its record.
+pub async fn put_back_interrupted(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker: &str,
+    why: &str,
+    after_secs: i64,
+) -> anyhow::Result<bool> {
+    let why: String = why.chars().take(4000).collect();
+    let r = sqlx::query(
+        "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
+                interruptions = interruptions + 1,
+                reason = $3, worker = null, lease_expires_at = null,
+                run_after = now() + make_interval(secs => $4), updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running' and interruptions < $5",
+    )
+    .bind(run_id)
+    .bind(worker)
+    .bind(&why)
+    .bind(after_secs.max(0) as f64)
+    .bind(MAX_INTERRUPTIONS)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// End as a fault every root of the image whose worker stopped renewing its lease, where nothing
+/// else would ever end it: under `kernels_sha256`, a root with neither an interruption nor an
+/// attempt left; under any other kernels, every one, since this worker replays the image under
+/// `kernels_sha256` only. A row left running keeps its run's Jobs and volume from the reaper. Its
+/// record is the reason. Returns how many.
 pub async fn end_abandoned(
     pool: &PgPool,
     image_sha256: &str,
     kernels_sha256: &str,
 ) -> anyhow::Result<u64> {
-    let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
-        "select run_id, root, modules_sha256, takeovers from library_replays
-         where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
-           and lease_expires_at < now() and attempts >= $3 and takeovers >= $4",
+    let rows: Vec<(Uuid, String, String, i32, bool)> = sqlx::query_as(
+        "select run_id, root, modules_sha256, interruptions, kernels_sha256 = $2
+         from library_replays
+         where image_sha256 = $1 and state = 'running' and lease_expires_at < now()
+           and (kernels_sha256 <> $2 or (attempts >= $3 and interruptions >= $4))",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
     .bind(MAX_ATTEMPTS)
-    .bind(MAX_TAKEOVERS)
+    .bind(MAX_INTERRUPTIONS)
     .fetch_all(pool)
     .await?;
     let mut ended = 0;
-    for (run_id, root, modules_sha256, takeovers) in rows {
-        let reason = format!(
-            "the worker stopped renewing its lease {} times while the root ran, the last time on \
-             the last of {MAX_ATTEMPTS} attempts",
-            takeovers + 1
-        );
+    for (run_id, root, modules_sha256, interruptions, current) in rows {
+        let reason = if current {
+            format!(
+                "the root's run was cut off without a record {} times, the last time when its \
+                 worker stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts",
+                interruptions + 1
+            )
+        } else {
+            "the worker stopped renewing its lease, and the image is now replayed under other \
+             kernels"
+                .to_string()
+        };
         let record = serde_json::json!({
             "schema": ABANDONED_SCHEMA, "root": root,
             "modules_sha256": modules_sha256, "result": "fault", "reason": reason,
@@ -230,8 +290,8 @@ pub async fn end_abandoned(
 pub struct RootRow {
     pub outcome: RootOutcome,
     pub attempts: i32,
-    /// Times a worker took the root over from one that stopped.
-    pub takeovers: i32,
+    /// Runs of the root cut off without a record for a reason outside it ([`MAX_INTERRUPTIONS`]).
+    pub interruptions: i32,
     pub claimable: bool,
 }
 
@@ -241,18 +301,18 @@ pub async fn roots(
     kernels_sha256: &str,
 ) -> anyhow::Result<Vec<RootRow>> {
     let rows = sqlx::query(
-        "select root, modules_sha256, modules, state, record_sha256, attempts, takeovers,
+        "select root, modules_sha256, modules, state, record_sha256, attempts, interruptions,
                 run_after <= now()
                   and ((state in ('waiting', 'fault') and attempts < $3)
                        or (state = 'running' and lease_expires_at < now()
-                           and (takeovers < $4 or attempts < $3))) as claimable
+                           and (interruptions < $4 or attempts < $3))) as claimable
          from library_replays where image_sha256 = $1 and kernels_sha256 = $2
          order by root, modules_sha256",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
     .bind(MAX_ATTEMPTS)
-    .bind(MAX_TAKEOVERS)
+    .bind(MAX_INTERRUPTIONS)
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -266,7 +326,7 @@ pub async fn roots(
                     record_sha256: r.try_get("record_sha256")?,
                 },
                 attempts: r.try_get("attempts")?,
-                takeovers: r.try_get("takeovers")?,
+                interruptions: r.try_get("interruptions")?,
                 claimable: r.try_get("claimable")?,
             })
         })

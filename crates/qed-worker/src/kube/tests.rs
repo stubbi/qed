@@ -3013,6 +3013,19 @@ fn room_executor(
     KubeExecutor,
     PathBuf,
 ) {
+    room_executor_with(cluster, |_| {})
+}
+
+fn room_executor_with(
+    cluster: RoomCluster,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> (
+    tempfile::TempDir,
+    Arc<RoomCluster>,
+    Arc<MemoryStaging>,
+    KubeExecutor,
+    PathBuf,
+) {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -3024,8 +3037,9 @@ fn room_executor(
     std::fs::write(dir.join("in/a.txt"), b"x").unwrap();
     let cluster = Arc::new(cluster);
     let staging = Arc::new(MemoryStaging::default());
-    let exec =
-        KubeExecutor::with(cluster.clone(), staging.clone(), spec::test_settings(&work)).unwrap();
+    let mut settings = spec::test_settings(&work);
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     (root, cluster, staging, exec, dir)
 }
 
@@ -3175,6 +3189,41 @@ async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_e
     assert_eq!(timings.attempts[1].memory_limit_bytes, 14 << 30);
     assert_eq!(timings.attempts[1].job_out_of_memory, None);
     assert!(timings.attempts[1].job_elapsed_ms.is_some());
+}
+
+/// A retry with more than the step memory needs a node with that much free. Its refusal says how
+/// much, so that a library replay root counts it (ADR 0048); a retry within the step memory is
+/// refused as before.
+#[tokio::test]
+async fn a_refused_retry_above_the_step_memory_says_how_much() {
+    for (retry_memory, memory, marked) in [
+        (Some(16 << 30), None, Some(16 << 30)),
+        (None, Some(2 << 30), None),
+    ] {
+        let (_root, _, _, exec, dir) = room_executor_with(
+            RoomCluster {
+                refuse_jobs: Some("-0002-step"),
+                oom_first_step: true,
+                ..Default::default()
+            },
+            |s| {
+                s.step_memory = "10Gi".into();
+                s.run_memory = "20Gi".into();
+            },
+        );
+        let watched = crate::room::Watched::new(&exec);
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let cmd = Command {
+            retry_memory,
+            ..step_in(&dir, &["in"], &[], memory)
+        };
+        let error = watched.run(cmd, log).await.unwrap_err();
+        let refusal = watched.refused().unwrap();
+        assert_eq!(refusal.retry_memory, marked);
+        assert!(refusal.why.ends_with("-0002-step"), "{}", refusal.why);
+        let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
+        assert_eq!(timings.attempts.len(), 2);
+    }
 }
 
 /// Successful work does not count toward the limit on time refused for room.

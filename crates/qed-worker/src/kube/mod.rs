@@ -1390,7 +1390,8 @@ impl KubeExecutor {
         // its command names more, and ran out of it runs once more with the most: what it asked
         // for was too little, which says nothing about the step's inputs.
         let _ = log.send(local::memory_retry_notice(asked, most)).await;
-        let again = self
+        let above_step_memory = most > spec::memory_bytes(&self.settings.step_memory)?;
+        let again = match self
             .run_once(
                 &Command {
                     memory: Some(most),
@@ -1401,7 +1402,23 @@ impl KubeExecutor {
                 timings,
                 policy,
             )
-            .await?;
+            .await
+        {
+            Ok(again) => again,
+            // More than a step asks for needs a node with that much free. A refusal says how much,
+            // so that a library replay root counts it (ADR 0048).
+            Err(e) if above_step_memory => {
+                return Err(match crate::room::no_room(&e) {
+                    Some(refusal) => crate::room::NoRoom {
+                        retry_memory: Some(most),
+                        ..refusal.clone()
+                    }
+                    .into(),
+                    None => e,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Outcome {
             out_of_memory: again.out_of_memory.map(|_| most),
             ran_out_of_memory_at: Some(asked),

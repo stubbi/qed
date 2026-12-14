@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::library_replay::{Mode, Root};
 
-/// The record of one root, `qed.library-replay/v1`. Its SHA-256 is that of its canonical JSON.
+/// The record of one root, `qed.library-replay/v2`. Its SHA-256 is that of its canonical JSON.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryReplayRecord {
@@ -33,6 +33,13 @@ pub struct LibraryReplayRecord {
     pub reason: String,
     pub run: RunInfo,
     pub steps: Vec<StepRecord>,
+    /// The attempt this record ends (ADR 0048, decision 4). The worker's replay loop sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Runs of the root cut off without a record before this one: its worker stopped, or the
+    /// cluster had no room for a step's retry with more memory. The worker's replay loop sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruptions: Option<u32>,
 }
 
 /// One line of `qed-modcheck --report`: what Lean's reader found in a module's `.olean` parts.
@@ -166,6 +173,8 @@ pub async fn run_library_root(
         reason: reason_of(&steps),
         run: ctx.run_info(&started),
         steps,
+        attempt: None,
+        interruptions: None,
     })
 }
 

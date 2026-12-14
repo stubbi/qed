@@ -73,6 +73,19 @@ impl Planned {
     }
 }
 
+/// The attempt a claim runs, which is what most tests read of it.
+async fn claim(
+    pool: &PgPool,
+    root: &Root<'_>,
+    run: Uuid,
+    worker: &str,
+    lease_secs: i64,
+) -> anyhow::Result<Option<i32>> {
+    Ok(super::claim(pool, root, run, worker, lease_secs)
+        .await?
+        .map(|c| c.attempt))
+}
+
 fn record(root: &str, result: &str) -> (String, Value) {
     let v = serde_json::json!({"schema": crate::library_replay::RECORD_SCHEMA, "root": root,
         "result": result});
@@ -316,14 +329,13 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
             .await
             .unwrap()
     );
-    // Every worker stops. Once the root has no takeover left that keeps its attempt, each
-    // takeover uses one, and a stop on the last attempt ends the root as a fault instead of
-    // running it forever.
-    for takeover in 2..MAX_TAKEOVERS + MAX_ATTEMPTS {
+    // Every worker stops. Once the root's interruptions are used, each takeover uses an attempt,
+    // and a stop on the last attempt ends the root as a fault instead of running it forever.
+    for takeover in 2..MAX_INTERRUPTIONS + MAX_ATTEMPTS {
         sqlx::query(expire).execute(&pool).await.unwrap();
         let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
         assert!(rows[0].claimable, "takeover {takeover}");
-        let attempt = (takeover - MAX_TAKEOVERS).max(0) + 1;
+        let attempt = (takeover - MAX_INTERRUPTIONS).max(0) + 1;
         assert_eq!(
             claim(
                 &pool,
@@ -341,8 +353,8 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     sqlx::query(expire).execute(&pool).await.unwrap();
     let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
     assert_eq!(
-        (rows[0].attempts, rows[0].takeovers, rows[0].claimable),
-        (MAX_ATTEMPTS, MAX_TAKEOVERS + MAX_ATTEMPTS - 1, false)
+        (rows[0].attempts, rows[0].interruptions, rows[0].claimable),
+        (MAX_ATTEMPTS, MAX_INTERRUPTIONS + MAX_ATTEMPTS - 1, false)
     );
     assert_eq!(
         claim(&pool, &a.row(), Uuid::new_v4(), "w-last", 60)
@@ -362,10 +374,10 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let runs = MAX_TAKEOVERS + MAX_ATTEMPTS;
+    let runs = MAX_INTERRUPTIONS + MAX_ATTEMPTS;
     assert!(
         reason.starts_with(&format!(
-            "the worker stopped renewing its lease {runs} times"
+            "the root's run was cut off without a record {runs} times"
         )),
         "{reason}"
     );
@@ -635,4 +647,180 @@ async fn a_held_job_waits_for_its_replay_and_is_let_go() {
         .await
         .unwrap();
     assert_eq!(holds, 0);
+}
+
+/// Stops, interruptions, waits and faults in any order never let a root finish more than
+/// `MAX_ATTEMPTS` runs, so no root is run to its end again and again until one run passes. From
+/// the round-1 security review of stubbi/qed#279.
+#[tokio::test]
+async fn interruptions_never_add_a_finished_run() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let expire = "update library_replays set lease_expires_at = now() - interval '1 second'
+                  where state = 'running'";
+    let mut finished = 0;
+    for round in 0..120 {
+        run_after_now(&pool).await;
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap();
+        let run = Uuid::new_v4();
+        let w = format!("w{round}");
+        if claim(&pool, &a.row(), run, &w, 60).await.unwrap().is_none() {
+            continue;
+        }
+        match round % 6 {
+            0 | 1 | 3 => {
+                sqlx::query(expire).execute(&pool).await.unwrap();
+            }
+            2 => assert!(put_back(&pool, run, &w, "no room", 0).await.unwrap()),
+            5 => {
+                if !put_back_interrupted(&pool, run, &w, "no room for 16 GiB", 0)
+                    .await
+                    .unwrap()
+                {
+                    let (sha, rec) = record("A", "fault");
+                    assert!(
+                        finish(&pool, run, &w, "fault", "f", &sha, &rec)
+                            .await
+                            .unwrap()
+                    );
+                    finished += 1;
+                }
+            }
+            _ => {
+                let (sha, rec) = record("A", "fault");
+                assert!(
+                    finish(&pool, run, &w, "fault", "f", &sha, &rec)
+                        .await
+                        .unwrap()
+                );
+                finished += 1;
+            }
+        }
+        assert!(
+            finished <= MAX_ATTEMPTS,
+            "round {round}: {finished} runs finished"
+        );
+    }
+    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    assert_eq!(rows[0].outcome.state, "fault");
+    assert!(!rows[0].claimable);
+}
+
+/// The cluster had no room for a step's retry with more memory: the root goes back without using
+/// an attempt and counts an interruption, until it has none left. Then the run ends with its
+/// record.
+#[tokio::test]
+async fn a_retry_without_room_uses_an_interruption() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let run = Uuid::new_v4();
+    assert_eq!(
+        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        Some(Claim {
+            attempt: 1,
+            interruptions: 0
+        })
+    );
+    assert!(
+        !put_back_interrupted(&pool, run, "other", "no room", 0)
+            .await
+            .unwrap(),
+        "not its root"
+    );
+    assert!(
+        put_back_interrupted(&pool, run, "w", "no room for 16 GiB", 0)
+            .await
+            .unwrap()
+    );
+    let run = Uuid::new_v4();
+    assert_eq!(
+        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        Some(Claim {
+            attempt: 1,
+            interruptions: 1
+        })
+    );
+    sqlx::query("update library_replays set interruptions = $1")
+        .bind(MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !put_back_interrupted(&pool, run, "w", "no room for 16 GiB", 0)
+            .await
+            .unwrap(),
+        "no interruption left"
+    );
+    let (sha, rec) = record("A", "fault");
+    assert!(
+        finish(&pool, run, "w", "fault", "no room", &sha, &rec)
+            .await
+            .unwrap()
+    );
+}
+
+/// A new key leaves the old key's rows as they are. One left running by a worker that stopped
+/// would keep its run's Jobs and volume from the reaper forever, so the replay under the new key
+/// ends it. A row whose worker is alive, and a row of another image, are left alone.
+#[tokio::test]
+async fn a_root_left_running_under_other_kernels_is_ended() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let old = |root: &str| Planned {
+        kernels: "c".repeat(64),
+        ..Planned::new(root, &[root])
+    };
+    let (stopped, alive) = (old("A"), old("B"));
+    let other_image = Planned {
+        image: "d".repeat(64),
+        ..old("C")
+    };
+    let runs = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for (p, run) in [&stopped, &alive, &other_image].into_iter().zip(runs) {
+        claim(&pool, &p.row(), run, "old", 60)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    sqlx::query(
+        "update library_replays set lease_expires_at = now() - interval '1 second'
+         where root in ('A', 'C')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        1
+    );
+    let mut running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    running.sort();
+    let mut kept = vec![runs[1].to_string(), runs[2].to_string()];
+    kept.sort();
+    assert_eq!(running, kept);
+    let (state, reason): (String, String) =
+        sqlx::query_as("select state, reason from library_replays where root = 'A'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "fault");
+    assert!(reason.contains("other kernels"), "{reason}");
 }

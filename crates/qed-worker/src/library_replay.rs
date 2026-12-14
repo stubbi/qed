@@ -346,21 +346,22 @@ async fn next(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
-        if let Some(attempt) =
+        if let Some(claim) =
             db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await?
         {
+            let attempt = claim.attempt;
             // A running row is claimable only once its worker stopped renewing the lease.
-            if let Some(r) = by_key
+            if by_key
                 .get(&(root.root.as_str(), sha.as_str()))
-                .filter(|r| r.outcome.state == "running")
+                .is_some_and(|r| r.outcome.state == "running")
             {
                 tracing::warn!(environment = %id.environment, root = %root.root, attempt,
-                    takeovers = r.takeovers + 1,
+                    interruptions = claim.interruptions,
                     "library replay root taken over from a worker that stopped");
             }
             tracing::info!(environment = %id.environment, root = %root.root, attempt,
                 modules = root.modules.len(), run = %run_id, "library replay root claimed");
-            run_root(app, rt, root, run_id, cancel).await?;
+            run_root(app, rt, root, run_id, claim, cancel).await?;
             seal(app, rt).await?;
             return Ok(true);
         }
@@ -394,6 +395,7 @@ async fn run_root(
     rt: &Runtime,
     root: &Root,
     run_id: Uuid,
+    claim: db::Claim,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let id = &rt.identity;
@@ -463,14 +465,24 @@ async fn run_root(
     if let Some(refusal) = executor.refused() {
         let why = format!("waiting for room in QED's cluster: {}", refusal.why);
         tracing::info!(root = %root.root, %why, "library replay root waits for room");
-        db::put_back(&app.pool, run_id, &worker, &why, ROOM_BACKOFF_SECS).await?;
-        return Ok(());
+        if refusal.retry_memory.is_none() {
+            db::put_back(&app.pool, run_id, &worker, &why, ROOM_BACKOFF_SECS).await?;
+            return Ok(());
+        }
+        // A step that ran out of the step memory found no room to run again with more. The root
+        // would repeat that each time, so the wait counts as an interruption. With none left the
+        // run ends with its record, a fault, which uses the attempt.
+        if db::put_back_interrupted(&app.pool, run_id, &worker, &why, ROOM_BACKOFF_SECS).await? {
+            return Ok(());
+        }
     }
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the library replay root's lease was lost; another worker has it");
     }
     let (state, reason, record) = match ran {
-        Ok(record) => {
+        Ok(mut record) => {
+            record.attempt = u32::try_from(claim.attempt).ok();
+            record.interruptions = u32::try_from(claim.interruptions).ok();
             let state = match record.result {
                 RunResult::Pass => "pass",
                 RunResult::Fail => "fail",
