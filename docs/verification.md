@@ -751,9 +751,9 @@ commands for repeating them with the current verifier image.
 
 ADR 0046 verifies compatible pairs in groups: private statement pairs of one account's
 verification batches, in one environment, each the first attempt of its job and none re-checking
-a verdict or selected for a canary, capture or trial. The verifier side and the worker are built.
-The Kubernetes executor has no batch Job yet, and a worker with it refuses a group size above 1,
-so no production run is grouped.
+a verdict or selected for a canary, capture or trial. The verifier side, the worker and the
+Kubernetes batch Job are built. Production keeps `QED_PAIR_GROUP_SIZE` at 1 until the batch pod is
+qualified under the pinned runsc (ADR 0046, "Order of work", step 3).
 
 **The worker** (`crates/qed-worker/src/pair_group.rs`). With `QED_PAIR_GROUP_SIZE` above 1, a
 worker that claims a verify job that may lead a group (`jobs::group_key`) first checks the lead's
@@ -826,7 +826,7 @@ batch. `room::Watched` passes batches to the executor's own `run_batch` and reme
 for room in any of their outcomes, as for a step alone.
 
 **The batch supervisor.** `qed-verify batch --plan FILE --plan-sha256 HEX --report DIR --seconds
-N` is what a batch pod will run. The plan (`qed.batch-plan/v1`, at most 1 MiB and 256 members)
+N` is what a batch pod runs. The plan (`qed.batch-plan/v1`, at most 1 MiB and 256 members)
 lists each member's command with its paths, environment, time limit, largest file, the free space
 to reserve (bytes and inodes) and the directories to hide. A plan whose bytes have another
 SHA-256 runs nothing, and so does one in which a member's own paths contain a directory it hides,
@@ -872,7 +872,42 @@ Without them they say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS` is set. CI
 them yet (its runner has no pinned bubblewrap); that comes before the batch Job. Their results so
 far are native Linux namespaces, not runsc.
 
-**What a batch pod changes, once built** (ADR 0046, "What one pod shared by N members changes"):
+**The batch Job** (`crates/qed-worker/src/kube/batch.rs`). The Kubernetes executor runs each batch
+of a group in one pod (`Executor::batches_share_a_sandbox`). It refuses, before any Job, a batch
+whose commands are not all of one group run, one stage and one memory class, one whose command
+has a network or anything else a plan never holds, and one in which two members' paths on the
+volume overlap; every member then runs its pair again alone. A member's limit in the plan is the
+lesser of its own and `QED_PAIR_GROUP_STEP_SECS`, its standard output goes to
+`/qed-batch/m<k>/stdout`, it hides the group's run directory and `/qed-batch`, and it keeps 1 GiB
+and 10,000 inodes free on each filesystem it writes. A prepared copy-in (`Prestage`) is dropped:
+the batch copies every member's inputs at once. The worker parses the plan as the supervisor will
+and refuses one in which a member could see another's paths. One `collect` Job copies onto the
+volume what the members read, with the plan and empty `report/` and `m<k>/` directories in
+`.qed/batches/<n>`. The batch Job is made as a step's Job is (RuntimeClass, no token, no Secret,
+read-only root, uid 65534, the stage's label and so its network policy) and runs
+`qed-verify batch --plan /qed-batch/plan.json --plan-sha256 <the plan's> --report
+/qed-batch/report --seconds <the members' limits and 15 s each>`. It mounts each member's paths of
+the volume where a step pod of the member's own mounts them, each member's scratch directories as
+empty directories of their own, the environment image the members share, and `.qed/batches/<n>`
+at `/qed-batch`. It requests the largest member's memory and one step's CPU, and its pod may take
+300 s more than the supervisor. One `collect` Job copies back what the members wrote, each
+member's standard output moved to where its step expects it, the report and the logs. The worker
+reads the report only when the pod's exit code, from the API server, is 0, and only as
+`batch::read_report` allows it; each member's log file must match its entry (`batch::check_log`).
+A pod that did not succeed, a copy back that failed, a report that is missing or refused, or one
+log that does not match gives no member an outcome, and a refusal for room stays one. Otherwise
+each member's outcome is its entry, its log goes to its step, and the special files it left are
+its own. The supervisor leaves every member's standard output file, empty when the member did not
+start or its sandbox did not run, so one member's fault never fails another's copy back. A step a
+batch pod ran records the sandbox `job:gvisor-qed+bwrap-userns`. Its prefix `job:` keeps a
+challenge build there reusable (ADR 0023): the member's sandbox shows it its own paths of the run
+and nothing else, as a step pod of its own does. The batch's phases go to the worker's log
+(`batch pod`), not to any member's record, which never carries what the other members' files
+weigh. `kube/tests/batch.rs` runs batch pods against the fake cluster, without a sandbox unless
+`QED_FAKE_CLUSTER_RUNSC` is set: with it, the pod runs `qed-verify batch` under runsc in the
+verifier image's root filesystem, each member in bubblewrap.
+
+**What a batch pod changes** (ADR 0046, "What one pod shared by N members changes"):
 members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a
 member's exit code comes from the supervisor's report, read only when the pod's own exit code
 from the API server is 0; a compromise of the pod's gVisor sandbox reaches every member of that

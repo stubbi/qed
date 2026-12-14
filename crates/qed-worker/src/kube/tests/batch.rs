@@ -26,6 +26,9 @@ pub(super) fn batch_dir_on(vol: &Path, pod: &Value) -> PathBuf {
     vol.join(mount["subPath"].as_str().unwrap())
 }
 
+/// A member whose command is this finds no room on the volume: the supervisor does not start it.
+const NO_ROOM: &str = "/qed-test/no-room";
+
 /// What `qed-verify batch` does in the pod, without the sandboxes: each path of the plan is taken
 /// to where the pod's mounts put it, and the members run as plain processes.
 pub(super) fn supervise_without_sandbox(vol: &Path, pod: &Value) -> (i32, String) {
@@ -81,6 +84,11 @@ pub(super) fn supervise_without_sandbox(vol: &Path, pod: &Value) -> (i32, String
             scratch: all(&m.scratch),
             stdout_to: m.stdout_to.as_deref().map(at),
             hide: all(&m.hide),
+            reserve_bytes: if m.argv[0] == NO_ROOM {
+                u64::MAX
+            } else {
+                m.reserve_bytes
+            },
             ..m.clone()
         })
         .collect();
@@ -379,30 +387,47 @@ async fn a_batch_runs_its_members_in_one_pod_between_one_copy_in_and_one_copy_ou
     );
 }
 
-/// A member that cannot run is a fault of its own: the copy back still finds its standard output
-/// file, and the other members keep their outcomes and outputs.
+/// A member that cannot run, or that the supervisor does not start, is a fault of its own: the
+/// copy back still finds its standard output file, and the other members keep their outcomes and
+/// outputs.
 #[tokio::test]
 async fn a_member_that_cannot_run_faults_alone() {
-    let s = setup_group(2, None);
+    let s = setup_group(3, None);
     let d = &s.dir;
     let mut missing = member(d, 0, "");
     missing.argv = vec!["/nonexistent/qed-member".into()];
     missing.stdout_to = Some(d.join("m0/exports/x.ndjson"));
+    let mut no_room = member(d, 1, "");
+    no_room.argv = vec![NO_ROOM.into()];
+    no_room.stdout_to = Some(d.join("m1/exports/x.ndjson"));
     let ran = batch(
         &s.exec,
-        vec![missing, member(d, 1, "cat ../in/source.txt > result")],
+        vec![
+            missing,
+            no_room,
+            member(d, 2, "cat ../in/source.txt > result"),
+        ],
     )
     .await;
-    let first = ran[0].0.as_ref().unwrap();
-    assert!(
-        first.sandbox_error.is_some() && first.exit_code.is_none(),
-        "{first:?}"
-    );
-    let second = ran[1].0.as_ref().unwrap();
-    assert_eq!(second.exit_code, Some(0), "{second:?}");
+    for (k, (outcome, _)) in ran[..2].iter().enumerate() {
+        let o = outcome.as_ref().unwrap();
+        assert!(o.sandbox_error.is_some() && o.exit_code.is_none(), "{o:?}");
+        let out = d.join(format!("m{k}/exports/x.ndjson"));
+        assert_eq!(std::fs::read(out).unwrap(), b"");
+    }
+    let why = ran[1]
+        .0
+        .as_ref()
+        .unwrap()
+        .sandbox_error
+        .clone()
+        .unwrap_or_default();
+    assert!(why.contains("reserves"), "{why}");
+    let third = ran[2].0.as_ref().unwrap();
+    assert_eq!(third.exit_code, Some(0), "{third:?}");
     assert_eq!(
-        std::fs::read_to_string(d.join("m1/out/result")).unwrap(),
-        "secret-1\n"
+        std::fs::read_to_string(d.join("m2/out/result")).unwrap(),
+        "secret-2\n"
     );
 }
 

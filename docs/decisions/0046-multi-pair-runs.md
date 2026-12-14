@@ -187,7 +187,7 @@ own.
 
 Each member's attestation has the existing format and schema. Each step a batch ran records
 `outputs.batch`: `{"id": <random batch id>, "members": <n>, "position": <k>}`, and the step's
-`sandbox` names the batch sandbox. The id lets an auditor see which steps shared a pod. Nothing in
+`sandbox` names the batch sandbox (`job:gvisor-qed+bwrap-userns` in Kubernetes). The id lets an auditor see which steps shared a pod. Nothing in
 a member's record names another member's inputs, candidate or account. A member whose pair ran
 again alone (decision 5) has the record of a pair alone; its group run is abandoned and never
 sealed.
@@ -440,6 +440,32 @@ nodes full and queues short, which is what the lower bound needs.
      one run alone, once, and waits no hours for its run alone to start.
    - **Bound the held logs per worker.** At most 1 GiB per worker, an equal share per group run
      (decision 5, "Held logs are bounded per worker").
+
+   The batch Job (`crates/qed-worker/src/kube/batch.rs`) settles what decision 3 left open. A
+   member keeps 1 GiB and 10,000 inodes free on each filesystem it writes. The supervisor may take
+   each member's limit and 15 s more (its sandbox's start, the end of its output, its log), and the
+   pod 300 s more than the supervisor (its start, the report). The pod requests the largest
+   member's memory. A prepared copy-in is dropped: the batch copies every member's inputs at once.
+   The supervisor leaves every member's standard output file, empty when the member did not run,
+   so that the one copy back never fails for one member's fault. A batch's members are copied back
+   together, so `QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) bounds what they wrote together: at 83 MB
+   an export, about 50 members. A step a batch pod ran records `job:gvisor-qed+bwrap-userns`; its prefix
+   keeps a challenge build there reusable (ADR 0023), since the member's sandbox shows it only its
+   own paths, as a step pod of its own does. The worker refuses a group size above 1 with a
+   Kubernetes executor whose batches do not share a pod. Before stubbi/cloud sets a size above 1:
+   - Under the runsc stubbi/cloud pins, with a verifier image that has bubblewrap, on a machine
+     that is thrown away: `QED_FAKE_CLUSTER_RUNSC=<runsc> QED_FAKE_CLUSTER_ROOTFS=<the unpacked
+     image> cargo test -p qed-worker --lib kube::tests::batch` (the batch pod with real nested
+     sandboxes), and `tests/batch.rs` run inside a runsc sandbox as uid 65534 with
+     `QED_REQUIRE_SANDBOX_TESTS` set (each namespace, `--unshare-net`, `--disable-userns` and every
+     attack). ADR 0006 saw `--unshare-net` fail under runsc with bubblewrap 0.9.0; if it still
+     fails, every member's sandbox fails, every pair runs alone, and this record needs an
+     amendment before production.
+   - In one batch pod in the cluster: what `statvfs` reports for the volume and the scratch
+     directories (`f_favail`, `f_files`), and the pod's peak memory with bubblewrap's `/tmp`.
+   - In production: the same 100 pairs alone and in groups of 10 (`QED_PAIR_GROUP_SIZE=10`,
+     `QED_PAIR_GROUP_ENVIRONMENTS=v4.33.1-fc-9097e2f9`), compared and measured as "What will be
+     measured" says.
 4. **Members at once.** P members of a batch at once, P at most the pod's CPUs, after measuring
    whether an import's mapped pages count once in the pod's memory. Concurrent members contend for
    memory and the volume, so only a pass from such a batch is recorded; any other result is checked
