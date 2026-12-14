@@ -1061,6 +1061,22 @@ mod tests {
             "14336Mi",
             "the minimum at the default gives every step the same"
         );
+        // A step that may run once more with more asks for the step memory first, and for more
+        // only when the retry names it, up to the run's memory.
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+        cmd.memory = None;
+        cmd.retry_memory = Some(16 << 30);
+        assert_eq!(asked(&s, &cmd), "10240Mi");
+        cmd.memory = Some(16 << 30);
+        assert_eq!(asked(&s, &cmd), "16384Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 16 << 30);
+        cmd.memory = Some(50 << 30);
+        assert_eq!(asked(&s, &cmd), "16384Mi");
+        s.run_memory = "12Gi".into();
+        assert_eq!(asked(&s, &cmd), "12288Mi");
+        cmd.retry_memory = None;
+        assert_eq!(asked(&s, &cmd), "10240Mi");
     }
 
     /// The comparator's temporary files stay in the pod: an empty directory of its own, writable,

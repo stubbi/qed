@@ -139,7 +139,15 @@ fn environment(root: &Path) -> (Environment, Reference) {
 /// An App on `pool` whose only environment is the stand-in library, replayed with `max` modules
 /// per root.
 async fn app(pool: &sqlx::PgPool, root: &Path, max: usize) -> (App, Arc<Runtime>) {
-    let executor = Arc::new(LocalExecutor::new(Sandbox::None));
+    app_with(pool, root, max, Arc::new(LocalExecutor::new(Sandbox::None))).await
+}
+
+async fn app_with(
+    pool: &sqlx::PgPool,
+    root: &Path,
+    max: usize,
+    executor: Arc<dyn qed_verify::pipeline::Executor>,
+) -> (App, Arc<Runtime>) {
     let mut app = crate::testing::app(pool, root, executor, None, "M=1");
     let (env, reference) = environment(root);
     qed_core::db::registry::upsert_environment(
@@ -624,4 +632,75 @@ async fn worker_restarts_during_a_root_do_not_end_the_replay() {
     assert!(s.values().all(|v| v == "pass"), "{s:?}");
     let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
     assert!(named_set(&app, &env).await.is_some(), "the set is sealed");
+}
+
+/// Runs each step locally and keeps the memory it may run with once more.
+struct RetryMemories {
+    local: LocalExecutor,
+    seen: std::sync::Mutex<Vec<(Vec<String>, Option<u64>)>>,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for RetryMemories {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((cmd.argv.clone(), cmd.retry_memory));
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A root's module check and kernel steps may run once more with 16 GiB when they use all of the
+/// step memory (ADR 0048, decision 2): every step the executor runs for a root says so.
+#[tokio::test]
+async fn a_roots_steps_may_run_again_with_more_memory() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(RetryMemories {
+        local: LocalExecutor::new(Sandbox::None),
+        seen: Default::default(),
+    });
+    let (app, rt) = app_with(&pool, t.path(), 3, executor.clone()).await;
+    run_all(&app, &rt).await;
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+    let seen = executor.seen.lock().unwrap();
+    let ran = |tool: &str| {
+        seen.iter()
+            .filter(|(argv, _)| argv.iter().any(|a| a.ends_with(tool)))
+            .count()
+    };
+    assert_eq!(ran("qed-modcheck"), rt.plan.len());
+    assert!(ran("kernel-a") > 0 && ran("kernel-b") > 0, "{seen:?}");
+    for (argv, more) in seen.iter() {
+        assert_eq!(
+            *more,
+            Some(qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(
+        qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES,
+        16 << 30
+    );
 }

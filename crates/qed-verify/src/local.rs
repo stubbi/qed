@@ -50,6 +50,11 @@ pub struct Command {
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,
+    /// Trusted pipeline metadata: the memory, in bytes, a step that used all of its memory runs
+    /// with once more, where that is more than the step memory. The Kubernetes executor bounds it
+    /// by the run's memory; a local sandbox has no memory limit and ignores it. Only a library
+    /// replay root's steps set it (ADR 0048).
+    pub retry_memory: Option<u64>,
     /// Trusted pipeline-only canary. A reduced-memory failure cannot settle a counted replay.
     pub replay_memory_canary: bool,
     /// Trusted absolute deadline for a full-limit retry of this replay canary.

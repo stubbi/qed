@@ -390,6 +390,13 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 /// rejection is a fail and its stops are faults (14 Dec 2026).
 pub const RULES: u32 = 2;
 
+/// The memory a root's `check:modules` or kernel step runs with once more after it used all of
+/// the step memory (`QED_STEP_MEMORY`, 10Gi in production): the most the LimitRange of namespace
+/// qed-verify allows a container (stubbi/cloud `deploy/apps/qed/namespaces.yaml`). The Kubernetes
+/// executor bounds it by the run's memory (`QED_RUN_MEMORY`, 20Gi), so the step waits for the
+/// root's other kernel step to end. A step that runs out of this too is a fault, as before.
+pub const ROOT_RETRY_MEMORY_BYTES: u64 = 16 << 30;
+
 /// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
 /// each counted module kernel and the module check with the SHA-256 of its binary, and the
 /// version of QED's own rules ([`RULES`]). A replay by other binaries or rules is another replay

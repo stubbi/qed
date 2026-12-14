@@ -2440,6 +2440,67 @@ async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
     assert_eq!(cluster.jobs("step").len(), 3);
 }
 
+/// A library replay root's step that used all of the step memory runs once more with the memory
+/// the pipeline names for it, above the step memory and up to the run's (ADR 0048). A second
+/// overrun is reported at the larger limit.
+#[tokio::test]
+async fn a_step_runs_again_above_the_step_memory_when_its_command_asks() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    let more = |name: &str| Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &[name], &[], None)
+    };
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, log) = run(&exec, more("a")).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (None, Some(10 << 30))
+    );
+    assert!(
+        log.contains("[qed: the step used all of its 10240 MiB; it runs again with 16384 MiB]"),
+        "{log}"
+    );
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "16384Mi"]);
+
+    *cluster.out_of_memory.lock().unwrap() = 2;
+    let (o, _) = run(&exec, more("b")).await;
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (Some(16 << 30), Some(10 << 30))
+    );
+
+    // Without it, a step at the step memory runs once.
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, _) = run(&exec, step_in(&dir, &["c"], &[], None)).await;
+    assert_eq!(o.out_of_memory, Some(10 << 30));
+    assert_eq!(cluster.jobs("step").len(), 5);
+}
+
+/// The run's memory bounds the retry: its steps share one node and one budget (ADR 0024).
+#[tokio::test]
+async fn a_retry_above_the_step_memory_stays_within_the_runs_memory() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "12Gi".into();
+    });
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["a"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "12288Mi"]);
+}
+
 /// What a step writes only to its scratch directories is not copied back: no Job but its own.
 #[tokio::test]
 async fn a_step_with_only_scratch_to_write_copies_nothing_back() {

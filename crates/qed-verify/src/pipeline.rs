@@ -996,6 +996,7 @@ impl<'a> Context<'a> {
             scratch: vec![],
             prestage: None,
             memory: None,
+            retry_memory: None,
             replay_memory_canary: false,
             replay_retry_deadline: None,
             stage_codec_canary: self.stage_codec_canary,
