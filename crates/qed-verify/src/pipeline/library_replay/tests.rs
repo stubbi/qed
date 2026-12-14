@@ -379,3 +379,74 @@ fn a_stop_before_the_memory_retry_notice_stays_a_stop() {
     let (verdict, why) = classify_library_kernel(&exited(1), &log, Path::new("/work"));
     assert_eq!(verdict, StepVerdict::Fault, "{why}");
 }
+
+/// Text a library could put in a declaration's name. Lean prints a part that holds `»` without
+/// guillemets, so the raw text of every fragment can reach the log.
+const NAME_FRAGMENTS: [&str; 16] = [
+    "a",
+    "«",
+    "»",
+    "\n",
+    "\r",
+    "\0",
+    " ",
+    ":",
+    ": (kernel) ",
+    "(kernel) deterministic timeout",
+    ": (kernel) deterministic timeout",
+    "(kernel) deep recursion: x",
+    "(kernel) lean4lean does not support 'reduceBool x' reduction",
+    "uncaught exception: ",
+    "at ",
+    "'",
+];
+
+/// Every kernel error lean4lean can print for a rejection in Lean v4.33.1 and lean4lean 61ff34d
+/// (`Kernel.Exception.toMessageData`, `.other`), with `{}` where a name or an expression goes.
+const LEAN4LEAN_REJECTIONS: [&str; 21] = [
+    "(kernel) unknown constant '{}'",
+    "(kernel) constant has already been declared '{}'",
+    "(kernel) declaration type mismatch, '{}' has type\n  {}\nbut it is expected to have type\n  {}",
+    "(kernel) declaration type mismatch",
+    "(kernel) declaration has metavariables '{}'",
+    "(kernel) declaration has free variables '{}', expression: \n  {}",
+    "(kernel) function expected\n  {}",
+    "(kernel) type expected\n  {}",
+    "(kernel) let-declaration type mismatch '{}'",
+    "(kernel) type mismatch at\n  {}",
+    "(kernel) application type mismatch\n  {}\nargument has type\n  {}\nbut function has type\n  {}",
+    "(kernel) invalid projection\n  {}",
+    "(kernel) type of theorem '{}' is not a proposition\n  {}",
+    "(kernel) unsupported",
+    "(kernel) unknown free variable",
+    "(kernel) unexpected use of primitive name {}",
+    "(kernel) import {} failed, environment already contains '{}' from {}",
+    "(kernel) invalid declaration, it uses unsafe declaration '{}'",
+    "(kernel) arg #1 of '{}' does not match inductive datatype parameters",
+    "(kernel) failed to initialize quot module, {}",
+    "(kernel) invalid mutual definition, duplicate declaration name '{}'",
+];
+
+/// lean4lean's rejection, printed whole, stays a rejection whatever the declaration's name holds,
+/// also where the name appears again inside the message: every name of one to three fragments.
+/// From the round-2 security review of stubbi/qed#279.
+#[test]
+fn no_name_hides_a_whole_lean4lean_rejection() {
+    let mut names: Vec<String> = NAME_FRAGMENTS.iter().map(|f| f.to_string()).collect();
+    for a in NAME_FRAGMENTS {
+        for b in NAME_FRAGMENTS {
+            names.push(format!("{a}{b}"));
+            for c in NAME_FRAGMENTS {
+                names.push(format!("{a}{b}{c}"));
+            }
+        }
+    }
+    for name in names {
+        for message in LEAN4LEAN_REJECTIONS {
+            let message = message.replace("{}", &name);
+            let log = format!("lean4lean found a problem in Fake:\nat Fake.{name}: {message}\n");
+            let (verdict, why) = kernel(&exited(1), &log);
+            assert_eq!(verdict, StepVerdict::Rejected, "{log:?}: {why}");
+        }
+    }
+}
