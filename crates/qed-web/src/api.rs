@@ -8,8 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, stats, suggest, theorems,
-    verifications,
+    self, fields, kernels, library_replay, log as qlog, registry, runs, search, stats, suggest,
+    theorems, verifications,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1717,6 +1717,7 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let q = registry::queue(&st.db).await?;
     let c = st.counts().await?;
     let head = qlog::latest_head(&st.db).await?;
+    let replays = library_replay::status(&st.db).await?;
     let mut resp = Json(r::Status {
         database: "ok",
         counts: c,
@@ -1753,11 +1754,60 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         verifications_last_day: q.verifications_last_day,
         log_head: head.as_ref().map(|h| head_json(&st, h)),
         fixtures: st.has_fixtures(),
+        library_replays: replays.iter().map(library_replay_json).collect(),
     })
     .into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
+}
+
+fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
+    roots
+        .iter()
+        .map(|(state, count)| r::LibraryReplayStateCount {
+            state: state.clone(),
+            count: *count,
+        })
+        .collect()
+}
+
+fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
+    let c = &i.current;
+    r::LibraryReplay {
+        environment: i.environment.clone(),
+        image_sha256: i.image_sha256.clone(),
+        current: r::LibraryReplayCurrent {
+            kernels_sha256: c.counts.kernels_sha256.clone(),
+            roots: replay_roots(&c.counts.roots),
+            sealed: c.set_sha256.is_some(),
+            set_sha256: c.set_sha256.clone(),
+            updated_at: util::rfc3339(&c.counts.updated_at),
+            not_passed: c
+                .not_passed
+                .iter()
+                .map(|n| r::LibraryReplayRoot {
+                    root: n.root.clone(),
+                    state: n.state.clone(),
+                    attempts: n.attempts,
+                    interruptions: n.interruptions,
+                    reason: n.reason.clone(),
+                    started_at: util::rfc3339(&n.started_at),
+                    finished_at: n.finished_at.as_ref().map(util::rfc3339),
+                    updated_at: util::rfc3339(&n.updated_at),
+                })
+                .collect(),
+        },
+        older: i
+            .older
+            .iter()
+            .map(|k| r::LibraryReplayKey {
+                kernels_sha256: k.kernels_sha256.clone(),
+                roots: replay_roots(&k.roots),
+                updated_at: util::rfc3339(&k.updated_at),
+            })
+            .collect(),
+    }
 }
 
 /// `GET /api/openapi.json`

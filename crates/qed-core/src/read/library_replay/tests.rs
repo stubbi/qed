@@ -54,8 +54,14 @@ fn a_reason_shows_no_url() {
         ("quoted \"git+ssh://h/r\" here", "quoted \"<url>\" here"),
         ("no scheme ://host/x", "no scheme <url>"),
         ("at the end https://", "at the end <url>"),
-        ("Mathlib.Order.«a://b» faulted", "Mathlib.Order.«<url> faulted"),
-        ("just a name: Mathlib.Topology.Order", "just a name: Mathlib.Topology.Order"),
+        (
+            "Mathlib.Order.«a://b» faulted",
+            "Mathlib.Order.«<url> faulted",
+        ),
+        (
+            "just a name: Mathlib.Topology.Order",
+            "just a name: Mathlib.Topology.Order",
+        ),
     ] {
         assert_eq!(public_reason(reason), want, "{reason}");
     }
@@ -65,7 +71,10 @@ fn a_reason_shows_no_url() {
         "x".repeat(REASON_CHARS - 10)
     );
     let shown = public_reason(&near_cut);
-    assert!(!shown.contains("internal") && !shown.contains("://"), "{shown}");
+    assert!(
+        !shown.contains("internal") && !shown.contains("://"),
+        "{shown}"
+    );
     assert!(shown.chars().count() <= REASON_CHARS);
 }
 
@@ -292,12 +301,21 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
             ("waiting", 1)
         ])
     );
-    assert_eq!(current.counts.updated_at, updated_at(&pool, "New.Run").await);
+    assert_eq!(
+        current.counts.updated_at,
+        updated_at(&pool, "New.Run").await
+    );
     assert_eq!(current.set_sha256, None, "the set is the older key's");
     let shown: Vec<&str> = current.not_passed.iter().map(|r| r.root.as_str()).collect();
     assert_eq!(
         shown,
-        ["New.Run", "New.Wait", "New.Fault1", "New.Fail", "New.Fault2"]
+        [
+            "New.Run",
+            "New.Wait",
+            "New.Fault1",
+            "New.Fail",
+            "New.Fault2"
+        ]
     );
     let run = &current.not_passed[0];
     assert_eq!(
@@ -331,10 +349,7 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
     );
     assert_eq!(second.older.len(), 1);
     assert_eq!(second.older[0].kernels_sha256, old);
-    assert_eq!(
-        second.older[0].roots,
-        counts(&[("fault", 1), ("pass", 2)])
-    );
+    assert_eq!(second.older[0].roots, counts(&[("fault", 1), ("pass", 2)]));
     assert_eq!(second.older[0].updated_at, updated_at(&pool, "Old.C").await);
 }
 

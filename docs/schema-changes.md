@@ -3,6 +3,15 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0423_library_replays_status.sql (engine, 14 Dec 2026)
+
+- New index `library_replays_status` on `library_replays (image_sha256, kernels_sha256,
+  started_at) include (state, updated_at)`. `GET /api/v1/status` reads each library image's
+  replay from it alone: one backward probe per key finds the key and its newest start, and only
+  the newest four keys of an image are counted. A scan of the table read 5,419 blocks in 32 ms at
+  27,040 rows; with the index the read takes 403 blocks and 1.8 ms. A test fails when rows of keys
+  the status does not show make it read more. Reader: site.
+
 ## 0422_library_replay_interruptions.sql (engine, 14 Dec 2026)
 
 - New column `library_replays.interruptions` (integer, default 0): how often a root's run was cut
