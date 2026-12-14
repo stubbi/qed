@@ -578,3 +578,50 @@ async fn a_root_that_faults_for_good_ends_the_replay_and_lets_its_jobs_go() {
     assert!(!t.path().join("kernel-a.log").exists());
     assert!(named_set(&app, &env).await.is_none());
 }
+
+/// Production's worker restarted every 10 to 60 minutes on 13 and 14 Dec 2026, and each restart
+/// left the running root to the next worker. Restarts say nothing about a root: after three in a
+/// row on the same root, the next worker still runs it, and the replay seals its set.
+#[tokio::test]
+async fn worker_restarts_during_a_root_do_not_end_the_replay() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (app, rt) = app(&pool, t.path(), 3).await;
+    let root = &rt.plan[0];
+    let sha = root.modules_sha256();
+    let row = db::Root {
+        image_sha256: &rt.identity.image_sha256,
+        kernels_sha256: &rt.identity.kernels_sha256,
+        root: &root.root,
+        modules_sha256: &sha,
+        environment_id: &rt.identity.environment,
+        kernel_profile: &rt.identity.kernels.kernel_profile,
+        modules: &root.modules,
+        mode: rt.mode.as_str(),
+    };
+    // Each stopped worker claimed the root and never renewed its lease again.
+    for stopped in 0..db::MAX_ATTEMPTS {
+        let worker = format!("stopped-{stopped}");
+        assert!(
+            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        sqlx::query(
+            "update library_replays set lease_expires_at = now() - interval '1 second'
+             where state = 'running'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    run_all(&app, &rt).await;
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(named_set(&app, &env).await.is_some(), "the set is sealed");
+}

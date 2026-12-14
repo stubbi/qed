@@ -232,6 +232,54 @@ async fn a_fault_is_tried_again_a_bounded_number_of_times_and_a_wait_is_free() {
     );
 }
 
+/// A worker that stops while a root runs leaves no record: its run says nothing about the root.
+/// The next worker takes the root over on the same attempt, however often that happens in a row.
+#[tokio::test]
+async fn a_worker_that_stops_uses_no_attempt_of_its_root() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let expire = "update library_replays set lease_expires_at = now() - interval '1 second'
+                  where state = 'running'";
+    let mut run = Uuid::new_v4();
+    assert_eq!(
+        claim(&pool, &a.row(), run, "w0", 60).await.unwrap(),
+        Some(1)
+    );
+    for restart in 1..=MAX_ATTEMPTS {
+        sqlx::query(expire).execute(&pool).await.unwrap();
+        run = Uuid::new_v4();
+        let worker = format!("w{restart}");
+        assert_eq!(
+            claim(&pool, &a.row(), run, &worker, 60).await.unwrap(),
+            Some(1),
+            "restart {restart} takes the root over on its first attempt"
+        );
+    }
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        0
+    );
+    let (sha, rec) = record("A", "pass");
+    let worker = format!("w{MAX_ATTEMPTS}");
+    assert!(
+        finish(&pool, run, &worker, "pass", "", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    let (state, attempts): (String, i32) =
+        sqlx::query_as("select state, attempts from library_replays")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), attempts), ("pass", 1));
+}
+
 #[tokio::test]
 async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     let Some(pool) = testdb::pool().await else {
