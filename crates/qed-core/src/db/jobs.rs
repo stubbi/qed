@@ -575,7 +575,8 @@ fn span(secs: i64) -> String {
 // As in WAIT_FOR_ROOM_SQL, a guarded UUID cast keeps candidate lookups indexed.
 const RELEASE_HELD_SQL: &str = "with released as (
             update jobs set state = 'queued', attempts = greatest(attempts - 1, 0), run_after = now(),
-                   locked_by = null, lease_expires_at = null, last_error = $2, updated_at = now()
+                   locked_by = null, lease_expires_at = null, last_error = $2,
+                   alone_only = alone_only or id = any($3), updated_at = now()
             where locked_by = $1 and state = 'running'
             returning id, payload
          ), left_behind as (
@@ -596,11 +597,18 @@ const RELEASE_HELD_SQL: &str = "with released as (
 
 /// Put back every job `worker` holds, without counting the attempts they were claimed for: the
 /// worker is stopping, and its runs did not end. Their runs are abandoned and their candidates
-/// queued again with `why`. Returns how many jobs went back.
-pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Result<u64> {
+/// queued again with `why`. The jobs in `alone`, members a pair group sent to run alone, go back
+/// marked so, and no job loses that mark (ADR 0046). Returns how many jobs went back.
+pub async fn release_held(
+    pool: &PgPool,
+    worker: &str,
+    why: &str,
+    alone: &[Uuid],
+) -> anyhow::Result<u64> {
     let n: i64 = sqlx::query_scalar(RELEASE_HELD_SQL)
         .bind(worker)
         .bind(why)
+        .bind(alone)
         .fetch_one(pool)
         .await?;
     Ok(n as u64)
@@ -1243,6 +1251,7 @@ mod tests {
         ))
         .bind("w")
         .bind("worker stopped")
+        .bind(&[] as &[Uuid])
         .fetch_one(&pool)
         .await?;
         assert_eq!(candidate_row(&pool, released_candidate).await.0, "queued");
@@ -1298,7 +1307,7 @@ mod tests {
             .execute(&pool)
             .await?;
         }
-        assert_eq!(release_held(&pool, "w", "worker stopped").await?, 2);
+        assert_eq!(release_held(&pool, "w", "worker stopped", &[]).await?, 2);
         assert_eq!(candidate_row(&pool, candidate).await.0, "running");
         Ok(())
     }
@@ -1402,7 +1411,7 @@ mod tests {
         assert_eq!(wait(pool.clone()).await, (None, 0, 0), "fail");
 
         refuse(pool.clone()).await;
-        release_held(&pool, "w", "the worker stopped")
+        release_held(&pool, "w", "the worker stopped", &[])
             .await
             .unwrap();
         assert_eq!(wait(pool.clone()).await, (None, 0, 0), "release_held");
@@ -1786,8 +1795,16 @@ mod tests {
             runs.push((worker, *c, job.id, run));
         }
         let why = "the worker stopped before the run ended";
-        assert_eq!(release_held(&pool, "w1", why).await.unwrap(), 2);
-        for (worker, c, job, run) in runs {
+        // The first job's member was sent to run alone; the third is another worker's.
+        let alone = [runs[0].2, runs[2].2];
+        assert_eq!(release_held(&pool, "w1", why, &alone).await.unwrap(), 2);
+        for (k, (worker, c, job, run)) in runs.into_iter().enumerate() {
+            let alone_only: bool = sqlx::query_scalar("select alone_only from jobs where id = $1")
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(alone_only, k == 0, "job {k}");
             let (state, attempts, wait, error) = job_row(&pool, job).await;
             let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
                 .bind(run)
