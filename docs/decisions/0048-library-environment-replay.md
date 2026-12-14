@@ -109,9 +109,8 @@ Three facts follow.
    verdict raises the version. Version 2 reads lean4lean's lines (decision 4). Version 3 gives
    each kernel step its `scratch` mount (decision 2). Under version 2 a root faulted on each of
    its three attempts, which ends the replay under that key for good, so the fix needs a new key
-   for the image to be replayed again. A row of
-   `library_replays` is one root: image, kernels, root, the SHA-256 of its modules. Running a root
-   again with the same key reuses the row. Its record, `qed.library-replay/v2`, is in the blob
+   for the image to be replayed again. A row of `library_replays` is one root: image, kernels,
+   root, the SHA-256 of its modules. Running a root again with the same key reuses the row. Its record, `qed.library-replay/v2`, is in the blob
    store under its SHA-256. It names the attempt it ends and how many runs of the root were cut
    off before it (decision 4), so a sealed set shows how each root passed.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses

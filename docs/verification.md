@@ -317,17 +317,17 @@ and the step memory of a run.
   one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
   step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
-  The module check and each kernel step that use all of the step memory run once more with 16 GiB, the most
-  the namespace's LimitRange allows a container, within the run's memory, before the step is a
-  fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
+  The module check and each kernel step that use all of the step memory run once more with
+  16 GiB, the most the namespace's LimitRange allows a container, within the run's memory, before
+  the step is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
   time, and a step that fell back is judged without its log, so a rejection found there is a
   fault.
 - **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the
   result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
   SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
-  binary, and the version of QED's own rules that run and judge a root, `library_replay::RULES`), the
-  root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
+  binary, and the version of QED's own rules that run and judge a root,
+  `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
   is tried again, three attempts in all; a wait for room uses no attempt. A run cut off without a
   record for a reason outside the root is an interruption: a worker told to stop puts the root
   back; a killed worker's root is taken over when its lease runs out, or put back by a worker that
