@@ -5,9 +5,10 @@ lists only on a recorded environment replay), and ADR 0005, decision 4 (the sing
 library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is a bridge for the
 legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
-packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026, decision 4: a worker
-that stops uses no attempt of its root, up to a cap of its own, and a root reads lean4lean's
-error lines as it reads qed-leanchecker's.
+packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026: a root's steps that use
+all of the step memory run once more with 16 GiB (decision 2); a worker that stops uses no attempt
+of its root, up to a cap of its own, and a root reads lean4lean's error lines as it reads
+qed-leanchecker's (decision 4).
 
 ## Context
 
@@ -77,6 +78,14 @@ Three facts follow.
    - Every counted module kernel on the root's targets: one process per target (`per-module`), or
      every target in one process with one import (`shared`, ADR 0026, same verdicts). A kernel
      step rejects only on a verdict its log shows (decision 4).
+   - `check:modules` and each kernel step that uses all of the step memory (10 GiB) run once
+     more with 16 GiB, the most the LimitRange of namespace qed-verify allows a container
+     (`library_replay::ROOT_RETRY_MEMORY_BYTES`), before the step counts as a fault. The retry
+     shares the run's 20 GiB with the root's other kernel step and waits for it to end. Root 18
+     may need it: in `FormalConjectures.ErdosProblems.«231»` a `decide +kernel` proof over all
+     3^8 words made both kernels grow past 5.1 GiB at 110 to 150 MiB per CPU-second, still
+     growing when a 5.25 GiB limit ended them. Its peak is not measured. The kernels' commands
+     and binaries stay as they are.
 3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
    `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
    SHA-256 of `qed-modcheck`, each counted module kernel's descriptor (name, family, version,

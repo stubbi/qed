@@ -117,10 +117,11 @@ pub async fn run_library_root(
     // 2. The module check, as for a run's modules, with what each module holds.
     let constants = check_and_count(&mut rec, ctx, root, &lp, &parts).await?;
 
-    // 3. Every counted module kernel on the root's targets.
+    // 3. Every counted module kernel on the root's targets. Like the module check, each may run
+    // once more with 16 GiB after it used all of the step memory.
     if root.declares_nothing.is_none() {
         let axioms: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
-        let prepared = prepare_kernels(
+        let mut prepared = prepare_kernels(
             &rec,
             ctx,
             rec.next_idx(),
@@ -135,6 +136,9 @@ pub async fn run_library_root(
             &axioms,
         )
         .await;
+        for k in &mut prepared.commands {
+            k.cmd.retry_memory = Some(crate::library_replay::ROOT_RETRY_MEMORY_BYTES);
+        }
         let replayed = dispatch_kernels_judged(&rec, prepared, classify_library_kernel).await;
         rec.record_all(replayed)?;
     }
@@ -217,6 +221,7 @@ async fn check_and_count(
     ];
     argv.extend(root.modules.iter().cloned());
     let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+    c.retry_memory = Some(crate::library_replay::ROOT_RETRY_MEMORY_BYTES);
     c.env = ctx.lean_env(lean_path);
     for p in lean_path.split(':') {
         c.ro.push(PathBuf::from(p));

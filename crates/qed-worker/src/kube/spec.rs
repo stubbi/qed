@@ -119,11 +119,24 @@ impl JobSettings {
     }
 
     /// The memory a step requests and may use, in whole MiB expressed in bytes: its measured
-    /// need bounded by the configured minimum and maximum, rounded up to a whole MiB.
+    /// need bounded by the configured minimum and the most it may use ([`Self::most_memory_of`]),
+    /// rounded up to a whole MiB.
     pub fn step_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
-        let most = bytes(&self.step_memory)?;
         whole_mib(match cmd.memory {
-            Some(need) => need.max(bytes(&self.step_memory_min)?).min(most),
+            Some(need) => need
+                .max(bytes(&self.step_memory_min)?)
+                .min(self.most_memory_of(cmd)?),
+            None => bytes(&self.step_memory)?,
+        })
+    }
+
+    /// The most memory a step may use, after it used all it asked for: the step memory, or, for a
+    /// step whose command names more (`Command::retry_memory`), that much up to the run's memory,
+    /// which all steps of the run share on one node.
+    pub fn most_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
+        let most = bytes(&self.step_memory)?;
+        whole_mib(match cmd.retry_memory {
+            Some(more) => more.min(bytes(&self.run_memory)?).max(most),
             None => most,
         })
     }
@@ -1068,6 +1081,7 @@ mod tests {
         cmd.memory = None;
         cmd.retry_memory = Some(16 << 30);
         assert_eq!(asked(&s, &cmd), "10240Mi");
+        assert_eq!(s.most_memory_of(&cmd).unwrap(), 16 << 30);
         cmd.memory = Some(16 << 30);
         assert_eq!(asked(&s, &cmd), "16384Mi");
         assert_eq!(s.step_reservation_of(&cmd).unwrap(), 16 << 30);
@@ -1077,6 +1091,7 @@ mod tests {
         assert_eq!(asked(&s, &cmd), "12288Mi");
         cmd.retry_memory = None;
         assert_eq!(asked(&s, &cmd), "10240Mi");
+        assert_eq!(s.most_memory_of(&cmd).unwrap(), 10 << 30);
     }
 
     /// The comparator's temporary files stay in the pod: an empty directory of its own, writable,

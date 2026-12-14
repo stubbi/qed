@@ -45,8 +45,8 @@ asked for, and the list of its ancestors, which only orders a project's runs
 ([Re-verification](#re-verification)). A library replay root's `check:modules` and kernel steps
 read the first 256 KiB of their log on exit 1 to tell a rejection from a fault. They check the
 modules of the library image stubbi/cloud pins, not a submission's, and a pass still needs exit 0
-([Library replay](#library-replay), ADR 0048). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
-fails.
+([Library replay](#library-replay), ADR 0048). The attack `n03_log_injection` prints a passing
+run's log while it compiles; it still fails.
 
 Publishing a verified batch item reads a public repository as well ([Publication
 sources](#publication-sources), ADR 0045). That step runs git and nothing from the repository.
@@ -314,7 +314,10 @@ and the step memory of a run.
   n18, n19) and reports each module's parts, header and the constants of its last part; the
   trusted side checks that the report names exactly the root's modules and agrees with the files,
   and that a `=M` module has no constant. Then every counted module kernel on the root's targets,
-  one process per target (`per-module`) or one process for all (`shared`, ADR 0026).
+  one process per target (`per-module`) or one process for all (`shared`, ADR 0026). The module
+  check and each kernel step that use all of the step memory run once more with 16 GiB, the most
+  the namespace's LimitRange allows a container, within the run's memory, before the step is a
+  fault.
 - **Records.** A root's record (`qed.library-replay/v1`) holds its modules, the steps and the
   result, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the

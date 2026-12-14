@@ -1386,9 +1386,9 @@ impl KubeExecutor {
                 ..first
             });
         }
-        // A step that asked for less than a step may ask for, its measured need, and ran out of it
-        // runs once more with the most: what it asked for was too little, which says nothing about
-        // the step's inputs.
+        // A step that asked for less than it may use, its measured need or the step memory where
+        // its command names more, and ran out of it runs once more with the most: what it asked
+        // for was too little, which says nothing about the step's inputs.
         let _ = log
             .send(
                 format!(
@@ -1402,7 +1402,7 @@ impl KubeExecutor {
         let again = self
             .run_once(
                 &Command {
-                    memory: None,
+                    memory: Some(most),
                     ..cmd
                 },
                 log,
@@ -1606,7 +1606,7 @@ impl KubeExecutor {
         policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
-        let most = spec::memory_bytes(&self.settings.step_memory)?;
+        let most = self.settings.most_memory_of(&cmd)?;
         let mut timings = KubernetesStepTiming::default();
         let result = self
             .run_with_memory_retry(cmd, &log, asked, most, &mut timings, policy)
