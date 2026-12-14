@@ -367,3 +367,15 @@ fn a_newline_in_a_lean4lean_name_keeps_the_rejection() {
         assert_eq!(verdict, StepVerdict::Rejected, "{why}");
     }
 }
+
+/// A step that ran out of memory runs again, and its log holds both attempts. The notice between
+/// them starts a line of its own, so a stop whose newline the kill cut off stays a stop.
+#[test]
+fn a_stop_before_the_memory_retry_notice_stays_a_stop() {
+    let stop = "lean4lean found a problem in Fake:\nat Fake.a: (kernel) deterministic timeout";
+    let mut log = stop.as_bytes().to_vec();
+    log.extend(crate::local::memory_retry_notice(10 << 30, 16 << 30));
+    log.extend(format!("{stop}\n").as_bytes());
+    let (verdict, why) = classify_library_kernel(&exited(1), &log, Path::new("/work"));
+    assert_eq!(verdict, StepVerdict::Fault, "{why}");
+}

@@ -146,6 +146,18 @@ impl Outcome {
     }
 }
 
+/// What the log of a step that used all of `used` bytes of memory says before the step runs again
+/// with `again` bytes. It starts with a newline: the killed attempt's last line may lack its own,
+/// and a root's kernel step reads the lines of its log (ADR 0048).
+pub fn memory_retry_notice(used: u64, again: u64) -> Vec<u8> {
+    format!(
+        "\n[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
+        used >> 20,
+        again >> 20
+    )
+    .into_bytes()
+}
+
 /// Capture the final invocation's diagnostic prefix while preserving every byte in the
 /// original log stream. The producer owns its channel, so EOF joins the same invocation.
 pub async fn capture_retry_log<F, Fut>(

@@ -1389,16 +1389,7 @@ impl KubeExecutor {
         // A step that asked for less than it may use, its measured need or the step memory where
         // its command names more, and ran out of it runs once more with the most: what it asked
         // for was too little, which says nothing about the step's inputs.
-        let _ = log
-            .send(
-                format!(
-                    "[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
-                    asked >> 20,
-                    most >> 20
-                )
-                .into_bytes(),
-            )
-            .await;
+        let _ = log.send(local::memory_retry_notice(asked, most)).await;
         let again = self
             .run_once(
                 &Command {
