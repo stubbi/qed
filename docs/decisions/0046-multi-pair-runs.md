@@ -428,7 +428,9 @@ nodes full and queues short, which is what the lower bound needs.
 3. **The batch Job.** `KubeExecutor::run_batch` as in decision 3: one collect Job in and one out
    for the batch, bubblewrap in the verifier image (ADR 0007), the report read back. Before it,
    CI installs a pinned bubblewrap and runs `tests/batch.rs` as a user other than root with
-   `QED_REQUIRE_SANDBOX_TESTS` set. Qualify under the pinned runsc: the namespaces,
+   `QED_REQUIRE_SANDBOX_TESTS` set. #280 does this with Debian's `bubblewrap` 0.8.0-2+deb12u1 from
+   the image's snapshot: the same file, checked by SHA-256, in the image's final stage and in CI.
+   Qualify under the pinned runsc: the namespaces,
    `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
    production, and record that runsc reports `f_favail` for the volume. Saves case A, then case
    B once #195 reports. Before any executor shares a sandbox, step 3 needed these (review of
