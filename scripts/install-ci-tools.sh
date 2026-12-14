@@ -13,7 +13,9 @@
 #
 # bubblewrap is the verifier image's (deploy/verify/Dockerfile): the same Debian package from the
 # same snapshot, with the SHA-256 the snapshot's signed index gives it. The batch sandbox runs
-# `bwrap` from /usr/bin, so it goes there with sudo, on a machine that is thrown away after the job.
+# `bwrap` from /usr/bin, so it goes there with sudo, and AppArmor may be told to let it make user
+# namespaces. That changes the machine, so it installs only on a GitHub Actions runner, which is
+# thrown away after the job.
 
 set -euo pipefail
 
@@ -97,6 +99,10 @@ for tool in "$@"; do
     tar -xzf "$work/syft.tar.gz" -C "$bin" syft
     ;;
   bubblewrap)
+    [[ "${GITHUB_ACTIONS:-}" == true ]] || {
+      echo "FAIL: bubblewrap installs into the system and changes AppArmor; it installs only on a GitHub Actions runner" >&2
+      exit 1
+    }
     fetch bubblewrap.deb \
       "https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/pool/main/b/bubblewrap/bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" \
       "$BUBBLEWRAP_SHA256"

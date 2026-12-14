@@ -744,6 +744,24 @@ class Tools(unittest.TestCase):
         self.assertIn('echo "${BUBBLEWRAP_SHA256}  bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" | sha256sum -c -',
                       dockerfile)
 
+    def test_bubblewrap_installs_only_on_a_ci_runner(self):
+        # It runs sudo dpkg and may load an unconfined AppArmor profile for /usr/bin/bwrap.
+        with tempfile.TemporaryDirectory() as tmp:
+            fakes = Path(tmp) / "bin"
+            fakes.mkdir()
+            calls = Path(tmp) / "calls"
+            for name in ("sudo", "curl", "dpkg", "apparmor_parser"):
+                fake = fakes / name
+                fake.write_text(f'#!/bin/sh\necho {name} "$@" >>"{calls}"\nexit 1\n')
+                fake.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+            env.update(PATH=f"{fakes}:{os.environ['PATH']}", TOOLS_DIR=str(Path(tmp) / "tools"))
+            result = subprocess.run(["bash", "scripts/install-ci-tools.sh", "bubblewrap"], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only on a GitHub Actions runner", result.stderr)
+            self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else "")
+
     def test_bubblewrap_is_installed_in_the_final_stage_only(self):
         # The stages before it build the kernels and qed-modcheck, whose SHA-256 key the library
         # replay (docs/decisions/0048-library-environment-replay.md).

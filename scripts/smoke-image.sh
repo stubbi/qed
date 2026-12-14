@@ -61,13 +61,20 @@ fi
 
 # The steps of the verify image: a shell, git, lean and lake of each toolchain, started as the step
 # user with HOME on the only writable path, and the binaries the environments name. The batch pod's
-# bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md). The
-# SHA-256 of qed-modcheck and of the counted module kernels, which key the library replay
-# (docs/decisions/0048-library-environment-replay.md), go to the log of every build.
+# bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md).
+# qed-modcheck and the counted module kernels key the library replay
+# (docs/decisions/0048-library-environment-replay.md): the image must have exactly the SHA-256
+# that deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too.
 bubblewrap="$(sed -n 's/^ARG BUBBLEWRAP_VERSION=//p' deploy/verify/Dockerfile)"
 [[ -n "$bubblewrap" ]] || fail "deploy/verify/Dockerfile pins no BUBBLEWRAP_VERSION"
-keyed=(/opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
-  /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/lean4lean/v4.33.1/bin/qed-lean4lean)
+keyed_file=deploy/verify/keyed-binaries.sha256
+mapfile -t expected <"$keyed_file"
+keyed=()
+for line in "${expected[@]}"; do
+  [[ "$line" =~ ^[0-9a-f]{64}\ \ (/opt/[^ ]+)$ ]] || fail "$keyed_file has a line that is no SHA-256 and path: $line"
+  keyed+=("${BASH_REMATCH[1]}")
+done
+((${#keyed[@]} > 0)) || fail "$keyed_file names no binary"
 # shellcheck disable=SC2016 # the image's shell expands these
 checks='set -e
 git --version
@@ -110,9 +117,12 @@ echo toolchains'
 out="$(confined --tmpfs /tmp --env HOME=/tmp --env "BUBBLEWRAP_VERSION=$bubblewrap" --entrypoint /bin/sh "$ref" \
   -c "$checks")" || fail "the shell, git, bubblewrap or a toolchain does not start in $ref: $out"
 [[ "$out" == *toolchains ]] || fail "the toolchain check in $ref ended early: $out"
-for binary in "${keyed[@]}"; do
-  line="$(grep -E "^[0-9a-f]{64}  $binary\$" <<<"$out")" || fail "$ref gave no SHA-256 of $binary: $out"
-  echo "sha256: $line"
+for line in "${expected[@]}"; do
+  binary="${line#*  }"
+  actual="$(grep -E "^[0-9a-f]{64}  $binary\$" <<<"$out")" || fail "$ref gave no SHA-256 of $binary: $out"
+  [[ "$actual" == "$line" ]] ||
+    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names; the library replay is keyed by it"
+  echo "sha256: $actual"
 done
 echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and both Lean toolchains with their kernels, exporters and module checkers"
 

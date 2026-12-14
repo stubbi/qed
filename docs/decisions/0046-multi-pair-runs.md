@@ -430,6 +430,8 @@ nodes full and queues short, which is what the lower bound needs.
    CI installs a pinned bubblewrap and runs `tests/batch.rs` as a user other than root with
    `QED_REQUIRE_SANDBOX_TESTS` set. #280 does this with Debian's `bubblewrap` 0.8.0-2+deb12u1 from
    the image's snapshot: the same file, checked by SHA-256, in the image's final stage and in CI.
+   Its CVE-2026-87766 is not reachable in a batch pod (ADR 0007, decision 1); bubblewrap 0.12 or
+   later comes before step 4.
    Qualify under the pinned runsc: the namespaces,
    `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
    production, and record that runsc reports `f_favail` for the volume. Saves case A, then case

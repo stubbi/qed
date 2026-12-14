@@ -877,7 +877,15 @@ also run `qed-verify batch` itself, which runs nothing for a plan with another S
 member could see. Their results so far are native Linux namespaces, not runsc. The verifier image
 installs bubblewrap in its final stage only, so the stages that build the kernels and
 `qed-modcheck` do not change with it; its smoke test checks the version, that `bwrap` is not
-setuid, and logs the SHA-256 of `qed-modcheck` and of the counted module kernels.
+setuid, and that `qed-modcheck` and the counted module kernels have the SHA-256 of
+`deploy/verify/keyed-binaries.sha256`. Bubblewrap 0.8.0-2+deb12u1 has CVE-2026-87766, fixed in
+0.12.0 and left open in Debian bookworm: setting up the sandbox, bubblewrap follows a parent link
+under the new root, and a link to `/oldroot/...` reaches the host as the supervisor. It is not
+reachable here, because every bind under a hidden or covered directory must be its own canonical
+path and everything else bubblewrap makes is on a fresh tmpfs (ADR 0007, decision 1); the corpus
+leaves such a link in one batch for the next. The move to 0.12 or later comes before members run
+at once (ADR 0046, step 4). A member ended at its time limit leaves nothing running either: a
+writer it started in a session of its own writes nothing after the limit.
 
 **What a batch pod changes, once built** (ADR 0046, "What one pod shared by N members changes"):
 members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a

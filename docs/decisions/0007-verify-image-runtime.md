@@ -33,13 +33,24 @@ even one that changes only the site, every release would look like a new verifie
    tests with, and no newer glibc than the runtime has. Since ADR 0046 the final stage also has
    bubblewrap, for the sandbox of each member of a batch pod: the snapshot's package at a pinned
    version, checked against its SHA-256, not setuid. Only the final stage installs it, so the
-   stages that build the kernels and `qed-modcheck` do not change with it.
+   stages that build the kernels and `qed-modcheck` do not change with it. The pinned 0.8.0-2+deb12u1
+   has CVE-2026-87766 (GHSA-pxhw-h44j-8pfx), fixed upstream in 0.12.0, which Debian leaves open in
+   bookworm ("intrusive backport"): when bubblewrap makes what it mounts under the new root, it
+   follows a parent link, and a link to `/oldroot/...` reaches the host as the user who started it.
+   In a batch pod that is the supervisor, which owns the report. It is not reachable there: every
+   path a member's sandbox binds under a hidden or covered directory must be its own canonical
+   path, which covers every parent bubblewrap makes for it (`local::nested_hidden`); everything
+   else bubblewrap makes is on a fresh tmpfs; the members of a pod run one after another; and the
+   path claims keep a concurrent batch from writing a parent of a path another batch binds.
+   `tests/batch.rs` holds this with a link to `/oldroot` that one batch leaves for the next. The
+   move to bubblewrap 0.12 or later comes before ADR 0046's step 4.
 2. `scripts/smoke-image.sh` checks the image the way step pods use it: it runs as 65534:65534 on a
    read-only root with no capabilities and no network; `qed-verify --version` names the commit and
    tag; `/bin/sh`, `git`, and `lean` and `lake` of both toolchains start; the exporters and the
-   kernels the environments name are there; bubblewrap is the pinned package and not setuid. It
-   logs the SHA-256 of `qed-modcheck` and of the counted module kernels, which key the library
-   replay (ADR 0048).
+   kernels the environments name are there; bubblewrap is the pinned package and not setuid. The
+   SHA-256 of `qed-modcheck` and of the counted module kernels, which key the library replay
+   (ADR 0048), must be the ones `deploy/verify/keyed-binaries.sha256` names: a change that moves
+   one moves that file in the same pull request.
 3. The Images workflow publishes the verify image only when one of its own inputs changed since the
    last successful release: `VERIFY_PATHS` in `.github/workflows/images.yaml` (the workspace
    manifests and lock file, `crates/qed-core` without its database modules `db` and `read`,

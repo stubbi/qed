@@ -37,11 +37,12 @@ if [[ "$*" == *'--entrypoint /usr/local/bin/qed-verify'* ]]; then
 fi
 if [[ "${rest[0]}" == -c && "${rest[1]}" == *'echo toolchains'* ]]; then
   [[ " $* " == *" --env BUBBLEWRAP_VERSION=$BUBBLEWRAP "* ]] || { echo "bubblewrap is not $BUBBLEWRAP" >&2; exit 1; }
-  for b in /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck \
-      /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/lean4lean/v4.33.1/bin/qed-lean4lean; do
+  while read -r sum b; do
     [[ "${rest[1]}" == *" $b"* ]] || continue
-    [[ "$b" == "${NO_HASH:-}" ]] || echo "$(printf '%064d' 7)  $b"
-  done
+    [[ "$b" == "${NO_HASH:-}" ]] && continue
+    [[ "$b" == "${WRONG_HASH:-}" ]] && sum="$(printf '%064d' 7)"
+    echo "$sum  $b"
+  done <deploy/verify/keyed-binaries.sha256
   echo toolchains; exit 0
 fi
 if [[ "${rest[0]}" == run ]]; then
@@ -149,14 +150,20 @@ class SmokeVerify(unittest.TestCase):
         result = self.smoke(SMOKE_JOBS="4")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"bubblewrap {BUBBLEWRAP} and both Lean toolchains", result.stdout)
-        logged = re.findall(r"^sha256: [0-9a-f]{64}  (\S+)$", result.stdout, re.M)
-        self.assertEqual(logged, ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
-                                  "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
+        logged = re.findall(r"^sha256: ([0-9a-f]{64}  \S+)$", result.stdout, re.M)
+        self.assertEqual(logged, (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())
+        self.assertEqual([line.split("  ")[1] for line in logged],
+                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
 
-    def test_a_missing_hash_or_another_bubblewrap_fails_the_smoke_test(self):
+    def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
         result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("gave no SHA-256 of /opt/lean4lean/v4.33.1/bin/qed-lean4lean", result.stderr)
+        result = self.smoke(SMOKE_JOBS="4", WRONG_HASH="/opt/qed-export/v4.36.0/bin/qed-modcheck")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"/opt/qed-export/v4.36.0/bin/qed-modcheck in qed-verify:smoke has SHA-256 {7:064d}",
+                      result.stderr)
         result = self.smoke(SMOKE_JOBS="4", BUBBLEWRAP="0.9.0-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("bubblewrap is not 0.9.0-1", result.stderr)

@@ -371,6 +371,78 @@ fn a_link_left_in_one_batch_never_reaches_the_next() {
     as_alone(&second, &r, 0);
 }
 
+/// Review of #280, round 1, L1: CVE-2026-87766. bubblewrap before 0.12.0 follows a parent link
+/// when it makes what it mounts under the new root, and a link to `/oldroot/...` reaches the host
+/// there, as the user who started it: in a batch pod the supervisor, which owns the report. A link
+/// one member left in its writable directory never gets that far: every bind under a hidden
+/// directory must be its own canonical path, so the later sandbox is refused before bubblewrap
+/// runs, and nothing reaches the report directory.
+#[test]
+fn a_link_into_oldroot_left_in_one_batch_never_reaches_the_report() {
+    if !nested() {
+        return;
+    }
+    let mut first = Batch::new();
+    let target = first.root.path().join("report-2");
+    first.add(
+        &format!(
+            "ln -s /oldroot{} x && ln -s /oldroot{}/m0.log y && echo planted",
+            target.display(),
+            target.display()
+        ),
+        0,
+    );
+    first.run();
+    assert!(first.log(0).contains("planted"));
+    let mut second = first.next("report-2");
+    second.add(HONEST, 0);
+    let out = second.dir(0).join("out");
+    second.members[0]
+        .ro
+        .extend([out.join("x/sub"), out.join("y")]);
+    let r = second.run();
+    let error = r.members[0].outcome().sandbox_error.unwrap_or_default();
+    assert!(error.contains("cannot be resolved"), "{r:?}");
+    let mut left: Vec<String> = std::fs::read_dir(&target)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["m0.log", "report.json"],
+        "only the supervisor wrote the report directory"
+    );
+    assert_eq!(std::fs::read(batch::log_path(&target, 0)).unwrap(), b"");
+}
+
+/// Review of #280, round 1, L2: a member ended at its time limit leaves nothing running. A writer
+/// it started in a session of its own, with its output closed, writes nothing more once the
+/// member's limit has ended it.
+#[test]
+fn nothing_a_member_starts_outlives_its_time_limit() {
+    if !nested() {
+        return;
+    }
+    let mut b = Batch::new();
+    b.add(
+        "setsid sh -c 'while :; do echo x >> leak; sleep 0.05; done' </dev/null >/dev/null 2>&1 & \
+         sleep 600",
+        0,
+    );
+    b.members[0].timeout_ms = 1_000;
+    b.add("sleep 1; echo done", 0);
+    let r = b.run();
+    assert!(r.members[0].timed_out, "{r:?}");
+    assert_eq!(r.members[1].exit_code, Some(0));
+    let leak = b.dir(0).join("out/leak");
+    let size = || std::fs::metadata(&leak).map(|m| m.len()).unwrap_or(0);
+    assert!(size() > 0, "the writer ran while its member did");
+    let ended = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(), ended, "a process outlived its member's time limit");
+}
+
 /// Inodes free to an unprivileged writer on the filesystem of `path`.
 fn free_inodes(path: &std::path::Path) -> u64 {
     use std::os::unix::ffi::OsStrExt;
