@@ -7,6 +7,7 @@
 //! using the verifier image's filesystem (ADR 0006).
 
 mod batch;
+mod library_root;
 mod runsc;
 
 use std::collections::BTreeMap;
