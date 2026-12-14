@@ -1,7 +1,9 @@
 use serde_json::json;
 
 use super::*;
-use crate::db::jobs::{claim_within, complete, retry_fault};
+use crate::db::jobs::{
+    RoomWait, claim_within, complete, release_expired, release_held, retry_fault, wait_for_room,
+};
 
 /// An account that sends verification batches.
 async fn account(pool: &PgPool, handle: &str) -> Uuid {
@@ -515,6 +517,65 @@ async fn a_member_that_leaves_its_group_runs_alone_and_counts_as_its_own_run() {
     .await
     .unwrap();
     assert_eq!(runs, 2);
+}
+
+/// Review of #274, round 2: a member sent to run alone keeps its mark on every way back to the
+/// queue: a wait for room, a stopping worker's release, a lease that ran out, a retried fault.
+/// None of them makes it a lead or a follower again.
+#[tokio::test]
+async fn a_mark_to_run_alone_survives_every_way_back_to_the_queue() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let lead = item(&pool, a, "e1", "statement").await;
+    let member = item(&pool, a, "e1", "statement").await;
+    let (_, followers) = lead_and_followers(&pool, lead).await;
+    assert_eq!(followers, [member]);
+    assert!(complete(&pool, lead, "w").await.unwrap());
+    assert!(requeue_alone(&pool, member, "w").await.unwrap());
+    let claim_member = || async {
+        edit(
+            &pool,
+            "update jobs set run_after = now() - interval '1 minute', max_attempts = 9
+             where id = $1",
+            member,
+        )
+        .await;
+        let job = claim_within(&pool, "w", &verify(), &m(), 60, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.id, member);
+        assert!(group_key(&pool, "w", &job).await.unwrap().is_none());
+        job
+    };
+    let marked = || async {
+        sqlx::query_scalar::<_, bool>("select alone_only from jobs where id = $1")
+            .bind(member)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    claim_member().await;
+    let waited = wait_for_room(&pool, member, "w", "no room", 0, 3600).await;
+    assert!(matches!(waited, Ok(Some(RoomWait::Queued { .. }))));
+    assert!(marked().await, "a wait for room");
+    claim_member().await;
+    assert_eq!(release_held(&pool, "w", "stopped", &[]).await.unwrap(), 1);
+    assert!(marked().await, "a stopping worker's release");
+    claim_member().await;
+    edit(
+        &pool,
+        "update jobs set lease_expires_at = now() - interval '1 second' where id = $1",
+        member,
+    )
+    .await;
+    release_expired(&pool).await.unwrap();
+    assert!(marked().await, "a lease that ran out");
+    claim_member().await;
+    assert!(retry_fault(&pool, member, "w", "a fault").await.unwrap());
+    assert!(marked().await, "a retried fault");
 }
 
 /// The follower claim runs under the claim lock of every worker. With 60,000 ready items of one

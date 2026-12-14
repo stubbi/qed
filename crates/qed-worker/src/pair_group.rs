@@ -9,10 +9,12 @@
 //! Every run alone counts as the run it is. The lead's own exclusions are checked before any
 //! follower is claimed. A follower that cannot run in the group, and a member that a batch
 //! sharing a sandbox gave no outcome of its own, go back to the queue without using an attempt and
-//! never join a group again (`jobs::requeue_alone`); the normal claim then runs them alone. A
-//! member left alone leaves its group before it runs. Each member's lease is renewed until its
-//! own record is written.
+//! never join a group again (`jobs::requeue_alone`); the normal claim then runs them alone. Such a
+//! member goes back as soon as the group sends it alone, while the others go on. A member left
+//! alone leaves its group before it runs. Each member's lease is renewed until its own record is
+//! written, or until it is back in the queue.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +31,49 @@ use crate::verify::{self, DbObserver, Inspected, Prepared, WorkDir};
 
 mod settings;
 pub use settings::Settings;
+
+/// The bytes of members' logs from shared batches a worker holds at most, in its `/tmp`, until
+/// each outcome is known to be the member's own (ADR 0046, decision 5). Production's `/tmp` is an
+/// emptyDir of 2 GiB, past which the kubelet evicts the pod; this leaves half of it.
+pub const HELD_LOGS_PER_WORKER: u64 = 1 << 30;
+const _: () = assert!(
+    HELD_LOGS_PER_WORKER < 2 << 30,
+    "below the worker's 2 GiB /tmp"
+);
+
+/// One group run's share of [`HELD_LOGS_PER_WORKER`], for a worker with these slots per cost
+/// class (`QED_CLASSES`). A worker runs at most one group run per slot, so the shares never add up
+/// to more, and one group's logs never make a member of another group run alone.
+pub fn held_log_share(classes: &std::collections::BTreeMap<String, usize>) -> u64 {
+    let slots: usize = classes.values().sum();
+    HELD_LOGS_PER_WORKER / slots.max(1) as u64
+}
+
+/// The jobs this worker holds that a pair group sent to run alone and that are not back in the
+/// queue yet. A member is noted the moment its group sends it alone, before anything is awaited,
+/// so that a worker that stops puts it back with its mark (`jobs::release_held`) even when the
+/// stop cut its put-back short.
+#[derive(Default)]
+pub struct SentAlone(Mutex<HashSet<Uuid>>);
+
+impl SentAlone {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<Uuid>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn note(&self, job: Uuid) {
+        self.lock().insert(job);
+    }
+
+    fn forget(&self, job: Uuid) {
+        self.lock().remove(&job);
+    }
+
+    /// The jobs noted and not yet back in the queue.
+    pub fn held(&self) -> Vec<Uuid> {
+        self.lock().iter().copied().collect()
+    }
+}
 
 /// The group key of `job`, when it may lead a group. Any doubt runs it alone. A job of an
 /// environment whose library replay is pending (ADR 0048) leads none: it runs alone, which holds
@@ -168,14 +213,131 @@ async fn leave_and_run_alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> an
     alone(app, job, p).await
 }
 
-/// Put a member back in the queue to run alone, without using its attempt.
-async fn put_back(app: &App, job: &jobs::Job, why: &str) {
+/// Put a member back in the queue to run alone, without using its attempt. Returns whether it
+/// went back (`false`: another worker has it), or `None` when the write failed.
+async fn put_back(app: &App, job: &jobs::Job, why: &str) -> Option<bool> {
     match jobs::requeue_alone(&app.pool, job.id, &app.config.worker_id).await {
         Ok(true) => {
-            tracing::info!(job = %job.id, why, "a member of a pair group goes back to the queue to run alone")
+            tracing::info!(job = %job.id, why, "a member of a pair group goes back to the queue to run alone");
+            Some(true)
         }
-        Ok(false) => tracing::warn!(job = %job.id, why, "a member to put back was no longer held"),
-        Err(error) => tracing::error!(job = %job.id, %error, "putting a member back failed"),
+        Ok(false) => {
+            tracing::warn!(job = %job.id, why, "a member to put back was no longer held");
+            Some(false)
+        }
+        Err(error) => {
+            tracing::error!(job = %job.id, %error, "putting a member back failed");
+            None
+        }
+    }
+}
+
+/// Put back a member that a shared batch sent to run alone, and stop renewing its lease. Returns
+/// whether this worker is done with the job: it went back, or another worker has it. After a
+/// failed write the job stays noted in [`SentAlone`] and its lease is still renewed.
+async fn send_back(app: &App, k: usize, job: &jobs::Job, why: &str, leases: &Leases) -> bool {
+    let Some(back) = put_back(app, job, why).await else {
+        return false;
+    };
+    if back {
+        crate::metrics::pair_group_reruns_alone();
+    }
+    leases.done(k);
+    app.sent_alone.forget(job.id);
+    true
+}
+
+/// Why a member goes back when its put-back failed while its group ran.
+const SENT_ALONE: &str = "a batch sharing a sandbox gave it no outcome of its own";
+
+/// Hears from the group which members a shared batch sent to run alone, and puts each back in the
+/// queue at once, while the other members go on (ADR 0046, decision 5). A refusal for room says
+/// nothing about the member: such a member waits for room with the others when the group run
+/// ends, as every member of a refused run does.
+struct SendBack<'a> {
+    jobs: Vec<Uuid>,
+    noted: &'a SentAlone,
+    state: Mutex<Sending>,
+    woken: tokio::sync::Notify,
+}
+
+struct Sending {
+    /// Members sent alone for a cause of their own or of the batch, never only the room.
+    alone: Vec<bool>,
+    /// Those not yet put back, with why.
+    waiting: Vec<(usize, String)>,
+}
+
+impl<'a> SendBack<'a> {
+    fn new(jobs: Vec<Uuid>, noted: &'a SentAlone) -> SendBack<'a> {
+        SendBack {
+            state: Mutex::new(Sending {
+                alone: vec![false; jobs.len()],
+                waiting: vec![],
+            }),
+            jobs,
+            noted,
+            woken: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Sending> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Which members the group sent alone for a cause other than the room.
+    fn alone(&self) -> Vec<bool> {
+        self.lock().alone.clone()
+    }
+
+    /// Put back each member as soon as the group sends it alone, until `ended` is set and what
+    /// it sent before is handled. Returns which members this worker is done with.
+    async fn put_back_each(
+        &self,
+        app: &App,
+        members: &[Member<'_>],
+        leases: &Leases,
+        ended: &AtomicBool,
+    ) -> Vec<bool> {
+        let mut done = vec![false; members.len()];
+        loop {
+            let last = ended.load(Ordering::SeqCst);
+            let waiting = std::mem::take(&mut self.lock().waiting);
+            for (k, why) in waiting {
+                done[k] = send_back(app, k, &members[k].job, &why, leases).await;
+            }
+            if last {
+                return done;
+            }
+            self.woken.notified().await;
+        }
+    }
+
+    /// The group run has ended: the last round of `put_back_each` follows.
+    fn end(&self, ended: &AtomicBool) {
+        ended.store(true, Ordering::SeqCst);
+        self.woken.notify_one();
+    }
+}
+
+impl qed_verify::group::SentAlone for SendBack<'_> {
+    fn sent_alone(&self, position: usize, why: &str, error: Option<&anyhow::Error>) {
+        if error.is_some_and(|e| crate::room::no_room(e).is_some()) {
+            return;
+        }
+        let Some(&job) = self.jobs.get(position) else {
+            return;
+        };
+        {
+            let mut s = self.lock();
+            if s.alone[position] {
+                return;
+            }
+            s.alone[position] = true;
+            self.noted.note(job);
+            s.waiting.push((position, why.to_string()));
+        }
+        self.woken.notify_one();
     }
 }
 
@@ -223,7 +385,15 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
     let leases = Leases::renew(app, members);
     let s = &app.config.pair_groups;
     let executor = crate::room::Watched::new(app.executor.as_ref());
-    let pair_group = PairGroup::new(&executor, members.len(), s.window, s.settle);
+    let sending = SendBack::new(members.iter().map(|m| m.job.id).collect(), &app.sent_alone);
+    let pair_group = PairGroup::new(
+        &executor,
+        members.len(),
+        s.window,
+        s.settle,
+        held_log_share(&app.config.classes),
+    )
+    .telling(&sending);
     let handles: Vec<_> = (0..members.len()).map(|k| pair_group.member(k)).collect();
     let observers: Vec<_> = members
         .iter()
@@ -285,11 +455,28 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
         .zip(members)
         .map(|(c, m)| (c, &m.pair))
         .collect();
-    let outs = run_pair_group(&pair_group, &pairs).await;
+    let ended = AtomicBool::new(false);
+    let (outs, sent_back) = tokio::join!(
+        async {
+            let outs = run_pair_group(&pair_group, &pairs).await;
+            sending.end(&ended);
+            outs
+        },
+        sending.put_back_each(app, members, &leases, &ended),
+    );
     app.executor.finish(work.path()).await;
+    // A member already back in the queue may be running alone by now, even on this worker: nothing
+    // here touches its job again. One whose put-back failed goes back now, still marked, whatever
+    // else its run met.
+    let alone = sending.alone();
     if let Some(refusal) = executor.refused() {
         for (k, m) in members.iter().enumerate() {
-            if let Err(error) =
+            if sent_back[k] {
+                continue;
+            }
+            if alone[k] {
+                send_back(app, k, &m.job, SENT_ALONE, &leases).await;
+            } else if let Err(error) =
                 verify::wait_for_room(app, &m.job, m.prepared.run_id, &refusal).await
             {
                 fail(app, &m.job, Some(m.prepared.run_id), &error).await;
@@ -302,13 +489,20 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
     // renewed until its member's own record is written.
     let mut recorded = Vec::with_capacity(members.len());
     for (k, (m, out)) in members.iter().zip(outs).enumerate() {
+        if sent_back[k] {
+            continue;
+        }
+        if alone[k] {
+            send_back(app, k, &m.job, SENT_ALONE, &leases).await;
+            leases.done(k);
+            continue;
+        }
         let out = match out {
             _ if leases.lost(k) => Err(anyhow::anyhow!(
                 "the job's lease was lost during the run; another worker has it"
             )),
             MemberRun::RunAlone(why) => {
-                crate::metrics::pair_group_reruns_alone();
-                put_back(app, &m.job, &why).await;
+                send_back(app, k, &m.job, &why, &leases).await;
                 leases.done(k);
                 continue;
             }

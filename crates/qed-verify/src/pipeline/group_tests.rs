@@ -268,7 +268,7 @@ async fn grouped_runs(
             .collect(),
         batch,
     };
-    let group = PairGroup::new(&inner, scripts.len(), WINDOW, SETTLE);
+    let group = PairGroup::new(&inner, scripts.len(), WINDOW, SETTLE, u64::MAX);
     let executors: Vec<_> = (0..scripts.len()).map(|k| group.member(k)).collect();
     let contexts: Vec<Context<'_>> = works
         .iter()

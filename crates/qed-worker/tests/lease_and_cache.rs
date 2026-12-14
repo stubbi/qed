@@ -307,6 +307,7 @@ impl Harness {
             registry_packages: None,
             library_identities: Default::default(),
             library_replay: None,
+            sent_alone: Default::default(),
             pool: pool.clone(),
             config: config(
                 root.join("work"),

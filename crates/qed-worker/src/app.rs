@@ -33,6 +33,8 @@ pub struct App {
         std::collections::BTreeMap<String, Arc<crate::library_replay::Identity>>,
     /// The library replay `QED_LIBRARY_REPLAY` asks for, when there is one the worker can run.
     pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
+    /// Members of pair groups sent to run alone and not yet back in the queue (ADR 0046).
+    pub sent_alone: crate::pair_group::SentAlone,
 }
 
 impl App {
@@ -138,6 +140,7 @@ impl App {
             registry_packages,
             library_identities,
             library_replay,
+            sent_alone: Default::default(),
         })
     }
 }
@@ -311,6 +314,13 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
             .await?,
     );
     Ok(running)
+}
+
+/// Put back every job this worker holds, without using their attempts (`jobs::release_held`). A
+/// member that a pair group sent to run alone goes back with its mark (ADR 0046).
+pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
+    let alone = app.sent_alone.held();
+    jobs::release_held(&app.pool, &app.config.worker_id, why, &alone).await
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
@@ -907,7 +917,7 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(
-            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped")
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[])
                 .await
                 .unwrap(),
             4

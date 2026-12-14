@@ -542,6 +542,88 @@ async fn a_member_a_shared_batch_failed_goes_back_before_its_group_ends() {
     for job in [jobs[0], jobs[2]] {
         assert_eq!(ended(&s.pool, job).await.0, "done");
     }
+    assert!(
+        s.app.sent_alone.held().is_empty(),
+        "it is back in the queue"
+    );
+}
+
+/// Review of #274, round 2 (security L2): a worker that stops while a member its group sent alone
+/// is not back in the queue yet puts it back with its mark. The others go back as they would.
+#[tokio::test]
+async fn a_worker_that_stops_keeps_the_mark_of_a_member_sent_alone() {
+    let Some(s) = setup(2).await else {
+        return;
+    };
+    let a = account(&s.pool, "a").await;
+    let jobs = [
+        item(&s.pool, a, "proves it").await,
+        item(&s.pool, a, "proves it").await,
+    ];
+    for _ in jobs {
+        claim(&s).await;
+    }
+    s.app.sent_alone.note(jobs[0]);
+    assert_eq!(
+        crate::app::release_held(&s.app, "stopped").await.unwrap(),
+        2
+    );
+    for (k, job) in jobs.into_iter().enumerate() {
+        let (state, attempts, _, _) = ended(&s.pool, job).await;
+        assert_eq!((state.as_str(), attempts), ("queued", 0), "job {k}");
+        assert_eq!(member_state(&s.pool, job).await.1, k == 0, "job {k}");
+    }
+}
+
+/// The group's news reaches the worker at once: a member sent alone for a cause other than the
+/// room is noted before anything is awaited, once, and waits to be put back. A refusal for room
+/// is the cluster's: that member waits for room with the others, unless another batch failed it
+/// too.
+#[test]
+fn a_member_sent_alone_is_noted_at_once_and_a_room_refusal_is_not() {
+    use qed_verify::group::SentAlone as _;
+    let jobs: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let noted = super::SentAlone::default();
+    let sending = super::SendBack::new(jobs.clone(), &noted);
+    let no_room: anyhow::Error =
+        crate::room::NoRoom::new("no room", std::time::Duration::from_secs(1)).into();
+    sending.sent_alone(0, "the batch gave no outcome: no room", Some(&no_room));
+    assert!(noted.held().is_empty());
+    let failed = anyhow::anyhow!("the batch pod failed");
+    sending.sent_alone(1, "the batch gave no outcome", Some(&failed));
+    sending.sent_alone(1, "its sandbox in the batch did not run", None);
+    assert_eq!(noted.held(), [jobs[1]]);
+    sending.sent_alone(0, "it reached the batch's time limit", None);
+    let mut held = noted.held();
+    held.sort();
+    let mut expected = vec![jobs[0], jobs[1]];
+    expected.sort();
+    assert_eq!(held, expected);
+    assert_eq!(sending.alone(), [true, true, false]);
+    let waiting: Vec<usize> = sending.lock().waiting.iter().map(|(k, _)| *k).collect();
+    assert_eq!(waiting, [1, 0]);
+}
+
+/// A worker holds at most 1 GiB of members' logs, half of production's 2 GiB `/tmp`, whatever
+/// its slots: each group run gets an equal share.
+#[test]
+fn held_logs_stay_within_the_workers_bound() {
+    let production: std::collections::BTreeMap<String, usize> = [
+        ("S".to_string(), 1),
+        ("M".to_string(), 6),
+        ("L".to_string(), 1),
+        ("XL".to_string(), 0),
+    ]
+    .into();
+    assert_eq!(super::held_log_share(&production), 128 << 20);
+    for slots in [0, 1, 3, 8, 100, 4096] {
+        let classes = [("M".to_string(), slots)].into();
+        let share = super::held_log_share(&classes);
+        assert!(
+            share * slots.max(1) as u64 <= super::HELD_LOGS_PER_WORKER,
+            "{slots}"
+        );
+    }
 }
 
 /// Review of #274, round 2 (correctness L3, security L2): a room refusal later in the group run

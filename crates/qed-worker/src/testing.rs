@@ -85,6 +85,7 @@ pub fn app(
         registry_packages: None,
         library_identities: Default::default(),
         library_replay: None,
+        sent_alone: Default::default(),
     }
 }
 
