@@ -63,7 +63,7 @@ fn exit_1_without_a_kernel_verdict_is_a_fault() {
             "leanchecker found a problem in Fake\nuncaught exception: while replaying \
              declaration 'Fake.deep':\n(kernel) deep recursion detected, use `set_option \
              maxRecDepth <num>` to increase the limit\n",
-            "ran out of time, memory or stack (exit 1), which is no verdict: (kernel) deep",
+            "stopped before deciding (exit 1), which is no verdict: (kernel) deep",
         ),
         (
             "uncaught exception: (kernel) excessive memory consumption detected\n",
@@ -159,4 +159,105 @@ fn the_module_check_rejects_only_with_its_refusal() {
         module_check(&exited(2), "Fake: no part was read\n").0,
         StepVerdict::Fault
     );
+}
+
+/// lean4lean names the declaration before the kernel's error, after its header for the module:
+/// `at <declaration>: (kernel) …`. That is a verdict, as qed-leanchecker's `(kernel) …` line is,
+/// and a kernel error QED does not know is one too.
+#[test]
+fn a_lean4lean_kernel_error_on_exit_1_is_a_rejection() {
+    for (log, shown) in [
+        (
+            "lean4lean found a problem in Fake:\nat Fake.bad: (kernel) declaration type mismatch, \
+             'Fake.bad' has type\n  True\nbut it is expected to have type\n  False\n",
+            "at Fake.bad: (kernel) declaration type mismatch, 'Fake.bad' has type",
+        ),
+        (
+            "Fake:thmDecl Fake.slow: lean4lean took 1200\nlean4lean found a problem in Fake:\nat \
+             Fake.x: (kernel) unknown constant 'Fake.missing'\n",
+            "at Fake.x: (kernel) unknown constant 'Fake.missing'",
+        ),
+        (
+            "lean4lean found a problem in Fake:\nat Fake.p: (kernel) unsupported\n",
+            "at Fake.p: (kernel) unsupported",
+        ),
+        (
+            "lean4lean found a problem in Fake:\nat Fake.y: (kernel) type checker does not support \
+             loose bound variables, replace them with free variables before invoking it\n",
+            "(kernel) type checker does not support loose bound variables",
+        ),
+    ] {
+        let (verdict, why) = kernel(&exited(1), log);
+        assert_eq!(verdict, StepVerdict::Rejected, "{log}");
+        assert!(why.contains(shown), "{why}");
+    }
+}
+
+/// lean4lean's stops without a verdict: Lean's errors about the kernel's own resources, and the
+/// two lean4lean throws as `.other` with fixed words (`Inductive/Add.lean`, `TypeChecker.lean`).
+#[test]
+fn a_lean4lean_stop_on_exit_1_is_a_fault() {
+    for stop in [
+        "(kernel) deterministic timeout",
+        "(kernel) excessive memory consumption detected",
+        "(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
+        "(kernel) interrupted",
+        "(kernel) deep recursion: ElimNestedInductive.run.loop",
+        "(kernel) lean4lean does not support 'reduceBool Fake.n._nativeDecide_1' reduction",
+        "(kernel) lean4lean does not support 'reduceNat Fake.k' reduction",
+    ] {
+        let line = format!("at Fake.walk._proof_1_1: {stop}");
+        let log = format!(
+            "Fake:thmDecl Fake.slow: lean4lean took 1200\nlean4lean found a problem in \
+             Fake:\n{line}\n"
+        );
+        let (verdict, why) = kernel(&exited(1), &log);
+        assert_eq!(verdict, StepVerdict::Fault, "{log}");
+        assert!(
+            why.ends_with(&format!("which is no verdict: {line}")),
+            "{why}"
+        );
+    }
+}
+
+/// A declaration's name comes before lean4lean's message, and a name may hold any text. A name
+/// that holds kernel text can only make the line a verdict: a stop must be the whole message.
+#[test]
+fn a_lean4lean_line_whose_name_holds_kernel_text_keeps_the_stricter_outcome() {
+    for line in [
+        "at «Fake.a: (kernel) deterministic timeout»: (kernel) declaration has metavariables \
+         'Fake.a'",
+        "at «x: (kernel) deep recursion: ElimNestedInductive.run.loop»: (kernel) declaration type \
+         mismatch",
+        "at «a: (kernel) lean4lean does not support 'reduceBool b»: (kernel) lean4lean does not \
+         support 'reduceBool c' reduction",
+        "at Fake.t: (kernel) deterministic timeout»",
+    ] {
+        let log = format!("lean4lean found a problem in Fake:\n{line}\n");
+        assert_eq!(kernel(&exited(1), &log).0, StepVerdict::Rejected, "{log}");
+    }
+}
+
+/// One process replays several modules and goes on after a stop: a verdict on any of them
+/// rejects the root.
+#[test]
+fn a_lean4lean_verdict_after_a_stop_is_a_rejection() {
+    let log = "lean4lean found a problem in A:\nat A.x: (kernel) deterministic timeout\n\
+               lean4lean found a problem in B:\nat B.y: (kernel) declaration has metavariables \
+               'B.y'\n";
+    let (verdict, why) = kernel(&exited(1), log);
+    assert_eq!(verdict, StepVerdict::Rejected);
+    assert!(
+        why.ends_with("at B.y: (kernel) declaration has metavariables 'B.y'"),
+        "{why}"
+    );
+}
+
+/// A line that names a declaration but carries no kernel error says nothing about it.
+#[test]
+fn a_lean4lean_error_without_a_kernel_message_is_a_fault() {
+    let log = "lean4lean found a problem in Fake:\nat Fake.i: internal exception interrupt\n";
+    let (verdict, why) = kernel(&exited(1), log);
+    assert_eq!(verdict, StepVerdict::Fault);
+    assert!(why.contains("shows no kernel verdict"), "{why}");
 }
