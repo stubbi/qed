@@ -1389,19 +1389,26 @@ impl KubeExecutor {
                 .await;
         }
         let first = self.run_once(&cmd, log, asked, timings, policy).await?;
-        if first.out_of_memory.is_none() {
+        if !first.may_be_out_of_memory() {
             return Ok(first);
         }
         if asked >= most {
             return Ok(Outcome {
-                out_of_memory: Some(asked),
+                out_of_memory: first.out_of_memory.map(|_| asked),
                 ..first
             });
         }
         // A step that asked for less than it may use, its measured need or the step memory where
         // its command names more, and ran out of it runs once more with the most: what it asked
-        // for was too little, which says nothing about the step's inputs.
-        let _ = log.send(local::memory_retry_notice(asked, most)).await;
+        // for was too little, which says nothing about the step's inputs. An end with
+        // `RUNTIME_ERROR_EXIT` may be such a kill, and the step runs once more after it too. Its
+        // record says what it was.
+        let notice = if first.out_of_memory.is_some() {
+            local::memory_retry_notice(asked, most)
+        } else {
+            local::runtime_error_retry_notice(asked, most)
+        };
+        let _ = log.send(notice).await;
         let above_step_memory = most > spec::memory_bytes(&self.settings.step_memory)?;
         let again = match self
             .run_once(
@@ -1433,7 +1440,8 @@ impl KubeExecutor {
         };
         Ok(Outcome {
             out_of_memory: again.out_of_memory.map(|_| most),
-            ran_out_of_memory_at: Some(asked),
+            ran_out_of_memory_at: first.out_of_memory.map(|_| asked),
+            ran_again_after_runtime_error_at: first.runtime_error_exit.then_some(asked),
             wall_ms: first.wall_ms + again.wall_ms,
             ..again
         })

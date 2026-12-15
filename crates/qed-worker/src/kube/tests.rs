@@ -310,16 +310,21 @@ impl Cluster for FakeCluster {
             );
         }
         let _ = log.send(text.into_bytes()).await;
-        let ends_128 = self.ends_128.lock().unwrap().iter_mut().any(|(program, left)| {
-            let named = pod["containers"][0]["command"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a == program.as_str());
-            let ends = named && *left > 0;
-            *left -= usize::from(ends);
-            ends
-        });
+        let ends_128 = self
+            .ends_128
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .any(|(program, left)| {
+                let named = pod["containers"][0]["command"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == program.as_str());
+                let ends = named && *left > 0;
+                *left -= usize::from(ends);
+                ends
+            });
         Ok(Ran {
             outcome: if ends_128 {
                 ended_with_128(None)
@@ -2624,7 +2629,17 @@ async fn a_step_with_a_memory_retry_that_ended_with_128_runs_again_with_the_most
         let (o, log) = run(&exec, cmd).await;
         assert_eq!(o.exit_code, Some(0), "{reason:?}: {o:?}");
         assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+        assert_eq!(o.ran_again_after_runtime_error_at, Some(10 << 30));
+        assert!(!o.runtime_error_exit);
         assert!(!log.contains("used all of its"), "{log}");
+        assert!(
+            log.contains(
+                "[qed: the step ended with exit code 128 at 10240 MiB. 128 is the container \
+                 runtime's internal error code, which runsc 20261012.0 also gives a memory kill \
+                 under the systemd cgroup driver. It runs again with 16384 MiB]"
+            ),
+            "{log}"
+        );
         let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
         assert_eq!(asked, ["10240Mi", "16384Mi"], "{reason:?}");
         let timing = o.kubernetes_timing.as_ref().unwrap();
@@ -2639,6 +2654,7 @@ async fn a_step_with_a_memory_retry_that_ended_with_128_runs_again_with_the_most
     let (_root, exec, dir) = holding(cluster.clone(), |_| {});
     let (o, _) = run(&exec, step_in(&dir, &["a"], &[], Some(2 << 30))).await;
     assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(o.ran_again_after_runtime_error_at, Some(2 << 30));
     let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
     assert_eq!(asked, ["2048Mi", "14336Mi"]);
 }
@@ -2657,7 +2673,8 @@ async fn a_memory_retry_that_ends_with_128_again_ends_with_128() {
     let (o, _) = run(&exec, cmd).await;
     assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
     assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
-    assert!(!o.ok());
+    assert!(o.runtime_error_exit && !o.ok());
+    assert_eq!(o.ran_again_after_runtime_error_at, Some(10 << 30));
     let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
     assert_eq!(asked, ["10240Mi", "16384Mi"]);
 }
@@ -2673,6 +2690,7 @@ async fn exit_128_without_a_memory_retry_or_from_a_start_error_runs_once() {
     let (o, _) = run(&exec, step_in(&dir, &["a"], &[], None)).await;
     assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
     assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+    assert_eq!(o.ran_again_after_runtime_error_at, None);
     assert_eq!(cluster.jobs("step").len(), 1);
 
     cluster
@@ -2686,6 +2704,7 @@ async fn exit_128_without_a_memory_retry_or_from_a_start_error_runs_once() {
     };
     let (o, _) = run(&exec, cmd).await;
     assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert!(!o.runtime_error_exit);
     assert_eq!(cluster.jobs("step").len(), 2);
 }
 

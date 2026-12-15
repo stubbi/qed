@@ -348,15 +348,22 @@ async fn a_library_root_kernel_that_ended_with_128_runs_again() {
         replay_on(production_memory(), true, None, Some(("kernel-a", 2))).await;
     passed(&record);
     all_run_in_the_run_directory(&setup, &seen);
-    assert_eq!(memory_of(&setup, "kernel-a"), ["10240Mi", "16384Mi", "10240Mi"]);
+    assert_eq!(
+        memory_of(&setup, "kernel-a"),
+        ["10240Mi", "16384Mi", "10240Mi"]
+    );
     assert_eq!(memory_of(&setup, "kernel-b"), ["10240Mi"]);
     assert_eq!(seen.len(), 1 + KERNELS.len() + 1);
     let step = kernel_step(&record, "kernel-a");
     let fallback = step.outputs.get("shared_module_fallback").unwrap();
     assert_eq!(fallback["first"]["exit_code"], 128, "{fallback}");
+    assert_eq!(fallback["first"]["runtime_error_exit"], true, "{fallback}");
     assert_eq!(fallback["first"]["out_of_memory_limit_bytes"], Value::Null);
     assert_eq!(fallback["second"]["exit_code"], 0, "{fallback}");
-    for key in ["out_of_memory_limit_bytes", "earlier_attempt_out_of_memory_bytes"] {
+    for key in [
+        "out_of_memory_limit_bytes",
+        "earlier_attempt_out_of_memory_bytes",
+    ] {
         assert!(!step.outputs.contains_key(key), "{key}: {:?}", step.outputs);
     }
 
@@ -366,14 +373,29 @@ async fn a_library_root_kernel_that_ended_with_128_runs_again() {
     passed(&record);
     all_run_in_the_run_directory(&setup, &seen);
     assert_eq!(memory_of(&setup, "kernel-a"), ["10240Mi", "16384Mi"]);
+    let step = kernel_step(&record, "kernel-a");
+    assert_eq!(
+        step.outputs.get("earlier_attempt_runtime_error_exit_bytes"),
+        Some(&serde_json::json!(10u64 << 30))
+    );
+    assert!(
+        !step
+            .outputs
+            .contains_key("earlier_attempt_out_of_memory_bytes")
+    );
 }
 
 /// A root's kernel step that ends with 128 on every attempt is a fault, never a fail, and nothing
 /// says it ran out of memory.
 #[tokio::test]
 async fn a_library_root_kernel_that_ends_with_128_each_time_is_a_fault() {
-    let (record, _, setup) =
-        replay_on(production_memory(), true, None, Some(("kernel-a", usize::MAX))).await;
+    let (record, _, setup) = replay_on(
+        production_memory(),
+        true,
+        None,
+        Some(("kernel-a", usize::MAX)),
+    )
+    .await;
     assert_eq!(record.result, RunResult::Fault, "{}", record.reason);
     assert_eq!(
         memory_of(&setup, "kernel-a"),
@@ -381,11 +403,11 @@ async fn a_library_root_kernel_that_ends_with_128_each_time_is_a_fault() {
     );
     let step = kernel_step(&record, "kernel-a");
     assert_eq!(step.verdict, StepVerdict::Fault);
-    assert!(
-        step.reason
-            .starts_with("the kernel exited with 128, which is no verdict"),
-        "{}",
-        step.reason
+    assert_eq!(
+        step.reason,
+        "the kernel exited with 128, which is no verdict; 128 is the container runtime's \
+         internal error code, which runsc 20261012.0 also gives a memory kill under the systemd \
+         cgroup driver"
     );
     assert!(!step.reason.contains("out of memory"), "{}", step.reason);
 }
@@ -400,5 +422,8 @@ async fn exit_128_of_a_library_root_kernel_without_a_retry_is_a_fault() {
     assert_eq!(memory_of(&setup, "kernel-a"), ["14336Mi"]);
     let step = kernel_step(&record, "kernel-a");
     assert_eq!(step.verdict, StepVerdict::Fault);
-    assert_eq!(step.reason, "the kernel exited with 128, which is no verdict");
+    assert_eq!(
+        step.reason,
+        "the kernel exited with 128, which is no verdict"
+    );
 }

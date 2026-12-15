@@ -610,6 +610,16 @@ impl<'a> Recorder<'a> {
                     };
                     classify(&o, diagnostic, &self.ctx.work)
                 };
+                // A step that ran again after an end it may have had for its memory, and that
+                // ended with `RUNTIME_ERROR_EXIT`, says what that code is. Its verdict stays.
+                let ran_again = retried
+                    || o.ran_out_of_memory_at.is_some()
+                    || o.ran_again_after_runtime_error_at.is_some();
+                let r = if v == StepVerdict::Fault && o.runtime_error_exit && ran_again {
+                    format!("{r}; {}", local::RUNTIME_ERROR_WHY)
+                } else {
+                    r
+                };
                 (o, v, r)
             }
             Err(e) => (
@@ -637,6 +647,12 @@ impl<'a> Recorder<'a> {
         }
         if let Some(limit) = outcome.ran_out_of_memory_at {
             outputs.insert("earlier_attempt_out_of_memory_bytes".into(), json!(limit));
+        }
+        if let Some(limit) = outcome.ran_again_after_runtime_error_at {
+            outputs.insert(
+                "earlier_attempt_runtime_error_exit_bytes".into(),
+                json!(limit),
+            );
         }
         if let Some(timing) = &outcome.kubernetes_timing {
             outputs.insert("kubernetes_timing".into(), json!(timing));

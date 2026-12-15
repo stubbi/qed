@@ -1,6 +1,7 @@
 //! A resource fault in a shared module replay may reflect the size of the union of otherwise
 //! admissible import closures. Retry the complete list once as single-module processes, without
-//! changing the input, the memory limit, the binary, or what counts as acceptance.
+//! changing the input, the memory limit, the binary, or what counts as acceptance. An end the
+//! cluster's runtime also gives a memory kill (`Outcome::runtime_error_exit`) retries it too.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ fn attempt(outcome: &Outcome, mode: &str) -> Value {
         "exit_code": outcome.exit_code,
         "signal": outcome.signal,
         "out_of_memory_limit_bytes": outcome.out_of_memory,
+        "runtime_error_exit": outcome.runtime_error_exit,
         "timed_out": outcome.timed_out,
         "wall_ms": outcome.wall_ms,
         "cpu_ms": outcome.cpu_ms,
@@ -99,7 +101,7 @@ pub(super) async fn run(
         Ok(outcome) => outcome,
         Err(err) => return plain(Err(err)),
     };
-    if first.out_of_memory.is_none() || first.timed_out || first.sandbox_error.is_some() {
+    if !first.may_be_out_of_memory() || first.timed_out || first.sandbox_error.is_some() {
         return plain(Ok(first));
     }
 
@@ -158,10 +160,18 @@ pub(super) async fn run(
         cmd.replay_retry_deadline
     };
 
+    let notice = if first.out_of_memory.is_some() {
+        "shared import exceeded the memory limit; replaying every module separately".to_string()
+    } else {
+        format!(
+            "the shared replay ended with exit code 128. {}. It replays every module separately",
+            crate::local::RUNTIME_ERROR_WHY
+        )
+    };
     let _ = log
         .send(
             format!(
-                "\n[qed: shared import exceeded the memory limit; replaying every module separately]\n$ {}\n",
+                "\n[qed: {notice}]\n$ {}\n",
                 fallback.recorded_argv.join(" ")
             )
             .into_bytes(),
@@ -547,6 +557,44 @@ mod tests {
             assert!(!final_outcome.ok());
             assert!(run.retried);
         }
+    }
+
+    /// What runsc 20261012.0 under the systemd cgroup driver reports for a memory kill, as the
+    /// Kubernetes executor reads it (google/gvisor#14905).
+    fn runtime_error(wall_ms: u64) -> Outcome {
+        Outcome {
+            runtime_error_exit: true,
+            wall_ms,
+            ..complete(crate::local::RUNTIME_ERROR_EXIT)
+        }
+    }
+
+    /// An end the cluster's runtime also gives a memory kill retries the whole replay, as a memory
+    /// kill does, and is recorded as exit code 128. A second such end is final: no verdict.
+    #[tokio::test]
+    async fn a_runtime_error_exit_retries_the_whole_replay_and_a_second_is_final() {
+        let (run, commands) = execute(vec![runtime_error(3000), complete(0)], true).await;
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1].argv, ["single-module-loop", "One", "Two"]);
+        assert_eq!(commands[1].memory, commands[0].memory);
+        assert!(run.retried);
+        assert!(run.outcome.unwrap().ok());
+        let evidence = run.evidence.unwrap();
+        assert_eq!(evidence["first"]["exit_code"], 128);
+        assert_eq!(evidence["first"]["runtime_error_exit"], true);
+        assert_eq!(evidence["first"]["out_of_memory_limit_bytes"], Value::Null);
+        assert_eq!(evidence["second"]["runtime_error_exit"], false);
+
+        let (run, commands) = execute(vec![runtime_error(1000), runtime_error(1000)], true).await;
+        assert_eq!(commands.len(), 2);
+        let last = run.outcome.unwrap();
+        assert_eq!((last.exit_code, last.out_of_memory), (Some(128), None));
+        assert!(last.runtime_error_exit && !last.ok());
+
+        // Exit 128 that the executor does not report so, a local process's own, is final.
+        let (run, commands) = execute(vec![complete(128)], true).await;
+        assert_eq!(commands.len(), 1);
+        assert!(!run.retried);
     }
 
     #[tokio::test]
