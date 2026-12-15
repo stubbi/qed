@@ -326,33 +326,32 @@ and the step memory of a run.
   kill so. Its record says it ended with 128, never that it ran out of memory, and a last attempt
   that ends so is a fault. `RULES` 4 makes this part of the key: under 3 root
   `FormalConjectures.ErdosProblems.«184»..` faulted so on each of its three attempts (15 Dec 2026).
-- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the
-  result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
-  image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
-  SHA-256 of `qed-modcheck`, each counted module kernel with its command and the SHA-256 of its
-  binary, and the version of QED's own rules that run and judge a root,
-  `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is final; a fault
-  is tried again, three attempts in all; a wait for room uses no attempt. A run cut off without a
-  record for a reason outside the root is an interruption: a worker told to stop puts the root
-  back; a killed worker's root is taken over when its lease runs out, or put back by a worker that
-  replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first 40 of a
-  root use no attempt; after that a takeover or a refused retry uses one, so a root that itself
-  stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under other
-  kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet (ADR
-  0048, decision 4). A failed root stops the
-  replay, and no run in the image lists. So a root fails only on a verdict its log shows:
-  `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error that is not one of
-  the kernel's stops, the import refusing a name declared twice, or the replay's check of an
-  inductive type. qed-leanchecker prints the kernel's error at the start of a line, lean4lean
-  after `at <declaration>: `, and its error is read from the first `: (kernel) ` of any line,
-  since a name may hold a newline. The stops are the kernel running out of time, memory or stack,
-  and lean4lean's `deep recursion: <loop>` and `lean4lean does not support '<reduction>'
-  reduction`; in lean4lean's line a stop must be the whole message. Exit 1 without a verdict, as
-  on a file Lean could not read, is a fault, and a verdict on any line wins over a stop.
-  A root that faulted on each of its attempts stops the replay too: no set can cover the image,
-  and the held verify jobs run without one. A root that failed wrongly keeps its row; the way
-  back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and a new replay under it
-  (ADR 0048).
+- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the result,
+  the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of
+  `library_replays` keys it by the image's digest, `kernels_sha256` (the SHA-256 of the profile's
+  name, the toolchain, the SHA-256 of `qed-modcheck`, each counted module kernel with its command
+  and the SHA-256 of its binary, and the version of QED's own rules that run and judge a root,
+  `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is
+  final; a fault is tried again, three attempts in all; a wait for room uses no attempt. A run cut
+  off without a record for a reason outside the root is an interruption: a worker told to stop puts
+  the root back; a killed worker's root is taken over when its lease runs out, or put back by a
+  worker that replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first
+  40 of a root use no attempt; after that a takeover or a refused retry uses one, so a root that
+  itself stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under
+  other kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet
+  (ADR 0048, decision 4). A failed root stops the replay, and no run in the image lists. So a root
+  fails only on a verdict its log shows: `qed-modcheck`'s refusal, or, from a kernel that exits 1, a
+  `(kernel)` error that is not one of the kernel's stops, the import refusing a name declared twice,
+  or the replay's check of an inductive type. qed-leanchecker prints the kernel's error at the start
+  of a line, lean4lean after `at <declaration>: `, and its error is read from the first
+  `: (kernel) ` of any line, since a name may hold a newline. The stops are the kernel running out
+  of time, memory or stack, and lean4lean's `deep recursion: <loop>` and
+  `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
+  message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
+  any line wins over a stop. A root that faulted on each of its attempts stops the replay too: no
+  set can cover the image, and the held verify jobs run without one. A root that failed wrongly
+  keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
+  a new replay under it (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
   seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
   kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run

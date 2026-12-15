@@ -177,16 +177,17 @@ Three facts follow.
    runs ends in a worker restart, and each restart abandons the worker's other runs, at most two
    while the replay holds a run's room; each abandoned verify job uses one of its five attempts.
 
-   The cap is a backstop. Both replays so far ended without a set within 35 to 50 minutes, most
-   likely because worker restarts used up a root's three attempts, and the restarts' cause is not
-   known yet. From 07:43 to 10:14 on 14 Dec 2026 seven worker processes started, one every 21.5
-   minutes, with gaps of 12 to 20 minutes. If restarts come at random at a mean interval `m`, a
-   run of `d` minutes is cut off with probability `1 - exp(-d / m)`, and a root ends as a fault
-   after 43 cut-off runs in a row. At one restart every 21.5 minutes a 26-minute Formal
-   Conjectures root reaches the cap about once in 4 million, and root 18, about 50 minutes with
-   its 16 GiB retry, 1 time in 83. At one every 16 minutes root 18 reaches it 1 time in 7. So a
-   replay with roots of that length waits for the restarts' cause to be fixed, and runs with
-   `shared` roots of a few minutes (decision 6).
+   The cap is a backstop for worker restarts, whose cause is not known yet. Restarts did not end
+   the replays of 13 to 15 Dec 2026. Under `RULES` 1 and 2 every kernel step of a root faulted
+   before it ran, as it named no path in the run (decision 2). Under `RULES` 3 the runtime ended
+   one root's kernel step with exit code 128 on each attempt (decision 2). From 07:43 to 10:14 on
+   14 Dec 2026 seven worker processes started, one every 21.5 minutes, with gaps of 12 to 20
+   minutes. If restarts come at random at a mean interval `m`, a run of `d` minutes is cut off with
+   probability `1 - exp(-d / m)`, and a root ends as a fault after 43 cut-off runs in a row. At one
+   restart every 21.5 minutes a 26-minute Formal Conjectures root reaches the cap about once in 4
+   million, and root 18, about 50 minutes with its 16 GiB retry, 1 time in 83. At one every 16
+   minutes root 18 reaches it 1 time in 7. So a replay with roots of that length waits for the
+   restarts' cause to be fixed, and runs with `shared` roots of a few minutes (decision 6).
 
    A failed root stops the replay: no run in the image can list. So does a root that
    faulted on each of its three attempts, since no set can cover the plan without it: the replay
