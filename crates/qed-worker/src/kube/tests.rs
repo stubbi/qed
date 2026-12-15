@@ -134,6 +134,9 @@ struct FakeCluster {
     /// Run after a batch pod's supervisor with the batch's directory on the volume; a code it
     /// gives is the pod's exit code instead.
     after_batch: Option<fn(&Path) -> Option<i32>>,
+    /// Programs, each with a count of the step Jobs naming it in their command that end with
+    /// [`ended_with_128`] and no reason after they ran.
+    ends_128: Mutex<Vec<(String, usize)>>,
 }
 
 impl FakeCluster {
@@ -307,10 +310,24 @@ impl Cluster for FakeCluster {
             );
         }
         let _ = log.send(text.into_bytes()).await;
+        let ends_128 = self.ends_128.lock().unwrap().iter_mut().any(|(program, left)| {
+            let named = pod["containers"][0]["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == program.as_str());
+            let ends = named && *left > 0;
+            *left -= usize::from(ends);
+            ends
+        });
         Ok(Ran {
-            outcome: Outcome {
-                exit_code: Some(code),
-                ..Default::default()
+            outcome: if ends_128 {
+                ended_with_128(None)
+            } else {
+                Outcome {
+                    exit_code: Some(code),
+                    ..Default::default()
+                }
             },
             node: None,
         })
@@ -369,6 +386,7 @@ fn setup_with(
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -387,6 +405,10 @@ fn setup_with(
 /// A cluster whose steps run no process ([`FakeCluster::simulate`]), so it needs no sandbox, and a
 /// run directory with empty `in` and `out`.
 fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
+    setup_simulated_with(step, |_| {})
+}
+
+fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSettings)) -> Setup {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -411,10 +433,12 @@ fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
         after_batch: None,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
     settings.chunk_bytes = 1 << 16;
+    adjust(&mut settings);
     let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     Setup {
         _root: root,
@@ -423,6 +447,22 @@ fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
         staging,
         dir,
     }
+}
+
+/// A container that ended with exit code 128 and `reason`, as the executor reads the pod. On
+/// 15 Dec 2026 the cluster's runsc, release 20261012.0 under the systemd cgroup driver, reported
+/// memory kills so (google/gvisor#14905): containerd gives such an end the reason `Error`.
+fn ended_with_128(reason: Option<&str>) -> Outcome {
+    let mut terminated = serde_json::json!({"exitCode": 128});
+    if let Some(reason) = reason {
+        terminated["reason"] = reason.into();
+    }
+    let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!(
+        {"status": {"phase": "Failed", "containerStatuses": [{"name": "step", "ready": false,
+         "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": terminated}}]}}
+    ))
+    .unwrap();
+    cluster::outcome_of(&pod, 0, true)
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -707,6 +747,8 @@ struct HoldingCluster {
     lose_batches: Mutex<usize>,
     /// The lost batch pods are lost to a refusal for room.
     lose_for_room: Mutex<bool>,
+    /// The next step Jobs end with exit code 128, each with its reason ([`ended_with_128`]).
+    ends_128: Mutex<std::collections::VecDeque<Option<&'static str>>>,
 }
 
 impl HoldingCluster {
@@ -725,6 +767,7 @@ impl HoldingCluster {
             readback: Mutex::default(),
             lose_batches: Mutex::new(0),
             lose_for_room: Mutex::new(false),
+            ends_128: Mutex::default(),
         }
     }
 
@@ -826,6 +869,11 @@ impl Cluster for HoldingCluster {
         } else {
             None
         };
+        let ends_128 = if step && !oom {
+            self.ends_128.lock().unwrap().pop_front()
+        } else {
+            None
+        };
         if let Some(code) = code {
             let _ = log
                 .send(format!("fixture exit {code}\n").into_bytes())
@@ -838,6 +886,8 @@ impl Cluster for HoldingCluster {
                     out_of_memory: Some(0),
                     ..Default::default()
                 }
+            } else if let Some(reason) = ends_128 {
+                ended_with_128(reason)
             } else {
                 Outcome {
                     exit_code: Some(code.unwrap_or(0)),
@@ -2549,6 +2599,96 @@ async fn a_retry_above_the_step_memory_stays_within_the_runs_memory() {
     assert_eq!(asked, ["10240Mi", "12288Mi"]);
 }
 
+/// The executor of a library replay root's steps, at production's step memory and run memory.
+fn root_memory(cluster: Arc<HoldingCluster>) -> (tempfile::TempDir, KubeExecutor, PathBuf) {
+    holding(cluster, |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    })
+}
+
+/// A step with a memory retry whose container ended with exit code 128 and no reason, or
+/// containerd's generic `Error`, runs again with the most it may use, as after a memory kill: runsc
+/// 20261012.0 reports a memory kill so under the systemd cgroup driver. Nothing records that the
+/// step ran out of memory.
+#[tokio::test]
+async fn a_step_with_a_memory_retry_that_ended_with_128_runs_again_with_the_most() {
+    for reason in [None, Some("Error")] {
+        let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+        cluster.ends_128.lock().unwrap().push_back(reason);
+        let (_root, exec, dir) = root_memory(cluster.clone());
+        let cmd = Command {
+            retry_memory: Some(16 << 30),
+            ..step_in(&dir, &["a"], &[], None)
+        };
+        let (o, log) = run(&exec, cmd).await;
+        assert_eq!(o.exit_code, Some(0), "{reason:?}: {o:?}");
+        assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+        assert!(!log.contains("used all of its"), "{log}");
+        let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+        assert_eq!(asked, ["10240Mi", "16384Mi"], "{reason:?}");
+        let timing = o.kubernetes_timing.as_ref().unwrap();
+        assert_eq!(timing.attempts[0].job_exit_code, Some(128));
+        assert_eq!(timing.attempts[0].job_out_of_memory, Some(false));
+        assert_eq!(timing.attempts[1].job_exit_code, Some(0));
+    }
+
+    // A measured step, below the step memory, runs again with the step memory.
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().push_back(None);
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    let (o, _) = run(&exec, step_in(&dir, &["a"], &[], Some(2 << 30))).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["2048Mi", "14336Mi"]);
+}
+
+/// A retry that ends with 128 again is the step's end: exit code 128, which is no verdict, and
+/// never out of memory.
+#[tokio::test]
+async fn a_memory_retry_that_ends_with_128_again_ends_with_128() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().extend([None, None]);
+    let (_root, exec, dir) = root_memory(cluster.clone());
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["a"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+    assert!(!o.ok());
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "16384Mi"]);
+}
+
+/// Exit 128 of a step without a memory retry stays what it was: one Job, and exit code 128. So
+/// does a container that never started, which containerd reports as 128 with `StartError`: no
+/// process of the step used memory.
+#[tokio::test]
+async fn exit_128_without_a_memory_retry_or_from_a_start_error_runs_once() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().push_back(None);
+    let (_root, exec, dir) = root_memory(cluster.clone());
+    let (o, _) = run(&exec, step_in(&dir, &["a"], &[], None)).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+    assert_eq!(cluster.jobs("step").len(), 1);
+
+    cluster
+        .ends_128
+        .lock()
+        .unwrap()
+        .push_back(Some("StartError"));
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["b"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert_eq!(cluster.jobs("step").len(), 2);
+}
+
 /// What a step writes only to its scratch directories is not copied back: no Job but its own.
 #[tokio::test]
 async fn a_step_with_only_scratch_to_write_copies_nothing_back() {
@@ -2768,6 +2908,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {

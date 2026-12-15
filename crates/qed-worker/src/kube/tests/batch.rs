@@ -154,6 +154,7 @@ fn setup_group_with(
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
