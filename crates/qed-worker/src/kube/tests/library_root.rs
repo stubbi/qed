@@ -15,8 +15,9 @@ use qed_verify::pipeline::{Context, LibraryReplayRecord, NoObserver, run_library
 use super::*;
 
 // Under `RULES` 2 the roots of v4.33.1-fc-9097e2f9 that faulted three times stay faults under
-// their key. The fix needs a new key to replay them.
-const _: () = assert!(qed_verify::library_replay::RULES >= 3);
+// their key, and under 3 so does `FormalConjectures.ErdosProblems.«184»..`, which the runtime
+// ended with exit code 128 on each attempt. Each fix needs a new key to replay them.
+const _: () = assert!(qed_verify::library_replay::RULES >= 4);
 
 /// The stand-in library: one root of two targets, `Lib` and `Other`, at three modules a root.
 const MODULES: [&str; 3] = ["Lib.A", "Lib.B", "Other"];

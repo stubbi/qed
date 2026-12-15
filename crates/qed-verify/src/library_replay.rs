@@ -393,7 +393,13 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 /// Kubernetes executor finds the run directory to run them in. Under 2 each of them faulted in
 /// the cluster before it ran, and a root that faulted three times stays a fault under its key
 /// (14 Dec 2026).
-pub const RULES: u32 = 3;
+///
+/// 4: a root's step that ends with exit code 128 and no reason but `Error` runs again with 16 GiB
+/// and, in `shared` mode, then with one process per target, as after a memory kill
+/// (`local::RUNTIME_ERROR_EXIT`): runsc 20261012.0 reports a memory kill so under the systemd
+/// cgroup driver. Under 3 root `FormalConjectures.ErdosProblems.«184»..` faulted so on each of
+/// its three attempts (15 Dec 2026).
+pub const RULES: u32 = 4;
 
 /// The memory a root's `check:modules` or kernel step runs with once more after it used all of
 /// the step memory (`QED_STEP_MEMORY`, 10Gi in production): the most the LimitRange of namespace

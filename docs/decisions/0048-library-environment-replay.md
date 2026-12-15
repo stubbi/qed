@@ -10,7 +10,9 @@ all of the step memory run once more with 16 GiB (decisions 2 and 6); a root's r
 attempt (decision 3); a run cut off by a worker that stopped, or by no room for that retry, uses
 no attempt of its root, up to a cap of its own, and a root reads lean4lean's error lines as it
 reads qed-leanchecker's (decision 4). Amended again 14 Dec 2026: a root's kernel steps mount the
-root's empty `scratch` directory (decision 2), under `RULES` 3 (decision 3).
+root's empty `scratch` directory (decision 2), under `RULES` 3 (decision 3). Amended 15 Dec 2026:
+a root's step that the cluster's runtime ended with exit code 128 runs again as after a memory
+kill (decision 2), under `RULES` 4 (decision 3).
 
 ## Context
 
@@ -94,7 +96,13 @@ Three facts follow.
      inside the same executor call, before ADR 0026's fallback to one process per module, and
      that fallback gets what is left of the step's 30 minutes after the 10 GiB attempt, the wait
      and the 16 GiB attempt. With less left than the executor can enforce, no fallback runs and the
-     step is a fault. Root 18 may need it: in
+     step is a fault. A step that ends with exit code 128, no signal, and no reason but `Error`
+     runs again in the same way (`local::RUNTIME_ERROR_EXIT`). runsc 20261012.0, which the
+     cluster runs under the systemd cgroup driver, reports a memory kill so, without `OOMKilled`
+     (google/gvisor#14905). The step's record says it ended with 128
+     (`earlier_attempt_runtime_error_exit_bytes`, `runtime_error_exit` in the fallback's
+     evidence), never that it ran out of memory, and a last attempt that ends so is a fault.
+     Root 18 may need it: in
      `FormalConjectures.ErdosProblems.«231»` a `decide +kernel` proof over all 3^8 words made
      both kernels grow past 5.1 GiB at 110 to 150 MiB per CPU-second, still growing when a
      5.25 GiB limit ended them. Its peak is not measured. The kernels' commands and binaries stay
@@ -109,10 +117,14 @@ Three facts follow.
    verdict raises the version. Version 2 reads lean4lean's lines (decision 4). Version 3 gives
    each kernel step its `scratch` mount (decision 2). Under version 2 a root faulted on each of
    its three attempts, which ends the replay under that key for good, so the fix needs a new key
-   for the image to be replayed again. A row of `library_replays` is one root: image, kernels,
-   root, the SHA-256 of its modules. Running a root again with the same key reuses the row. Its record, `qed.library-replay/v2`, is in the blob
-   store under its SHA-256. It names the attempt it ends and how many runs of the root were cut
-   off before it (decision 4), so a sealed set shows how each root passed.
+   for the image to be replayed again. Version 4 runs a step that ended with exit code 128 again
+   as after a memory kill (decision 2). Under version 3 the runtime ended the kernel step of root
+   `FormalConjectures.ErdosProblems.«184»..`, which holds «231», with 128 on each of its three
+   attempts, and the replay ended there for good (15 Dec 2026). A row of `library_replays` is one
+   root: image, kernels, root, the SHA-256 of its modules. Running a root again with the same key
+   reuses the row. Its record, `qed.library-replay/v2`, is in the blob store under its SHA-256. It
+   names the attempt it ends and how many runs of the root were cut off before it (decision 4),
+   so a sealed set shows how each root passed.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
    changes), so a root fails only on a verdict its log shows (`pipeline::library_replay`):
    `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the

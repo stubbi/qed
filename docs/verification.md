@@ -317,11 +317,15 @@ and the step memory of a run.
   one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
   step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
-  The module check and each kernel step that use all of the step memory run once more with
-  16 GiB, the most the namespace's LimitRange allows a container, within the run's memory, before
-  the step is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
-  time, and a step that fell back is judged without its log, so a rejection found there is a
-  fault.
+  The module check and each kernel step that use all of the step memory run once more with 16 GiB,
+  the most the namespace's LimitRange allows a container, within the run's memory, before the step
+  is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
+  time, and a step that fell back is judged without its log, so a rejection found there is a fault.
+  A step that ends with exit code 128, no signal, and no reason but `Error` runs again in the same
+  way: runsc 20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory
+  kill so. Its record says it ended with 128, never that it ran out of memory, and a last attempt
+  that ends so is a fault. `RULES` 4 makes this part of the key: under 3 root
+  `FormalConjectures.ErdosProblems.«184»..` faulted so on each of its three attempts (15 Dec 2026).
 - **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the
   result, the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of `library_replays` keys it by the
   image's digest, `kernels_sha256` (the SHA-256 of the profile's name, the toolchain, the
@@ -595,9 +599,15 @@ ignores OCI seccomp profiles with its configured flags. Memory is requested at i
 `QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
 and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
 kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
-that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. A
-step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty directories
-of its own pod.
+that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. So
+does a step whose container ended with exit code 128, no signal, and no reason but `Error`, and a
+shared module replay that ended so falls back to one process per module (ADR 0026). runsc
+20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory kill so
+(google/gvisor#14905), and containerd and runsc give 128 to other failures of their own too. The
+step is recorded as having ended with 128, never as out of memory, and its outputs name the
+earlier attempt's limit (`earlier_attempt_runtime_error_exit_bytes`). An end with 128 is never a
+verdict. A step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty
+directories of its own pod.
 The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
