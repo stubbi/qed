@@ -111,6 +111,16 @@ pub struct Outcome {
     /// An earlier attempt of the step was ended for using all of this much memory, and the step ran
     /// again with more; this outcome is the second attempt's.
     pub ran_out_of_memory_at: Option<u64>,
+    /// The Kubernetes executor's container ended with [`RUNTIME_ERROR_EXIT`], no signal, and the
+    /// reason `Error` or none. The cluster's runtime reports a memory kill so, so a step that runs
+    /// again after a memory kill runs again after this end too ([`Outcome::may_be_out_of_memory`]).
+    /// It is never recorded as a memory kill: the runtime may have failed otherwise, or the process
+    /// may have exited with 128 itself.
+    pub runtime_error_exit: bool,
+    /// An earlier attempt of the step with this memory limit ended with [`RUNTIME_ERROR_EXIT`]
+    /// ([`Outcome::runtime_error_exit`]), and the step ran again with more; this outcome is the
+    /// later attempt's.
+    pub ran_again_after_runtime_error_at: Option<u64>,
     /// For Kubernetes: the main container's reported time between start and termination. Null
     /// when either timestamp is unavailable; not the legacy worker/API wall interval. After a
     /// retry, this is the last attempt's value; see `kubernetes_timing` for all attempts.
@@ -144,7 +154,28 @@ impl Outcome {
             && !self.copy_back_failed
             && self.out_of_memory.is_none()
     }
+
+    /// The step was ended for using all of its memory, or ended as the cluster's runtime reports
+    /// that ([`Outcome::runtime_error_exit`]). This decides only whether a step runs again with
+    /// more memory, or with one process per module (ADR 0026). It is never a verdict.
+    pub fn may_be_out_of_memory(&self) -> bool {
+        self.out_of_memory.is_some() || self.runtime_error_exit
+    }
 }
+
+/// The exit code containerd and runsc give a container they could not start or whose end they
+/// could not read. runsc 20261012.0, which the cluster runs under the systemd cgroup driver, gives
+/// it a memory kill too: systemd removes the container's scope as soon as its process dies, so the
+/// shim's exit-time check for a memory kill fails with ENOENT, and the kill is reported as 128
+/// instead of 137 with the reason `OOMKilled` (google/gvisor#14905 and #15753, merged
+/// 14 Oct 2026). Remove this, with [`Outcome::runtime_error_exit`] and what reads it, once the
+/// cluster's runtime reports such a kill as 137.
+pub const RUNTIME_ERROR_EXIT: i32 = 128;
+
+/// Why a step that ended with [`RUNTIME_ERROR_EXIT`] runs again as after a memory kill, for its
+/// log and its reason.
+pub const RUNTIME_ERROR_WHY: &str = "128 is the container runtime's internal error code, which \
+    runsc 20261012.0 also gives a memory kill under the systemd cgroup driver";
 
 /// What the log of a step that used all of `used` bytes of memory says before the step runs again
 /// with `again` bytes. It starts with a newline: the killed attempt's last line may lack its own,
@@ -153,6 +184,18 @@ pub fn memory_retry_notice(used: u64, again: u64) -> Vec<u8> {
     format!(
         "\n[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
         used >> 20,
+        again >> 20
+    )
+    .into_bytes()
+}
+
+/// What the log of a step that ended with [`RUNTIME_ERROR_EXIT`] with `limit` bytes says before
+/// the step runs again with `again` bytes. Like [`memory_retry_notice`], it starts with a newline.
+pub fn runtime_error_retry_notice(limit: u64, again: u64) -> Vec<u8> {
+    format!(
+        "\n[qed: the step ended with exit code 128 at {} MiB. {RUNTIME_ERROR_WHY}. It runs again \
+         with {} MiB]\n",
+        limit >> 20,
         again >> 20
     )
     .into_bytes()
@@ -1053,6 +1096,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         // A local sandbox has no memory limit of its own.
         out_of_memory: None,
         ran_out_of_memory_at: None,
+        runtime_error_exit: false,
+        ran_again_after_runtime_error_at: None,
         container_wall_ms: None,
         kubernetes_pod_timing: None,
         kubernetes_timing: None,

@@ -377,10 +377,14 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
   has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). A
   library replay root's module check and kernel steps run once more with 16 GiB, bounded by
-  `QED_RUN_MEMORY`, so their limit in the reason is that (ADR 0048). Where
-  that keeps happening, set `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at
-  `QED_STEP_MEMORY` runs out, raise `QED_STEP_MEMORY` toward the namespace's LimitRange, and
-  `QED_RUN_MEMORY` with it. A time limit means the class is wrong for the job.
+  `QED_RUN_MEMORY`, so their limit in the reason is that (ADR 0048). Where that keeps happening, set
+  `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at `QED_STEP_MEMORY` runs out, raise
+  `QED_STEP_MEMORY` toward the namespace's LimitRange, and `QED_RUN_MEMORY` with it. A time limit
+  means the class is wrong for the job. A reason that ends with "128 is the container runtime's
+  internal error code, …" is that of a step that ran again after an end with exit code 128 or a
+  memory kill, and then ended with 128. runsc 20261012.0 reports a memory kill so under the systemd
+  cgroup driver, and the runtime gives 128 to failures of its own too. The step's
+  `kubernetes_timing` lists each attempt's limit and exit code.
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". The alert counts `cause="storage"` of

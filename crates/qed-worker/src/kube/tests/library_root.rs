@@ -15,8 +15,9 @@ use qed_verify::pipeline::{Context, LibraryReplayRecord, NoObserver, run_library
 use super::*;
 
 // Under `RULES` 2 the roots of v4.33.1-fc-9097e2f9 that faulted three times stay faults under
-// their key. The fix needs a new key to replay them.
-const _: () = assert!(qed_verify::library_replay::RULES >= 3);
+// their key, and under 3 so does `FormalConjectures.ErdosProblems.«184»..`, which the runtime
+// ended with exit code 128 on each attempt. Each fix needs a new key to replay them.
+const _: () = assert!(qed_verify::library_replay::RULES >= 4);
 
 /// The stand-in library: one root of two targets, `Lib` and `Other`, at three modules a root.
 const MODULES: [&str; 3] = ["Lib.A", "Lib.B", "Other"];
@@ -151,10 +152,33 @@ fn the_root() -> Root {
 /// command of `starve` made to run out of memory. Returns the record and every command the
 /// executor got.
 async fn replay(shared: bool, starve: Option<&str>) -> (LibraryReplayRecord, Vec<Command>, Setup) {
-    let setup = setup_simulated(reports_the_library);
+    replay_on(setup_simulated(reports_the_library), shared, starve, None).await
+}
+
+/// A cluster at production's step memory (10 GiB) and run memory (20 GiB), so that a root's step
+/// can run again with 16 GiB.
+fn production_memory() -> Setup {
+    setup_simulated_with(reports_the_library, |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    })
+}
+
+/// [`replay`] on `setup`, where the first `n` step Jobs of kernel `k` in `ends_128` end with
+/// exit code 128 and no reason, as runsc 20261012.0 reports a memory kill.
+async fn replay_on(
+    setup: Setup,
+    shared: bool,
+    starve: Option<&str>,
+    ends_128: Option<(&str, usize)>,
+) -> (LibraryReplayRecord, Vec<Command>, Setup) {
     let t = tempfile::tempdir().unwrap();
     let env = environment(t.path(), shared);
-    let starve = starve.map(|k| env.kernels.iter().find(|s| s.name == k).unwrap().argv[0].clone());
+    let program = |k: &str| env.kernels.iter().find(|s| s.name == k).unwrap().argv[0].clone();
+    if let Some((k, n)) = ends_128 {
+        setup.cluster.ends_128.lock().unwrap().push((program(k), n));
+    }
+    let starve = starve.map(program);
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: "819816b".into(),
@@ -279,4 +303,128 @@ async fn a_library_roots_fallback_runs_in_its_run_directory() {
     let fallback = step.outputs.get("shared_module_fallback").unwrap();
     assert_eq!(fallback["second"]["exit_code"], 0, "{fallback}");
     assert_eq!(seen.len(), 1 + KERNELS.len() + 1);
+}
+
+/// The memory each step Job of kernel `k` asked for, in order.
+fn memory_of(setup: &Setup, k: &str) -> Vec<String> {
+    let program = format!("/tools/{k}");
+    setup
+        .cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|j| serde_json::to_value(j).unwrap())
+        .filter(|j| {
+            j["spec"]["template"]["spec"]["containers"][0]["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str().unwrap().ends_with(&program))
+        })
+        .map(|j| {
+            j["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn kernel_step<'a>(record: &'a LibraryReplayRecord, k: &str) -> &'a qed_core::run::StepRecord {
+    let name = format!("kernel:{k}");
+    record.steps.iter().find(|s| s.name == name).unwrap()
+}
+
+/// On 15 Dec 2026 root `FormalConjectures.ErdosProblems.«184»..` faulted on each of its three
+/// attempts with "kernel:lean-4.33.1: the kernel exited with 128, which is no verdict". The
+/// cluster's runsc, release 20261012.0 under the systemd cgroup driver, reports a memory kill as
+/// exit code 128 with no reason (google/gvisor#14905). A root's kernel step that ends so runs
+/// again with 16 GiB, and in shared mode then with one process per target (ADR 0026), as after a
+/// memory kill.
+#[tokio::test]
+async fn a_library_root_kernel_that_ended_with_128_runs_again() {
+    // Shared: the 10 GiB and the 16 GiB attempts end with 128, and the fallback passes.
+    let (record, seen, setup) =
+        replay_on(production_memory(), true, None, Some(("kernel-a", 2))).await;
+    passed(&record);
+    all_run_in_the_run_directory(&setup, &seen);
+    assert_eq!(
+        memory_of(&setup, "kernel-a"),
+        ["10240Mi", "16384Mi", "10240Mi"]
+    );
+    assert_eq!(memory_of(&setup, "kernel-b"), ["10240Mi"]);
+    assert_eq!(seen.len(), 1 + KERNELS.len() + 1);
+    let step = kernel_step(&record, "kernel-a");
+    let fallback = step.outputs.get("shared_module_fallback").unwrap();
+    assert_eq!(fallback["first"]["exit_code"], 128, "{fallback}");
+    assert_eq!(fallback["first"]["runtime_error_exit"], true, "{fallback}");
+    assert_eq!(fallback["first"]["out_of_memory_limit_bytes"], Value::Null);
+    assert_eq!(fallback["second"]["exit_code"], 0, "{fallback}");
+    for key in [
+        "out_of_memory_limit_bytes",
+        "earlier_attempt_out_of_memory_bytes",
+    ] {
+        assert!(!step.outputs.contains_key(key), "{key}: {:?}", step.outputs);
+    }
+
+    // Per target: the 10 GiB attempt ends with 128, and the 16 GiB attempt passes.
+    let (record, seen, setup) =
+        replay_on(production_memory(), false, None, Some(("kernel-a", 1))).await;
+    passed(&record);
+    all_run_in_the_run_directory(&setup, &seen);
+    assert_eq!(memory_of(&setup, "kernel-a"), ["10240Mi", "16384Mi"]);
+    let step = kernel_step(&record, "kernel-a");
+    assert_eq!(
+        step.outputs.get("earlier_attempt_runtime_error_exit_bytes"),
+        Some(&serde_json::json!(10u64 << 30))
+    );
+    assert!(
+        !step
+            .outputs
+            .contains_key("earlier_attempt_out_of_memory_bytes")
+    );
+}
+
+/// A root's kernel step that ends with 128 on every attempt is a fault, never a fail, and nothing
+/// says it ran out of memory.
+#[tokio::test]
+async fn a_library_root_kernel_that_ends_with_128_each_time_is_a_fault() {
+    let (record, _, setup) = replay_on(
+        production_memory(),
+        true,
+        None,
+        Some(("kernel-a", usize::MAX)),
+    )
+    .await;
+    assert_eq!(record.result, RunResult::Fault, "{}", record.reason);
+    assert_eq!(
+        memory_of(&setup, "kernel-a"),
+        ["10240Mi", "16384Mi", "10240Mi", "16384Mi"]
+    );
+    let step = kernel_step(&record, "kernel-a");
+    assert_eq!(step.verdict, StepVerdict::Fault);
+    assert_eq!(
+        step.reason,
+        "the kernel exited with 128, which is no verdict; 128 is the container runtime's \
+         internal error code, which runsc 20261012.0 also gives a memory kill under the systemd \
+         cgroup driver"
+    );
+    assert!(!step.reason.contains("out of memory"), "{}", step.reason);
+}
+
+/// Where a root's step cannot run again with more memory, here at a step memory equal to the
+/// run's, and runs per target, exit 128 stays what it was: one Job, a fault, no verdict.
+#[tokio::test]
+async fn exit_128_of_a_library_root_kernel_without_a_retry_is_a_fault() {
+    let setup = setup_simulated(reports_the_library);
+    let (record, _, setup) = replay_on(setup, false, None, Some(("kernel-a", 1))).await;
+    assert_eq!(record.result, RunResult::Fault, "{}", record.reason);
+    assert_eq!(memory_of(&setup, "kernel-a"), ["14336Mi"]);
+    let step = kernel_step(&record, "kernel-a");
+    assert_eq!(step.verdict, StepVerdict::Fault);
+    assert_eq!(
+        step.reason,
+        "the kernel exited with 128, which is no verdict"
+    );
 }
