@@ -549,8 +549,16 @@ fn requirements(t: &course::Task) -> Vec<Req> {
                     "QED proves your statement says the same as the sentence",
                 ));
             }
+            // A line the starter gives is kept; a line it does not have, such as the
+            // `induction` a task teaches, is one the learner's code must use.
             for line in &r.contains {
-                out.push(Req::code("Keep the line ", line.trim(), ""));
+                let given = t.starter.lines().any(|l| l.trim() == line.trim());
+                let words = if given {
+                    "Keep the line "
+                } else {
+                    "Uses the line "
+                };
+                out.push(Req::code(words, line.trim(), ""));
             }
             if let Some(plan) = &r.plan_of {
                 out.push(Req::code(
@@ -2482,7 +2490,35 @@ async fn recheck(st: &AppState, l: &Learner) {
 
 #[cfg(test)]
 mod tests {
-    use super::done_line;
+    use super::{done_line, requirements};
+    use crate::course::Course;
+
+    /// 1.3 teaches induction, and `omega` or `ac_rfl` alone would solve it: the task asks for
+    /// the induction line, says so, and the video's solution has it.
+    #[test]
+    fn associativity_asks_for_induction() {
+        let c = Course::builtin();
+        let (_, _, t) = c.task("1.3.1").expect("task 1.3.1");
+        assert!(t.require.contains.iter().any(|l| l == "induction z with"));
+        assert!(
+            t.solution.lines().any(|l| l.trim() == "induction z with"),
+            "{}",
+            t.solution
+        );
+        let shown: Vec<String> = requirements(t)
+            .iter()
+            .map(|r| format!("{}{}{}", r.text, r.code, r.tail))
+            .collect();
+        assert!(
+            shown.iter().any(|r| r == "Uses the line induction z with"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|r| r.starts_with("Keep the line induction"))
+        );
+    }
 
     /// Only Lean tasks are proofs QED checked; answers, traces and pull requests are done, and
     /// the line claims no check of them.
