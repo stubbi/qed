@@ -258,27 +258,12 @@ pub fn episode_svg(course: &str, code: &str, title: &str, outcome: &str) -> Stri
     ))
 }
 
-/// An episode's video poster: the card's text kept to the left 60 %, so that the play button,
-/// which the page sets in the right part, never covers it at any width.
-pub fn poster_svg(course: &str, code: &str, title: &str, outcome: &str) -> String {
-    let mut lines = words(title, 18);
-    let size = if lines.len() > 3 { 50.0 } else { 60.0 };
-    if lines.len() > 3 {
-        lines = words(title, 22);
-    }
-    lines.truncate(3);
-    let mut y = 250.0;
-    let mut t = String::new();
-    for l in &lines {
-        t.push_str(&format!(r#"<text x="80" y="{y}" font-family="IBM Plex Sans" font-weight="600" font-size="{size}" fill="{INK}">{}</text>"#, esc(l)));
-        y += size * 1.15;
-    }
-    let mut o = String::new();
-    for (i, l) in words(outcome, 36).iter().take(2).enumerate() {
-        o.push_str(&format!(r#"<text x="80" y="{oy}" font-family="IBM Plex Sans" font-size="28" fill="{GREY}">{}</text>"#, esc(l), oy = y + 20.0 + i as f32 * 38.0));
-    }
+/// An episode's video poster on its page: the mark, the course and episode line, and the
+/// address. The page's h1 above the video names the episode, so the poster does not repeat the
+/// title, and nothing sits where the centred play button is. The social card is `episode_svg`.
+pub fn poster_svg(course: &str, code: &str) -> String {
     frame(&format!(
-        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">{c} · EPISODE {code}</text>{t}{o}<text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com/learn</text>"#,
+        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">{c} · EPISODE {code}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com/learn</text>"#,
         wm = wordmark(80.0, 92.0, 48.0),
         c = esc(&course.to_uppercase()),
         code = esc(code),
@@ -369,13 +354,8 @@ pub async fn episode(State(st): State<Shared>, Path(file): Path<String>) -> Resp
         return site(State(st)).await;
     };
     if poster {
-        let svg = poster_svg(&st.course.title, &e.code, &e.title, &e.outcome);
-        return cached_png(
-            &st,
-            &format!("learn-poster:{}:{}", e.code, e.title),
-            &svg,
-            86400,
-        );
+        let svg = poster_svg(&st.course.title, &e.code);
+        return cached_png(&st, &format!("learn-poster-plain:{}", e.code), &svg, 86400);
     }
     let svg = episode_svg(&st.course.title, &e.code, &e.title, &e.outcome);
     cached_png(&st, &format!("learn:{}:{}", e.code, e.title), &svg, 86400)
@@ -540,14 +520,11 @@ mod tests {
         );
         assert!(e.contains("EPISODE 1.2"));
         assert!(render(&e, 1200, 630).is_some());
-        // The poster keeps every line short enough to stay left of the play button.
-        let p = poster_svg(
-            "Lean 4 from Scratch",
-            "1.3",
-            "Combine induction with earlier lemmas",
-            "Prove m + n = n + m from lemmas you proved before, by induction on n",
-        );
-        assert!(p.contains(">Combine induction<"));
+        // The poster leaves the title to the page's h1; the social card keeps it.
+        assert!(e.contains("Your first proof"));
+        let p = poster_svg("Lean 4 from Scratch", "1.3");
+        assert!(p.contains("EPISODE 1.3") && p.contains("qedsquare.com/learn"));
+        assert!(!p.contains("Combine") && !p.contains("Prove"));
         assert!(render(&p, 1200, 630).is_some());
         let c = certificate_svg(&CertCard {
             holder: "Noor Haddad",

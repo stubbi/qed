@@ -597,8 +597,9 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   Signing in from a course page returns to it, and the progress moves to the account.
 - **Video.** The page shows QED's own poster with a centred play button, 72 by 52 px (60 by 44
   under 520 px), solid `#f3f0e8` with a `#201d18` mark, as the approved episode page has it
-  (changed on 2026-12-18; the title above the video carries the name, so the button may cover
-  the poster's). YouTube loads from
+  (changed on 2026-12-18). The poster holds only the mark, **{COURSE} · EPISODE {code}** and
+  the address: the h1 above it names the episode, so the poster does not repeat the title or
+  the outcome. The social card keeps the title. YouTube loads from
   `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
 - **Side by side.** Spec section 2, changed on 2026-12-18. At 1200 px and wider, on an episode
   with tasks, the top line ends with a two-option switch **Stacked | Side by side** (13 px, 1 px
