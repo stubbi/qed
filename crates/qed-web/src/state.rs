@@ -49,7 +49,12 @@ pub struct AppState {
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
     /// When QED last asked GitHub about a login's unclaimed work, by login.
     claim_checks: Mutex<HashMap<String, Instant>>,
+    /// When QED may next fetch an owner's picture from GitHub, by owner.
+    avatar_fetches: Mutex<HashMap<crate::avatar::AvatarOwner, Instant>>,
 }
+
+const AVATAR_RETRY: Duration = Duration::from_secs(3600);
+const AVATAR_WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A value and when it was read.
 type Cached<T> = Mutex<Option<(Instant, T)>>;
@@ -88,6 +93,7 @@ impl AppState {
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
             claim_checks: Mutex::new(HashMap::new()),
+            avatar_fetches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -105,6 +111,36 @@ impl AppState {
         }
         m.insert(key, now);
         true
+    }
+
+    /// Whether to fetch `owner`'s picture from GitHub now. A fetch that is due holds the owner for
+    /// an hour, so that pages read meanwhile start no second one; [`AppState::avatar_fetched`]
+    /// then holds it for a week.
+    pub fn avatar_fetch_due(&self, owner: &crate::avatar::AvatarOwner) -> bool {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, next| *next > now);
+        }
+        if m.get(owner).is_some_and(|next| *next > now) {
+            return false;
+        }
+        m.insert(owner.clone(), now + AVATAR_RETRY);
+        true
+    }
+
+    /// A fetch of `owner`'s picture ended: the next is due in a week, or after an hour when this
+    /// one failed.
+    pub fn avatar_fetched(&self, owner: &crate::avatar::AvatarOwner, ok: bool) {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wait = if ok { AVATAR_WEEK } else { AVATAR_RETRY };
+        m.insert(owner.clone(), Instant::now() + wait);
     }
 
     /// Home and status counts, cached for 60 seconds.

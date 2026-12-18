@@ -281,6 +281,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -2168,6 +2169,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin 0.9.9",
+ "version_check",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2754,6 +2772,7 @@ dependencies = [
  "mime_guess",
  "p256",
  "percent-encoding",
+ "png",
  "qed-core",
  "qed-doi",
  "qed-source",
@@ -2767,6 +2786,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "thiserror",
+ "tiny-skia",
  "tokio",
  "tokio-stream",
  "tower",
@@ -2775,6 +2795,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zune-jpeg",
 ]
 
 [[package]]

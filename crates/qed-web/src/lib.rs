@@ -11,6 +11,7 @@ pub mod api;
 pub mod assets;
 mod auth;
 mod auth_passkey;
+pub mod avatar;
 pub mod config;
 pub mod course;
 pub mod downloads;
@@ -236,6 +237,7 @@ pub fn app(st: Shared) -> Router {
         .route("/data/log.jsonl", get(seo::export_log))
         .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
+        .route("/{page}/avatar/{file}", get(avatar::serve))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
         .route("/sitemap.xml", get(seo::sitemap_index))

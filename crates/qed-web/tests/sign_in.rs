@@ -44,6 +44,14 @@ impl GitHub for FakeGitHub {
     async fn repo_owner_id(&self, _: &str, _: &str, _: &str) -> Result<Option<u64>, ServiceError> {
         Ok(self.owner_id)
     }
+    async fn avatar(&self, github_id: &str) -> Result<Vec<u8>, ServiceError> {
+        assert_eq!(github_id, self.user.id.to_string());
+        Ok(std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/avatars/square.png"
+        ))
+        .expect("fixture"))
+    }
 }
 
 #[derive(Default)]
@@ -213,6 +221,23 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     assert_eq!(me.status, StatusCode::OK);
     assert!(me.body.contains("\"handle\":\"lefttosolve2\""));
     assert_eq!(me.headers[header::CACHE_CONTROL], "private, no-store");
+
+    // The GitHub picture is fetched in the background; the sign-in did not wait for it.
+    let mut source = None;
+    for _ in 0..100 {
+        source = sqlx::query_scalar::<_, String>(
+            "select a.source from avatars a join identities i on i.id = a.identity_id
+             where i.handle = 'qed:lefttosolve2'",
+        )
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap();
+        if source.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(source.as_deref(), Some("github"));
 
     // The account shows the repositories GitHub confirmed it owns.
     let profile = get(&a, "/lefttosolve2", "").await;

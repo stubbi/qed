@@ -49,6 +49,13 @@ pub trait GitHub: Send + Sync {
         owner: &str,
         repo: &str,
     ) -> Result<Option<u64>, ServiceError>;
+    /// The picture of the GitHub account with numeric ID `github_id`, at 460 pixels, as GitHub
+    /// serves it: at most [`crate::avatar::MAX_BYTES`]. A fake that does not serve pictures
+    /// answers that GitHub is unavailable, so a test never reaches the network.
+    async fn avatar(&self, github_id: &str) -> Result<Vec<u8>, ServiceError> {
+        let _ = github_id;
+        Err(ServiceError::Unavailable("GitHub"))
+    }
 }
 
 #[async_trait]
@@ -69,6 +76,8 @@ pub struct GitHubApp {
     client_id: String,
     client_secret: String,
     http: reqwest::Client,
+    /// For pictures: it follows no redirect, so QED fetches from GitHub's picture host only.
+    pictures: reqwest::Client,
 }
 
 impl GitHubApp {
@@ -77,6 +86,12 @@ impl GitHubApp {
             client_id,
             client_secret,
             http: client(),
+            pictures: reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default(),
         }
     }
 }
@@ -211,6 +226,40 @@ impl GitHub for GitHubApp {
             .await
             .map_err(|_| ServiceError::Unavailable("GitHub"))?;
         Ok(Some(repo.owner.id))
+    }
+
+    async fn avatar(&self, github_id: &str) -> Result<Vec<u8>, ServiceError> {
+        if github_id.is_empty() || !github_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ServiceError::Rejected(format!(
+                "{github_id:?} is not a GitHub account ID"
+            )));
+        }
+        let mut r = self
+            .pictures
+            .get(format!(
+                "https://avatars.githubusercontent.com/u/{github_id}?s=460"
+            ))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| ServiceError::Unavailable("GitHub"))?;
+        let max = crate::avatar::MAX_BYTES;
+        let too_large = || ServiceError::Rejected("the picture is larger than 2 MB".into());
+        if r.content_length().is_some_and(|n| n > max as u64) {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = r
+            .chunk()
+            .await
+            .map_err(|_| ServiceError::Unavailable("GitHub"))?
+        {
+            if body.len() + chunk.len() > max {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 }
 
