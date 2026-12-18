@@ -33,7 +33,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     );
     assert!(
         home.body
-            .contains("<title>The proof registry · QED</title>")
+            .contains("<title>The registry of verified Lean proofs · QED</title>")
     );
     assert!(home.body.contains("<h1>The proof registry</h1>"));
     assert!(home.body.contains("initial-scale=1, viewport-fit=cover"));

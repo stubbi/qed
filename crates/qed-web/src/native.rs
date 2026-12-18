@@ -356,14 +356,16 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         &state,
         &path,
         &title,
-        "A published Lean revision and its verification evidence.",
+        &format!(
+            "{title}, a Lean revision published on QED with its verification evidence, its source and the results it lists."
+        ),
     );
     meta = meta.ld(serde_json::json!({
         "@type": "SoftwareSourceCode",
         "name": title,
         "url": state.cfg.url(&path),
         "datePublished": release.published_at.to_rfc3339(),
-        "programmingLanguage": "Lean",
+        "programmingLanguage": "Lean 4",
         "codeRepository": state.cfg.url(&format!("{path}/source.json")),
     }));
     if release.withdrawn {

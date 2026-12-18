@@ -210,11 +210,18 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         .and_then(|s| s.split("</title>").next())
         .unwrap_or("");
     assert!(!title.trim().is_empty(), "{path} has no title");
+    // AGENTS.md, "Search and agents": `{thing} · {context} · QED`, the site name last and once.
+    let title = unescape(title);
     assert!(
-        title.len() <= 120,
-        "{path} has a title of {} characters",
-        title.len()
+        title == "QED" || title.ends_with(" · QED"),
+        "{path}: the title {title:?} does not end with \" · QED\""
     );
+    for bad in [" | ", " - ", " — ", " – "] {
+        assert!(
+            !title.contains(bad),
+            "{path}: the title {title:?} uses {bad:?}"
+        );
+    }
     let canonical = attr(html, "<link rel=\"canonical\" href=\"").unwrap_or("");
     assert!(
         canonical.starts_with("https://qedsquare.com/"),
@@ -222,6 +229,11 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
     );
     let desc = attr(html, "<meta name=\"description\" content=\"").unwrap_or("");
     assert!(desc.len() >= 40, "{path} has a short description: {desc:?}");
+    let desc_chars = unescape(desc).chars().count();
+    assert!(
+        desc_chars <= 160,
+        "{path} has a description of {desc_chars} characters: {desc:?}"
+    );
     let ld = html
         .split("<script type=\"application/ld+json\">")
         .nth(1)
@@ -235,6 +247,14 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
             .is_some_and(|g| g.iter().any(|n| n["@type"] == "Organization")),
         "{path}: no Organization in JSON-LD"
     );
+    for node in v["@graph"].as_array().into_iter().flatten() {
+        let ty = &node["@type"];
+        if ty == "Article" || ty == "TechArticle" {
+            for key in ["headline", "datePublished", "dateModified", "author"] {
+                assert!(!node[key].is_null(), "{path}: {ty} has no {key}");
+            }
+        }
+    }
     let noindex_meta = html.contains("<meta name=\"robots\" content=\"noindex");
     let noindex_header = r
         .headers
@@ -245,6 +265,11 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         assert!(
             !noindex_meta && !noindex_header,
             "{path} should be indexable"
+        );
+        let chars = title.chars().count();
+        assert!(
+            chars <= 60 || title.matches(" · ").count() == 1,
+            "{path}: the title {title:?} is long and should drop its context"
         );
     } else {
         assert!(
@@ -261,6 +286,20 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         !html.contains(" style=\""),
         "{path} has an inline style, which the CSP forbids"
     );
+}
+
+/// The HTML entities askama writes, decoded, so lengths count characters a reader sees.
+pub fn unescape(s: &str) -> String {
+    s.replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&lt;", "<")
+        .replace("&#60;", "<")
+        .replace("&#62;", ">")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
 }
 
 /// Every profile URL the sitemap index lists, read through its numbered files.

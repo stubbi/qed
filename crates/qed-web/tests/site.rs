@@ -33,9 +33,32 @@ async fn the_site_the_api_and_mcp() {
     indexable.extend(links(&home.body, "/t/"));
     let explore = a.get("/explore").await;
     indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
+    // AGENTS.md, "Search and agents": titles and descriptions differ on every indexable page, and
+    // every entry and the pages agents read first link their Markdown copy.
+    let mut titles = std::collections::BTreeMap::new();
+    let mut descriptions = std::collections::BTreeMap::new();
     for path in &indexable {
         let r = a.get(path).await;
         check_head(path, &r, true);
+        let title = r
+            .body
+            .split("<title>")
+            .nth(1)
+            .and_then(|s| s.split("</title>").next());
+        if let Some(other) = titles.insert(title.unwrap_or("").to_string(), path.clone()) {
+            panic!("{path} and {other} share the title {title:?}");
+        }
+        let desc = attr(&r.body, "<meta name=\"description\" content=\"").unwrap_or("");
+        if let Some(other) = descriptions.insert(desc.to_string(), path.clone()) {
+            panic!("{path} and {other} share the description {desc:?}");
+        }
+        if path.starts_with("/t/") || path == "/connect" {
+            assert!(
+                r.body
+                    .contains("<link rel=\"alternate\" type=\"text/markdown\""),
+                "{path} has no Markdown copy linked"
+            );
+        }
     }
 
     // Pages that must not be indexed.
