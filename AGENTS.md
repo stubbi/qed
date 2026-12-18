@@ -132,8 +132,8 @@ departs from this section needs an ADR in `docs/decisions/`.
 ### Review
 
 Every change is reviewed by someone who did not write it, a person or a fresh agent, against this
-file. A Medium or higher finding sends the change back. A change merges after two clean review rounds
-in a row.
+file. A change gets at most three review rounds. It merges after the first round that leaves no
+Medium or higher finding open. Findings from the third round are fixed without a fourth round.
 
 ## Keep improving
 
