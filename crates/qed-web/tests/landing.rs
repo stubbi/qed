@@ -52,7 +52,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(home.body.contains(">GitHub</a>"));
     assert!(home.body.contains("action=\"/explore\" method=\"get\""));
     assert!(home.body.contains("name=\"q\" type=\"search\""));
-    assert!(home.body.contains("Search verified Lean results"));
+    assert!(home.body.contains(">Search theorems</label>"));
     // The hero's field has the suggestions of every other search field, from the one script.
     assert_eq!(home.body.matches(" data-suggest").count(), 1);
     assert!(

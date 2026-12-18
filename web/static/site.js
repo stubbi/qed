@@ -274,6 +274,7 @@
       };
       var searches = rows(d.completions, "q", "q", "q");
       var theorems = rows(d.theorems, "t", "name", "name");
+      (d.theorems || []).forEach(function (x, i) { theorems[i].project = x.project_name; theorems[i].used = x.used_by; theorems[i].status = x.status; });
       var fields = rows(d.fields, "f", "id", "name");
       var statement = d.statement_search ? [{ kind: "s", value: t, text: "Search by Lean statement", url: d.statement_search }] : [];
       // At most eight rows: fields and statement search keep their place, theorems give way first.
@@ -311,10 +312,20 @@
             label.appendChild(node("b", "", s.text.slice(t.length)));
           } else if (s.kind === "q") {
             label.appendChild(node("b", "", s.text));
+          } else if (s.kind === "t" && lower && s.text.toLowerCase().indexOf(lower) >= 0) {
+            var at = s.text.toLowerCase().indexOf(lower);
+            label.appendChild(document.createTextNode(s.text.slice(0, at)));
+            label.appendChild(node("b", "", s.text.slice(at, at + t.length)));
+            label.appendChild(document.createTextNode(s.text.slice(at + t.length)));
           } else {
             label.textContent = s.text;
           }
           o.appendChild(label);
+          if (s.kind === "t") {
+            if (s.status !== "verified") o.classList.add("sg-cd");
+            o.appendChild(node("span", "sg-p", s.project));
+            if (s.used) o.appendChild(node("span", "sg-u", "used by " + s.used));
+          }
           group.appendChild(o);
           options.push(o);
         });

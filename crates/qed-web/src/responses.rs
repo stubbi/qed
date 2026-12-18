@@ -94,6 +94,8 @@ pub struct Completion {
 #[derive(Serialize, JsonSchema)]
 pub struct NameSuggestion {
     pub project: String,
+    /// The project as pages show it: `owner/repo`, with the directory for a project inside one.
+    pub project_name: String,
     pub name: String,
     #[schemars(extend("enum" = ["verified", "conditional"]))]
     pub status: String,

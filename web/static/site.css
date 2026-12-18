@@ -78,6 +78,10 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 .sg-o { display: flex; align-items: center; min-height: 40px; padding: 7px 14px; cursor: pointer; overflow-wrap: anywhere; }
 .sg-o b { font-weight: 600; }
 .sg-o code { font: 400 14px/1.35 var(--mono); background: none; padding: 0; }
+.sg-t::before { content:""; flex:none; width:8px; height:8px; margin-right:9px; box-sizing:border-box; background:currentColor; }
+.sg-cd::before { border:1.5px solid; background:linear-gradient(currentColor 50%,transparent 50%); }
+.sg-p, .sg-u { font-size:12.5px; color:var(--ink-3); margin-left:10px; }
+.sg-u { margin-left:auto; padding-left:10px; white-space:nowrap; }
 .sg-o:hover, .sg-o.on { background: var(--accent-soft); }
 .sg-s { border-top: 1px solid var(--rule); color: var(--ink-2); }
 @media (pointer: coarse) { .sg-o { min-height: 44px; } }
@@ -96,7 +100,7 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 .sf.sf-main button:hover { background:#3a3022; }
 .sf.sf-main button:focus-visible { outline:2px solid #201d18; outline-offset:2px; }
 :is(.sf-main,#qed-home) .sg { top:calc(100% + 6px); background:#f3f0e8; color:#201d18; border-color:#d9d2c3; border-radius:3px; box-shadow:0 14px 40px #0008; font-size:16px; }
-:is(.sf-main,#qed-home) .sg-h { color:#5f5a50; }
+:is(.sf-main,#qed-home) :is(.sg-h,.sg-p,.sg-u) { color:#5f5a50; }
 :is(.sf-main,#qed-home) :is(.sg-o:hover,.sg-o.on) { background:#e2dbcb; }
 :is(.sf-main,#qed-home) .sg-s { border-top-color:#d9d2c3; color:#3a352d; }
 .sf-header { flex:0 1 320px; min-width:140px; height:30px; margin-left:auto; padding:0 5px 0 10px; display:flex; background:var(--qa-surface); color:var(--qa-ink); border:1px solid var(--control); border-radius:2px; font-size:13px; }
@@ -383,9 +387,6 @@ body.home-page { background:#000; }
 .hm-list li{padding:8px 0;border-top:1px solid var(--qa-rule);font-size:14px;overflow-wrap:anywhere}
 .hm-list li:first-child{border-top:0}
 .hm-sub{display:block;color:var(--qa-muted);font-size:12.5px}
-.hm-ok{color:var(--good)}
-.hm-bad{color:var(--bad)}
-.hm-wait{color:var(--warn)}
 .hm-me,.hm-sug,.hm-evh{display:flex;gap:10px;align-items:center}
 .hm a.hm-me,.hm-sug a{text-decoration:none}
 .hm-me b,.hm-sug b{display:block}

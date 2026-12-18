@@ -775,6 +775,7 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             .map(|t| r::NameSuggestion {
                 url: st.cfg.url(&util::theorem_path(&t.project, &t.name)),
                 project: t.project,
+                project_name: t.project_name,
                 name: t.name,
                 status: t.status,
                 used_by: t.used_by,
