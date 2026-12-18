@@ -780,6 +780,92 @@ async fn your_activity_includes_native_projects() {
     db.drop().await;
 }
 
+/// The login an account signs in with is not a claim: until GitHub confirms the account still
+/// holds it, that owner's repositories are not the account's activity (ADR 0013).
+#[tokio::test]
+async fn your_activity_follows_claims_not_the_sign_in_login() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let me = account(&db, "renamed").await;
+    sqlx::query(
+        "insert into account_logins (provider, subject, identity_id, login)
+         values ('github', '4242', $1, 'leanprover-community')",
+    )
+    .bind(me)
+    .execute(pool)
+    .await
+    .unwrap();
+    let owners = |es: &[Event]| {
+        es.iter()
+            .filter_map(|e| match e {
+                Event::Verified { owner, .. } | Event::CheckedAgain { owner, .. } => {
+                    Some(owner.clone())
+                }
+                Event::Followed { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (you, _) = events(pool, Scope::You(me), None, 50).await.unwrap();
+    assert!(owners(&you).is_empty(), "{you:#?}");
+    // Once the account claims the owner, its work is the account's.
+    qed_core::db::signin::claim(pool, me, "leanprover-community", "4242")
+        .await
+        .unwrap();
+    let (you, _) = events(pool, Scope::You(me), None, 50).await.unwrap();
+    assert!(
+        owners(&you).iter().any(|o| o == "leanprover-community"),
+        "{you:#?}"
+    );
+    db.drop().await;
+}
+
+/// Following shows the projects that followed accounts published on QED themselves.
+#[tokio::test]
+async fn following_includes_native_projects_of_followed_accounts() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let reader = account(&db, "reader").await;
+    let author = account(&db, "author").await;
+    sqlx::query(
+        "update projects set owner_id = $1, repo_url = null, repo_key = null
+         where slug = 'qed-dev-examples'",
+    )
+    .bind(author)
+    .execute(pool)
+    .await
+    .unwrap();
+    let native = |es: &[Event]| {
+        es.iter().any(|e| {
+            matches!(e, Event::Verified { project, owner, .. }
+                     if project == "qed-dev-examples" && owner == "author")
+        })
+    };
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(!native(&theirs), "{theirs:#?}");
+    assert!(
+        qed_core::db::follows::follow(pool, reader, "author")
+            .await
+            .unwrap()
+    );
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(native(&theirs), "{theirs:#?}");
+    db.drop().await;
+}
+
 /// A follower suggested back counts each of its projects once, even one it both claimed and
 /// published.
 #[tokio::test]

@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::LISTED_SQL;
 use super::theorems::{ROW_SELECT, TheoremRow};
-use crate::db::follows::{FOLLOWED_LOGINS, OWN_LOGINS};
+use crate::db::follows::FOLLOWED_LOGINS;
 
 /// Whose events a feed shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum Scope {
     Following(Uuid),
     /// Results verified in every public project.
     All,
-    /// About the account's own projects (of the GitHub owners it is, and those it published on
+    /// About the account's own projects (of the GitHub owners it claimed, and those it published on
     /// QED), and who followed it.
     You(Uuid),
 }
@@ -264,8 +264,9 @@ fn older(at: &str, key: &str) -> String {
 }
 
 /// The CTEs that name the projects in `scope` as `ps(pid, slug)`, ending with a comma. Your own
-/// projects are those of the GitHub owners you are, and those you published on QED yourself
-/// (`web_projects_owner`), as a profile counts them.
+/// projects are those of the GitHub owners you claimed, and those you published on QED yourself
+/// (`web_projects_owner`), as a profile counts them. Following has those of the owners and
+/// accounts you follow, the same way.
 fn scope_ctes(scope: Scope) -> String {
     let owned = |logins: &str, native: &str| {
         format!(
@@ -276,22 +277,34 @@ fn scope_ctes(scope: Scope) -> String {
                      select p.id, p.slug from projects p
                      where p.repo_key like 'github.com/%'
                        and split_part(p.repo_key, '/', 2) = l.login
-                       and p.visibility = 'public') p{native}),"
+                       and p.visibility = 'public') p
+                 union
+                 {native}),"
         )
     };
     match scope {
-        Scope::Following(_) => owned(FOLLOWED_LOGINS, ""),
+        // The projects followed accounts published on QED themselves count with the owners.
+        Scope::Following(_) => owned(
+            FOLLOWED_LOGINS,
+            "select p.id, p.slug from follows f
+                 join projects p on p.owner_id = f.identity_id
+                 where f.follower_id = $1 and p.visibility = 'public'",
+        ),
+        // Only the owners the account claimed: the login it signs in with is no claim until
+        // GitHub confirms the account still holds it (ADR 0013).
         Scope::You(_) => owned(
-            OWN_LOGINS,
-            "
-                 union
-                 select p.id, p.slug from projects p
+            CLAIMED_LOGINS,
+            "select p.id, p.slug from projects p
                  where p.owner_id = $1 and p.visibility = 'public'",
         ),
         // New across QED walks every listed result instead (`all_groups`).
         Scope::All => String::new(),
     }
 }
+
+/// The GitHub owners the account `$1` claimed, as a query of one column `login`: the same owners
+/// its profile lists.
+const CLAIMED_LOGINS: &str = "select login from owner_claims where identity_id = $1";
 
 /// Whose the project `p` is: its GitHub owner, else the handle of the account that published it
 /// on QED (one probe of `identities_pkey`), else empty text.
@@ -512,33 +525,61 @@ async fn verified(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<V
         .collect())
 }
 
-/// Runs that checked a project in scope again: public QED runs of a build with a verdict,
-/// newest first through `web_verifications_finished`, kept when the build's project is in
-/// scope and had listed results first verified before the run started (one probe of
-/// `web_theorems_project_listed_new`). The walk stops at `$4` such runs. Pairs are left out:
-/// each is one result, and its runs are on its own page.
-fn checked_sql(scope: Scope) -> String {
-    let ctes = scope_ctes(scope);
+/// Builds of a project read for Checked again: its newest, created before the cursor.
+const BUILDS: i64 = 5;
+
+/// The QED runs of each project of `from(pid, slug)` after the cursor, newest first, at most
+/// `per` per project: from its newest [`BUILDS`] builds (`web_builds_project_recent`), each
+/// build's newest runs with a verdict (`web_verifications_build_recent`). A run is kept when its
+/// project had listed results first verified before it started (one probe of
+/// `web_theorems_project_listed_new`).
+fn project_runs(from: &str, per: &str) -> String {
     let l = listed("t");
     let newer = older("v.finished_at", "'c:' || v.id::text");
     format!(
+        "select s.pid, s.slug, v.id as run_id, v.finished_at as at, v.passed, v.toolchain,
+                v.environment_id
+         from {from} s
+         cross join lateral (
+             select v.id, v.finished_at, v.started_at, v.result = 'pass' as passed,
+                    b.toolchain, v.environment_id
+             from (select b.id, b.toolchain from builds b
+                   where b.project_id = s.pid and b.visibility = 'public' and b.created_at <= $2
+                   order by b.created_at desc limit {BUILDS}) b
+             cross join lateral (
+                 select v.id, v.finished_at, v.started_at, v.result, v.environment_id
+                 from verifications v
+                 where v.build_id = b.id and v.runner = 'qed' and v.visibility = 'public'
+                   and v.result in ('pass', 'fail') and v.finished_at <= $2 and {newer}
+                 order by v.finished_at desc limit {per}) v
+             order by v.finished_at desc, v.id desc limit {per}) v
+         -- Newest first, the order of web_theorems_project_listed_new: one probe.
+         where (select t.first_verified_at from theorems t
+                where t.project_id = s.pid and {l} and t.first_verified_at < v.started_at
+                order by t.first_verified_at desc nulls last, t.id desc limit 1) is not null"
+    )
+}
+
+/// Runs that checked a project in scope again: public QED runs of a build with a verdict, of a
+/// project that already had listed results when the run started. Read per project, never over
+/// every run of QED, in two passes as Verified reads its days: the first finds each project's
+/// newest such run after the cursor; only the `$4` projects with the newest can hold the next
+/// `$4` events, and the second pass reads up to `$4` runs of each. Pairs are left out: each is
+/// one result, and its runs are on its own page.
+fn checked_sql(scope: Scope) -> String {
+    let ctes = scope_ctes(scope);
+    let heads = project_runs("ps", "1");
+    let walked = project_runs("top", "$4");
+    format!(
         "with {ctes}
-         runs as (
-             select s.pid, s.slug, v.id as run_id, v.finished_at as at,
-                    v.result = 'pass' as passed,
-                    coalesce(b.toolchain, (select e.toolchain from environments e
-                                           where e.id = v.environment_id)) as toolchain
-             from verifications v
-             join builds b on b.id = v.build_id and b.visibility = 'public'
-             join ps s on s.pid = b.project_id
-             where v.runner = 'qed' and v.visibility = 'public' and v.result in ('pass', 'fail')
-               and v.finished_at <= $2 and {newer}
-               -- Newest first, the order of web_theorems_project_listed_new: one probe.
-               and (select t.first_verified_at from theorems t
-                    where t.project_id = b.project_id and {l} and t.first_verified_at < v.started_at
-                    order by t.first_verified_at desc nulls last, t.id desc limit 1) is not null
-             order by v.finished_at desc, v.id desc limit $4)
-         select r.slug, r.run_id, r.passed, r.toolchain, r.at, {OWNER} as owner
+         heads as ({heads}),
+         top(pid, slug) as (
+             select pid, slug from heads order by at desc, run_id desc limit $4),
+         runs as ({walked}
+             order by at desc, run_id desc limit $4)
+         select r.slug, r.run_id, r.passed, r.at, {OWNER} as owner,
+                coalesce(r.toolchain, (select e.toolchain from environments e
+                                       where e.id = r.environment_id)) as toolchain
          from runs r join projects p on p.id = r.pid
          order by r.at desc, r.run_id desc"
     )
