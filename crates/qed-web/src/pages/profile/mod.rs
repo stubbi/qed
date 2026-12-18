@@ -564,7 +564,8 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
     let same_as: Vec<String> = side
         .facts
         .iter()
-        .filter(|f| matches!(f.label, "GitHub" | "ORCID iD" | "Website"))
+        // Accounts QED can name: GitHub and ORCID. A website is the owner's own claim.
+        .filter(|f| matches!(f.label, "GitHub" | "ORCID iD"))
         .filter_map(|f| f.href.clone())
         .collect();
     let mut entity = serde_json::json!({

@@ -243,7 +243,8 @@ const ELIGIBLE_SQL: &str = "select t.id from theorems t join projects p on p.id 
                 or (p.repo_key like 'github.com/%'
                     and split_part(p.repo_key, '/', 2) in
                         (select login from owner_claims where identity_id = $1)))
-           and t.status in ('verified', 'conditional') and t.visibility = 'public'";
+           and t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and p.visibility = 'public'";
 
 /// The ids among `ids` the account may pin now, in the order given. A result that became private,
 /// changed status or lost its owner claim since it was pinned is not among them.
@@ -336,7 +337,8 @@ pub async fn pinnable(
                 or (p.repo_key like 'github.com/%'
                     and split_part(p.repo_key, '/', 2) in
                         (select login from owner_claims where identity_id = $1)))
-           and t.status in ('verified', 'conditional') and t.visibility = 'public'";
+           and t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and p.visibility = 'public'";
     let total: i64 = sqlx::query_scalar(&format!("select count(*) {from} {eligible}"))
         .bind(identity)
         .fetch_one(pool)

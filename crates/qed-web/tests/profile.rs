@@ -404,6 +404,27 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         assert!(t["status"].is_string(), "{t}");
         assert!(t["last_verified_at"].is_string(), "{t}");
     }
+    // A result of a project that is not public cannot be pinned.
+    let hide = |v: &'static str| {
+        sqlx::query(
+            "update projects set visibility = $1
+             where id = (select project_id from theorems where id = $2)",
+        )
+        .bind(v)
+        .bind(pin)
+    };
+    hide("private").execute(&db.pool).await.unwrap();
+    assert!(
+        qed_core::db::profiles::eligible_among(&db.pool, id, &[pin])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (choices, _) = qed_core::db::profiles::pinnable(&db.pool, id, 1000, 0)
+        .await
+        .unwrap();
+    assert!(choices.iter().all(|c| c.id != pin));
+    hide("public").execute(&db.pool).await.unwrap();
 
     // Tabs are links, the current one marked.
     assert!(b.contains("<a href=\"/ada-l\" aria-current=\"page\">Overview</a>"));
@@ -453,7 +474,8 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
     );
     let same = page["mainEntity"]["sameAs"].to_string();
     assert!(same.contains("https://orcid.org/0000-0002-1825-0097"));
-    assert!(same.contains("https://ada.example.org/notes"));
+    // The website is the owner's word; sameAs names only accounts QED can point to.
+    assert!(!same.contains("https://ada.example.org/notes"));
 
     assert!(p.bytes < 49_152, "/ada-l weighs {} bytes", p.bytes);
     db.drop().await;
