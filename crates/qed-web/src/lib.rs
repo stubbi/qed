@@ -276,6 +276,7 @@ pub fn app(st: Shared) -> Router {
             "/.well-known/mcp-registry-auth",
             get(seo::mcp_registry_auth),
         )
+        .route("/.well-known/security.txt", get(seo::security_txt))
         .route("/favicon.ico", get(og::favicon_ico))
         .route("/og/site.png", get(og::site))
         .route("/og/t/{project}/{file}", get(og::theorem))

@@ -171,6 +171,25 @@ async fn the_site_the_api_and_mcp() {
         r.body
             .contains("Sitemap: https://qedsquare.com/sitemap.xml")
     );
+    // security.txt (RFC 9116) names the private channel of SECURITY.md and has not expired.
+    let r = a.get("/.well-known/security.txt").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body
+            .contains("Contact: https://github.com/stubbi/qed/security/advisories/new\n")
+    );
+    assert!(
+        r.body
+            .contains("Canonical: https://qedsquare.com/.well-known/security.txt\n")
+    );
+    let expires = r
+        .body
+        .lines()
+        .find_map(|l| l.strip_prefix("Expires: "))
+        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+        .expect("an RFC 3339 Expires field");
+    let left = expires.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(left > chrono::Duration::days(30) && left < chrono::Duration::days(365));
     let r = a.get("/sitemap.xml").await;
     assert!(r.body.contains("/sitemaps/theorems-1.xml"));
     let r = a.get("/sitemaps/theorems-1.xml").await;
