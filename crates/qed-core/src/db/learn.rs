@@ -1573,17 +1573,19 @@ mod tests {
                 .filter(|l| !l.trim_start().starts_with("--"))
                 .collect::<Vec<_>>()
                 .join("\n");
+            // `check (`, not `check`: table names such as `learner_checks` hold the word.
+            let checks = |s: &str| s.split_whitespace().any(|w| w == "check" || w == "check(");
             for statement in code.split(';').map(str::trim) {
                 if !statement.starts_with("alter table") {
                     continue;
                 }
                 for clause in statement.split(",\n") {
                     assert!(
-                        !(clause.contains("add column") && clause.contains("check")),
+                        !(clause.contains("add column") && checks(clause)),
                         "a check added with its column scans the table: {clause}"
                     );
                 }
-                if statement.contains("add constraint") && statement.contains("check") {
+                if statement.contains("add constraint") && checks(statement) {
                     assert!(
                         statement.ends_with("not valid"),
                         "a check is added without `not valid`: {statement}"
