@@ -1240,7 +1240,10 @@ pub async fn published(
         .map(|c| r::ReportedCredit {
             url: (c.provider == "github" && qed_core::read::owners::valid_login(&c.handle))
                 .then(|| format!("https://github.com/{}", c.handle)),
-            claimed_by_url: c.claimed_by.as_ref().map(|h| st.cfg.url(&format!("/@{h}"))),
+            claimed_by_url: c
+                .claimed_by
+                .as_ref()
+                .map(|h| st.cfg.url(&qed_core::read::owners::page(h))),
             provider: c.provider,
             handle: c.handle,
             reported_by: c.reported_by,

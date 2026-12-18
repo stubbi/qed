@@ -14,6 +14,7 @@ mod auth_passkey;
 pub mod config;
 pub mod course;
 pub mod downloads;
+mod filters;
 pub mod identity;
 pub mod mcp;
 pub mod metrics;
@@ -327,7 +328,23 @@ async fn root_file(
     headers: HeaderMap,
 ) -> Response {
     if let Some(handle) = page.strip_prefix('@') {
-        return pages::profile::get(st, handle, q, &headers).await;
+        // `/@name` was the address of every profile. A name of a QED page keeps it.
+        let name = handle.strip_suffix(".md").unwrap_or(handle);
+        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
+            return pages::profile::get(st, handle, false, q, &headers).await;
+        }
+        let mut to = qed_core::read::owners::page(name);
+        if name.len() != handle.len() {
+            to.push_str(".md");
+        }
+        if let Some(after) = &q.after {
+            to.push_str(&format!("?after={}", util::q(after)));
+        }
+        return moved(&to);
+    }
+    let handle = page.strip_suffix(".md").unwrap_or(&page);
+    if qed_core::read::owners::valid_login(handle) && !qed_core::names::is_reserved(handle) {
+        return pages::profile::get(st, &page, true, q, &headers).await;
     }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;

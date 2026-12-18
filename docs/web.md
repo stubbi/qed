@@ -19,13 +19,13 @@ with About, Press and GitHub.
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's output, the attestation, server-sent events while a run is in progress | no |
 | `/search?mode=statement` | Asks whether a Lean statement has been proved already. `/search?q=` and the old filters lead to Explore | the empty form only |
-| `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to, with its newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
+| `/{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to, with its newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
 | `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
 | `/settings` | Signed in: the account's name, passkeys, sessions and access tokens for the CLI and MCP | no |
 | `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
-| `/@{handle}/{name}/{release}` | A published proof, and its theorems' proof connections | yes |
+| `/r/{id}` | A published proof, and its theorems' proof connections | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
 | `/about`, `/press` | What QED checks and what it does not; press material | yes |
 | `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |

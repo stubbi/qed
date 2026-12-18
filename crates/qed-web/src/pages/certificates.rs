@@ -18,6 +18,7 @@ use serde_json::json;
 use super::learn::{learner, with_guest};
 use super::{Chrome, Meta, PageError, html, html_status};
 use crate::course::{Course, Kind, Part};
+use crate::filters;
 use crate::state::{AppState, Shared};
 use crate::util;
 use crate::workspace::verify_origin;

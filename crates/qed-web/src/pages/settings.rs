@@ -14,6 +14,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{Chrome, Meta, PageError, html};
+use crate::filters;
 use crate::state::{AppState, Shared};
 use crate::util;
 use crate::workspace::{cookie_digest, verify_origin};

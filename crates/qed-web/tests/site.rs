@@ -596,3 +596,46 @@ async fn only_the_compilers_axiom_reads_as_native_decide() {
     assert!(p.contains(OWN) && !p.contains(NATIVE), "another statement");
     db.drop().await;
 }
+
+#[test]
+fn every_top_level_route_is_reserved() {
+    use qed_core::names;
+    let source = include_str!("../src/lib.rs");
+    let block = source
+        .split(".route(\"/\", get(pages::home::get))")
+        .nth(1)
+        .and_then(|s| s.split(".fallback(fallback)").next())
+        .expect("page router block");
+    let mut firsts: std::collections::BTreeSet<String> = block
+        .split(".route(")
+        .skip(1)
+        .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
+        .filter_map(|p| p.trim_start_matches('/').split('/').next())
+        .filter(|s| !s.is_empty() && !s.starts_with('{'))
+        .map(str::to_string)
+        .collect();
+    assert!(firsts.len() > 20, "parsed {firsts:?}");
+    for extra in [
+        "api",
+        "internal",
+        "metrics",
+        "healthz",
+        "static",
+        ".well-known",
+        "workspace",
+    ] {
+        firsts.insert(extra.to_string());
+    }
+    for first in &firsts {
+        assert!(
+            names::is_reserved(first),
+            "{first} is routed but not reserved"
+        );
+    }
+    for name in
+        "settings admin api new login signup docs blog help support security terms privacy home"
+            .split(' ')
+    {
+        assert!(names::RESERVED.contains(&name), "{name} must be reserved");
+    }
+}

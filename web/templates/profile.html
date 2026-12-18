@@ -13,7 +13,7 @@
       <p class="pf-label">Owner</p>
       <h1>@{{ login }}</h1>
       <p class="pf-summary">{{ summary }}</p>
-      <p class="pf-claim"><span class="pf-claimed">Claimed</span> by <a href="/@{{ h }}">@{{ h }}</a>, who signed in as the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a>.</p>
+      <p class="pf-claim"><span class="pf-claimed">Claimed</span> by <a href="{{ h|page }}">@{{ h }}</a>, who signed in as the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a>.</p>
       {%- when Standing::Unclaimed %}
       <p class="pf-label">Owner</p>
       <h1>@{{ login }}</h1>
