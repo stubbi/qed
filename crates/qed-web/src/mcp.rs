@@ -228,6 +228,25 @@ pub struct ModuleArgs {
     pub key: String,
 }
 
+/// Arguments of `get_profile`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileArgs {
+    /// A QED account handle or a GitHub login, such as leanprover-community. A leading @ is fine.
+    pub handle: String,
+}
+
+/// Arguments of `get_feed`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeedArgs {
+    /// all (the default) lists results verified anywhere in QED. following and you need a QED access token in the HTTP Authorization header.
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: Option<String>,
+    /// next_cursor from a previous call with the same tab.
+    pub after: Option<String>,
+}
+
 /// Arguments of a tool that takes none.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +327,22 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Get a verification run")
         .with_raw_output_schema(output::<r::VerificationRecord>())
         .with_annotations(read_only("Get a verification run")),
+        Tool::new(
+            "get_profile",
+            "A profile by handle: a QED account or a GitHub owner with verified results. Returns what the owner wrote about themselves (biography, affiliation, location, website, ORCID iD; their words, not QED's), how many results QED verified for them, how many are conditional, how often other results use them, the date of the last run, pinned results and the canonical address. Use it to find out who stands behind a project or to cite an owner.",
+            input::<ProfileArgs>(),
+        )
+        .with_title("Get a profile")
+        .with_raw_output_schema(output::<r::Profile>())
+        .with_annotations(read_only("Get a profile")),
+        Tool::new(
+            "get_feed",
+            "What changed in QED, newest first, 20 events to a page: results first verified, projects checked again (with the run and whether it passed) and new followers. tab all needs no token and shows the whole registry. tab following (what the owners you follow did) and tab you (your own projects and who followed you) need a QED access token in the HTTP Authorization header. Pass next_cursor as after for the next page. Use it to see what is new since your last look.",
+            input::<FeedArgs>(),
+        )
+        .with_title("Get the feed")
+        .with_raw_output_schema(output::<r::Feed>())
+        .with_annotations(read_only("Get the feed")),
         Tool::new(
             "get_step_log",
             "The output of one step of a verification run, as plain text with line numbers counted from 1. Returns at most max_lines lines from start_line; more says whether lines follow.",
@@ -588,6 +623,14 @@ impl QedMcp {
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::fields_json(st).await?)
+            }
+            "get_profile" => {
+                let a: ProfileArgs = read_args(name, args)?;
+                done(api::profile_json(st, &a.handle).await?)
+            }
+            "get_feed" => {
+                let a: FeedArgs = read_args(name, args)?;
+                done(api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip).await?)
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;

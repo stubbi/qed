@@ -32,6 +32,10 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
             .contains("href=\"https://github.com/leanprover-community\"")
     );
     assert!(p.body.contains("class=\"xp-card\""));
+    assert!(
+        p.body
+            .contains("<a href=\"/api/v1/accounts/leanprover-community\">JSON</a>")
+    );
     assert!(p.body.contains("\"@type\":\"ProfilePage\""));
     assert!(
         !p.body.contains("github.com/leanprover/cslib"),

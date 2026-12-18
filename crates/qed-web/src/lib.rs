@@ -72,6 +72,9 @@ pub fn app(st: Shared) -> Router {
         .route("/log/entries/{seq}", get(api::log_entry))
         .route("/fields", get(api::list_fields))
         .route("/suggest", get(api::suggest))
+        .route("/accounts/{handle}", get(api::get_account))
+        .route("/account/profile", axum::routing::put(api::put_profile))
+        .route("/feed", get(api::get_feed))
         .route(
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),

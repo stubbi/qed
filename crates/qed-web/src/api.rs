@@ -199,6 +199,7 @@ const PARAMS: &[(&str, &[&str])] = &[
         &["statement", "type_sha256", "statement_sha256", "limit"],
     ),
     ("/log/entries", &["after", "limit"]),
+    ("/feed", &["tab", "after"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
     (
@@ -2027,4 +2028,363 @@ pub async fn get_find_statement(
     ApiQuery(b): ApiQuery<FindBody>,
 ) -> ApiResult {
     ok(find_statement_json(&st, &b).await?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profiles and the feed.
+
+impl From<crate::pages::PageError> for ApiError {
+    fn from(e: crate::pages::PageError) -> Self {
+        use crate::pages::PageError;
+        match e {
+            PageError::NotFound { what, hint, .. } => ApiError::not_found(what, hint),
+            PageError::BadRequest(m) => {
+                ApiError::bad_request(m, "Check the request and send it again.")
+            }
+            PageError::Db(e) => e.into(),
+        }
+    }
+}
+
+fn set(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The profile of `handle` as the API returns it: an account's or a GitHub owner's.
+pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiError> {
+    use crate::pages::profile::resolve;
+    let missing = || {
+        ApiError::not_found(
+            format!("QED has no profile called {handle}."),
+            "A profile exists for each QED account and for each GitHub owner with a verified result. Search with search_theorems or GET /api/v1/theorems?q= to find the owner.",
+        )
+    };
+    let handle = handle.trim_start_matches('@').to_ascii_lowercase();
+    let who = match resolve(st, &handle, false).await? {
+        Ok(who) => who,
+        // The page has another address: the login in the case GitHub writes it, or the account's
+        // handle. Resolve that one; it cannot redirect again.
+        Err(login) => match resolve(st, &login.to_ascii_lowercase(), false).await? {
+            Ok(who) => who,
+            Err(_) => return Err(missing()),
+        },
+    };
+    let owner = who.avatar_owner();
+    let avatar_url = crate::avatar::url(st, &owner)
+        .await
+        .map(|path| st.cfg.url(&path));
+    let followers = qed_core::db::follows::followers_of(&st.db, who.identity, &who.login).await?;
+    let following = match &who.account {
+        Some(a) => Some(qed_core::db::follows::following_count(&st.db, a.id).await?),
+        None => None,
+    };
+    let pinned = match &who.account {
+        Some(a) => {
+            let ids = qed_core::db::profiles::eligible_pins(&st.db, a.id).await?;
+            qed_core::read::owners::results(&st.db, &ids)
+                .await?
+                .iter()
+                .map(|(row, _)| theorem_ref(st, &row.project_slug, &row.name))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let f = &who.fields;
+    let github = match &who.account {
+        Some(a) => a.github.clone(),
+        None => Some(who.login.clone()),
+    };
+    Ok(r::Profile {
+        handle: who.login.to_ascii_lowercase(),
+        kind: if who.account.is_some() {
+            "account"
+        } else {
+            "github_owner"
+        },
+        display_name: who.name(),
+        biography: set(&f.biography),
+        affiliation: set(&f.affiliation),
+        location: set(&f.location),
+        website: f.website.clone(),
+        orcid: f.orcid.clone(),
+        github,
+        canonical_url: st.cfg.url(&who.page),
+        avatar_url,
+        claimed: !matches!(who.standing, crate::pages::profile::Standing::Unclaimed),
+        followers,
+        following,
+        verified: who.summary.verified,
+        conditional: who.summary.conditional,
+        uses: who.summary.uses,
+        last_checked: who.summary.last_checked.as_ref().map(util::rfc3339),
+        pinned,
+    })
+}
+
+/// `GET /api/v1/accounts/{handle}`.
+pub async fn get_account(State(st): State<Shared>, Path(handle): Path<String>) -> ApiResult {
+    ok(profile_json(&st, &handle).await?)
+}
+
+/// `PUT /api/v1/account/profile`: replace the five text fields of the account the token belongs
+/// to. The pinned results stay as they are.
+pub async fn put_profile(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    body: Result<
+        Json<qed_core::db::profiles::ProfileInput>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> ApiResult {
+    use qed_core::db::profiles::{self, FieldError};
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let account = crate::native::authenticate(&st, Some(&headers), &ip).await?;
+    let Json(input) = body.map_err(crate::native::body_error)?;
+    let fail = |e: FieldError| {
+        let (field, status) = match &e {
+            FieldError::TooLong("Biography", _) => ("biography", StatusCode::UNPROCESSABLE_ENTITY),
+            FieldError::TooLong("Affiliation", _) => {
+                ("affiliation", StatusCode::UNPROCESSABLE_ENTITY)
+            }
+            FieldError::TooLong("Location", _) => ("location", StatusCode::UNPROCESSABLE_ENTITY),
+            FieldError::TooLong(..) | FieldError::Website => {
+                ("website", StatusCode::UNPROCESSABLE_ENTITY)
+            }
+            FieldError::Orcid => ("orcid", StatusCode::UNPROCESSABLE_ENTITY),
+            FieldError::Pin => ("", StatusCode::UNPROCESSABLE_ENTITY),
+            FieldError::Store => ("", StatusCode::SERVICE_UNAVAILABLE),
+        };
+        let message = e.to_string();
+        let next = "Correct the field and send the whole body again; nothing was saved.";
+        let mut err = if status == StatusCode::SERVICE_UNAVAILABLE {
+            ApiError::unavailable(&message, "Send the request again in a moment.")
+        } else {
+            ApiError::new(status, "invalid", &message, next)
+        };
+        if !field.is_empty() {
+            err.fields.push(r::FieldError {
+                field: field.to_string(),
+                code: "invalid".into(),
+                message,
+                next: next.into(),
+            });
+        }
+        err
+    };
+    let fields = profiles::validate(&input).map_err(fail)?;
+    profiles::save(&st.db, account.id, &fields)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "saving a profile failed");
+            fail(FieldError::Store)
+        })?;
+    let mut resp = Json(profile_json(&st, &account.name).await?).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
+}
+
+/// The tabs of the feed.
+pub const FEED_TABS: [&str; 3] = ["following", "all", "you"];
+
+/// Events in one page of the feed.
+const FEED_PAGE: i64 = 20;
+
+fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
+    use read::feed::Event;
+    let base = |kind, summary: String| r::FeedEvent {
+        kind,
+        at: util::rfc3339(&e.at()),
+        summary,
+        owner: None,
+        project: None,
+        repo_url: None,
+        run_day: None,
+        count: None,
+        more_than: None,
+        first: Vec::new(),
+        verification: None,
+        passed: None,
+        toolchain: None,
+        by: None,
+        by_url: None,
+    };
+    let named = |owner: &str, project: &str| {
+        if owner.is_empty() {
+            project.to_string()
+        } else {
+            format!("{owner}/{project}")
+        }
+    };
+    match e {
+        Event::Verified {
+            owner,
+            project,
+            repo_url,
+            run_day,
+            count,
+            more_than,
+            first,
+            ..
+        } => {
+            let n = if *more_than {
+                format!("More than {} new results", util::n(*count))
+            } else {
+                util::plural(*count, "new result", "new results")
+            };
+            r::FeedEvent {
+                owner: set(owner),
+                project: Some(project.clone()),
+                repo_url: repo_url.clone(),
+                run_day: Some(run_day.to_string()),
+                count: Some(*count),
+                more_than: Some(*more_than),
+                first: first
+                    .iter()
+                    .map(|t| theorem_ref(st, &t.project_slug, &t.name))
+                    .collect(),
+                ..base(
+                    "verified",
+                    format!("{n} verified in {} on {run_day}.", named(owner, project)),
+                )
+            }
+        }
+        Event::CheckedAgain {
+            owner,
+            project,
+            run_id,
+            passed,
+            toolchain,
+            ..
+        } => r::FeedEvent {
+            owner: set(owner),
+            project: Some(project.clone()),
+            verification: Some(verification_ref(st, *run_id)),
+            passed: Some(*passed),
+            toolchain: toolchain.clone(),
+            ..base(
+                "checked_again",
+                format!(
+                    "QED checked {} again. {}",
+                    named(owner, project),
+                    if *passed {
+                        "It passed."
+                    } else {
+                        "It did not pass."
+                    }
+                ),
+            )
+        },
+        Event::Followed { by, .. } => r::FeedEvent {
+            by: Some(by.clone()),
+            by_url: Some(st.cfg.url(&qed_core::read::owners::page(by))),
+            ..base("followed", format!("{by} followed you."))
+        },
+    }
+}
+
+/// One page of the feed in `tab`. `following` and `you` are about an account, so they need its
+/// token; `all` needs none.
+pub async fn feed_json(
+    st: &Shared,
+    tab: Option<&str>,
+    after: Option<&str>,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+) -> Result<r::Feed, ApiError> {
+    use read::feed::{Cursor, Scope};
+    let tab: &'static str = match tab.unwrap_or("all") {
+        "following" => "following",
+        "all" => "all",
+        "you" => "you",
+        other => {
+            return Err(ApiError::bad_request(
+                format!("tab {other:?} is not a feed tab."),
+                format!("Use tab={}. The default is all.", FEED_TABS.join(", tab=")),
+            )
+            .suggest(
+                FEED_TABS
+                    .iter()
+                    .filter(|t| other.is_empty() || t.contains(other) || other.contains(*t))
+                    .map(|t| Value::String((*t).into()))
+                    .collect(),
+            ));
+        }
+    };
+    let cursor = match after {
+        None | Some("") => None,
+        Some(a) => Some(Cursor::parse(a).ok_or_else(|| {
+            ApiError::bad_request(
+                "after is not a cursor this feed gave out.",
+                "Pass the next_cursor of the previous page unchanged, or leave after out for the first page.",
+            )
+        })?),
+    };
+    let scope = match tab {
+        "all" => Scope::All,
+        _ => {
+            let account = crate::native::authenticate(st, headers, ip)
+                .await
+                .map_err(|mut e| {
+                    if e.code == "authentication_required" {
+                        e.message = format!(
+                            "The {tab} tab is about your account, so it needs a QED access token."
+                        );
+                        e.next = "Send the token in the Authorization header as Bearer, or use tab=all, which needs none.".into();
+                    }
+                    e
+                })?;
+            if tab == "following" {
+                Scope::Following(account.id)
+            } else {
+                Scope::You(account.id)
+            }
+        }
+    };
+    let (events, next) = read::feed::events(&st.db, scope, cursor.as_ref(), FEED_PAGE).await?;
+    Ok(r::Feed {
+        tab,
+        events: events.iter().map(|e| feed_event(st, e)).collect(),
+        next_cursor: next.map(|c| c.to_string()),
+    })
+}
+
+/// `GET /api/v1/feed?tab=following|all|you&after=`.
+pub async fn get_feed(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    ApiQuery(q): ApiQuery<FeedQuery>,
+) -> ApiResult {
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let feed = feed_json(
+        &st,
+        q.tab.as_deref(),
+        q.after.as_deref(),
+        Some(&headers),
+        &ip,
+    )
+    .await?;
+    let mut resp = Json(&feed).into_response();
+    let cache = if feed.tab == "all" {
+        "public, max-age=30"
+    } else {
+        "private, no-store"
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    Ok(resp)
+}
+
+/// Query of `GET /api/v1/feed`.
+#[derive(Deserialize, JsonSchema)]
+pub struct FeedQuery {
+    /// `following`, `all` or `you`. Default `all`. `following` and `you` need an access token.
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: Option<String>,
+    /// `next_cursor` of the previous page.
+    pub after: Option<String>,
 }

@@ -45,6 +45,8 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
+| `get_profile` | Get a profile | true | A QED account or a GitHub owner by `handle`: the fields the owner wrote about themselves (their words, not a verdict), counts of verified and conditional results and of uses, the date of the last run, pinned results and the canonical address |
+| `get_feed` | Get the feed | true | What changed, newest first, 20 events to a page: results first verified, projects checked again, new followers. `tab` is `all` (default, no token), `following` or `you` (both need a QED access token in the HTTP Authorization header); `after` is the previous page's `next_cursor` |
 | `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
 | `get_run_file` | Get a run's file | true | `spec.json` and `environment.json`, which a witness needs to repeat the run, or a pair's sources |
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
@@ -90,6 +92,8 @@ get_module	true	Get a module record
 get_theorem	true	Get a theorem
 list_fields	true	List fields
 get_verification	true	Get a verification run
+get_profile	true	Get a profile
+get_feed	true	Get the feed
 get_step_log	true	Get a step's log
 get_run_file	true	Get a run's file
 get_log_head	true	Get the log head

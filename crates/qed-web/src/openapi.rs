@@ -23,6 +23,9 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/log/entries/{seq}"),
     ("get", "/api/v1/fields"),
     ("get", "/api/v1/suggest"),
+    ("get", "/api/v1/accounts/{handle}"),
+    ("put", "/api/v1/account/profile"),
+    ("get", "/api/v1/feed"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
     ("get", "/api/v1/modules/{key}"),
@@ -175,6 +178,9 @@ pub fn document(origin: &str) -> Value {
     let entry = s.out::<r::LogEntry>();
     let fields = s.out::<r::FieldList>();
     let suggestions = s.out::<r::Suggestions>();
+    let profile = s.out::<r::Profile>();
+    let profile_input = s.inp::<qed_core::db::profiles::ProfileInput>();
+    let feed = s.out::<r::Feed>();
     let matches = s.out::<r::StatementMatches>();
     let witness = s.out::<r::WitnessPosted>();
     let status = s.out::<r::Status>();
@@ -280,6 +286,30 @@ pub fn document(origin: &str) -> Value {
             "description": "Searches that complete q, theorems whose Lean name matches it, fields whose names match it, and statement search when q reads as a Lean statement. Each part reads a bounded number of rows, so it is fast enough for every key press.",
             "parameters": [query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120}))],
             "responses": with(json!({"200": ok("Suggestions", suggestions)}))
+        }},
+        "/api/v1/accounts/{handle}": {"get": {
+            "tags": ["accounts"], "operationId": "getAccount", "summary": "A profile: a QED account or a GitHub owner with verified results",
+            "description": "The profile fields (the owner's own words), the counts of verified and conditional results and of uses by other results, the date of the last run, up to six pinned results and the canonical address. kind is account for a QED account and github_owner for an owner nobody has an account for; claimed says whether someone signed in as that owner. The handle may be written in any letter case and with a leading @.",
+            "parameters": [path_param("handle", "The account handle or the GitHub login")],
+            "responses": with(json!({"200": ok("The profile", profile.clone()),
+                                      "404": err("No account and no GitHub owner with a verified result has this name")}))
+        }},
+        "/api/v1/account/profile": {"put": {
+            "tags": ["accounts"], "operationId": "updateProfile", "summary": "Edit your own profile",
+            "description": "Replaces the biography, affiliation, location, website and ORCID iD of the account the token belongs to. Send all five; an empty string clears a field. The pinned results are not changed. Biography is at most 160 characters, affiliation 100, location 60. Website is one https address of at most 200 characters. The ORCID iD needs a correct check digit.",
+            "security": [{"qedAccessToken": []}],
+            "requestBody": request(profile_input),
+            "responses": with(json!({"200": json_body("The saved profile", profile),
+                                      "401": err("A current QED access token is required"),
+                                      "422": err("A field is not valid; fields names it and nothing was saved")}))
+        }},
+        "/api/v1/feed": {"get": {
+            "tags": ["accounts"], "operationId": "getFeed", "summary": "What changed: new results, runs and follows",
+            "description": "tab=all lists results verified anywhere in the registry and needs no token. tab=following lists what the owners and accounts you follow did. tab=you lists what happened to your own projects and who followed you. following and you need a QED access token. Events are newest first, 20 to a page; pass next_cursor as after for the next page. A count is exact up to 10,000; above that more_than is true.",
+            "security": [{}, {"qedAccessToken": []}],
+            "parameters": query_params::<crate::api::FeedQuery>(),
+            "responses": with(json!({"200": ok("A page of events", feed),
+                                      "401": err("tab=following and tab=you need a QED access token")}))
         }},
         "/api/v1/statements/find": {
             "get": {
@@ -516,7 +546,7 @@ pub fn document(origin: &str) -> Value {
         },
         "servers": [{"url": origin}],
         "tags": [
-            {"name": "theorems"}, {"name": "modules"}, {"name": "packages"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
+            {"name": "theorems"}, {"name": "modules"}, {"name": "packages"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}, {"name": "accounts"}
         ],
         "paths": paths,
         "components": {
