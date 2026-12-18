@@ -295,3 +295,217 @@ async fn addresses_have_one_spelling() {
     }
     db.drop().await;
 }
+
+/// An account with a session, and the cookie that carries it.
+async fn signed_in(pool: &PgPool, handle: &str) -> String {
+    let id: Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2) returning id",
+    )
+    .bind(format!("qed:{handle}"))
+    .bind(handle)
+    .fetch_one(pool)
+    .await
+    .expect("insert identity");
+    let secret = qed_core::sha256_hex(handle.as_bytes());
+    qed_core::db::signin::start_session(
+        pool,
+        id,
+        &qed_core::sha256_hex(handle.as_bytes()),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .expect("session");
+    format!("__Host-qed-workspace={secret}")
+}
+
+/// The tags of `html` whose `href` points to GitHub.
+fn github_hrefs(html: &str) -> Vec<String> {
+    html.split('<')
+        .filter(|tag| {
+            tag.contains("href=\"https://github.com") || tag.contains("href=\"http://github.com")
+        })
+        .map(|tag| tag.split('>').next().unwrap_or(tag).to_string())
+        .collect()
+}
+
+/// The result cards of a page (`parts/explore_card.html`, one `li` with none inside).
+fn cards(html: &str) -> Vec<&str> {
+    html.split("<li class=\"xp-card\">")
+        .skip(1)
+        .map(|c| c.split("</li>").next().unwrap_or(c))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_link_uses_the_new_addresses() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // The newest verified theorem of Mathlib, so that every list of new results names it.
+    let (slug, name): (String, String) = sqlx::query_as(
+        "update theorems set first_verified_at = now(), last_verified_at = now()
+         where id = (select t.id from theorems t join projects p on p.id = t.project_id
+                     where p.slug = 'mathlib' and t.status = 'verified' and t.visibility = 'public'
+                       and t.name ~ '^[A-Za-z0-9_.]+$' order by t.name limit 1)
+         returning slug, name",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a verified Mathlib theorem");
+    let path = format!("/leanprover-community/mathlib4/{name}");
+    assert_eq!(theorem_page(&db.pool, &slug).await, path);
+    let url = format!("https://qedsquare.com{path}");
+
+    let sitemap = a.get("/sitemap.xml").await;
+    let shard = sitemap
+        .body
+        .split("<loc>https://qedsquare.com")
+        .filter_map(|s| s.split("</loc>").next())
+        .find(|s| s.starts_with("/sitemaps/theorems-"))
+        .map(String::from)
+        .expect("a theorem sitemap");
+    let home = a
+        .req(
+            "GET",
+            "/",
+            &[
+                ("accept", "text/html"),
+                ("cookie", &signed_in(&db.pool, "reader").await),
+            ],
+            None,
+        )
+        .await;
+    let mcp = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(
+                &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {}})
+                    .to_string(),
+            ),
+        )
+        .await;
+    let mut pages = vec![
+        (
+            "/explore".to_string(),
+            a.get("/explore").await,
+            path.clone(),
+        ),
+        ("signed-in /".to_string(), home, path.clone()),
+        (
+            "/leanprover-community?tab=results".to_string(),
+            a.get("/leanprover-community?tab=results").await,
+            path.clone(),
+        ),
+        (path.clone(), a.get(&path).await, path.clone()),
+        (
+            "/feed.xml".to_string(),
+            a.get("/feed.xml").await,
+            url.clone(),
+        ),
+        (
+            "/sitemap.xml".to_string(),
+            sitemap,
+            "/sitemaps/".to_string(),
+        ),
+        (shard.clone(), a.get(&shard).await, url.clone()),
+        (
+            "/llms.txt".to_string(),
+            a.get("/llms.txt").await,
+            "https://qedsquare.com/index.md".to_string(),
+        ),
+        (
+            "/index.md".to_string(),
+            a.get("/index.md").await,
+            url.clone(),
+        ),
+        (
+            "/data/theorems.jsonl".to_string(),
+            a.get("/data/theorems.jsonl").await,
+            url.clone(),
+        ),
+        ("MCP resources/list".to_string(), mcp, url.clone()),
+    ];
+    for (what, r, want) in pages.drain(..) {
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert!(!r.body.contains("/t/"), "{what} links to a /t/ address");
+        assert!(r.body.contains(&want), "{what} names {want}");
+    }
+
+    // An agent reads the theorem at the address resources/list gave it.
+    let read = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(
+                &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": url}})
+                    .to_string(),
+            ),
+        )
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&read.body).expect("json");
+    assert!(
+        v["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains(name.as_str())),
+        "{}",
+        read.body
+    );
+
+    // Cards and the theorem page link their owner and repository on QED. The one link to the
+    // source is the theorem page's own, marked `data-source`.
+    for p in ["/explore", "/leanprover-community?tab=results"] {
+        let r = a.get(p).await;
+        let cards = cards(&r.body);
+        assert!(!cards.is_empty(), "{p} shows results");
+        for card in cards {
+            assert_eq!(github_hrefs(card), Vec::<String>::new(), "{p}: {card}");
+        }
+        assert!(
+            r.body.contains("href=\"/leanprover-community/mathlib4\""),
+            "{p} links the repository's page"
+        );
+    }
+    // Besides its source, the theorem page links only the commits it was built from, the
+    // provenance every entry shows, and the site's own repository in the footer.
+    let r = a.get(&path).await;
+    let github = github_hrefs(&r.body);
+    let sources: Vec<&String> = github
+        .iter()
+        .filter(|t| t.contains("data-source"))
+        .collect();
+    assert_eq!(sources.len(), 1, "{path}: {github:?}");
+    assert!(sources[0].contains("/blob/"), "{path}: {github:?}");
+    for t in &github {
+        assert!(
+            t.contains("data-source")
+                || t.contains("/commit/")
+                || t.contains("href=\"https://github.com/stubbi/qed\""),
+            "{path}: {t}"
+        );
+    }
+    // The owner and the repository above the name.
+    let place = r
+        .body
+        .split("<p class=\"qa-label rc-where\">")
+        .nth(1)
+        .and_then(|p| p.split("</p>").next())
+        .expect("the theorem's place");
+    assert!(github_hrefs(place).is_empty(), "{path}: {place}");
+    assert!(
+        r.body.contains("href=\"/leanprover-community/mathlib4\""),
+        "{path} links the repository's page"
+    );
+    db.drop().await;
+}

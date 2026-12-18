@@ -665,17 +665,18 @@ pub fn verification_ref(st: &AppState, id: Uuid) -> VerificationRef {
     }
 }
 
-/// A reference from a slug, `{project}/{name}`.
-pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
-    let path = util::theorem_path(project, name);
+/// A reference to theorem `name` of the project with slug `project` and address `address`: its
+/// page at the address, its record in the API by slug.
+pub fn theorem_ref(st: &AppState, project: &str, address: &str, name: &str) -> TheoremRef {
     TheoremRef {
         project: project.to_string(),
         name: name.to_string(),
         slug: format!("{project}/{name}"),
-        url: st.cfg.url(&path),
+        url: st.cfg.url(&qed_core::address::theorem_path(address, name)),
         api_url: st.cfg.url(&format!(
-            "/api/v1/theorems{}",
-            path.trim_start_matches("/t")
+            "/api/v1/theorems/{}/{}",
+            util::seg(project),
+            util::seg(name)
         )),
     }
 }
@@ -683,7 +684,7 @@ pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
 pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
     let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
-    let at = theorem_ref(st, &r.project_slug, &r.name);
+    let at = theorem_ref(st, &r.project_slug, &r.project_address, &r.name);
     let nonstandard: Vec<String> = r
         .axioms
         .iter()
@@ -785,7 +786,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             .theorems
             .into_iter()
             .map(|t| r::NameSuggestion {
-                url: st.cfg.url(&util::theorem_path(&t.project, &t.name)),
+                url: st.cfg.url(&qed_core::address::theorem_path(
+                    &t.project_address,
+                    &t.name,
+                )),
                 project_name: crate::pages::profile::overview::project_name(
                     "",
                     &t.project_name,
@@ -864,7 +868,7 @@ pub async fn theorem_json(
     .await?;
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
-    let at = theorem_ref(st, &t.project_slug, &t.name);
+    let at = theorem_ref(st, &t.project_slug, &t.project_address, &t.name);
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) if listed => (
             read::trust::theorem_doi(&st.db, t.id, h).await?,
@@ -1034,7 +1038,7 @@ pub async fn theorem_json(
         uses_listed: deps
             .iter()
             .filter(|d| d.name != t.name)
-            .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+            .map(|d| theorem_ref(st, &d.project_slug, &d.project_address, &d.name))
             .collect(),
         uses,
         used_by: r::UsedBy {
@@ -1042,7 +1046,7 @@ pub async fn theorem_json(
             total_is_lower_bound: dep_total >= theorems::DEPENDENTS_CAP,
             items: dependents
                 .iter()
-                .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+                .map(|d| theorem_ref(st, &d.project_slug, &d.project_address, &d.name))
                 .collect(),
         },
         runs: runs
@@ -1114,7 +1118,14 @@ pub async fn nearby(
     let r = search::search(&st.db, &name, &filters, None, 3).await?;
     Ok(r.rows
         .iter()
-        .map(|x| json!(theorem_ref(st, &x.project_slug, &x.name)))
+        .map(|x| {
+            json!(theorem_ref(
+                st,
+                &x.project_slug,
+                &x.project_address,
+                &x.name
+            ))
+        })
         .collect())
 }
 

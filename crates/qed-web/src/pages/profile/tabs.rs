@@ -148,7 +148,8 @@ pub(super) async fn page(
                 .projects
                 .iter()
                 .map(|p| {
-                    let (short, href) = super::super::repository(&p.name, p.repo_url.as_deref());
+                    let short = super::super::repository(&p.name, p.repo_url.as_deref());
+                    let href = Some(qed_core::address::project_path(&p.address));
                     let verified = p.theorems - p.conditional;
                     let mut counts = util::plural(verified, "verified result", "verified results");
                     if p.conditional > 0 {

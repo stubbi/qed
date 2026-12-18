@@ -2454,13 +2454,28 @@ struct Finding<'a> {
     subject: &'a str,
 }
 
-/// The slug of the entry a learner names: the address of its page (`…/t/{project}/{name}`), its
-/// slug (`{project}/{name}`), or its Lean name when one public entry has it. `Err` is the reply to send.
+/// The slug of the entry a learner names: the address of its page (`…/{owner}/{repo}/{name}`, or
+/// the old `…/t/{project}/{name}`), its slug (`{project}/{name}`), or its Lean name when one
+/// public entry has it. `Err` is the reply to send.
 async fn entry_slug(
     st: &AppState,
     headers: &HeaderMap,
     subject: &str,
 ) -> Result<Option<String>, Response> {
+    let subject = subject.trim();
+    // A page's address: a URL, or a path from the site's root.
+    let path = match subject.split_once("://") {
+        Some((_, rest)) => Some(rest.find('/').map_or("/", |i| &rest[i..])),
+        None => subject.starts_with('/').then_some(subject),
+    };
+    if let Some(path) = path {
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        if !path.starts_with("/t/") {
+            return page_slug(st, path.strip_suffix(".md").unwrap_or(path))
+                .await
+                .map_err(|err| db_error(st, headers, err));
+        }
+    }
     if let Some(i) = subject.find("/t/") {
         let path = &subject[i + 3..];
         let path = path.split(['?', '#']).next().unwrap_or("");
@@ -2497,6 +2512,28 @@ async fn entry_slug(
         ));
     }
     Ok(slugs.into_iter().next())
+}
+
+/// The slug of the public theorem whose page is at `path` (`/{address}/{name}`).
+async fn page_slug(st: &AppState, path: &str) -> Result<Option<String>, sqlx::Error> {
+    let Some(segments) = util::segments(path) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await? {
+        Some(qed_core::read::resolve::Resolved::Theorem {
+            project_id, name, ..
+        }) => {
+            sqlx::query_scalar(
+                "select slug from theorems where project_id = $1 and name = $2 and visibility = 'public'",
+            )
+            .bind(project_id)
+            .bind(name)
+            .fetch_optional(&st.db)
+            .await
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The ID of the run a learner names: the address of its page (`…/v/{id}`) or the ID itself.
@@ -2585,7 +2622,7 @@ async fn registry_finding(
             StatusCode::NOT_FOUND,
             "no_entry",
             &format!("QED has no verified entry {}.", f.subject),
-            "Paste the address of the entry's page, such as /t/mathlib/Nat.Prime.two_le, or its exact Lean name.",
+            "Paste the address of the entry's page, such as /leanprover-community/mathlib4/Nat.Prime.two_le, or its exact Lean name.",
         );
     };
     // The record the learner read: by default the latest public verification's axioms and

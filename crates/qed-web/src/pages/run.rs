@@ -320,7 +320,9 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
             (
                 p.name.clone(),
                 if listed {
-                    p.slug.as_deref().map(util::slug_path)
+                    p.project_address
+                        .as_deref()
+                        .map(|a| qed_core::address::theorem_path(a, &p.name))
                 } else {
                     None
                 },

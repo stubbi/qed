@@ -24,8 +24,8 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     );
     assert!(p.body.contains("Not claimed yet"));
     assert!(
-        p.body
-            .contains("href=\"https://github.com/leanprover-community/mathlib4\"")
+        p.body.contains("href=\"/leanprover-community/mathlib4\""),
+        "a project links its page on QED"
     );
     assert!(
         p.body
@@ -73,7 +73,7 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     assert!(md.body.contains("## Newest results"));
     assert!(
         md.body
-            .contains("(https://qedsquare.com/t/open-math-agents/")
+            .contains("(https://qedsquare.com/lefttosolve2/open-math-agents/")
     );
 
     // Explore and the theorem page link each result to its owner.

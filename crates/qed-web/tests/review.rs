@@ -542,7 +542,8 @@ async fn what_the_first_review_found() {
     let r = a.get("/t/mathlib/Nat.Prime.two_lee").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(
-        r.body.contains("/t/mathlib/Nat.Prime.two_le"),
+        r.body
+            .contains("href=\"/leanprover-community/mathlib4/Nat.Prime.two_le\""),
         "UX-18: the theorem 404 names near names"
     );
 

@@ -186,6 +186,8 @@ pub struct ProducedTheorem {
     pub module: Option<String>,
     pub axioms: Vec<String>,
     pub slug: Option<String>,
+    /// The address of the theorem's project, when the registry has the theorem.
+    pub project_address: Option<String>,
     pub status: Option<String>,
     pub is_latest: bool,
 }
@@ -197,7 +199,7 @@ pub async fn theorems(
     limit: i64,
 ) -> Result<Vec<ProducedTheorem>, sqlx::Error> {
     sqlx::query_as(
-        "select d.name, d.kind, d.module, d.axioms, t.slug, t.status,
+        "select d.name, d.kind, d.module, d.axioms, t.slug, tp.address as project_address, t.status,
                 coalesce(t.latest_verification_id = d.verification_id, false) as is_latest
          from declarations d
          left join verifications v on v.id = d.verification_id
@@ -205,6 +207,7 @@ pub async fn theorems(
          left join candidates c on c.id = v.candidate_id
          left join theorems t on t.name = d.name and t.project_id = coalesce(b.project_id, c.project_id)
              and t.visibility = 'public'
+         left join projects tp on tp.id = t.project_id
          where d.verification_id = $1 and v.visibility = 'public'
          order by d.name limit $2",
     )
@@ -231,6 +234,8 @@ pub struct RecentRun {
     pub started_at: DateTime<Utc>,
     pub project_id: Uuid,
     pub project_slug: String,
+    /// The address of the project's pages ([`crate::address`]).
+    pub project_address: String,
     pub project_name: String,
     pub project_repo_url: Option<String>,
     /// The commit, or the candidate's own id at its source.
@@ -274,8 +279,8 @@ fn runs_sql(projects: &str, tail: &str) -> String {
                  order by v.finished_at desc limit {PER_PROJECT}) v),
          sealed as (
              select v.id, v.id as run, v.result, v.reason, v.finished_at, v.started_at,
-                    p.id as project_id, p.slug as project_slug, p.name as project_name,
-                    p.repo_url as project_repo_url,
+                    p.id as project_id, p.slug as project_slug, p.address as project_address,
+                    p.name as project_name, p.repo_url as project_repo_url,
                     coalesce(b.commit, c.payload->>'commit', c.external_id) as label,
                     v.kernels,
                     (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
@@ -290,8 +295,8 @@ fn runs_sql(projects: &str, tail: &str) -> String {
              select coalesce(r.id, c.id) as id, r.id as run, c.state as result,
                     null::text as reason, c.updated_at as finished_at,
                     coalesce(r.started_at, c.updated_at) as started_at,
-                    p.id as project_id, p.slug as project_slug, p.name as project_name,
-                    p.repo_url as project_repo_url,
+                    p.id as project_id, p.slug as project_slug, p.address as project_address,
+                    p.name as project_name, p.repo_url as project_repo_url,
                     coalesce(c.payload->>'commit', c.external_id) as label,
                     '[]'::jsonb as kernels, false as fixture, null::bigint as log_seq
              from ps

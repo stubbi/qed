@@ -5,6 +5,8 @@
 //! through a QED check, and it records those checks with their log entries. The holder's
 //! statement about AI tools is theirs, shown as theirs.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, State};
@@ -406,8 +408,26 @@ impl Kinds {
     }
 }
 
-/// How a certificate words one solved task, from its kind in the course as it is now.
-pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
+/// The page paths of the entries a certificate's registry tasks traced, by slug. An entry QED no
+/// longer lists publicly has none.
+async fn subject_paths(
+    st: &Shared,
+    tasks: &[learn::Solved],
+) -> Result<HashMap<String, String>, sqlx::Error> {
+    let slugs: Vec<String> = tasks.iter().filter_map(|s| s.subject.clone()).collect();
+    if slugs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(qed_core::read::theorems::addresses_of_slugs(&st.db, &slugs)
+        .await?
+        .into_iter()
+        .map(|(slug, address, name)| (slug, qed_core::address::theorem_path(&address, &name)))
+        .collect())
+}
+
+/// How a certificate words one solved task, from its kind in the course as it is now. `paths`
+/// holds the pages of traced entries ([`subject_paths`]).
+pub fn task_line(c: &Course, s: &learn::Solved, paths: &HashMap<String, String>) -> TaskLine {
     let task = c.task(&s.task);
     let (title, href) = match task {
         Some((e, n, t)) => (
@@ -426,7 +446,7 @@ pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
     let subject = s.subject.as_deref().and_then(|x| match kind {
         "registry" => {
             let name = x.split_once('/').map_or(x, |(_, n)| n);
-            Some((name.to_string(), util::slug_path(x)))
+            paths.get(x).map(|path| (name.to_string(), path.clone()))
         }
         "pull_request" => crate::pulls::parse_url(x).map(|(owner, repo, n)| {
             (
@@ -618,7 +638,16 @@ pub async fn page(
         .is_some_and(|a| a.id == cert.account_id);
     let course_name = course_name(c, &cert);
     let url = st.cfg.url(&canonical);
-    let tasks: Vec<TaskLine> = cert.tasks.0.iter().map(|s| task_line(c, s)).collect();
+    let paths = match subject_paths(&st, &cert.tasks.0).await {
+        Ok(p) => p,
+        Err(e) => return PageError::Db(e).render(&st, &path),
+    };
+    let tasks: Vec<TaskLine> = cert
+        .tasks
+        .0
+        .iter()
+        .map(|s| task_line(c, s, &paths))
+        .collect();
     let kinds = Kinds::of(&tasks);
     let record = cert.record.as_ref().map(|r| &r.0);
     let project = match record.and_then(|r| r.project.as_ref()) {
@@ -736,12 +765,16 @@ async fn as_json(st: Shared, id: &str) -> Response {
         None => None,
     };
     let canonical = format!("/certificates/{}", display_id(&cert.id));
+    let paths = match subject_paths(&st, &cert.tasks.0).await {
+        Ok(p) => p,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
     let tasks: Vec<serde_json::Value> = cert
         .tasks
         .0
         .iter()
         .map(|s| {
-            let t = task_line(c, s);
+            let t = task_line(c, s, &paths);
             json!({
                 "task": t.task, "title": t.title, "kind": t.kind,
                 "solved_at": util::rfc3339(&s.solved_at),

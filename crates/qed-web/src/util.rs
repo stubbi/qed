@@ -63,19 +63,6 @@ pub fn decode(s: &str) -> Option<String> {
         .map(|c| c.into_owned())
 }
 
-/// The path of a theorem page.
-pub fn theorem_path(project: &str, name: &str) -> String {
-    format!("/t/{}/{}", seg(project), seg(name))
-}
-
-/// The path of a theorem page from its slug `project/Lean.Name`.
-pub fn slug_path(slug: &str) -> String {
-    match slug.split_once('/') {
-        Some((p, n)) => theorem_path(p, n),
-        None => format!("/t/{}", seg(slug)),
-    }
-}
-
 /// `2 Dec 2026`.
 pub fn day(t: &DateTime<Utc>) -> String {
     t.format("%-d %b %Y").to_string()
@@ -280,23 +267,6 @@ mod tests {
             "Alias of the forward direction of Classical.not_forall."
         );
         assert_eq!(doc_plain("a * b\n  = b_1 * a"), "a * b = b_1 * a");
-    }
-
-    #[test]
-    fn theorem_paths_encode_names() {
-        assert_eq!(
-            theorem_path("mathlib", "Nat.Prime.two_le"),
-            "/t/mathlib/Nat.Prime.two_le"
-        );
-        assert_eq!(
-            theorem_path("mathlib", "Nat.succ_le'"),
-            "/t/mathlib/Nat.succ_le%27"
-        );
-        assert_eq!(
-            theorem_path("mathlib", "Real.π_pos"),
-            "/t/mathlib/Real.%CF%80_pos"
-        );
-        assert_eq!(slug_path("mathlib/A.b"), "/t/mathlib/A.b");
     }
 
     #[test]

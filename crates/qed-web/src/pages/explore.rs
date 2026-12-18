@@ -218,8 +218,8 @@ pub struct Card {
     pub field: Option<(String, String)>,
     /// The repository's owner and its profile, when the repository is on GitHub.
     pub owner: Option<(String, String)>,
-    /// The repository's name and address.
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     /// Show the whole statement instead of its first lines.
     pub full: bool,
     pub module: Option<String>,
@@ -455,9 +455,12 @@ impl Card {
         };
         Card {
             owner: qed_core::read::owners::of(r.project_repo_url.as_deref()),
-            repo: super::repository(&r.project_name, r.project_repo_url.as_deref()),
+            repo: (
+                super::repository(&r.project_name, r.project_repo_url.as_deref()),
+                qed_core::address::project_path(&r.project_address),
+            ),
             full: false,
-            href: util::slug_path(&r.slug),
+            href: qed_core::address::theorem_path(&r.project_address, &r.name),
             name_html: marked(&r.name, terms, true),
             disproof: qed_core::read::is_disproof(r.polarity.as_deref()),
             exact,

@@ -2075,7 +2075,7 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
         &findings,
         "",
         &trace(
-            "https://qedsquare.com/t/mathlib/Nat.Prime.two_le",
+            "https://qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
             "propext",
         ),
     )
@@ -2483,7 +2483,7 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
     assert!(b.contains("answered correctly on"), "{b}");
     assert!(
         b.contains(
-            r#"traced <a href="/t/mathlib/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
+            r#"traced <a href="/leanprover-community/mathlib4/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
         ),
         "{b}"
     );

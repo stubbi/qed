@@ -394,7 +394,11 @@ async fn a_client_publishes_a_pass_and_qed_lists_it_with_its_source_and_credit()
     assert_eq!(good["publication"]["state"], "published", "{}", r.body);
     assert_eq!(
         good["publication"]["theorem"],
-        "/t/publication-test.proofs/main"
+        "/publication-test/proofs/main"
+    );
+    assert_eq!(
+        good["publication"]["project_address"],
+        "publication-test/proofs"
     );
     assert_eq!(good["publication"]["verification_id"], json!(public));
 

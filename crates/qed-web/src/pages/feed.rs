@@ -244,7 +244,7 @@ fn waiting(run: &RecentRun) -> bool {
 
 /// `qed-examples @ 9f3c2a1`: the project and the commit, or the candidate's own id.
 fn run_label(run: &RecentRun) -> String {
-    let (repo, _) = super::repository(&run.project_name, run.project_repo_url.as_deref());
+    let repo = super::repository(&run.project_name, run.project_repo_url.as_deref());
     match run.label.as_deref() {
         Some(l) if l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit()) => {
             format!("{repo} @ {}", &l[..7])
@@ -351,6 +351,7 @@ fn item(e: &Event, pics: &Pictures) -> Item {
 struct Mine {
     id: Uuid,
     name: String,
+    address: String,
     repo_url: Option<String>,
     verified: i64,
     conditional: i64,
@@ -387,6 +388,7 @@ async fn left(
             verified: p.theorems - p.conditional,
             conditional: p.conditional,
             name: p.name,
+            address: p.address,
             repo_url: p.repo_url,
             listed: true,
         })
@@ -397,6 +399,7 @@ async fn left(
             mine.push(Mine {
                 id: r.project_id,
                 name: r.project_name.clone(),
+                address: r.project_address.clone(),
                 repo_url: r.project_repo_url.clone(),
                 verified: 0,
                 conditional: 0,
@@ -428,7 +431,8 @@ async fn left(
             if m.conditional > 0 {
                 counts.push_str(&format!(" · {} conditional", util::n(m.conditional)));
             }
-            let (repo, href) = super::repository(&m.name, m.repo_url.as_deref());
+            let repo = super::repository(&m.name, m.repo_url.as_deref());
+            let href = Some(qed_core::address::project_path(&m.address));
             ProjectView {
                 name: match m.repo_url.as_deref().and_then(owners::github_owner) {
                     Some(o) => format!("{o}/{repo}"),
@@ -548,7 +552,7 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
     .filter(|(_, u)| u.used_recently > 0)
     .map(|(r, u)| RisingView {
         name_html: super::name_html(&r.name),
-        href: util::slug_path(&r.slug),
+        href: qed_core::address::theorem_path(&r.project_address, &r.name),
         about: format!(
             "{} in 30 days · {}",
             util::plural(u.used_recently, "new use", "new uses"),
@@ -662,6 +666,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             project_id: Uuid::nil(),
             project_slug: "x".into(),
+            project_address: "ada/qed-examples".into(),
             project_name: "x".into(),
             project_repo_url: Some("https://github.com/ada/qed-examples".into()),
             label: Some("9f3c2a1d00000000000000000000000000000000".into()),
@@ -728,6 +733,7 @@ mod tests {
         let mine = |n: u128, listed: bool| Mine {
             id: Uuid::from_u128(n),
             name: format!("p{n}"),
+            address: format!("p/p{n}"),
             repo_url: None,
             verified: 0,
             conditional: 0,

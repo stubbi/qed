@@ -242,8 +242,8 @@ fn proof_name(name: &str) -> (String, String) {
 /// A draft that restates a listed result's statement with `sorry`, for proving it again. A
 /// verified proof of the same statement joins the result's other proofs.
 async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
-    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
-        "select t.name, d.type_text, b.toolchain from theorems t
+    let row: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "select p.address, t.name, d.type_text, b.toolchain from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
          left join verifications v on v.id = t.latest_verification_id
@@ -254,7 +254,7 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
     .fetch_optional(&state.db)
     .await
     .ok()??;
-    let (name, statement, toolchain) = row;
+    let (address, name, statement, toolchain) = row;
     let statement = crate::pages::list_statement(statement.as_deref()?).to_string();
     let (theorem, plain) = proof_name(&name);
     let mut project: String = plain
@@ -277,8 +277,10 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
         project,
         toolchain: toolchain.unwrap_or_default(),
         lean: format!(
-            "-- Forked from {}/t/{slug}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {theorem} : {statement} := by\n  sorry\n",
-            state.cfg.origin,
+            "-- Forked from {}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {theorem} : {statement} := by\n  sorry\n",
+            state
+                .cfg
+                .url(&qed_core::address::theorem_path(&address, &name)),
         ),
         ..SourceForm::default()
     })

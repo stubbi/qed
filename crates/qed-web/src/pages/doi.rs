@@ -9,7 +9,6 @@ use qed_doi::{DoiStore, EntryKind, PgDoiStore};
 use super::PageError;
 use crate::api::ApiError;
 use crate::state::Shared;
-use crate::util::slug_path;
 
 /// The page a DOI names, if QED still shows it publicly.
 pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError> {
@@ -28,14 +27,18 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
         // change, to the newest public run of the theorem's own project that passed a declaration
         // of that name and statement without `sorry` (SEC2-03).
         EntryKind::Theorem => {
-            let found: Option<(String, Option<String>)> = sqlx::query_as(
-                "select slug, statement_sha256 from theorems where id = $1 and visibility = 'public'",
+            let found: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "select p.address, t.name, t.statement_sha256 from theorems t
+                 join projects p on p.id = t.project_id
+                 where t.id = $1 and t.visibility = 'public'",
             )
             .bind(row.entry.id)
             .fetch_optional(&st.db)
             .await?;
             match found {
-                Some((slug, Some(now))) if now == row.entry.subject => Some(slug_path(&slug)),
+                Some((address, name, Some(now))) if now == row.entry.subject => {
+                    Some(qed_core::address::theorem_path(&address, &name))
+                }
                 Some(_) => sqlx::query_scalar::<_, uuid::Uuid>(
                     "select v.id from theorems t
                      join declarations d on d.statement_sha256 = $2

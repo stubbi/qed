@@ -68,7 +68,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         .await
         .expect("review");
     }
-    let path = qed_web::util::slug_path(&slug);
+    let path = theorem_page(&db.pool, &slug).await;
 
     let r = a.get(&format!("/doi/{DOI}")).await;
     assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);

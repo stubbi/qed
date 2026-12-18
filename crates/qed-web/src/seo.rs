@@ -198,7 +198,10 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     for r in rows {
         s.push_str(&format!(
             "<url><loc>{}</loc>{}</url>\n",
-            xml(&st.cfg.url(&util::slug_path(&r.slug))),
+            xml(&st.cfg.url(&qed_core::address::theorem_path(
+                &r.project_address,
+                &r.name
+            ))),
             r.last_verified_at
                 .as_ref()
                 .map(|t| format!("<lastmod>{}</lastmod>", util::rfc3339(t)))
@@ -277,7 +280,10 @@ pub(crate) fn atom(
         xml(&st.cfg.origin)
     );
     for r in rows {
-        let url = st.cfg.url(&util::slug_path(&r.slug));
+        let url = st.cfg.url(&qed_core::address::theorem_path(
+            &r.project_address,
+            &r.name,
+        ));
         // One entry per theorem, dated by its first verification: a feed of new results.
         let when = r
             .first_verified_at
@@ -399,7 +405,16 @@ pub async fn indexnow_hook(
         })
         .filter(|u| u.starts_with(&st.cfg.origin))
         .collect();
-    urls.extend(b.theorems.iter().map(|s| st.cfg.url(&util::slug_path(s))));
+    if !b.theorems.is_empty() {
+        match theorems::addresses_of_slugs(&st.db, &b.theorems).await {
+            Ok(found) => urls.extend(found.iter().map(|(_, address, name)| {
+                st.cfg.url(&qed_core::address::theorem_path(address, name))
+            })),
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+            }
+        }
+    }
     urls.sort();
     urls.dedup();
     if st.cfg.indexnow_key.is_none() {
@@ -609,6 +624,7 @@ type ExportRow = (
     String,
     String,
     String,
+    String,
     Option<String>,
     Option<String>,
     Option<Vec<String>>,
@@ -628,8 +644,8 @@ fn async_stream(
             return None;
         }
         let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
-            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
-             from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
+            "select t.id, t.slug, p.address, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
+             from theorems t join projects p on p.id = t.project_id left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
              where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
         )
         .bind(&listed)
@@ -640,10 +656,10 @@ fn async_stream(
             Ok(rows) if !rows.is_empty() => {
                 let last = rows.last().map(|r| r.0);
                 let mut chunk = String::new();
-                for (_, slug, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
+                for (_, slug, address, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
                     chunk.push_str(&json!({"slug": slug, "name": name, "status": status, "polarity": polarity, "type": ty, "module": module, "axioms": axioms,
                         "verified_at": at.as_ref().map(util::rfc3339), "verification_id": vid, "attestation_sha256": ah,
-                        "url": format!("{origin}{}", util::slug_path(&slug))}).to_string());
+                        "url": format!("{origin}{}", qed_core::address::theorem_path(&address, &name))}).to_string());
                     chunk.push('\n');
                 }
                 Some((Ok(chunk), (db, listed, origin, last, false)))

@@ -21,6 +21,8 @@ pub struct TheoremRow {
     pub first_verified_at: Option<DateTime<Utc>>,
     pub last_verified_at: Option<DateTime<Utc>>,
     pub project_slug: String,
+    /// The project's address, which its pages are built from ([`crate::address`]).
+    pub project_address: String,
     pub project_name: String,
     /// The project's repository, which says who owns it ([`super::owners`]).
     #[sqlx(default)]
@@ -42,8 +44,8 @@ pub struct TheoremRow {
 
 pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
-           p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
-           d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
+           p.slug as project_slug, p.address as project_address, p.name as project_name,
+           p.repo_url as project_repo_url, d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
@@ -226,7 +228,9 @@ pub struct ProjectFilter {
 #[derive(Debug, Clone, FromRow)]
 pub struct SitemapRow {
     pub id: Uuid,
-    pub slug: String,
+    /// The address of the theorem's project ([`crate::address`]).
+    pub project_address: String,
+    pub name: String,
     pub last_verified_at: Option<DateTime<Utc>>,
 }
 
@@ -252,13 +256,15 @@ pub async fn sitemap_shard(
     limit: i64,
 ) -> Result<Vec<SitemapRow>, sqlx::Error> {
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "select id, slug, last_verified_at from theorems where status in {LISTED_SQL} and visibility = 'public' and id >= "
+        "select t.id, p.address as project_address, t.name, t.last_verified_at
+         from theorems t join projects p on p.id = t.project_id
+         where t.status in {LISTED_SQL} and t.visibility = 'public' and t.id >= "
     ));
     q.push_bind(from);
     if let Some(to) = to {
-        q.push(" and id < ").push_bind(to);
+        q.push(" and t.id < ").push_bind(to);
     }
-    q.push(" order by id limit ").push_bind(limit);
+    q.push(" order by t.id limit ").push_bind(limit);
     q.build_query_as().fetch_all(pool).await
 }
 
@@ -425,6 +431,22 @@ pub async fn address_of_slug(
     .await
 }
 
+/// The slug, project address and name of each public theorem among these slugs, whatever its
+/// status: where links stored by slug point.
+pub async fn addresses_of_slugs(
+    pool: &PgPool,
+    slugs: &[String],
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "select t.slug, p.address, t.name from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         where t.slug = any($1) and t.visibility = 'public'",
+    )
+    .bind(slugs)
+    .fetch_all(pool)
+    .await
+}
+
 fn detail_sql(theorem: &str) -> String {
     DETAIL_SQL
         .replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
@@ -579,6 +601,8 @@ pub struct TheoremLink {
     pub slug: String,
     pub name: String,
     pub project_slug: String,
+    /// The project's address, which the link is built from ([`crate::address`]).
+    pub project_address: String,
     pub status: String,
     pub type_text: Option<String>,
     /// `disproof` when the record is a disproof of `name` (`super::is_disproof`).
@@ -587,7 +611,8 @@ pub struct TheoremLink {
     pub last_verified_at: Option<DateTime<Utc>>,
 }
 
-const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug,
+        p.address as project_address, t.status, d.type_text,
         t.polarity, t.first_verified_at, t.last_verified_at
     from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
@@ -619,8 +644,8 @@ pub async fn by_names(
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let sql =
-        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+    let sql = "select distinct on (t.name) t.slug, t.name, p.slug as project_slug,
+                p.address as project_address, t.status, d.type_text,
                 t.polarity, t.first_verified_at, t.last_verified_at
          from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id

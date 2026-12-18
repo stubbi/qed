@@ -423,7 +423,7 @@ async fn theorem_png(st: Shared, t: Option<qed_core::read::theorems::TheoremDeta
             .collect();
     let (owner, repo) = (
         qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        crate::pages::repository(&t.project_name, t.project_repo_url.as_deref()).0,
+        crate::pages::repository(&t.project_name, t.project_repo_url.as_deref()),
     );
     let place = match owner {
         Some((login, _)) => format!("{login} / {repo}"),

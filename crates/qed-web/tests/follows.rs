@@ -376,7 +376,7 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let quiet = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-ok\"><i class=\"xp-mark\" aria-hidden=\"true\"></i>Passed</span> · ";
+    let quiet = "<li><a href=\"/busy/qed-dev-examples\">QED development examples</a><span class=\"hm-sub\"><span class=\"hm-ok\"><i class=\"xp-mark\" aria-hidden=\"true\"></i>Passed</span> · ";
     assert!(get(&a, "/", &me).await.body.contains(quiet));
     // The owner's projects are checked 75 times after the examples' latest run: Mathlib and two
     // more repositories, five new builds each, five runs per build.
@@ -443,7 +443,7 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let failed = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-bad\">Did not pass</span> · ";
+    let failed = "<li><a href=\"/busy/qed-dev-examples\">QED development examples</a><span class=\"hm-sub\"><span class=\"hm-bad\">Did not pass</span> · ";
     let home = get(&a, "/", &me).await;
     assert!(home.body.contains(failed), "{}", home.body);
     db.drop().await;

@@ -31,17 +31,21 @@ async fn the_site_the_api_and_mcp() {
             .iter()
             .map(|s| s.to_string())
             .collect();
-    // Theorems are linked at their old `/t/` addresses still, which move to their own.
-    let mut theorems = links(&home.body, "/t/");
+    // Theorems are linked at their projects' addresses, never at the old `/t/` ones.
     let explore = a.get("/explore").await;
-    theorems.extend(links(&explore.body, "/t/").into_iter().take(15));
-    let mut moved_to = BTreeSet::new();
-    for old in &theorems {
-        let r = a.get(old).await;
-        assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "{old}");
-        moved_to.insert(r.headers[header::LOCATION].to_str().unwrap().to_string());
+    for body in [&home.body, &explore.body] {
+        assert!(links(body, "/t/").is_empty(), "{}", body);
     }
-    let theorems = moved_to;
+    let mut theorems = BTreeSet::new();
+    for prefix in [
+        "/leanprover-community/mathlib4/",
+        "/lefttosolve2/open-math-agents/",
+        "/p/qed-dev-examples/",
+    ] {
+        theorems.extend(links(&home.body, prefix));
+        theorems.extend(links(&explore.body, prefix).into_iter().take(5));
+    }
+    assert!(theorems.len() > 1, "{theorems:?}");
     indexable.extend(theorems.iter().cloned());
     // AGENTS.md, "Search and agents": titles and descriptions differ on every indexable page, and
     // every entry and the pages agents read first link their Markdown copy.
@@ -95,9 +99,11 @@ async fn the_site_the_api_and_mcp() {
         !unlisted.is_empty(),
         "the fixtures should include unlisted theorems"
     );
+    let mut unlisted_pages = Vec::new();
     for slug in &unlisted {
-        hidden.insert(theorem_page(&db.pool, slug).await);
+        unlisted_pages.push(theorem_page(&db.pool, slug).await);
     }
+    hidden.extend(unlisted_pages.iter().cloned());
     for path in &hidden {
         let r = a.get(path).await;
         check_head(path, &r, false);
@@ -105,10 +111,9 @@ async fn the_site_the_api_and_mcp() {
     // No listed page links to an unlisted theorem.
     for path in &indexable {
         let r = a.get(path).await;
-        for u in &unlisted {
+        for u in &unlisted_pages {
             assert!(
-                !r.body
-                    .contains(&format!("href=\"{}\"", qed_web::util::slug_path(u))),
+                !r.body.contains(&format!("href=\"{u}\"")),
                 "{path} links to unlisted {u}"
             );
         }
@@ -240,9 +245,9 @@ async fn the_site_the_api_and_mcp() {
     .await
     .expect("count");
     assert_eq!(r.body.matches("<loc>").count() as i64, listed);
-    for u in &unlisted {
+    for u in &unlisted_pages {
         assert!(
-            !r.body.contains(&qed_web::util::slug_path(u)),
+            !r.body.contains(&format!("https://qedsquare.com{u}</loc>")),
             "sitemap lists unlisted {u}"
         );
     }
@@ -609,8 +614,10 @@ async fn the_site_the_api_and_mcp() {
         ("web_theorems_name_c", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.name collate \"C\" > 'Nat.Prime' and t.name collate \"C\" < 'Nat.Prime\u{10FFFF}'
              order by t.name collate \"C\" limit 50".to_string()),
-        ("web_theorems_listed_id|theorems_pkey", "select id, slug from theorems where status in ('verified', 'conditional')
-               and id >= '00000000-0000-0000-0000-000000000000' order by id limit 50000".to_string()),
+        ("web_theorems_listed_id|theorems_pkey", "select t.id, p.address, t.name, t.last_verified_at
+             from theorems t join projects p on p.id = t.project_id
+             where t.status in ('verified', 'conditional') and t.visibility = 'public'
+               and t.id >= '00000000-0000-0000-0000-000000000000' order by t.id limit 50000".to_string()),
         ("web_declarations_statement_key", "select d.id from declarations d
              where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5('x')".to_string()),
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')

@@ -59,6 +59,8 @@ pub async fn verified_results(pool: &PgPool, counts: &Counts) -> Result<i64, sql
 pub struct Project {
     pub id: Uuid,
     pub slug: String,
+    /// The address its pages are built from ([`crate::address`]).
+    pub address: String,
     pub name: String,
     pub source_id: String,
     pub source_name: String,
@@ -76,7 +78,7 @@ pub struct Project {
 }
 
 pub(crate) const PROJECT_SELECT: &str = "
-    select p.id, p.slug, p.name, p.source_id, s.name as source_name, p.repo_url, p.homepage, p.licence,
+    select p.id, p.slug, p.address, p.name, p.source_id, s.name as source_name, p.repo_url, p.homepage, p.licence,
            p.description, p.fields,
            coalesce(ps.verified + ps.conditional, 0)::bigint as theorems,
            coalesce(ps.conditional, 0)::bigint as conditional,

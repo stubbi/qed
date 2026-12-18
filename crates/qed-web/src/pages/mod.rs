@@ -287,8 +287,8 @@ pub fn strip_html(marks: &[Mark], large: bool) -> String {
 }
 
 /// A repository as result cards name it, after its owner: the rest of a GitHub address
-/// (`mathlib4`), or the project's own name for a repository elsewhere; with the address.
-pub fn repository(name: &str, repo_url: Option<&str>) -> (String, Option<String>) {
+/// (`mathlib4`), or the project's own name for a repository elsewhere.
+pub fn repository(name: &str, repo_url: Option<&str>) -> String {
     let short = repo_url.and_then(|u| {
         let owner = qed_core::read::owners::github_owner(u)?;
         let (_, rest) = u.split_once(&format!("github.com/{owner}/"))?;
@@ -298,10 +298,7 @@ pub fn repository(name: &str, repo_url: Option<&str>) -> (String, Option<String>
                 .to_string(),
         )
     });
-    (
-        short.unwrap_or_else(|| name.to_string()),
-        repo_url.map(String::from),
-    )
+    short.unwrap_or_else(|| name.to_string())
 }
 
 /// A statement as lists show it: without universe parameters or a leading colon.

@@ -1,4 +1,4 @@
-//! The theorem page: `/t/{project}/{Lean.Name}`.
+//! The theorem page: `/{address}/{Lean.Name}` (`qed_core::address::theorem_path`).
 
 use std::collections::HashMap;
 
@@ -91,8 +91,8 @@ pub struct TheoremPage {
     pub fixture: bool,
     /// The repository's owner and their page, when the repository is on GitHub.
     pub owner: Option<(String, String)>,
-    /// The repository's name and address.
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     pub verified_on: String,
     pub verified_iso: String,
     pub first_verified: String,
@@ -168,7 +168,8 @@ pub struct UnlistedPage {
     pub chrome: Chrome,
     pub name: String,
     pub owner: Option<(String, String)>,
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     pub status: String,
     pub run_href: Option<String>,
     pub run_date: Option<String>,
@@ -181,7 +182,7 @@ pub async fn moved_from_slug(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
 ) -> Response {
-    let path = util::theorem_path(&project, &name);
+    let path = format!("/t/{}/{}", util::seg(&project), util::seg(&name));
     let mut found = theorems::address_of_slug(&st.db, &format!("{project}/{name}"))
         .await
         .map(|f| f.map(|f| (f, false)));
@@ -249,7 +250,7 @@ async fn missing(st: &Shared, project: &str, name: &str) -> Result<PageError, Pa
         .map(|r| {
             (
                 format!("{} in {}", r.name, r.project_name),
-                util::slug_path(&r.slug),
+                qed_core::address::theorem_path(&r.project_address, &r.name),
             )
         })
         .collect();
@@ -338,7 +339,10 @@ fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response 
         chrome: Chrome::new(st, "explore"),
         name: t.name.clone(),
         owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
+        repo: (
+            super::repository(&t.project_name, t.project_repo_url.as_deref()),
+            qed_core::address::project_path(&t.project_address),
+        ),
         status,
         run_href: t.verification_id.map(|v| format!("/v/{v}")),
         run_date: t.finished_at.as_ref().map(util::when),
@@ -352,7 +356,7 @@ fn link_view(l: &TheoremLink) -> LinkView {
     let conditional = l.status == "conditional";
     let at = l.first_verified_at.or(l.last_verified_at);
     LinkView {
-        href: util::slug_path(&l.slug),
+        href: qed_core::address::theorem_path(&l.project_address, &l.name),
         name_html: if disproof {
             format!("Disproof of {}", super::name_html(&l.name))
         } else {
@@ -385,7 +389,10 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     let mut links: HashMap<String, String> = HashMap::new();
     for l in &dep_links {
         if l.name != t.name {
-            links.insert(l.name.clone(), util::slug_path(&l.slug));
+            links.insert(
+                l.name.clone(),
+                qed_core::address::theorem_path(&l.project_address, &l.name),
+            );
         }
     }
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
@@ -794,7 +801,10 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         declined,
         fixture: t.fixture.unwrap_or(false),
         owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
+        repo: (
+            super::repository(&t.project_name, t.project_repo_url.as_deref()),
+            qed_core::address::project_path(&t.project_address),
+        ),
         verified_on,
         verified_iso: t
             .last_verified_at
@@ -1181,12 +1191,22 @@ pub fn attr(s: &str) -> String {
 }
 
 /// The markdown form of a listed theorem's page, for MCP resources. `None` when not listed.
-pub async fn markdown_for(
-    st: &Shared,
-    project: &str,
-    name: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+/// The Markdown of the listed theorem whose page is at `path` (`/{address}/{name}`), or at the
+/// old `/t/{project}/{name}`, which MCP clients may still hold.
+pub async fn markdown_at(st: &Shared, path: &str) -> Result<Option<String>, sqlx::Error> {
+    let found = match path.strip_prefix("/t/") {
+        Some(old) => match old
+            .split_once('/')
+            .map(|(p, n)| (util::decode(p), util::decode(n)))
+        {
+            Some((Some(project), Some(name))) => {
+                theorems::detail(&st.db, &format!("{project}/{name}")).await?
+            }
+            _ => None,
+        },
+        None => at_path(st, path).await?,
+    };
+    let Some(t) = found else {
         return Ok(None);
     };
     if t.status != "verified" && t.status != "conditional" {

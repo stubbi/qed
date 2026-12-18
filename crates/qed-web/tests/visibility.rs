@@ -154,9 +154,14 @@ fn assert_absent(what: &str, body: &str, p: &Private, ids: bool) {
     }
 }
 
-/// Lists must not link to the private theorems or project.
+/// Lists must not link to the private theorems or project, at their addresses or the old ones.
 fn assert_unlinked(what: &str, body: &str) {
-    for needle in ["/t/hidden-lab/", "/t/mathlib/Nat.hidden_private_lemma"] {
+    for needle in [
+        "/p/hidden-lab",
+        "/leanprover-community/mathlib4/Nat.hidden_private_lemma",
+        "/t/hidden-lab/",
+        "/t/mathlib/Nat.hidden_private_lemma",
+    ] {
         assert!(!body.contains(needle), "{what} links to {needle}");
     }
 }
@@ -188,8 +193,19 @@ async fn private_records_appear_nowhere() {
     };
     let a = app(&db.pool).await;
     let p = add_private_records(&db.pool).await;
+    let address: String = sqlx::query_scalar("select address from projects where slug = $1")
+        .bind(PRIVATE_PROJECT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("address");
+    assert_eq!(
+        address, "p/hidden-lab",
+        "the address assert_unlinked looks for"
+    );
 
     for path in [
+        format!("/p/{PRIVATE_PROJECT}/{IN_PRIVATE_PROJECT}"),
+        format!("/leanprover-community/mathlib4/{PRIVATE_IN_PUBLIC}"),
         format!("/t/{PRIVATE_PROJECT}/{IN_PRIVATE_PROJECT}"),
         format!("/t/mathlib/{PRIVATE_IN_PUBLIC}"),
         format!("/v/{}", p.verifications[0]),

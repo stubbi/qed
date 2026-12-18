@@ -246,7 +246,11 @@ async fn commands_build_a_project_in_its_directory() {
     let api = a
         .req(
             "GET",
-            &qed_web::util::theorem_path(project, name).replacen("/t/", "/api/v1/theorems/", 1),
+            &format!(
+                "/api/v1/theorems/{}/{}",
+                qed_web::util::seg(project),
+                qed_web::util::seg(name)
+            ),
             &[("accept", "application/json")],
             None,
         )
