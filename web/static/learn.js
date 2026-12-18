@@ -66,11 +66,20 @@
     return s > 0 || w ? "part" : "";
   }
   function paint() {
+    var some = progress.done.length + progress.watched.length > 0;
     all("[data-ep]").forEach(function (a) {
       var code = a.getAttribute("data-ep"), st = state(code), sq = $(".lr-sq", a);
+      // The course page shows a square only for an episode done or started.
+      var row = a.classList.contains("lr-row");
+      if (row && st && !sq) {
+        sq = node("span", "lr-sq");
+        sq.setAttribute("aria-hidden", "true");
+        $(".lr-code", a).insertBefore(sq, $(".lr-code", a).firstChild);
+      }
+      if (row && !st && sq) { sq.parentNode.removeChild(sq); sq = null; }
       if (sq) sq.className = "lr-sq" + (st ? " " + st : "");
       var label = $(".lr-state", a);
-      if (!label) { label = node("span", "sr-only lr-state"); a.appendChild(label); }
+      if (!label) { label = node("span", "sr-only lr-state"); (row ? $(".lr-t", a) : a).appendChild(label); }
       label.textContent = st === "done" ? ", done" : st === "part" ? ", started" : "";
     });
     all("[data-task]").forEach(function (t) {
@@ -107,31 +116,56 @@
       b.setAttribute("aria-pressed", on ? "true" : "false");
       b.textContent = on ? "Watched" : "Mark as watched";
     }
-    var some = progress.done.length + progress.watched.length > 0;
-    all("[data-guest]").forEach(function (g) { g.hidden = progress.signed_in || !some; });
-    var cont = $("[data-continue]");
-    if (cont && some) {
-      var rows = all("a.lr-row[data-ep]"), next = null;
-      for (var i = 0; i < rows.length && !next; i++) if (state(rows[i].getAttribute("data-ep")) !== "done") next = rows[i];
-      var part = progress.parts[0];
-      if (next) {
-        $("[data-continue-code]", cont).textContent = next.getAttribute("data-ep");
-        $("[data-continue-title]", cont).textContent = $(".lr-t", next).firstChild.textContent;
-        $("[data-continue-link]", cont).setAttribute("href", next.getAttribute("href"));
-      }
-      if (part) {
-        $("[data-continue-count]", cont).textContent = part.solved + " of " + part.tasks + " tasks solved";
-        $("[data-continue-note]", cont).textContent = progress.certificate_open
-          ? "Solve them all for the certificate."
-          : "Tasks you solve now count toward the certificate.";
-      }
-      cont.hidden = !next;
-      all("[data-start]").forEach(function (s) { s.hidden = !!next; });
-    }
+    // After the first solved task, a guest learns where it is kept.
+    all("[data-guest]").forEach(function (g) { g.hidden = progress.signed_in || !progress.done.length; });
+    if (some && $("[data-cert]")) courseHero();
     if (progress.merged) {
       var claimed = $("[data-claimed]");
       if (claimed) claimed.hidden = false;
     }
+  }
+  // The course page with progress: the count, Continue, the Up next row and the certificate as
+  // it stands. The server draws the first visit; nothing here runs before there is progress.
+  function courseHero() {
+    var rows = all("a.lr-row[data-ep]"), next = null, part = progress.parts[0];
+    for (var i = 0; i < rows.length && !next; i++) if (state(rows[i].getAttribute("data-ep")) !== "done") next = rows[i];
+    all(".lr-eps").forEach(function (l) { l.classList.add("has"); });
+    all(".lr-row.next").forEach(function (r) {
+      r.classList.remove("next");
+      all(".lr-up, .lr-go", r).forEach(function (x) { x.parentNode.removeChild(x); });
+    });
+    var go = $("[data-go]");
+    if (next) {
+      var st = $(".lr-st", next), video = st.classList.contains("v"), min = /min$/.test(st.textContent);
+      next.classList.add("next");
+      var t = $(".lr-t", next);
+      t.insertBefore(document.createTextNode(" "), $(".lr-state", t));
+      t.insertBefore(node("span", "lr-up", "Up next"), $(".lr-state", t));
+      next.appendChild(node("span", "lr-go" + (video ? " v" : ""), video ? (min ? "Play, " + st.textContent : "Play") : "Start"));
+      if (go) {
+        go.setAttribute("href", next.getAttribute("href"));
+        go.textContent = "Continue with " + next.getAttribute("data-ep");
+      }
+    }
+    if (go) go.hidden = !next;
+    var solved = part ? part.solved + " of " + part.tasks + (part.tasks === 1 ? " task" : " tasks") : "";
+    if (part) {
+      $("[data-qual]").textContent = solved + " done";
+      $("[data-count]").textContent = solved + " solved";
+    }
+    var holder = $("[data-holder]"), name = progress.signed_in && progress.name;
+    holder.textContent = name || "Your name";
+    holder.classList.toggle("lr-anon", !name);
+    var mods = progress.modules || [], bar = $("[data-bar]"), done = 0;
+    bar.textContent = "";
+    mods.forEach(function (m) { if (m.done) done++; bar.appendChild(node("i", m.done ? "d" : "")); });
+    bar.hidden = !mods.length;
+    var cid = $("[data-cid]"), claimed = progress.certificate;
+    if (claimed) cid.textContent = cid.textContent.replace(/[^\/]*$/, claimed);
+    $("[data-sample]").hidden = !!claimed;
+    $("[data-cert]").setAttribute("aria-label", (claimed ? "Your certificate: " : "Sample certificate: ") +
+      holder.textContent + ", " + $("#lr-title").textContent + (part ? ", " + solved + " solved" : "") +
+      (mods.length ? ", " + done + " of " + mods.length + " modules done" : ""));
   }
   function load() {
     return fetch(base + "/progress", { credentials: "same-origin", headers: json })

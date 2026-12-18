@@ -482,6 +482,59 @@ EARLY = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "failed", "cre
                    "message": "unsolved goals\nm n : Nat\n⊢ m + n = n + m", "goal": "m n : Nat\n⊢ m + n = n + m"}}
 
 
+def check_course_page(browser):
+    """The course page for a learner with progress: the count, Continue, the one Up next row and
+    the certificate's foot line come from the learner's progress, which a stand-in serves."""
+    real = json.loads(urllib.request.urlopen(urllib.request.Request(
+        base + COURSE + "/progress", headers={"Accept": "application/json"})).read())
+    html = urllib.request.urlopen(base + COURSE).read().decode()
+    rows = re.findall(r'data-ep="([^"]+)" data-tasks="(\d+)"', html)
+    with_tasks = [(code, int(n)) for code, n in rows if int(n) > 0]
+    if len(with_tasks) < 2:
+        failures.append("course page: fewer than two episodes with tasks")
+        return
+    # Every task of the first episode with tasks solved: Continue goes to the next one.
+    (first, n), (target, _) = with_tasks[0], with_tasks[1]
+    done = [f"{first}.{i}" for i in range(1, n + 1)]
+    part = dict(real["parts"][0], solved=len(done))
+    fake = dict(real, done=done, solved=done, watched=[], parts=[part] + real["parts"][1:],
+                modules=[dict(m, done=False) for m in real["modules"]])
+    for width in (390, 1280):
+        ctx = new_browser_context(browser, viewport={"width": width, "height": 900}, bypass_csp=True)
+        page = ctx.new_page()
+        page.route("**" + COURSE + "/progress", lambda r: r.fulfill(
+            status=200, content_type="application/json", body=json.dumps(fake)))
+        page.goto(base + COURSE, wait_until="networkidle")
+        label = f"course page {width}"
+        got = page.evaluate("""() => ({
+          qual: document.querySelector('[data-qual]').textContent,
+          go: document.querySelector('[data-go]').textContent,
+          href: document.querySelector('[data-go]').getAttribute('href'),
+          next: [...document.querySelectorAll('.lr-row.next')].map(r => r.dataset.ep),
+          foot: document.querySelector('[data-count]').textContent,
+          squares: document.querySelectorAll('.lr-eps .lr-sq').length,
+          bar: document.querySelectorAll('[data-bar] i').length,
+        })""")
+        want = {
+            "qual": f"{len(done)} of {part['tasks']} tasks done",
+            "go": f"Continue with {target}", "href": f"{COURSE}/{target}", "next": [target],
+            "foot": f"{len(done)} of {part['tasks']} tasks solved", "squares": 1,
+            "bar": len(real["modules"]),
+        }
+        for k, v in want.items():
+            if got[k] != v:
+                failures.append(f"{label}: {k} is {got[k]!r}, not {v!r}")
+        page.evaluate(axe)
+        violations = page.evaluate("""async () => (await axe.run(document, {runOnly: {type: 'tag',
+            values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}})).violations.map(v => v.id)""")
+        for v in violations:
+            failures.append(f"{label}: axe {v}")
+        if page.evaluate("document.documentElement.scrollWidth - innerWidth") > 0:
+            failures.append(f"{label}: scrolls sideways")
+        page.screenshot(path=f"{out}/course-progress-{width}.png")
+        ctx.close()
+
+
 def check_course(browser):
     """The course's tasks with the keyboard alone, with a screen reader's names, and without
     JavaScript. Checks are answered by a stand-in for the server: no worker runs here."""
@@ -664,6 +717,8 @@ with chrome_tmp(), sync_playwright() as p:
                             raise
                         failures.append(f"{name} {width} {theme}: could not load or check the public page")
                 ctx.close()
+    if not args.production:
+        check_course_page(b)
     if shapes and not args.production:
         check_course(b)
     b.close()

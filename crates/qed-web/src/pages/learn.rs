@@ -287,22 +287,30 @@ pub async fn index(State(st): State<Shared>) -> Response {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The course page.
+// The course page (docs/superpowers/specs/2026-12-18-course-page-design.md): the title, one
+// line, one button and a sample certificate, then every episode. The page is the same for
+// everyone; `learn.js` turns it into the page of a learner with progress.
+
+/// The ID on the sample certificate. It can never name a real one: IDs are eight characters
+/// from an alphabet without `L` (`qed_core::db::learn::new_id`).
+pub const SAMPLE_ID: &str = "L4-7Q2M";
 
 pub struct EpRow {
     pub code: String,
     pub tasks: usize,
     pub title: String,
-    pub outcome: String,
     pub href: Option<String>,
     pub status: String,
+    /// Whether the video is out: the status gets the play mark.
+    pub video: bool,
+    /// The one episode to do next, with what its button says.
+    pub next: Option<String>,
 }
 
 pub struct ModuleView {
     pub id: String,
     pub label: String,
     pub name: String,
-    pub meta: String,
     pub episodes: Vec<EpRow>,
 }
 
@@ -313,14 +321,14 @@ pub struct CoursePage {
     pub chrome: Chrome,
     pub slug: String,
     pub title: String,
-    pub summary: String,
-    pub episodes: usize,
-    pub path: usize,
+    /// "42 episodes", from the course file.
+    pub episodes: String,
+    /// "62 tasks solved": every task on the certificate's path.
+    pub solved: String,
     pub start: Option<(String, String)>,
+    pub sample: String,
     pub core: Vec<ModuleView>,
     pub optional: Vec<ModuleView>,
-    pub cert_open: bool,
-    pub lean: String,
     pub learn_js: String,
 }
 
@@ -332,39 +340,44 @@ fn module_label(m: &course::Module) -> String {
     }
 }
 
-fn module_view(st: &AppState, m: &course::Module) -> ModuleView {
+/// What an episode's row says on the right: the length once the video is out, **Video soon**
+/// when only its tasks are, **Not out yet** when neither is.
+fn ep_status(e: &Episode) -> String {
+    match (e.released(), e.minutes) {
+        (true, Some(min)) => format!("{min} min"),
+        (true, None) => "Video".into(),
+        (false, _) if !e.tasks.is_empty() => "Video soon".into(),
+        _ => "Not out yet".into(),
+    }
+}
+
+/// The button on the Up next row; `learn.js` words it the same way when the row moves.
+fn ep_go(e: &Episode) -> String {
+    match (e.released(), e.minutes) {
+        (true, Some(min)) => format!("Play, {min} min"),
+        (true, None) => "Play".into(),
+        _ => "Start".into(),
+    }
+}
+
+fn module_view(st: &AppState, m: &course::Module, next: Option<&str>) -> ModuleView {
     let c = &st.course;
-    let episodes: Vec<EpRow> = c
-        .episodes_of(&m.id)
-        .map(|e| EpRow {
-            code: e.code.clone(),
-            tasks: e.counted_tasks(),
-            title: e.title.clone(),
-            outcome: e.outcome.clone(),
-            href: e.open().then(|| episode_href(st, &e.code)),
-            status: match (e.released(), e.minutes) {
-                (true, Some(min)) => format!("{min} min"),
-                (true, None) => "Video".into(),
-                (false, _) if !e.tasks.is_empty() => "Video soon".into(),
-                _ => "Not out yet".into(),
-            },
-        })
-        .collect();
-    let n = episodes.len();
-    let meta = if m.quiz.is_empty() {
-        util::plural(n as i64, "episode", "episodes")
-    } else {
-        format!(
-            "{} and a quiz",
-            util::plural(n as i64, "episode", "episodes")
-        )
-    };
     ModuleView {
         id: m.id.clone(),
         label: module_label(m),
         name: m.name.clone(),
-        meta,
-        episodes,
+        episodes: c
+            .episodes_of(&m.id)
+            .map(|e| EpRow {
+                code: e.code.clone(),
+                tasks: e.counted_tasks(),
+                title: e.title.clone(),
+                href: e.open().then(|| episode_href(st, &e.code)),
+                status: ep_status(e),
+                video: e.released(),
+                next: (next == Some(e.code.as_str())).then(|| ep_go(e)),
+            })
+            .collect(),
     }
 }
 
@@ -393,32 +406,35 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
             "hasCourseInstance": [{"@type": "CourseInstance", "courseMode": "Online", "courseWorkload": "PT3H"}],
             "teaches": ["Lean 4", "Interactive theorem proving", "Checking formal proofs"],
         }));
+    // A first visit starts at the first episode of the path with anything to do.
+    let start = c.path().find(|e| e.open());
+    let next = start.map(|e| e.code.as_str());
+    let tasks = c
+        .parts()
+        .into_iter()
+        .find(|p| p.id == "course")
+        .map_or(0, |p| p.tasks.len());
     let page = CoursePage {
         meta,
         chrome: Chrome::new(&st, "learn"),
         slug: c.slug.clone(),
         title: c.title.clone(),
-        summary: c.summary.clone(),
-        episodes: c.episodes.len(),
-        path: c.path().count(),
-        start: c
-            .path()
-            .find(|e| e.open())
-            .map(|e| (e.code.clone(), episode_href(&st, &e.code))),
+        episodes: util::plural(c.episodes.len() as i64, "episode", "episodes"),
+        solved: util::plural(tasks as i64, "task solved", "tasks solved"),
+        start: start.map(|e| (e.code.clone(), episode_href(&st, &e.code))),
+        sample: format!("{}/certificates/{SAMPLE_ID}", st.cfg.host),
         core: c
             .modules
             .iter()
             .filter(|m| m.kind != Kind::Optional)
-            .map(|m| module_view(&st, m))
+            .map(|m| module_view(&st, m, next))
             .collect(),
         optional: c
             .modules
             .iter()
             .filter(|m| m.kind == Kind::Optional)
-            .map(|m| module_view(&st, m))
+            .map(|m| module_view(&st, m, next))
             .collect(),
-        cert_open: c.certificate.open,
-        lean: util::lean_version(&c.toolchain),
         learn_js: st.assets.url("learn.js"),
     };
     html(&page, None)
@@ -924,11 +940,71 @@ pub async fn task_link(
 // ---------------------------------------------------------------------------------------------
 // Progress, watching, checks and quizzes: what `learn.js` calls.
 
+/// A signed-in learner's name for the course page's certificate, and the ID of the course
+/// certificate they claimed.
+#[derive(Default)]
+struct Holder {
+    name: Option<String>,
+    certificate: Option<String>,
+}
+
+async fn holder(st: &AppState, account: &Account) -> Result<Holder, sqlx::Error> {
+    let claimed = learn::certificates(&st.db, account.id, true)
+        .await?
+        .into_iter()
+        .find(|x| x.course == st.course.slug && x.part == "course");
+    if let Some(cert) = claimed {
+        return Ok(Holder {
+            name: Some(cert.holder),
+            certificate: Some(super::certificates::display_id(&cert.id)),
+        });
+    }
+    let display: Option<String> =
+        sqlx::query_scalar("select display_name from identities where id = $1")
+            .bind(account.id)
+            .fetch_optional(&st.db)
+            .await?
+            .flatten();
+    Ok(Holder {
+        name: Some(
+            display
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| account.name.clone()),
+        ),
+        certificate: None,
+    })
+}
+
+/// Whether each module on the certificate's path is done: every task that counts solved and its
+/// quiz passed. A module with neither is never done.
+fn modules_done(c: &course::Course, p: &Progress) -> Vec<serde_json::Value> {
+    c.modules
+        .iter()
+        .filter(|m| m.kind != Kind::Optional)
+        .map(|m| {
+            let tasks: Vec<String> = c
+                .episodes_of(&m.id)
+                .flat_map(|e| {
+                    e.tasks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.counts())
+                        .map(move |(i, _)| format!("{}.{}", e.code, i + 1))
+                })
+                .collect();
+            let quiz = m.quiz.is_empty() || p.quizzes.contains(&m.id);
+            let something = !tasks.is_empty() || !m.quiz.is_empty();
+            json!({"id": m.id, "done": something && quiz && tasks.iter().all(|t| p.done(t))})
+        })
+        .collect()
+}
+
 fn progress_json(
     st: &AppState,
     p: &Progress,
     l: Option<&Learner>,
     github: bool,
+    holder: &Holder,
 ) -> serde_json::Value {
     let c = &st.course;
     let solved: Vec<&String> = p.solved.keys().collect();
@@ -963,6 +1039,9 @@ fn progress_json(
         "quizzes": p.quizzes,
         "parts": parts,
         "certificate_open": c.certificate.open,
+        "modules": modules_done(c, p),
+        "name": holder.name,
+        "certificate": holder.certificate,
         "merged": l.and_then(|l| l.merged).filter(|m| m.episodes + m.solved + m.checks > 0),
     })
 }
@@ -1014,7 +1093,14 @@ pub async fn progress(
         },
         None => false,
     };
-    let r = axum::Json(progress_json(&st, &p, l.as_ref(), github)).into_response();
+    let holder = match l.as_ref().and_then(|l| l.account.as_ref()) {
+        Some(a) => match holder(&st, a).await {
+            Ok(h) => h,
+            Err(e) => return db_error(&st, &headers, e),
+        },
+        None => Holder::default(),
+    };
+    let r = axum::Json(progress_json(&st, &p, l.as_ref(), github, &holder)).into_response();
     match &l {
         Some(l) => with_guest(&st, r, l),
         None => private(r),
@@ -2482,7 +2568,16 @@ async fn recheck(st: &AppState, l: &Learner) {
 
 #[cfg(test)]
 mod tests {
-    use super::done_line;
+    use super::{SAMPLE_ID, done_line};
+
+    /// The sample certificate's ID can never be issued, so its address never resolves: IDs are
+    /// eight characters from an alphabet without L.
+    #[test]
+    fn the_sample_certificate_names_no_real_one() {
+        let raw: String = SAMPLE_ID.chars().filter(|c| *c != '-').collect();
+        assert_ne!(raw.len(), 8);
+        assert!(raw.contains('L'));
+    }
 
     /// Only Lean tasks are proofs QED checked; answers, traces and pull requests are done, and
     /// the line claims no check of them.

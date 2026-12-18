@@ -180,6 +180,56 @@ async fn sign_in(_site: &App, pool: &sqlx::PgPool, name: &str) -> anyhow::Result
     Ok(format!("__Host-qed-workspace={secret}"))
 }
 
+/// The course page as a first visit sees it (docs/superpowers/specs/2026-12-18-course-page-design.md):
+/// one primary button to `first`, nothing above the title, no questions or certificate section,
+/// and exactly one Up next row, on `first`, whose button says `go`.
+fn course_page_for_a_guest(body: &str, first: &str, go: &str) {
+    assert_eq!(
+        body.matches("xp-btn solid").count(),
+        1,
+        "one primary button"
+    );
+    assert!(body.contains(&format!(">Start episode {first}</a>")));
+    let hero = body.split("<h1").next().unwrap_or("");
+    let main = hero.split("<main").nth(1).unwrap_or("");
+    assert!(!main.contains("lr-label"), "nothing above the title");
+    for gone in [
+        "<details",
+        "lr-faq",
+        "Questions</h2>",
+        "The certificate</h2>",
+        "How it works",
+        "lr-pills",
+        "Sign in</a> to keep",
+        "lr-sq",
+    ] {
+        assert!(
+            !body
+                .replace(
+                    "lr-sq done\" aria-hidden=\"true\"></span><span>Your progress",
+                    ""
+                )
+                .contains(gone),
+            "{gone} is not on the course page"
+        );
+    }
+    assert_eq!(body.matches("lr-row next").count(), 1, "one Up next row");
+    let row = body
+        .split("lr-row next")
+        .nth(1)
+        .and_then(|r| r.split("</a>").next())
+        .unwrap_or("");
+    assert!(row.contains(&format!("data-ep=\"{first}\"")), "{row}");
+    assert!(
+        row.contains("<span class=\"lr-up\">Up next</span>"),
+        "{row}"
+    );
+    assert!(row.contains(&format!(">{go}</span>")), "{row}");
+    assert!(body.contains("Sample certificate: Your name"));
+    assert!(body.contains("data-sample>Sample</span>"));
+    assert!(body.contains("/certificates/L4-7Q2M"));
+}
+
 #[tokio::test]
 async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {
@@ -195,11 +245,29 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
     let course = site.get(COURSE).await;
     check_head(COURSE, &course, true);
     assert!(course.body.contains("\"@type\":\"Course\""));
-    assert!(course.body.contains("Start with episode 0.1"));
+    course_page_for_a_guest(&course.body, "0.1", "Start");
+    // Every number comes from the course file: its episodes and the tasks of the certificate.
+    let c = qed_web::course::Course::builtin();
+    let tasks = c.parts()[0].tasks.len();
+    assert!(course.body.contains(&format!(
+        "A free video course in {} episodes<",
+        c.episodes.len()
+    )));
+    assert!(course.body.contains(&format!(">{tasks} tasks solved<")));
+    // Status words: nothing out is a row without a link; tasks without a video say so.
+    assert!(course.body.contains(
+        "<span class=\"lr-row off\"><span class=\"lr-code\">0.0</span><span class=\"lr-t\">Why learn Lean now</span><span class=\"lr-st\">Not out yet</span></span>"
+    ));
+    assert!(course.body.contains("data-ep=\"0.2\""));
     assert!(
         course
             .body
-            .contains("The certificate opens when every episode is out.")
+            .split("data-ep=\"0.2\"")
+            .nth(1)
+            .is_some_and(|r| r
+                .split("</a>")
+                .next()
+                .is_some_and(|r| r.contains("<span class=\"lr-st\">Video soon</span>")))
     );
     assert!(!course.body.contains("style="));
     assert!(
@@ -503,6 +571,21 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     .await;
     let session = sign_in(&site, &db.pool, "noor").await?;
 
+    // The course page: a released video is Up next with its length; the certificate counts the
+    // course file's one task.
+    let page = site.get(COURSE).await;
+    course_page_for_a_guest(&page.body, "0.1", "Play, 6 min");
+    assert!(page.body.contains("<span class=\"lr-st v\">6 min</span>"));
+    assert!(page.body.contains("A free video course in 1 episode<"));
+    assert!(page.body.contains(">1 task solved<"));
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(
+        p["name"], "noor",
+        "a learner without a display name has their handle"
+    );
+    assert_eq!(p["certificate"], Value::Null);
+    assert_eq!(p["modules"], json!([{"id": "0", "done": false}]));
+
     // A released episode is indexable and plays from YouTube's privacy-enhanced domain.
     let ep = site.get(&format!("{COURSE}/0.1")).await;
     check_head(&format!("{COURSE}/0.1"), &ep, true);
@@ -586,6 +669,9 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     )
     .await;
     assert_eq!(serde_json::from_str::<Value>(&right.body)?["passed"], true);
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["modules"], json!([{"id": "0", "done": true}]));
+    assert_eq!(p["parts"][0]["solved"], 1);
 
     let no_statement = post(
         &site,
@@ -625,6 +711,10 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     )
     .await;
     assert_eq!(twice.headers[header::LOCATION].to_str()?, at);
+    // The course page's certificate is now theirs: their name and its ID.
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["name"], "Noor Haddad");
+    assert_eq!(p["certificate"], at.trim_start_matches("/certificates/"));
 
     // Anyone can open it; it is not indexed.
     let page = site.get(&at).await;
