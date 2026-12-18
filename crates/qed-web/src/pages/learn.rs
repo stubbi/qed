@@ -18,7 +18,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{Chrome, Meta, PageError, html, html_status};
-use crate::course::{self, Episode, Kind};
+use crate::course::{self, Episode, Kind, TaskKind};
 use crate::net::{Peer, client_ip};
 use crate::ratelimit;
 use crate::state::{AppState, Shared};
@@ -503,10 +503,12 @@ pub async fn episode(
         return PageError::not_found("This episode has no module.", "Open the course page.")
             .render(&st, &path);
     };
+    // Only Lean tasks have a form here yet; the other kinds keep their numbers.
     let tasks = e
         .tasks
         .iter()
         .enumerate()
+        .filter(|(_, t)| t.kind == TaskKind::Lean)
         .map(|(i, t)| TaskView {
             id: format!("{}.{}", e.code, i + 1),
             n: i + 1,
@@ -514,13 +516,13 @@ pub async fn episode(
             stars: "★".repeat(t.stars as usize),
             stars_label: util::plural(t.stars as i64, "star", "stars"),
             minutes: t.minutes(),
-            statement: t.statement.clone(),
+            statement: t.given.clone(),
             starter: t.starter.clone(),
             rows: (t.starter.lines().count() + 2).clamp(3, 12),
             hint: t.hint.clone(),
-            theorem: t.theorem.clone(),
+            theorem: t.proof_theorem().unwrap_or_default().to_string(),
             playground: c.playground(e, i + 1, t, &t.starter),
-            header: c.source(e, i + 1, t, "").trim_end().to_string(),
+            header: c.before_region(e, i + 1, t),
         })
         .collect();
     let last_of_module = c.episodes_of(&e.module).last().map(|l| l.code == e.code);
@@ -667,6 +669,7 @@ pub async fn task_link(
         .parse::<usize>()
         .ok()
         .and_then(|n| e.tasks.get(n.checked_sub(1)?).map(|t| (n, t)))
+        .filter(|(_, t)| t.kind == TaskKind::Lean)
     {
         Some((n, t)) => Redirect::to(&c.playground(e, n, t, &t.starter)).into_response(),
         None => PageError::not_found(
@@ -852,7 +855,12 @@ pub async fn submit(
         );
     }
     let c = &st.course;
-    let Some((e, n, task)) = (slug == c.slug).then(|| c.task(&f.task)).flatten() else {
+    // Questions, registry traces and pull requests are answered elsewhere.
+    let Some((e, n, task)) = (slug == c.slug)
+        .then(|| c.task(&f.task))
+        .flatten()
+        .filter(|(_, _, t)| t.kind == TaskKind::Lean)
+    else {
         return fail(
             &st,
             &headers,
@@ -862,16 +870,47 @@ pub async fn submit(
             "Open the episode's page and pick a task there.",
         );
     };
-    let proof = course::proof_in_file(task, &f.proof)
-        .filter(|_| f.proof.contains(&format!("theorem {} ", task.theorem)))
+    if task.needs.is_some() {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            &format!(
+                "QED checks this task once it has Mathlib for {}.",
+                util::lean_version(&c.toolchain)
+            ),
+            "Use the Lean playground meanwhile.",
+        );
+    }
+    // The judging so far compares one expected theorem and states no other requirement.
+    let (Some(reference_file), [theorem], true) = (
+        c.reference(e, n, task),
+        task.expect.as_slice(),
+        task.require.is_empty(),
+    ) else {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "QED cannot check this task yet.",
+            "Use the Lean playground meanwhile.",
+        );
+    };
+    let proof = task
+        .proof_theorem()
+        .filter(|name| f.proof.contains(&format!("theorem {name} ")))
+        .and_then(|_| course::proof_in_file(task, &f.proof))
         .unwrap_or_else(|| f.proof.clone());
-    if proof.trim().is_empty() || proof.len() > course::MAX_PROOF || proof.contains('\0') {
+    let max = task.max_region();
+    if proof.trim().is_empty() || proof.len() > max || proof.contains('\0') {
         return fail(
             &st,
             &headers,
             StatusCode::BAD_REQUEST,
             "bad_proof",
-            "The proof is empty or longer than 16 kB.",
+            &format!("The proof is empty or longer than {} kB.", max / 1024),
             "Paste the lines that come after := by.",
         );
     }
@@ -891,7 +930,7 @@ pub async fn submit(
         Ok(None) => return too_many_guests(&st, &headers),
         Err(err) => return db_error(&st, &headers, err),
     };
-    let source = c.source(e, n, task, &proof);
+    let source = c.file(e, n, task, &proof);
     let revision = match qed_source::Revision::new(c.toolchain.clone(), source, None) {
         Ok(r) => r,
         Err(err) => {
@@ -905,11 +944,7 @@ pub async fn submit(
             );
         }
     };
-    let reference = match qed_source::Revision::new(
-        c.toolchain.clone(),
-        c.reference(e, n, task),
-        None,
-    ) {
+    let reference = match qed_source::Revision::new(c.toolchain.clone(), reference_file, None) {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, task = %f.task, "learn: the task's own file is not a revision");
@@ -936,11 +971,11 @@ pub async fn submit(
     let submission = learn::Submission {
         course: &c.slug,
         task: &f.task,
-        theorem: &task.theorem,
+        theorem,
         statement_sha256: statement,
         revision: &revision,
         reference: &reference,
-        proof_line: c.proof_line(e, n, task),
+        proof_line: c.region_line(e, n, task),
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,

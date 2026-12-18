@@ -2,20 +2,30 @@
 //! `web/courses/lean-4-from-scratch.json` when the binary is built.
 //!
 //! The file is the contract with the video pipeline (docs/learn.md). An episode's video is out once
-//! it has a YouTube ID; its page is open as soon as it has a video or tasks. A task is a Lean
-//! statement a learner proves; QED checks the file [`Course::source`] writes as a private native
-//! revision. Everyone takes the core modules and the final project, which earn the certificate;
-//! optional modules earn badges of their own.
+//! it has a YouTube ID; its page is open as soon as it has a video or tasks. Everyone takes the
+//! core modules and the final project, which earn the certificate; optional modules earn badges
+//! of their own.
+//!
+//! A task is one of four kinds ([`TaskKind`]). Most are Lean tasks: the learner edits one region
+//! of a Lean file, between fixed Lean before it (`given`) and after it (`after`), and QED checks
+//! the file [`Course::file`] writes as a private native revision against the task's
+//! [`Requirements`]. The others are questions, a trace of a registry entry, and a pull request.
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use qed_core::learn_rules::Requirements;
+use serde::{Deserialize, Serialize};
 
 /// The course definition QED serves.
 const BUILTIN: &str = include_str!("../../../web/courses/lean-4-from-scratch.json");
 
-/// Longest proof a learner can send, in bytes.
+/// Longest region a learner can send, in bytes.
 pub const MAX_PROOF: usize = 16 * 1024;
+/// Longest region of a project task, which holds a whole development, in bytes.
+pub const MAX_FILE: usize = 64 * 1024;
+
+/// The environments a task may need beyond Lean's own library.
+const NEEDS: &[&str] = &["mathlib"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,8 +39,9 @@ pub struct Course {
     pub certificate: CertificateRule,
     pub modules: Vec<Module>,
     pub episodes: Vec<Episode>,
-    /// Each task's ID to the SHA-256 of the toolchain, its preamble and its statement: a solution
-    /// counts for that version only, so a task changed later is solved again.
+    /// Each task's ID to the SHA-256 of the toolchain and everything that decides its outcome
+    /// ([`task_hash`]): a solution counts for that version only, so a task changed later is
+    /// solved again.
     #[serde(skip)]
     statements: BTreeMap<String, String>,
 }
@@ -65,7 +76,7 @@ pub struct Module {
     pub quiz: Vec<Question>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
     pub prompt: String,
@@ -105,28 +116,220 @@ pub struct Episode {
     pub tasks: Vec<Task>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    /// The learner edits a region of a Lean file; QED checks the file.
+    #[default]
+    Lean,
+    /// Multiple-choice questions, answered on the page.
+    Questions,
+    /// The learner's findings about a QED entry, compared with QED's own record.
+    Registry,
+    /// A pull request the learner opened or reviewed, looked up on GitHub.
+    PullRequest,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
     /// One to three: about 5 minutes, about 15, 30 or more.
     pub stars: u8,
     pub title: String,
-    /// The name of the theorem the statement declares.
-    pub theorem: String,
-    /// The Lean statement up to and including `:= by`.
-    pub statement: String,
-    /// The proof the editor starts with.
-    pub starter: String,
     pub hint: String,
-    /// Lines before the statement, such as `import Mathlib`.
+    #[serde(default)]
+    pub kind: TaskKind,
+    /// Lines before everything else, such as `import Mathlib`.
     #[serde(default)]
     pub preamble: String,
+    /// Fixed Lean before the learner's region, as the video shows it.
+    #[serde(default)]
+    pub given: String,
+    /// The region as it starts.
+    #[serde(default)]
+    pub starter: String,
+    /// Fixed Lean after the learner's region.
+    #[serde(default)]
+    pub after: String,
+    /// Names declared in `given` or `after`, after examples are named, whose exported type must
+    /// equal the one in the task's reference file.
+    #[serde(default)]
+    pub expect: Vec<String>,
+    #[serde(default)]
+    pub require: Requirements,
+    /// An environment the file needs beyond Lean's own library: `mathlib`.
+    #[serde(default)]
+    pub needs: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<Question>,
+    #[serde(default)]
+    pub registry: RegistryAsk,
+    #[serde(default)]
+    pub pull_request: PullRequestAsk,
+    /// A question in words, shown with the video's answer folded under it. Never graded.
+    #[serde(default)]
+    pub prompt: Option<Prompt>,
+}
+
+/// What a registry trace asks the learner to read off a QED entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryAsk {
+    pub fields: Vec<RegistryField>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryField {
+    Axioms,
+    Status,
+    Kernels,
+}
+
+/// The pull request a task asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequestAsk {
+    /// `owner/name` on GitHub, such as `leanprover-community/mathlib4`.
+    pub repository: String,
+    /// What the learner may have done: `opened`, `reviewed`.
+    pub roles: Vec<String>,
+}
+
+/// The pull-request roles a task may accept.
+const ROLES: &[&str] = &["opened", "reviewed"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prompt {
+    pub ask: String,
+    pub answer: String,
 }
 
 impl Task {
     pub fn minutes(&self) -> &'static str {
         stars_minutes(self.stars)
     }
+
+    /// Whether the region is the tactic proof of the last line of `given`.
+    pub fn is_proof(&self) -> bool {
+        self.kind == TaskKind::Lean && self.given.trim_end().ends_with(":= by")
+    }
+
+    /// The theorem whose proof the region is, when `given` ends with a named one.
+    pub fn proof_theorem(&self) -> Option<&str> {
+        if !self.is_proof() {
+            return None;
+        }
+        let last = self.given.trim_end().lines().last()?;
+        let rest = last.strip_prefix("theorem ")?;
+        rest.split(|c: char| c.is_whitespace() || c == ':')
+            .next()
+            .filter(|n| !n.is_empty())
+    }
+
+    /// Longest region QED takes for this task, in bytes.
+    pub fn max_region(&self) -> usize {
+        if self.require.plan_of.is_some() || self.require.min_theorems > 0 {
+            MAX_FILE
+        } else {
+            MAX_PROOF
+        }
+    }
+
+    /// Whether the task counts toward a part. One that needs an environment QED lacks waits.
+    pub fn counts(&self) -> bool {
+        self.needs.is_none()
+    }
+}
+
+/// The SHA-256 a solution of `t` is stored with: the toolchain and every field that decides the
+/// outcome, but not the words around it (title, hint, prompt).
+fn task_hash(toolchain: &str, t: &Task) -> String {
+    // A plain proof task keeps the hash tasks had before they had kinds and requirements, so
+    // the learners who solved one stay solved. Every other field is at its default there, and
+    // the expected theorem is the one `given` declares, so this text decides the outcome.
+    let plain = t.is_proof()
+        && t.after.trim().is_empty()
+        && t.require.is_empty()
+        && t.needs.is_none()
+        && t.proof_theorem().is_some_and(|n| t.expect == [n]);
+    if plain {
+        let text = format!("{toolchain}\n{}\n{}", t.preamble.trim(), t.given.trim());
+        return crate::util::sha256_hex(text.as_bytes());
+    }
+    #[derive(Serialize)]
+    struct Decides<'a> {
+        kind: TaskKind,
+        preamble: &'a str,
+        given: &'a str,
+        starter: &'a str,
+        after: &'a str,
+        expect: &'a [String],
+        require: &'a Requirements,
+        needs: &'a Option<String>,
+        questions: &'a [Question],
+        registry: &'a RegistryAsk,
+        pull_request: &'a PullRequestAsk,
+    }
+    let decides = Decides {
+        kind: t.kind,
+        preamble: t.preamble.trim(),
+        given: t.given.trim(),
+        starter: &t.starter,
+        after: t.after.trim(),
+        expect: &t.expect,
+        require: &t.require,
+        needs: &t.needs,
+        questions: &t.questions,
+        registry: &t.registry,
+        pull_request: &t.pull_request,
+    };
+    // Serialising plain structs and vectors cannot fail; the fallback still hashes the task.
+    let json = serde_json::to_string(&decides).unwrap_or_else(|e| e.to_string());
+    crate::util::sha256_hex(format!("{toolchain}\n{json}").as_bytes())
+}
+
+/// The names Lean declares at a line start of `text`.
+fn declared(text: &str) -> impl Iterator<Item = &str> {
+    const KEYWORDS: &[&str] = &[
+        "theorem ",
+        "lemma ",
+        "def ",
+        "abbrev ",
+        "instance ",
+        "structure ",
+        "inductive ",
+    ];
+    text.lines().filter_map(|l| {
+        let rest = KEYWORDS.iter().find_map(|k| l.strip_prefix(k))?;
+        rest.split(|c: char| c.is_whitespace() || "({[:".contains(c))
+            .next()
+            .filter(|n| !n.is_empty())
+    })
+}
+
+/// `text` with every `example` at a line start named `theorem qed_example_{k}`, counting from
+/// `k`, and the next free number. QED records named declarations only, and the course's text
+/// keeps the video's `example`.
+fn name_examples(text: &str, mut k: usize) -> (String, usize) {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|l| match l.strip_prefix("example") {
+            Some(rest)
+                if rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "({[:⦃".contains(c)) =>
+            {
+                let named = format!("theorem qed_example_{k}{rest}");
+                k += 1;
+                named
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    (lines.join("\n"), k)
 }
 
 pub fn stars_minutes(stars: u8) -> &'static str {
@@ -169,22 +372,14 @@ impl Course {
         for e in &c.episodes {
             for (i, t) in e.tasks.iter().enumerate() {
                 // The toolchain is part of the task: a new Lean release asks for new solutions.
-                let text = format!(
-                    "{}\n{}\n{}",
-                    c.toolchain,
-                    t.preamble.trim(),
-                    t.statement.trim()
-                );
-                c.statements.insert(
-                    format!("{}.{}", e.code, i + 1),
-                    crate::util::sha256_hex(text.as_bytes()),
-                );
+                c.statements
+                    .insert(format!("{}.{}", e.code, i + 1), task_hash(&c.toolchain, t));
             }
         }
         Ok(c)
     }
 
-    /// Each task's ID to the SHA-256 of its current preamble and statement.
+    /// Each task's ID to the SHA-256 of what decides its outcome.
     pub fn statements(&self) -> &BTreeMap<String, String> {
         &self.statements
     }
@@ -242,25 +437,129 @@ impl Course {
                 if !(1..=3).contains(&t.stars) {
                     return bad(format!("{at} needs one to three stars"));
                 }
-                if !t.statement.trim_end().ends_with(":= by") {
-                    return bad(format!("{at}: the statement must end with := by"));
+                if t.title.trim().is_empty() || t.hint.trim().is_empty() {
+                    return bad(format!("{at}: give a title and a hint"));
                 }
-                if !t.statement.starts_with(&format!("theorem {} ", t.theorem))
-                    || !names.insert(t.theorem.as_str())
+                if let Some(p) = &t.prompt
+                    && (p.ask.trim().is_empty() || p.answer.trim().is_empty())
                 {
-                    return bad(format!(
-                        "{at}: the statement must declare {} once",
-                        t.theorem
-                    ));
+                    return bad(format!("{at}: a prompt needs a question and its answer"));
                 }
-                if t.statement.lines().count() > 6 || t.hint.trim().is_empty() {
-                    return bad(format!("{at}: keep the statement short and give a hint"));
+                if let Some(n) = &t.needs
+                    && !NEEDS.contains(&n.as_str())
+                {
+                    return bad(format!("{at} needs {n}, which QED does not know"));
                 }
+                self.validate_task(&at, t, &mut names)?;
             }
         }
         Ok(())
     }
 
+    /// What one task needs for its kind and for each requirement it states. `names` holds the
+    /// expected names of the episode's earlier tasks: the assignment file declares them all.
+    fn validate_task<'a>(
+        &self,
+        at: &str,
+        t: &'a Task,
+        names: &mut std::collections::HashSet<&'a str>,
+    ) -> Result<(), Invalid> {
+        let bad = |m: String| Err(Invalid(m));
+        let lean_parts = !t.given.is_empty()
+            || !t.starter.is_empty()
+            || !t.after.is_empty()
+            || !t.expect.is_empty()
+            || !t.require.is_empty();
+        if t.kind != TaskKind::Lean && lean_parts {
+            return bad(format!("{at}: only a Lean task has Lean to check"));
+        }
+        if t.kind != TaskKind::Questions && !t.questions.is_empty() {
+            return bad(format!("{at}: only a questions task has questions"));
+        }
+        match t.kind {
+            TaskKind::Lean => {}
+            TaskKind::Questions => {
+                if t.questions.is_empty() {
+                    return bad(format!("{at}: ask at least one question"));
+                }
+                for (k, q) in t.questions.iter().enumerate() {
+                    if q.options.len() < 2 || q.answer >= q.options.len() {
+                        return bad(format!("{at}: question {} has no right option", k + 1));
+                    }
+                }
+                return Ok(());
+            }
+            TaskKind::Registry => {
+                if t.registry.fields.is_empty() {
+                    return bad(format!("{at}: name what the trace reads off the entry"));
+                }
+                return Ok(());
+            }
+            TaskKind::PullRequest => {
+                let p = &t.pull_request;
+                if p.repository.split('/').filter(|s| !s.is_empty()).count() != 2
+                    || p.roles.is_empty()
+                    || p.roles.iter().any(|r| !ROLES.contains(&r.as_str()))
+                {
+                    return bad(format!(
+                        "{at}: name the repository as owner/name and the roles: opened, reviewed"
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        if t.given.trim().is_empty() && t.starter.trim().is_empty() && t.after.trim().is_empty() {
+            return bad(format!("{at}: a Lean task needs Lean"));
+        }
+        if t.starter.len() > t.max_region() {
+            return bad(format!(
+                "{at}: the starter is longer than a learner may send"
+            ));
+        }
+        // The names the fixed parts declare, as the checked file names them.
+        let (given, k) = name_examples(&t.given, 1);
+        let (after, _) = name_examples(&t.after, k);
+        let fixed: Vec<&str> = declared(&given).chain(declared(&after)).collect();
+        for x in &t.expect {
+            if !fixed.contains(&x.as_str()) {
+                return bad(format!(
+                    "{at}: {x} must be declared at a line start of the fixed Lean"
+                ));
+            }
+            if !names.insert(x.as_str()) {
+                return bad(format!("{at}: {x} is declared twice in the episode"));
+            }
+        }
+        let r = &t.require;
+        if let Some(eq) = &r.equivalent {
+            if eq.theorem.trim().is_empty()
+                || eq.statement.trim().is_empty()
+                || eq.tactic.trim().is_empty()
+            {
+                return bad(format!(
+                    "{at}: an equivalence needs a theorem, a statement and a tactic"
+                ));
+            }
+            // The learner writes the theorem; one the course fixed would prove nothing of theirs.
+            if fixed.contains(&eq.theorem.as_str()) {
+                return bad(format!("{at}: {} is the learner's to write", eq.theorem));
+            }
+        }
+        if r.error.is_some() != r.max_declarations.is_some() {
+            return bad(format!(
+                "{at}: an expected error needs max_declarations, and only it"
+            ));
+        }
+        if let Some(p) = &r.plan_of {
+            let lean = self
+                .task(p)
+                .is_some_and(|(_, _, plan)| plan.kind == TaskKind::Lean && !std::ptr::eq(plan, t));
+            if !lean {
+                return bad(format!("{at}: the plan {p} must be another Lean task"));
+            }
+        }
+        Ok(())
+    }
     pub fn module(&self, id: &str) -> Option<&Module> {
         self.modules.iter().find(|m| m.id == id)
     }
@@ -320,7 +619,13 @@ impl Course {
             self.episodes
                 .iter()
                 .filter(|e| pred(e))
-                .flat_map(|e| (1..=e.tasks.len()).map(move |n| format!("{}.{n}", e.code)))
+                .flat_map(|e| {
+                    e.tasks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.counts())
+                        .map(move |(i, _)| format!("{}.{}", e.code, i + 1))
+                })
                 .collect()
         };
         let mut parts = vec![Part {
@@ -353,46 +658,114 @@ impl Course {
         self.parts().into_iter().find(|p| p.id == id)
     }
 
-    /// The file QED checks first for every task: the statement with `sorry`, whose theorem has
-    /// the type a learner's must have.
-    pub fn reference(&self, e: &Episode, n: usize, task: &Task) -> String {
-        self.source(e, n, task, "  sorry")
+    /// The file QED checks first for a Lean task with expected names: the region as the task
+    /// starts, whose declarations have the types a learner's must have. A proof's starter may be
+    /// a broken proof to repair, so a proof's reference has `sorry` in its place; the type of
+    /// the theorem does not depend on it.
+    pub fn reference(&self, e: &Episode, n: usize, task: &Task) -> Option<String> {
+        if task.kind != TaskKind::Lean || task.expect.is_empty() {
+            return None;
+        }
+        let region = if task.is_proof() {
+            "  sorry"
+        } else {
+            &task.starter
+        };
+        Some(self.file(e, n, task, region))
     }
 
-    /// The Lean file QED checks for a learner's `proof` of `task`.
-    pub fn source(&self, e: &Episode, n: usize, task: &Task, proof: &str) -> String {
-        let mut s = self.header(e, n, task);
-        s.push_str(&proof_body(task, proof));
-        s.push('\n');
+    /// The Lean file QED checks for a learner's `region` of `task`: the header comment, the
+    /// preamble, `given`, the region, `after`, and the equivalence the task asks Lean to prove.
+    /// Examples at a line start are named `theorem qed_example_{k}`: those of the fixed parts
+    /// first, so a region can never change the name of a fixed one.
+    pub fn file(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
+        let (given, k) = name_examples(&task.given, 1);
+        let (after, k) = name_examples(&task.after, k);
+        let (region, _) = name_examples(&region_text(task, region), k);
+        let mut s = self.compose(e, n, task, &given, &region, &after);
+        if let Some(eq) = &task.require.equivalent {
+            // Parenthesised, so a statement with a binder cannot swallow the `↔`.
+            s.push_str(&format!(
+                "\ntheorem qed_same : ({}) ↔ type_of% @{} := by {}\n",
+                eq.statement.trim(),
+                eq.theorem.trim(),
+                eq.tactic.trim()
+            ));
+        }
         s
     }
 
-    /// The file's lines up to the proof: where the learner's text starts is one line after.
-    fn header(&self, e: &Episode, n: usize, task: &Task) -> String {
+    /// The file as the page shows it: the video's text, without QED's names and additions.
+    fn page_file(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
+        self.compose(
+            e,
+            n,
+            task,
+            &task.given,
+            &region_text(task, region),
+            &task.after,
+        )
+    }
+
+    fn compose(
+        &self,
+        e: &Episode,
+        n: usize,
+        task: &Task,
+        given: &str,
+        region: &str,
+        after: &str,
+    ) -> String {
+        let mut s = self.header(e, n, task, given);
+        s.push_str(region);
+        s.push('\n');
+        if !after.trim().is_empty() {
+            s.push('\n');
+            s.push_str(after.trim_end());
+            s.push('\n');
+        }
+        s
+    }
+
+    /// The file's lines up to the region: where the learner's text starts is one line after.
+    fn header(&self, e: &Episode, n: usize, task: &Task, given: &str) -> String {
         let mut s = format!("-- {}, episode {}, task {n}\n", self.title, e.code);
         if !task.preamble.trim().is_empty() {
             s.push_str(task.preamble.trim_end());
             s.push('\n');
         }
         s.push('\n');
-        s.push_str(task.statement.trim_end());
-        s.push('\n');
+        if !given.trim().is_empty() {
+            s.push_str(given.trim_end());
+            s.push('\n');
+        }
         s
     }
 
-    /// The line of [`Course::source`] where the learner's proof starts, counted from 1.
-    pub fn proof_line(&self, e: &Episode, n: usize, task: &Task) -> i32 {
-        self.header(e, n, task).lines().count() as i32 + 1
+    /// The lines of the page's file before the region, for the script's playground links.
+    pub fn before_region(&self, e: &Episode, n: usize, task: &Task) -> String {
+        self.header(e, n, task, &task.given).trim_end().to_string()
     }
 
-    /// The assignment file of an episode: every task with its starter proof.
+    /// The line of [`Course::file`] where the learner's region starts, counted from 1.
+    pub fn region_line(&self, e: &Episode, n: usize, task: &Task) -> i32 {
+        // Naming examples changes no line count, so the page's header measures the file's.
+        self.header(e, n, task, &task.given).lines().count() as i32 + 1
+    }
+
+    /// The assignment file of an episode: every Lean task with its starter.
     pub fn assignment_file(&self, e: &Episode) -> String {
         let mut s = format!(
             "-- {}, episode {}: {}\n-- Prove each theorem, then paste the proofs on {}.\n",
             self.title, e.code, e.title, "qedsquare.com/learn"
         );
+        let lean: Vec<&Task> = e
+            .tasks
+            .iter()
+            .filter(|t| t.kind == TaskKind::Lean)
+            .collect();
         let mut preambles = Vec::new();
-        for t in &e.tasks {
+        for t in &lean {
             for l in t.preamble.lines().filter(|l| !l.trim().is_empty()) {
                 if !preambles.contains(&l) {
                     preambles.push(l);
@@ -403,21 +776,28 @@ impl Course {
             s.push_str(l);
             s.push('\n');
         }
-        for t in &e.tasks {
+        for t in &lean {
             s.push('\n');
-            s.push_str(t.statement.trim_end());
-            s.push('\n');
+            if !t.given.trim().is_empty() {
+                s.push_str(t.given.trim_end());
+                s.push('\n');
+            }
             s.push_str(t.starter.trim_end_matches('\n'));
             s.push('\n');
+            if !t.after.trim().is_empty() {
+                s.push('\n');
+                s.push_str(t.after.trim_end());
+                s.push('\n');
+            }
         }
         s
     }
 
-    /// A link that opens the task in the Lean playground with `proof` in place.
-    pub fn playground(&self, e: &Episode, n: usize, task: &Task, proof: &str) -> String {
+    /// A link that opens the task in the Lean playground with `region` in place.
+    pub fn playground(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
         format!(
             "https://live.lean-lang.org/#code={}",
-            crate::util::q(&self.source(e, n, task, proof))
+            crate::util::q(&self.page_file(e, n, task, region))
         )
     }
 }
@@ -433,14 +813,27 @@ impl Episode {
     }
 }
 
+/// A learner's region as it goes into the file: a proof as [`proof_body`] places it, any other
+/// region with Windows line ends and the blank lines around it removed.
+fn region_text(task: &Task, region: &str) -> String {
+    if task.is_proof() {
+        return proof_body(task, region);
+    }
+    region
+        .replace("\r\n", "\n")
+        .trim_end()
+        .trim_start_matches('\n')
+        .to_string()
+}
+
 /// A learner's proof as it goes under the statement: without a copy of the statement pasted
 /// above it, and indented when it starts at the margin, where Lean would read a new command.
 pub fn proof_body(task: &Task, proof: &str) -> String {
     let proof = proof.replace("\r\n", "\n");
     let mut text = proof.trim_end().to_string();
     // Someone who pasted the whole theorem: keep what follows its `:= by`.
-    let head = format!("theorem {}", task.theorem);
-    if text.trim_start().starts_with(&head)
+    if let Some(name) = task.proof_theorem()
+        && text.trim_start().starts_with(&format!("theorem {name}"))
         && let Some(i) = text.find(":= by")
     {
         text = text[i + ":= by".len()..].to_string();
@@ -472,7 +865,7 @@ pub fn proof_body(task: &Task, proof: &str) -> String {
 /// after the theorem's `:= by` up to the next declaration at the margin.
 pub fn proof_in_file(task: &Task, file: &str) -> Option<String> {
     let file = file.replace("\r\n", "\n");
-    let head = format!("theorem {} ", task.theorem);
+    let head = format!("theorem {} ", task.proof_theorem()?);
     let start = file
         .match_indices(&head)
         .map(|(i, _)| i)
@@ -532,7 +925,7 @@ mod tests {
     fn a_proof_goes_under_the_statement() {
         let c = Course::builtin();
         let (e, n, t) = c.task("1.2.1").unwrap();
-        let src = c.source(
+        let src = c.file(
             e,
             n,
             t,
@@ -541,10 +934,10 @@ mod tests {
         assert!(src.contains(
             "theorem zero_add' (n : Nat) : 0 + n = n := by\n  induction n with\n  | zero => rfl\n"
         ));
-        let line = c.proof_line(e, n, t) as usize;
+        let line = c.region_line(e, n, t) as usize;
         assert_eq!(src.lines().nth(line - 1), Some("  induction n with"));
         // The whole theorem pasted: the statement is not repeated.
-        let pasted = format!("{}\n  omega", t.statement);
+        let pasted = format!("{}\n  omega", t.given);
         assert_eq!(proof_body(t, &pasted), "  omega");
         // Indented already: kept as written.
         assert_eq!(proof_body(t, "  simp\n    omega\n"), "  simp\n    omega");
@@ -610,7 +1003,7 @@ mod tests {
     #[test]
     fn a_broken_course_is_refused() {
         let mut c = Course::builtin();
-        c.episodes[0].tasks[0].statement = "theorem other : True := by".into();
+        c.episodes[0].tasks[0].given = "theorem other : True := by".into();
         assert!(c.validate().is_err());
         let mut c = Course::builtin();
         c.episodes[1].code = "0.1".into();
@@ -627,5 +1020,228 @@ mod tests {
             explanation: "-".into(),
         });
         assert!(c.validate().is_err());
+    }
+
+    /// A course of one episode whose tasks are `tasks`, a JSON array.
+    fn course_with(tasks: &str) -> Result<Course, Invalid> {
+        Course::parse(&format!(
+            r#"{{
+  "slug": "s", "title": "T", "season": "1", "toolchain": "leanprover/lean4:v4.36.0",
+  "summary": "-", "certificate": {{"open": false}},
+  "modules": [{{"id": "1", "name": "One", "kind": "core"}}],
+  "episodes": [{{"code": "1.1", "module": "1", "title": "E", "outcome": "o", "assignment": "a",
+    "stars": 1, "tasks": {tasks}}}]
+}}"#
+        ))
+    }
+
+    #[test]
+    fn the_region_sits_between_the_fixed_parts() {
+        let c = course_with(
+            r#"[{"stars": 1, "title": "Double", "hint": "h", "preamble": "import Std",
+                "given": "def double (n : Nat) : Nat :=", "starter": "  sorry",
+                "after": "theorem double_two : double 2 = 4 := by\n  rfl",
+                "expect": ["double_two"]},
+               {"stars": 1, "title": "Free", "hint": "h", "starter": "def x := 1"}]"#,
+        )
+        .unwrap();
+        let (e, n, t) = c.task("1.1.1").unwrap();
+        let file = c.file(e, n, t, "  2 * n");
+        assert_eq!(
+            file,
+            "-- T, episode 1.1, task 1\nimport Std\n\ndef double (n : Nat) : Nat :=\n  2 * n\n\n\
+             theorem double_two : double 2 = 4 := by\n  rfl\n"
+        );
+        let line = c.region_line(e, n, t) as usize;
+        assert_eq!(file.lines().nth(line - 1), Some("  2 * n"));
+        assert_eq!(c.reference(e, n, t), Some(c.file(e, n, t, "  sorry")));
+        let (e, n, t) = c.task("1.1.2").unwrap();
+        assert_eq!(
+            c.reference(e, n, t),
+            None,
+            "nothing to compare without expect"
+        );
+        assert_eq!(
+            c.file(e, n, t, "def x := 2"),
+            "-- T, episode 1.1, task 2\n\ndef x := 2\n"
+        );
+    }
+
+    #[test]
+    fn examples_are_named_only_in_the_checked_file() {
+        let c = course_with(
+            r#"[{"stars": 1, "title": "Ex", "hint": "h",
+                "given": "example : 2 + 2 = 4 := by", "starter": "  sorry"},
+               {"stars": 1, "title": "Yours", "hint": "h", "starter": "example : True := trivial",
+                "after": "example : 1 = 1 := rfl\nexamples_are_not_examples : True := trivial",
+                "expect": ["qed_example_1"]}]"#,
+        )
+        .unwrap();
+        let (e, n, t) = c.task("1.1.1").unwrap();
+        assert!(
+            t.given.starts_with("example : 2 + 2 = 4"),
+            "the page shows the video's text"
+        );
+        let file = c.file(e, n, t, "  rfl");
+        assert!(file.ends_with("\ntheorem qed_example_1 : 2 + 2 = 4 := by\n  rfl\n"));
+        // The playground shows what the page shows.
+        let link = c.playground(e, n, t, "  rfl");
+        assert!(link.contains(&crate::util::q("example : 2 + 2 = 4")));
+        assert!(!link.contains("qed_example"));
+        // The learner's own examples come after the fixed ones, so a region cannot rename them.
+        let (e, n, t) = c.task("1.1.2").unwrap();
+        let file = c.file(e, n, t, "example : True := trivial\nexample : 3 = 3 := rfl");
+        assert!(file.contains("\ntheorem qed_example_2 : True := trivial\n"));
+        assert!(file.contains("\ntheorem qed_example_3 : 3 = 3 := rfl\n"));
+        assert!(file.contains("\ntheorem qed_example_1 : 1 = 1 := rfl\n"));
+        assert!(file.contains("\nexamples_are_not_examples : True"));
+        assert!(!file.contains("\nexample "));
+        assert!(
+            c.reference(e, n, t)
+                .is_some_and(|r| r.contains("qed_example_2 : True"))
+        );
+    }
+
+    #[test]
+    fn the_equivalence_theorem_follows_the_learners_file() {
+        let c = course_with(
+            r#"[{"stars": 2, "title": "Say it", "hint": "h",
+                "starter": "theorem mine : ∀ n : Nat, n + 0 = n := by\n  sorry",
+                "require": {"equivalent": {"theorem": "mine",
+                  "statement": "∀ n : Nat, n + 0 = n", "tactic": "exact Iff.rfl"}}}]"#,
+        )
+        .unwrap();
+        let (e, n, t) = c.task("1.1.1").unwrap();
+        let file = c.file(e, n, t, "theorem mine : ∀ m : Nat, m + 0 = m := by\n  simp");
+        assert!(file.ends_with(
+            "  simp\n\ntheorem qed_same : (∀ n : Nat, n + 0 = n) ↔ type_of% @mine := by \
+             exact Iff.rfl\n"
+        ));
+        // The playground is the learner's file; the equivalence is QED's addition.
+        assert!(!c.playground(e, n, t, "  simp").contains("qed_same"));
+    }
+
+    #[test]
+    fn validation_needs_what_each_requirement_uses() {
+        let ok = r#"{"stars": 1, "title": "A", "hint": "h", "given": "theorem a : True := by",
+                     "starter": "  sorry", "expect": ["a"]}"#;
+        assert!(course_with(&format!("[{ok}]")).is_ok());
+        let broken = [
+            // An expected name the fixed parts do not declare.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
+                "expect": ["b"]}"#,
+            // The learner's theorem of an equivalence must be the learner's.
+            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+                "starter": "  trivial", "require": {"equivalent": {"theorem": "b",
+                "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
+            // An expected error without a bound on what the learner may write.
+            r##"{"stars": 1, "title": "B", "hint": "h", "starter": "#check x",
+                "require": {"error": "unknown identifier 'x'"}}"##,
+            // A plan from a task that does not exist, or is no Lean task.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+                "require": {"plan_of": "1.1.9"}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+                "require": {"plan_of": "1.1.3"}}"#,
+            // A question whose answer is not one of its options.
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions", "questions": [
+                {"prompt": "?", "options": ["a", "b"], "answer": 2, "explanation": "-"}]}"#,
+            // Questions with none to ask.
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions"}"#,
+            // A requirement name the course does not know.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-", "require": {"clear": true}}"#,
+            // An environment QED does not know.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-", "needs": "physlib"}"#,
+        ];
+        let question = r#"{"stars": 1, "title": "Q", "hint": "h", "kind": "questions",
+            "questions": [{"prompt": "?", "options": ["a", "b"], "answer": 1, "explanation": "-"}]}"#;
+        for b in broken {
+            assert!(
+                course_with(&format!("[{ok}, {b}, {question}]")).is_err(),
+                "accepted {b}"
+            );
+        }
+        // The same requirements, complete, are accepted.
+        let fine = [
+            r##"{"stars": 1, "title": "B", "hint": "h", "starter": "#check x",
+                "require": {"error": "unknown identifier 'x'", "max_declarations": 0}}"##,
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+                "require": {"plan_of": "1.1.1", "min_theorems": 3}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+                "registry": {"fields": ["axioms", "status", "kernels"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+                "pull_request": {"repository": "leanprover-community/mathlib4",
+                "roles": ["opened", "reviewed"]}}"#,
+        ];
+        for f in fine {
+            assert!(
+                course_with(&format!("[{ok}, {f}, {question}]")).is_ok(),
+                "refused {f}"
+            );
+        }
+    }
+
+    #[test]
+    fn tasks_that_need_mathlib_do_not_count() {
+        let c = course_with(
+            r#"[{"stars": 1, "title": "A", "hint": "h", "given": "theorem a : True := by",
+                 "starter": "  sorry", "expect": ["a"]},
+                {"stars": 1, "title": "M", "hint": "h", "preamble": "import Mathlib",
+                 "given": "theorem m : True := by", "starter": "  sorry", "expect": ["m"],
+                 "needs": "mathlib"},
+                {"stars": 1, "title": "P", "hint": "h", "prompt": {"ask": "Why?",
+                 "answer": "Because."}, "kind": "questions", "questions": [
+                 {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(c.parts()[0].tasks, ["1.1.1", "1.1.3"]);
+        assert!(c.task("1.1.2").is_some_and(|(_, _, t)| t.needs.is_some()));
+    }
+
+    #[test]
+    fn the_hash_covers_what_decides_the_outcome() {
+        // A proof task keeps the hash it had before tasks had kinds, so solutions stay solved.
+        let c = Course::builtin();
+        // Every task of the built-in course is a plain proof: its files and hash are the bytes
+        // QED checked before.
+        for e in &c.episodes {
+            for (i, t) in e.tasks.iter().enumerate() {
+                let (id, n) = (format!("{}.{}", e.code, i + 1), i + 1);
+                let old = format!("{}\n{}\n{}", c.toolchain, t.preamble.trim(), t.given.trim());
+                let old = crate::util::sha256_hex(old.as_bytes());
+                assert_eq!(c.statements().get(&id), Some(&old), "{id}");
+                let head = format!(
+                    "-- {}, episode {}, task {n}\n\n{}\n",
+                    c.title, e.code, t.given
+                );
+                assert_eq!(c.file(e, n, t, "rfl"), format!("{head}  rfl\n"), "{id}");
+                assert_eq!(
+                    c.reference(e, n, t),
+                    Some(format!("{head}  sorry\n")),
+                    "{id}"
+                );
+            }
+        }
+        let hash = |hint: &str, extra: &str| {
+            course_with(&format!(
+                r#"[{{"stars": 1, "title": "A", "hint": "{hint}", "given": "theorem a : True := by",
+                      "starter": "  sorry", "expect": ["a"]{extra}}}]"#
+            ))
+            .unwrap()
+            .statements()
+            .get("1.1.1")
+            .cloned()
+        };
+        let plain = hash("h", "");
+        assert_eq!(
+            plain,
+            hash("Another hint.", ""),
+            "words around the task decide nothing"
+        );
+        assert_ne!(plain, hash("h", r#", "require": {"clean": true}"#));
+        assert_ne!(
+            plain,
+            hash("h", r#", "after": "theorem b : True := trivial""#)
+        );
+        assert_ne!(plain, hash("h", r#", "needs": "mathlib""#));
     }
 }

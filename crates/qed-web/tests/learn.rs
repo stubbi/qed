@@ -488,8 +488,9 @@ const SMALL: &str = r#"{
   "episodes": [{"code": "0.1", "module": "0", "title": "First steps", "outcome": "Write a first proof",
     "assignment": "", "stars": 1, "minutes": 6, "youtube": "dQw4w9WgXcQ", "published": "2026-12-06",
     "chapters": [["0:00", "Start"], ["1:30", "The proof"]],
-    "tasks": [{"stars": 1, "title": "Two and two", "theorem": "two_add_two",
-      "statement": "theorem two_add_two : 2 + 2 = 4 := by", "starter": "  sorry", "hint": "Try rfl."}]}]
+    "tasks": [{"stars": 1, "title": "Two and two",
+      "given": "theorem two_add_two : 2 + 2 = 4 := by", "starter": "  sorry",
+      "expect": ["two_add_two"], "hint": "Try rfl."}]}]
 }"#;
 
 #[tokio::test]

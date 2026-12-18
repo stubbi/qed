@@ -79,17 +79,21 @@
     {
      "stars": 1,
      "title": "Let Lean check a computation",
-     "theorem": "two_add_two",
-     "statement": "theorem two_add_two : 2 + 2 = 4 := by",
+     "given": "theorem two_add_two : 2 + 2 = 4 := by",
      "starter": "  sorry",
+     "expect": [
+      "two_add_two"
+     ],
      "hint": "Both sides compute to the same number, so rfl or decide closes the goal."
     },
     {
      "stars": 2,
      "title": "Prove the empty theorem from the video",
-     "theorem": "t",
-     "statement": "theorem t (n : Nat) (h : n = n + 1) : n = 5 := by",
+     "given": "theorem t (n : Nat) (h : n = n + 1) : n = 5 := by",
      "starter": "  sorry",
+     "expect": [
+      "t"
+     ],
      "hint": "Lean accepts a proof. Before you write one, decide what the theorem tells you about n. omega finishes it."
     }
    ]
@@ -109,17 +113,21 @@
     {
      "stars": 1,
      "title": "A bigger computation",
-     "theorem": "two_pow_ten",
-     "statement": "theorem two_pow_ten : 2 ^ 10 = 1024 := by",
+     "given": "theorem two_pow_ten : 2 ^ 10 = 1024 := by",
      "starter": "  sorry",
+     "expect": [
+      "two_pow_ten"
+     ],
      "hint": "Run #eval 2 ^ 10 first. Then decide or rfl closes the goal."
     },
     {
      "stars": 1,
      "title": "The surprise",
-     "theorem": "seven_div_two",
-     "statement": "theorem seven_div_two : 7 / 2 = 3 := by",
+     "given": "theorem seven_div_two : 7 / 2 = 3 := by",
      "starter": "  sorry",
+     "expect": [
+      "seven_div_two"
+     ],
      "hint": "Run #eval 7 / 2. Division of natural numbers rounds down, so rfl or decide proves it."
     }
    ]
@@ -139,25 +147,31 @@
     {
      "stars": 1,
      "title": "Fix a typo",
-     "theorem": "fix_one",
-     "statement": "theorem fix_one (n : Nat) : n + 0 = n := by",
+     "given": "theorem fix_one (n : Nat) : n + 0 = n := by",
      "starter": "  rlf",
+     "expect": [
+      "fix_one"
+     ],
      "hint": "Read the error under the red line. Lean does not know the word you typed."
     },
     {
      "stars": 2,
      "title": "Use the hypothesis the goal panel shows",
-     "theorem": "fix_two",
-     "statement": "theorem fix_two (m n : Nat) (h : m = n) : n = m := by",
+     "given": "theorem fix_two (m n : Nat) (h : m = n) : n = m := by",
      "starter": "  sorry",
+     "expect": [
+      "fix_two"
+     ],
      "hint": "The goal panel lists h : m = n above the goal. Rewrite with it, or use h.symm."
     },
     {
      "stars": 3,
      "title": "Repair a proof that does too much",
-     "theorem": "fix_three",
-     "statement": "theorem fix_three (x y : Nat) (h : x = y) : x + 1 = y + 1 := by",
+     "given": "theorem fix_three (x y : Nat) (h : x = y) : x + 1 = y + 1 := by",
      "starter": "  rw [h]\n  exact h",
+     "expect": [
+      "fix_three"
+     ],
      "hint": "After rw [h] the goal panel says No goals. What does Lean say about the line after that?"
     }
    ]
@@ -190,25 +204,31 @@
     {
      "stars": 1,
      "title": "Repeat the proof from the video",
-     "theorem": "zero_add'",
-     "statement": "theorem zero_add' (n : Nat) : 0 + n = n := by",
+     "given": "theorem zero_add' (n : Nat) : 0 + n = n := by",
      "starter": "  sorry",
+     "expect": [
+      "zero_add'"
+     ],
      "hint": "Start with induction n with. The zero case closes with rfl. In the successor case the goal is 0 + (k + 1) = k + 1, and rw [← Nat.add_assoc, ih] finishes it."
     },
     {
      "stars": 1,
      "title": "The other side",
-     "theorem": "add_zero'",
-     "statement": "theorem add_zero' (n : Nat) : n + 0 = n := by",
+     "given": "theorem add_zero' (n : Nat) : n + 0 = n := by",
      "starter": "  sorry",
+     "expect": [
+      "add_zero'"
+     ],
      "hint": "Addition recurses on its second argument, so n + 0 reduces to n by definition. rfl is enough."
     },
     {
      "stars": 2,
      "title": "Move the successor out of a sum",
-     "theorem": "succ_add'",
-     "statement": "theorem succ_add' (m n : Nat) : (m + 1) + n = (m + n) + 1 := by",
+     "given": "theorem succ_add' (m n : Nat) : (m + 1) + n = (m + n) + 1 := by",
      "starter": "  sorry",
+     "expect": [
+      "succ_add'"
+     ],
      "hint": "Induct on n, the argument addition recurses on. Both cases close by rewriting."
     }
    ]

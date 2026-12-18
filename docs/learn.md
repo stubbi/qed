@@ -35,9 +35,9 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
     "outcome": "Prove 0 + n = n by induction", "assignment": "…", "stars": 1,
     "minutes": 7, "youtube": "dQw4w9WgXcQ", "published": "2026-12-20",
     "chapters": [["0:00", "The goal"], ["2:10", "induction"]],
-    "tasks": [{"stars": 1, "title": "Repeat the proof from the video", "theorem": "zero_add'",
-      "statement": "theorem zero_add' (n : Nat) : 0 + n = n := by", "starter": "  sorry",
-      "hint": "…", "preamble": ""}]
+    "tasks": [{"stars": 1, "title": "Repeat the proof from the video",
+      "given": "theorem zero_add' (n : Nat) : 0 + n = n := by", "starter": "  sorry",
+      "expect": ["zero_add'"], "hint": "…"}]
   }]
 }
 ```
@@ -49,10 +49,24 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 - `youtube` is the 11-character video ID. Without it the page is a placeholder that is not
   indexed; with it the page plays the video, is in the sitemap and has `VideoObject` data. Set
   `published` (YYYY-MM-DD) and `minutes` with it.
-- A task's `statement` starts with `theorem {theorem} ` and ends with `:= by`, at most six lines.
-  `preamble` holds lines that go before it, such as `import Mathlib`. QED checks the file
-  `-- header`, the preamble, the statement and the learner's proof under it, so a learner cannot
-  change the statement. Theorem names must be unique within an episode.
+- A task's `kind` is `lean` (the default), `questions`, `registry` or `pullrequest`.
+- A Lean task's learner edits one region. `given` is the fixed Lean before it, `starter` the
+  region as it starts, `after` the fixed Lean after it, and `preamble` lines that go first, such
+  as `import Mathlib`. QED checks the file `-- header`, preamble, `given`, region, `after`. When
+  `given` ends with `:= by`, the region is that theorem's proof and is indented under it.
+  `expect` lists names declared at a line start of `given` or `after` whose exported type must
+  equal the one in the task's reference file, so a learner cannot change them. Expected names
+  are unique within an episode.
+- The page shows the video's Lean as it is. In the checked file only, each `example` at a line
+  start becomes `theorem qed_example_{k}`, counted from 1: the fixed parts first, then the
+  region, so a learner's examples never rename a fixed one.
+- `require` lists what QED must find beyond a verified file (`qed_core::learn_rules`):
+  `clean`, `forbid`, `error` with `max_declarations`, `equivalent`, `sorry`, `contains`,
+  `plan_of`, `min_theorems`. With `equivalent`, the file ends with
+  `theorem qed_same : ({statement}) ↔ type_of% @{theorem} := by {tactic}`.
+- `needs: "mathlib"` marks a task QED cannot check yet. It counts toward no part.
+- `prompt` (`{"ask", "answer"}`) is a question in words with the video's answer folded under
+  it. It is never graded.
 - `stars`: 1 is about five minutes, 2 about fifteen, 3 half an hour or more.
 - A quiz question is `{"prompt", "code", "options", "answer", "explanation"}`, `answer` the index
   of the right option. A module's quiz shows on its last episode; every answer must be right.
@@ -61,13 +75,14 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 ## What counts as solved
 
 QED checks the file as a private native draft (docs/native-projects.md) owned by
-`agent:qed-learn`, and once per task the reference file: the same statement with `sorry`. A task
+`agent:qed-learn`, and once per task the reference file: the region as the task starts, or
+`sorry` when the region is a proof. A task
 is solved when the theorem is `verified` and has the reference theorem's exported type: the file
 built, every kernel QED counts for the toolchain accepted it, it uses only `propext`,
 `Classical.choice` and `Quot.sound`, and its statement is the task's. The type is compared
 because text under the statement can end the proof and declare anything after it. A solution
-counts for the version of the task it solved: editing a task's preamble or statement, or the
-course's toolchain, asks for it again. A certificate records the toolchain its tasks were checked
+counts for the version of the task it solved: editing any field that decides the outcome, or the
+course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A certificate records the toolchain its tasks were checked
 with. Course checks run at a lower priority than the registry's own work. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
 with line numbers counted from the learner's first line. Faults are retried by the worker and the
 check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
