@@ -91,18 +91,6 @@ struct Back {
     handle: Option<String>,
 }
 
-/// The field a profile error is about.
-fn field_of(e: &FieldError) -> &'static str {
-    match e {
-        FieldError::TooLong("Biography", _) => "biography",
-        FieldError::TooLong("Affiliation", _) => "affiliation",
-        FieldError::TooLong("Location", _) => "location",
-        FieldError::TooLong(..) | FieldError::Website => "website",
-        FieldError::Orcid => "orcid",
-        FieldError::Pin | FieldError::Store => "",
-    }
-}
-
 #[derive(Deserialize, Default)]
 pub struct SettingsQuery {
     done: Option<String>,
@@ -537,7 +525,7 @@ pub async fn profile(
                 &st,
                 &headers,
                 &account,
-                field_of(&e),
+                e.field(),
                 e.to_string(),
                 Some(f),
                 None,

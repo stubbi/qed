@@ -922,9 +922,10 @@ pub struct ReusedFrom {
 /// are the owner's own words, never a verdict.
 #[derive(Serialize, JsonSchema)]
 pub struct Profile {
-    /// The name in the profile's address, in lower case for an account.
+    /// The name in the profile's address, in lower case, as in `canonical_url`.
     pub handle: String,
-    /// `account` for a QED account, `github_owner` for a GitHub owner that has no account.
+    /// `account` for a QED account, `github_owner` for a GitHub owner. A GitHub owner may be
+    /// claimed (`claimed`, `claimed_by`) and still answers as `github_owner`.
     #[schemars(extend("enum" = ["account", "github_owner"]))]
     pub kind: &'static str,
     /// The account's name, or the owner's login.
@@ -946,6 +947,11 @@ pub struct Profile {
     pub avatar_url: Option<String>,
     /// False for a GitHub owner nobody has claimed.
     pub claimed: bool,
+    /// The handle of the QED account that claimed this GitHub owner; null for an account and for
+    /// an unclaimed owner.
+    pub claimed_by: Option<String>,
+    /// When the account was created, RFC 3339; null for a GitHub owner.
+    pub joined: Option<String>,
     pub followers: i64,
     /// Accounts this account follows; null for a GitHub owner.
     pub following: Option<i64>,
@@ -970,7 +976,8 @@ pub struct FeedEvent {
     pub at: String,
     /// The event in one sentence.
     pub summary: String,
-    /// The GitHub owner or account handle of the project; null for a follow.
+    /// The GitHub owner or account handle of the project; null for a follow and for a project
+    /// that has no owner.
     pub owner: Option<String>,
     pub project: Option<String>,
     pub repo_url: Option<String>,

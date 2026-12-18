@@ -289,7 +289,7 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/accounts/{handle}": {"get": {
             "tags": ["accounts"], "operationId": "getAccount", "summary": "A profile: a QED account or a GitHub owner with verified results",
-            "description": "The profile fields (the owner's own words), the counts of verified and conditional results and of uses by other results, the date of the last run, up to six pinned results and the canonical address. kind is account for a QED account and github_owner for an owner nobody has an account for; claimed says whether someone signed in as that owner. The handle may be written in any letter case and with a leading @.",
+            "description": "The profile fields (the owner's own words), the counts of verified and conditional results and of uses by other results, the date of the last run, up to six pinned results and the canonical address. kind is account for a QED account and github_owner for a GitHub owner. A github_owner is claimed when someone signed in as that owner: claimed is true and claimed_by is that account's handle. The handle may be written in any letter case and with a leading @.",
             "parameters": [path_param("handle", "The account handle or the GitHub login")],
             "responses": with(json!({"200": ok("The profile", profile.clone()),
                                       "404": err("No account and no GitHub owner with a verified result has this name")}))
@@ -301,6 +301,7 @@ pub fn document(origin: &str) -> Value {
             "requestBody": request(profile_input),
             "responses": with(json!({"200": json_body("The saved profile", profile),
                                       "401": err("A current QED access token is required"),
+                                      "415": err("The body is not application/json (invalid_body)"),
                                       "422": err("A field is not valid; fields names it and nothing was saved")}))
         }},
         "/api/v1/feed": {"get": {

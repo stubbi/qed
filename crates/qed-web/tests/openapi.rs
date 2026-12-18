@@ -385,6 +385,18 @@ async fn answers_match_the_generated_schemas() {
     let missing = a.get("/api/v1/accounts/nobody-here").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert!(missing.body.contains("\"next\""), "{}", missing.body);
+    assert!(
+        missing
+            .body
+            .contains("QED has no profile called nobody-here")
+            && missing.body.contains("search_theorems"),
+        "the API's own 404 text: {}",
+        missing.body
+    );
+    assert_eq!(owner["claimed_by"], Value::Null);
+    assert_eq!(owner["joined"], Value::Null);
+    let empty_tab = a.get("/api/v1/feed?tab=").await;
+    assert_eq!(empty_tab.status, StatusCode::OK, "{}", empty_tab.body);
     let bad_tab = a.get("/api/v1/feed?tab=x").await;
     assert_eq!(bad_tab.status, StatusCode::BAD_REQUEST);
     assert!(
@@ -438,7 +450,8 @@ async fn answers_match_the_generated_schemas() {
     };
     let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
-    assert!(violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body).is_empty());
+    let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);
+    assert!(problems.is_empty(), "{problems:?}");
     let mine: Value =
         serde_json::from_str(&a.get("/api/v1/accounts/alice").await.body).expect("json");
     assert_eq!(mine["kind"], "account");
@@ -446,6 +459,13 @@ async fn answers_match_the_generated_schemas() {
     assert_eq!(mine["location"], Value::Null);
     assert_eq!(mine["orcid"], "0000-0002-1825-0097");
     assert_eq!(mine["canonical_url"], "https://qedsquare.com/alice");
+    assert_eq!(mine["claimed_by"], Value::Null);
+    assert!(
+        mine["joined"]
+            .as_str()
+            .is_some_and(|j| j.ends_with('Z') || j.contains('+')),
+        "{mine}"
+    );
     for (body, field) in [
         (
             json!({"biography": "x".repeat(161), "affiliation": "", "location": "", "website": "", "orcid": ""}),
@@ -467,7 +487,8 @@ async fn answers_match_the_generated_schemas() {
             "{field}: {}",
             r.body
         );
-        assert!(violations(&doc, "put", "/api/v1/account/profile", 422, &r.body).is_empty());
+        let problems = violations(&doc, "put", "/api/v1/account/profile", 422, &r.body);
+        assert!(problems.is_empty(), "{field}: {problems:?}");
         assert!(
             r.body.contains(&format!("\"field\":\"{field}\"")),
             "{}",
@@ -489,6 +510,29 @@ async fn answers_match_the_generated_schemas() {
         still["biography"], "Proves things.",
         "a refused edit changes nothing"
     );
+
+    // A claimed GitHub owner stays a github_owner and names the account that claimed it.
+    let alice = qed_core::db::signin::profile(&db.pool, "alice")
+        .await
+        .expect("profile")
+        .expect("alice");
+    qed_core::db::signin::claim(&db.pool, alice.id, "leanprover-community", "42")
+        .await
+        .expect("claim");
+    let claimed = a.get("/api/v1/accounts/leanprover-community").await;
+    assert_eq!(claimed.status, StatusCode::OK, "{}", claimed.body);
+    let problems = violations(
+        &doc,
+        "get",
+        "/api/v1/accounts/leanprover-community",
+        200,
+        &claimed.body,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let claimed: Value = serde_json::from_str(&claimed.body).expect("json");
+    assert_eq!(claimed["kind"], "github_owner", "{claimed}");
+    assert_eq!(claimed["claimed"], true);
+    assert_eq!(claimed["claimed_by"], "alice");
 
     // Project slugs are found in any letter case, and a near miss is named (AGT-14).
     let r = a

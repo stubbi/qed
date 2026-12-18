@@ -2060,11 +2060,15 @@ pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiEr
         )
     };
     let handle = handle.trim_start_matches('@').to_ascii_lowercase();
-    let who = match resolve(st, &handle, false).await? {
+    let resolved = |r: Result<_, crate::pages::PageError>| match r {
+        Err(crate::pages::PageError::NotFound { .. }) => Err(missing()),
+        other => other.map_err(ApiError::from),
+    };
+    let who = match resolved(resolve(st, &handle, false).await)? {
         Ok(who) => who,
         // The page has another address: the login in the case GitHub writes it, or the account's
         // handle. Resolve that one; it cannot redirect again.
-        Err(login) => match resolve(st, &login.to_ascii_lowercase(), false).await? {
+        Err(login) => match resolved(resolve(st, &login.to_ascii_lowercase(), false).await)? {
             Ok(who) => who,
             Err(_) => return Err(missing()),
         },
@@ -2111,6 +2115,11 @@ pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiEr
         canonical_url: st.cfg.url(&who.page),
         avatar_url,
         claimed: !matches!(who.standing, crate::pages::profile::Standing::Unclaimed),
+        claimed_by: match &who.standing {
+            crate::pages::profile::Standing::ClaimedBy(h) => Some(h.clone()),
+            _ => None,
+        },
+        joined: who.account.as_ref().map(|a| util::rfc3339(&a.created_at)),
         followers,
         following,
         verified: who.summary.verified,
@@ -2142,18 +2151,11 @@ pub async fn put_profile(
     let account = crate::native::authenticate(&st, Some(&headers), &ip).await?;
     let Json(input) = body.map_err(crate::native::body_error)?;
     let fail = |e: FieldError| {
-        let (field, status) = match &e {
-            FieldError::TooLong("Biography", _) => ("biography", StatusCode::UNPROCESSABLE_ENTITY),
-            FieldError::TooLong("Affiliation", _) => {
-                ("affiliation", StatusCode::UNPROCESSABLE_ENTITY)
-            }
-            FieldError::TooLong("Location", _) => ("location", StatusCode::UNPROCESSABLE_ENTITY),
-            FieldError::TooLong(..) | FieldError::Website => {
-                ("website", StatusCode::UNPROCESSABLE_ENTITY)
-            }
-            FieldError::Orcid => ("orcid", StatusCode::UNPROCESSABLE_ENTITY),
-            FieldError::Pin => ("", StatusCode::UNPROCESSABLE_ENTITY),
-            FieldError::Store => ("", StatusCode::SERVICE_UNAVAILABLE),
+        let field = e.field();
+        let status = if e == FieldError::Store {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
         };
         let message = e.to_string();
         let next = "Correct the field and send the whole body again; nothing was saved.";
@@ -2296,7 +2298,7 @@ pub async fn feed_json(
     ip: &str,
 ) -> Result<r::Feed, ApiError> {
     use read::feed::{Cursor, Scope};
-    let tab: &'static str = match tab.unwrap_or("all") {
+    let tab: &'static str = match tab.filter(|t| !t.is_empty()).unwrap_or("all") {
         "following" => "following",
         "all" => "all",
         "you" => "you",
