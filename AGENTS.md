@@ -216,7 +216,8 @@ same pull request.
   page. A page shows its verification status and date wherever it shows an entry.
 - `Meta::noindex` (`noindex, follow`) on everything else: anything not verified, queued, failed or
   being checked again, search and filtered results, pages after the first, signed-in views, account
-  pages, empty profiles. Responses that are not HTML send the `X-Robots-Tag` header instead.
+  pages, empty profiles. Pages send the `X-Robots-Tag` header as well, and responses that are not HTML send only the
+  header.
 - `robots.txt` disallows only `/internal/`, and the crawlers that only train models when
   `QED_AI_TRAINING=disallow`. Everything else stays open: a crawler has to fetch a page to read its
   `noindex`, and a `Disallow` would let it keep the URL indexed.
@@ -230,7 +231,10 @@ same pull request.
 - An address, once public, keeps working. A page that moves answers 308 to its new address, and
   the sitemap, `llms.txt`, feeds, the data files and IndexNow move with it. A page that is removed
   leaves the sitemap in the same change.
-- The worker tells IndexNow when a page is listed, changes status or is withdrawn.
+- IndexNow learns of a page that is listed, changes status or is withdrawn through
+  `POST /internal/indexnow`. Nothing calls it yet (#302).
+- Native releases and their proof pages (`/r/…`) are not in the sitemaps and have no Markdown copy
+  yet (#303).
 
 ### Structured data
 
@@ -261,8 +265,9 @@ same pull request.
 - Each page type is read by `check_head` in `crates/qed-web/tests/common/mod.rs`, which enforces
   the title, description, canonical, robots and structured data rules above. A new page type gets
   a `check_head` call in the same change.
-- Before and after a change to pages, run `squirrel audit https://qedsquare.com --level full
-  --no-publish` and give the score and the new findings in the pull request.
+- Before a change to pages, and again once it is live, run
+  `squirrel audit https://qedsquare.com --level full --no-publish`. Give the scores and the new
+  findings in the pull request, the second run in a comment.
 
 ## Writing
 

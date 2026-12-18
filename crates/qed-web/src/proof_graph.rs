@@ -97,8 +97,14 @@ pub(crate) async fn page(
     };
     let release_path = format!("/r/{release}");
     let place = format!("{}/{}", graph.account, graph.project);
+    let day = crate::util::day(&graph.verified_at);
+    let standing = match status(graph.withdrawn, &graph.theorem.status) {
+        "Verified" => format!("verified by QED on {day}"),
+        "Conditional" => format!("verified by QED on {day}, with conditions"),
+        _ => format!("withdrawn, verified by QED on {day}"),
+    };
     let description = format!(
-        "{} in {place}, published on QED: the exact Lean statement, its verification status and the results it uses.",
+        "{} in {place}, {standing}. The exact Lean statement and the results it uses.",
         graph.theorem.name
     );
     let mut meta = Meta::new(&state, &canonical, &graph.theorem.name, &description)

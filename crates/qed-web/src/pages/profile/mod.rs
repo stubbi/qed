@@ -598,7 +598,7 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
         page["dateCreated"] = serde_json::json!(util::rfc3339(&a.created_at));
     }
     // `{name} · Verified Lean results`: the context goes first when the name is long.
-    let m = match title.split_once(" · ") {
+    let m = match title.rsplit_once(" · ") {
         Some((name, context)) => Meta::new(st, path, name, description).in_context(context),
         None => Meta::new(st, path, title, description),
     };

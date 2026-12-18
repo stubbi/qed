@@ -44,6 +44,17 @@ pub fn page_title(thing: &str, context: Option<&str>) -> String {
     }
 }
 
+/// A description within [`DESCRIPTION_MAX`] characters: unchanged when it fits, otherwise cut at a
+/// word with an ellipsis, which counts too.
+pub fn fit_description(description: &str) -> String {
+    let d = util::clip(description, usize::MAX);
+    if d.chars().count() <= DESCRIPTION_MAX {
+        d
+    } else {
+        util::clip(&d, DESCRIPTION_MAX - 1)
+    }
+}
+
 /// What goes in `<head>`.
 pub struct Meta {
     pub title: String,
@@ -70,8 +81,7 @@ impl Meta {
         let mut m = Meta {
             title: page_title(title, None),
             og_title: title.to_string(),
-            // `clip` adds an ellipsis after the cut.
-            description: util::clip(description, DESCRIPTION_MAX - 1),
+            description: fit_description(description),
             canonical: st.cfg.url(path),
             robots: None,
             og_type: "website",

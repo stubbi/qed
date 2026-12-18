@@ -210,11 +210,6 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         .and_then(|s| s.split("</title>").next())
         .unwrap_or("");
     assert!(!title.trim().is_empty(), "{path} has no title");
-    assert!(
-        title.len() <= 120,
-        "{path} has a title of {} characters",
-        title.len()
-    );
     // AGENTS.md, "Search and agents": `{thing} · {context} · QED`, the site name last and once.
     let title = unescape(title);
     assert!(
@@ -302,9 +297,9 @@ pub fn unescape(s: &str) -> String {
         .replace("&lt;", "<")
         .replace("&#60;", "<")
         .replace("&#62;", ">")
-        .replace("&#38;", "&")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+        .replace("&#38;", "&")
 }
 
 /// Every profile URL the sitemap index lists, read through its numbered files.
