@@ -28,9 +28,10 @@ if [[ "$*" == *'cargo test'* ]]; then
   echo '{"reason":"compiler-artifact","target":{"name":"statements"},"profile":{"test":true},"executable":"/target/debug/deps/statements-2"}'
   exit 0
 fi
-[[ "$*" == *'--network none'* && "$*" == *'--read-only'* && "$*" == *'--user 65534:65534'* ]] || exit 64
+[[ "$*" == *'--network none'* && "$*" == *'--read-only'* ]] || exit 64
 file="${*: -1}"
 if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
+  [[ "$*" == *'--user 65534:65534'* && "$*" == *'--cap-drop ALL'* && "$*" != *'SYS_ADMIN'* ]] || exit 64
   env="${file##*/env-}"; env="${env%.json}"
   echo "replay log of $env" >&2
   jq --arg env "$env" --arg reject "${REJECT:-}" --arg missing "${MISSING:-}" '
@@ -49,6 +50,8 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
 fi
 env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/\1/p' <<<"$*")"
 [[ -n "$env" && "$*" == *'--test-threads=1'* ]] || exit 64
+# Without root and CAP_SYS_ADMIN the corpora would run without bubblewrap.
+[[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* ]] || { echo "test result: FAILED. no sandbox"; exit 101; }
 if [[ "$*" == *'/target/debug/deps/attacks-1'* && "${FAIL_ATTACKS:-}" == "$env" ]]; then
   echo "test n01 ... FAILED"; echo "test result: FAILED. 59 passed; 1 failed"; exit 101
 fi

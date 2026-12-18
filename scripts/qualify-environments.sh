@@ -9,9 +9,12 @@
 #   good pair passes with every counted kernel and the comparator;
 # - the statement corpus must pass (`crates/qed-verify/tests/statements.rs`).
 #
-# Both corpora are built in the image's own Rust stage and run in the verify image as the step
-# user, with no network and a read-only root. The environments run side by side. Run it from the
-# repository's root:
+# Both corpora are built with the Rust image of the verify image's own build stage. Everything runs
+# in the verify image with no network and a read-only root. The Init replay runs as the step user.
+# The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
+# check that the sandbox contains what they write. Bubblewrap needs root and CAP_SYS_ADMIN there,
+# so the corpora get both, in a container of their own. The environments run side by side.
+# Run it from the repository's root:
 #
 #   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
 #
@@ -69,9 +72,18 @@ statements="$(binary statements)"
 chmod -R a+rX "$work/target"
 
 confined() {
-  docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --network none \
-    --user 65534:65534 --tmpfs /tmp:rw,exec,size=4g --tmpfs /var/tmp:rw,exec,size=4g --env HOME=/tmp \
-    --volume "$PWD:/src:ro" --volume "$work/target:/target:ro" "$@"
+  docker run --rm --read-only --network none --tmpfs /tmp:rw,exec,size=4g --tmpfs /var/tmp:rw,exec,size=4g \
+    --env HOME=/tmp --volume "$PWD:/src:ro" --volume "$work/target:/target:ro" "$@"
+}
+# The step user, with no capabilities.
+as_step() {
+  confined --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 "$@"
+}
+# Root with Docker's default capabilities and CAP_SYS_ADMIN, which bubblewrap needs to make the
+# namespaces and mounts of a sandbox.
+with_bwrap() {
+  confined --user 0:0 --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined "$@"
 }
 
 # Writes the Init replay, the attack corpus and the statement corpus of <env> to $work/logs.
@@ -79,7 +91,7 @@ qualify() {
   local env="$1" file="/opt/qed/environments/env-$1.json"
   # The image's shell runs the replay and prints its record.
   # shellcheck disable=SC2016
-  confined --entrypoint /bin/sh "$ref" -c '
+  as_step --entrypoint /bin/sh "$ref" -c '
     status=0
     qed-verify env-replay --env "$1" --root Init --out /tmp/replay.json --blobs /tmp/blobs \
       --sandbox none >&2 || status=$?
@@ -91,7 +103,7 @@ qualify() {
     ([.steps[] | select(.kind == "kernel") | .name] | sort) == ([$e[0].kernels[].name | "kernel:" + .] | sort) and
     all(.steps[] | select(.kind == "kernel"); .verdict == "ok")' "$work/logs/$env.replay.json" >/dev/null || return 1
   for test in "$attacks" "$statements"; do
-    confined --env "QED_TEST_ENV=$file" --entrypoint "/target/$test" "$ref" --test-threads=1 \
+    with_bwrap --env "QED_TEST_ENV=$file" --entrypoint "/target/$test" "$ref" --test-threads=1 \
       >>"$work/logs/$env.tests.log" 2>&1 || return 1
   done
 }
