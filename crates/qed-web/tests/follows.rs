@@ -169,3 +169,97 @@ async fn following_fills_home_and_the_mark_leads_there() {
     );
     db.drop().await;
 }
+
+async fn account(db: &Db, handle: &str) -> uuid::Uuid {
+    sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2) returning id",
+    )
+    .bind(format!("qed:{handle}"))
+    .bind(handle)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_follow_follows_the_person() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let _a = app(&db.pool).await;
+    let reader = account(&db, "reader").await;
+    let alice = account(&db, "alice").await;
+    assert!(
+        qed_core::db::follows::follow(&db.pool, reader, "alice")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        qed_core::db::follows::followers(&db.pool, "alice")
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Alice changes her handle, and someone else takes the old one.
+    sqlx::query("update identities set handle = 'qed:alice2' where id = $1")
+        .bind(alice)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let newcomer = account(&db, "alice").await;
+
+    assert_eq!(
+        qed_core::db::follows::following(&db.pool, reader)
+            .await
+            .unwrap(),
+        vec!["alice2".to_string()]
+    );
+    assert_eq!(
+        qed_core::db::follows::followers(&db.pool, "alice")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        qed_core::db::follows::followers_of(&db.pool, Some(newcomer), "alice")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        qed_core::db::follows::followers_of(&db.pool, Some(alice), "alice2")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        qed_core::db::follows::following_count(&db.pool, reader)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // A follow of an owner nobody has claimed lands on the account that claims it later.
+    qed_core::db::follows::follow(&db.pool, reader, "some-org")
+        .await
+        .unwrap();
+    qed_core::db::signin::claim(&db.pool, alice, "some-org", "99")
+        .await
+        .unwrap();
+    assert_eq!(
+        qed_core::db::follows::followers_of(&db.pool, Some(alice), "alice2")
+            .await
+            .unwrap(),
+        1,
+        "one follower, counted once"
+    );
+    let stored: Option<uuid::Uuid> =
+        sqlx::query_scalar("select identity_id from follows where handle = 'some-org'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(alice));
+    db.drop().await;
+}

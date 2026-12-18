@@ -36,8 +36,10 @@ pub async fn follow(pool: &PgPool, follower: Uuid, handle: &str) -> Result<bool,
         return Ok(false);
     }
     let done = sqlx::query(
-        "insert into follows (follower_id, handle)
-         select $1, $2 where (select count(*) from follows where follower_id = $1) < $3
+        "insert into follows (follower_id, handle, identity_id)
+         select $1, $2, coalesce((select id from identities where handle = 'qed:' || $2),
+                                 (select identity_id from owner_claims where login = $2))
+         where (select count(*) from follows where follower_id = $1) < $3
          on conflict do nothing",
     )
     .bind(follower)
@@ -48,33 +50,93 @@ pub async fn follow(pool: &PgPool, follower: Uuid, handle: &str) -> Result<bool,
     Ok(done.rows_affected() == 1 || following(pool, follower).await?.contains(&handle))
 }
 
+/// The account a handle means: the account with that handle, else the account that claimed the
+/// GitHub owner of that name.
+pub async fn identity_of(pool: &PgPool, handle: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<Uuid>>(
+        "select coalesce((select id from identities where handle = 'qed:' || $1),
+                         (select identity_id from owner_claims where login = $1))",
+    )
+    .bind(handle.to_ascii_lowercase())
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn unfollow(pool: &PgPool, follower: Uuid, handle: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("delete from follows where follower_id = $1 and handle = $2")
-        .bind(follower)
-        .bind(handle.to_ascii_lowercase())
-        .execute(pool)
-        .await?;
+    // By the name the follower sees: an account that changed its handle is found by the new one.
+    let handle = handle.to_ascii_lowercase();
+    sqlx::query(
+        "delete from follows f where f.follower_id = $1
+         and (f.handle = $2 and f.identity_id is null
+              or f.identity_id = (select id from identities where handle = 'qed:' || $2)
+              or f.handle = $2 and exists (
+                  select 1 from owner_claims c where c.login = $2 and c.identity_id = f.identity_id))",
+    )
+    .bind(follower)
+    .bind(handle)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// The handles an account follows, in order.
+/// The handles an account follows, in order. A follow of an account shows the account's handle as
+/// it is now; a follow of a claimed owner shows the owner's login.
 pub async fn following(pool: &PgPool, follower: Uuid) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("select handle from follows where follower_id = $1 order by handle")
+    sqlx::query_scalar(
+        "select case when f.identity_id is null
+                       or exists (select 1 from owner_claims c
+                                  where c.login = f.handle and c.identity_id = f.identity_id)
+                     then f.handle else substr(i.handle, 5) end as handle
+         from follows f left join identities i on i.id = f.identity_id
+         where f.follower_id = $1 order by 1",
+    )
+    .bind(follower)
+    .fetch_all(pool)
+    .await
+}
+
+/// How many accounts an account follows.
+pub async fn following_count(pool: &PgPool, follower: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("select count(*) from follows where follower_id = $1")
         .bind(follower)
-        .fetch_all(pool)
+        .fetch_one(pool)
         .await
 }
 
 /// How many accounts follow `handle`.
 pub async fn followers(pool: &PgPool, handle: &str) -> Result<i64, sqlx::Error> {
-    // Not the account itself, should it have followed its own page before that was refused.
-    sqlx::query_scalar(
-        "select count(*) from follows f where f.handle = $1
-         and not exists (select 1 from identities i where i.id = f.follower_id and i.handle = 'qed:' || $1)",
-    )
-        .bind(handle.to_ascii_lowercase())
-        .fetch_one(pool)
-        .await
+    let identity = identity_of(pool, handle).await?;
+    followers_of(pool, identity, handle).await
+}
+
+/// How many accounts follow the person `identity`, or, for an owner nobody claimed, the login
+/// `handle`. Not the account itself, should it have followed its own page before that was refused.
+pub async fn followers_of(
+    pool: &PgPool,
+    identity: Option<Uuid>,
+    handle: &str,
+) -> Result<i64, sqlx::Error> {
+    let handle = handle.to_ascii_lowercase();
+    match identity {
+        Some(id) => {
+            sqlx::query_scalar(
+                "select count(distinct follower_id) from follows
+                 where identity_id = $1 and follower_id <> $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+        }
+        None => {
+            sqlx::query_scalar(
+                "select count(distinct follower_id) from follows
+                 where identity_id is null and handle = $1",
+            )
+            .bind(handle)
+            .fetch_one(pool)
+            .await
+        }
+    }
 }
 
 /// Results first verified in the past `days` days in repositories of what `follower` follows:
@@ -87,11 +149,11 @@ pub async fn feed(
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     let sql = format!(
         "with logins as (
-             select f.handle as login from follows f where f.follower_id = $1
+             select f.handle as login from follows f
+             where f.follower_id = $1 and f.identity_id is null
              union
              select c.login from follows f
-             join identities i on i.handle = 'qed:' || f.handle
-             join owner_claims c on c.identity_id = i.id
+             join owner_claims c on c.identity_id = f.identity_id
              where f.follower_id = $1
              except
              select login from owner_claims where identity_id = $1

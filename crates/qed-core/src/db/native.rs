@@ -37,7 +37,8 @@ pub struct Account {
     pub name: String,
 }
 
-pub(super) fn is_name(name: &str) -> bool {
+/// Whether `name` has the form of a handle: 2 to 39 lowercase letters, numbers or single hyphens.
+pub fn is_name(name: &str) -> bool {
     (2..=39).contains(&name.len())
         && !name.starts_with('-')
         && !name.ends_with('-')

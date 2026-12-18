@@ -49,7 +49,27 @@ pub struct AppState {
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
     /// When QED last asked GitHub about a login's unclaimed work, by login.
     claim_checks: Mutex<HashMap<String, Instant>>,
+    /// When QED may next fetch an owner's picture from GitHub, by owner.
+    avatar_fetches: Mutex<HashMap<crate::avatar::AvatarOwner, Instant>>,
+    /// Pictures decoded at once: a few at a time bound the memory an upload or a fetch needs.
+    pub avatar_decodes: Arc<tokio::sync::Semaphore>,
 }
+
+/// Pictures QED decodes at the same time.
+pub const AVATAR_DECODES: usize = 2;
+
+/// The key of an owner in the fetch map: a GitHub login is in lower case, as in the database.
+fn fetch_key(owner: &crate::avatar::AvatarOwner) -> crate::avatar::AvatarOwner {
+    match owner {
+        crate::avatar::AvatarOwner::GitHub(login) => {
+            crate::avatar::AvatarOwner::GitHub(login.to_ascii_lowercase())
+        }
+        other => other.clone(),
+    }
+}
+
+const AVATAR_RETRY: Duration = Duration::from_secs(3600);
+const AVATAR_WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A value and when it was read.
 type Cached<T> = Mutex<Option<(Instant, T)>>;
@@ -88,6 +108,8 @@ impl AppState {
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
             claim_checks: Mutex::new(HashMap::new()),
+            avatar_fetches: Mutex::new(HashMap::new()),
+            avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
         }
     }
 
@@ -105,6 +127,37 @@ impl AppState {
         }
         m.insert(key, now);
         true
+    }
+
+    /// Whether to fetch `owner`'s picture from GitHub now. A fetch that is due holds the owner for
+    /// an hour, so that pages read meanwhile start no second one; [`AppState::avatar_fetched`]
+    /// then holds it for a week.
+    pub fn avatar_fetch_due(&self, owner: &crate::avatar::AvatarOwner) -> bool {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, next| *next > now);
+        }
+        let key = fetch_key(owner);
+        if m.get(&key).is_some_and(|next| *next > now) {
+            return false;
+        }
+        m.insert(key, now + AVATAR_RETRY);
+        true
+    }
+
+    /// A fetch of `owner`'s picture ended: the next is due in a week, or after an hour when this
+    /// one failed.
+    pub fn avatar_fetched(&self, owner: &crate::avatar::AvatarOwner, ok: bool) {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wait = if ok { AVATAR_WEEK } else { AVATAR_RETRY };
+        m.insert(fetch_key(owner), Instant::now() + wait);
     }
 
     /// Home and status counts, cached for 60 seconds.

@@ -393,6 +393,28 @@ body.home-page { background:#000; }
 #qed-auth .st-new { padding:20px; border:1px solid var(--qa-focus); }
 #qed-auth .st-secret { display:block; padding:12px; background:var(--qa-surface); font:500 14px/1.4 var(--mono); overflow-wrap:anywhere; user-select:all; }
 #qed-auth .st-box > form:last-child { margin-top:40px; }
+#qed-auth textarea { min-height:96px; padding:10px 12px; border:1px solid #69675f; border-radius:2px; background:#191917; color:var(--qa-ink); font:400 16px/1.4 var(--body); resize:vertical; }
+#qed-auth textarea:focus { outline:2px solid var(--qa-focus); outline-offset:2px; border-color:transparent; }
+#qed-auth input[aria-invalid="true"], #qed-auth textarea[aria-invalid="true"] { border-color:var(--qa-focus); }
+#qed-auth input[type="file"] { height:auto; padding:10px 12px; }
+#qed-auth .st-fields .au-error, #qed-auth .st-rename .au-error, #qed-auth .st-avatar-forms .au-error { margin:0; }
+#qed-auth .st-fields > label { margin-top:12px; }
+#qed-auth .st-fields > label:first-child { margin-top:0; }
+#qed-auth .st-avatar-row { display:flex; align-items:flex-start; gap:20px; margin:20px 0; }
+#qed-auth .st-avatar { flex:none; width:64px; height:64px; border-radius:50%; object-fit:cover; }
+#qed-auth .st-initials { display:flex; align-items:center; justify-content:center; background:var(--qa-surface); border:1px solid var(--qa-rule); color:var(--qa-body); font:600 20px/1 var(--body); }
+#qed-auth .st-avatar-forms { flex:1; min-width:0; }
+#qed-auth .st-rename { margin:16px 0 24px; padding:16px; border:1px solid var(--qa-focus); }
+#qed-auth .st-rename p { margin-top:0; }
+#qed-auth .pn-set { margin:0 0 16px; padding:0; border:0; }
+#qed-auth .pn-set legend { padding:0; color:var(--qa-body); font-size:13px; }
+#qed-auth .pn-list { list-style:none; margin:8px 0 0; padding:0; }
+#qed-auth .pn-list li { border-bottom:1px solid var(--qa-rule); }
+#qed-auth .pn-row { display:flex; align-items:center; gap:14px; min-height:48px; padding:10px 0; font-size:15px; color:var(--qa-ink); overflow-wrap:anywhere; cursor:pointer; }
+#qed-auth .pn-row input { flex:none; width:24px; height:24px; padding:0; accent-color:var(--qa-focus); }
+#qed-auth .pn-row input:disabled + span { opacity:.6; }
+#qed-auth .pn-pages { display:flex; align-items:center; gap:16px; margin:16px 0 0; min-height:44px; }
+@media (max-width:480px) { #qed-auth .st-avatar-row { flex-direction:column; } }
 
 /* Press: the official marks are the specimens, shown against their intended surfaces. */
 #qed-press .press-intro { display:flex; justify-content:space-between; align-items:end; gap:32px; padding-top:65px; padding-bottom:60px; }

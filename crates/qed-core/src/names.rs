@@ -33,6 +33,7 @@ pub const RESERVED: &[&str] = &[
     "healthz",
     "help",
     "home",
+    "index",
     "index.md",
     "internal",
     "learn",

@@ -11,6 +11,7 @@ pub mod api;
 pub mod assets;
 mod auth;
 mod auth_passkey;
+pub mod avatar;
 pub mod config;
 pub mod course;
 pub mod downloads;
@@ -171,6 +172,22 @@ pub fn app(st: Shared) -> Router {
         .route("/auth", get(auth::get))
         .route("/settings", get(pages::settings::get))
         .route("/settings/name", post(pages::settings::name))
+        .route("/settings/profile", post(pages::settings::profile))
+        .route("/settings/handle", post(pages::settings::handle))
+        .route(
+            "/settings/avatar",
+            post(pages::settings::avatar).layer(axum::extract::DefaultBodyLimit::max(
+                avatar::MAX_BYTES + 64 * 1024,
+            )),
+        )
+        .route(
+            "/settings/avatar/remove",
+            post(pages::settings::remove_avatar),
+        )
+        .route(
+            "/settings/pins",
+            get(pages::settings::pins_get).post(pages::settings::pins_post),
+        )
         .route(
             "/settings/passkeys/remove",
             post(pages::settings::remove_passkey),
@@ -236,6 +253,7 @@ pub fn app(st: Shared) -> Router {
         .route("/data/log.jsonl", get(seo::export_log))
         .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
+        .route("/{page}/avatar/{file}", get(avatar::serve))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
         .route("/sitemap.xml", get(seo::sitemap_index))

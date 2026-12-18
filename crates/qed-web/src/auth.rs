@@ -492,6 +492,7 @@ pub async fn github_callback(
             {
                 tracing::warn!(error = %e, "could not claim reported credit");
             }
+            queue_github_picture(&st, account.id, &subject);
             signed_in(
                 &st,
                 &headers,
@@ -537,12 +538,25 @@ pub async fn github_callback(
                 if let Err(e) = linked.await {
                     return failed(&st, e);
                 }
+                if let Some(subject) = &proof.subject {
+                    queue_github_picture(&st, account.id, subject);
+                }
                 return signed_in(&st, &headers, &account, "/settings").await;
             }
             hold(&st, &proof).await
         }
         Err(e) => failed(&st, e),
     }
+}
+
+/// Fetch the account's GitHub picture in the background after a sign-in with GitHub. The
+/// sign-in does not wait for it; an uploaded picture stays.
+fn queue_github_picture(st: &Shared, account: uuid::Uuid, github_id: &str) {
+    crate::avatar::refresh_github(
+        st.clone(),
+        crate::avatar::AvatarOwner::Identity(account),
+        Some(github_id.to_string()),
+    );
 }
 
 /// The login whose repositories this GitHub account owns now, if QED lists any: GitHub must say
@@ -870,6 +884,11 @@ pub async fn new_post(
     }
     match signin::create_account(&st.db, &digest, &handle, &name).await {
         Ok(account) => {
+            if proof.provider.as_deref() == Some("github")
+                && let Some(subject) = &proof.subject
+            {
+                queue_github_picture(&st, account.id, subject);
+            }
             signed_in(
                 &st,
                 &headers,

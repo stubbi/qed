@@ -5,6 +5,7 @@
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
 pub mod accounts;
+pub mod avatars;
 pub mod backup;
 pub mod batch_publications;
 pub mod dependency_base_capture;
@@ -24,6 +25,7 @@ pub mod package_admission;
 pub mod package_artifacts;
 pub mod package_capture_retry;
 pub mod private_dependencies;
+pub mod profiles;
 pub mod record;
 pub mod registry;
 #[cfg(test)]
