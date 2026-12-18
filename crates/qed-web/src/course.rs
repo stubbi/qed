@@ -180,7 +180,7 @@ pub struct Task {
     pub prompt: Option<Prompt>,
     /// The region as the video's solution writes it. Never shown on the page. A task whose
     /// region is not a proof builds its reference file from it, so that `after` can test what
-    /// the region defines; the course's own check (`scripts/check-course.sh`) runs it as a
+    /// the region defines; the course's own check runs it through Lean as a
     /// learner's answer.
     #[serde(default)]
     pub solution: String,

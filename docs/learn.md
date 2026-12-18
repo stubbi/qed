@@ -5,6 +5,19 @@
 file that does not validate, and `cargo test -p qed-web --lib course` checks it before that. ADR 0014 has the
 reasons for how checks, videos and guests work.
 
+The videos are the spec. `scripts/course-from-videos.py` writes the course file from the
+episode sources of the video course (`episode.json` and `timeline.json` in each episode folder;
+`--episodes`, or `QED_COURSE_EPISODES`) and from
+`web/courses/lean-4-from-scratch.overlay.json`, which holds what is written by hand: outcomes,
+task titles, hints, questions, quizzes and requirements. From the sources it takes each
+episode's title, its length, its chapters (by the rule of the YouTube description), each task's
+`at` (an overlay names a segment of the timeline), and the Lean: a task's `given`, `starter`
+and `solution` name blocks of the video's statement or solution, so the page shows the video's
+Lean as it is. `@video` as a hint is the video's own hint. Edit the overlay, never the course
+file, then run the script; `--check` exits 1 when the course file differs from what the sources
+give. The script uses only Python's standard library, and its output is the same bytes every
+time (`scripts/tests/test_course_from_videos.py`).
+
 ## Addresses
 
 | Address | What |
@@ -35,12 +48,12 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   "modules": [{"id": "1", "name": "Equations and induction", "kind": "core", "quiz": []}],
   "episodes": [{
     "code": "1.2", "module": "1", "title": "Your first proof by induction",
-    "outcome": "Prove 0 + n = n by induction", "assignment": "…", "stars": 1,
+    "outcome": "Prove 0 + n = n by induction", "assignment": "…", "stars": 2,
     "minutes": 7, "youtube": "dQw4w9WgXcQ", "published": "2026-12-20",
-    "chapters": [["0:00", "The goal"], ["2:10", "induction"]],
-    "tasks": [{"stars": 1, "title": "Repeat the proof from the video",
-      "given": "theorem zero_add' (n : Nat) : 0 + n = n := by", "starter": "  sorry",
-      "expect": ["zero_add'"], "at": "4:12", "hints": ["…", "…", "…"]}]
+    "chapters": [["0:00", "Why Lean rejects 0 + n = n"], ["0:23", "How Lean adds"]],
+    "tasks": [{"stars": 1, "title": "n + 0 = n", "at": "0:23",
+      "given": "theorem add_zero_ex (n : Nat) : n + 0 = n := by", "starter": "  sorry",
+      "expect": ["add_zero_ex"], "hints": ["…", "…"], "solution": "  rfl"}]
   }]
 }
 ```
@@ -59,7 +72,8 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   `given` ends with `:= by`, the region is that theorem's proof and is indented under it.
   `expect` lists names declared at a line start of `given` or `after` whose exported type must
   equal the one in the task's reference file, so a learner cannot change them. Expected names
-  are unique within an episode. A Lean task needs expected names, an `error`, an
+  are unique within an episode, since the assignment file declares every task's names; an
+  example is the exception, as it declares no name there. A Lean task needs expected names, an `error`, an
   `equivalent`, a `plan_of` or `min_theorems`: otherwise any verified file would count.
   `varies` lists constants of the task's Lean that the learner defines, such as the body of a
   definition the region completes; they need expected names.
@@ -74,6 +88,9 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   region can be changed by the region (notation, namespaces, `#exit`), so a task counts only
   when every expected name and `qed_same` exist under exactly those names with the right
   exported types (`Course::file`).
+- `solution` is the region as the video's solution writes it. The page never shows it. Every
+  Lean task has one: the course's own check runs it as a learner's answer, and a task whose
+  region is not a proof builds its reference file from it (below).
 - `needs: "mathlib"` marks a task QED cannot check yet. It counts toward no part.
 - `prompt` (`{"ask", "answer"}`) is a question in words with the video's answer folded under
   it. It is never graded.
@@ -89,7 +106,10 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 
 QED checks the file as a private native draft (docs/native-projects.md) owned by
 `agent:qed-learn`. A task with expected names also has a reference file, checked once per task:
-the region as the task starts, or `sorry` when the region is a proof. A check waits for both.
+`sorry` when the region is a proof; otherwise the task's `solution`, so that tests in `after`
+hold of the definitions the region writes (the region as it starts when there is no solution).
+The reference is part of the task's hash, so changing it starts the task's checks afresh. A
+check waits for both.
 `qed_core::learn_rules::evaluate` then decides, in this order:
 
 - the region's text: with `clean`, `error`, `equivalent` or `forbid`, no metaprogramming outside

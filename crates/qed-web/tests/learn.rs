@@ -216,19 +216,16 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
     assert!(!header_nav.contains("href=\"/learn"));
 
     // The short address a video shows.
-    let short = site.get("/learn/1.2").await;
-    assert_eq!(short.headers[header::LOCATION], format!("{COURSE}/1.2"));
+    let short = site.get("/learn/1.1").await;
+    assert_eq!(short.headers[header::LOCATION], format!("{COURSE}/1.1"));
 
     // An episode without its video yet is a page to work on, not one to index.
-    let ep = site.get(&format!("{COURSE}/1.2")).await;
+    let ep = site.get(&format!("{COURSE}/1.1")).await;
     assert_eq!(ep.status, StatusCode::OK);
+    assert!(ep.body.contains("theorem ex1 : 2 * 3 + 1 = 7 := by"));
     assert!(
         ep.body
-            .contains("theorem zero_add&#39; (n : Nat) : 0 + n = n := by")
-    );
-    assert!(
-        ep.body
-            .contains("The video for episode 1.2 is not out yet.")
+            .contains("The video for episode 1.1 is not out yet.")
     );
     assert!(ep.headers["x-robots-tag"].to_str()?.contains("noindex"));
     assert!(!ep.body.contains("style="));
@@ -237,11 +234,11 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
     let about_csp = home.headers["content-security-policy"].to_str()?;
     assert!(!about_csp.contains("frame-src"));
 
-    let task = site.get(&format!("{COURSE}/1.2/1")).await;
+    let task = site.get(&format!("{COURSE}/1.1/1")).await;
     let to = task.headers[header::LOCATION].to_str()?;
     assert!(to.starts_with("https://live.lean-lang.org/#code="), "{to}");
-    let file = site.get(&format!("{COURSE}/1.2/assignment.lean")).await;
-    assert!(file.body.contains("theorem succ_add'"));
+    let file = site.get(&format!("{COURSE}/1.1/assignment.lean")).await;
+    assert!(file.body.contains("theorem ex5"));
     assert!(
         file.headers[header::CONTENT_DISPOSITION]
             .to_str()?
@@ -250,7 +247,7 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
 
     let missing = site.get(&format!("{COURSE}/9.9")).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
-    let og = site.get("/og/learn/1.2.png").await;
+    let og = site.get("/og/learn/1.1.png").await;
     assert_eq!(og.headers[header::CONTENT_TYPE], "image/png");
 
     let sitemap = site.get("/sitemaps/pages.xml").await;
@@ -259,7 +256,7 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
             .body
             .contains("https://qedsquare.com/learn/lean-4-from-scratch</loc>")
     );
-    assert!(!sitemap.body.contains("/learn/lean-4-from-scratch/1.2"));
+    assert!(!sitemap.body.contains("/learn/lean-4-from-scratch/1.1"));
 
     db.drop().await;
     Ok(())
@@ -283,7 +280,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
             "POST",
             &format!("{COURSE}/checks"),
             &[FORM, ("origin", "https://example.test"), JSON],
-            Some(&form(&[("task", "1.2.1"), ("proof", "  rfl")])),
+            Some(&form(&[("task", "1.1.1"), ("proof", "  rfl")])),
         )
         .await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
@@ -295,7 +292,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/checks"),
         "",
-        &[("task", "1.2.1"), ("proof", proof)],
+        &[("task", "1.1.1"), ("proof", proof)],
     )
     .await;
     assert_eq!(sent.status, StatusCode::ACCEPTED, "{}", sent.body);
@@ -313,7 +310,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     .fetch_one(&db.pool)
     .await?;
     assert!(
-        source.contains("theorem zero_add' (n : Nat) : 0 + n = n := by\n  induction n with"),
+        source.contains("theorem ex1 : 2 * 3 + 1 = 7 := by\n  induction n with"),
         "{source}"
     );
 
@@ -324,7 +321,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     let (stranger, _) = get_json(&site, &format!("{COURSE}/checks/{id}"), "").await;
     assert_eq!(stranger.status, StatusCode::NOT_FOUND);
 
-    pass(&db.pool, id, "zero_add'", &[]).await?;
+    pass(&db.pool, id, "ex1", &[]).await?;
     let (_, done) = get_json(&site, &format!("{COURSE}/checks/{id}"), &guest).await;
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(done["outcome"], "solved", "{done}");
@@ -334,11 +331,11 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/checks"),
         &guest,
-        &[("task", "1.2.2"), ("proof", "  sorry")],
+        &[("task", "1.1.2"), ("proof", "  sorry")],
     )
     .await;
     let sorry_id = id_of(&sorry)?;
-    pass(&db.pool, sorry_id, "add_zero'", &["sorryAx"]).await?;
+    pass(&db.pool, sorry_id, "ex2", &["sorryAx"]).await?;
     let (_, s) = get_json(&site, &format!("{COURSE}/checks/{sorry_id}"), &guest).await;
     assert_eq!(s["outcome"], "sorry", "{s}");
 
@@ -349,7 +346,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/checks"),
         &guest,
-        &[("task", "1.2.3"), ("proof", escape)],
+        &[("task", "1.1.3"), ("proof", escape)],
     )
     .await;
     let changed_id = id_of(&changed)?;
@@ -358,7 +355,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         waiting["state"], "done",
         "the check waits for the task's reference"
     );
-    pass_as(&db.pool, changed_id, "succ_add'", &[], "U").await?;
+    pass_as(&db.pool, changed_id, "ex3", &[], "U").await?;
     let (_, c) = get_json(&site, &format!("{COURSE}/checks/{changed_id}"), &guest).await;
     assert_eq!(c["outcome"], "changed", "{c}");
 
@@ -367,7 +364,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/checks"),
         &guest,
-        &[("task", "1.2.3"), ("proof", "  omega")],
+        &[("task", "1.1.3"), ("proof", "  omega")],
     )
     .await;
     let candidate: Uuid =
@@ -388,7 +385,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/checks"),
         &guest,
-        &[("task", "1.2.3"), ("proof", "  omega")],
+        &[("task", "1.1.3"), ("proof", "  omega")],
     )
     .await;
     let (state, job): (String, String) = sqlx::query_as(
@@ -408,7 +405,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
             &site,
             &format!("{COURSE}/watched"),
             &made_up,
-            &[("episode", "1.2")],
+            &[("episode", "1.1")],
         )
         .await;
         limited |= r.status == StatusCode::TOO_MANY_REQUESTS;
@@ -421,7 +418,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
             "POST",
             &format!("{COURSE}/checks"),
             &[FORM, ("origin", "https://example.test")],
-            Some("task=1.2.1&proof=rfl"),
+            Some("task=1.1.1&proof=rfl"),
         )
         .await;
     assert_eq!(page.status, StatusCode::FORBIDDEN);
@@ -435,44 +432,44 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &site,
         &format!("{COURSE}/watched"),
         &guest,
-        &[("episode", "1.2")],
+        &[("episode", "1.1")],
     )
     .await;
     assert_eq!(watched.status, StatusCode::OK);
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &guest).await;
-    assert_eq!(p["solved"], json!(["1.2.1"]));
-    assert_eq!(p["watched"], json!(["1.2"]));
+    assert_eq!(p["solved"], json!(["1.1.1"]));
+    assert_eq!(p["watched"], json!(["1.1"]));
 
     // Signing in moves the browser's progress to the account and drops the guest cookie.
     let session = sign_in(&site, &db.pool, "noor").await?;
     let both = format!("{session}; {guest}");
     let (r, mine) = get_json(&site, &format!("{COURSE}/progress"), &both).await;
     assert_eq!(mine["signed_in"], true);
-    assert_eq!(mine["solved"], json!(["1.2.1"]));
+    assert_eq!(mine["solved"], json!(["1.1.1"]));
     assert_eq!(mine["merged"]["solved"], 1);
     let cleared = cookie(&r, "__Host-qed-learner").expect("the guest cookie is cleared");
     assert_eq!(cleared, "__Host-qed-learner=");
     let (_, again) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
-    assert_eq!(again["solved"], json!(["1.2.1"]));
+    assert_eq!(again["solved"], json!(["1.1.1"]));
     assert!(again["merged"].is_null());
 
     // Sign-in from a course page returns to it.
-    let auth = site.get("/auth?next=/learn/lean-4-from-scratch/1.2").await;
+    let auth = site.get("/auth?next=/learn/lean-4-from-scratch/1.1").await;
     let next = cookie(&auth, "__Host-qed-next").expect("a next cookie");
-    assert_eq!(next, "__Host-qed-next=/learn/lean-4-from-scratch/1.2");
+    assert_eq!(next, "__Host-qed-next=/learn/lean-4-from-scratch/1.1");
     let evil = site.get("/auth?next=//example.test/x").await;
     assert!(cookie(&evil, "__Host-qed-next").is_none());
     let signed = site
         .req(
             "GET",
-            "/auth?next=/learn/lean-4-from-scratch/1.2",
+            "/auth?next=/learn/lean-4-from-scratch/1.1",
             &[("cookie", &session)],
             None,
         )
         .await;
     assert_eq!(
         signed.headers[header::LOCATION],
-        "/learn/lean-4-from-scratch/1.2"
+        "/learn/lean-4-from-scratch/1.1"
     );
 
     db.drop().await;
