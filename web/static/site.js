@@ -331,7 +331,7 @@
           o.appendChild(label);
           if (s.kind === "t") {
             o.appendChild(node("span", "sg-p", s.project));
-            if (s.used) o.appendChild(node("span", "sg-u", "used by " + s.used));
+            if (s.used) o.appendChild(node("span", "sg-u", "used by " + s.used.toLocaleString("en-US")));
           }
           group.appendChild(o);
           options.push(o);
