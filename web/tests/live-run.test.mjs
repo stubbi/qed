@@ -34,6 +34,7 @@ class Element {
 const document = new Element('document');
 document.createElement = (tag) => new Element(tag);
 document.getElementById = (id) => document.querySelector('#' + id);
+document.addEventListener = () => {};
 const run = new Element('article');
 run.setAttribute('data-live-run', '/v/run/events');
 document.appendChild(run);
