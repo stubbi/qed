@@ -9,9 +9,11 @@ create index web_projects_repo_owner on projects (split_part(repo_key, '/', 2))
 create index web_theorems_listed_public_new on theorems (first_verified_at desc, project_id desc)
     where status in ('verified', 'conditional') and visibility = 'public';
 
--- The QED runs of a build that have a verdict, newest first.
-create index web_verifications_build_checked on verifications (build_id, finished_at desc, id desc)
-    where runner = 'qed' and visibility = 'public' and result in ('pass', 'fail');
+-- A project's listed public results, newest first: its days, the count of one day, and whether
+-- it had results before a run started, each read within the project.
+create index web_theorems_project_listed_new
+    on theorems (project_id, first_verified_at desc nulls last, id desc)
+    where status in ('verified', 'conditional') and visibility = 'public';
 
 -- The follows of an account, newest first.
 create index web_follows_identity_recent on follows (identity_id, created_at desc);

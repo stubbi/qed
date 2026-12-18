@@ -531,50 +531,81 @@ async fn the_site_the_api_and_mcp() {
     // The feed's three kinds of event, each read through the index made for it.
     use qed_core::read::feed::{Kind, Scope, plan as feed_plan};
     let someone = uuid::Uuid::new_v4();
+    // Each probe names the index it must use: (index, the text its condition holds).
+    const PER_PROJECT: (&str, &str) = ("web_theorems_project_listed_new", "project_id =");
     let feed_plans = [
         (
             Kind::Verified,
             Scope::Following(someone),
-            &["web_projects_repo_owner", "web_theorems_project_new"][..],
+            vec![("web_projects_repo_owner", ""), PER_PROJECT],
         ),
         (
             Kind::Verified,
             Scope::You(someone),
-            &["web_projects_repo_owner", "web_theorems_project_new"],
+            vec![("web_projects_repo_owner", ""), PER_PROJECT],
         ),
         (
             Kind::Verified,
             Scope::All,
-            &["web_theorems_listed_public_new", "web_theorems_project_new"],
+            vec![
+                (
+                    "web_theorems_listed_public_new",
+                    "ROW(first_verified_at, project_id) <",
+                ),
+                PER_PROJECT,
+            ],
         ),
         (
             Kind::CheckedAgain,
             Scope::Following(someone),
-            &["web_projects_repo_owner", "web_verifications_build_checked"],
+            vec![
+                ("web_verifications_finished", "finished_at <="),
+                (
+                    "web_theorems_project_listed_new",
+                    "first_verified_at < v.started_at",
+                ),
+            ],
         ),
         (
             Kind::CheckedAgain,
             Scope::You(someone),
-            &["web_projects_repo_owner", "web_verifications_build_checked"],
+            vec![
+                ("web_verifications_finished", "finished_at <="),
+                (
+                    "web_theorems_project_listed_new",
+                    "first_verified_at < v.started_at",
+                ),
+            ],
         ),
         (
             Kind::Followed,
             Scope::You(someone),
-            &["web_follows_identity_recent"],
+            vec![("web_follows_identity_recent", "identity_id =")],
         ),
         (
             Kind::Followed,
             Scope::Following(someone),
-            &["web_follows_identity_recent", "follows_pkey"],
+            vec![("web_follows_identity_recent", "identity_id =")],
         ),
     ];
-    for (kind, scope, indexes) in feed_plans {
+    for (kind, scope, probes) in feed_plans {
         let plan = feed_plan(&mut conn, kind, scope).await.expect("feed plan");
-        for index in indexes {
+        let scans = index_scans(&plan);
+        for (index, cond) in probes {
             assert!(
-                plan.contains(&format!("\"{index}\"")),
-                "{kind:?} for {scope:?} does not use {index}:\n{plan}"
+                scans.iter().any(|(i, c)| i == index && c.contains(cond)),
+                "{kind:?} for {scope:?} has no scan of {index} on {cond:?}: {scans:#?}"
             );
+            if !cond.is_empty() {
+                for (i, c) in &scans {
+                    assert!(
+                        !c.contains(cond)
+                            || i == index
+                            || cond == "project_id =" && !c.contains("first_verified_at"),
+                        "{kind:?} for {scope:?} reads {cond:?} through {i}, not {index}"
+                    );
+                }
+            }
         }
         let scanned = seq_scans(&plan);
         assert!(
@@ -585,6 +616,30 @@ async fn the_site_the_api_and_mcp() {
     drop(conn);
 
     db.drop().await;
+}
+
+/// The index scans of a JSON query plan (one or more, concatenated): each index with its
+/// condition.
+fn index_scans(plans: &str) -> Vec<(String, String)> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(i) = m.get("Index Name").and_then(|i| i.as_str()) {
+                    let cond = m.get("Index Cond").and_then(|c| c.as_str()).unwrap_or("");
+                    out.push((i.to_string(), cond.to_string()));
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(plans).into_iter::<serde_json::Value>();
+    for v in stream.flatten() {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// The tables a JSON query plan (one or more, concatenated) reads by a sequential scan.

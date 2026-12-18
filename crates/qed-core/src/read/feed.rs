@@ -289,7 +289,7 @@ const OWNER: &str =
 /// A recursive CTE `name(pid, slug, day, at, depth)`: for each project of `from(pid, slug)`, its
 /// days with first verified results, newest first, from the day of the cursor, at most `depth`
 /// days. `at` is the newest result of the day. Each step is one probe of
-/// `web_theorems_project_new`.
+/// `web_theorems_project_listed_new`.
 fn walk(name: &str, from: &str, depth: &str) -> String {
     let l = listed("t");
     format!(
@@ -354,22 +354,24 @@ fn scoped_groups(scope: Scope) -> String {
 /// listed public result, newest first, through `web_theorems_listed_public_new`. Each step skips
 /// to the next (time, project) pair, so a run that verified many results at once costs one step.
 /// The first pair of a project and day starts its group; the group's time is the newest result of
-/// that day, one probe of `web_theorems_project_new`. The walk stops after `$4` groups older
-/// than the cursor.
+/// that day, one probe of `web_theorems_project_listed_new`; a pair of a group already seen
+/// probes nothing. The walk stops after `$4` groups older than the cursor.
 fn all_groups() -> String {
     let lp = listed("t");
-    let head = |pair: &str| {
+    // `fresh` says whether the pair starts a group; only then are its project and time read.
+    let head = |fresh: &str| {
         format!(
-            "cross join lateral (select date_trunc('day', {pair}.ts, 'UTC') as day,
-                                        {pair}.pid::text || ':' || ({pair}.ts at time zone 'UTC')::date::text as gk) g
+            "cross join lateral (select date_trunc('day', n.ts, 'UTC') as day,
+                                        n.pid::text || ':' || (n.ts at time zone 'UTC')::date::text as gk) g
+             cross join lateral (select {fresh} as fresh) f
              cross join lateral (
                  select p.slug, (
                      select t.first_verified_at from theorems t
-                     where t.project_id = {pair}.pid and {lp}
+                     where f.fresh and t.project_id = n.pid and {lp}
                        and t.first_verified_at < g.day + interval '24 hours'
                      order by t.first_verified_at desc nulls last, t.id desc limit 1) as at
                  from (select 1) one
-                 left join projects p on p.id = {pair}.pid and p.visibility = 'public') h
+                 left join projects p on f.fresh and p.id = n.pid and p.visibility = 'public') h
              cross join lateral (select {key} as key) k",
             key = day_key("v", "h.slug", "g.day")
         )
@@ -397,13 +399,12 @@ fn all_groups() -> String {
                  where {lp} and (t.first_verified_at, t.project_id) < (w.ts, w.pid)
                  order by t.first_verified_at desc, t.project_id desc limit 1) n
              {step_head}
-             cross join lateral (select not (g.gk = any(w.seen)) as fresh) f
              where w.found < $4),
          groups as (
              select pid, slug, day, at, key from w where valid
              order by at desc, key collate \"C\" desc limit $4)",
-        seed_head = head("n"),
-        step_head = head("n"),
+        seed_head = head("true"),
+        step_head = head("not (g.gk = any(w.seen))"),
     )
 }
 
@@ -424,6 +425,8 @@ fn verified_sql(scope: Scope) -> String {
                      select 1 from theorems t
                      where t.project_id = g.pid and {l} and t.first_verified_at >= g.day
                        and t.first_verified_at < g.day + interval '24 hours'
+                     -- The order of web_theorems_project_listed_new, which holds the range.
+                     order by t.first_verified_at desc nulls last, t.id desc
                      limit {cap}) c) as count
          from groups g join projects p on p.id = g.pid"
     )
@@ -496,10 +499,11 @@ async fn verified(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<V
         .collect())
 }
 
-/// Runs that checked a project in scope again: for each public build of each project, its QED
-/// runs with a verdict, newest first through `web_verifications_build_checked`, at most `$4`
-/// each. A run counts when the project had listed results first verified before it started.
-/// Pairs are left out: each is one result, and its runs are on its own page.
+/// Runs that checked a project in scope again: public QED runs of a build with a verdict,
+/// newest first through `web_verifications_finished`, kept when the build's project is in
+/// scope and had listed results first verified before the run started (one probe of
+/// `web_theorems_project_listed_new`). The walk stops at `$4` such runs. Pairs are left out:
+/// each is one result, and its runs are on its own page.
 fn checked_sql(scope: Scope) -> String {
     let ctes = scope_ctes(scope);
     let l = listed("t");
@@ -507,21 +511,23 @@ fn checked_sql(scope: Scope) -> String {
     format!(
         "with {ctes}
          runs as (
-             select s.pid, s.slug, r.* from ps s
-             join builds b on b.project_id = s.pid and b.visibility = 'public'
-             cross join lateral (
-                 select v.id as run_id, v.finished_at as at, v.result = 'pass' as passed,
-                        coalesce(b.toolchain, (select e.toolchain from environments e
-                                               where e.id = v.environment_id)) as toolchain
-                 from verifications v
-                 where v.build_id = b.id and v.runner = 'qed' and v.visibility = 'public'
-                   and v.result in ('pass', 'fail') and v.finished_at <= $2 and {newer}
-                   and exists (select 1 from theorems t where t.project_id = s.pid and {l}
-                               and t.first_verified_at < v.started_at)
-                 order by v.finished_at desc, v.id desc limit $4) r)
+             select s.pid, s.slug, v.id as run_id, v.finished_at as at,
+                    v.result = 'pass' as passed,
+                    coalesce(b.toolchain, (select e.toolchain from environments e
+                                           where e.id = v.environment_id)) as toolchain
+             from verifications v
+             join builds b on b.id = v.build_id and b.visibility = 'public'
+             join ps s on s.pid = b.project_id
+             where v.runner = 'qed' and v.visibility = 'public' and v.result in ('pass', 'fail')
+               and v.finished_at <= $2 and {newer}
+               -- Newest first, the order of web_theorems_project_listed_new: one probe.
+               and (select t.first_verified_at from theorems t
+                    where t.project_id = b.project_id and {l} and t.first_verified_at < v.started_at
+                    order by t.first_verified_at desc nulls last, t.id desc limit 1) is not null
+             order by v.finished_at desc, v.id desc limit $4)
          select r.slug, r.run_id, r.passed, r.toolchain, r.at, {OWNER} as owner
          from runs r join projects p on p.id = r.pid
-         order by r.at desc, r.run_id desc limit $4"
+         order by r.at desc, r.run_id desc"
     )
 }
 
