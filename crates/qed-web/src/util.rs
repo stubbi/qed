@@ -3,14 +3,6 @@
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-/// Characters kept as they are in a path segment. Everything else, `'` and non-ASCII included,
-/// is percent-encoded, so a Lean name is always one unambiguous segment.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'-')
-    .remove(b'~');
-
 /// Characters kept in a query value.
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
@@ -39,10 +31,8 @@ pub fn xml(s: &str) -> String {
     esc(s)
 }
 
-/// Percent-encode one path segment.
-pub fn seg(s: &str) -> String {
-    utf8_percent_encode(s, SEGMENT).to_string()
-}
+/// Percent-encode one path segment, as every address of the site does.
+pub use qed_core::address::seg;
 
 /// Percent-encode a query value.
 pub fn q(s: &str) -> String {
