@@ -5,15 +5,17 @@
 #              (`warnings` when the task wants none); a region that is not a proof is the
 #              solution, which must be solved
 #   solution   the video's solution comes out `solved`
-#   starter    the starter does not come out solved, nor as a fault (a prompt task whose starter
-#              is its answer is exempt)
-# One line per task and variant: `ok|FAIL <task> <variant> <outcome> <detail>`; exit 1 on any FAIL.
+#   starter    the starter ends with an outcome of the site other than solved or fault (a prompt
+#              task whose starter is its answer is exempt)
+# One line per task and variant: `ok|FAIL|skip <task> <variant> <outcome> <detail>`; exit 1 on
+# any FAIL.
 #
 # usage: scripts/check-course.sh <base-url> [task …]
 #   QED_COURSE_FILE   the course file (default web/courses/lean-4-from-scratch.json)
 #   QED_CHECK_TIMEOUT seconds to wait for each check (default 1800)
-# The site must run with QED_TRUST_PROXY=1: each check names an address of its own in
-# X-Forwarded-For, since a site takes 60 checks an hour from one address.
+# The site must run with QED_TRUST_PROXY=1, as scripts/course-stack.sh starts it locally: each
+# check names an address of its own in X-Forwarded-For, since a site takes 60 checks an hour
+# from one address. Never point it at a site that trusts the header without a proxy.
 set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: scripts/check-course.sh <base-url> [task …]" >&2; exit 2; }
 # A course file named relative to the caller's directory stays that file after the cd.

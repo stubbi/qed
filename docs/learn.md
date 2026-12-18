@@ -210,37 +210,36 @@ writes a graph row for every course run, an empty one marked cut when the run ma
 `scripts/check-course.sh <base-url> [task …]` sends every Lean task without `needs` to a running
 site three times, as a guest, and waits for QED: the task's reference (`sorry` as a proof, else
 the solution), the video's solution, which must come out `solved`, and the starter, which must
-not. It prints `ok` or `FAIL`, the task, the variant, the outcome and the detail, one line each,
-and exits 1 on any `FAIL`. Run it before a course change ships. On a Mac with Colima:
+end with an outcome of the site other than `solved` or `fault`. It prints `ok`, `FAIL` or
+`skip`, the task, the variant, the outcome and the detail, one line each, and exits 1 on any
+`FAIL`. A timeout, an HTTP error or a check without an outcome is a `FAIL`. Run it before a
+course change ships:
 
 ```
-docker network create qed-course-check
-docker run -d --name qed-course-pg --network qed-course-check -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_USER=qed -e POSTGRES_PASSWORD=qed postgres:16-alpine
-W="docker run --platform linux/amd64 --network qed-course-check --user 0 \
-  -v qed-target-amd64:/target:ro -v $HOME/qedlibc:/qedlibc:ro -v $HOME/qed-blobs:/var/lib/qed/blobs \
-  -e DATABASE_URL=postgres://qed:qed@qed-course-pg/qed --entrypoint /qedlibc/qed-worker \
-  ghcr.io/stubbi/qed-verify@sha256:…"
-$W --rm migrate
-$W -d --name qed-course-worker -e QED_EXECUTOR=local -e QED_SANDBOX=none \
-  -e QED_VERIFY_BIN=/qedlibc/qed-verify -e QED_CLASSES=S=3,M=1,L=0 serve
-DATABASE_URL=postgres://qed:qed@127.0.0.1:55432/qed QED_HTTP=127.0.0.1:8795 \
-  QED_BASE_URL=http://127.0.0.1:8795 QED_TRUST_PROXY=1 QED_BLOB_DIR=$HOME/qed-blobs target/debug/qed-web
+scripts/course-stack.sh up        # prints http://127.0.0.1:8795
 scripts/check-course.sh http://127.0.0.1:8795
+scripts/course-stack.sh down
 ```
 
-The volume `qed-target-amd64` holds the branch's Linux build of `qed-worker` and `qed-verify`
-in `/target/debug`. Built in the Debian 13 Rust image, they need a newer glibc than the verifier
-image's Debian 12. `$HOME/qedlibc` holds Debian 13's `ld-linux-x86-64.so.2`, `libc.so.6`,
-`libm.so.6` and `libgcc_s.so.1`, and two wrappers, `qed-worker` and `qed-verify`, each
-`exec /qedlibc/ld-linux-x86-64.so.2 --library-path /qedlibc /target/debug/<name> "$@"`. Lean
-and the kernels keep the image's own libraries.
+`scripts/course-stack.sh` is for a Mac with Colima. `up` starts Colima (vz with Rosetta, 6 CPUs,
+12 GiB), builds the branch's `qed-worker` and `qed-verify` for Linux amd64 into the Docker volume
+`qed-target-amd64` when it has none (`build` builds them again from HEAD), builds `qed-web`,
+and starts Postgres 16, a worker in the production verifier image, and the site on
+127.0.0.1:8795. `down` removes the containers, the database and the blobs. The script holds the
+exact images and commands.
 
-The site reads the worker's build logs from the shared blob directory. `QED_TRUST_PROXY=1` lets
-the script give each check an address of its own, past the limit of 60 checks an hour.
-Bubblewrap does not run in an emulated amd64 container, so these runs use `QED_SANDBOX=none`:
-the course's own files only, never on a server. A first run takes about 40 minutes; a run
-again reuses every file QED verified.
+- The binaries are built in the Debian 13 Rust image and need its glibc; the verifier image is
+  Debian 12. The wrappers in `scripts/course-stack/` run each one through Debian 13's loader,
+  `libc.so.6`, `libm.so.6` and `libgcc_s.so.1`, copied from that Rust image. Lean and the
+  kernels keep the image's own libraries.
+- Bubblewrap does not run in an emulated amd64 container, so the worker runs with
+  `QED_SANDBOX=none`: the course's own files only, never on a server.
+- The site runs with `QED_TRUST_PROXY=1`, for this local stack only: it then believes
+  `X-Forwarded-For`, which anyone can send when no proxy sets it. The script gives each check an
+  address of its own there, past the limit of 60 checks an hour.
+- The site reads the worker's build logs from a blob directory the two share.
+
+A first run takes about 40 minutes; a run again reuses every file QED verified.
 
 ## Limits
 
