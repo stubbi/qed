@@ -302,3 +302,87 @@ async fn searches_are_counted_once_per_visitor_and_forgotten() {
 
     db.drop().await;
 }
+
+/// A list row shows one status mark and one date: no kernel strip, no self-describing labels,
+/// no copy button, no timestamp of the count.
+#[tokio::test]
+async fn cards_show_one_mark_and_one_date() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    let names: Vec<String> = sqlx::query_scalar(
+        "select name from theorems where status = 'verified' and visibility = 'public' order by name limit 3",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("names");
+    let (checked, conditional, open) = (&names[0], &names[1], &names[2]);
+    sqlx::query(
+        "update theorems set title = 'Two is at least two.',
+            first_verified_at = '2026-12-09T10:00:00Z', last_verified_at = '2026-12-15T10:00:00Z'
+         where name = $1",
+    )
+    .bind(checked)
+    .execute(&db.pool)
+    .await
+    .expect("two run days");
+    sqlx::query("update theorems set status = 'conditional' where name = $1")
+        .bind(conditional)
+        .execute(&db.pool)
+        .await
+        .expect("conditional");
+    sqlx::query("update theorems set status = 'open', first_verified_at = null where name = $1")
+        .bind(open)
+        .execute(&db.pool)
+        .await
+        .expect("open");
+
+    // The card of one theorem, found by its exact name.
+    let card = |body: &str| -> String {
+        body.split("<li class=\"xp-card\">")
+            .nth(1)
+            .and_then(|c| c.split("</li>").next())
+            .expect("a card")
+            .to_string()
+    };
+
+    let r = a.get(&format!("/explore?q={checked}")).await;
+    for gone in [
+        "author's docstring",
+        "checked again",
+        "counted <time",
+        "Copy name",
+        "class=\"strip",
+    ] {
+        assert!(!r.body.contains(gone), "{gone}");
+    }
+    let c = card(&r.body);
+    assert!(c.contains("class=\"xp-mark\""), "{c}");
+    assert!(
+        c.contains("title=\"Verified 9 Dec 2026, re-checked 15 Dec 2026\""),
+        "{c}"
+    );
+    assert!(
+        c.contains("<p class=\"xp-doc\" title=\"From the docstring in the source\"><span class=\"sr-only\">Docstring: </span>"),
+        "{c}"
+    );
+    let r = a
+        .get(&format!("/explore?q={conditional}&status=conditional"))
+        .await;
+    assert!(card(&r.body).contains("class=\"xp-mark\""));
+    let r = a.get(&format!("/explore?q={open}&status=open")).await;
+    let o = card(&r.body);
+    assert!(
+        o.contains("Open statement") && !o.contains("xp-mark"),
+        "{o}"
+    );
+
+    // The count line carries no timestamp.
+    let browse = a.get("/explore").await;
+    assert!(!browse.body.contains("counted <time"));
+
+    db.drop().await;
+}

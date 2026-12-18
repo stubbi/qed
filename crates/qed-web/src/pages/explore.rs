@@ -9,14 +9,13 @@ use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use qed_core::read::explore::{self, Facets, Filters, Order, Usage};
 use qed_core::read::query::Parsed;
 use qed_core::read::theorems::TheoremRow;
-use qed_core::read::{fields, native_search, search, stats};
+use qed_core::read::{fields, native_search, search};
 use serde::Deserialize;
 
-use super::{Chrome, Meta, PageResult, html, list_statement, marks, strip_html};
+use super::{Chrome, Meta, PageResult, html, list_statement};
 use crate::net::{Peer, client_ip};
 use crate::ratelimit;
 use crate::state::Shared;
@@ -202,16 +201,15 @@ pub struct Tab {
 /// A theorem in the list.
 pub struct Card {
     pub href: String,
-    pub copy_id: String,
     pub name_html: String,
     pub disproof: bool,
     pub exact: bool,
-    pub strip: String,
     pub status: &'static str,
     pub conditional: bool,
     pub date: String,
     pub date_iso: String,
-    pub rerun: Option<(String, String)>,
+    /// The `title` of the date: the first run, and a later one on another day.
+    pub rerun_title: Option<String>,
     pub doc_html: Option<String>,
     pub hypotheses_html: Option<String>,
     pub claim_html: String,
@@ -264,7 +262,6 @@ pub struct Fix {
 pub struct Body {
     pub count_num: String,
     pub count_text: String,
-    pub counted: Option<(String, String)>,
     pub examples_label: &'static str,
     pub examples: Vec<(String, String)>,
     pub filters_on: usize,
@@ -452,20 +449,9 @@ impl Card {
             repo: super::repository(&r.project_name, r.project_repo_url.as_deref()),
             full: false,
             href: util::slug_path(&r.slug),
-            copy_id: format!("xn-{}", r.id.simple()),
             name_html: marked(&r.name, terms, true),
             disproof: qed_core::read::is_disproof(r.polarity.as_deref()),
             exact,
-            // The kernels accepted an open statement with sorry; a strip of accepted squares would
-            // read as a proof.
-            strip: if open {
-                String::new()
-            } else {
-                strip_html(
-                    &marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null)),
-                    false,
-                )
-            },
             status: if open {
                 "Open statement"
             } else if conditional {
@@ -481,10 +467,12 @@ impl Card {
                 .as_ref()
                 .map(util::rfc3339)
                 .unwrap_or_default(),
-            rerun: match (r.first_verified_at, r.last_verified_at) {
-                (Some(f), Some(l)) if util::day(&f) != util::day(&l) => {
-                    Some((util::day(&l), util::rfc3339(&l)))
-                }
+            rerun_title: match (r.first_verified_at, r.last_verified_at) {
+                (Some(f), Some(l)) if util::day(&f) != util::day(&l) => Some(format!(
+                    "Verified {}, re-checked {}",
+                    util::day(&f),
+                    util::day(&l)
+                )),
                 _ => None,
             },
             doc_html: r
@@ -510,17 +498,6 @@ impl Card {
 
 fn count_of(facets: &Facets, field: &str) -> i64 {
     facets.fields.get(field).copied().unwrap_or(0)
-}
-
-/// "4 minutes ago", for when the counts were computed.
-fn ago(at: chrono::DateTime<Utc>) -> String {
-    let m = (Utc::now() - at).num_minutes().max(0);
-    match m {
-        0 => "just now".into(),
-        1 => "1 minute ago".into(),
-        m if m < 120 => format!("{m} minutes ago"),
-        m => format!("{} hours ago", m / 60),
-    }
 }
 
 /// Build what the page shows below the search box.
@@ -614,14 +591,6 @@ async fn body(
             .into(),
         )
     };
-    let counted = if browsing {
-        stats::refreshed_at(&st.db)
-            .await?
-            .map(|at| (ago(at), util::rfc3339(&at)))
-    } else {
-        None
-    };
-
     let popular = st.popular_searches().await;
     let (examples_label, examples): (&'static str, Vec<String>) = if popular.len() >= 3 {
         ("Popular this week", popular)
@@ -926,7 +895,6 @@ async fn body(
     let body = Body {
         count_num,
         count_text,
-        counted,
         examples_label,
         examples,
         filters_on: f.len(),

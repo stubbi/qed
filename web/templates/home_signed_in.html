@@ -17,7 +17,7 @@
         {%- else %}
         <ul class="hm-list">
           {%- for p in projects %}
-          <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if let Some(s) = p.strip %}{{ s|safe }}{% endif %}{% if let Some(w) = p.waiting %}<span class="hm-{{ w.tone }}">{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
+          <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if p.passed %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{% if let Some(w) = p.waiting %}<span class="hm-{{ w.tone }}">{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
           {%- endfor %}
           {%- if let Some(a) = all_projects %}
           <li><a href="{{ page }}/projects">{{ a }}</a></li>
@@ -28,7 +28,7 @@
         <h2>Recent runs</h2>
         <ul class="hm-list">
           {%- for r in runs %}
-          <li>{% if let Some(h) = r.href %}<a href="{{ h }}">{{ r.label }}</a>{% else %}{{ r.label }}{% endif %}<span class="hm-sub">{% if let Some(s) = r.strip %}{{ s|safe }}{% endif %}<span class="hm-{{ r.outcome.tone }}">{{ r.outcome.text }}</span> · <time datetime="{{ r.iso }}">{{ r.day }}</time></span></li>
+          <li>{% if let Some(h) = r.href %}<a href="{{ h }}">{{ r.label }}</a>{% else %}{{ r.label }}{% endif %}<span class="hm-sub"><span class="hm-{{ r.outcome.tone }}">{% if r.outcome.tone == "ok" %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{{ r.outcome.text }}</span> · <time datetime="{{ r.iso }}">{{ r.day }}</time></span></li>
           {%- endfor %}
         </ul>
         {%- endif %}
@@ -70,7 +70,7 @@
       {%- endif %}
     </main>
     <aside class="hm-reg" aria-label="Registry">
-      <p class="hm-list hm-count"><b>{{ registry_count }}</b><span class="hm-sub">{{ registry_label }}{% if let Some(c) = counted %} · counted <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></p>
+      <p class="hm-list hm-count"><b>{{ registry_count }}</b><span class="hm-sub">{{ registry_label }}</span></p>
       {%- if !suggestions.is_empty() %}
       <h2>People to follow</h2>
       <ul class="hm-list">

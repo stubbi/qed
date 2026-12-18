@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::explore::Card;
 use super::profile::overview::{EventView, event};
 use super::profile::{hue, initials};
-use super::{Chrome, Meta, PageResult, html, marks, strip_html};
+use super::{Chrome, Meta, PageResult, html, marks};
 use crate::state::Shared;
 use crate::util;
 
@@ -118,9 +118,10 @@ pub struct Outcome {
 pub struct ProjectView {
     pub name: String,
     pub href: Option<String>,
-    pub strip: Option<String>,
     /// Queued or Running, when its newest run has not finished.
     pub waiting: Option<Outcome>,
+    /// Its newest finished run passed.
+    pub passed: bool,
     pub counts: String,
     pub checked: Option<(String, String)>,
 }
@@ -129,7 +130,6 @@ pub struct ProjectView {
 pub struct RunView {
     pub href: Option<String>,
     pub label: String,
-    pub strip: Option<String>,
     pub outcome: Outcome,
     pub day: String,
     pub iso: String,
@@ -183,7 +183,6 @@ pub struct HomePage {
     pub older: Option<String>,
     pub registry_count: String,
     pub registry_label: &'static str,
-    pub counted: Option<(String, String)>,
     pub suggestions: Vec<SuggestionView>,
     pub rising: Vec<RisingView>,
     pub fields: Vec<(String, String, String)>,
@@ -243,11 +242,6 @@ fn failed_to_build(reason: Option<&str>) -> bool {
 
 fn waiting(run: &RecentRun) -> bool {
     matches!(run.result.as_str(), "queued" | "running")
-}
-
-fn strip(run: &RecentRun) -> Option<String> {
-    let ms = marks(&run.kernels);
-    (!ms.is_empty()).then(|| strip_html(&ms, false))
 }
 
 /// `qed-examples @ 9f3c2a1`: the project and the commit, or the candidate's own id.
@@ -443,8 +437,8 @@ async fn left(
                     None => repo,
                 },
                 href,
-                strip: latest.filter(|r| !waiting(r)).and_then(strip),
                 waiting: latest.filter(|r| waiting(r)).map(outcome),
+                passed: latest.is_some_and(|r| r.result == "pass"),
                 counts,
                 checked: checked
                     .iter()
@@ -459,7 +453,6 @@ async fn left(
         .map(|r| RunView {
             href: r.run.map(|id| format!("/v/{id}")),
             label: run_label(r),
-            strip: strip(r),
             outcome: outcome(r),
             day: util::day(&r.finished_at),
             iso: util::rfc3339(&r.finished_at),
@@ -609,10 +602,6 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
         } else {
             "verified Lean results"
         },
-        counted: c
-            .counted_at
-            .as_ref()
-            .map(|t| (util::when(t), util::rfc3339(t))),
         suggestions,
         rising,
         fields,
