@@ -69,21 +69,23 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 @media (forced-colors: active) { .k.acc { forced-color-adjust: none; background: CanvasText; } }
 
 /* ---- suggestions under a search field (site.js, initSuggest) ---- */
-.sg-host { position: relative; }
-.sg { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40; padding: 4px 0; text-align: left;
-  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 3px;
-  box-shadow: 0 10px 28px rgba(0,0,0,.18); font: 400 15px/1.35 var(--body); }
-.sg[hidden] { display: none; }
-.sg-h { padding: 8px 14px 3px; font-size: 12.5px; color: var(--ink-3); }
-.sg-o { display: flex; align-items: center; min-height: 40px; padding: 7px 14px; cursor: pointer; overflow-wrap: anywhere; }
-.sg-o b { font-weight: 600; }
-.sg-o code { font: 400 14px/1.35 var(--mono); background: none; padding: 0; }
-/* The cards' status mark in the text colour: --good and --warn fail 3:1 on the paper lists. */
-.sg{--good:currentColor;--warn:currentColor;--qa-focus:currentColor}
-.sg-p,.sg-u{font-size:12.5px;color:var(--ink-3);margin-left:10px}
-.sg-u{margin-left:auto;padding-left:10px;white-space:nowrap}
-.sg-o:hover, .sg-o.on { background: var(--accent-soft); }
-.sg-s { border-top: 1px solid var(--rule); color: var(--ink-2); }
+.sg-host{position:relative}
+/* Marks in the text colour: --good and --warn fail 3:1 on the paper lists. */
+.sg{position:absolute;inset:calc(100% + 4px) 0 auto;z-index:40;padding:4px 0;text-align:left;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:3px;box-shadow:0 10px 28px #0000002e;font:400 15px/1.35 var(--body);--good:currentColor;--warn:currentColor;--qa-focus:currentColor}
+.sg[hidden]{display:none}
+.sg-h{padding:8px 14px 3px;font-size:12.5px;color:var(--ink-3)}
+.sg-o{display:flex;align-items:center;min-height:40px;padding:7px 14px;cursor:pointer;overflow-wrap:anywhere}
+.sg-o b{font-weight:600}
+.sg-o code{font:400 14px/1.35 var(--mono);background:none;padding:0}
+.sg-p,.sg-u{font-size:12.5px;color:var(--ink-3)}
+/* A theorem: its name on one line, its project under it. */
+.sg-t{display:grid;grid-template-columns:auto minmax(0,1fr) auto}
+.sg-t code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sg-p{grid-area:2/2/3/4}
+.sg-u{padding-left:10px;white-space:nowrap}
+.sf-header .sg{right:auto;width:min(480px,100vw - 160px)}
+.sg-o:hover,.sg-o.on{background:var(--accent-soft)}
+.sg-s{border-top:1px solid var(--rule);color:var(--ink-2)}
 @media (pointer: coarse) { .sg-o { min-height: 44px; } }
 
 /* ---- the one search field (parts/search.html); the hero's is in the home section ---- */
