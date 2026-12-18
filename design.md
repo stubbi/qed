@@ -30,6 +30,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
 | Learn course page | Changed 2026-12-18 | Title, one line, one button and a sample certificate, then the episodes with one Up next row; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-course-page-design.md) |
+| Learn episode page | Changed 2026-12-18 | Title and facts, the video, then one folding row per task with the first unsolved one open, and the next episode; each task also on its own page; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md) |
 | Learn hints | Changed 2026-12-18 | Up to three hints that open in order, from a direction to the answer, replacing the one folded hint; see [Learn](#learn) |
 
 ## Character
@@ -524,30 +525,46 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
 - **Progress squares.** The square marks a learner's progress in the code column: filled when an
   episode is done (every task solved, or watched when it has none), an inner square when
   started. Rows show none until there is progress, and an episode not started shows none.
-- **Episode page.** Video, or a placeholder of the same size that says it is not out yet. Title,
-  number and length, a progress line under them once there is progress ("Module 1: 2 of 5
-  episodes done · Certificate: 7 of 31 tasks"; no bars, no percentages), **By the end of this
-  episode you can …**, **Mark as watched**, chapters, then an index of the tasks when there is
-  more than one. The rail lists every episode. A quiz closes a module when it has one. When every
-  task is done, one block after the last says so and links the next episode.
-- **Each task.** Heading, stars and time, and **Shown in the video at m:ss** where the video
-  shows the method. Then **To solve it**: the requirements, one plain line each ("No warnings",
-  "Without `Nat.add_assoc`", "Only delete lines"), before the first attempt. Then the input,
-  the result under the button, the hints, and the prompt.
-  - *Lean*: the fixed Lean before the region labelled **QED adds this before your code**, the
-    region as a native textarea labelled **Your proof** or **Your code** (16 px, no wrapping,
-    Tab leaves it), with how to fill it between the label and the field, the fixed Lean after
-    it labelled **QED adds this after your code**, **Check with QED** and **Open in the Lean
-    playground**. The fixed Lean is in the body colour at 15 px, as prominent as the field; a
-    line that runs past the right edge fades there until it is scrolled to its end. The field
-    starts at the starter's lines and four more, at least eight, and grows with the code up to
-    40 lines. A project task adds **Download the file** and **Load a file**. A task that needs Mathlib shows its Lean, one
-    sentence that QED checks it once it has Mathlib, and the playground link, without a button.
+- **Episode page.** Changed on 2026-12-18 ([spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md),
+  section 1). Stacked at every width, up to 1000 px wide. One line: the course name on the
+  left, the previous and next codes (`← 1.1`, `1.3 →`) on the right. The title (IBM Plex Sans
+  600, up to 36 px), one line of facts `{code} · {n} min · {k} tasks`, then the video, or a
+  placeholder of the same size that says it is not out yet. Under it **Chapters**, folded, and
+  the text action **Mark as watched** on the right. Then one row per task between rules, then
+  the episode's Lean file as a small link, the module's quiz when it closes a module, and one
+  surface (`#191917`, 3 px radius) with **Next episode**, its code and title and **Go to
+  {code}**. On the last episode it leads to the course page, or to the certificate claim once
+  the course is done. No breadcrumb, outcome line, rail of episodes, Tasks heading or progress
+  line.
+- **Each task.** A row is a `details`: the progress square, **Task {i}.** and the title in 17 px
+  600, and on the right the stars, or **Solved** once solved, a chevron and **Open on its own**.
+  Rows are 56 px tall. When the page loads only the first unsolved task is open, or the task the
+  address names (`#task-2`); a solve opens the next unsolved one. The body: the requirements as
+  short tags (13 px, 1 px rule, 2 px radius; "No sorry", "Standard axioms only", "Without
+  `Nat.add_assoc`"), with the full sentences read to screen readers; then the input, the result
+  under the button, the hints and the prompt.
+  - *Lean*: the fixed Lean before the region joined to the field below it, the region as a
+    native textarea (16 px, no wrapping, Tab leaves it), the fixed Lean after it labelled **QED
+    adds this after your code**, **Check with QED** as the only button and **Lean playground**
+    as a text link. Labels and how to fill the field are for screen readers. The fixed Lean is
+    in the body colour at 15 px; a line that runs past the right edge fades there until it is
+    scrolled to its end. The field starts at the starter's lines and four more, at least eight,
+    and grows with the code up to 40 lines. A project task adds **Download the file** and **Load
+    a file**. A task that needs Mathlib shows its Lean, one sentence that QED checks it once it
+    has Mathlib, and the playground link, without a button.
   - *Questions*: a fieldset per question, **Check answers**; feedback under each question and a
     summary above that links to the questions to look at again and takes focus.
   - *Registry trace*: the entry, the run read (optional), axioms and kernels as checkboxes, the
     status as radios, **Check with QED**. *Pull request*: the address, **Check on GitHub**.
   - *Prompt*: the question, an optional note kept in the browser, and the video's answer folded.
+- **Task page.** `/learn/{course}/{code}/{i}`, section 3 of the spec, up to 820 px wide. One line:
+  `← {code} {episode title}` and **Task {i} of {k}**. The task's title as the h1 with its
+  square, the stars and **Shown in the video at m:ss**, which opens the episode with the player
+  set to that moment. Then the same body as in the list, with a field of at least 14 lines.
+  After a solve: the result, then **Next: task {i+1}** or **Next episode**. It works without a
+  script, has its own canonical address and is indexed when its episode is. Any other number is
+  a 404 that names the episode's task count and links to it. Drafts, hint rungs and solved
+  tasks are kept under the same keys on both pages.
 - **Hints.** Up to three, each folded inside the one before so they open in order: a direction,
   the shape of the next goal, then the video's proof. Changed on 2026-12-18 from one folded hint:
   a first hint that gave the whole proof taught copying, and graded hints on demand are what the
@@ -557,9 +574,11 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   While checking: named steps and the seconds so far; the learner can keep editing. A check the
   server lost, or one still running after 400 polls, ends with "QED lost track of this check.
   Your code is still in the field. Check again." and the button works again; server errors are
-  tried again, more slowly each time. Solved: the theorems and the Lean version, the kernel strip
-  with its text alternative (the same words under it, an advisory kernel's mark short), the
-  axioms, the log entry, and the time of the version judged. Not solved: the learner's lines
+  tried again, more slowly each time. Solved, on the surface with a 2 px green inset bar and no
+  praise: **Solved.**, the Lean version and the theorems it built, **Kernels**, the strip with
+  one square per kernel of the run and **{a} of {k} accepted** (counted kernels; the strip's text
+  alternative names every kernel and its verdict, an advisory kernel's square short), the axioms,
+  the log entry, and one small line that QED checked the Lean statement as written. Not solved: the learner's lines
   with bare numbers in a right-aligned gutter, the error's line marked and named "Error on line
   N" for screen readers, one plain sentence from a fixed table of Lean's messages, Lean's first
   message in full, and the goal left. A proof that stops early is reported by Lean at the `by`
@@ -568,8 +587,9 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   points, no streaks. One status message per task and change of state, never per poll.
 - **Code.** Blocks and fields scroll inside themselves and never wrap; no ligatures.
 - **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
-  an HttpOnly cookie. After the first solved task the episode page says **Saved in this browser.
-  Sign in to keep it on every device.**
+  an HttpOnly cookie. After a guest's first solved task in this browser, once, the line **Saved in
+  this browser. Sign in to keep it on every device.** follows that task's result. Never for a
+  signed-in learner.
   Signing in from a course page returns to it, and the progress moves to the account.
 - **Video.** The page shows QED's own poster: the card's text in the left 60 % and the play
   button in the empty right part, so that it covers no text at any width. YouTube loads from
