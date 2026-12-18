@@ -32,8 +32,16 @@ pair v4.33.1-core
 project v4.36.0-core accepted
 project v4.36.0-core weaker
 pair v4.36.0-core
+project v4.35.0-core accepted
+project v4.35.0-core weaker
+pair v4.35.0-core
+project v4.37.1-core accepted
+project v4.37.1-core weaker
+pair v4.37.1-core
 project v4.33.1-core linked
 project v4.36.0-core linked
+project v4.35.0-core linked
+project v4.37.1-core linked
 wait
 """
 
@@ -372,7 +380,26 @@ MUTATIONS = [
      '', "test_export_inventory"),
     # The verify image's smoke test
     ("the smoke test judges verifications before they end", "scripts/smoke-image.sh",
-     "project v4.36.0-core linked\nwait\n", "project v4.36.0-core linked\n", "test_smoke_image"),
+     "project v4.37.1-core linked\nwait\n", "project v4.37.1-core linked\n", "test_smoke_image"),
+    ("the smoke test verifies no pair in a new toolchain", "scripts/smoke-image.sh",
+     "pair v4.37.1-core\n", "", "test_smoke_image"),
+    # The qualification of a new or changed core environment
+    ("the qualification ignores a failed Init replay", "scripts/qualify-environments.sh",
+     '2>"$work/logs/$env.replay.log" || return 1', '2>"$work/logs/$env.replay.log" || true',
+     "test_qualify_environments"),
+    ("the qualification passes a replay in which a kernel did not run", "scripts/qualify-environments.sh",
+     '([.steps[] | select(.kind == "kernel") | .name] | sort) == ([$e[0].kernels[].name | "kernel:" + .] | sort) and\n',
+     "", "test_qualify_environments"),
+    ("the qualification ignores a failed attack", "scripts/qualify-environments.sh",
+     '>>"$work/logs/$env.tests.log" 2>&1 || return 1', '>>"$work/logs/$env.tests.log" 2>&1 || true',
+     "test_qualify_environments"),
+    ("the qualification ignores an environment that failed", "scripts/qualify-environments.sh",
+     'wait "${pids[$i]}" || failed+=("${envs[$i]}")', 'wait "${pids[$i]}" || true', "test_qualify_environments"),
+    ("the qualification skips an added environment", "scripts/qualify-environments.sh",
+     "--diff-filter=AM", "--diff-filter=M", "test_qualify_environments"),
+    ("CI does not qualify new environments", CI,
+     'run: scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"',
+     'run: "true"', "test_qualify_environments"),
     ("the smoke test ignores a failed verification", "scripts/smoke-image.sh",
      '  [[ "$(cat "$spec/$1.status")" == 0 ]]\n', "  true\n", "test_smoke_image"),
     ("the smoke test starts every verification at once", "scripts/smoke-image.sh",
