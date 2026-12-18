@@ -110,19 +110,20 @@ pub(super) async fn page(st: &Shared, who: &Who, headers: &HeaderMap) -> PageRes
 
     let name = super::title_name(&side.name, &side.login);
     let title = format!("{name} · Verified Lean results");
+    // Verified without conditions, as the markdown and the numbers at the top count them.
     let description = match &who.standing {
         Standing::Account if !side.biography.is_empty() => format!(
             "{}. {} on QED, each verified by QED with the exact Lean statement.",
             side.biography.trim_end_matches('.'),
-            results_text(who.results())
+            results_text(who.summary.verified)
         ),
         Standing::Account => format!(
             "{} of {name} on QED, each verified by QED with the exact Lean statement.",
-            results_text(who.results())
+            results_text(who.summary.verified)
         ),
         _ => format!(
             "{} from GitHub repositories owned by {}, each verified by QED with the exact Lean statement.",
-            results_text(who.results()),
+            results_text(who.summary.verified),
             who.login
         ),
     };

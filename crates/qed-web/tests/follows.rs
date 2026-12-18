@@ -91,10 +91,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
     assert_eq!(current_tab(&home.body), "New across QED");
     assert!(home.body.contains("class=\"xp-card\""));
     assert!(home.body.contains("No projects yet."));
-    assert!(
-        home.body
-            .contains("href=\"/workspace\">Verify a repository</a>")
-    );
+    assert!(home.body.contains("href=\"/workspace\">New proof</a>"));
     // People to follow are there while the feed has events.
     assert!(home.body.contains("People to follow"));
     assert!(

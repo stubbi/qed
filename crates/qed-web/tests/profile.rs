@@ -346,6 +346,12 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         .filter_map(|x| x.split('"').next()?.parse().ok())
         .collect();
     assert_eq!(numbers, vec![s.verified, s.conditional, s.uses]);
+    // The description counts what the first number counts.
+    assert!(s.verified < 1000, "{s:?}");
+    assert!(
+        b.contains(&format!(". {} verified Lean result", s.verified)),
+        "{b}"
+    );
     let last = s
         .last_checked
         .unwrap()
