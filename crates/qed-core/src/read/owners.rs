@@ -66,32 +66,80 @@ pub async fn projects(pool: &PgPool, login: &str) -> Result<Vec<Project>, sqlx::
         .await
 }
 
-/// The handles whose profiles QED indexes, in handle order after `after`: GitHub owners and
-/// accounts that claimed one, each with at least one verified result. Read from the owner summary
-/// view, never from a count over theorems. Keyset paged on the handle.
+/// The handles whose profiles QED indexes, as a query with the keyset bounds `$1 <= handle < $3`
+/// (`$3` null for no upper bound) and the row limit `$2`. A profile is indexed when the summary
+/// views show a verified result in the projects it owns (`OWNED`): a GitHub owner of one, an
+/// account that claimed such an owner, or an account that published one itself. Each branch starts
+/// from an indexed source (`web_owner_stats_key`, `owner_claims`, `web_projects_owner`), joins
+/// `identities` by primary key and stops at the limit, so no query reads every account.
+const INDEXED_HANDLES: &str = "
+    (select o.login as handle from web_owner_stats o
+     where o.verified > 0 and o.login >= $1 and (o.login < $3 or $3 is null)
+     order by o.login limit $2)
+    union
+    (select distinct substr(i.handle, 5) as handle
+     from owner_claims c
+     join web_owner_stats o on o.login = lower(c.login) and o.verified > 0
+     join identities i on i.id = c.identity_id and i.handle like 'qed:%'
+     where substr(i.handle, 5) >= $1 and (substr(i.handle, 5) < $3 or $3 is null)
+     order by 1 limit $2)
+    union
+    (select distinct substr(i.handle, 5) as handle
+     from projects p
+     join web_project_stats s on s.project_id = p.id and s.verified > 0
+     join identities i on i.id = p.owner_id and i.handle like 'qed:%'
+     where p.owner_id is not null and p.visibility = 'public'
+       and substr(i.handle, 5) >= $1 and (substr(i.handle, 5) < $3 or $3 is null)
+     order by 1 limit $2)";
+
+fn indexed_handles_sql() -> String {
+    format!("select handle from ({INDEXED_HANDLES}) h order by handle limit $2")
+}
+
+/// The handles whose profiles QED indexes, from `from` up to but not including `to`, at most
+/// `limit`, in handle order. Read from the summary views, never from a count over theorems.
 pub async fn indexed_handles(
     pool: &PgPool,
-    after: &str,
+    from: &str,
+    to: Option<&str>,
     limit: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(&indexed_handles_sql())
+        .bind(from)
+        .bind(limit)
+        .bind(to)
+        .fetch_all(pool)
+        .await
+}
+
+/// The first handle of each profile sitemap shard of `size` profiles, for the sitemap index.
+pub async fn indexed_bounds(pool: &PgPool, size: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
         "select handle from (
-             select login as handle from web_owner_stats where verified > 0
-             union
-             select substr(i.handle, 5) from identities i
-             where i.handle like 'qed:%'
-               and exists (select 1 from owner_claims c
-                           join web_owner_stats o on o.login = lower(c.login)
-                           where c.identity_id = i.id and o.verified > 0)
-         ) h
-         where handle > $1
-         order by handle
-         limit $2",
-    )
-    .bind(after)
-    .bind(limit)
+             select handle, row_number() over (order by handle) as n
+             from ({INDEXED_HANDLES}) h
+         ) x where n % $4 = 1 order by handle"
+    ))
+    .bind("")
+    .bind(i64::MAX)
+    .bind(None::<&str>)
+    .bind(size.max(1))
     .fetch_all(pool)
     .await
+}
+
+/// The plan of [`indexed_handles`] for the performance tests, as JSON text.
+pub async fn indexed_handles_plan(conn: &mut PgConnection, limit: i64) -> sqlx::Result<String> {
+    Ok(sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {}",
+        indexed_handles_sql()
+    ))
+    .bind("")
+    .bind(limit)
+    .bind(None::<&str>)
+    .fetch_one(conn)
+    .await?
+    .to_string())
 }
 
 /// The public projects of a profile, as a query of one column `id`: those whose GitHub

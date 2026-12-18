@@ -86,7 +86,7 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
             .contains("<a href=\"/leanprover-community\">leanprover-community</a>")
     );
 
-    let sitemap = a.get("/sitemaps/pages.xml").await.body;
+    let sitemap = sitemap_profiles(&a).await;
     assert!(sitemap.contains("<loc>https://qedsquare.com/leanprover-community</loc>"));
     assert!(sitemap.contains("<loc>https://qedsquare.com/lefttosolve2</loc>"));
     db.drop().await;

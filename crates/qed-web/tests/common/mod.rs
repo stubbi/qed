@@ -262,3 +262,19 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         "{path} has an inline style, which the CSP forbids"
     );
 }
+
+/// Every profile URL the sitemap index lists, read through its numbered files.
+pub async fn sitemap_profiles(a: &App) -> String {
+    let index = a.get("/sitemap.xml").await;
+    let mut all = String::new();
+    for loc in index.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        if url.contains("/sitemaps/profiles-") {
+            let path = url.trim_start_matches("https://qedsquare.com");
+            let r = a.get(path).await;
+            assert_eq!(r.status, axum::http::StatusCode::OK, "{path}");
+            all.push_str(&r.body);
+        }
+    }
+    all
+}

@@ -44,6 +44,7 @@ pub struct AppState {
     published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
+    profile_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
@@ -104,6 +105,7 @@ impl AppState {
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
+            profile_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
@@ -249,6 +251,21 @@ impl AppState {
         }
         let b = Arc::new(qed_core::read::theorems::sitemap_bounds(&self.db, size).await?);
         if let Ok(mut guard) = self.sitemap_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first handle of each profile sitemap shard, cached like [`AppState::sitemap_bounds`].
+    pub async fn profile_bounds(&self, size: i64) -> Result<Arc<Vec<String>>, sqlx::Error> {
+        if let Ok(guard) = self.profile_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::read::owners::indexed_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.profile_bounds.lock() {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)
