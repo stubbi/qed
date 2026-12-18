@@ -80,8 +80,11 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     let css = attr(&home.body, "<link rel=\"stylesheet\" href=\"").expect("stylesheet");
     let css = a.get(css).await;
     // 80,000 until the course pages (design.md, Learn) added 10 kB, 2.3 kB gzipped; 88,000 until
-    // the signed-in home added 2.5 kB.
-    assert!(css.bytes < 91_000, "stylesheet: {} bytes", css.bytes);
+    // the signed-in home added 2.5 kB. 91,000 until the course redesign: the course page, the
+    // episode page with side by side and the corner player, the task page and the certificate
+    // with its final project and record. Served 99,477 bytes after it (the file 90,065 bytes
+    // before and 99,422 after; 17,486 to 19,570 bytes with gzip -9). No rule was left unused.
+    assert!(css.bytes < 99_977, "stylesheet: {} bytes", css.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(

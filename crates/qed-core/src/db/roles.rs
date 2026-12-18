@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 10] = [
+const EVIDENCE: [&str; 11] = [
     "verifications",
     "declarations",
     "statements",
@@ -24,10 +24,11 @@ const EVIDENCE: [&str; 10] = [
     "module_records",
     "library_replay_sets",
     "publication_records",
+    "module_graphs",
 ];
 /// What the worker appends when it records a run or a publication, and the sets of a library's
 /// replay.
-const WORKER_APPENDS: [&str; 7] = [
+const WORKER_APPENDS: [&str; 8] = [
     "verifications",
     "declarations",
     "statements",
@@ -35,6 +36,7 @@ const WORKER_APPENDS: [&str; 7] = [
     "module_records",
     "library_replay_sets",
     "publication_records",
+    "module_graphs",
 ];
 /// The rows of a library's replay: the worker writes and updates them, and never removes one
 /// (`migrations/0415_library_replays.sql`).
@@ -60,7 +62,7 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 32] = [
+const WEB_WRITES: [(&str, &[&str]); 34] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("avatars", &["insert", "update", "delete"]),
@@ -71,8 +73,10 @@ const WEB_WRITES: [(&str, &[&str]); 32] = [
     ("follows", &["insert", "delete"]),
     ("identities", &["insert", "update"]),
     ("jobs", &["insert", "update"]),
+    ("learner_answers", &["insert", "update"]),
     ("learner_checks", &["insert", "update"]),
     ("learner_episodes", &["insert", "update", "delete"]),
+    ("learner_findings", &["insert", "update"]),
     ("learner_quizzes", &["insert", "update"]),
     ("learner_solved", &["insert", "update"]),
     ("learners", &["insert", "update", "delete"]),

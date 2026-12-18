@@ -950,6 +950,12 @@ impl Export {
             .any(|&j| self.consts[j].name == "sorryAx")
     }
 
+    /// Constants the type and value of `i` refer to directly, by index.
+    pub fn refs(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        let a = self.a();
+        a.type_refs[i].iter().chain(a.value_refs[i].iter()).copied()
+    }
+
     /// Constants the type of `i` mentions directly.
     pub fn uses_in_type(&self, i: usize) -> Vec<usize> {
         self.a().type_refs[i].clone()
@@ -1618,6 +1624,44 @@ mod tests {
         assert_eq!(e.uses(t), vec!["P".to_string(), "p".to_string()]);
         assert_eq!(e.meta.lean_version, "4.33.1");
         assert_eq!(e.sha256, hex::encode(Sha256::digest(SMALL.as_bytes())));
+    }
+
+    /// `qed_same : Iff qed_statement T` with `T` the type of `mine`, as the course's checked
+    /// file declares it (qed-web `Course::file`), here as axioms: the parser does not need proofs.
+    const EQUIVALENCE: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Iff"}}
+{"in":2,"str":{"pre":0,"str":"qed_statement"}}
+{"in":3,"str":{"pre":0,"str":"mine"}}
+{"in":4,"str":{"pre":0,"str":"qed_same"}}
+{"in":5,"str":{"pre":0,"str":"a"}}
+{"ie":0,"sort":0}
+{"ie":1,"forallE":{"name":5,"type":0,"body":0,"binderInfo":"default"}}
+{"ie":2,"forallE":{"name":5,"type":0,"body":1,"binderInfo":"default"}}
+{"axiom":{"name":1,"levelParams":[],"type":2,"isUnsafe":false}}
+{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":3,"const":{"name":2,"us":[]}}
+{"ie":4,"forallE":{"name":5,"type":3,"body":3,"binderInfo":"default"}}
+{"axiom":{"name":3,"levelParams":[],"type":4,"isUnsafe":false}}
+{"ie":5,"const":{"name":1,"us":[]}}
+{"ie":6,"app":{"fn":5,"arg":3}}
+{"ie":7,"app":{"fn":6,"arg":4}}
+{"axiom":{"name":4,"levelParams":[],"type":7,"isUnsafe":false}}
+"#;
+
+    /// The course judges an equivalence from recorded hashes alone
+    /// (`qed_core::learn_rules::iff_type_sha256`); it must hash `Iff` as this parser does.
+    #[test]
+    fn the_course_hashes_an_equivalence_as_the_export_does() {
+        let e = Export::parse(EQUIVALENCE.as_bytes(), Limits::default()).unwrap();
+        let ty = |n: &str| hx(&e.type_hash(&e.consts[e.index_of(n).unwrap()]));
+        assert_eq!(
+            qed_core::learn_rules::iff_type_sha256("qed_statement", &ty("mine")),
+            Some(ty("qed_same"))
+        );
+        assert_ne!(
+            qed_core::learn_rules::iff_type_sha256("Mine.qed_statement", &ty("mine")),
+            Some(ty("qed_same"))
+        );
     }
 
     /// A safe definition `f`, its partial twin `f._unsafe_rec` as Lean adds for a recursive

@@ -115,6 +115,7 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
             uses: d.uses.clone(),
             sorry_in_statement: d.sorry_in_statement,
             sorry_in_proof: d.sorry_in_proof,
+            closure_sha256: d.closure_sha256.clone(),
         })
         .collect()
 }
@@ -575,7 +576,11 @@ pub(crate) async fn run_created(
             }
             None => Box::pin(pipeline::run_project(&ctx, p)).await,
         },
-        Spec::Source(s) => Box::pin(pipeline::run_source(&ctx, s)).await,
+        // A course draft's job asks for what the course's rules follow (ADR 0014).
+        Spec::Source(s) => {
+            let course = job.payload["course"].as_bool() == Some(true);
+            Box::pin(pipeline::run_source(&ctx, s, course)).await
+        }
     };
     hb.abort();
     app.executor.finish(&work).await;
@@ -695,6 +700,23 @@ pub(crate) async fn record_run(
         record_intent,
     )
     .await?;
+    // A course draft's run always gets a graph row: the site takes a passing run without one for
+    // a run from before graphs and queues it again. A run that made no graph (its analysis did not
+    // finish) gets an empty one marked cut, which the course's rules read as a fault.
+    let course = job.payload["course"].as_bool() == Some(true);
+    match (&out.module_graph, course) {
+        (Some(g), _) => {
+            record::insert_module_graph(&mut tx, recorded.verification_id, g).await?;
+        }
+        (None, true) => {
+            let none = qed_core::learn_rules::ModuleGraph {
+                refs: Default::default(),
+                cut: true,
+            };
+            record::insert_module_graph(&mut tx, recorded.verification_id, &none).await?;
+        }
+        (None, false) => {}
+    }
     // A durable marker commits with the ordinary proof. A savepoint isolates
     // any capture bookkeeping error from the proof verdict itself.
     let marker = match registry_source {

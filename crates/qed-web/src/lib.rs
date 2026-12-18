@@ -17,6 +17,7 @@ pub mod course;
 pub mod downloads;
 mod filters;
 pub mod identity;
+mod lean_messages;
 pub mod mcp;
 pub mod metrics;
 pub mod modules;
@@ -29,6 +30,7 @@ pub mod packages;
 pub mod pages;
 pub mod passkey;
 mod proof_graph;
+pub mod pulls;
 pub mod ratelimit;
 pub mod render;
 pub mod responses;
@@ -224,6 +226,8 @@ pub fn app(st: Shared) -> Router {
         .route("/learn/{slug}/checks", post(pages::learn::submit))
         .route("/learn/{slug}/checks/{id}", get(pages::learn::check))
         .route("/learn/{slug}/quiz", post(pages::learn::quiz))
+        .route("/learn/{slug}/answers", post(pages::learn::answers))
+        .route("/learn/{slug}/findings", post(pages::learn::findings))
         .route(
             "/learn/{slug}/certificate",
             get(pages::certificates::claim_get).post(pages::certificates::claim_post),

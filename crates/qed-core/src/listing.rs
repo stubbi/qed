@@ -170,9 +170,56 @@ pub fn judge_declaration(
     j
 }
 
+/// The last name parts Lean gives its own generated constants. A declaration whose last part is
+/// one of these, or of the form `eq_N`, `match_N` or `proof_N`, is not listed ([`auxiliary`]).
+pub const AUXILIARY_LAST: &[&str] = &[
+    "rec",
+    "recOn",
+    "casesOn",
+    "below",
+    "brecOn",
+    "binductionOn",
+    "ibelow",
+    "noConfusion",
+    "noConfusionType",
+    "injEq",
+    "inj",
+    "sizeOf_spec",
+    "eq_def",
+    "eq_unfold",
+    "ind",
+    "mk",
+];
+pub const AUXILIARY_NUMBERED: &[&str] = &["eq_", "match_", "proof_"];
+
+/// Names Lean generates for its own bookkeeping, which are checked but not listed. `kind` is the
+/// export's kind (`theorem`, `axiom`, ...). A part quoted with « » is Lean's own (`«term_+_»`,
+/// `«_aux…»`) unless it names a theorem: a person may call a theorem `«théorème de l'addition»`.
+/// The verifier lists declarations by this rule; the course's checks use it to know which
+/// constants of a file QED cannot see into.
+pub fn auxiliary(name: &str, kind: &str) -> bool {
+    // An axiom is a premise of every theorem that uses it, so the page shows its statement, even
+    // one Lean made (`native_decide`'s `…._native.native_decide.ax_1_1`).
+    if kind == "axiom" {
+        return false;
+    }
+    let theorem = kind == "theorem";
+    name.split('.')
+        .any(|p| p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && !theorem))
+        || auxiliary_last(name.rsplit('.').next().unwrap_or(name))
+}
+
+/// Whether a last name part is one Lean gives its generated constants.
+fn auxiliary_last(last: &str) -> bool {
+    AUXILIARY_NUMBERED.iter().any(|prefix| {
+        last.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    }) || AUXILIARY_LAST.contains(&last)
+}
+
 /// Whether the accepting kernels meet the listing rule: the toolchain's own checker and one of
 /// another family.
-fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
+pub fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
     let accepted: Vec<&CountedKernel> = kernels
         .iter()
         .filter(|k| checks.get(&k.name) == Some(&KernelCheck::Accepted))

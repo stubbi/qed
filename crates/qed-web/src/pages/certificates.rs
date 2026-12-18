@@ -17,7 +17,8 @@ use serde_json::json;
 
 use super::learn::{learner, with_guest};
 use super::{Chrome, Meta, PageError, html, html_status};
-use crate::course::{Course, Kind, Part};
+use crate::api::ApiError;
+use crate::course::{Course, Kind, Part, TaskKind};
 use crate::filters;
 use crate::state::{AppState, Shared};
 use crate::util;
@@ -156,11 +157,7 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
         .into_iter()
         .filter(|p| !p.tasks.is_empty())
         .map(|p: Part| {
-            let solved = p
-                .tasks
-                .iter()
-                .filter(|t| progress.solved.contains_key(*t))
-                .count();
+            let solved = p.tasks.iter().filter(|t| progress.done(t)).count();
             let quizzes_left: Vec<String> = p
                 .quizzes
                 .iter()
@@ -170,11 +167,11 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
             let missing = p
                 .tasks
                 .iter()
-                .filter(|t| !progress.solved.contains_key(*t))
+                .filter(|t| !progress.done(t))
                 .take(5)
                 .map(|t| {
                     let (ep, n) = t.rsplit_once('.').unwrap_or((t, "1"));
-                    (t.clone(), format!("{base}/{ep}#task-{n}"))
+                    (t.clone(), format!("{base}/{}/{n}", util::seg(ep)))
                 })
                 .collect();
             PartView {
@@ -255,7 +252,7 @@ pub async fn claim_post(
 ) -> Response {
     let path = format!("/learn/{slug}/certificate");
     if verify_origin(&st, &headers).is_err() {
-        return PageError::BadRequest("This form did not come from qedsquare.com.".into())
+        return PageError::BadRequest(format!("This form did not come from {}.", st.cfg.host))
             .render(&st, &path);
     }
     let c = &st.course;
@@ -307,7 +304,7 @@ pub async fn claim_post(
             Ok(p) => p,
             Err(e) => return PageError::Db(e).render(&st, &path),
         };
-    let complete = part.tasks.iter().all(|t| progress.solved.contains_key(t))
+    let complete = part.tasks.iter().all(|t| progress.done(t))
         && part.quizzes.iter().all(|q| progress.quizzes.contains(q))
         && !part.tasks.is_empty();
     if !complete {
@@ -329,6 +326,23 @@ pub async fn claim_post(
         .into_iter()
         .filter(|s| part.tasks.contains(&s.task))
         .collect();
+    let lean: Vec<String> = part
+        .tasks
+        .iter()
+        .filter(|t| c.task(t).is_some_and(|(_, _, x)| x.kind == TaskKind::Lean))
+        .cloned()
+        .collect();
+    let project = c.final_project().filter(|(t, _)| part.tasks.contains(t));
+    let path_tasks = learn::PathTasks {
+        tasks: &part.tasks,
+        lean: &lean,
+        project: project.as_ref().map(|(t, p)| (t.as_str(), p.as_str())),
+    };
+    let record =
+        match learn::record(&st.db, l.id, &c.slug, c.statements(), &path_tasks, &tasks).await {
+            Ok(r) => r,
+            Err(e) => return PageError::Db(e).render(&st, &path),
+        };
     let issue = learn::Issue {
         course: &c.slug,
         toolchain: &c.toolchain,
@@ -338,6 +352,7 @@ pub async fn claim_post(
         ai_use: Some(ai_use),
         shown: f.shown == "1",
         tasks: &tasks,
+        record: record.as_ref(),
     };
     match learn::issue(&st.db, account.id, &issue).await {
         Ok(id) => with_guest(
@@ -352,12 +367,179 @@ pub async fn claim_post(
 // ---------------------------------------------------------------------------------------------
 // The certificate's page.
 
+/// One task on a certificate, worded by its kind: only a Lean task was a proof QED checked.
 pub struct TaskLine {
     pub task: String,
     pub title: String,
     pub href: String,
     pub day: String,
+    /// `lean`, `questions`, `registry`, `pull_request`, or `unknown` for a task the course no
+    /// longer has.
+    pub kind: &'static str,
+    /// The log entry: of the learner's check for a Lean task, of the entry's own verification
+    /// for a registry trace. Not shown for other kinds.
     pub log: Option<i64>,
+    /// What a registry trace or a pull request named, as a label and a link.
+    pub subject: Option<(String, String)>,
+    /// For a pull request: what the task accepted, `opened`, `reviewed` or `opened or reviewed`.
+    pub roles: String,
+}
+
+/// The kinds of task a certificate lists, for the sentences that say what each kind means.
+#[derive(Default)]
+pub struct Kinds {
+    pub lean: bool,
+    pub questions: bool,
+    pub registry: bool,
+    pub pull_request: bool,
+}
+
+impl Kinds {
+    fn of(lines: &[TaskLine]) -> Kinds {
+        let has = |k: &str| lines.iter().any(|l| l.kind == k);
+        Kinds {
+            lean: has("lean"),
+            questions: has("questions"),
+            registry: has("registry"),
+            pull_request: has("pull_request"),
+        }
+    }
+}
+
+/// How a certificate words one solved task, from its kind in the course as it is now.
+pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
+    let task = c.task(&s.task);
+    let (title, href) = match task {
+        Some((e, n, t)) => (
+            t.title.clone(),
+            format!("/learn/{}/{}/{n}", c.slug, util::seg(&e.code)),
+        ),
+        None => (s.task.clone(), format!("/learn/{}", c.slug)),
+    };
+    let kind = match task.map(|(_, _, t)| t.kind) {
+        Some(TaskKind::Lean) => "lean",
+        Some(TaskKind::Questions) => "questions",
+        Some(TaskKind::Registry) => "registry",
+        Some(TaskKind::PullRequest) => "pull_request",
+        None => "unknown",
+    };
+    let subject = s.subject.as_deref().and_then(|x| match kind {
+        "registry" => {
+            let name = x.split_once('/').map_or(x, |(_, n)| n);
+            Some((name.to_string(), util::slug_path(x)))
+        }
+        "pull_request" => crate::pulls::parse_url(x).map(|(owner, repo, n)| {
+            (
+                format!("{owner}/{repo}#{n}"),
+                format!("https://github.com/{owner}/{repo}/pull/{n}"),
+            )
+        }),
+        _ => None,
+    });
+    let roles = task
+        .map(|(_, _, t)| t.pull_request.roles.join(" or "))
+        .unwrap_or_default();
+    TaskLine {
+        task: s.task.clone(),
+        title,
+        href,
+        day: util::day(&s.solved_at),
+        kind,
+        log: s.log_seq.filter(|_| matches!(kind, "lean" | "registry")),
+        subject,
+        roles,
+    }
+}
+
+/// The final project as a certificate shows it: the check that submitted it.
+pub struct ProjectView {
+    pub task: String,
+    pub title: String,
+    /// Each theorem's statement as Lean.
+    pub statements: Vec<(String, String)>,
+    pub checked: String,
+    pub checked_iso: String,
+    pub marks: Vec<super::learn::KernelMark>,
+    pub kernels_text: String,
+    pub axioms: Vec<String>,
+    pub axioms_text: String,
+    pub log: Option<i64>,
+}
+
+/// The record's three facts, in words.
+pub struct RecordView {
+    pub worked: String,
+    pub checks: String,
+    /// Absent when the path has no Lean task.
+    pub first_check: Option<String>,
+}
+
+/// The project a certificate's record names, if the check that submitted it solved the task.
+async fn project_view(
+    st: &AppState,
+    c: &Course,
+    r: &learn::ProjectRef,
+) -> Result<Option<ProjectView>, sqlx::Error> {
+    let Some(p) = learn::project(&st.db, r.check).await? else {
+        return Ok(None);
+    };
+    if p.outcome.as_deref() != Some("solved") {
+        return Ok(None);
+    }
+    let title = r
+        .title
+        .clone()
+        .or_else(|| p.theorems.first().map(|t| t.1.clone()))
+        .or_else(|| c.task(&r.task).map(|(_, _, t)| t.title.clone()))
+        .unwrap_or_else(|| r.task.clone());
+    let marks = super::learn::kernel_marks_of(&p.kernels);
+    Ok(Some(ProjectView {
+        task: r.task.clone(),
+        title,
+        statements: p
+            .theorems
+            .iter()
+            .map(|(kind, name, ty)| (name.clone(), crate::render::lean_statement(kind, name, ty)))
+            .collect(),
+        checked: util::day(&p.checked_at),
+        checked_iso: util::rfc3339(&p.checked_at),
+        kernels_text: if marks.is_empty() {
+            String::new()
+        } else {
+            super::learn::kernels_text(&marks)
+        },
+        marks,
+        axioms_text: super::learn::axioms_text(&p.axioms),
+        axioms: p.axioms,
+        log: p.log_seq,
+    }))
+}
+
+fn plural(n: i64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("{n} {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn record_view(r: &learn::Record) -> RecordView {
+    let (from, to) = (util::day(&r.worked_from), util::day(&r.worked_to));
+    RecordView {
+        worked: if from == to {
+            format!("Worked on {from}")
+        } else {
+            format!("Worked from {from} to {to}")
+        },
+        checks: format!("{} run", plural(r.checks, "check", "checks")),
+        first_check: (r.lean_tasks > 0).then(|| {
+            format!(
+                "{} of {} passed on the first check",
+                r.first_check,
+                plural(r.lean_tasks, "Lean task", "Lean tasks")
+            )
+        }),
+    }
 }
 
 #[derive(Template)]
@@ -381,6 +563,9 @@ pub struct CertificatePage {
     pub revoked: Option<String>,
     pub statement: Option<&'static str>,
     pub tasks: Vec<TaskLine>,
+    pub kinds: Kinds,
+    pub project: Option<ProjectView>,
+    pub record: Option<RecordView>,
     pub owner: bool,
     pub shown: bool,
     pub linkedin_add: String,
@@ -408,6 +593,9 @@ pub async fn page(
     if let Some(stem) = id.strip_suffix(".png") {
         return image(st, stem).await;
     }
+    if let Some(stem) = id.strip_suffix(".json") {
+        return as_json(st, stem).await;
+    }
     let path = format!("/certificates/{id}");
     let cert = match learn::certificate(&st.db, &id).await {
         Ok(Some(c)) => c,
@@ -428,35 +616,18 @@ pub async fn page(
     let owner = crate::auth::current(&st, &headers)
         .await
         .is_some_and(|a| a.id == cert.account_id);
-    let course_name = if cert.part == "course" {
-        c.title.clone()
-    } else {
-        c.module(&cert.part)
-            .map(|m| format!("{}, {}", c.title, m.name))
-            .unwrap_or_else(|| c.title.clone())
-    };
+    let course_name = course_name(c, &cert);
     let url = st.cfg.url(&canonical);
-    let tasks = cert
-        .tasks
-        .0
-        .iter()
-        .map(|s| {
-            let (title, href) = match c.task(&s.task) {
-                Some((e, n, t)) => (
-                    t.title.clone(),
-                    format!("/learn/{}/{}#task-{n}", c.slug, util::seg(&e.code)),
-                ),
-                None => (s.task.clone(), format!("/learn/{}", c.slug)),
-            };
-            TaskLine {
-                task: s.task.clone(),
-                title,
-                href,
-                day: util::day(&s.solved_at),
-                log: s.log_seq,
-            }
-        })
-        .collect();
+    let tasks: Vec<TaskLine> = cert.tasks.0.iter().map(|s| task_line(c, s)).collect();
+    let kinds = Kinds::of(&tasks);
+    let record = cert.record.as_ref().map(|r| &r.0);
+    let project = match record.and_then(|r| r.project.as_ref()) {
+        Some(p) => match project_view(&st, c, p).await {
+            Ok(v) => v,
+            Err(e) => return PageError::Db(e).render(&st, &path),
+        },
+        None => None,
+    };
     let description = format!(
         "{} completed {}, solving {} of {} tasks. Every proof was checked by QED. Certificate {}.",
         cert.holder,
@@ -508,6 +679,9 @@ pub async fn page(
         revoked: cert.revoked_at.as_ref().map(util::day),
         statement: ai_statement(cert.ai_use.as_deref()),
         tasks,
+        kinds,
+        project,
+        record: record.map(record_view),
         owner,
         shown: cert.shown,
         linkedin_add: linkedin_add(&cert, &format!("{course_name} certificate"), &url),
@@ -519,6 +693,102 @@ pub async fn page(
     };
     let r = html(&page, Some("noindex"));
     if owner { private(r) } else { r }
+}
+
+fn course_name(c: &Course, cert: &Certificate) -> String {
+    if cert.part == "course" {
+        c.title.clone()
+    } else {
+        c.module(&cert.part)
+            .map(|m| format!("{}, {}", c.title, m.name))
+            .unwrap_or_else(|| c.title.clone())
+    }
+}
+
+fn log_json(seq: Option<i64>) -> serde_json::Value {
+    seq.map_or(
+        serde_json::Value::Null,
+        |s| json!({"seq": s, "url": format!("/api/v1/log/entries/{s}")}),
+    )
+}
+
+/// `GET /certificates/{id}.json`: what the page shows, for programs. Certificates issued before
+/// the record have `record` and `project` null.
+async fn as_json(st: Shared, id: &str) -> Response {
+    let cert = match learn::certificate(&st.db, id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return ApiError::not_found(
+                format!("QED has no certificate {id}."),
+                "Certificate IDs have eight letters and digits, like C7K3-M9P2. Check the ID on the printed copy.",
+            )
+            .into_response();
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let c = &st.course;
+    let record = cert.record.as_ref().map(|r| &r.0);
+    let project = match record.and_then(|r| r.project.as_ref()) {
+        Some(p) => match project_view(&st, c, p).await {
+            Ok(v) => v,
+            Err(e) => return ApiError::from(e).into_response(),
+        },
+        None => None,
+    };
+    let canonical = format!("/certificates/{}", display_id(&cert.id));
+    let tasks: Vec<serde_json::Value> = cert
+        .tasks
+        .0
+        .iter()
+        .map(|s| {
+            let t = task_line(c, s);
+            json!({
+                "task": t.task, "title": t.title, "kind": t.kind,
+                "solved_at": util::rfc3339(&s.solved_at),
+                "log": log_json(t.log),
+                "subject": t.subject.map(|x| json!({"label": x.0, "url": x.1})),
+            })
+        })
+        .collect();
+    let body = json!({
+        "id": display_id(&cert.id),
+        "url": st.cfg.url(&canonical),
+        "holder": cert.holder,
+        "handle": cert.handle,
+        "course": course_name(c, &cert),
+        "part": cert.part,
+        "scope": scope(c, &cert.part),
+        "solved": cert.solved,
+        "total": cert.total,
+        "toolchain": cert.toolchain,
+        "issued_at": util::rfc3339(&cert.issued_at),
+        "revoked_at": cert.revoked_at.as_ref().map(util::rfc3339),
+        "ai_use": cert.ai_use,
+        "project": project.map(|p| json!({
+            "task": p.task,
+            "title": p.title,
+            "status": "solved",
+            "checked_at": p.checked_iso,
+            "theorems": p.statements.iter().map(|(n, s)| json!({"name": n, "statement": s})).collect::<Vec<_>>(),
+            "kernels": p.marks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "advisory": k.advisory})).collect::<Vec<_>>(),
+            "axioms": p.axioms,
+            "log": log_json(p.log),
+        })),
+        "record": record.map(|r| json!({
+            "worked_from": util::rfc3339(&r.worked_from),
+            "worked_to": util::rfc3339(&r.worked_to),
+            "checks": r.checks,
+            "first_check": r.first_check,
+            "lean_tasks": r.lean_tasks,
+        })),
+        "tasks": tasks,
+    });
+    let mut r = axum::Json(body).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r.headers_mut()
+        .insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    r
 }
 
 #[derive(Deserialize)]
@@ -538,7 +808,7 @@ pub async fn update(
 ) -> Response {
     let path = format!("/certificates/{id}");
     if verify_origin(&st, &headers).is_err() {
-        return PageError::BadRequest("This form did not come from qedsquare.com.".into())
+        return PageError::BadRequest(format!("This form did not come from {}.", st.cfg.host))
             .render(&st, &path);
     }
     let Some(account) = crate::auth::current(&st, &headers).await else {
@@ -580,13 +850,7 @@ async fn image(st: Shared, id: &str) -> Response {
         return crate::og::site(State(st)).await;
     };
     let c = &st.course;
-    let course_name = if cert.part == "course" {
-        c.title.clone()
-    } else {
-        c.module(&cert.part)
-            .map(|m| format!("{}, {}", c.title, m.name))
-            .unwrap_or_else(|| c.title.clone())
-    };
+    let course_name = course_name(c, &cert);
     let key = format!(
         "cert:{}:{}:{}",
         cert.id,
@@ -642,4 +906,39 @@ pub async fn badges(st: &AppState, account: uuid::Uuid) -> Vec<Badge> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(first_check: i64, lean_tasks: i64) -> learn::Record {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .unwrap_or_default();
+        learn::Record {
+            worked_from: at,
+            worked_to: at + chrono::Duration::days(2),
+            checks: 1,
+            first_check,
+            lean_tasks,
+            project: None,
+        }
+    }
+
+    #[test]
+    fn the_record_reads_as_three_facts() {
+        let r = record_view(&record(1, 1));
+        assert_eq!(r.worked, "Worked from 10 Dec 2026 to 12 Dec 2026");
+        assert_eq!(r.checks, "1 check run");
+        assert_eq!(
+            r.first_check.as_deref(),
+            Some("1 of 1 Lean task passed on the first check")
+        );
+    }
+
+    #[test]
+    fn a_path_without_lean_tasks_has_no_first_check_line() {
+        assert_eq!(record_view(&record(0, 0)).first_check, None);
+    }
 }

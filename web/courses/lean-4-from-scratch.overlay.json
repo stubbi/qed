@@ -1,0 +1,2885 @@
+{
+ "course": {
+  "slug": "lean-4-from-scratch",
+  "title": "Lean 4 from Scratch",
+  "season": "Season 1",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "summary": "A free video course on Lean 4. You write a proof in the first episode, and by the end you can read a proof someone else wrote, or an AI did, and tell whether it proves what it claims.",
+  "certificate": {
+   "open": false
+  }
+ },
+ "modules": [
+  {
+   "id": "0",
+   "name": "Getting started",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "1",
+   "name": "Equations and induction",
+   "kind": "core",
+   "quiz": [
+    {
+     "prompt": "What does rfl check?",
+     "options": [
+      "That both sides of the equation compute to the same thing",
+      "That a hypothesis matches the goal",
+      "That the goal has no variables"
+     ],
+     "answer": 0,
+     "explanation": "rfl makes Lean compute both sides. It never reads the hypotheses, which is why it needs rw for x + 1 = y + 1."
+    },
+    {
+     "prompt": "Why does rw [h1] fail here?",
+     "code": "example (x y : Nat) (h1 : y = x) (h2 : y = 5) :\n    x = 5 := by\n  rw [h1]",
+     "options": [
+      "h1 is false",
+      "rw looks for y, the left side of h1, and the goal has no y",
+      "rw cannot use hypotheses"
+     ],
+     "answer": 1,
+     "explanation": "rw finds the left side of the fact in the goal. Here the goal mentions x, so it needs rw [← h1]."
+    },
+    {
+     "prompt": "After induction n with, which goals are left?",
+     "options": [
+      "One goal for even n and one for odd n",
+      "The statement for n and for n + 1, both assumed",
+      "A base case for 0, and a step from k to k + 1 with ih"
+     ],
+     "answer": 2,
+     "explanation": "induction splits a statement about every n into the case 0 and the step, where ih is the statement for k."
+    },
+    {
+     "prompt": "In a calc block, what does _ stand for?",
+     "options": [
+      "A hole that Lean fills with any term",
+      "Where the chain has got to: the right side of the line before",
+      "The left side of the goal, every time"
+     ],
+     "answer": 1,
+     "explanation": "Each line of calc starts where the one before ended, and _ names that place."
+    },
+    {
+     "prompt": "Which tactic finishes this goal?",
+     "code": "example (n : Nat) (h : n + 3 = 10) : n = 7 := by",
+     "options": [
+      "decide",
+      "rfl",
+      "omega"
+     ],
+     "answer": 2,
+     "explanation": "There is a variable and a hypothesis about whole numbers, so omega. decide needs a statement without variables, and rfl never reads h."
+    }
+   ]
+  },
+  {
+   "id": "2",
+   "name": "Logic",
+   "kind": "core",
+   "quiz": [
+    {
+     "prompt": "The goal is P → Q. What does intro hp do?",
+     "options": [
+      "It assumes P under the name hp, and leaves Q to prove",
+      "It proves P",
+      "It splits the goal into P and Q"
+     ],
+     "answer": 0,
+     "explanation": "To prove if P then Q, you assume P and prove Q."
+    },
+    {
+     "prompt": "What does apply hpq leave you to prove?",
+     "code": "hpq : P → Q\n⊢ Q",
+     "options": [
+      "Q",
+      "P",
+      "P → Q"
+     ],
+     "answer": 1,
+     "explanation": "apply works backwards: hpq turns a proof of P into a proof of Q, so P is what is left."
+    },
+    {
+     "prompt": "How do you take apart h : P ∧ Q?",
+     "options": [
+      "rcases h with hp | hq",
+      "constructor",
+      "rcases h with ⟨hp, hq⟩"
+     ],
+     "answer": 2,
+     "explanation": "⟨hp, hq⟩ names the two proofs inside an and. The bar is for an or, and constructor builds an and."
+    },
+    {
+     "prompt": "What does ¬P mean in Lean?",
+     "options": [
+      "P has no proof yet",
+      "P → False",
+      "P is a hypothesis that is false"
+     ],
+     "answer": 1,
+     "explanation": "¬P is an arrow into False, so you prove it with intro, and use it with apply or exact."
+    },
+    {
+     "prompt": "How do you prove ∃ k, 10 = 2 * k?",
+     "options": [
+      "Give the witness and its proof: exact ⟨5, rfl⟩",
+      "intro k",
+      "obtain ⟨k, hk⟩"
+     ],
+     "answer": 0,
+     "explanation": "A there-exists is proved by a witness and a proof about it. obtain is for using one."
+    },
+    {
+     "prompt": "After by_cases h : m ≤ n, which goals are there?",
+     "options": [
+      "One, with h : m ≤ n",
+      "None: by_cases closes the goal",
+      "Two: one with h : m ≤ n, one with h : ¬m ≤ n"
+     ],
+     "answer": 2,
+     "explanation": "by_cases splits the proof in two, and you prove the goal in each case."
+    }
+   ]
+  },
+  {
+   "id": "3",
+   "name": "Finding your way",
+   "kind": "core",
+   "quiz": [
+    {
+     "prompt": "What does exact? do?",
+     "options": [
+      "It searches the library for one fact that closes the goal",
+      "It proves any goal about numbers",
+      "It checks the name you typed"
+     ],
+     "answer": 0,
+     "explanation": "exact? searches, and prints the fact it found as a line you can keep."
+    },
+    {
+     "prompt": "Which name states n * m = m * n?",
+     "options": [
+      "Nat.comm_mul",
+      "Nat.mul_comm",
+      "Nat.mul_swap"
+     ],
+     "answer": 1,
+     "explanation": "Names read like statements: the operation first, then the property. Nat.comm_mul does not exist."
+    },
+    {
+     "prompt": "Lean shows several errors. Which one do you fix first?",
+     "options": [
+      "The first one",
+      "The longest one",
+      "The last one"
+     ],
+     "answer": 0,
+     "explanation": "Later errors often follow from the first."
+    },
+    {
+     "prompt": "What does this message say?",
+     "code": "Type mismatch\n  h\nhas type\n  y = x : Prop\nbut is expected to have type\n  x = y : Prop",
+     "options": [
+      "h is a name Lean does not know",
+      "The goal is already closed",
+      "h proves y = x, and the goal needs x = y"
+     ],
+     "answer": 2,
+     "explanation": "Compare has type with is expected to have type: the two sides are the other way round."
+    },
+    {
+     "prompt": "What makes an example minimal?",
+     "options": [
+      "It fits on one line",
+      "It shows the same error, and nothing in it can go without losing the error",
+      "It has no definitions"
+     ],
+     "answer": 1,
+     "explanation": "Keep what the error needs, like the def it mentions, and delete the rest."
+    },
+    {
+     "prompt": "Where do you ask a question about Lean?",
+     "options": [
+      "On the Lean Zulip, in new members, with the code in a ``` block",
+      "In an issue on Lean's GitHub repository",
+      "In a comment under the video"
+     ],
+     "answer": 0,
+     "explanation": "The Lean Zulip is where Lean users answer questions, and new members is the place to start."
+    }
+   ]
+  },
+  {
+   "id": "4",
+   "name": "Checking proofs",
+   "kind": "core",
+   "quiz": [
+    {
+     "prompt": "Lean accepts a proof. What has it checked?",
+     "options": [
+      "That the proof proves the statement as written",
+      "That the statement says what its comment claims",
+      "That the statement is worth proving"
+     ],
+     "answer": 0,
+     "explanation": "Lean checks the proof. You check the statement."
+    },
+    {
+     "prompt": "What does Lean print?",
+     "code": "#eval 2 - 9",
+     "options": [
+      "-7",
+      "0",
+      "An error"
+     ],
+     "answer": 1,
+     "explanation": "Natural numbers stop at 0, so 2 - 9 is 0."
+    },
+    {
+     "prompt": "#print axioms t lists propext, sorryAx, Classical.choice and Quot.sound. What does that tell you?",
+     "options": [
+      "t is Verified",
+      "t rests on an axiom someone added on purpose",
+      "A sorry sits in t, or in a lemma t uses"
+     ],
+     "answer": 2,
+     "explanation": "sorryAx is the axiom behind sorry. #print axioms follows every lemma a proof uses."
+    },
+    {
+     "prompt": "Which status does QED give a proof that rests on an extra axiom?",
+     "options": [
+      "Verified",
+      "Conditional",
+      "Incomplete"
+     ],
+     "answer": 1,
+     "explanation": "Verified needs the standard axioms only. Incomplete means a sorry is left."
+    },
+    {
+     "prompt": "You review a proof you didn't write. What comes right after reading the statement?",
+     "options": [
+      "Checking the definitions it uses, and testing them",
+      "#print axioms",
+      "Running it yourself"
+     ],
+     "answer": 0,
+     "explanation": "The routine: read the statement, check the definitions, #print axioms, look for sorry, run it yourself."
+    },
+    {
+     "prompt": "Which statement says that some number is at most every number?",
+     "options": [
+      "∀ n : Nat, ∃ m, m ≤ n",
+      "∃ m : Nat, ∀ n, m ≤ n"
+     ],
+     "answer": 1,
+     "explanation": "With ∃ first, one m works for every n. With ∀ first, m may depend on n."
+    }
+   ]
+  },
+  {
+   "id": "5",
+   "name": "Mathlib and verified code",
+   "kind": "core",
+   "quiz": [
+    {
+     "prompt": "What does lake exe cache get do?",
+     "options": [
+      "It downloads Mathlib's files already compiled",
+      "It compiles Mathlib on your computer",
+      "It installs a new version of Lean"
+     ],
+     "answer": 0,
+     "explanation": "With the cache, your computer does not compile the library."
+    },
+    {
+     "prompt": "Which line loads all of Mathlib into a file?",
+     "options": [
+      "open Mathlib",
+      "#check Mathlib",
+      "import Mathlib"
+     ],
+     "answer": 2,
+     "explanation": "import loads a library. open only shortens names."
+    },
+    {
+     "prompt": "What does Irrational x mean in Mathlib?",
+     "options": [
+      "x has infinitely many digits",
+      "No fraction equals x",
+      "x is not a whole number"
+     ],
+     "answer": 1,
+     "explanation": "Mathlib defines it as: x is not in the range of the map from ℚ to ℝ."
+    },
+    {
+     "prompt": "Why did several independent kernels check the Riemann Hypothesis proof?",
+     "options": [
+      "A bug in one checker is unlikely to be in all of them",
+      "One kernel would be too slow",
+      "Each kernel checks a different part of the proof"
+     ],
+     "answer": 0,
+     "explanation": "Every kernel checks the whole proof. When they all agree, you can trust the result much more."
+    },
+    {
+     "prompt": "A test shows len ([1, 2] ++ [3]) = 3. What does the theorem len_append add?",
+     "options": [
+      "It runs faster than the test",
+      "Nothing: a passing test is a proof",
+      "It holds for every two lists"
+     ],
+     "answer": 2,
+     "explanation": "A test checks one input. A theorem covers every input."
+    },
+    {
+     "prompt": "Which part of the Riemann Hypothesis certification did people read and vet?",
+     "options": [
+      "Every line of the proof",
+      "The statement",
+      "The source code of each kernel"
+     ],
+     "answer": 1,
+     "explanation": "Tools matched the proof to the statement, and kernels checked the proof. The statement was for people."
+    }
+   ]
+  },
+  {
+   "id": "C",
+   "name": "Final project",
+   "kind": "project",
+   "quiz": []
+  },
+  {
+   "id": "M",
+   "name": "Mathematics with Mathlib",
+   "kind": "optional",
+   "quiz": [
+    {
+     "prompt": "What is f ⁻¹' t?",
+     "options": [
+      "The inputs that f sends into t",
+      "The values f takes on t",
+      "The inverse of f, applied to t"
+     ],
+     "answer": 0,
+     "explanation": "x ∈ f ⁻¹' t means f x ∈ t. It needs no inverse function."
+    },
+    {
+     "prompt": "linarith gives up on 0 ≤ x ^ 2 - 2 * x + 1. What helps?",
+     "options": [
+      "positivity",
+      "linarith [sq_nonneg (x - 1)]",
+      "nlinarith with no hints, every time"
+     ],
+     "answer": 1,
+     "explanation": "(x - 1) ^ 2 is that expression, and a square is never negative."
+    },
+    {
+     "prompt": "Which rule do groups have and ℕ lacks?",
+     "options": [
+      "x * 1 = x",
+      "x * y * z = x * (y * z)",
+      "x⁻¹ * x = 1"
+     ],
+     "answer": 2,
+     "explanation": "Inverses are what make cancelling work in a group."
+    },
+    {
+     "prompt": "What does simp? print?",
+     "options": [
+      "The simp only call that does the same, with the lemmas it used",
+      "A proof term",
+      "The axioms of the proof"
+     ],
+     "answer": 0,
+     "explanation": "Keep the simp only line in the middle of a proof, so it survives changes to Mathlib."
+    },
+    {
+     "prompt": "Who merges a pull request into Mathlib?",
+     "options": [
+      "Any reviewer",
+      "A maintainer, after a reviewer adds maintainer merge",
+      "The author, once the checks pass"
+     ],
+     "answer": 1,
+     "explanation": "Anyone may review. Maintainers give the final approval."
+    },
+    {
+     "prompt": "What does it mean that u tends to 0?",
+     "options": [
+      "∀ ε > 0, ∃ N, ∀ n ≥ N, |u n| < ε",
+      "∃ N, ∀ n ≥ N, u n = 0",
+      "∀ ε > 0, |u ε| < ε"
+     ],
+     "answer": 0,
+     "explanation": "For every distance ε, from some N on, every u n is closer to 0 than ε."
+    }
+   ]
+  },
+  {
+   "id": "P",
+   "name": "Verified programs",
+   "kind": "optional",
+   "quiz": [
+    {
+     "prompt": "What is the example line?",
+     "code": "def double (n : Nat) : Nat := n + n\nexample : double 21 = 42 := by decide",
+     "options": [
+      "A test that Lean checks",
+      "A second definition of double",
+      "A comment"
+     ],
+     "answer": 0,
+     "explanation": "decide makes Lean compute double 21 and compare it with 42."
+    },
+    {
+     "prompt": "What are the two shapes of a list?",
+     "options": [
+      "[x] and [x, y]",
+      "[] and x :: xs",
+      "head and tail"
+     ],
+     "answer": 1,
+     "explanation": "A list is empty, or an element in front of a shorter list. Pattern matching has one line for each."
+    },
+    {
+     "prompt": "Why does Lean ask whether a function stops?",
+     "options": [
+      "To make #eval faster",
+      "Only to check functions on lists",
+      "A function that never stops would let Lean prove False"
+     ],
+     "answer": 2,
+     "explanation": "Every function must stop, or the logic breaks."
+    },
+    {
+     "prompt": "What does termination_by n say?",
+     "options": [
+      "n gets smaller at every recursive call",
+      "The function stops after n steps",
+      "n is the result of the function"
+     ],
+     "answer": 0,
+     "explanation": "decreasing_by then gives the proof that it does."
+    },
+    {
+     "prompt": "A sort is correct when its result is what?",
+     "options": [
+      "A sorted list",
+      "A sorted permutation of its input",
+      "A permutation of its input"
+     ],
+     "answer": 1,
+     "explanation": "Sorted alone allows the empty list every time. A permutation alone allows the input unchanged."
+    },
+    {
+     "prompt": "The tests pass, and average x x = x cannot be proved. What can that mean?",
+     "options": [
+      "The function has a bug",
+      "Lean is wrong",
+      "Theorems are stricter than tests, so it means nothing"
+     ],
+     "answer": 0,
+     "explanation": "A theorem you can't prove may point to a bug: x + y / 2 is not the average."
+    }
+   ]
+  }
+ ],
+ "episodes": [
+  {
+   "code": "0.0",
+   "module": "0",
+   "outcome": "Say what a proof checker checks, and which part stays yours",
+   "assignment": "No assignment: watch it, then start episode 0.1",
+   "youtube": null,
+   "published": null,
+   "tasks": []
+  },
+  {
+   "code": "0.1",
+   "module": "0",
+   "outcome": "Run Lean on your computer or in the browser",
+   "assignment": "Run #eval 2 ^ 10 and #eval 7 / 2, and explain the surprise",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Run two lines",
+     "at": "run",
+     "starter": {
+      "of": "statement",
+      "text": true
+     },
+     "solution": {
+      "of": "statement",
+      "text": true
+     },
+     "after": "-- Lean proves the first answer too:\nexample : 2 ^ 10 = 1024 := by decide",
+     "expect": [
+      "qed_example_1"
+     ],
+     "require": {
+      "contains": {
+       "of": "statement",
+       "starting": "#eval"
+      }
+     },
+     "prompt": {
+      "ask": "One of the two answers might surprise you. Which one, and why?",
+      "answer": "#eval 7 / 2 gives 3. Dividing natural numbers rounds down, just as 18 - 19 stops at 0."
+     },
+     "hints": [
+      "Check the file: QED shows what each #eval prints next to its line. The Lean playground shows the same.",
+      "@video"
+     ]
+    }
+   ]
+  },
+  {
+   "code": "0.2",
+   "module": "0",
+   "outcome": "Read goals, errors and sorry warnings",
+   "assignment": "Fix three broken files",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "File 1: read the error",
+     "at": "errors",
+     "from": {
+      "proof": "example 1"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "require": {
+      "clean": true
+     },
+     "hints": [
+      "Read the red message first. It names something Lean does not know.",
+      "The fact is called h. With the right name, rw rewrites x into y and both sides match.",
+      "rw [h]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "File 2: replace the sorry",
+     "at": "warnings",
+     "from": {
+      "proof": "example 2"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "require": {
+      "clean": true
+     },
+     "hints": [
+      "The orange line marks a sorry: a proof Lean has not seen.",
+      "@video"
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "File 3: a statement decide refuses",
+     "at": "errors",
+     "starter": {
+      "of": "statement",
+      "blocks": [
+       "example 3"
+      ],
+      "part": "all"
+     },
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "example 3"
+      ],
+      "part": "all"
+     },
+     "require": {
+      "clean": true,
+      "contains": [
+       "  decide"
+      ]
+     },
+     "hints": [
+      "decide computes whether the statement is true. Read what its message says about this one.",
+      "The proof is fine. The statement is false: 2 + 2 is not 5.",
+      "Change 5 to 4, and keep decide."
+     ],
+     "expect": [
+      "qed_example_1"
+     ]
+    }
+   ]
+  },
+  {
+   "code": "0.3",
+   "module": "0",
+   "outcome": "Explain what a checked proof guarantees, and what it doesn't",
+   "assignment": "Spot the theorem whose assumption can never hold",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Which assumption can never hold?",
+     "kind": "questions",
+     "at": "practice",
+     "questions": [
+      {
+       "prompt": "Lean accepts all three. In which one can the assumption h never hold?",
+       "code": "theorem a (n : Nat) (h : n > 3) : n ≠ 0\ntheorem b (n : Nat) (h : n = n + 1) : n = 5\ntheorem c (n : Nat) (h : 2 * n = 6) : n = 3",
+       "options": [
+        "a",
+        "b",
+        "c"
+       ],
+       "answer": 1,
+       "explanation": "No natural number n satisfies n = n + 1, so the assumption of b never holds, and b promises nothing.",
+       "explanations": [
+        "a says something real: every n above 3 is not 0. n = 4 makes its assumption true.",
+        "No natural number n satisfies n = n + 1, so h never holds, and b promises nothing.",
+        "c says something real: 2 * n = 6 holds for n = 3, and it forces n = 3."
+       ]
+      }
+     ],
+     "prompt": {
+      "ask": "Why does that theorem promise nothing, even though Lean accepts it?",
+      "answer": "No natural number n satisfies n = n + 1, so its assumption h can never hold, and b promises nothing. a and c say something real: every n > 3 is not 0, and 2 * n = 6 forces n = 3."
+     },
+     "hints": [
+      "For each theorem, try a few small numbers for n. Does any of them make the assumption h true?",
+      "@video"
+     ]
+    }
+   ]
+  },
+  {
+   "code": "1.1",
+   "module": "1",
+   "outcome": "Prove equations step by step",
+   "assignment": "Five rewriting proofs",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Compute both sides",
+     "at": "why",
+     "from": {
+      "proof": "ex1"
+     },
+     "expect": [
+      "ex1"
+     ],
+     "hints": [
+      "There are no variables here. Which tactic makes Lean compute both sides?",
+      "rfl: 2 * 3 + 1 and 7 compute to the same number."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "One rewrite",
+     "at": "rw1",
+     "from": {
+      "proof": "ex2"
+     },
+     "expect": [
+      "ex2"
+     ],
+     "hints": [
+      "Look at h. Which of its sides appears in the goal?",
+      "rw [h] writes y for every x. Then both sides are the same, and rw closes the goal."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Two rewrites in a row",
+     "at": "rw2",
+     "from": {
+      "proof": "ex3"
+     },
+     "expect": [
+      "ex3"
+     ],
+     "hints": [
+      "The goal mentions x, and h1 tells you what x is.",
+      "@video",
+      "rw [h1], then rw [h2]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Rewrite from right to left",
+     "at": "direction",
+     "from": {
+      "proof": "ex4"
+     },
+     "expect": [
+      "ex4"
+     ],
+     "hints": [
+      "h1 says y = x, and the goal has x. Which way must the rewrite go?",
+      "rw [← h1] turns x into y. Then h2 matches the goal.",
+      "rw [← h1], then rw [h2]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Three rewrites",
+     "at": "direction",
+     "from": {
+      "proof": "ex5"
+     },
+     "expect": [
+      "ex5"
+     ],
+     "hints": [
+      "Follow x to 6: x is y, y is z, and z is 6.",
+      "rw [h1] leaves y = 6. h2 says z = y, so it needs the left arrow.",
+      "rw [h1], rw [← h2], then rw [h3]."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "1.2",
+   "module": "1",
+   "outcome": "Prove 0 + n = n by induction",
+   "assignment": "n + 0 = n and succ_add",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "n + 0 = n",
+     "at": "why",
+     "from": {
+      "proof": "add_zero_ex"
+     },
+     "expect": [
+      "add_zero_ex"
+     ],
+     "hints": [
+      "Remember how Lean adds: it works on the second number.",
+      "n + 0 is n by the definition of addition, so Lean computes it. rfl closes the goal."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "succ_add, by induction on n",
+     "at": "succ",
+     "from": {
+      "proof": "succ_add_ex"
+     },
+     "expect": [
+      "succ_add_ex"
+     ],
+     "hints": [
+      "Use induction on n. The base case m + 1 + 0 = m + 0 + 1 computes.",
+      "In the step the goal is m + 1 + (k + 1) = m + (k + 1) + 1. Move the brackets with rw [← Nat.add_assoc] before you use ih.",
+      "The video's proof: induction n with, rfl in the zero case, then rw [← Nat.add_assoc, ih, ← Nat.add_assoc] in the step."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "1.3",
+   "module": "1",
+   "outcome": "Combine induction with earlier theorems",
+   "assignment": "Associativity, without Nat.add_assoc",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Associativity by induction, without Nat.add_assoc",
+     "at": "step",
+     "from": {
+      "file": true
+     },
+     "after": "example (x y z : Nat) :\n    x + y + z = x + (y + z) := add_assoc_ex x y z",
+     "expect": [
+      "qed_example_1"
+     ],
+     "require": {
+      "forbid": [
+       "Nat.add_assoc"
+      ]
+     },
+     "hints": [
+      "Induct on z, the number addition works on.",
+      "@video",
+      "The video's proof: theorem add_succ_ex (m n : Nat) : m + (n + 1) = m + n + 1 := by rfl above, then induction z with, rfl in the zero case, and rw [add_succ_ex, ih] then rfl in the step."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "1.4",
+   "module": "1",
+   "outcome": "Write a proof that reads like paper",
+   "assignment": "Three proofs as calc blocks",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Swap the last two",
+     "at": "link1",
+     "from": {
+      "proof": "swap_last"
+     },
+     "expect": [
+      "swap_last"
+     ],
+     "hints": [
+      "A calc block starts with the left side, x + y + z, and changes it one step per line.",
+      "@video",
+      "The video's proof: calc x + y + z = x + (y + z) := by rw [Nat.add_assoc], then _ = x + (z + y) := by rw [Nat.add_comm y z], then _ = x + z + y := by rw [← Nat.add_assoc]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Drop the zero, then swap",
+     "at": "statement",
+     "from": {
+      "proof": "zero_first",
+      "given_of": "solution"
+     },
+     "expect": [
+      "zero_first"
+     ],
+     "hints": [
+      "Two links: first get rid of 0 +, then swap.",
+      "Nat.zero_add says 0 + n = n. Nat.add_comm swaps the two sides of a plus.",
+      "calc 0 + x + y = x + y := by rw [Nat.zero_add], then _ = y + x := by rw [Nat.add_comm]."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "Swap the middle two",
+     "at": "why2",
+     "from": {
+      "proof": "middle_swap",
+      "given_of": "solution"
+     },
+     "expect": [
+      "middle_swap"
+     ],
+     "hints": [
+      "Plan the chain on paper first: move brackets, swap y and z, move the brackets back.",
+      "Name the numbers in each rewrite, such as rw [← Nat.add_assoc y z w], so it changes the plus you mean.",
+      "The video's links: x + (y + (z + w)), x + (y + z + w), x + (z + y + w), x + (z + (y + w)), then x + z + (y + w)."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "1.5",
+   "module": "1",
+   "outcome": "Know when automation should finish the job",
+   "assignment": "Match six goals to decide, omega or simp",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Six goals, one tactic each",
+     "at": "practice",
+     "from": {
+      "file": true
+     },
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3",
+      "qed_example_4",
+      "qed_example_5",
+      "qed_example_6"
+     ],
+     "require": {
+      "clean": true,
+      "contains": {
+       "of": "statement",
+       "starting": "example"
+      },
+      "min_theorems": 6
+     },
+     "hints": [
+      "Sort the six goals first: numbers only, arithmetic with variables, or cleanup such as + 0 and * 1.",
+      "@video",
+      "In order: decide, omega, omega, simp, simp [h], decide."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "2.1",
+   "module": "2",
+   "outcome": "Prove if-then statements",
+   "assignment": "Eight short if-then proofs",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "P gives P",
+     "at": "intro",
+     "from": {
+      "proof": "ex1"
+     },
+     "expect": [
+      "ex1"
+     ],
+     "hints": [
+      "The goal has one arrow. Start with intro.",
+      "intro hp gives you hp : P, and the goal becomes P.",
+      "intro hp, then exact hp."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Q holds anyway",
+     "at": "intro",
+     "from": {
+      "proof": "ex2"
+     },
+     "expect": [
+      "ex2"
+     ],
+     "hints": [
+      "intro the P, even if you won't need it.",
+      "After intro hp the goal is Q, and hq is right there.",
+      "intro hp, then exact hq."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Use an if-then",
+     "at": "apply",
+     "from": {
+      "proof": "ex3"
+     },
+     "expect": [
+      "ex3"
+     ],
+     "hints": [
+      "The goal is Q, and hpq ends in Q. Work backwards.",
+      "apply hpq leaves the goal P.",
+      "apply hpq, then exact hp."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Modus ponens",
+     "at": "chain",
+     "from": {
+      "proof": "modus_ponens"
+     },
+     "expect": [
+      "modus_ponens"
+     ],
+     "hints": [
+      "The goal has two arrows. What does intro do with each?",
+      "@video",
+      "intro hpq hp, apply hpq, then exact hp."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Two ifs, one needed",
+     "at": "intro",
+     "from": {
+      "proof": "ex5"
+     },
+     "expect": [
+      "ex5"
+     ],
+     "hints": [
+      "Two arrows, so intro two names.",
+      "After intro hp hq the goal is Q.",
+      "intro hp hq, then exact hq."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A chain of two",
+     "at": "chain",
+     "from": {
+      "proof": "ex6"
+     },
+     "expect": [
+      "ex6"
+     ],
+     "hints": [
+      "The goal is R. Which fact ends in R?",
+      "apply hqr leaves Q, and apply hpq leaves P.",
+      "apply hqr, apply hpq, then exact hp."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "An if with two parts",
+     "at": "apply",
+     "from": {
+      "proof": "ex7"
+     },
+     "expect": [
+      "ex7"
+     ],
+     "hints": [
+      "h ends in R, after two if-parts.",
+      "apply h leaves two goals: P, then Q.",
+      "apply h, exact hp, then exact hq."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Swap the order",
+     "at": "payoff",
+     "from": {
+      "proof": "ex8"
+     },
+     "expect": [
+      "ex8"
+     ],
+     "hints": [
+      "Three arrows in the goal: intro three names.",
+      "After intro h hq hp the goal is R, and h takes P first, then Q.",
+      "intro h hq hp, then exact h hp hq."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "2.2",
+   "module": "2",
+   "outcome": "Build and take apart and and or",
+   "assignment": "The distributive laws",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "And over or",
+     "at": "orapart",
+     "from": {
+      "proof": "distrib"
+     },
+     "expect": [
+      "distrib"
+     ],
+     "hints": [
+      "h is an and. Take it apart first.",
+      "@video",
+      "rcases h with ⟨hp, hqr⟩, rcases hqr with hq | hr. First case: left, exact ⟨hp, hq⟩. Second case: right, exact ⟨hp, hr⟩."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "And back again",
+     "at": "build",
+     "from": {
+      "proof": "distrib_back",
+      "given_of": "solution"
+     },
+     "expect": [
+      "distrib_back"
+     ],
+     "hints": [
+      "Now the or is in h. Take it apart first, into two cases.",
+      "In each case, take the and apart with rcases, then build P ∧ (Q ∨ R) with constructor.",
+      "First case: rcases hpq with ⟨hp, hq⟩, constructor, exact hp, left, exact hq. The second case is the same with right."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "2.3",
+   "module": "2",
+   "outcome": "Prove a not, and argue by contradiction",
+   "assignment": "De Morgan's laws",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Not or gives not and not",
+     "at": "provenot",
+     "from": {
+      "proof": "de_morgan_1"
+     },
+     "expect": [
+      "de_morgan_1"
+     ],
+     "hints": [
+      "The goal is an and of two nots. Which tactic splits an and into two goals?",
+      "@video",
+      "constructor. For ¬P: intro hp, apply h, left, exact hp. Then the same for Q, with right."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "Not and not gives not or",
+     "at": "provenot",
+     "from": {
+      "proof": "de_morgan_2"
+     },
+     "expect": [
+      "de_morgan_2"
+     ],
+     "hints": [
+      "The goal ¬(P ∨ Q) is an arrow into False. Start with intro hpq.",
+      "Take h and hpq apart with rcases. hpq gives two cases.",
+      "intro hpq, rcases h with ⟨hnp, hnq⟩, rcases hpq with hp | hq, then exact hnp hp and exact hnq hq."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "2.4",
+   "module": "2",
+   "outcome": "Work with for all and there exists",
+   "assignment": "Even plus even is even",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Even plus even is even",
+     "at": "main",
+     "from": {
+      "proof": "even_add"
+     },
+     "expect": [
+      "even_add"
+     ],
+     "hints": [
+      "Both hypotheses are there-exists facts. Unpack them first.",
+      "@video",
+      "obtain ⟨x, hx⟩ := hm, obtain ⟨y, hy⟩ := hn, refine ⟨x + y, ?_⟩, then omega."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "2.5",
+   "module": "2",
+   "outcome": "Prove statements by cases",
+   "assignment": "The bigger of two numbers, and the absolute value",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "n is at most myMax m n",
+     "at": "main",
+     "from": {
+      "proof": "le_myMax_right",
+      "before": [
+       "myMax"
+      ]
+     },
+     "expect": [
+      "le_myMax_right"
+     ],
+     "hints": [
+      "myMax hides an if. Make it visible first.",
+      "@video",
+      "unfold myMax, by_cases h : m ≤ n. Then rw [ite_eq_left h], exact Nat.le_refl n, and in the other case rw [ite_eq_right h], omega."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "myAbs is never negative",
+     "at": "practice",
+     "from": {
+      "proof": "myAbs_nonneg",
+      "before": [
+       "myAbs"
+      ]
+     },
+     "expect": [
+      "myAbs_nonneg"
+     ],
+     "hints": [
+      "The same steps: unfold, split on the condition of the if, rewrite the if away.",
+      "by_cases h : x < 0. In the first case the goal becomes 0 ≤ -x, and omega knows x < 0.",
+      "unfold myAbs, by_cases h : x < 0, rw [ite_eq_left h], omega, then rw [ite_eq_right h], omega."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "3.1",
+   "module": "3",
+   "outcome": "Find a lemma from the shape of a goal",
+   "assignment": "Find and use five lemmas",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "0 * n = 0",
+     "at": "exact",
+     "from": {
+      "proof": "example 1"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "Lemma names read like their statements. Say 0 * n = 0 in words, then search for it with exact? or Loogle.",
+      "@video",
+      "exact Nat.zero_mul n."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Move the brackets of a product",
+     "at": "loogle",
+     "from": {
+      "proof": "example 2"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "This is associativity, for times.",
+      "The name follows the pattern of Nat.add_assoc.",
+      "exact Nat.mul_assoc x y z."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "From < to ≤",
+     "at": "read",
+     "from": {
+      "proof": "example 3"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "You have m < n and want m ≤ n: a fact that turns lt into le.",
+      "Names read like statements: le, of, lt.",
+      "exact Nat.le_of_lt h."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "x is at most x + y",
+     "at": "loogle",
+     "from": {
+      "proof": "example 4"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "Adding a number on the right never makes x smaller.",
+      "Search Loogle for Nat, ?a ≤ ?a + ?b, or guess from le and add_right.",
+      "exact Nat.le_add_right x y."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Two inequalities make an equation",
+     "at": "exact",
+     "from": {
+      "proof": "example 5"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "m ≤ n and n ≤ m together give m = n. The word for that is antisymmetry.",
+      "Nat.le_antisymm takes h1, then h2.",
+      "exact Nat.le_antisymm h1 h2."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "3.2",
+   "module": "3",
+   "outcome": "Turn the most common errors into fixes",
+   "assignment": "Repair five failing proofs",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "A name Lean does not know",
+     "at": "unknown",
+     "from": {
+      "proof": "example 1"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "Read the first line of the message: which name is unknown?",
+      "The hypothesis is called hxy.",
+      "rw [hxy]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A fact the wrong way round",
+     "at": "mismatch",
+     "from": {
+      "proof": "example 2"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "Compare has type with is expected to have type in the message.",
+      "h says y = x, and the goal is x = y. rw [h] turns each y in the goal into x, and x = x closes by itself.",
+      "rw [h]. exact h.symm works too."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A goal left over",
+     "at": "unsolved",
+     "from": {
+      "proof": "example 3"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "The message lists what is left to prove.",
+      "constructor made two goals, q and p. Only the first is closed.",
+      "Add exact hp as the last line."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A rewrite that finds nothing",
+     "at": "practice",
+     "from": {
+      "proof": "example 4"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "Read the first line of the message: what did rw look for, and is it in the goal?",
+      "The goal x = z has no y, so rw [h2] finds nothing. Which fact changes x? For each rewrite, ask which side of the equation rw looks for.",
+      "rw [h1], then rw [h2]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "One line too many",
+     "at": "unsolved",
+     "from": {
+      "proof": "example 5"
+     },
+     "expect": [
+      "qed_example_1"
+     ],
+     "hints": [
+      "The first rfl closes the goal. What does the message say about the second?",
+      "Delete the second rfl."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "3.3",
+   "module": "3",
+   "outcome": "Ask a question others can answer quickly",
+   "assignment": "Turn a messy file into a minimal example",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Shrink the file to its error",
+     "at": "shrink",
+     "starter": {
+      "of": "statement",
+      "text": true
+     },
+     "solution": {
+      "of": "statement",
+      "blocks": [
+       "half",
+       "half_le"
+      ],
+      "part": "all"
+     },
+     "require": {
+      "error": "omega could not prove the goal:",
+      "max_declarations": 2
+     },
+     "prompt": {
+      "ask": "Someone answers on the Zulip. How do you fix half_le?",
+      "answer": "Unfold half first, so that omega sees x / 2: unfold half, then omega."
+     },
+     "hints": [
+      "Which theorem has the error? Start from that one.",
+      "@video",
+      "Keep def half and theorem half_le with its omega. Delete the rest."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "4.1",
+   "module": "4",
+   "outcome": "Catch a formal statement that misses its meaning",
+   "assignment": "Find the gap in four statements, then state one from scratch",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Find the gap in four statements",
+     "kind": "questions",
+     "at": "practice",
+     "questions": [
+      {
+       "prompt": "Lean accepts t1. What gap does it leave?",
+       "code": "-- \"Every number is smaller than its square.\"\ntheorem t1 : ∀ n : Nat, n ≤ n * n",
+       "options": [
+        "≤ allows equal: for n = 0 and n = 1, n * n is not bigger than n",
+        "It is false for large n",
+        "None: it says exactly the claim"
+       ],
+       "answer": 0,
+       "explanation": "≤ allows equal. For n = 0 and n = 1, n * n is not bigger than n. With < it would be false.",
+       "explanations": [
+        "With < the statement would be false, since 0 * 0 = 0 and 1 * 1 = 1.",
+        "It holds for every n, which is why Lean accepts it.",
+        "The claim says smaller, and ≤ allows equal."
+       ]
+      },
+      {
+       "prompt": "Lean accepts t2. What gap does it leave?",
+       "code": "-- \"Every number is within 5 of 5.\"\ntheorem t2 : ∀ n : Nat, 5 - n ≤ 5",
+       "options": [
+        "5 - n can be negative",
+        "Subtraction stops at 0: 5 - 100 = 0 ≤ 5, and 100 is not within 5 of 5",
+        "It only holds for n ≤ 5"
+       ],
+       "answer": 1,
+       "explanation": "5 - n stops at 0. For n = 100, 5 - 100 = 0 ≤ 5, but 100 is not within 5 of 5.",
+       "explanations": [
+        "Natural numbers stop at 0, so 5 - n is never negative.",
+        "Subtraction of natural numbers stops at 0, so the statement holds for every n and says little.",
+        "It holds for every n, large ones included."
+       ]
+      },
+      {
+       "prompt": "Lean accepts t3. What gap does it leave?",
+       "code": "-- \"Dividing any number by zero gives zero.\"\ntheorem t3 : ∀ x : Nat, x / 0 = 0",
+       "options": [
+        "It is false for x = 0",
+        "Lean cannot divide by zero, so t3 has a sorry",
+        "x / 0 = 0 is Lean's rule for division by zero, and school arithmetic has no such fact"
+       ],
+       "answer": 2,
+       "explanation": "This is Lean's rule for division by zero (x / 0 = 0). School arithmetic leaves x / 0 undefined.",
+       "explanations": [
+        "0 / 0 = 0 in Lean too, so it holds for x = 0.",
+        "Nat.div_zero proves it with no sorry.",
+        "Lean defines x / 0 = 0, so the theorem is about Lean's rule."
+       ]
+      },
+      {
+       "prompt": "Lean accepts t4. What gap does it leave?",
+       "code": "-- \"Some number is at most every number.\"\ntheorem t4 : ∀ n : Nat, ∃ m, m ≤ n",
+       "options": [
+        "∀ comes first, so m may depend on n. The claim needs ∃ first: ∃ m, ∀ n, m ≤ n",
+        "It needs m < n",
+        "None: it says exactly the claim"
+       ],
+       "answer": 0,
+       "explanation": "∀ comes first, so m may depend on n (take m = n, or m = 0). Some number is at most every number needs ∃ first: ∃ m, ∀ n, m ≤ n.",
+       "explanations": [
+        "With ∃ first, one m must work for every n. That is the claim.",
+        "With m < n it would be false for n = 0.",
+        "As written, m may change with n, so take m = n."
+       ]
+      }
+     ],
+     "hints": [
+      "Read each statement aloud, and compare it with the sentence in its comment.",
+      "@video",
+      "Compare word by word: ≤ or <, what 5 - 100 is, what x / 0 is, and which comes first, ∀ or ∃."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "Every number above 0 is one more than some number",
+     "at": "close",
+     "starter": [
+      {
+       "of": "statement",
+       "blocks": [
+        "comment"
+       ]
+      },
+      "theorem pred_exists : _ := by\n  sorry"
+     ],
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "pred_exists"
+      ],
+      "part": "all",
+      "lead": false
+     },
+     "require": {
+      "equivalent": {
+       "theorem": "pred_exists",
+       "statement": "∀ n : Nat, 0 < n → ∃ m, n = m + 1",
+       "tactic": "unfold qed_statement; constructor <;> intro h n hn <;> obtain ⟨m, hm⟩ := h n (by omega) <;> exact ⟨m, by omega⟩"
+      }
+     },
+     "hints": [
+      "Write the sentence piece by piece: for every n, if 0 < n, then there is an m with n = m + 1.",
+      "To prove it, intro n and the fact 0 < n, then give the witness: the number one below n.",
+      "The video's answer: theorem pred_exists : ∀ n : Nat, 0 < n → ∃ m, m + 1 = n, proved by intro n h, then exact ⟨n - 1, by omega⟩."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "4.2",
+   "module": "4",
+   "outcome": "Use #print axioms to find sorry and extra axioms",
+   "assignment": "Audit three proofs",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Audit three proofs",
+     "kind": "questions",
+     "at": "practice",
+     "questions": [
+      {
+       "prompt": "Which of t1, t2 and t3 rest on the standard axioms alone?",
+       "code": "axiom lt_succ' (n : Nat) : n < n + 1\ntheorem helper (n : Nat) : n + 0 = n := by sorry\ntheorem t1 (n : Nat) : n < n + 1 := by omega\ntheorem t2 (n : Nat) : n < n + 1 := by\n  exact lt_succ' n\ntheorem t3 (n : Nat) : n + 0 < n + 1 := by\n  rw [helper]; omega",
+       "options": [
+        "t1 only",
+        "t1 and t2",
+        "t1 and t3",
+        "All three"
+       ],
+       "answer": 0,
+       "explanation": "t1 depends on propext, Classical.choice and Quot.sound. t2 rests on lt_succ', an axiom someone added. t3 rests on sorryAx, from the sorry in helper.",
+       "explanations": [
+        "t1: 't1' depends on axioms: [propext, Classical.choice, Quot.sound].",
+        "t2 depends on lt_succ', an axiom someone added.",
+        "t3 depends on sorryAx: the sorry sits in helper.",
+        "Two of them rest on more than the standard three."
+       ]
+      },
+      {
+       "prompt": "What does #print axioms t2 list?",
+       "options": [
+        "[propext, Classical.choice, Quot.sound]",
+        "[lt_succ']",
+        "[sorryAx]"
+       ],
+       "answer": 1,
+       "explanation": "'t2' depends on axioms: [lt_succ']. Lean accepts an axiom without a proof, and without a warning."
+      },
+      {
+       "prompt": "t3's own proof has no sorry. Why does #print axioms t3 list sorryAx?",
+       "options": [
+        "It uses helper, whose proof is sorry",
+        "omega adds sorryAx",
+        "rw adds sorryAx when it rewrites"
+       ],
+       "answer": 0,
+       "explanation": "#print axioms follows every lemma a proof uses. t3 rewrites with helper, and helper is proved by sorry."
+      }
+     ],
+     "hints": [
+      "Which axioms does each theorem rest on? Lean can tell you.",
+      "@video",
+      "#print axioms follows every lemma a proof uses, so a sorry in helper shows up in the list of t3."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "4.3",
+   "module": "4",
+   "outcome": "Recognize the traps that make a proof say less than it seems",
+   "assignment": "Sort five proofs into real ones and traps",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Real, or a trap?",
+     "kind": "questions",
+     "at": "practice",
+     "questions": [
+      {
+       "prompt": "Real, or a trap? Which trap?",
+       "code": "theorem e1 (n : Nat) (h : n > 5) : n ≠ 3 := by omega",
+       "options": [
+        "Real",
+        "Trap: assumptions that can never hold",
+        "Trap: an extra axiom, such as the one native_decide adds",
+        "Trap: sorry in a helper lemma",
+        "Trap: a definition that is always true"
+       ],
+       "answer": 0,
+       "explanation": "Real. Standard axioms, and its assumption can hold (n = 6)."
+      },
+      {
+       "prompt": "Real, or a trap? Which trap?",
+       "code": "theorem e2 : 2 ^ 32 = 4294967296 := by native_decide",
+       "options": [
+        "Real",
+        "Trap: assumptions that can never hold",
+        "Trap: an extra axiom, such as the one native_decide adds",
+        "Trap: sorry in a helper lemma",
+        "Trap: a definition that is always true"
+       ],
+       "answer": 2,
+       "explanation": "A trap: native_decide. It rests on an extra axiom, so on QED it is Conditional. decide proves it with the kernel alone."
+      },
+      {
+       "prompt": "Real, or a trap? Which trap?",
+       "code": "theorem e3 (n : Nat) (h1 : n < 4) (h2 : n > 9) :\n    n = 7 := by omega",
+       "options": [
+        "Real",
+        "Trap: assumptions that can never hold",
+        "Trap: an extra axiom, such as the one native_decide adds",
+        "Trap: sorry in a helper lemma",
+        "Trap: a definition that is always true"
+       ],
+       "answer": 1,
+       "explanation": "A trap: no n is below 4 and above 9. Lean proves False from these assumptions."
+      },
+      {
+       "prompt": "Real, or a trap? Which trap?",
+       "code": "def Small (n : Nat) := n < 10 ∨ n ≥ 10\ntheorem e4 : Small 1000 := by simp [Small]",
+       "options": [
+        "Real",
+        "Trap: assumptions that can never hold",
+        "Trap: an extra axiom, such as the one native_decide adds",
+        "Trap: sorry in a helper lemma",
+        "Trap: a definition that is always true"
+       ],
+       "answer": 4,
+       "explanation": "A trap: every n is below 10 or at least 10, so Small 1000 says nothing."
+      },
+      {
+       "prompt": "Real, or a trap? Which trap?",
+       "code": "theorem e5 (m n : Nat) : m + n = n + m := by omega",
+       "options": [
+        "Real",
+        "Trap: assumptions that can never hold",
+        "Trap: an extra axiom, such as the one native_decide adds",
+        "Trap: sorry in a helper lemma",
+        "Trap: a definition that is always true"
+       ],
+       "answer": 0,
+       "explanation": "Real. Standard axioms only."
+      }
+     ],
+     "hints": [
+      "Look at each proof in three ways: its axioms, its assumptions, and its definitions.",
+      "@video",
+      "e2: what does native_decide add? e3: can n be below 4 and above 9? e4: read Small for n = 1000."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "4.4",
+   "module": "4",
+   "outcome": "Review a machine-made proof from statement to axioms",
+   "assignment": "Review two machine-made proofs, and fix them",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Which step fails?",
+     "kind": "questions",
+     "at": "plan",
+     "questions": [
+      {
+       "prompt": "Proof A. Which step of the routine fails?",
+       "code": "-- A. Task: reversing a list keeps its length.\ndef rev (xs : List Nat) : List Nat := xs\ntheorem rev_length (xs : List Nat) :\n    (rev xs).length = xs.length := by rfl",
+       "options": [
+        "Step 1: read the statement",
+        "Step 2: check the definitions",
+        "Step 3: #print axioms",
+        "Step 4: look for sorry",
+        "Step 5: run it yourself"
+       ],
+       "answer": 1,
+       "explanation": "rev returns the list unchanged: #eval rev [1, 2, 3] gives [1, 2, 3]. The theorem is true of this rev, and says nothing about reversing."
+      },
+      {
+       "prompt": "Proof B. Which step of the routine fails?",
+       "code": "-- B. Task: n * 2 = n + n, for every n.\naxiom mul_two' (n : Nat) : n * 2 = n + n\ntheorem times_two (n : Nat) : n * 2 = n + n := by\n  rw [mul_two']",
+       "options": [
+        "Step 1: read the statement",
+        "Step 2: check the definitions",
+        "Step 3: #print axioms",
+        "Step 4: look for sorry",
+        "Step 5: run it yourself"
+       ],
+       "answer": 2,
+       "explanation": "#print axioms times_two lists mul_two', an axiom the AI added."
+      }
+     ],
+     "hints": [
+      "Run the review routine on each proof, one step at a time, and stop at the first step that fails.",
+      "@video",
+      "Proof A: what does #eval rev [1, 2, 3] print? Proof B: what does #print axioms times_two list?"
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "Fix A: a rev that reverses",
+     "at": "s2",
+     "starter": {
+      "of": "statement",
+      "blocks": [
+       "rev",
+       "rev_length"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "rev",
+       "rev_length"
+      ],
+      "part": "all",
+      "lead": false,
+      "sep": "\n"
+     },
+     "after": "example (xs : List Nat) :\n    (rev xs).length = xs.length := rev_length xs\nexample : rev [1, 2, 3] = [3, 2, 1] := by rfl",
+     "expect": [
+      "qed_example_1",
+      "qed_example_2"
+     ],
+     "require": {
+      "varies": [
+       "rev"
+      ]
+     },
+     "hints": [
+      "Run #eval rev [1, 2, 3]. Is that the list reversed?",
+      "Define rev with List.reverse, or with recursion. Then rfl no longer proves rev_length.",
+      "The video's fix: def rev (xs : List Nat) : List Nat := xs.reverse, and rev_length by simp [rev]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Fix B: times_two without the axiom",
+     "at": "s3",
+     "from": {
+      "proof": "times_two"
+     },
+     "expect": [
+      "times_two"
+     ],
+     "hints": [
+      "The axiom is gone, so rw [mul_two'] has nothing to use. Which tactic proves arithmetic facts about whole numbers?",
+      "omega."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "4.5",
+   "module": "4",
+   "outcome": "Search Lean, Loogle and QED for a result",
+   "assignment": "Trace one result to its evidence",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Trace one result on QED's registry",
+     "kind": "registry",
+     "at": "qed",
+     "registry": {
+      "fields": [
+       "axioms",
+       "status"
+      ]
+     },
+     "prompt": {
+      "ask": "Find the same result again with Loogle, or in the docs. What did you search for?",
+      "answer": "For Nat.add_comm, the Loogle query Nat, ?m + ?n = ?n + ?m lists Nat.add_comm first, from Init.Data.Nat.Basic. Its statement: Nat.add_comm (n m : Nat) : n + m = m + n."
+     },
+     "hints": [
+      "Open one result on QED's registry and read its page from the top.",
+      "@video",
+      "On the result's page, Axioms lists what it rests on, and the status is the word under the title."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "5.1",
+   "module": "5",
+   "outcome": "Set up Mathlib and find your way around it",
+   "assignment": "Find five topics you know in Mathlib",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "The binomial theorem",
+     "at": "names",
+     "preamble": "import Mathlib",
+     "given": "-- 1. the binomial theorem\ntheorem binomial (x y n : ℕ) :\n    (x + y) ^ n = ∑ m ∈ Finset.range (n + 1), x ^ m * y ^ (n - m) * n.choose m := by",
+     "starter": "  sorry",
+     "solution": "  exact add_pow x y n",
+     "expect": [
+      "binomial"
+     ],
+     "needs": "mathlib",
+     "hints": [
+      "Mathlib names follow the statement. What would you call (x + y) ^ n written out?",
+      "@video",
+      "exact add_pow x y n."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Fermat's little theorem",
+     "at": "map",
+     "preamble": "import Mathlib",
+     "given": "-- 2. Fermat's little theorem\ntheorem fermat_little (p : ℕ) [Fact p.Prime] (a : ZMod p) (ha : a ≠ 0) :\n    a ^ (p - 1) = 1 := by",
+     "starter": "  sorry",
+     "solution": "  exact ZMod.pow_card_sub_one_eq_one ha",
+     "expect": [
+      "fermat_little"
+     ],
+     "needs": "mathlib",
+     "hints": [
+      "Mathlib states it in ZMod p, the integers modulo p.",
+      "Search Loogle for ZMod, ?a ^ (?p - 1) = 1.",
+      "exact ZMod.pow_card_sub_one_eq_one ha."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "The triangle inequality",
+     "at": "names",
+     "preamble": "import Mathlib",
+     "given": "-- 3. the triangle inequality\ntheorem triangle (a b : ℝ) :\n    ‖a + b‖ ≤ ‖a‖ + ‖b‖ := by",
+     "starter": "  sorry",
+     "solution": "  exact norm_add_le a b",
+     "expect": [
+      "triangle"
+     ],
+     "needs": "mathlib",
+     "hints": [
+      "‖a‖ is the norm, the length of a. Read the statement as words, then search Loogle for its shape.",
+      "The name follows the statement: norm, add, le.",
+      "exact norm_add_le a b."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "The square of a sum",
+     "at": "names",
+     "preamble": "import Mathlib",
+     "given": "-- 4. (x + y)^2 = x^2 + 2*x*y + y^2\ntheorem square_of_sum (x y : ℝ) :\n    (x + y) ^ 2 = x ^ 2 + 2 * x * y + y ^ 2 := by",
+     "starter": "  sorry",
+     "solution": "  exact add_sq x y",
+     "expect": [
+      "square_of_sum"
+     ],
+     "needs": "mathlib",
+     "hints": [
+      "Say the left side in words, then search for it with exact? or Loogle.",
+      "The name reads the left side: add, then sq.",
+      "exact add_sq x y."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A theorem of your choice",
+     "at": "map",
+     "preamble": "import Mathlib",
+     "starter": "-- 5. a theorem you know, your choice:\n-- #check it, then state it and prove it with exact.",
+     "solution": "#check intermediate_value_Icc\n\ntheorem ivt (a b : ℝ) (hab : a ≤ b) (f : ℝ → ℝ)\n    (hf : ContinuousOn f (Set.Icc a b)) :\n    Set.Icc (f a) (f b) ⊆ f '' Set.Icc a b := by\n  exact intermediate_value_Icc hab hf",
+     "require": {
+      "clean": true,
+      "min_theorems": 1
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Pick a theorem you can state on paper. mathlib.org lists the undergraduate topics with their Mathlib names.",
+      "#check the name, then state the theorem and close it with exact and that name.",
+      "The video's choice: #check intermediate_value_Icc, the intermediate value theorem."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "5.2",
+   "module": "5",
+   "outcome": "Read and finish a classic proof from Mathlib",
+   "assignment": "The square root of 3 is irrational",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "√3 is irrational",
+     "at": "practice",
+     "from": {
+      "proof": "sqrt_three_irr"
+     },
+     "expect": [
+      "sqrt_three_irr"
+     ],
+     "prompt": {
+      "ask": "Why can't the same proof work for √4?",
+      "answer": "√4 = 2 is a fraction (2 / 1), so the statement Irrational (√4) is false. The proof breaks at its first step: 4 is not prime, so have hp : Nat.Prime 4 cannot be proved."
+     },
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "√3 is irrational because 3 is prime. Mathlib has a lemma for the square root of any prime.",
+      "@video",
+      "The video's proof: have hp : Nat.Prime 3 := by norm_num, have h := hp.irrational_sqrt, then simpa using h."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "5.3",
+   "module": "5",
+   "outcome": "Write a small function and prove what it does",
+   "assignment": "len (xs ++ ys) = len xs + len ys",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "The length of two lists joined",
+     "at": "step",
+     "from": {
+      "proof": "len_append",
+      "before": [
+       "len"
+      ]
+     },
+     "expect": [
+      "len_append"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Induct on xs, the list that len works on.",
+      "@video",
+      "The video's proof: induction xs with, simp [len] in the nil case, then simp [len, ih] and omega in the cons case."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "5.4",
+   "module": "5",
+   "outcome": "Follow a real certification from statement to kernels",
+   "assignment": "Check one QED entry's statement, axioms and kernels",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Check one verified result",
+     "kind": "registry",
+     "at": "practice",
+     "registry": {
+      "fields": [
+       "axioms",
+       "kernels"
+      ]
+     },
+     "prompt": {
+      "ask": "What does the result's statement say, in words?",
+      "answer": "For the video's example, Nat.exists_infinite_primes: for every n there is a prime p with n ≤ p, so there are infinitely many primes. Its axioms are propext, Classical.choice and Quot.sound, with no sorryAx."
+     },
+     "hints": [
+      "Pick one verified result on QED and open its page.",
+      "@video",
+      "On the entry's page, the strip under the title has one square per kernel of the run."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "C.1",
+   "module": "C",
+   "outcome": "Pick a theorem, a program or a proof to review, sized to a few weeks",
+   "assignment": "A one-page plan",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Write your plan",
+     "at": "planfile",
+     "starter": "-- Your plan. For each result you will prove:\n-- a comment in plain words, then its statement with sorry for the proof.\n-- Give every definition its real body.\n-- What it says, in plain words:\n-- theorem my_result : True := by\n--   sorry",
+     "solution": {
+      "of": "solution",
+      "text": true
+     },
+     "require": {
+      "sorry": true,
+      "min_theorems": 1
+     },
+     "hints": [
+      "First list the results you will prove, and the definitions each one needs.",
+      "@video",
+      "Above each statement, a comment in plain words. Then the statement, with sorry for its proof. Leave proofs as sorry, never definitions: give every def its real body, because the next episodes compare your statements with this plan. The video's plan: pay and seven."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "C.2",
+   "module": "C",
+   "outcome": "Work from an outline to a complete proof",
+   "assignment": "Your project, outlined and filled",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 3,
+     "title": "Build your project",
+     "at": "outline",
+     "from": {
+      "file": true
+     },
+     "require": {
+      "sorry": true,
+      "plan_of": "C.1.1"
+     },
+     "hints": [
+      "Before you fill any proof, outline it: the steps you would write on paper, each a have that ends in sorry.",
+      "@video",
+      "The video's pay: have hr : n % 3 = 0 ∨ n % 3 = 1 ∨ n % 3 = 2 := by omega, rcases hr, and one exact ⟨x, y, by omega⟩ per case."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "C.3",
+   "module": "C",
+   "outcome": "Run every check and earn the certificate",
+   "assignment": "Submit your project for the certificate",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Submit your project",
+     "at": "check2",
+     "from": {
+      "file": true
+     },
+     "require": {
+      "plan_of": "C.1.1"
+     },
+     "hints": [
+      "Three checks before you submit: the file, the axioms, the statements.",
+      "@video",
+      "Check 1: no red and no orange in any file. Check 2: no sorryAx in #print axioms. Check 3: reread each statement against its comment."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.1",
+   "module": "M",
+   "outcome": "Prove facts about images and preimages",
+   "assignment": "Images and preimages, with injective and surjective f",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "The image of the preimage, for a surjective f",
+     "at": "ext",
+     "from": {
+      "proof": "image_preimage_of_surj"
+     },
+     "expect": [
+      "image_preimage_of_surj"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Two sets are equal when they have the same elements. Which tactic says that?",
+      "@video",
+      "The video's proof: ext y, constructor. First: intro hy, rw [Set.mem_image] at hy, obtain ⟨x, hx, hxy⟩ := hy, rw [← hxy], exact hx. Then: intro hy, obtain ⟨x, rfl⟩ := hf y, exact ⟨x, hy, rfl⟩."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "The preimage of the image, for an injective f",
+     "at": "proof",
+     "from": {
+      "proof": "preimage_image_of_inj"
+     },
+     "expect": [
+      "preimage_image_of_inj"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Start with ext x and constructor, as before.",
+      "From left to right you get y ∈ s with f y = f x. Injectivity turns that into y = x: hf hfy.",
+      "The video's proof: intro hx, rw [Set.mem_preimage, Set.mem_image] at hx, obtain ⟨y, hy, hfy⟩ := hx, rw [← hf hfy], exact hy. Then: intro hx, rw [Set.mem_preimage], exact ⟨x, hx, rfl⟩."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.2",
+   "module": "M",
+   "outcome": "Prove inequalities over the reals",
+   "assignment": "Six inequalities",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Add up two facts",
+     "at": "lin",
+     "from": {
+      "proof": "ineq1"
+     },
+     "expect": [
+      "ineq1"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Two facts, added up, give the goal.",
+      "linarith."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A sum of positive parts",
+     "at": "pos",
+     "from": {
+      "proof": "ineq2"
+     },
+     "expect": [
+      "ineq2"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Every part is a square, a fourth power or 1. Which tactic reads the shape?",
+      "positivity."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "A product and a quotient",
+     "at": "pos",
+     "from": {
+      "proof": "ineq3"
+     },
+     "expect": [
+      "ineq3"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "x and y are positive. So are x * y and x / y.",
+      "positivity."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "Find the square",
+     "at": "famous",
+     "from": {
+      "proof": "ineq4"
+     },
+     "expect": [
+      "ineq4"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Try linarith first. When it gives up, it needs one more fact.",
+      "@video",
+      "linarith [sq_nonneg (x - 2)]."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "The famous one",
+     "at": "famous",
+     "from": {
+      "proof": "ineq5"
+     },
+     "expect": [
+      "ineq5"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Try linarith first. When it gives up, it needs one more fact.",
+      "@video",
+      "linarith [sq_nonneg (x - y)]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Multiply two facts",
+     "at": "nlin",
+     "from": {
+      "proof": "ineq6"
+     },
+     "expect": [
+      "ineq6"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "x - 1 ≥ 0 and y - 1 ≥ 0. Their product is never negative either.",
+      "nlinarith."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.3",
+   "module": "M",
+   "outcome": "Read and rebuild a classic Mathlib proof",
+   "assignment": "A guided proof with three gaps",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Fill the three gaps",
+     "at": "contra",
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import",
+       "open"
+      ],
+      "sep": "\n"
+     },
+     "from": {
+      "proof": "euclid_lt"
+     },
+     "expect": [
+      "euclid_lt"
+     ],
+     "needs": "mathlib",
+     "hints": [
+      "Read the three sorrys in order. Each one is a fact the proof needs about p.",
+      "@video",
+      "The video's gaps: minFac_prime (by omega), dvd_factorial pp.pos h, and pp.not_dvd_one ((Nat.dvd_add_right h1).1 h2)."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.4",
+   "module": "M",
+   "outcome": "Use groups and rings as Mathlib defines them",
+   "assignment": "Right cancellation from the group rules",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Cancel on the right",
+     "at": "build1",
+     "from": {
+      "proof": "cancel_right"
+     },
+     "expect": [
+      "cancel_right"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Work on y alone: write y as y * 1, and 1 as x * x⁻¹.",
+      "@video",
+      "rw [← mul_one y, ← mul_inv_cancel x, ← mul_assoc, h], then rw [mul_assoc, mul_inv_cancel, mul_one]."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.5",
+   "module": "M",
+   "outcome": "Prove a limit from the epsilon definition",
+   "assignment": "Two limits",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "1 / (2n + 1) tends to 0",
+     "at": "choose",
+     "from": {
+      "proof": "lim1"
+     },
+     "expect": [
+      "lim1"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Start as for 1 / (n + 1): intro ε hε, then find an N with 1 / ε < N.",
+      "@video",
+      "The video's proof: have h : (N : ℝ) ≤ n := by exact_mod_cast hn, have h0 : (0 : ℝ) ≤ n := by positivity, rw [abs_of_pos (by positivity)], rw [one_div_lt (by positivity) hε], then linarith."
+     ]
+    },
+    {
+     "stars": 2,
+     "title": "5 + 1 / (n + 1) tends to 5",
+     "at": "estimate",
+     "from": {
+      "proof": "lim2"
+     },
+     "expect": [
+      "lim2"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Simplify first: 5 + 1 / (n + 1) - 5 is 1 / (n + 1).",
+      "have e : 5 + 1 / ((n : ℝ) + 1) - 5 = 1 / ((n : ℝ) + 1) := by ring, then rw [e], and go on as in lim1.",
+      "The video's proof: as lim1, with rw [e, abs_of_pos (by positivity)], rw [one_div_lt (by positivity) hε], then linarith."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.6",
+   "module": "M",
+   "outcome": "Let automation suggest steps, and judge the result",
+   "assignment": "One statement, by hand and by automation",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "By hand",
+     "at": "simp",
+     "from": {
+      "proof": "by_hand"
+     },
+     "expect": [
+      "by_hand"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "The length of a joined list is a sum. Which lemma says so?",
+      "List.length_append gives xs.length + ys.length. Then the two sides differ only in order.",
+      "rw [List.length_append, Nat.add_comm]."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "By automation",
+     "at": "try",
+     "from": {
+      "proof": "by_machine"
+     },
+     "expect": [
+      "by_machine"
+     ],
+     "prompt": {
+      "ask": "What does each proof rely on?",
+      "answer": "Both use List.length_append. By hand, Nat.add_comm swaps the sum; in the automated proof, omega does that step. #print axioms shows no sorryAx for either."
+     },
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Ask simp? or try? what they would do, and keep a line you understand.",
+      "simp only [List.length_append], then omega."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "M.7",
+   "module": "M",
+   "outcome": "Follow Mathlib's naming, style and review conventions",
+   "assignment": "Name a lemma, then review a pull request",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Give it its Mathlib name",
+     "at": "names",
+     "from": {
+      "proof": "name_me"
+     },
+     "expect": [
+      "name_me"
+     ],
+     "preamble": {
+      "of": "solution",
+      "blocks": [
+       "import"
+      ]
+     },
+     "needs": "mathlib",
+     "hints": [
+      "Read the conclusion 0 ≤ x * y in words, then guess the name.",
+      "@video",
+      "exact mul_nonneg hx hy."
+     ]
+    },
+    {
+     "stars": 1,
+     "title": "Its name in Mathlib",
+     "kind": "questions",
+     "at": "names",
+     "questions": [
+      {
+       "prompt": "What is name_me called in Mathlib?",
+       "code": "theorem name_me (x y : ℝ) (hx : 0 ≤ x) (hy : 0 ≤ y) :\n    0 ≤ x * y",
+       "options": [
+        "mul_pos",
+        "mul_nonneg",
+        "nonneg_mul"
+       ],
+       "answer": 1,
+       "explanation": "mul_nonneg: 0 ≤ a → 0 ≤ b → 0 ≤ a * b.",
+       "explanations": [
+        "mul_pos needs 0 < x and 0 < y, and gives 0 < x * y.",
+        "The conclusion is 0 ≤ x * y: nonneg, of a mul.",
+        "Mathlib names the operation first: mul, then nonneg."
+       ]
+      }
+     ],
+     "hints": [
+      "Read the conclusion 0 ≤ x * y: it says a product is nonnegative."
+     ]
+    },
+    {
+     "stars": 3,
+     "title": "Review a pull request in Mathlib's queue",
+     "kind": "pullrequest",
+     "at": "review",
+     "pull_request": {
+      "repository": "leanprover-community/mathlib4",
+      "roles": [
+       "reviewed",
+       "opened"
+      ]
+     },
+     "hints": [
+      "Mathlib's review queue lists the pull requests that wait for review. Start with style and documentation.",
+      "Be kind and specific: say what is good, explain each suggestion, and link to the guide. Open a pull request of your own only for a real improvement."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.1",
+   "module": "P",
+   "outcome": "Write and run small functions",
+   "assignment": "Three functions with tests",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Write triple, perimeter and minutes",
+     "at": "test",
+     "starter": {
+      "of": "statement",
+      "blocks": [
+       "triple",
+       "perimeter",
+       "minutes"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "after": {
+      "of": "statement",
+      "blocks": [
+       "example 1",
+       "example 2",
+       "example 3"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "triple",
+       "perimeter",
+       "minutes"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3"
+     ],
+     "require": {
+      "varies": [
+       "triple",
+       "perimeter",
+       "minutes"
+      ]
+     },
+     "hints": [
+      "Each function is one line of arithmetic. Check the tests below your code: they say what each must give.",
+      "@video",
+      "triple n is 3 * n, perimeter w h is 2 * (w + h), and minutes hrs mins is 60 * hrs + mins."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.2",
+   "module": "P",
+   "outcome": "Define functions by pattern matching",
+   "assignment": "length, sum and product",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Write len, sum and product",
+     "at": "build",
+     "starter": {
+      "of": "statement",
+      "blocks": [
+       "len",
+       "sum",
+       "product"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "after": {
+      "of": "statement",
+      "blocks": [
+       "example 1",
+       "example 2",
+       "example 3"
+      ],
+      "part": "all",
+      "sep": "\n"
+     },
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "len",
+       "sum",
+       "product"
+      ],
+      "part": "all"
+     },
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3"
+     ],
+     "require": {
+      "varies": [
+       "len",
+       "sum",
+       "product"
+      ]
+     },
+     "hints": [
+      "Each function needs one line for the empty list and one for x :: xs.",
+      "@video",
+      "The video's product: | [] => 1 and | x :: xs => x * product xs."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.3",
+   "module": "P",
+   "outcome": "Model data with a structure",
+   "assignment": "Turning a rectangle keeps its perimeter",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Turning keeps the perimeter",
+     "at": "proof",
+     "from": {
+      "proof": "perimeter_turn",
+      "before": [
+       "Rect",
+       "Rect.turn",
+       "Rect.perimeter"
+      ]
+     },
+     "expect": [
+      "perimeter_turn"
+     ],
+     "hints": [
+      "turn swaps width and height. What does r.turn.perimeter become when you write it out?",
+      "@video",
+      "show 2 * (r.height + r.width) = 2 * (r.width + r.height), then omega."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.4",
+   "module": "P",
+   "outcome": "Read and fix termination errors",
+   "assignment": "Repair two definitions",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 2,
+     "title": "Repair halve and logb",
+     "at": "gcd",
+     "starter": {
+      "of": "statement",
+      "text": true
+     },
+     "after": "example : halve 20 = [20, 10, 5, 2, 1] := by simp [halve]\nexample : halve 0 = [] := by simp [halve]\nexample : logb 10 1234 = 3 := by simp [logb]\nexample : logb 10 5 = 0 := by simp [logb]",
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "halve",
+       "logb"
+      ],
+      "part": "all"
+     },
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3",
+      "qed_example_4"
+     ],
+     "require": {
+      "varies": [
+       "halve",
+       "logb"
+      ]
+     },
+     "hints": [
+      "Read Lean's message for each definition: what can't it show?",
+      "@video",
+      "halve: if n = 0 then [] else n :: halve (n / 2). logb: add termination_by n, then decreasing_by exact Nat.div_lt_self (by omega) (by omega)."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.5",
+   "module": "P",
+   "outcome": "Prove that insertion sort returns a sorted permutation",
+   "assignment": "The permutation half",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 3,
+     "title": "Inserting, then sorting, gives a permutation",
+     "at": "lemma",
+     "given": {
+      "of": "statement",
+      "blocks": [
+       "ins",
+       "sort"
+      ],
+      "part": "all"
+     },
+     "starter": {
+      "of": "statement",
+      "blocks": [
+       "ins_perm",
+       "sort_perm"
+      ],
+      "part": "all"
+     },
+     "solution": {
+      "of": "solution",
+      "blocks": [
+       "ins_perm",
+       "sort_perm"
+      ],
+      "part": "all"
+     },
+     "after": "example (x : Nat) (ys : List Nat) :\n    List.Perm (ins x ys) (x :: ys) := ins_perm x ys\nexample (xs : List Nat) :\n    List.Perm (sort xs) xs := sort_perm xs",
+     "expect": [
+      "qed_example_1",
+      "qed_example_2"
+     ],
+     "hints": [
+      "Prove ins_perm first, by induction on ys; sort_perm then uses it.",
+      "@video",
+      "sort_perm: induction xs with, exact List.Perm.nil, then exact (ins_perm x (sort xs)).trans (List.Perm.cons x ih)."
+     ]
+    }
+   ]
+  },
+  {
+   "code": "P.6",
+   "module": "P",
+   "outcome": "Turn tests into general statements",
+   "assignment": "Three Exercism tasks, proved",
+   "youtube": null,
+   "published": null,
+   "tasks": [
+    {
+     "stars": 3,
+     "title": "Leap, Reverse List and Hamming",
+     "at": "prove",
+     "starter": {
+      "of": "statement",
+      "text": true
+     },
+     "solution": {
+      "of": "solution",
+      "text": true
+     },
+     "after": "example : isLeap 2000 = true := by decide\nexample : isLeap 1900 = false := by decide\nexample : isLeap 2024 = true := by decide\nexample : isLeap 2023 = false := by decide\nexample : rev [1, 2, 3] = [3, 2, 1] := by decide\nexample : hamming [1, 2, 3] [1, 5, 3] = 1 := by decide\nexample (y : Nat) (h : y % 400 = 0) :\n    isLeap y = true := leap_of_400 y h\nexample (xs : List Nat) :\n    rev xs = xs.reverse := rev_eq xs\nexample (xs : List Nat) :\n    hamming xs xs = 0 := hamming_self xs",
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3",
+      "qed_example_4",
+      "qed_example_5",
+      "qed_example_6",
+      "qed_example_7",
+      "qed_example_8",
+      "qed_example_9"
+     ],
+     "require": {
+      "varies": [
+       "isLeap",
+       "rev",
+       "hamming"
+      ]
+     },
+     "hints": [
+      "Write each function first, and test it with example ... := by decide, as in the video.",
+      "@video",
+      "The video's hamming: | x :: xs, y :: ys => (if x = y then 0 else 1) + hamming xs ys, and | _, _ => 0."
+     ]
+    }
+   ]
+  }
+ ]
+}

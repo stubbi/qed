@@ -61,8 +61,8 @@ fn statements_read_as_lean_prints_them() {
     let env = Environment::read(Path::new(&path)).expect("read QED_TEST_ENV");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statements/Stmt.lean");
     let (x, described) = exported(&env, "Stmt", &src);
-    let listed = list(&x, &described, &["Stmt".to_string()], &[]).unwrap();
-    assert!(list(&x, &described, &["Other".to_string()], &[]).is_err());
+    let listed = list(&x, &described, &["Stmt".to_string()], &[], false).unwrap();
+    assert!(list(&x, &described, &["Other".to_string()], &[], false).is_err());
     let expected = [
         ("Stmt.add_comm'", "∀ (a b : Nat), a + b = b + a"),
         // Lean writes `∃ n, n > 5`: QED shows the type of every `∃` variable, which nothing else in
@@ -345,7 +345,7 @@ fn sorry_in_a_statement_is_found_in_the_export_not_the_text() {
     let src =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/open_statements/Holes.lean");
     let (x, described) = exported(&env, "Holes", &src);
-    let listed = list(&x, &described, &["Holes".to_string()], &[]).unwrap();
+    let listed = list(&x, &described, &["Holes".to_string()], &[], false).unwrap();
     let facts = |name: &str| {
         let d = listed
             .iter()

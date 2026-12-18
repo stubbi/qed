@@ -28,6 +28,9 @@ pub struct DeclarationRow {
     pub sorry_in_statement: bool,
     /// Its own proof mentions `sorryAx`.
     pub sorry_in_proof: bool,
+    /// For a course draft: the closure hash of the constant (`qed-verify`,
+    /// `Listed::closure_sha256`). None for other runs.
+    pub closure_sha256: Option<String>,
 }
 
 pub struct Recorded {
@@ -100,6 +103,7 @@ async fn insert_declarations(
         let docs: Vec<Option<String>> = chunk.iter().map(|d| d.docstring.clone()).collect();
         let uses: Vec<serde_json::Value> =
             chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
+        let closure: Vec<Option<String>> = chunk.iter().map(|d| d.closure_sha256.clone()).collect();
         let stmts = col(&|d| d.statement_sha256.clone());
         let kernels: Vec<serde_json::Value> = js
             .iter()
@@ -112,13 +116,14 @@ async fn insert_declarations(
         // Names are unique in one export, so the returned rows are matched by name.
         let got: Vec<(String, Uuid)> = sqlx::query_as(
             "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256, kernels)
+                                       docstring, uses, statement_sha256, kernels, closure_sha256)
              select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
                     array(select jsonb_array_elements_text(u.axioms)), u.doc,
-                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels, u.closure
              from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
-                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
-                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[], $14::text[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels,
+                       closure)
              returning name, id",
         )
         .bind(vid)
@@ -134,6 +139,7 @@ async fn insert_declarations(
         .bind(&uses)
         .bind(&stmts)
         .bind(&kernels)
+        .bind(&closure)
         .fetch_all(&mut **tx)
         .await?;
         let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
@@ -329,6 +335,21 @@ async fn private_dependency_owner(
         "the selected dependency trial has no matching private owner, batch, job and run"
     );
     Ok(Some(owner_id))
+}
+
+/// Record what the constants of a course draft's own module refer to, beside its verification
+/// and in the same transaction (`qed-verify`, `analysis::module_graph`; ADR 0014).
+pub async fn insert_module_graph(
+    tx: &mut Transaction<'_, Postgres>,
+    verification: Uuid,
+    graph: &crate::learn_rules::ModuleGraph,
+) -> anyhow::Result<()> {
+    sqlx::query("insert into module_graphs (verification_id, graph) values ($1, $2)")
+        .bind(verification)
+        .bind(serde_json::to_value(graph)?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Record a sealed run. `project_id` is the project the candidate belongs to (for a pair, the
@@ -910,6 +931,7 @@ mod tests {
                 uses: vec!["True".into()],
                 sorry_in_statement: false,
                 sorry_in_proof: false,
+                closure_sha256: None,
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -976,6 +998,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         };
         let mut tx = worker_tx(&pool).await;
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -1082,6 +1105,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         }];
         let r = record(&mut tx, run, None, None, &a, &rows, &[])
             .await
@@ -1182,6 +1206,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         }
     }
 

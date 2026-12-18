@@ -40,6 +40,9 @@ pub struct AppState {
     pub github: Option<Arc<dyn crate::identity::GitHub>>,
     /// Sign-in with an email code, when a mail service is configured.
     pub mailer: Option<Arc<dyn crate::identity::Mailer>>,
+    /// GitHub's pull requests, for the course's pull-request tasks. Without the App's
+    /// credentials it asks GitHub unauthenticated.
+    pub pulls: Arc<dyn crate::pulls::PullRequests>,
     /// The log signing keys the worker published in `signing_keys`.
     published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
@@ -56,6 +59,8 @@ pub struct AppState {
     pub avatar_decodes: Arc<tokio::sync::Semaphore>,
     /// How many pictures the process fetches from GitHub, an hour and at once.
     pub avatar_budget: crate::avatar::budget::FetchBudget,
+    /// When QED last asked GitHub again about a course finding that waits, by finding.
+    finding_retries: Mutex<HashMap<uuid::Uuid, Instant>>,
 }
 
 /// Pictures QED decodes at the same time.
@@ -89,8 +94,14 @@ impl AppState {
             Arc::new(crate::identity::Resend::new(key, cfg.mail_from.clone()))
                 as Arc<dyn crate::identity::Mailer>
         });
+        // Start-up: a site that cannot build an HTTP client with a timeout must not start.
+        let pulls = Arc::new(
+            crate::pulls::GitHubPulls::new(cfg.github_app.clone())
+                .expect("an HTTP client for GitHub with a timeout"),
+        ) as Arc<dyn crate::pulls::PullRequests>;
         AppState {
             github,
+            pulls,
             mailer,
             db,
             cfg,
@@ -102,7 +113,7 @@ impl AppState {
             registry_packages: None,
             downloads: Arc::default(),
             dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            course: Arc::new(crate::course::Course::builtin()),
+            course: Arc::new(crate::course::Course::for_site()),
             live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
@@ -115,7 +126,29 @@ impl AppState {
             avatar_fetches: Mutex::new(HashMap::new()),
             avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
             avatar_budget: crate::avatar::budget::FetchBudget::default(),
+            finding_retries: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether to ask GitHub again about a waiting finding now: at most once a minute each, so
+    /// that an outage does not slow every progress read.
+    pub fn finding_retry_due(&self, finding: uuid::Uuid) -> bool {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut m = self
+            .finding_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, t| now.duration_since(*t) < MINUTE);
+        }
+        if m.get(&finding)
+            .is_some_and(|t| now.duration_since(*t) < MINUTE)
+        {
+            return false;
+        }
+        m.insert(finding, now);
+        true
     }
 
     /// Whether to ask GitHub about `login`'s unclaimed work now: at most once an hour per login.

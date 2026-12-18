@@ -119,6 +119,7 @@ async fn finish(
         uses: vec![],
         sorry_in_statement: false,
         sorry_in_proof: false,
+        closure_sha256: None,
     };
     let mut tx = pool.begin().await.unwrap();
     let recorded = record::record(

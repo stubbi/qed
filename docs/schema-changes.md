@@ -3,6 +3,59 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0433_certificate_record.sql (site, 18 Dec 2026)
+
+New nullable column `certificates.record` (jsonb): how the work happened, computed from the
+learner's rows when the certificate is issued (`worked_from`, `worked_to`, `checks`,
+`first_check`, `lean_tasks`) and the check that submitted the final project (`project`: `task`,
+`check`, `title`). Null on every existing certificate; their page shows no record. Its check
+(`certificates_record_check`, a JSON object or null) is added `not valid`, so the migration does
+not scan the table. Writer: the site, as before. No verdict or attestation changes.
+
+## 0432_learn_project_fingerprint.sql (site, 18 Dec 2026)
+
+`learner_checks.outcome` may also be `same_project`: the course's final submission sent by
+another learner earlier with the same project, and solved. New columns on `learner_solved`:
+`project_sha256`, the fingerprint of the project a solved final submission judged
+(docs/learn.md), and `project_submitted_at`, when its check was sent; both null for every other
+task and for older rows. Its check (`learner_solved_project_sha256_check`, 64 lowercase hex
+digits) and the widened outcome check are added `not valid`, so the migration does not scan
+either table under its lock. New partial index `learner_solved_project` on `(course, task,
+project_sha256)` for the lookup, built before `learner_checks` is locked. Writer: the site, as
+before. No verdict or attestation changes.
+
+## 0431_course_module_graphs.sql (engine, 18 Dec 2026)
+
+New column `declarations.closure_sha256`: the Merkle hash of a constant and everything it refers
+to, transitively. New table `module_graphs`: one row per verification of a course draft, with each
+constant its own module adds, auxiliary and unlisted ones included, and the constants it refers to
+directly. Both are written for course drafts only (docs/verification.md, Listing); null or absent
+for other runs and older rows. Writer: the worker, in the transaction that records the run.
+`module_graphs` is evidence: the worker appends and never changes a row. The column's check
+(`declarations_closure_sha256_check`, 64 lowercase hex digits) is added `not valid`, so the
+migration does not scan `declarations` under its lock; every existing row is null. No verdict or
+attestation changes.
+
+## 0430_learn_outcomes.sql (site, 18 Dec 2026)
+
+`learner_checks.outcome` may also be `warnings`, `forbidden`, `other_error`, `not_minimal`,
+`not_equivalent` and `plan_changed`, the outcomes of `qed_core::learn_rules::evaluate`. New
+column `region_end`: the first line after the learner's region, so messages and declarations are
+placed inside or outside it; null on older rows, whose region runs to the end of the file.
+Both checks are added `not valid`, so the migration does not scan the table under its lock.
+Writer: the site, as before. No verdict or attestation changes.
+
+## 0429_learn_requirements.sql (site, 18 Dec 2026)
+
+Course tasks of four kinds. `learner_checks.reference_id` may be null: a task with requirements is
+judged on the learner's own file. New columns on `learner_checks`: `expect` (the declarations the
+task asks for), `requirements` (the snapshot judged, default `{}`) and `region_sha256` (the part
+of the file the learner wrote). Existing rows are proof checks with a reference and are unchanged.
+New table `learner_answers` (`learner_id`, `course`, `task`, `task_sha256`, `answered_at`): a
+question task answered right. New table `learner_findings` (`kind` registry or pull_request,
+`subject`, `answers`, `state` pending, solved, wrong or waiting, `detail`, `verification_id`,
+`created_at`, `settled_at`): what a learner sent for a registry or pull request task. Writer: the
+site, which has insert and update on both. No verdict or attestation changes.
 ## 0428_signed_in_home.sql (site, 18 Dec 2026)
 
 What the signed-in home at `/` reads (`crates/qed-web/src/pages/feed.rs`), each inside one project

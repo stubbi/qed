@@ -309,7 +309,7 @@ async fn run(
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s, false).await,
     };
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
