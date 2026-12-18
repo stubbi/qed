@@ -583,7 +583,9 @@ primitive fails there first.
 CI does this in the verify image for every core environment a pull request adds or changes
 (`scripts/qualify-environments.sh`, in the job `image (verify)`). It also replays the release's own
 `Init` with every kernel of the environment, and its log gives each kernel's verdict, time and
-memory.
+memory. The corpora run each step in bubblewrap, so the attacks that check containment are real
+checks. `n10_dependency_adds_false` runs without it: its fetch step needs a network, which
+bubblewrap gives through slirp4netns, and the image does not carry slirp4netns.
 
 ### Add a Lean release
 
