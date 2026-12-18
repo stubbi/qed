@@ -102,28 +102,12 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
     .fetch_all(pool)
     .await?;
 
-    // Grouped once: a count per toolchain, not a probe per toolchain.
-    let listed: Vec<(String, i64)> = sqlx::query_as(
-        "select e.toolchain, count(*)
-         from theorems t
-         join projects p on p.id = t.project_id and p.visibility = 'public'
-         join verifications v on v.id = t.latest_verification_id
-         join builds b on b.id = v.build_id
-         join environments e on e.id = coalesce(v.environment_id, b.environment_id)
-         where t.status in ('verified', 'conditional') and t.visibility = 'public'
-         group by e.toolchain",
-    )
-    .fetch_all(pool)
-    .await?;
-    let runs: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
-        "select e.toolchain, max(v.finished_at)
-         from verifications v
-         join environments e on e.id = v.environment_id
-         where coalesce(v.attestation->>'fixture', 'false') <> 'true'
-         group by e.toolchain",
-    )
-    .fetch_all(pool)
-    .await?;
+    // Counted by the worker's refresh (`web_toolchain_stats`), not per request: a count over every
+    // listed theorem grows with the registry.
+    let stats: Vec<(String, i64, Option<DateTime<Utc>>)> =
+        sqlx::query_as("select toolchain, listed, last_run from web_toolchain_stats")
+            .fetch_all(pool)
+            .await?;
     let demand: Vec<DemandRow> = sqlx::query_as(
         "select d.toolchain,
                 count(distinct d.account_id) filter (
@@ -145,11 +129,19 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
             .fetch_all(pool)
             .await?;
 
-    let listed: HashMap<_, _> = listed.into_iter().collect();
-    let runs: HashMap<_, _> = runs.into_iter().collect();
+    let listed: HashMap<_, _> = stats.iter().map(|(t, n, _)| (t.clone(), *n)).collect();
+    let runs: HashMap<_, _> = stats
+        .into_iter()
+        .filter_map(|(t, _, r)| r.map(|r| (t, r)))
+        .collect();
     let demand: HashMap<_, _> = demand
         .into_iter()
         .map(|d| (d.toolchain.clone(), d))
+        .collect();
+    let asked_in_window: std::collections::HashSet<_> = demand
+        .values()
+        .filter(|d| d.recent_asks > 0)
+        .map(|d| d.toolchain.clone())
         .collect();
     let now = Utc::now();
     let window = chrono::Duration::days(WINDOW_DAYS);
@@ -189,8 +181,8 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
         let (state, reason) = match kind {
             ToolchainKind::Unsupported(why) => (State::Unsupported, Some(why.to_string())),
             _ if accounts >= WANTED_AT_ACCOUNTS => (State::Onboarding, None),
-            _ if accounts >= 1 => (State::Requested, None),
-            // Only anonymous or very new accounts asked: nothing to show yet.
+            // An ask in the window, even from an anonymous or young account, is shown.
+            _ if asked_in_window.contains(&asked) => (State::Requested, None),
             _ => continue,
         };
         out.push(Toolchain {
@@ -402,6 +394,82 @@ mod tests {
         ask(&pool, "leanprover/lean4:v4.99.0", 1, 2).await;
         let t = find(&list(&pool).await.unwrap(), "v4.99.0").clone();
         assert_eq!((t.state, t.accounts_asking), (State::Requested, 2));
+    }
+
+    #[tokio::test]
+    async fn a_young_account_ask_is_listed_as_requested() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4:v4.99.0", 1, 2).await;
+        record_demand(&pool, "leanprover/lean4:v4.98.0", None, "native")
+            .await
+            .unwrap();
+        let l = list(&pool).await.unwrap();
+        let t = find(&l, "v4.99.0");
+        assert_eq!(
+            (t.state, t.accounts_asking, t.accounts_needed),
+            (State::Requested, 0, 3)
+        );
+        assert_eq!(find(&l, "v4.98.0").state, State::Requested);
+    }
+
+    #[tokio::test]
+    async fn listed_and_last_run_come_from_the_refreshed_view() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        env(&pool, "leanprover/lean4:v4.33.1", "{}", "[]", 1).await;
+        let source = "s".to_string();
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'repository')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let project: Uuid = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name) values ('p', $1, 'p') returning id",
+        )
+        .bind(&source)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let env_id = "leanprover/lean4:v4.33.1-{}-1";
+        let build: Uuid = sqlx::query_scalar(
+            "insert into builds (project_id, commit, environment_id, toolchain)
+             values ($1, 'c', $2, 't') returning id",
+        )
+        .bind(project)
+        .bind(env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let v: Uuid = sqlx::query_scalar(
+            "insert into verifications (build_id, environment_id, verifier_version, started_at,
+                                        finished_at, result, attestation, attestation_sha256)
+             values ($1, $2, 'v', now(), now(), 'pass', '{}', 'x') returning id",
+        )
+        .bind(build)
+        .bind(env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for (i, status) in ["verified", "conditional", "failed"].iter().enumerate() {
+            sqlx::query(
+                "insert into theorems (project_id, name, slug, status, latest_verification_id)
+                 values ($1, $2, $2, $3, $4)",
+            )
+            .bind(project)
+            .bind(format!("n{i}"))
+            .bind(status)
+            .bind(v)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(find(&list(&pool).await.unwrap(), "v4.33.1").listed, 0);
+        crate::read::stats::refresh(&pool).await.unwrap();
+        let t = find(&list(&pool).await.unwrap(), "v4.33.1").clone();
+        assert_eq!(t.listed, 2);
+        assert!(t.last_run.is_some());
     }
 
     #[tokio::test]
