@@ -15,8 +15,12 @@
 # The site must run with QED_TRUST_PROXY=1: each check names an address of its own in
 # X-Forwarded-For, since a site takes 60 checks an hour from one address.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 [ $# -ge 1 ] || { echo "usage: scripts/check-course.sh <base-url> [task …]" >&2; exit 2; }
+# A course file named relative to the caller's directory stays that file after the cd.
+course_file=${QED_COURSE_FILE:-web/courses/lean-4-from-scratch.json}
+case $course_file in /*) ;; *) [ -n "${QED_COURSE_FILE:-}" ] && course_file=$PWD/$course_file ;; esac
+cd "$(dirname "$0")/.."
+export QED_COURSE_FILE=$course_file
 exec python3 -I - "$@" <<'PY'
 import http.cookiejar
 import json
@@ -29,7 +33,7 @@ import urllib.request
 
 base = sys.argv[1].rstrip("/")
 only = set(sys.argv[2:])
-course = json.load(open(os.environ.get("QED_COURSE_FILE", "web/courses/lean-4-from-scratch.json")))
+course = json.load(open(os.environ["QED_COURSE_FILE"]))
 timeout = float(os.environ.get("QED_CHECK_TIMEOUT", "1800"))
 slug = course["slug"]
 jar = http.cookiejar.CookieJar()
@@ -81,9 +85,18 @@ def variants(t):
     return out
 
 
+# The outcomes a check of the site can end with (`qed_core::learn_rules::CODES`). A starter
+# must end with one of them that is not `solved` or `fault`: a timeout, an HTTP error or a check
+# without an outcome says nothing about the starter.
+CODES = {
+    "solved", "failed", "changed", "missing", "sorry", "axioms", "warnings", "forbidden",
+    "other_error", "not_minimal", "not_equivalent", "plan_changed", "fault",
+}
+
+
 def judge(expect, outcome):
     if expect == "unsolved":
-        return outcome not in ("solved", "fault")
+        return outcome in CODES - {"solved", "fault"}
     return outcome == expect
 
 
@@ -100,7 +113,7 @@ for e in course["episodes"]:
             continue
         for variant, region, expect in variants(t):
             if region is None:
-                print(f"ok {task} {variant} - {expect}", flush=True)
+                print(f"skip {task} {variant} - {expect}", flush=True)
                 continue
             status, body = request(f"/learn/{slug}/checks", {"task": task, "proof": region})
             if status != 202:
