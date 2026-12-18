@@ -78,8 +78,8 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 .sg-o { display: flex; align-items: center; min-height: 40px; padding: 7px 14px; cursor: pointer; overflow-wrap: anywhere; }
 .sg-o b { font-weight: 600; }
 .sg-o code { font: 400 14px/1.35 var(--mono); background: none; padding: 0; }
-.sg-t::before { content:""; flex:none; width:8px; height:8px; margin-right:9px; box-sizing:border-box; background:currentColor; }
-.sg-cd::before { border:1.5px solid; background:linear-gradient(currentColor 50%,transparent 50%); }
+/* The cards' status mark in the text colour: --good and --warn fail 3:1 on the paper lists. */
+.sg{--good:currentColor;--warn:currentColor;--qa-focus:currentColor}
 .sg-p, .sg-u { font-size:12.5px; color:var(--ink-3); margin-left:10px; }
 .sg-u { margin-left:auto; padding-left:10px; white-space:nowrap; }
 .sg-o:hover, .sg-o.on { background: var(--accent-soft); }

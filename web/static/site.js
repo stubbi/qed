@@ -320,9 +320,16 @@
           } else {
             label.textContent = s.text;
           }
+          if (s.kind === "t") {
+            // The cards' mark, with the status in words for screen readers.
+            var ok = s.status === "verified", st = node("span", ok ? "" : "cond"), mk = node("i", "xp-mark");
+            mk.setAttribute("aria-hidden", "true");
+            st.appendChild(mk);
+            st.appendChild(node("span", "sr-only", ok ? "Verified, " : "Conditional, "));
+            o.appendChild(st);
+          }
           o.appendChild(label);
           if (s.kind === "t") {
-            if (s.status !== "verified") o.classList.add("sg-cd");
             o.appendChild(node("span", "sg-p", s.project));
             if (s.used) o.appendChild(node("span", "sg-u", "used by " + s.used));
           }
