@@ -387,6 +387,9 @@ body.home-page { background:#000; }
 .hm-list li{padding:8px 0;border-top:1px solid var(--qa-rule);font-size:14px;overflow-wrap:anywhere}
 .hm-list li:first-child{border-top:0}
 .hm-sub{display:block;color:var(--qa-muted);font-size:12.5px}
+.hm-ok{color:var(--good)}
+.hm-bad{color:var(--bad)}
+.hm-wait{color:var(--warn)}
 .hm-me,.hm-sug,.hm-evh{display:flex;gap:10px;align-items:center}
 .hm a.hm-me,.hm-sug a{text-decoration:none}
 .hm-me b,.hm-sug b{display:block}
