@@ -234,6 +234,11 @@ pub async fn enqueue_at(
             .fetch_one(&mut *tx)
             .await?;
     if !supported {
+        // Nothing of this attempt stays: roll the project and its name back, and keep only the
+        // ask, so the toolchains page can show what people want served (ADR 0052).
+        drop(tx);
+        crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), "native")
+            .await?;
         return Err(Error::UnsupportedToolchain);
     }
 
@@ -646,6 +651,48 @@ pub async fn browser_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_refused_toolchain_is_counted_and_leaves_no_project() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native enqueue tests");
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('e','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await?;
+        let id: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','asker','asker') returning id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let owner = Account {
+            id,
+            name: "asker".into(),
+        };
+        let unserved = "leanprover/lean4:v4.99.0-rc1";
+        let revision = Revision::new(unserved.into(), "theorem t : True := trivial".into(), None)?;
+        for _ in 0..2 {
+            let refused = enqueue(&pool, &owner, "proj", &revision).await;
+            assert!(matches!(refused, Err(Error::UnsupportedToolchain)));
+        }
+        let rows: Vec<(String, Option<Uuid>, String)> =
+            sqlx::query_as("select toolchain, account_id, via from toolchain_demand")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, unserved);
+        assert_eq!((rows[0].1, rows[0].2.as_str()), (Some(id), "native"));
+        let kept: i64 = sqlx::query_scalar(
+            "select (select count(*) from projects) + (select count(*) from candidates)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kept, 0);
+        Ok(())
+    }
     use crate::attestation::{InputFile, SourceSubject};
     use crate::db::native_graph;
     use crate::db::record::{self, DeclarationRow};

@@ -35,6 +35,7 @@ mod roles;
 pub mod runs;
 pub mod settings;
 pub mod signin;
+pub mod toolchains;
 pub mod verification_batches;
 pub mod witness;
 

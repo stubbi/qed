@@ -97,6 +97,7 @@ const WEB_WRITES: [(&str, &[&str]); 35] = [
     ("sign_in_pending", &["insert", "delete"]),
     ("sources", &["insert"]),
     ("statement_shapes", &["update"]),
+    ("toolchain_demand", &["insert", "update"]),
     ("verification_batches", &["insert"]),
     ("verification_batch_items", &["insert"]),
     ("witness_runs", &["insert"]),

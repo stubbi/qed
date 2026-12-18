@@ -261,6 +261,25 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         if let Input::Source { revision } = &item.input
             && revision.toolchain() != pin
         {
+            // A toolchain no environment serves is demand (ADR 0052). Release the batch
+            // transaction first; the ask is recorded on its own and the batch stays refused.
+            let served: bool = sqlx::query_scalar(
+                "select exists (select 1 from environments where toolchain = $1)",
+            )
+            .bind(revision.toolchain())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !served {
+                let toolchain = revision.toolchain().to_string();
+                drop(tx);
+                crate::db::toolchains::record_demand(
+                    pool,
+                    &toolchain,
+                    Some(client.owner_id),
+                    "batch",
+                )
+                .await?;
+            }
             return Err(Error::UnsupportedEnvironment);
         }
     }
@@ -751,6 +770,84 @@ mod tests {
 
     /// A statement pair's job carries its account and environment, the key a pair group claims
     /// by (ADR 0046); a same-name pair's job carries none.
+    #[tokio::test]
+    async fn a_refused_source_toolchain_is_counted_without_a_batch() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0'),
+                    ('old','leanprover/lean4:v4.30.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar("insert into identities(kind,handle,display_name) values ('person','asker','asker') returning id").fetch_one(&pool).await.unwrap();
+        let token = format!("qedv_{}", "c".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 5,
+                in_flight: 5,
+                bytes_per_hour: 100000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let source = |toolchain: &str| -> Batch {
+            let revision = qed_source::Revision::new(
+                toolchain.into(),
+                "theorem t : True := trivial".into(),
+                None,
+            )
+            .unwrap();
+            serde_json::from_value(json!({"schema":"qed.verification-batch/v1",
+                "request_id":"2e5b7247-030f-435a-8b56-3641e59461b0","items":[{
+                "key":"k","environment":"test","input":{"kind":"source","revision":revision},
+                "origin":{"kind":"github_pull_request","repository":"owner/repo","number":1,"head":"a".repeat(40),"path":"A.lean"},
+                "contributors":[{"provider":"github","handle":"alice"}]}]}))
+            .unwrap()
+        };
+        // Served by another environment: refused as before, and not demand.
+        assert!(matches!(
+            submit(&pool, &token, &source("leanprover/lean4:v4.30.0")).await,
+            Err(Error::UnsupportedEnvironment)
+        ));
+        let none: i64 = sqlx::query_scalar("select count(*) from toolchain_demand")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(none, 0);
+        // Served by none: refused, counted once per account, and no batch exists.
+        for _ in 0..2 {
+            assert!(matches!(
+                submit(&pool, &token, &source("leanprover/lean4:v4.99.0")).await,
+                Err(Error::UnsupportedEnvironment)
+            ));
+        }
+        let rows: Vec<(String, Option<Uuid>, String)> =
+            sqlx::query_as("select toolchain, account_id, via from toolchain_demand")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [(
+                "leanprover/lean4:v4.99.0".into(),
+                Some(owner),
+                "batch".into()
+            )]
+        );
+        let batches: i64 = sqlx::query_scalar("select count(*) from verification_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(batches, 0);
+    }
+
     #[tokio::test]
     async fn only_a_statement_pair_gets_a_group_key() {
         let Some(pool) = crate::db::testdb::pool().await else {
