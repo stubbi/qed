@@ -44,6 +44,7 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
     "$ENVS/env-$env.json" >"$WORK/replay-$env.json"
   cat "$WORK/replay-$env.json"
   [[ "$(jq -r .result "$WORK/replay-$env.json")" == pass ]] || exit 1
+  [[ "${EXIT_AFTER_RECORD:-}" != "$env" ]] || exit 3
   exit 0
 fi
 env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/\1/p' <<<"$*")"
@@ -146,6 +147,12 @@ class QualifyEnvironments(unittest.TestCase):
     def test_a_kernel_that_did_not_run_fails_the_qualification(self):
         head = self.commit({"4.35.0": environment("4.35.0")})
         result = self.qualify(self.base, head, MISSING="v4.35.0-core:nanoda")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.35.0-core", result.stderr)
+
+    def test_a_replay_that_exits_with_an_error_fails_the_qualification_whatever_it_printed(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, EXIT_AFTER_RECORD="v4.35.0-core")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("qualification failed in v4.35.0-core", result.stderr)
 
