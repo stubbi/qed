@@ -68,6 +68,7 @@ pub enum Event {
     CheckedAgain {
         owner: String,
         project: String,
+        repo_url: Option<String>,
         run_id: Uuid,
         passed: bool,
         toolchain: Option<String>,
@@ -577,7 +578,7 @@ fn checked_sql(scope: Scope) -> String {
              select pid, slug from heads order by at desc, run_id desc limit $4),
          runs as ({walked}
              order by at desc, run_id desc limit $4)
-         select r.slug, r.run_id, r.passed, r.at, {OWNER} as owner,
+         select r.slug, r.run_id, r.passed, r.at, {OWNER} as owner, p.repo_url,
                 coalesce(r.toolchain, (select e.toolchain from environments e
                                        where e.id = r.environment_id)) as toolchain
          from runs r join projects p on p.id = r.pid
@@ -588,6 +589,7 @@ fn checked_sql(scope: Scope) -> String {
 #[derive(FromRow)]
 struct CheckedRow {
     slug: String,
+    repo_url: Option<String>,
     run_id: Uuid,
     passed: bool,
     toolchain: Option<String>,
@@ -603,6 +605,7 @@ async fn checked_again(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Res
         .map(|r| Event::CheckedAgain {
             owner: r.owner,
             project: r.slug,
+            repo_url: r.repo_url,
             run_id: r.run_id,
             passed: r.passed,
             toolchain: r.toolchain,

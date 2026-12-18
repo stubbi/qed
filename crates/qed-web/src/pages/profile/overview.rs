@@ -232,17 +232,28 @@ fn grid(days: &[(NaiveDate, i64)], today: NaiveDate) -> Option<Grid> {
     })
 }
 
+/// The name of an event's project, as cards name it: a GitHub project by its repository's name,
+/// any other by its slug. `with_owner` puts the owner first, `owner/repository`, for a feed of
+/// many owners.
+pub(crate) fn project_name(
+    owner: &str,
+    slug: &str,
+    repo_url: Option<&str>,
+    with_owner: bool,
+) -> String {
+    let (repo, _) = super::super::repository(slug, repo_url);
+    let owner = repo_url.and_then(owners::github_owner).unwrap_or(owner);
+    if with_owner && !owner.is_empty() {
+        format!("{owner}/{repo}")
+    } else {
+        repo
+    }
+}
+
 /// A feed event as one sentence. `name` is who was followed: the profile's name, or "you" on Home.
 /// `with_owner` names a project as `owner/project`, for a feed of many owners.
 pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
     let at = e.at();
-    let owned = |owner: &str, p: &str| {
-        if with_owner && !owner.is_empty() {
-            format!("{owner}/{p}")
-        } else {
-            p.to_string()
-        }
-    };
     let project = |project: &str, href: Option<&str>| match href {
         Some(h) => format!("<a href=\"{}\">{}</a>", util::esc(h), util::esc(project)),
         None => util::esc(project),
@@ -263,12 +274,16 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
             };
             format!(
                 "{n} verified in {}.",
-                project(&owned(owner, p), repo_url.as_deref())
+                project(
+                    &project_name(owner, p, repo_url.as_deref(), with_owner),
+                    repo_url.as_deref()
+                )
             )
         }
         Event::CheckedAgain {
             owner,
             project: p,
+            repo_url,
             run_id,
             passed,
             toolchain,
@@ -280,7 +295,10 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
                 .unwrap_or_default();
             format!(
                 "QED checked {} again{with}. {}",
-                project(&owned(owner, p), Some(&format!("/v/{run_id}"))),
+                project(
+                    &project_name(owner, p, repo_url.as_deref(), with_owner),
+                    Some(&format!("/v/{run_id}"))
+                ),
                 if *passed {
                     "It passed."
                 } else {
@@ -401,6 +419,7 @@ mod tests {
         let e = Event::CheckedAgain {
             owner: "ada".into(),
             project: "qed-examples".into(),
+            repo_url: None,
             run_id: run,
             passed: false,
             toolchain: Some("leanprover/lean4:v4.36.0".into()),
@@ -433,5 +452,39 @@ mod tests {
             "More than 10,000 new results verified in qed-examples."
         );
         assert_eq!(event(&e, "Ada", false).day, "15 Dec 2026");
+        // A GitHub project goes by its repository's name, as cards name it.
+        let mathlib = Some("https://github.com/leanprover-community/mathlib4".to_string());
+        let e = Event::CheckedAgain {
+            owner: "leanprover-community".into(),
+            project: "mathlib".into(),
+            repo_url: mathlib.clone(),
+            run_id: run,
+            passed: true,
+            toolchain: None,
+            at,
+        };
+        assert!(
+            event(&e, "you", true)
+                .html
+                .contains(">leanprover-community/mathlib4</a> again"),
+            "{}",
+            event(&e, "you", true).html
+        );
+        assert!(event(&e, "x", false).html.contains(">mathlib4</a> again"));
+        let e = Event::Verified {
+            owner: "leanprover-community".into(),
+            project: "mathlib".into(),
+            repo_url: mathlib,
+            run_day: d(12, 15),
+            count: 2,
+            more_than: false,
+            first: vec![],
+            at,
+        };
+        assert!(
+            event(&e, "you", true)
+                .html
+                .contains(">leanprover-community/mathlib4</a>.")
+        );
     }
 }
