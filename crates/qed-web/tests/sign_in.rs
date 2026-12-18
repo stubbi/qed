@@ -206,7 +206,7 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     )
     .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.body);
-    assert!(made.body.contains("url=/@lefttosolve2"));
+    assert!(made.body.contains("url=/lefttosolve2"));
     let session = cookie(&made, SESSION);
 
     let me = get(&a, "/auth/me", &session).await;
@@ -215,7 +215,7 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     assert_eq!(me.headers[header::CACHE_CONTROL], "private, no-store");
 
     // The account shows the repositories GitHub confirmed it owns.
-    let profile = get(&a, "/@lefttosolve2", "").await;
+    let profile = get(&a, "/lefttosolve2", "").await;
     assert_eq!(profile.status, StatusCode::OK);
     assert!(profile.body.contains("Joined"));
     assert!(profile.body.contains("href=\"/t/open-math-agents/"));
@@ -231,7 +231,7 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
         &again_cookie,
     )
     .await;
-    assert!(again.body.contains("url=/@lefttosolve2"));
+    assert!(again.body.contains("url=/lefttosolve2"));
     cookie(&again, SESSION);
 
     // Signing out ends the session.
@@ -267,8 +267,8 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(taken.body.contains("belongs to the GitHub account"));
     let made = post(&b, "/auth/new", "handle=someone&name=Some+One", &pending).await;
-    assert!(made.body.contains("url=/@someone"), "{}", made.body);
-    let owner = get(&b, "/@leanprover-community", "").await;
+    assert!(made.body.contains("url=/someone"), "{}", made.body);
+    let owner = get(&b, "/leanprover-community", "").await;
     assert!(owner.body.contains("Unclaimed"));
     db.drop().await;
 }
@@ -309,8 +309,8 @@ async fn email_codes_sign_in_and_are_limited() {
     assert_eq!(reused.status, StatusCode::BAD_REQUEST);
 
     let made = post(&a, "/auth/new", "handle=ada&name=Ada+Lovelace", &pending).await;
-    assert!(made.body.contains("url=/@ada"), "{}", made.body);
-    let profile = get(&a, "/@ada", "").await;
+    assert!(made.body.contains("url=/ada"), "{}", made.body);
+    let profile = get(&a, "/ada", "").await;
     assert!(profile.body.contains("Ada Lovelace"));
     assert!(profile.body.contains("None yet. Results appear here"));
 
@@ -324,7 +324,7 @@ async fn email_codes_sign_in_and_are_limited() {
         &code_cookie,
     )
     .await;
-    assert!(ok.body.contains("url=/@ada"), "{}", ok.body);
+    assert!(ok.body.contains("url=/ada"), "{}", ok.body);
     cookie(&ok, SESSION);
 
     // Five codes an hour per address.
@@ -385,7 +385,7 @@ async fn handles_that_are_github_logins_need_that_github_account() {
             .contains("QED keeps ada@example.org on the account.")
     );
     let made = post(&a, "/auth/new", "handle=ada-l&name=Ada", &pending).await;
-    assert!(made.body.contains("url=/@ada-l"), "{}", made.body);
+    assert!(made.body.contains("url=/ada-l"), "{}", made.body);
 
     // A handle GitHub gave to someone later: the page shows the GitHub owner QED lists.
     sqlx::query(
@@ -394,7 +394,7 @@ async fn handles_that_are_github_logins_need_that_github_account() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let owner = get(&a, "/@leanprover-community", "").await;
+    let owner = get(&a, "/leanprover-community", "").await;
     assert_eq!(owner.status, StatusCode::OK);
     assert!(owner.body.contains("Unclaimed"), "{}", owner.body);
     db.drop().await;
@@ -453,7 +453,7 @@ async fn github_sign_in_keeps_the_address_proved_before_it() {
     );
     assert!(new.body.contains("You signed in with ada@example.org."));
     let made = post(&a, "/auth/new", "handle=ada&name=Ada+Lovelace", &pending).await;
-    assert!(made.body.contains("url=/@ada"), "{}", made.body);
+    assert!(made.body.contains("url=/ada"), "{}", made.body);
 
     // The address now signs in to the same account.
     let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
@@ -465,7 +465,7 @@ async fn github_sign_in_keeps_the_address_proved_before_it() {
         &code_cookie,
     )
     .await;
-    assert!(ok.body.contains("url=/@ada"), "{}", ok.body);
+    assert!(ok.body.contains("url=/ada"), "{}", ok.body);
     db.drop().await;
 }
 
@@ -498,7 +498,7 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
     .await;
     let pending = cookie(&back, "__Host-qed-pending");
     let made = post(&a, "/auth/new", "handle=lefttosolve2&name=L", &pending).await;
-    assert!(made.body.contains("url=/@lefttosolve2"), "{}", made.body);
+    assert!(made.body.contains("url=/lefttosolve2"), "{}", made.body);
     let claims: i64 = sqlx::query_scalar("select count(*) from owner_claims")
         .fetch_one(&db.pool)
         .await
@@ -521,7 +521,7 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
         .await
         .unwrap();
     let other = app_seeded(&db.pool, |st| st.github = Some(gh())).await;
-    let page = get(&other, "/@lefttosolve2", "").await;
+    let page = get(&other, "/lefttosolve2", "").await;
     assert!(!page.body.contains("href=\"/t/open-math-agents/"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from owner_claims")
@@ -536,7 +536,7 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
         .unwrap();
 
     // The page asks GitHub who has the login now; the same ID, so the work is the account's.
-    let page = get(&a, "/@lefttosolve2", "").await;
+    let page = get(&a, "/lefttosolve2", "").await;
     assert!(
         page.body.contains("href=\"/t/open-math-agents/"),
         "{}",
@@ -548,5 +548,30 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
             .await
             .unwrap();
     assert_eq!(claimed, "1001");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn sign_up_refuses_a_reserved_handle() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let mail = Arc::new(FakeMail::default());
+    let m = mail.clone();
+    let a = app_with(&db.pool, move |st| st.mailer = Some(m as Arc<dyn Mailer>)).await;
+    let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    let ok = post(
+        &a,
+        "/auth/code",
+        &format!("code={}", mail.last_code()),
+        &code_cookie,
+    )
+    .await;
+    let pending = cookie(&ok, "__Host-qed-pending");
+    let r = post(&a, "/auth/new", "handle=explore&name=X", &pending).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.body.contains("reserved for a QED page"), "{}", r.body);
     db.drop().await;
 }

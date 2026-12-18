@@ -4,7 +4,7 @@
 {% block main %}
     <div class="au-box st-box">
       <h1>Settings</h1>
-      <p class="au-lead">Signed in as <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      <p class="au-lead">Signed in as <a href="{{ handle|page }}">@{{ handle }}</a>.</p>
       {%- if let Some(n) = notice %}<p class="au-note" role="status">{{ n }}</p>{% endif %}
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
       {%- if let Some(t) = new_token %}
@@ -23,7 +23,7 @@
           <input id="st-name" name="name" type="text" value="{{ name }}" autocomplete="name" maxlength="80">
           <button class="au-secondary" type="submit">Save name</button>
         </form>
-        <p class="au-small">Your handle is @{{ handle }}. Your page is at qedsquare.com/@{{ handle }}.</p>
+        <p class="au-small">Your handle is @{{ handle }}. Your page is at qedsquare.com{{ handle|page }}.</p>
       </section>
 
       <section aria-labelledby="st-methods">

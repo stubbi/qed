@@ -112,7 +112,7 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     }
     if let Ok(owners) = qed_core::read::owners::listed(&st.db).await {
         for (login, _) in owners {
-            urls.push((st.cfg.url(&format!("/@{login}")), None));
+            urls.push((st.cfg.url(&qed_core::read::owners::page(&login)), None));
         }
     }
     let mut s = String::from(

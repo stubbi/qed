@@ -134,7 +134,7 @@ async fn settings_change_name_sign_in_methods_sessions_and_tokens() {
     // The name.
     let named = post(&a, "/settings/name", "name=Grace+Hopper", &me).await;
     assert_eq!(location(&named), "/settings?done=name");
-    assert!(get(&a, "/@grace", "").await.body.contains("Grace Hopper"));
+    assert!(get(&a, "/grace", "").await.body.contains("Grace Hopper"));
     // Forms from elsewhere change nothing.
     let foreign = a
         .req(
@@ -149,7 +149,7 @@ async fn settings_change_name_sign_in_methods_sessions_and_tokens() {
         )
         .await;
     assert_eq!(foreign.status, StatusCode::SEE_OTHER);
-    assert!(!get(&a, "/@grace", "").await.body.contains("Mallory"));
+    assert!(!get(&a, "/grace", "").await.body.contains("Mallory"));
 
     // An access token, shown once, then revoked.
     let made = post(&a, "/settings/tokens", "label=laptop", &me).await;

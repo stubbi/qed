@@ -16,6 +16,7 @@ use qed_core::read::owners;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::filters;
 use crate::net::{Peer, client_ip};
 use crate::pages::{Chrome, Meta, html_status};
 use crate::ratelimit;
@@ -337,7 +338,7 @@ pub async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
                 .unwrap_or_default();
             axum::Json(serde_json::json!({
                 "handle": a.name,
-                "url": format!("/@{}", a.name),
+                "url": qed_core::read::owners::page(&a.name),
                 "follows": follows,
             }))
             .into_response()
@@ -491,7 +492,13 @@ pub async fn github_callback(
             {
                 tracing::warn!(error = %e, "could not claim reported credit");
             }
-            signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
+            signed_in(
+                &st,
+                &headers,
+                &account,
+                &qed_core::read::owners::page(&account.name),
+            )
+            .await
         }
         Ok(None) => {
             // An address this browser proved a moment ago, before its handle turned out to be
@@ -686,7 +693,13 @@ pub async fn code_post(
     match signin::use_code(&st.db, id, &code).await {
         Ok(CodeCheck::Proved(email)) => match signin::account_for_email(&st.db, &email).await {
             Ok(Some(account)) => {
-                signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
+                signed_in(
+                    &st,
+                    &headers,
+                    &account,
+                    &qed_core::read::owners::page(&account.name),
+                )
+                .await
             }
             Ok(None) => {
                 let proof = Proof {
@@ -729,7 +742,7 @@ pub async fn code_post(
     }
 }
 
-/// A handle and a GitHub login share `/@name`, where QED attributes that login's repositories. So
+/// A handle and a GitHub login share `/name`, where QED attributes that login's repositories. So
 /// a name that is a GitHub login now goes only to the account that signed in as it, even before
 /// QED lists any of its repositories. A server without GitHub sign-in cannot ask and does not.
 async fn github_name_free(
@@ -856,7 +869,15 @@ pub async fn new_post(
         return again(msg, reserved);
     }
     match signin::create_account(&st.db, &digest, &handle, &name).await {
-        Ok(account) => signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await,
+        Ok(account) => {
+            signed_in(
+                &st,
+                &headers,
+                &account,
+                &qed_core::read::owners::page(&account.name),
+            )
+            .await
+        }
         Err(signin::Error::Database(e)) => failed(&st, e),
         Err(e) => again(e.to_string(), matches!(e, signin::Error::HandleReserved)),
     }

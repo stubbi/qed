@@ -1,4 +1,4 @@
-//! `/@{login}`: an account's page, or the page of a GitHub owner whose repositories QED verified,
+//! `/{login}`: an account's page, or the page of a GitHub owner whose repositories QED verified,
 //! unclaimed until someone signs in as that owner: who it is and its newest results.
 
 use askama::Template;
@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::explore::Card;
 use super::{Chrome, Meta, PageError, PageResult, html, markdown, wants_markdown};
+use crate::filters;
 use crate::state::{AppState, Shared};
 use crate::util;
 
@@ -88,7 +89,7 @@ async fn claim_on_sight(st: &AppState, login: &str) {
 }
 
 pub async fn get(st: Shared, handle: &str, q: ProfileQuery, headers: &HeaderMap) -> Response {
-    let path = format!("/@{}", util::seg(handle));
+    let path = format!("/{}", util::seg(handle));
     match inner(&st, handle, &q, headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, &path),
@@ -176,9 +177,13 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
             (login, standing, None)
         }
     };
-    // One address per page: the account's handle, or the letter case the repositories use.
-    if login != handle {
-        let mut to = format!("/@{login}{}", if md_path { ".md" } else { "" });
+    // One address per page: the login in lower case.
+    if login.to_ascii_lowercase() != handle {
+        let mut to = format!(
+            "{}{}",
+            owners::page(&login),
+            if md_path { ".md" } else { "" }
+        );
         if let Some(a) = &q.after {
             to.push_str(&format!("?after={}", util::q(a)));
         }
@@ -202,7 +207,7 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     let next = if more {
         rows.last()
             .and_then(|r| RecentKey::of(r, Sort::FirstVerified))
-            .map(|k| format!("/@{login}?after={}", util::q(&k.encode())))
+            .map(|k| format!("{}?after={}", owners::page(&login), util::q(&k.encode())))
     } else {
         None
     };
@@ -241,7 +246,7 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
                 util::day_opt(&r.first_verified_at)
             ));
         }
-        return Ok(markdown(md, &st.cfg.url(&format!("/@{login}")), None).into_response());
+        return Ok(markdown(md, &st.cfg.url(&owners::page(&login)), None).into_response());
     }
 
     let title = format!("@{login} · Verified Lean results");
@@ -249,13 +254,13 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
         "{summary} from GitHub repositories owned by {login}, each verified by QED with the exact Lean statement."
     );
     let mut meta =
-        Meta::new(st, &format!("/@{login}"), &title, &description).ld(serde_json::json!({
+        Meta::new(st, &owners::page(&login), &title, &description).ld(serde_json::json!({
             "@type": "ProfilePage",
             "name": format!("@{login}"),
-            "url": st.cfg.url(&format!("/@{login}")),
+            "url": st.cfg.url(&owners::page(&login)),
             "sameAs": format!("https://github.com/{login}"),
         }));
-    meta.markdown = Some(format!("/@{login}.md"));
+    meta.markdown = Some(format!("{}.md", owners::page(&login)));
     if q.after.is_some() {
         meta = meta.noindex();
     }

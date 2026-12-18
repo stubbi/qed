@@ -11,6 +11,7 @@ use qed_core::db::discussions;
 use serde::Deserialize;
 
 use super::{Chrome, Meta, PageError, PageResult, html};
+use crate::filters;
 use crate::state::Shared;
 use crate::util;
 

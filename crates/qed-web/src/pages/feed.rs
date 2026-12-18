@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use super::explore::Card;
 use super::{Chrome, Meta, PageResult, html};
+use crate::filters;
 use crate::state::Shared;
 use crate::util;
 
@@ -182,6 +183,6 @@ pub async fn post(
     let back = f
         .back
         .filter(|b| return_path::allowed(b, &st.cfg.origin))
-        .unwrap_or_else(|| format!("/@{handle}"));
+        .unwrap_or_else(|| qed_core::read::owners::page(&handle));
     private(Redirect::to(&back).into_response())
 }

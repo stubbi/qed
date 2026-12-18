@@ -23,6 +23,8 @@ pub enum Error {
         "That handle belongs to the GitHub account of the same name. Sign in with that account to use it."
     )]
     HandleReserved,
+    #[error("That name is reserved for a QED page. Choose another handle.")]
+    NameReserved,
     #[error("This sign-in has expired. Start again.")]
     Expired,
     #[error(transparent)]
@@ -189,6 +191,9 @@ pub async fn held(pool: &PgPool, token_sha256: &str) -> Result<Option<Proof>, Er
 pub async fn handle_free(pool: &PgPool, handle: &str, proof: &Proof) -> Result<(), Error> {
     if !is_name(handle) {
         return Err(Error::InvalidHandle);
+    }
+    if crate::names::is_reserved(handle) {
+        return Err(Error::NameReserved);
     }
     let taken: bool =
         sqlx::query_scalar("select exists (select 1 from identities where handle = $1)")

@@ -62,7 +62,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
     assert_eq!(home.headers[header::CACHE_CONTROL], "private, no-store");
     assert!(home.body.contains("You follow nobody yet"));
     assert!(
-        home.body.contains("href=\"/@leanprover-community\""),
+        home.body.contains("href=\"/leanprover-community\""),
         "owners are suggested"
     );
 
@@ -112,7 +112,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
         "{}",
         who.body
     );
-    let page = get(&a, "/@leanprover-community", "").await;
+    let page = get(&a, "/leanprover-community", "").await;
     assert!(page.body.contains("1 follower"));
     assert!(page.body.contains("data-follow=\"leanprover-community\""));
 
@@ -124,7 +124,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
         &me,
     )
     .await;
-    assert_eq!(away.headers[header::LOCATION], "/@leanprover-community");
+    assert_eq!(away.headers[header::LOCATION], "/leanprover-community");
     // Form decoding must not turn a return path into a browser-normalized host.
     for back in [
         "%2F%09%2Fevil.example",
@@ -142,7 +142,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
         )
         .await;
         assert_eq!(response.status, StatusCode::SEE_OTHER, "{back}");
-        assert_eq!(response.headers[header::LOCATION], "/@leanprover-community");
+        assert_eq!(response.headers[header::LOCATION], "/leanprover-community");
     }
     let local = post(
         &a,

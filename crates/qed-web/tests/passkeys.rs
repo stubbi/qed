@@ -196,7 +196,7 @@ async fn a_passkey_is_added_signed_in_with_and_used_once_per_challenge() {
     let answer = auth.get(&challenge);
     let (s, v, r) = post(&a, "/auth/passkey/sign-in", &answer, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["url"], "/@keyholder");
+    assert_eq!(v["url"], "/keyholder");
     let cookie = r.headers[header::SET_COOKIE]
         .to_str()
         .unwrap()

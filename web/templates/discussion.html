@@ -11,7 +11,7 @@
       <ol class="ds-comments">
         {%- for c in comments %}
         <li id="c{{ c.id }}">
-          <p class="ds-by"><a href="/@{{ c.author }}">@{{ c.author }}</a> · <time datetime="{{ c.date_iso }}">{{ c.date }}</time></p>
+          <p class="ds-by"><a href="{{ c.author|page }}">@{{ c.author }}</a> · <time datetime="{{ c.date_iso }}">{{ c.date }}</time></p>
           {%- for p in c.paragraphs %}<p>{{ p }}</p>{% endfor %}
         </li>
         {%- endfor %}

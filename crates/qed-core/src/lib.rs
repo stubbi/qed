@@ -14,6 +14,7 @@ pub mod licence;
 pub mod listing;
 pub mod log;
 pub mod module;
+pub mod names;
 pub mod package;
 pub mod project;
 pub mod publication;

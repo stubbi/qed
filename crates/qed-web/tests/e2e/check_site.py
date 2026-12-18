@@ -152,7 +152,7 @@ else:
         "explore-filtered": "/explore?q=prime&field=mathematics/arithmetic&status=verified&sort=used",
         "explore-empty": "/explore?q=zzqqxxnothing", "run": run, "workspace-sign-in": "/workspace",
         "connect": "/connect", "about": "/about", "press": "/press", "not-found": "/no/such/page",
-        "profile": "/@leanprover-community", "theorem-pair": first("/@lefttosolve2", "/t/"),
+        "profile": "/leanprover-community", "theorem-pair": first("/lefttosolve2", "/t/"),
         "learn": "/learn/lean-4-from-scratch", "learn-episode": "/learn/lean-4-from-scratch/1.2",
         "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
     }

@@ -4,7 +4,7 @@
     <header class="pf-intro qa-gutter">
       <p class="pf-label">Home</p>
       <h1>New from what you follow</h1>
-      <p class="pf-claim">Signed in as <a href="/@{{ handle }}">@{{ handle }}</a>. {% if following.is_empty() %}You follow nobody yet.{% else %}You follow {% for f in following %}<a href="/@{{ f }}">@{{ f }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
+      <p class="pf-claim">Signed in as <a href="{{ handle|page }}">@{{ handle }}</a>. {% if following.is_empty() %}You follow nobody yet.{% else %}You follow {% for f in following %}<a href="{{ f|page }}">@{{ f }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
     </header>
     <div class="pf-body qa-gutter">
       {%- if groups.is_empty() %}
@@ -14,7 +14,7 @@
         {%- if !suggestions.is_empty() %}
         <ul class="pf-list">
           {%- for s in suggestions %}
-          <li><div class="pf-ptop"><a class="pf-pname" href="/@{{ s.handle }}">@{{ s.handle }}</a><span class="pf-pcount">{{ s.count }}</span></div>
+          <li><div class="pf-ptop"><a class="pf-pname" href="{{ s.handle|page }}">@{{ s.handle }}</a><span class="pf-pcount">{{ s.count }}</span></div>
             <form method="post" action="/follows" class="fd-follow"><input type="hidden" name="handle" value="{{ s.handle }}"><input type="hidden" name="follow" value="1"><input type="hidden" name="back" value="/home"><button type="submit">Follow</button></form></li>
           {%- endfor %}
         </ul>

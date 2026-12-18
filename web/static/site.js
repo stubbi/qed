@@ -124,7 +124,7 @@
       .then(function (me) {
         if (!me || !/^[a-z0-9-]{2,39}$/.test(me.handle)) return;
         signIn.textContent = "@" + me.handle;
-        signIn.setAttribute("href", "/@" + me.handle);
+        signIn.setAttribute("href", me.url);
         var newProof = $("header nav a[data-new-proof]");
         if (newProof) newProof.hidden = false;
         // Follow buttons say whether this account follows the page already.

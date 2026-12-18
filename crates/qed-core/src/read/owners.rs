@@ -32,7 +32,18 @@ pub fn github_owner(repo_url: &str) -> Option<&str> {
 /// The profile address of the owner of `repo_url`, with its login.
 pub fn of(repo_url: Option<&str>) -> Option<(String, String)> {
     let login = github_owner(repo_url?)?;
-    Some((login.to_string(), format!("/@{login}")))
+    Some((login.to_string(), page(login)))
+}
+
+/// The address of the page of `login`: `/{login}` in lower case. A login that is a name of a QED
+/// page stays at `/@{login}`, where the owner's page was before handles moved to the root.
+pub fn page(login: &str) -> String {
+    let lower = login.to_ascii_lowercase();
+    if crate::names::is_reserved(&lower) {
+        format!("/@{lower}")
+    } else {
+        format!("/{lower}")
+    }
 }
 
 /// The public projects whose repositories `login` owns, largest first. Letter case is ignored, as
@@ -93,8 +104,10 @@ mod tests {
         assert_eq!(github_owner("https://github.com/a_b/x"), None);
         assert_eq!(
             of(Some("https://github.com/lefttosolve2/open-math-agents")),
-            Some(("lefttosolve2".into(), "/@lefttosolve2".into()))
+            Some(("lefttosolve2".into(), "/lefttosolve2".into()))
         );
+        assert_eq!(page("Learn"), "/@learn");
+        assert_eq!(page("Ada"), "/ada");
         assert_eq!(of(None), None);
     }
 

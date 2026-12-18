@@ -9,6 +9,7 @@ use qed_core::db::native_graph::{self, Graph, ProofLink};
 use uuid::Uuid;
 
 use crate::api::ApiError;
+use crate::filters;
 use crate::pages::{Chrome, Meta, PageError, html};
 use crate::state::Shared;
 use crate::util;
