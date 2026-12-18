@@ -18,7 +18,7 @@ jobs:
       ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
       ENVID: v4.33.1-fc-9097e2f9
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Free disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
@@ -50,7 +50,7 @@ jobs:
           sh scripts/bench/replay-memory/measure.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out 184 246
       - name: Keep results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: replay-memory
           path: /mnt/b/out
