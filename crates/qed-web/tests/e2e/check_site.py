@@ -912,6 +912,13 @@ def check_corner(browser):
                 failures.append(f"{where}: the same player does not float at {want} px, holding its place: {f}")
             if f["right"] > width - 15 or f["bottom"] > height - 15:
                 failures.append(f"{where}: the player is not inside the corner: {f}")
+            # At the end of the page the next episode's button scrolls clear of the player.
+            page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+            page.wait_for_timeout(400)
+            f = page.evaluate(FLOAT)
+            b = page.evaluate("document.querySelector('.lr-next .xp-btn').getBoundingClientRect().toJSON()")
+            if not f["on"] or not (f["bottom"] <= b["top"] or f["top"] >= b["bottom"] or f["right"] <= b["left"] or f["left"] >= b["right"]):
+                failures.append(f"{where}: at the end of the page the player covers Go to: player {f}, button {b}")
             if motion == "reduce":
                 page.screenshot(path=f"{out}/corner-{width}.png")
             if (f["anim"] == "none") != (motion == "reduce"):
@@ -973,9 +980,10 @@ def check_corner_keyboard(browser):
                               has_touch=True, is_mobile=True, reduced_motion="reduce")
     stub_player(ctx)
     ctx.add_init_script("""(() => {
-      const keys = 330, listeners = [];
+      const keys = 330, listeners = {};
       const vv = {get height() { return innerHeight - keys; }, offsetTop: 0, width: innerWidth, scale: 1,
-                  addEventListener: (t, f) => listeners.push(f), removeEventListener() {}};
+                  addEventListener: (t, f) => (listeners[t] = listeners[t] || []).push(f), removeEventListener() {}};
+      window.panTo = (y) => { vv.offsetTop = y; (listeners.scroll || []).forEach(f => f()); };
       Object.defineProperty(window, 'visualViewport', {get: () => vv});
     })()""")
     page = ctx.new_page()
@@ -1005,6 +1013,18 @@ def check_corner_keyboard(browser):
         failures.append("corner player, phone keyboard: " + "; ".join(covered[:3]))
     if not floated:
         failures.append("corner player, phone keyboard: the player never floated while the task was in view")
+    # iOS pans the visual viewport to the caret and fires only its scroll event: the player follows.
+    page.evaluate("document.activeElement.blur()")
+    page.evaluate("window.scrollTo(0, document.querySelector('.lr-next').getBoundingClientRect().top + scrollY - 200)")
+    page.wait_for_timeout(200)
+    page.evaluate("panTo(100)")
+    page.evaluate("window.scrollBy(0, -1)")
+    page.wait_for_timeout(200)
+    page.evaluate("panTo(0)")
+    page.wait_for_timeout(200)
+    f = page.evaluate(FLOAT)
+    if not f["on"] or f["bottom"] > visible - 15:
+        failures.append(f"corner player, phone keyboard: the player does not follow a pan of the visual viewport: {f}")
     ctx.close()
 
 

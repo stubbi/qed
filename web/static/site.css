@@ -1046,7 +1046,7 @@ body.home-page { background:#000; }
 .lr-sq { display:inline-block; flex:none; width:11px; height:11px; border:1.5px solid #8f8d85; }
 .lr-sq.done { background:var(--qa-ink); border-color:var(--qa-ink); }
 .lr-sq.part { border-color:var(--qa-ink); box-shadow:inset 0 0 0 2px var(--qa-paper); background:var(--qa-ink); }
-#qed-learn summary { font-weight:600; cursor:pointer; }
+#qed-learn summary { min-height:24px; font-weight:600; cursor:pointer; }
 .lr-hint p { margin:8px 0 0; color:var(--qa-body); }
 .lr-ep { display:flex; flex-wrap:wrap; gap:40px 56px; align-items:flex-start; }
 .lr-main { flex:999 1 560px; min-width:0; max-width:800px; }
@@ -1067,14 +1067,13 @@ body.home-page { background:#000; }
   .lr-sbs .lr-watch { position:sticky; top:16px; }
   .lr-sbs .lr-tasks { margin:0; border:0; }
   .lr-sbs .lr-work > .lr-small { grid-column:2; }
-  #qed-learn .lr-sbs .lr-task:first-child summary { min-height:0; padding-bottom:12px; }
+  #qed-learn .lr-sbs .lr-task:first-child > .lr-fold > summary { min-height:0; padding-bottom:12px; }
   .lr-sbs .lr-task:first-child .lr-tt { padding:0; }
   #qed-learn .lr-sbs .lr-task:first-child .lr-own { min-height:26px; }
 }
 .lr-float, .lr-pip { position:fixed; z-index:30; right:calc(16px + env(safe-area-inset-right,0px)); width:300px; --b:calc(16px + env(safe-area-inset-bottom,0px) + var(--lr-up,0px)); }
 .lr-float { bottom:calc(var(--b) + 44px); border-radius:3px 3px 0 0; box-shadow:0 18px 40px #0009; }
 .lr-pip { bottom:var(--b); display:flex; align-items:center; gap:8px; height:44px; padding-left:12px; border:1px solid #2a2a27; background:var(--qa-surface); color:var(--qa-muted); font-size:13px; white-space:nowrap; }
-.lr-pip[hidden] { display:none; }
 .lr-pt { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 #qed-learn .lr-pip button { flex:none; height:42px; padding:0; border:0; background:none; color:var(--qa-ink); font-size:13px; }
 #qed-learn .lr-pip .lr-link { margin-left:auto; }
@@ -1085,7 +1084,7 @@ body.home-page { background:#000; }
 .lr-soon { display:flex; flex-direction:column; justify-content:center; padding:6% 8%; color:var(--qa-body); }
 .lr-soontitle { margin:8px 0 10px; color:var(--qa-ink); font:600 clamp(20px,3vw,30px)/1.2 var(--body); }
 .lr-meta { margin-top:8px; }
-#qed-learn textarea, #qed-learn input:not([type=radio],[type=checkbox],[type=file]) { box-sizing:border-box; width:100%; margin-top:10px; padding:10px 12px; border:1px solid #7a7870; border-radius:2px; background:var(--qa-paper); color:var(--qa-ink); font:400 16px/1.5 var(--body); }
+#qed-learn textarea, #qed-learn input:not([type=radio],[type=checkbox],[type=file]) { width:100%; margin-top:10px; padding:10px 12px; border:1px solid #7a7870; border-radius:2px; background:var(--qa-paper); color:var(--qa-ink); font:400 16px/1.5 var(--body); }
 #qed-learn textarea { min-height:0; height:auto; font:400 16px/1.6 var(--mono); resize:vertical; white-space:pre; overflow-x:auto; }
 #qed-learn :is(textarea,input,button,.xp-btn):focus-visible { outline:2px solid var(--qa-focus); outline-offset:3px; }
 .lr-result:empty { display:none; }
@@ -1097,7 +1096,6 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 @media (prefers-reduced-motion:reduce) { .lr-ld { animation:none; } }
 .lr-hint { margin-top:14px; }
 .lr-hint .lr-hint { margin-left:16px; }
-#qed-learn summary { min-height:24px; }
 .lr-fixed { margin:18px 0 0; color:var(--qa-muted); font-size:13px; font-weight:600; }
 #qed-learn .lr-fixed + :is(pre,textarea,input) { margin-top:6px; }
 #qed-learn .lr-yours { display:block; margin-top:22px; color:var(--qa-ink); }
@@ -1117,7 +1115,7 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 /* Line numbers right-aligned in one gutter, so the learner's indentation lines up on every row. The
    error's row reaches into the padding, so its bar stays clear of the number. */
 .lr-ln { display:inline-block; min-width:3ch; margin-right:2ch; color:var(--qa-muted); text-align:right; user-select:none; }
-#qed-learn pre mark { display:inline-block; box-sizing:border-box; min-width:calc(100% + 28px); margin:0 -14px; padding:0 14px; background:#3a3222; color:var(--qa-ink); box-shadow:inset 3px 0 var(--qa-focus); }
+#qed-learn pre mark { display:inline-block; min-width:calc(100% + 28px); margin:0 -14px; padding:0 14px; background:#3a3222; color:var(--qa-ink); box-shadow:inset 3px 0 var(--qa-focus); }
 #qed-learn mark .lr-ln { color:var(--qa-focus); }
 .lr-result { margin-top:14px; }
 .lr-result .lr-lead { margin-top:0; font-size:17px; }
@@ -1138,7 +1136,7 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-claim button, .lr-owner button { margin-top:16px; }
 /* The certificate: A4 on its side, light paper, sized by its container. */
 .lr-certwrap { container-type:inline-size; max-width:1040px; }
-.lr-cert { box-sizing:border-box; display:flex; flex-direction:column; aspect-ratio:297/210; padding:6.4cqw 7cqw 5.6cqw; background:#f7f5ef; color:#141920; }
+.lr-cert { display:flex; flex-direction:column; aspect-ratio:297/210; padding:6.4cqw 7cqw 5.6cqw; background:#f7f5ef; color:#141920; }
 .lr-cert p, .lr-cert dl, .lr-cert dd { margin:0; }
 .lr-ctop { display:flex; justify-content:space-between; align-items:flex-start; padding-bottom:3.6cqw; border-bottom:.1cqw solid #c9c4b8; }
 .lr-cmark { display:flex; align-items:baseline; gap:max(3px,.55cqw); font:600 max(15px,3cqw)/1 var(--display); }

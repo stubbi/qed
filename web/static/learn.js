@@ -798,12 +798,21 @@
     bar.hidden = false;
     floating = true;
   }
+  // While it floats, the page ends with room for it, so the last button and the footer can
+  // scroll clear of it, and focus scrolls them clear.
+  function room(px) {
+    root.style.paddingBottom = px ? px + "px" : "";
+    document.documentElement.style.scrollPaddingBottom = px ? px + "px" : "";
+  }
   function drop() {
     if (!floating) return;
     box.classList.remove("lr-float");
     spot.style.height = "";
     bar.hidden = true;
     floating = false;
+    room(0);
+    // Focus on the bar goes back to where the learner was, not to the top of the page.
+    if (bar.contains(document.activeElement)) (before && document.contains(before) ? before : frame).focus({ preventScroll: true });
   }
   // Above the safe area (in CSS), above an open on-screen keyboard, and never over the Check
   // button of the task the learner is in: it moves up, or back into its place if it cannot.
@@ -822,15 +831,15 @@
     if (!spot) return;
     if (frame && playing && away && !held && !sideBySide()) {
       lift();
-      if (!avoid()) drop();
+      if (avoid()) room(Math.ceil(window.innerHeight - box.getBoundingClientRect().top) + 8);
+      else drop();
     } else drop();
   }
-  function close(focus) {
+  function close() {
     command("pauseVideo");
     playing = false;
     held = true;
     drop();
-    if (focus) (before && document.contains(before) ? before : frame).focus({ preventScroll: true });
   }
   if (box) {
     spot = node("div", "lr-spot");
@@ -853,8 +862,10 @@
       spot.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" });
       frame.focus({ preventScroll: true });
     });
-    shut.addEventListener("click", function () { close(true); });
-    document.addEventListener("keydown", function (ev) { if (floating && ev.key === "Escape") close(bar.contains(document.activeElement)); });
+    shut.addEventListener("click", close);
+    document.addEventListener("keydown", function (ev) {
+      if (floating && ev.key === "Escape" && !ev.isComposing && !ev.defaultPrevented) close();
+    });
     document.addEventListener("focusin", function (ev) { if (!bar.contains(ev.target)) before = ev.target; place(); });
     new IntersectionObserver(function (es) {
       away = !es[es.length - 1].isIntersecting;
@@ -867,7 +878,9 @@
     window.addEventListener("resize", soon);
     document.addEventListener("input", soon);
     document.addEventListener("toggle", soon, true);
-    if (window.visualViewport) window.visualViewport.addEventListener("resize", soon);
+    // The keyboard's height changes with the visual viewport's size, and its offset when iOS
+    // pans it to the caret, which fires only its scroll event.
+    if (window.visualViewport) ["resize", "scroll"].forEach(function (e) { window.visualViewport.addEventListener(e, soon); });
     if (wide.addEventListener) wide.addEventListener("change", soon);
 
     // From a task's page, "Shown in the video at m:ss": the player starts there.
