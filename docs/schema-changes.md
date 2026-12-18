@@ -3,6 +3,15 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0430_certificate_record.sql (site, 18 Dec 2026)
+
+New nullable column `certificates.record` (jsonb): how the work happened, computed from the
+learner's rows when the certificate is issued (`worked_from`, `worked_to`, `checks`,
+`first_check`, `lean_tasks`) and the check that submitted the final project (`project`: `task`,
+`check`, `title`). Null on every existing certificate; their page shows no record. Its check
+(`certificates_record_check`, a JSON object or null) is added `not valid`, so the migration does
+not scan the table. Writer: the site, as before. No verdict or attestation changes.
+
 ## 0429_learn_project_fingerprint.sql (site, 18 Dec 2026)
 
 `learner_checks.outcome` may also be `same_project`: the course's final submission sent by

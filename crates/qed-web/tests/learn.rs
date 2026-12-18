@@ -2177,6 +2177,7 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
             ai_use: Some("none"),
             shown: false,
             tasks: &solved,
+            record: None,
         },
     )
     .await?;

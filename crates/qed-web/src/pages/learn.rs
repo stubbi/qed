@@ -1494,7 +1494,12 @@ pub struct KernelMark {
 }
 
 fn kernel_marks(c: &Check) -> Vec<KernelMark> {
-    c.kernels
+    kernel_marks_of(&c.kernels)
+}
+
+/// The squares of a run's kernels, for a check and for the final project on a certificate.
+pub(crate) fn kernel_marks_of(kernels: &[learn::KernelVerdict]) -> Vec<KernelMark> {
+    kernels
         .iter()
         .map(|k| KernelMark {
             name: k.name.clone(),
@@ -1512,7 +1517,7 @@ fn kernel_marks(c: &Check) -> Vec<KernelMark> {
 /// The strip's text alternative and its visible words: every kernel and its verdict, counted
 /// kernels grouped by verdict in the strip's order, then the advisory ones: "Kernels: Lean default
 /// and nanoda accepted. lean4lean did not run. Advisory, not deciding: con-leche accepted."
-fn kernels_text(marks: &[KernelMark]) -> String {
+pub(crate) fn kernels_text(marks: &[KernelMark]) -> String {
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     for k in marks.iter().filter(|k| !k.advisory) {
         let verdict = k.verdict;
@@ -1565,7 +1570,7 @@ fn accepted_text(c: &Check) -> String {
 
 /// The axioms line of a solved check: "Axioms: none", or the list, with Lean's standard ones
 /// named as such.
-fn axioms_text(axioms: &[String]) -> String {
+pub(crate) fn axioms_text(axioms: &[String]) -> String {
     if axioms.is_empty() {
         return "Axioms: none.".into();
     }

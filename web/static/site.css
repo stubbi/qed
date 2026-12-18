@@ -1132,6 +1132,10 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-tasklist li { padding:8px 0; border-top:1px solid #262622; }
 .lr-rail .lr-card { margin-bottom:16px; }
 .lr-owner form + form { margin-top:8px; }
+/* The certificate's final project (spec 2026-12-18 episode and certificate, section 5): its
+   title as the Lean name it is, then its statements. */
+#qed-learn .lr-ptitle { margin:4px 0 0; font-size:17px; letter-spacing:0; }
+.lr-ptitle code { font:500 1em var(--mono); overflow-wrap:anywhere; }
 #qed-profile .pf-badges { margin-top:26px; }
 #qed-profile .pf-badges h2 { margin:0 0 10px; font-size:14px; }
 #qed-profile .pf-badges ul { display:flex; flex-wrap:wrap; gap:14px 28px; margin:0; padding:0; list-style:none; }

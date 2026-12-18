@@ -31,7 +31,7 @@ time (`scripts/tests/test_course_from_videos.py`).
 | `/learn/lean-4-from-scratch/certificate` | What is left, and the claim form |
 | `POST /learn/lean-4-from-scratch/answers` | A questions task's answers (`task`, `q0`, `q1`, …) |
 | `POST /learn/lean-4-from-scratch/findings` | A registry trace (`task`, `subject`, `axioms`, `status`, `kernels`) or a pull request (`task`, `subject`) |
-| `/certificates/{ID}` | A certificate; `/certificates/{ID}.png` is its image |
+| `/certificates/{ID}` | A certificate; `/certificates/{ID}.png` is its image, `/certificates/{ID}.json` its JSON form |
 | `/og/learn/{episode}.png` | An episode's preview image |
 | `/og/learn/{episode}-poster.png` | The poster before the video loads: the text kept clear of the play button |
 
@@ -222,6 +222,25 @@ JavaScript. Release builds ignore the variable.
 A task verified before QED recorded closure hashes has a reference without a module graph. The
 next check of the task queues that reference again, once, and the check waits for it. The worker
 writes a graph row for every course run, an empty one marked cut when the run made none.
+
+## Certificates
+
+A certificate's page shows, in order: the certificate, the final project, the record, and every
+task it lists. The final project is the check that solved the final submission (C.3.1): its title,
+each of the learner's theorems as Lean from the check's declarations, the date of the run, the
+kernel strip, the axioms and the log entry. The course asks for no project title, so the title
+is the name of the first theorem of the learner's plan (C.1.1). The record has three facts:
+the dates of the first and last solve on the certificate, the number of checks the learner sent
+for tasks on its path, and how many of its Lean tasks were solved by the first check of the task
+as it is now. QED computes the record and picks the project's check when it issues the
+certificate, and stores both with it (`certificates.record`), so the page does not change
+afterwards. The run behind the project is read from its verification, which does not change
+either. Certificates issued before the record have none: their page shows neither section.
+
+`/certificates/{ID}.json` carries what the page shows: `holder`, `course`, `solved`, `total`,
+`toolchain`, `issued_at`, `tasks` with each task's log entry, `project` (`title`, `theorems`,
+`checked_at`, `kernels`, `axioms`, `log`) and `record` (`worked_from`, `worked_to`, `checks`,
+`first_check`, `lean_tasks`). Both are null on a certificate without a record.
 
 ## Checking the course
 

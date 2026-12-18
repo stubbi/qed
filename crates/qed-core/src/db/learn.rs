@@ -1473,11 +1473,221 @@ pub struct Certificate {
     pub toolchain: String,
     pub issued_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// How the work happened, as it stood at issue; absent on certificates issued before it.
+    pub record: Option<sqlx::types::Json<Record>>,
 }
 
 const CERT_SELECT: &str = "select c.id, c.account_id, substr(i.handle, 5) as handle, c.course,
      c.part, c.holder, c.solved, c.total, c.tasks, c.ai_use, c.shown, c.toolchain, c.issued_at,
-     c.revoked_at from certificates c join identities i on i.id = c.account_id";
+     c.revoked_at, c.record from certificates c join identities i on i.id = c.account_id";
+
+/// A certificate's record of how the work happened (`migrations/0430_certificate_record.sql`):
+/// facts from the learner's own rows at issue, stored so that the page never changes.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct Record {
+    /// When the first and the last task on the certificate were solved.
+    pub worked_from: DateTime<Utc>,
+    pub worked_to: DateTime<Utc>,
+    /// Every check the learner sent for a task on the certificate's path.
+    pub checks: i64,
+    /// The Lean tasks on the path whose first check, of the task as it is now, solved it.
+    pub first_check: i64,
+    /// The Lean tasks on the path.
+    pub lean_tasks: i64,
+    /// The final project, on a certificate whose path has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectRef>,
+}
+
+/// The check that submitted a learner's final project, and its title.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct ProjectRef {
+    pub task: String,
+    pub check: Uuid,
+    /// The first theorem of the learner's plan; the course asks for no other title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The tasks a certificate covers, as the course has them.
+pub struct PathTasks<'a> {
+    pub tasks: &'a [String],
+    /// Those of them that are Lean tasks.
+    pub lean: &'a [String],
+    /// The final submission and the plan it is built on, when the path has them.
+    pub project: Option<(&'a str, &'a str)>,
+}
+
+/// The record of a learner's work on a path, from their rows as they are now; `None` when
+/// nothing on it is solved. `solved` is what the certificate lists.
+pub async fn record(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    statements: &BTreeMap<String, String>,
+    path: &PathTasks<'_>,
+    solved: &[Solved],
+) -> Result<Option<Record>, sqlx::Error> {
+    let (Some(worked_from), Some(worked_to)) = (
+        solved.iter().map(|s| s.solved_at).min(),
+        solved.iter().map(|s| s.solved_at).max(),
+    ) else {
+        return Ok(None);
+    };
+    let checks: i64 = sqlx::query_scalar(
+        "select count(*) from learner_checks
+         where learner_id = $1 and course = $2 and task = any($3)",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(path.tasks)
+    .fetch_one(pool)
+    .await?;
+    // Each Lean task with its current version: a task changed later is solved again, and its
+    // first check is the first of that version.
+    let (lean, versions): (Vec<&str>, Vec<&str>) = path
+        .lean
+        .iter()
+        .filter_map(|t| statements.get(t).map(|v| (t.as_str(), v.as_str())))
+        .unzip();
+    let first_check: i64 = sqlx::query_scalar(
+        "select count(*) from (
+            select distinct on (c.task) c.outcome
+            from learner_checks c join unnest($3::text[], $4::text[]) as t(task, sha)
+              on t.task = c.task and t.sha = c.statement_sha256
+            where c.learner_id = $1 and c.course = $2
+            order by c.task, c.created_at, c.id
+         ) first where outcome = 'solved'",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(&lean)
+    .bind(&versions)
+    .fetch_one(pool)
+    .await?;
+    let project = match path.project {
+        Some((task, plan_task)) => {
+            let check: Option<Uuid> = sqlx::query_scalar(
+                "select check_id from learner_solved
+                 where learner_id = $1 and course = $2 and task = $3 and statement_sha256 = $4",
+            )
+            .bind(learner)
+            .bind(course)
+            .bind(task)
+            .bind(statements.get(task))
+            .fetch_optional(pool)
+            .await?;
+            match check {
+                Some(check) => {
+                    let title = plan(pool, learner, course, plan_task)
+                        .await?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|d| d.line.map(|l| (l, d.name)))
+                        .min()
+                        .map(|(_, name)| name);
+                    Some(ProjectRef {
+                        task: task.to_string(),
+                        check,
+                        title,
+                    })
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    Ok(Some(Record {
+        worked_from,
+        worked_to,
+        checks,
+        first_check,
+        lean_tasks: lean.len() as i64,
+        project,
+    }))
+}
+
+/// A final project as its certificate shows it: what the check that submitted it judged.
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    /// The learner's theorems in the order of the file: kind, name, pretty-printed type.
+    pub theorems: Vec<(String, String, String)>,
+    pub outcome: Option<String>,
+    /// When the verification of the check's file finished.
+    pub checked_at: DateTime<Utc>,
+    pub kernels: Vec<KernelVerdict>,
+    /// Every axiom a declaration of the file rests on.
+    pub axioms: Vec<String>,
+    pub log_seq: Option<i64>,
+}
+
+/// A check as [`project`] reads it: verification, outcome, first and end line of the learner's.
+type ProjectCheckRow = (Option<Uuid>, Option<String>, i32, Option<i32>);
+/// A declaration as [`project`] reads it: name, kind, pretty-printed type, line, axioms.
+type ProjectDeclRow = (String, String, String, Option<i32>, Vec<String>);
+
+/// The final project a certificate's record names, by its check; `None` when the check has no
+/// verification.
+pub async fn project(pool: &PgPool, check: Uuid) -> Result<Option<Project>, sqlx::Error> {
+    let row: Option<ProjectCheckRow> = sqlx::query_as(
+        "select verification_id, outcome, proof_line, region_end from learner_checks where id = $1",
+    )
+    .bind(check)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(verification), outcome, start, end)) = row else {
+        return Ok(None);
+    };
+    let (recorded, checked_at, log_seq): (serde_json::Value, DateTime<Utc>, Option<i64>) =
+        sqlx::query_as(
+            "select v.kernels, v.finished_at, l.seq from verifications v
+             left join log_entries l on l.verification_id = v.id where v.id = $1",
+        )
+        .bind(verification)
+        .fetch_one(pool)
+        .await?;
+    let declared: Vec<ProjectDeclRow> = sqlx::query_as(
+        "select name, kind, type_text, line, axioms from declarations where verification_id = $1",
+    )
+    .bind(verification)
+    .fetch_all(pool)
+    .await?;
+    let lines = region_lines(start, end);
+    let mut theorems: Vec<(u32, String, String, String)> = declared
+        .iter()
+        .filter(|(name, kind, ..)| kind == "theorem" && !name.starts_with("qed_"))
+        .filter_map(|(name, kind, ty, line, _)| {
+            line.and_then(|l| u32::try_from(l).ok())
+                .filter(|l| lines.contains(l))
+                .map(|l| (l, kind.clone(), name.clone(), ty.clone()))
+        })
+        .collect();
+    theorems.sort();
+    let axioms = declared
+        .iter()
+        .flat_map(|d| d.4.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(Some(Project {
+        theorems: theorems
+            .into_iter()
+            .map(|(_, kind, name, ty)| (kind, name, ty))
+            .collect(),
+        outcome,
+        checked_at,
+        kernels: crate::read::kernels::from_json(&recorded)
+            .into_iter()
+            .map(|k| KernelVerdict {
+                name: k.name,
+                verdict: k.verdict,
+                counts: k.counts,
+            })
+            .collect(),
+        axioms,
+        log_seq,
+    }))
+}
 
 /// What a new certificate says.
 pub struct Issue<'a> {
@@ -1490,6 +1700,7 @@ pub struct Issue<'a> {
     pub ai_use: Option<&'a str>,
     pub shown: bool,
     pub tasks: &'a [Solved],
+    pub record: Option<&'a Record>,
 }
 
 /// Issue a certificate, or return the one the account has for this course and part. Its ID is
@@ -1510,8 +1721,9 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         let id = new_id();
         let done = sqlx::query(
             "insert into certificates
-                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown, toolchain)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown, toolchain,
+                 record)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              on conflict do nothing",
         )
         .bind(&id)
@@ -1525,6 +1737,7 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         .bind(i.ai_use)
         .bind(i.shown)
         .bind(i.toolchain)
+        .bind(i.record.map(sqlx::types::Json))
         .execute(pool)
         .await?;
         if done.rows_affected() == 1 {
@@ -1640,6 +1853,7 @@ mod tests {
             include_str!("../../../../migrations/0427_learn_outcomes.sql"),
             include_str!("../../../../migrations/0428_course_module_graphs.sql"),
             include_str!("../../../../migrations/0429_learn_project_fingerprint.sql"),
+            include_str!("../../../../migrations/0430_certificate_record.sql"),
         ];
         for sql in migrations {
             let code: String = sql

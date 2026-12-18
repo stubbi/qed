@@ -29,6 +29,30 @@
           <button class="xp-btn" type="button" data-copy="{{ url }}" hidden>Copy link</button>
           <button class="xp-btn" type="button" data-print hidden>Print or save as PDF</button>
         </div>
+        {%- if let Some(p) = project %}
+        <section aria-labelledby="lr-project"><h2 id="lr-project" class="lr-h3">Final project</h2>
+          <h3 class="lr-ptitle"><code>{{ p.title }}</code></h3>
+          <p class="lr-fixed" id="lr-stmts">{% if p.statements.len() == 1 %}Its statement in Lean{% else %}Its {{ p.statements.len() }} statements in Lean{% endif %}</p>
+          <pre class="lr-code" tabindex="0" aria-labelledby="lr-stmts">{% for s in p.statements %}{% if !loop.first %}
+{% endif %}{{ s.1 }}{% endfor %}</pre>
+          <p class="lr-p">Task {{ p.task }}, solved. QED ran the check on <time datetime="{{ p.checked_iso }}">{{ p.checked }}</time>.</p>
+          {%- if !p.marks.is_empty() %}
+          <p class="lr-ev"><span class="strip lg" role="img" aria-label="{{ p.kernels_text }}">{% for k in p.marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> <span aria-hidden="true">{{ p.kernels_text }}</span></p>
+          {%- endif %}
+          <p class="lr-p">{{ p.axioms_text }}</p>
+          {%- if let Some(seq) = p.log %}<p class="lr-small">QED's log has this check as <a href="/api/v1/log/entries/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}
+        </section>
+        {%- endif %}
+        {%- if let Some(r) = record %}
+        <section aria-labelledby="lr-record"><h2 id="lr-record" class="lr-h3">Record</h2>
+          <ul class="lr-tasklist">
+            <li>{{ r.worked }}</li>
+            <li>{{ r.checks }}</li>
+            <li>{{ r.first_check }}</li>
+          </ul>
+          <p class="lr-small">Counted from the holder's checks when QED issued the certificate.</p>
+        </section>
+        {%- endif %}
         {%- if let Some(s) = statement %}
         <section aria-labelledby="lr-stmt"><h2 id="lr-stmt" class="lr-h3">The holder's statement</h2><blockquote class="lr-quote">{{ s }}</blockquote><p class="lr-small">@{{ handle }} made this statement when claiming the certificate. QED checked the proofs; it cannot check how they were written.</p></section>
         {%- endif %}

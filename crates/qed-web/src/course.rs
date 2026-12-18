@@ -485,6 +485,15 @@ impl Course {
         Some((e, t))
     }
 
+    /// The final submission's task ID and the ID of the plan it is built on, for the project a
+    /// certificate shows.
+    pub fn final_project(&self) -> Option<(String, String)> {
+        let (e, t) = self.final_submission()?;
+        let e = &self.episodes[e];
+        let plan = e.tasks[t].require.plan_of.clone()?;
+        Some((format!("{}.{}", e.code, t + 1), plan))
+    }
+
     /// Each task's ID to the SHA-256 of what decides its outcome.
     pub fn statements(&self) -> &BTreeMap<String, String> {
         &self.statements
