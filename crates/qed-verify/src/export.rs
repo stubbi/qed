@@ -950,6 +950,12 @@ impl Export {
             .any(|&j| self.consts[j].name == "sorryAx")
     }
 
+    /// Constants the type and value of `i` refer to directly, by index.
+    pub fn refs(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        let a = self.a();
+        a.type_refs[i].iter().chain(a.value_refs[i].iter()).copied()
+    }
+
     /// Constants the type of `i` mentions directly.
     pub fn uses_in_type(&self, i: usize) -> Vec<usize> {
         self.a().type_refs[i].clone()

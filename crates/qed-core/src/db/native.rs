@@ -763,6 +763,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            module_uses: None,
         };
         let dependent = DeclarationRow {
             name: "logic.dependent".into(),
@@ -770,6 +771,7 @@ mod tests {
             uses: vec!["logic.proof".into(), "True".into()],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            module_uses: None,
             ..theorem.clone()
         };
         let declarations = [theorem, dependent];

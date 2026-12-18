@@ -170,6 +170,11 @@ pub fn judge_declaration(
     j
 }
 
+/// The last entry of a declaration's `module_uses` when the verifier stopped following its
+/// uses at the bound. No constant is named so: the verifier spells a name part that is not a
+/// plain identifier with « ».
+pub const MODULE_USES_CUT: &str = "*";
+
 /// The last name parts Lean gives its own generated constants. A declaration whose last part is
 /// one of these, or of the form `eq_N`, `match_N` or `proof_N`, is not listed ([`auxiliary`]).
 pub const AUXILIARY_LAST: &[&str] = &[
@@ -210,7 +215,7 @@ pub fn auxiliary(name: &str, kind: &str) -> bool {
 }
 
 /// Whether a last name part is one Lean gives its generated constants.
-pub fn auxiliary_last(last: &str) -> bool {
+fn auxiliary_last(last: &str) -> bool {
     AUXILIARY_NUMBERED.iter().any(|prefix| {
         last.strip_prefix(prefix)
             .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))

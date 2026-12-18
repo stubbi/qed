@@ -101,6 +101,10 @@ pub struct Decl {
     pub axioms: Vec<String>,
     /// The constants its type and value refer to.
     pub uses: Vec<String>,
+    /// Every constant it reaches through the constants the file's module adds, auxiliary and
+    /// unlisted ones included (`qed-verify`, `Listed::module_uses`). None for verifications from
+    /// before QED recorded it.
+    pub module_uses: Option<Vec<String>>,
     /// The line of the file it starts on, when recorded.
     pub line: Option<u32>,
 }
@@ -326,9 +330,10 @@ pub fn evaluate(
 ///
 /// - with nothing in `varies`, its `statement_sha256` must equal the reference's. It covers the
 ///   closure of the constants its type mentions, values of definitions included.
-/// - with constants that vary, every constant of the reference reached from it through `uses`,
-///   except those, must have the reference's kind and type hash, and a definition also its value
-///   hash. Theorems are compared by type: their proofs may differ.
+/// - every constant of the reference reached from it through `uses`, except those that vary,
+///   must be the reference's ([`same`]). With nothing in `varies` this walk starts only from an
+///   expected declaration that is not a theorem: a theorem's statement hash covers what it
+///   states, and its proof may be the learner's.
 fn fixed(
     expect: &[String],
     reference: &[Decl],
@@ -336,6 +341,7 @@ fn fixed(
     own: &BTreeMap<&str, &Decl>,
 ) -> Option<Outcome> {
     let fixed: BTreeMap<&str, &Decl> = reference.iter().map(|d| (d.name.as_str(), d)).collect();
+    let varies_name = |n: &str| varies.iter().any(|v| v == n);
     let changed = |name: &str, why: String| {
         Some(outcome(
             "changed",
@@ -366,11 +372,16 @@ fn fixed(
         if d.type_sha256 != r.type_sha256 {
             return changed(name, String::new());
         }
+        if !varies_name(name) && !same(d, r, &fixed, own) {
+            return changed(name, ": its definition changed".into());
+        }
         if varies.is_empty() {
             if r.statement_sha256.is_empty() || d.statement_sha256 != r.statement_sha256 {
                 return changed(name, ": a definition it rests on changed".into());
             }
-            continue;
+            if d.kind == "theorem" {
+                continue;
+            }
         }
         let mut seen: BTreeSet<&str> = BTreeSet::from([name.as_str()]);
         let mut stack = vec![d];
@@ -381,15 +392,12 @@ fn fixed(
                     continue;
                 }
                 if let Some(r) = fixed.get(u)
-                    && !varies.iter().any(|v| v == u)
+                    && !varies_name(u)
                 {
                     let Some(mine) = own.get(u) else {
                         return changed(name, format!(": {u} is not the task's"));
                     };
-                    let same = mine.kind == r.kind
-                        && mine.type_sha256 == r.type_sha256
-                        && (r.kind == "theorem" || mine.value_sha256 == r.value_sha256);
-                    if !same {
+                    if !same(mine, r, &fixed, own) {
                         return changed(name, format!(": {u} is not the task's"));
                     }
                 }
@@ -402,10 +410,118 @@ fn fixed(
     None
 }
 
+/// Whether `mine` is the reference's `r`: the same kind and type, and
+///
+/// - for a theorem, nothing more: its proof may differ;
+/// - for a constructor, the same statement hash. Its type mentions its inductive type, so the
+///   hash covers that type's closure, which covers every constructor of the type;
+/// - for an inductive type, the same statement hash, and the same constructors with the same
+///   statement hashes. Its own statement hash covers its type only. A structure's constructor
+///   `mk` is not listed ([`listing::auxiliary`]), so without a listed constructor its
+///   projections, the definitions under its name, stand in for it;
+/// - for anything else, the same value hash.
+fn same(mine: &Decl, r: &Decl, fixed: &BTreeMap<&str, &Decl>, own: &BTreeMap<&str, &Decl>) -> bool {
+    if mine.kind != r.kind || mine.type_sha256 != r.type_sha256 {
+        return false;
+    }
+    let same_statement = |a: &Decl, b: &Decl| {
+        !b.statement_sha256.is_empty() && a.statement_sha256 == b.statement_sha256
+    };
+    match r.kind.as_str() {
+        "theorem" => true,
+        "constructor" => same_statement(mine, r),
+        "inductive" => {
+            if !same_statement(mine, r) {
+                return false;
+            }
+            let prefix = format!("{}.", r.name);
+            let children = |m: &BTreeMap<&str, &Decl>, kind: &str| -> BTreeSet<String> {
+                m.range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(n, _)| n.starts_with(&prefix))
+                .filter(|(_, d)| d.kind == kind)
+                .map(|(n, _)| n.to_string())
+                .collect()
+            };
+            let constructors = children(fixed, "constructor");
+            let kind = if constructors.is_empty() {
+                "def"
+            } else {
+                "constructor"
+            };
+            let theirs = if constructors.is_empty() {
+                children(fixed, "def")
+            } else {
+                constructors
+            };
+            if kind == "constructor" && children(own, kind) != theirs {
+                return false;
+            }
+            theirs
+                .iter()
+                .all(|n| match (own.get(n.as_str()), fixed.get(n.as_str())) {
+                    (Some(a), Some(b)) => same_statement(a, b),
+                    _ => false,
+                })
+        }
+        _ => mine.value_sha256 == r.value_sha256,
+    }
+}
+
+/// What a declaration reaches through the file's own constants, as the verifier recorded it.
+enum Reach<'a> {
+    /// Every constant, auxiliary ones of the file included.
+    Recorded(&'a [String]),
+    /// More constants than the verifier records for one declaration.
+    Cut,
+    /// A verification from before QED recorded it: the rules follow `uses` through the listed
+    /// declarations instead.
+    Unrecorded,
+}
+
+fn reach(d: &Decl) -> Reach<'_> {
+    match &d.module_uses {
+        None => Reach::Unrecorded,
+        Some(m) if m.iter().any(|u| u == listing::MODULE_USES_CUT) => Reach::Cut,
+        Some(m) => Reach::Recorded(m),
+    }
+}
+
 /// The learner's theorem of an equivalence must not rest on the course's proposition or on the
-/// equivalence itself, directly or through the file's own declarations, nor on a constant QED
-/// cannot look into.
+/// equivalence itself, directly or through any constant of the file.
 fn self_reference(mine: &Decl, own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
+    let refers = |u: &str| {
+        outcome(
+            "not_equivalent",
+            format!(
+                "{} refers to {u}, the course's own statement. Write the statement in your own \
+                 words.",
+                mine.name
+            ),
+        )
+    };
+    match reach(mine) {
+        Reach::Recorded(all) => all
+            .iter()
+            .find(|u| *u == STATEMENT || *u == SAME)
+            .map(|u| refers(u)),
+        Reach::Cut => Some(outcome(
+            "not_equivalent",
+            format!(
+                "{} rests on more constants than QED follows, so it cannot show that it does not \
+                 refer to the course's own statement. Write a shorter statement.",
+                mine.name
+            ),
+        )),
+        Reach::Unrecorded => self_reference_by_uses(mine, own),
+    }
+}
+
+/// [`self_reference`] for a verification without `module_uses`: through the listed declarations,
+/// refusing a constant of the file QED cannot look into.
+fn self_reference_by_uses(mine: &Decl, own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
     let mut seen: BTreeSet<&str> = BTreeSet::from([mine.name.as_str()]);
     let mut stack = vec![mine];
     while let Some(d) = stack.pop() {
@@ -588,8 +704,9 @@ fn quote(m: &Message, region: &Range<u32>) -> String {
 /// that QED cannot see what it uses: a name the verifier leaves out
 /// ([`listing::auxiliary`]) whose parent is a declaration of the file, or that has no parent, or
 /// a part starting with `_` or `«` (Lean's private and hygienic names). A generated name of a
-/// constant from outside the file, such as `Prod.mk` or `Nat.rec`, is fine. A region cannot
-/// declare such names itself ([`refused_text`]).
+/// constant from outside the file, such as `Prod.mk` or `Nat.rec`, is fine. Only verifications
+/// without `module_uses` need this guess, and it cannot see a declaration the file names like
+/// one of Lean's (`instance Foo.mk`).
 fn unseen(name: &str, own: &BTreeMap<&str, &Decl>) -> bool {
     if name
         .split('.')
@@ -606,9 +723,55 @@ fn unseen(name: &str, own: &BTreeMap<&str, &Decl>) -> bool {
     }
 }
 
-/// The first forbidden constant reached from a declaration of the file through the file's own
-/// declarations, or a constant of the file QED cannot look into.
+/// The first forbidden constant a declaration of the file reaches through the file's own
+/// constants.
 fn forbidden(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
+    if own.values().any(|d| matches!(reach(d), Reach::Unrecorded)) {
+        return forbidden_by_uses(forbid, own);
+    }
+    let banned: BTreeSet<&str> = forbid.iter().map(|f| f.trim()).collect();
+    let mut through: Option<(&str, &str)> = None;
+    for (&top, &d) in own {
+        match reach(d) {
+            Reach::Cut => {
+                return Some(outcome(
+                    "forbidden",
+                    format!(
+                        "{top} rests on more constants than QED follows, so it cannot show that \
+                         your code does without {}. Split it into smaller declarations.",
+                        forbid.join(", ")
+                    ),
+                ));
+            }
+            Reach::Recorded(all) => {
+                let Some(u) = all.iter().find(|u| banned.contains(u.as_str())) else {
+                    continue;
+                };
+                if d.uses.contains(u) {
+                    return Some(outcome(
+                        "forbidden",
+                        format!("{top} uses {u}. The task asks you to do without it."),
+                    ));
+                }
+                through.get_or_insert((top, u.as_str()));
+            }
+            Reach::Unrecorded => {}
+        }
+    }
+    through.map(|(top, u)| {
+        outcome(
+            "forbidden",
+            format!(
+                "{top} uses {u} through other declarations of the file. The task asks you to do \
+                 without {u}."
+            ),
+        )
+    })
+}
+
+/// [`forbidden`] for a verification without `module_uses`: through the listed declarations,
+/// refusing a constant of the file QED cannot look into.
+fn forbidden_by_uses(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
     let banned: BTreeSet<&str> = forbid.iter().map(|f| f.trim()).collect();
     let mut direct: Option<(&str, &str)> = None;
     let mut hidden: Option<(&str, &str)> = None;
@@ -690,6 +853,7 @@ const META: &[&str] = &[
     "elab",
     "elab_rules",
     "notation",
+    "notation3",
     "infix",
     "infixl",
     "infixr",
@@ -698,51 +862,45 @@ const META: &[&str] = &[
     "run_cmd",
     "run_elab",
     "run_meta",
+    "run_tac",
+    "by_elab",
     "#eval",
     "initialize",
     "builtin_initialize",
     "attribute",
+    // Mathlib's.
+    "simproc",
+    "dsimproc",
+    "declare_simp_like_tactic",
 ];
 
 /// Parts of an attribute's name that make it a hook into Lean's elaborator.
 const META_ATTRIBUTES: &[&str] = &["elab", "macro", "tactic", "command", "term_parser"];
 
 /// What the learner's text may not hold, read outside comments and string literals:
-/// metaprogramming where a requirement depends on it, and anywhere a declaration with a name the
-/// verifier does not list.
+/// metaprogramming where a requirement depends on it.
 fn refused_text(req: &Requirements, region: &str) -> Option<Outcome> {
-    let code = code_only(region);
     let reads =
         req.clean || req.error.is_some() || req.equivalent.is_some() || !req.forbid.is_empty();
-    if reads {
-        let token = tokens(&code)
-            .find(|t| META.contains(&t.trim_end_matches('!')))
-            .map(str::to_string)
-            .or_else(|| {
-                attributes(&code)
-                    .into_iter()
-                    .find(|a| META_ATTRIBUTES.iter().any(|m| a.contains(m)))
-                    .map(|a| format!("@[{a}]"))
-            });
-        if let Some(t) = token {
-            return Some(outcome(
-                "forbidden",
-                format!("This task does not take {t}. Remove it and check again."),
-            ));
-        }
+    if !reads {
+        return None;
     }
-    declared_names(&code)
-        .into_iter()
-        .find(|n| {
-            let last = n.rsplit('.').next().unwrap_or(n);
-            listing::auxiliary_last(last) || last.starts_with('_')
-        })
-        .map(|n| {
-            outcome(
-                "forbidden",
-                format!("Use another name for {n}: QED cannot follow names like this one."),
-            )
-        })
+    let code = code_only(region);
+    let token = tokens(&code)
+        .find(|t| META.contains(&t.trim_end_matches('!')))
+        .map(str::to_string)
+        .or_else(|| {
+            attributes(&code)
+                .into_iter()
+                .find(|a| META_ATTRIBUTES.iter().any(|m| a.contains(m)))
+                .map(|a| format!("@[{a}]"))
+        });
+    token.map(|t| {
+        outcome(
+            "forbidden",
+            format!("This task does not take {t}. Remove it and check again."),
+        )
+    })
 }
 
 fn ident_char(c: char) -> bool {
@@ -764,44 +922,6 @@ fn attributes(code: &str) -> Vec<String> {
         let end = after.find(']').unwrap_or(after.len());
         out.push(after[..end].to_string());
         rest = &after[end..];
-    }
-    out
-}
-
-/// The names `code` declares: the name after each declaration keyword, wherever it stands, with
-/// « » taken off as Lean does.
-fn declared_names(code: &str) -> Vec<String> {
-    const KEYWORDS: &[&str] = &[
-        "theorem",
-        "lemma",
-        "def",
-        "abbrev",
-        "instance",
-        "structure",
-        "inductive",
-        "class",
-        "axiom",
-        "opaque",
-    ];
-    let mut out = Vec::new();
-    let mut rest = code;
-    while !rest.is_empty() {
-        let start = rest.find(ident_char).unwrap_or(rest.len());
-        rest = &rest[start..];
-        let end = rest.find(|c: char| !ident_char(c)).unwrap_or(rest.len());
-        let word = &rest[..end];
-        rest = &rest[end..];
-        if KEYWORDS.contains(&word) {
-            let after = rest.trim_start();
-            let n = after.find(|c: char| !ident_char(c)).unwrap_or(after.len());
-            let name: String = after[..n]
-                .chars()
-                .filter(|c| *c != '«' && *c != '»')
-                .collect();
-            if !name.is_empty() {
-                out.push(name);
-            }
-        }
     }
     out
 }
@@ -1084,6 +1204,7 @@ mod tests {
             statement_sha256: format!("s:{ty}"),
             axioms: vec!["propext".into()],
             uses: vec![],
+            module_uses: None,
             line: Some(line),
         }
     }
@@ -1703,52 +1824,230 @@ mod tests {
         assert!(o.detail.unwrap().contains("qed_statement"));
     }
 
-    // A4: names the verifier does not list, declared by the learner.
+    fn module_uses(mut d: Decl, names: &[&str]) -> Decl {
+        d.module_uses = Some(names.iter().map(|n| n.to_string()).collect());
+        d
+    }
+
+    // A4: a declaration the learner names like one of Lean's own is not listed. What it uses
+    // reaches the learner's theorem through `module_uses`.
     #[test]
     fn a_helper_named_like_lean_s_own_cannot_carry_a_forbidden_constant() {
         let req = Requirements {
             forbid: vec!["Nat.add_comm".into()],
             ..Requirements::default()
         };
-        // Through the closure, without the declaration in sight (as a macro could hide it).
-        let mut rec = passed(vec![uses(decl("mine", "T", 6), &["mk"])]);
-        rec.region = "theorem mine : P := by simp\n".into();
+        // `instance (priority := low) Foo.mk : Inhabited (∀ a b : Nat, a + b = b + a) :=
+        // ⟨Nat.add_comm⟩`, and `theorem t … := (Foo.mk).default a b`; or Mathlib's
+        // `alias Foo.mk := Nat.add_comm`.
+        let mine = uses(decl("t", "T", 7), &["Foo.mk", "Inhabited.default"]);
+        let mut rec = passed(vec![module_uses(
+            mine.clone(),
+            &["Foo.mk", "Inhabited", "Inhabited.default", "Nat.add_comm"],
+        )]);
+        rec.region = "instance (priority := low) Foo.mk : Inhabited (∀ a b : Nat, a + b = b + a) \
+                      := ⟨Nat.add_comm⟩\ntheorem t (a b : Nat) : a + b = b + a := \
+                      (Foo.mk).default a b\n"
+            .into();
+        let o = eval(&req, &[], &rec, None);
+        assert_eq!(code(&o), "forbidden");
+        assert_eq!(
+            o.detail.as_deref(),
+            Some(
+                "t uses Nat.add_comm through other declarations of the file. The task asks you \
+                 to do without Nat.add_comm."
+            )
+        );
+        // Used directly, it is named so.
+        let rec = passed(vec![module_uses(
+            uses(decl("t", "T", 7), &["Nat.add_comm"]),
+            &["Nat.add_comm"],
+        )]);
+        assert_eq!(
+            eval(&req, &[], &rec, None).detail.as_deref(),
+            Some("t uses Nat.add_comm. The task asks you to do without it.")
+        );
+        // Without it, the same names are fine, and so is a constant named like Lean's own.
+        let rec = passed(vec![module_uses(
+            uses(decl("t", "T", 7), &["Foo.mk", "Prod.mk", "Nat.rec"]),
+            &["Foo.mk", "Nat.add", "Prod.mk", "Nat.rec"],
+        )]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
+        // A list the verifier cut cannot show the constant is absent.
+        let rec = passed(vec![module_uses(
+            mine,
+            &["Foo.mk", listing::MODULE_USES_CUT],
+        )]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden");
+    }
+
+    // Verifications from before `module_uses` follow `uses` through the listed declarations and
+    // refuse what they cannot look into.
+    #[test]
+    fn without_module_uses_the_closure_of_listed_declarations_is_followed() {
+        let req = Requirements {
+            forbid: vec!["Nat.add_comm".into()],
+            ..Requirements::default()
+        };
+        let rec = passed(vec![uses(decl("mine", "T", 6), &["mk"])]);
         assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden");
         let mut f = decl("f", "F", 5);
         f.kind = "def".into();
         let rec = passed(vec![f, uses(decl("mine", "T", 6), &["f.match_1"])]);
         assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden");
-        // Declared in the region: refused by its name, whatever the closure says.
-        for (text, name) in [
-            (
-                "theorem mk (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
-                "mk",
-            ),
-            (
-                "theorem cheat.mk (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
-                "cheat.mk",
-            ),
-            ("namespace cheat\ntheorem «mk» : True := trivial\n", "mk"),
-            ("#check 1 theorem foo.rec : True := trivial\n", "foo.rec"),
-        ] {
-            let mut rec = passed(vec![uses(decl("mine", "T", 6), &["cheat.mk"])]);
-            rec.region = text.into();
-            let o = eval(&req, &[], &rec, None);
-            assert_eq!(code(&o), "forbidden", "{text}");
-            assert_eq!(
-                o.detail.as_deref(),
-                Some(
-                    format!("Use another name for {name}: QED cannot follow names like this one.")
-                        .as_str()
-                )
-            );
-        }
         // A generated name of a constant from outside the file is fine.
         let rec = passed(vec![uses(
             decl("mine", "T", 6),
             &["Prod.mk", "Prod", "Nat.rec"],
         )]);
         assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
+    }
+
+    // A3 through a helper named like Lean's own: `instance (priority := low) Foo.mk : Inhabited
+    // Prop := ⟨qed_statement⟩` and `theorem mine : (Foo.mk).default := …`.
+    #[test]
+    fn a_statement_through_an_unlisted_helper_is_not_equivalent() {
+        let req = equivalence();
+        let t = hex_of(3);
+        let same = iff_type_sha256("qed_statement", &t).unwrap();
+        let mine = uses(decl("mine", &t, 5), &["Foo.mk", "Inhabited.default"]);
+        let rec = passed(vec![
+            module_uses(
+                mine.clone(),
+                &["Foo.mk", "Inhabited", "Inhabited.default", "qed_statement"],
+            ),
+            module_uses(
+                decl("qed_same", &same, 12),
+                &["Iff", "mine", "qed_statement"],
+            ),
+        ]);
+        let o = eval(&req, &[], &rec, None);
+        assert_eq!(code(&o), "not_equivalent");
+        assert!(o.detail.unwrap().contains("qed_statement"));
+        // The learner's own statement, through the same helper, is.
+        let rec = passed(vec![
+            module_uses(
+                mine,
+                &["Foo.mk", "Inhabited", "Inhabited.default", "Nat.add"],
+            ),
+            module_uses(
+                decl("qed_same", &same, 12),
+                &["Iff", "mine", "qed_statement"],
+            ),
+        ]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
+    }
+
+    fn kind(mut d: Decl, k: &str) -> Decl {
+        d.kind = k.into();
+        d
+    }
+
+    fn statement(mut d: Decl, s: &str) -> Decl {
+        d.statement_sha256 = s.into();
+        d
+    }
+
+    /// The task: `inductive Color | red | green` and `def next` in the starter, `next` varies,
+    /// and after it `theorem next_next : ∀ c : Color, next (next c) = c`. A constructor's
+    /// statement covers its type's closure, which covers every constructor.
+    fn color(constructors: &[&str], closure: &str) -> Vec<Decl> {
+        let mut out = vec![
+            uses(decl("next_next", "NN", 9), &["Color", "next", "Eq"]),
+            statement(kind(decl("Color", "Type", 5), "inductive"), "s:Type"),
+            uses(kind(decl("next", "Color → Color", 6), "def"), &["Color"]),
+        ];
+        for c in constructors {
+            out.push(statement(
+                kind(decl(&format!("Color.{c}"), "Color", 5), "constructor"),
+                &format!("s:Color with {closure}"),
+            ));
+        }
+        out
+    }
+
+    // A1 through `varies`: an inductive type is compared with its constructors.
+    #[test]
+    fn an_inductive_type_with_other_constructors_is_changed() {
+        let names = vec!["next_next".to_string()];
+        let reference = color(&["green", "red"], "red green");
+        let req = Requirements {
+            varies: vec!["next".into()],
+            ..Requirements::default()
+        };
+        let honest = passed(color(&["green", "red"], "red green"));
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &honest, None)),
+            "solved"
+        );
+        let fewer = passed(color(&["red"], "red"));
+        let o = evaluate(&req, &names, &reference, &fewer, None);
+        assert_eq!(code(&o), "changed");
+        assert!(o.detail.unwrap().contains("Color"));
+        // A structure's constructor `mk` is not listed; its projections stand in for it.
+        let point = |field: &str| {
+            vec![
+                uses(decl("p", "P", 9), &["Point", "Point.x"]),
+                statement(kind(decl("Point", "Type", 5), "inductive"), "s:Type"),
+                statement(
+                    kind(decl("Point.x", "Point → Nat", 5), "def"),
+                    &format!("s:Point.x with {field}"),
+                ),
+            ]
+        };
+        let names = vec!["p".to_string()];
+        let req = Requirements {
+            varies: vec!["other".into()],
+            ..Requirements::default()
+        };
+        assert_eq!(
+            code(&evaluate(
+                &req,
+                &names,
+                &point("x"),
+                &passed(point("x")),
+                None
+            )),
+            "solved"
+        );
+        assert_eq!(
+            code(&evaluate(
+                &req,
+                &names,
+                &point("x"),
+                &passed(point("x y")),
+                None
+            )),
+            "changed"
+        );
+    }
+
+    // An expected definition is compared with its value, whether or not something varies.
+    #[test]
+    fn an_expected_definition_with_another_value_is_changed() {
+        let names = vec!["double".to_string()];
+        let def = |value: &str| {
+            let mut d = kind(decl("double", "Nat → Nat", 5), "def");
+            d.value_sha256 = Some(value.into());
+            d
+        };
+        let reference = vec![def("n + n")];
+        for varies in [vec![], vec!["other".to_string()]] {
+            let req = Requirements {
+                varies,
+                ..Requirements::default()
+            };
+            let honest = passed(vec![def("n + n")]);
+            assert_eq!(
+                code(&evaluate(&req, &names, &reference, &honest, None)),
+                "solved"
+            );
+            let other = passed(vec![def("0")]);
+            assert_eq!(
+                code(&evaluate(&req, &names, &reference, &other, None)),
+                "changed"
+            );
+        }
     }
 
     // A5: metaprogramming anywhere in the region, outside comments and strings.
@@ -1783,7 +2082,7 @@ mod tests {
             (
                 &forbid,
                 "def s := s!\"{by run_tac pure ()}\"\nsyntax \"x\" : term\n",
-                "syntax",
+                "run_tac",
             ),
             (
                 &clean,
@@ -1818,6 +2117,38 @@ mod tests {
             code(&eval(&Requirements::default(), &[], &rec, None)),
             "solved"
         );
+    }
+
+    // Core's `run_tac` and `by_elab`, and Mathlib's commands that add notation or simp procedures.
+    #[test]
+    fn more_metaprogramming_is_refused() {
+        let req = Requirements {
+            clean: true,
+            ..Requirements::default()
+        };
+        for (text, token) in [
+            ("theorem mine : P := by run_tac pure ()\n", "run_tac"),
+            ("def x : Nat := by_elab pure (Lean.mkNatLit 1)\n", "by_elab"),
+            ("notation3 \"x\" => 1\n", "notation3"),
+            (
+                "simproc reduceFoo (foo _) := fun _ => pure .continue\n",
+                "simproc",
+            ),
+            (
+                "dsimproc reduceBar (bar _) := fun _ => pure .continue\n",
+                "dsimproc",
+            ),
+            (
+                "declare_simp_like_tactic cheat \"cheat\" (config := {})\n",
+                "declare_simp_like_tactic",
+            ),
+        ] {
+            let mut rec = passed(vec![decl("mine", "T", 5)]);
+            rec.region = text.into();
+            let o = eval(&req, &[], &rec, None);
+            assert_eq!(code(&o), "forbidden", "{text}");
+            assert!(o.detail.unwrap().contains(token), "{text}");
+        }
     }
 
     #[test]

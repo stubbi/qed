@@ -335,6 +335,7 @@ async fn research_dependency_trial_records_only_owner_scoped_sealed_evidence() -
         uses: vec![],
         sorry_in_statement: false,
         sorry_in_proof: false,
+        module_uses: None,
     };
     let recorded = record_with_intent(
         &mut tx,

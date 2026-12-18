@@ -28,6 +28,9 @@ pub struct DeclarationRow {
     pub sorry_in_statement: bool,
     /// Its own proof mentions `sorryAx`.
     pub sorry_in_proof: bool,
+    /// For a native run: every constant it reaches through the run's own module, auxiliary
+    /// ones included (`qed-verify`, `Listed::module_uses`). None for other runs.
+    pub module_uses: Option<Vec<String>>,
 }
 
 pub struct Recorded {
@@ -100,6 +103,10 @@ async fn insert_declarations(
         let docs: Vec<Option<String>> = chunk.iter().map(|d| d.docstring.clone()).collect();
         let uses: Vec<serde_json::Value> =
             chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
+        let module_uses: Vec<Option<serde_json::Value>> = chunk
+            .iter()
+            .map(|d| d.module_uses.as_ref().map(|m| serde_json::json!(m)))
+            .collect();
         let stmts = col(&|d| d.statement_sha256.clone());
         let kernels: Vec<serde_json::Value> = js
             .iter()
@@ -112,13 +119,16 @@ async fn insert_declarations(
         // Names are unique in one export, so the returned rows are matched by name.
         let got: Vec<(String, Uuid)> = sqlx::query_as(
             "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256, kernels)
+                                       docstring, uses, statement_sha256, kernels, module_uses)
              select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
                     array(select jsonb_array_elements_text(u.axioms)), u.doc,
-                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels,
+                    case when u.module_uses is null then null
+                         else array(select jsonb_array_elements_text(u.module_uses)) end
              from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
-                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
-                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[], $14::jsonb[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels,
+                       module_uses)
              returning name, id",
         )
         .bind(vid)
@@ -134,6 +144,7 @@ async fn insert_declarations(
         .bind(&uses)
         .bind(&stmts)
         .bind(&kernels)
+        .bind(&module_uses)
         .fetch_all(&mut **tx)
         .await?;
         let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
@@ -910,6 +921,7 @@ mod tests {
                 uses: vec!["True".into()],
                 sorry_in_statement: false,
                 sorry_in_proof: false,
+                module_uses: None,
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -976,6 +988,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            module_uses: None,
         };
         let mut tx = worker_tx(&pool).await;
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -1082,6 +1095,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            module_uses: None,
         }];
         let r = record(&mut tx, run, None, None, &a, &rows, &[])
             .await
@@ -1182,6 +1196,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            module_uses: None,
         }
     }
 

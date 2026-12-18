@@ -3281,6 +3281,7 @@ async fn run_pair_inner(
                 // A pair is a proof of a statement it was given: never an open statement.
                 sorry_in_statement: false,
                 sorry_in_proof: false,
+                module_uses: None,
             }]
         }
         None => vec![],
@@ -4348,7 +4349,7 @@ async fn run_project_input(
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages));
+            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages, native));
             l2 = match listed {
                 Ok(l) => l,
                 Err(e) => return (StepVerdict::Fault, e, out),

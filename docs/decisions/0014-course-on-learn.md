@@ -78,9 +78,14 @@ with another value, prove the fixed theorem about it, and then end with `#exit` 
 namespace so that the course's own copies never count. So QED also compares what the expected
 declaration depends on. When nothing varies, its `statement_sha256` must equal the reference's.
 That hash covers the closure of the constants its type mentions, values of definitions included.
-When a task lets the learner define some constants, every other constant of the reference that
-the declaration reaches through its uses must have the reference's type hash, and a definition
-also its value hash. A plan is kept only when each of its theorems has the same
+An expected declaration that is a definition must also have the reference's value hash. When a
+task lets the learner define some constants, every other constant of the reference that the
+declaration reaches through its uses must be the reference's: a theorem by its type hash, a
+definition also by its value hash. An inductive type is compared with its constructors. Its own
+`statement_sha256` covers its type only. A constructor's covers the closure of the type it
+constructs, and that closure covers every constructor. So a fixed inductive type must have the
+reference's constructors, each with the reference's `statement_sha256`. A structure's constructor
+`mk` is not listed, and its projections stand in for it. A plan is kept only when each of its theorems has the same
 `statement_sha256` in the project, so a definition of the plan cannot be changed under its name.
 
 *Axioms are counted for every declaration.* `sorry` or an axiom beyond `propext`,
@@ -91,8 +96,8 @@ also its value hash. A plan is kept only when each of its theorems has the same
 @T`, and `type_of%` takes the type of the learner's theorem `T` itself. The verifier hashes an
 expression from the hashes of its parts, so QED computes the only type `qed_same` may have from
 the recorded type of `T` and compares. A test in `qed-verify` holds this computation to the
-verifier's. `T` must not reach `qed_statement` or `qed_same` through the file's own
-declarations: a theorem stated as the course's proposition is equivalent to it by `Iff.rfl` and
+verifier's. `T` must not reach `qed_statement` or `qed_same` through any constant of the file
+(below): a theorem stated as the course's proposition is equivalent to it by `Iff.rfl` and
 says nothing. An equivalence task never allows `sorry`.
 
 *Messages can be forged, so an error task only deletes lines.* A learner can write the expected
@@ -101,21 +106,29 @@ asks for an error therefore takes only the starter with lines deleted, as the vi
 site refuses any new line. Of the remaining messages, only the first from the learner's first
 line onward counts, and it must be the expected error inside the learner's lines.
 
-*Names the verifier does not list are handled closed.* The verifier leaves out of the recorded
-declarations the names Lean gives its own constants (`mk`, `rec`, `match_1`, `proof_1`, private
-names and others; `qed_core::listing::auxiliary`, which the verifier and the course share). A
-learner could give a helper such a name and hide a forbidden constant in it. So a region may not
-declare a name like that, and when `forbid` or an equivalence reaches such a constant of the file,
-the check fails. A generated name of a constant from outside the file, such as `Prod.mk`, is
-fine. The verifier should record what these constants use, so that QED can follow them instead
-of refusing; that is a follow-up.
+*What a declaration uses is followed through every constant of the file.* The verifier leaves out
+of the listed declarations the names Lean gives its own constants (`mk`, `rec`, `match_1`,
+`proof_1`, private names and others; `qed_core::listing::auxiliary`, which the verifier and the
+course share). A learner can give a helper such a name, as with `instance (priority := low)
+Foo.mk`, Mathlib's `alias` or `irreducible_def`. So for each declaration of a native run the
+verifier records `module_uses`: every constant it reaches through the constants the file's own
+module adds, unlisted ones included, up to the constants of other modules (docs/verification.md).
+`forbid` refuses a check when a forbidden constant is in the `module_uses` of any declaration of
+the file. An equivalence is refused when `qed_statement` or `qed_same` is in the `module_uses` of
+the learner's theorem. A list the verifier cut at its bound refuses the check. A verification from
+before the column has no `module_uses`. For it QED follows `uses` through the listed declarations,
+and it refuses a check whose closure reaches a constant of the file it cannot look into.
 
 *Metaprogramming is refused where a requirement reads the log or the closure.* For `clean`,
 `error`, `equivalent` and `forbid`, the region may not hold, outside comments and string
 literals, `set_option`, `#guard_msgs`, `nolint`, macros, syntax, notation, elaborators,
-`run_cmd` and its kin, `#eval`, `initialize`, `attribute`, or an attribute that hooks into the
-elaborator. Each can hide a warning, write a message, or declare what the text does not show.
+`run_cmd` and its kin, `run_tac`, `by_elab`, `#eval`, `initialize`, `attribute`, Mathlib's
+`notation3`, `simproc`, `dsimproc` and `declare_simp_like_tactic`, or an attribute that hooks into
+the elaborator. Each can hide a warning, write a message, or declare what the text does not show.
 
 A task must ask for something: expected names, an error, an equivalence, a plan or a number of
 theorems. The course refuses a Lean task with none of them, and `learn::submit` refuses such a
 check.
+
+*Open.* A fixed structure without fields has no projection to stand in for its unlisted
+constructor, so a field the region adds to it goes unseen.

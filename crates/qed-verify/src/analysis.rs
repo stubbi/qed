@@ -620,6 +620,40 @@ pub struct Listed {
     /// Its own proof mentions `sorryAx`.
     #[serde(default)]
     pub sorry_in_proof: bool,
+    /// For a native run: every constant it reaches through its type and value, following the
+    /// constants the run's own modules add (auxiliary and unlisted ones included) and stopping at
+    /// constants from other modules, which are included by name. At most [`MAX_MODULE_USES`]
+    /// names; a longer list is cut and ends with [`qed_core::listing::MODULE_USES_CUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_uses: Option<Vec<String>>,
+}
+
+/// The most names `module_uses` holds for one declaration.
+pub const MAX_MODULE_USES: usize = 4096;
+
+/// What declaration `i` reaches through the constants `own` holds (see [`Listed::module_uses`]).
+fn module_uses_of(
+    export: &Export,
+    i: usize,
+    own: &std::collections::HashSet<usize>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::from([i]);
+    let mut out: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut stack = vec![i];
+    while let Some(j) = stack.pop() {
+        for r in export.refs(j) {
+            if out.len() >= MAX_MODULE_USES {
+                let mut cut: Vec<String> = out.into_iter().map(str::to_string).collect();
+                cut.push(qed_core::listing::MODULE_USES_CUT.to_string());
+                return cut;
+            }
+            out.insert(export.consts[r].name.as_str());
+            if own.contains(&r) && seen.insert(r) {
+                stack.push(r);
+            }
+        }
+    }
+    out.into_iter().map(str::to_string).collect()
 }
 
 /// Names Lean generates for its own bookkeeping, which are checked but not listed
@@ -636,15 +670,29 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
 /// come from one process, which describes only those modules. Declarations of `packages` (the
 /// modules of the packages the run fetched and built) are not listed; with the own ones they are
 /// the constants the run declared, which the statement text never hides behind notation.
+/// With `module_uses`, each listed declaration also records [`Listed::module_uses`], over the
+/// constants the run's own `modules` add.
 pub fn list(
     export: &Export,
     described: &[Described],
     modules: &[String],
     packages: &[String],
+    module_uses: bool,
 ) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let run = run_names(described);
+    // The constants the run's own modules add, auxiliary and private ones included: the export
+    // step describes every one of them with its module.
+    let own: std::collections::HashSet<usize> = if module_uses {
+        described
+            .iter()
+            .filter(|d| modules.contains(&d.module.replace(['«', '»'], "")))
+            .filter_map(|d| d.name().and_then(|n| export.index_of(&n)))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     for d in described {
         let Some(name) = d.name() else {
             return Err("the declaration list names a declaration without a name".into());
@@ -688,6 +736,7 @@ pub fn list(
             uses: export.uses(i),
             sorry_in_statement: export.statement_rests_on_sorry(i),
             sorry_in_proof: export.proof_mentions_sorry(i),
+            module_uses: module_uses.then(|| module_uses_of(export, i, &own)),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
@@ -763,18 +812,18 @@ mod tests {
             ..Default::default()
         }];
         let own = ["Proj".to_string(), "Proj.Sub".to_string()];
-        let l = list(&e, &d, &own, &[]).unwrap();
+        let l = list(&e, &d, &own, &[], false).unwrap();
         assert_eq!(
             (l[0].hashes.name.as_str(), l[0].module.as_str()),
             ("t", "Proj.Sub")
         );
-        let err = list(&e, &d, &own[..1], &[]).unwrap_err();
+        let err = list(&e, &d, &own[..1], &[], false).unwrap_err();
         assert!(err.contains("t") && err.contains("Proj.Sub"), "{err}");
         let escaped = vec![Described {
             module: "Proj.«fun»".into(),
             ..d[0].clone()
         }];
-        assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[]).is_ok());
+        assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[], false).is_ok());
     }
 
     /// `axiom P : Prop` and `t : ∀ (x : Prop), x → x`, declared in the challenge as an axiom (a
@@ -1285,6 +1334,51 @@ mod tests {
         }
     }
 
+    /// `instance (priority := low) Foo.mk : P := Nat.add_comm` and `theorem t : P := Foo.mk` in
+    /// module Main; `Nat.add_comm` (here an axiom) and `P` come from elsewhere. `Foo.mk` is
+    /// auxiliary by its name and not listed.
+    const HIDDEN_HELPER: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":1,"str":"add_comm"}}
+{"in":3,"str":{"pre":0,"str":"Foo"}}
+{"in":4,"str":{"pre":3,"str":"mk"}}
+{"in":5,"str":{"pre":0,"str":"t"}}
+{"in":6,"str":{"pre":0,"str":"P"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":6,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":4,"levelParams":[],"type":1,"value":2,"hints":"opaque","safety":"safe","all":[4]}}
+{"ie":3,"const":{"name":4,"us":[]}}
+{"thm":{"name":5,"levelParams":[],"type":1,"value":3,"all":[5]}}
+"#;
+
+    #[test]
+    fn module_uses_follow_unlisted_constants_of_the_run() {
+        let export =
+            Export::parse(HIDDEN_HELPER.as_bytes(), crate::export::Limits::default()).unwrap();
+        let described: Vec<Described> = [vec!["Foo", "mk"], vec!["t"]]
+            .into_iter()
+            .map(|parts| Described {
+                parts: parts.into_iter().map(|p| serde_json::json!(p)).collect(),
+                module: "Main".into(),
+                ..Default::default()
+            })
+            .collect();
+        let listed = list(&export, &described, &["Main".into()], &[], true).unwrap();
+        let names: Vec<_> = listed.iter().map(|d| d.hashes.name.as_str()).collect();
+        assert_eq!(names, ["t"], "Foo.mk is not listed");
+        assert_eq!(listed[0].uses, ["Foo.mk", "P"]);
+        assert_eq!(
+            listed[0].module_uses.as_deref(),
+            Some(&["Foo.mk".to_string(), "Nat.add_comm".into(), "P".into()][..])
+        );
+        // Other runs record none.
+        let listed = list(&export, &described, &["Main".into()], &[], false).unwrap();
+        assert_eq!(listed[0].module_uses, None);
+    }
+
     #[test]
     fn listing_preserves_theorems_with_auxiliary_prefixes() {
         for (name, listed) in [
@@ -1304,7 +1398,7 @@ mod tests {
                 module: "Proj".into(),
                 ..Default::default()
             }];
-            let actual = list(&export, &described, &["Proj".into()], &[]).unwrap();
+            let actual = list(&export, &described, &["Proj".into()], &[], false).unwrap();
             let names: Vec<_> = actual.iter().map(|d| d.hashes.name.as_str()).collect();
             let expected = if listed { vec![name] } else { vec![] };
             assert_eq!(names, expected, "{name}");

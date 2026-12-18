@@ -716,6 +716,7 @@ struct DeclRow {
     statement_sha256: String,
     axioms: Vec<String>,
     uses: Vec<String>,
+    module_uses: Option<Vec<String>>,
     line: Option<i32>,
 }
 
@@ -723,7 +724,7 @@ struct DeclRow {
 async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sqlx::Error> {
     let rows: Vec<DeclRow> = sqlx::query_as(
         "select name, kind, type_sha256, value_sha256,
-                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, line
+                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, module_uses, line
          from declarations where verification_id = $1 order by name",
     )
     .bind(verification)
@@ -739,6 +740,7 @@ async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sq
             statement_sha256: r.statement_sha256,
             axioms: r.axioms,
             uses: r.uses,
+            module_uses: r.module_uses,
             line: r.line.and_then(|l| u32::try_from(l).ok()),
         })
         .collect())

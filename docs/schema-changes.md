@@ -396,3 +396,11 @@ site, which has insert and update on both. No verdict or attestation changes.
 column `region_end`: the first line after the learner's region, so messages and declarations are
 placed inside or outside it; null on older rows, whose region runs to the end of the file.
 Writer: the site, as before. No verdict or attestation changes.
+
+## 0428_declarations_module_uses.sql
+
+New column `declarations.module_uses text[]`. For a native source revision, it holds every constant a
+declaration reaches through the constants of the run's own modules, auxiliary and unlisted ones
+included, ending at constants of other modules (docs/verification.md, Listing). Null for other
+runs and for older rows. Writer: the worker, from the verifier's output, where it records
+declarations. No verdict or attestation changes.

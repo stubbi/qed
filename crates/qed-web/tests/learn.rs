@@ -945,6 +945,45 @@ async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
         "{detail}"
     );
 
+    // Through a helper QED does not list (`instance (priority := low) Foo.mk`), which only
+    // `module_uses` follows.
+    let (id, _) = send(&site, &guest, "0.1.4", "  (Foo.mk).default n").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            ("double", "def", "F", &[], &["Foo.mk"], line - 1),
+            (
+                "double_two",
+                "theorem",
+                "T",
+                &["propext"],
+                &["double"],
+                line + 2,
+            ),
+        ],
+        "",
+    )
+    .await?;
+    sqlx::query(
+        "update declarations set module_uses = case name
+             when 'double' then array['Foo.mk', 'Inhabited.default', 'Nat.add']
+             else array['Foo.mk', 'Inhabited.default', 'Nat.add', 'double'] end
+         where verification_id = (select id from verifications where candidate_id = $1)",
+    )
+    .bind(candidate)
+    .execute(&db.pool)
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "forbidden", "{o}");
+    assert_eq!(
+        o["detail"],
+        "double uses Nat.add through other declarations of the file. The task asks you to do \
+         without Nat.add."
+    );
+
     // A failed build reports Lean's first error by the line of the learner's code.
     let (id, _) = send(&site, &guest, "0.1.4", "  n +").await?;
     let (candidate, _, line) = drafts(&db.pool, id).await?;
