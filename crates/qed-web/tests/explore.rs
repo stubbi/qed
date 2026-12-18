@@ -365,6 +365,11 @@ async fn cards_show_one_mark_and_one_date() {
         c.contains("title=\"Verified 9 Dec 2026, re-checked 15 Dec 2026\""),
         "{c}"
     );
+    // The re-check date is in the text too, for readers who cannot hover.
+    assert!(
+        c.contains("</time><span class=\"sr-only\">, re-checked 15 Dec 2026</span>"),
+        "{c}"
+    );
     assert!(
         c.contains("<p class=\"xp-doc\" title=\"From the docstring in the source\"><span class=\"sr-only\">Docstring: </span>"),
         "{c}"

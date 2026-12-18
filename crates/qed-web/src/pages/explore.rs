@@ -210,6 +210,8 @@ pub struct Card {
     pub date_iso: String,
     /// The `title` of the date: the first run, and a later one on another day.
     pub rerun_title: Option<String>,
+    /// The day of that later run, said in the text for readers who cannot hover.
+    pub rerun: Option<String>,
     pub doc_html: Option<String>,
     pub hypotheses_html: Option<String>,
     pub claim_html: String,
@@ -295,7 +297,7 @@ pub struct ExplorePage {
     pub chrome: Chrome,
     pub q: String,
     /// The filters and order the search box keeps when it is sent.
-    pub keep: Vec<(&'static str, String)>,
+    pub keep: Vec<(String, String)>,
     pub body: String,
 }
 
@@ -444,6 +446,13 @@ impl Card {
         };
         let conditional = r.status == "conditional";
         let open = r.status == "open";
+        // A later run on another day than the first.
+        let rerun = match (r.first_verified_at, r.last_verified_at) {
+            (Some(f), Some(l)) if util::day(&f) != util::day(&l) => {
+                Some((util::day(&f), util::day(&l)))
+            }
+            _ => None,
+        };
         Card {
             owner: qed_core::read::owners::of(r.project_repo_url.as_deref()),
             repo: super::repository(&r.project_name, r.project_repo_url.as_deref()),
@@ -467,14 +476,10 @@ impl Card {
                 .as_ref()
                 .map(util::rfc3339)
                 .unwrap_or_default(),
-            rerun_title: match (r.first_verified_at, r.last_verified_at) {
-                (Some(f), Some(l)) if util::day(&f) != util::day(&l) => Some(format!(
-                    "Verified {}, re-checked {}",
-                    util::day(&f),
-                    util::day(&l)
-                )),
-                _ => None,
-            },
+            rerun_title: rerun
+                .as_ref()
+                .map(|(first, later)| format!("Verified {first}, re-checked {later}")),
+            rerun: rerun.map(|(_, later)| later),
             doc_html: r
                 .title
                 .as_deref()
@@ -1018,22 +1023,25 @@ pub async fn get(
             meta = meta.noindex();
         }
         let robots = meta.robots;
-        let mut keep: Vec<(&'static str, String)> = Vec::new();
+        let mut keep: Vec<(String, String)> = Vec::new();
         if !ask.filters.fields.is_empty() {
-            keep.push(("field", ask.filters.fields.join(",")));
+            keep.push(("field".into(), ask.filters.fields.join(",")));
         }
         if let Some(s) = &ask.filters.status {
-            keep.push(("status", s.clone()));
+            keep.push(("status".into(), s.clone()));
         }
         if let Some(d) = ask.filters.since {
-            keep.push(("since", d.to_string()));
+            keep.push(("since".into(), d.to_string()));
         }
         if let Some(o) = ask.sort.filter(|o| *o != Order::Best) {
-            keep.push(("sort", o.as_str().to_string()));
+            keep.push(("sort".into(), o.as_str().to_string()));
         }
         let page_view = ExplorePage {
             meta,
-            chrome: Chrome::new(&st, "explore"),
+            chrome: Chrome {
+                header_search: false,
+                ..Chrome::new(&st, "explore")
+            },
             q: ask.q.clone(),
             keep,
             body: body.render().unwrap_or_default(),

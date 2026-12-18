@@ -583,7 +583,10 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
             "Your projects and runs, new results from what you follow, and the registry.",
         )
         .noindex(),
-        chrome: Chrome::new(st, "feed"),
+        chrome: Chrome {
+            header_search: false,
+            ..Chrome::new(st, "feed")
+        },
         me: avatar,
         name,
         page: owners::page(&account.name),

@@ -3,11 +3,13 @@
 {% block content %}
   <div class="hm qa-gutter">
     <h1 class="sr-only">Home</h1>
-    <form class="hm-search" role="search" action="/explore" method="get">
-      <label class="sr-only" for="hm-q">Search verified Lean results</label>
-      <input id="hm-q" name="q" type="search" placeholder="Theorem name or keywords" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
-      <button type="submit">Search</button>
-    </form>
+    <div class="hm-search">
+    {%- let search_id = "hm-q" %}
+    {%- let search_size = "main" %}
+    {%- let search_value = "" %}
+    {%- let search_keep: &[(String, String)] = [] %}
+    {%- include "parts/search.html" %}
+    </div>
     <aside class="hm-work" aria-label="Your work">
       <a class="hm-me" href="{{ page }}">{% if let Some(src) = me.src %}<img class="hm-av" src="{{ src }}" alt="" width="40" height="40">{% else %}<span class="hm-av pf-initials pf-h{{ me.hue }}" aria-hidden="true">{{ me.initials }}</span>{% endif %}<span><b>{{ name }}</b><span class="hm-sub">@{{ handle }} · {{ verified }} verified</span></span></a>
       <div class="hm-row">
@@ -17,7 +19,7 @@
         {%- else %}
         <ul class="hm-list">
           {%- for p in projects %}
-          <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if p.passed %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{% if let Some(w) = p.waiting %}<span class="hm-{{ w.tone }}">{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
+          <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if p.passed %}<i class="xp-mark" aria-hidden="true"></i><span class="sr-only">Latest run passed. </span>{% endif %}{% if let Some(w) = p.waiting %}<span class="hm-{{ w.tone }}">{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
           {%- endfor %}
           {%- if let Some(a) = all_projects %}
           <li><a href="{{ page }}/projects">{{ a }}</a></li>

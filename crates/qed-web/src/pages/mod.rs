@@ -150,6 +150,8 @@ pub struct Chrome {
     pub nav: &'static str,
     pub fixtures: bool,
     pub repo_url: String,
+    /// The compact search field in the header. Pages with a search field of their own turn it off.
+    pub header_search: bool,
 }
 
 impl Chrome {
@@ -166,6 +168,7 @@ impl Chrome {
             nav,
             fixtures: st.has_fixtures(),
             repo_url: st.cfg.repo_url.clone(),
+            header_search: true,
         }
     }
 }

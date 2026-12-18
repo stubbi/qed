@@ -2,7 +2,7 @@
         {%- if c.exact %}<p class="xp-exact">Exact name match</p>{% endif %}
         <div class="xp-head">
           <h3 class="xp-name">{% if c.disproof %}<span class="xp-dis">Disproof of </span>{% endif %}<a href="{{ c.href }}">{{ c.name_html|safe }}</a></h3>
-          <p class="xp-ev"><span class="xp-st{% if c.conditional %} cond{% endif %}">{% if c.status != "Open statement" %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{{ c.status }}</span><time datetime="{{ c.date_iso }}"{% if let Some(t) = c.rerun_title %} title="{{ t }}"{% endif %}>{{ c.date }}</time></p>
+          <p class="xp-ev"><span class="xp-st{% if c.conditional %} cond{% endif %}">{% if c.status != "Open statement" %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{{ c.status }}</span><time datetime="{{ c.date_iso }}"{% if let Some(t) = c.rerun_title %} title="{{ t }}"{% endif %}>{{ c.date }}</time>{% if let Some(d) = c.rerun %}<span class="sr-only">, re-checked {{ d }}</span>{% endif %}</p>
         </div>
         {%- if let Some(d) = c.doc_html %}
         <p class="xp-doc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ d|safe }}</p>

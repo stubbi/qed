@@ -424,6 +424,40 @@ def check_suggestions(page, label):
     field.fill("")
 
 
+def check_header_search(page, label):
+    """The header's search field: "/" from the page focuses it, typing opens the suggestions, and
+    Escape closes them."""
+    page.locator("body").click(position={"x": 1, "y": 1})
+    page.keyboard.press("/")
+    if page.evaluate("document.activeElement && document.activeElement.id") != "qa-q":
+        failures.append(f"{label}: / did not focus the header's search field")
+        return
+    page.keyboard.type("nat", delay=40)
+    try:
+        page.wait_for_selector("#qa-q-sg[role=listbox]:not([hidden]) [role=option]", timeout=5000)
+    except BrowserError:
+        failures.append(f"{label}: no suggestions under the header's search field for nat")
+        return
+    page.keyboard.press("Escape")
+    if page.locator("#qa-q-sg").is_visible() or page.locator("#qa-q").get_attribute("aria-expanded") != "false":
+        failures.append(f"{label}: Escape did not close the header's suggestions")
+    page.locator("#qa-q").fill("")
+
+
+def check_slash_in_text(page, label):
+    """"/" typed into a text area stays in it: the search shortcut leaves text fields alone."""
+    page.locator("details:has(#d-body) > summary").click()
+    body = page.locator("#d-body")
+    body.fill("a")
+    body.focus()
+    page.keyboard.press("/")
+    if not body.input_value().endswith("/"):
+        failures.append(f"{label}: / typed in the discussion form did not reach the text area")
+    if page.evaluate("document.activeElement && document.activeElement.id") != "d-body":
+        failures.append(f"{label}: / typed in the discussion form moved the focus")
+    body.fill("")
+
+
 def check_page(page, name, width, theme, *, mask=(), stretch=True):
     label = f"{name} {width} {theme}"
     page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
@@ -461,6 +495,10 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
         check_press_assets(page, label, width == 390 and theme == "light")
     if name == "explore" and width in (390, 1280):
         check_suggestions(page, label)
+    if name == "about" and width == 1280:
+        check_header_search(page, label)
+    if name == "theorem" and width == 1280:
+        check_slash_in_text(page, label)
     if stretch and width <= 390:
         wide = page.evaluate(STRETCH, LONG)
         if wide > 0:

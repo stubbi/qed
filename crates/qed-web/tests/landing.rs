@@ -53,6 +53,19 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(home.body.contains("action=\"/explore\" method=\"get\""));
     assert!(home.body.contains("name=\"q\" type=\"search\""));
     assert!(home.body.contains("Search verified Lean results"));
+    // The hero's field has the suggestions of every other search field, from the one script.
+    assert_eq!(home.body.matches(" data-suggest").count(), 1);
+    assert!(
+        home.body
+            .contains("id=\"qs-registry-input\" name=\"q\" type=\"search\"")
+    );
+    let script = attr(&home.body, "<script src=\"").expect("the site script");
+    assert!(script.starts_with("/static/site."), "{script}");
+    assert_eq!(home.body.matches(script).count(), 1);
+    assert!(
+        home.body
+            .contains(&format!("<script src=\"{script}\" defer></script>"))
+    );
     assert!(home.body.contains("aria-label=\"Pause animations\""));
     assert!(home.body.contains("aria-label=\"Pause animations\" hidden"));
     let counts = qed_core::read::registry::counts(&db.pool)

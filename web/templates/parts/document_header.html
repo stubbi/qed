@@ -1,4 +1,12 @@
   <header class="qa-header qa-gutter">
     <a class="qa-brand" href="/" aria-label="QED home">QED<span class="qa-square" aria-hidden="true"></span></a>
+    {%- if chrome.header_search %}
+    {%- let search_id = "qa-q" %}
+    {%- let search_size = "header" %}
+    {%- let search_value = "" %}
+    {%- let search_keep: &[(String, String)] = [] %}
+    {%- include "parts/search.html" %}
+    <a class="qa-find" href="/explore" aria-label="Search theorems"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><circle cx="6.5" cy="6.5" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.2 10.2 15 15" stroke="currentColor" stroke-width="1.6"/></svg></a>
+    {%- endif %}
     <nav aria-label="Main"><a href="/explore"{% if chrome.nav == "explore" %} aria-current="page"{% endif %}>Explore</a><a href="/connect">Connect your agent</a><a href="/workspace" data-new-proof hidden>New proof</a><a href="/auth">Sign in</a></nav>
   </header>

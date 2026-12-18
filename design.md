@@ -302,7 +302,7 @@ Use useful queries from the existing search: **infinitely many primes**, **Nat.P
 short opacity and 5 px vertical transition. Animate only transform and opacity.
 
 Examples are decorative hints, never input values. Keep a stable accessible label. On focus,
-show **Theorem name or keywords** and hold the background. Stop example changes on hover, typing,
+show **Search theorems** and hold the background. Stop example changes on hover, typing,
 reduced motion, a hidden page or an offscreen hero. Do not add a blinking caret.
 
 Typography, spacing and control treatments must be reviewed at 390 and 1280 pixels.
@@ -321,7 +321,7 @@ gutters.
 
 | Area | Rule |
 | --- | --- |
-| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's field: warm light surface, 3 px radius, dark Search action. Placeholder **Theorem name or keywords**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
+| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's warm light surface and dark Search action, with a 2 px radius. Placeholder **Search theorems**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
 | Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days, then when the summaries were counted. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
 | Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
 | Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |

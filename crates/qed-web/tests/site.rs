@@ -1242,3 +1242,85 @@ async fn profiles_in_the_sitemap_and_within_budget() {
 
     db.drop().await;
 }
+
+/// The search fields with suggestions in a page, and how many of them are in its header.
+fn suggest_fields(body: &str) -> (usize, usize) {
+    let all = body.matches(" data-suggest").count();
+    let header = body
+        .split("<header")
+        .skip(1)
+        .map(|h| {
+            h.split("</header>")
+                .next()
+                .unwrap_or("")
+                .matches(" data-suggest")
+                .count()
+        })
+        .sum();
+    (all, header)
+}
+
+/// One search field on every page: the header's on document pages, the page's own on explore and
+/// the signed-in home, never both.
+#[tokio::test]
+async fn one_search_field_on_every_page() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    for path in ["/about", "/connect", "/press"] {
+        let r = a.get(path).await;
+        assert_eq!(suggest_fields(&r.body), (1, 1), "{path}");
+        assert!(r.body.contains("placeholder=\"Search theorems\""), "{path}");
+        assert!(
+            r.body
+                .contains("<kbd class=\"sf-key\" aria-hidden=\"true\">/</kbd>"),
+            "{path}"
+        );
+        assert!(
+            r.body
+                .contains("action=\"/explore\" method=\"get\" role=\"search\""),
+            "{path}"
+        );
+    }
+    let r = a.get("/explore?q=prime&sort=used").await;
+    assert_eq!(suggest_fields(&r.body), (1, 0), "/explore");
+    assert!(r.body.contains("id=\"xq\""));
+    assert!(r.body.contains("value=\"prime\""));
+    assert!(
+        r.body
+            .contains("<input type=\"hidden\" name=\"sort\" value=\"used\">")
+    );
+
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:search-sm', 'Search') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("identity");
+    let secret = qed_core::sha256_hex(b"search-token");
+    qed_core::db::signin::start_session(
+        &db.pool,
+        id,
+        &qed_core::sha256_hex(b"search-token"),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .expect("session");
+    let cookie = format!("__Host-qed-workspace={secret}");
+    let r = a
+        .req(
+            "GET",
+            "/",
+            &[("accept", "text/html"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert!(r.body.contains("aria-label=\"Your work\""));
+    assert_eq!(suggest_fields(&r.body), (1, 0), "signed-in home");
+
+    db.drop().await;
+}

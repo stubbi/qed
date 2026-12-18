@@ -24,14 +24,11 @@
   {% if chrome.fixtures %}<p class="qs-fixture" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>{% endif %}
   <main class="qs-content" id="main">
     <h1>The proof registry</h1>
-    <form class="qs-search" role="search" action="/explore" method="get">
-      <label class="qs-sr" for="qs-registry-input">Search verified Lean results</label>
-      <div class="qs-input-wrap">
-        <input id="qs-registry-input" name="q" type="search" placeholder="Theorem name or keywords" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
-        <span class="qs-example" aria-hidden="true"></span>
-      </div>
-      <button type="submit">Search</button>
-    </form>
+    {%- let search_id = "qs-registry-input" %}
+    {%- let search_size = "hero" %}
+    {%- let search_value = "" %}
+    {%- let search_keep: &[(String, String)] = [] %}
+    {%- include "parts/search.html" %}
     <p class="qs-qualifier" data-verified-count="{{ verified_raw }}" data-counted-at="{{ counted_at }}">
       <span class="qs-sr">{{ verified }} verified Lean {{ result_label }}</span>
       <span aria-hidden="true"><span class="qs-number"><span class="qs-count-reserve">{{ verified }}</span><span class="qs-count">{{ verified }}</span></span> verified Lean {{ result_label }}</span>
@@ -39,5 +36,6 @@
   </main>
   <footer class="qs-footer"><nav aria-label="Footer"><a href="/about">About</a><a href="/learn">Learn</a><a href="{{ chrome.repo_url }}">GitHub</a></nav></footer>
 </div>
+<script src="{{ chrome.js }}" defer></script>
 <script type="module" src="{{ landing_js }}"></script>
 {% endblock %}

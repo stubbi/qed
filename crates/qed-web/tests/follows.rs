@@ -376,7 +376,7 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let quiet = "<li>QED development examples<span class=\"hm-sub\"><i class=\"xp-mark\"";
+    let quiet = "<li>QED development examples<span class=\"hm-sub\"><i class=\"xp-mark\" aria-hidden=\"true\"></i><span class=\"sr-only\">Latest run passed. </span>";
     assert!(get(&a, "/", &me).await.body.contains(quiet));
     // The owner's projects are checked 75 times after the examples' latest run: Mathlib and two
     // more repositories, five new builds each, five runs per build.

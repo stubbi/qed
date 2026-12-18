@@ -130,8 +130,9 @@
 
   // The header says who is signed in. Pages are cached for everyone, so it asks; without the
   // script the link still leads to /auth, which says the same.
+  // The copper home is only sent to visitors who are not signed in, and is never cached.
   var signIn = $('header nav a[href="/auth"]');
-  if (signIn && window.fetch) {
+  if (signIn && window.fetch && !document.getElementById("qed-home")) {
     fetch("/auth/me", { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (r) { return r.status === 200 ? r.json() : null; })
       .then(function (me) {
@@ -386,11 +387,13 @@
   // Explore: load the list in place as the reader types or follows a link in it, keep the address
   // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed
   // on so that it can count towards the week's popular searches. Every link works without this.
-  var xform = $("form[data-explore]"), xregion = document.getElementById("xp-live");
-  var xroot = document.getElementById("qed-explore");
+  var xinput = document.getElementById("xq"), xform = xinput && xinput.form;
+  var xregion = document.getElementById("xp-live"), xroot = document.getElementById("qed-explore");
+  var xwired = false;
   if (xform && xregion && xroot && window.fetch && window.URLSearchParams && window.history.pushState) {
     document.documentElement.classList.add("xp-js");
-    var xinput = $("#xq", xform), xtimer, xreport, xctl, xseq = 0, xreported = "";
+    xwired = true;
+    var xtimer, xreport, xctl, xseq = 0, xreported = "";
     var current = function () { return new URLSearchParams(location.search); };
     var addressOf = function (p) { p.delete("partial"); var s = p.toString(); return "/explore" + (s ? "?" + s : ""); };
     var keepInForm = function (p) {
@@ -530,6 +533,29 @@
     });
     wire();
   }
+
+  // Every other search field: a search runs on explore; a theorem, a field or a statement search
+  // opens its page.
+  all("input[data-suggest]").forEach(function (input) {
+    if (xwired && input === xinput) return;
+    initSuggest(input, function (kind, value, url) {
+      if (kind === "q") input.form.submit();
+      else location.href = url;
+    });
+  });
+
+  // "/" from anywhere outside a text field puts the cursor in the page's search field. Shift is
+  // allowed: some keyboard layouts need it to type "/".
+  document.addEventListener("keydown", function (e) {
+    var t = e.target;
+    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (t.isContentEditable || (t.closest && t.closest("input, textarea, select"))) return;
+    var field = all("input[data-suggest]").filter(function (i) { return i.getClientRects().length; })[0];
+    if (!field) return;
+    e.preventDefault();
+    field.focus();
+    field.select();
+  });
 
   // A run in progress: follow its steps through server-sent events. Steps that start later are
   // added to the list. When QED has recorded the run, its page replaces this one in place.
