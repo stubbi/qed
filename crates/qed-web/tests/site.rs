@@ -934,3 +934,93 @@ fn every_top_level_route_is_reserved() {
         assert!(names::RESERVED.contains(&name), "{name} must be reserved");
     }
 }
+
+/// Profiles are listed in the sitemap at their own address, and only once QED verified a result.
+/// The profile and the signed-in home stay within the page and server-time budgets.
+#[tokio::test]
+async fn profiles_in_the_sitemap_and_within_budget() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    // An account that claims a listed owner has a profile worth indexing; one with no claim has not.
+    let mut ids = vec![];
+    for (handle, claim) in [("ada-sm", Some("leanprover-community")), ("idle-sm", None)] {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name) values ('person', $1, $2) returning id",
+        )
+        .bind(format!("qed:{handle}"))
+        .bind(handle)
+        .fetch_one(&db.pool)
+        .await
+        .expect("identity");
+        if let Some(login) = claim {
+            sqlx::query(
+                "insert into owner_claims (login, identity_id, github_id) values ($1, $2, '7')",
+            )
+            .bind(login)
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .expect("claim");
+        }
+        ids.push(id);
+    }
+
+    let r = a.get("/sitemaps/pages.xml").await;
+    assert_eq!(r.status, StatusCode::OK);
+    for want in ["/leanprover-community</loc>", "/ada-sm</loc>"] {
+        assert!(r.body.contains(want), "sitemap lacks {want}");
+    }
+    assert!(!r.body.contains("/idle-sm"), "an empty profile is listed");
+    for loc in r.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        let path = url.trim_start_matches("https://qedsquare.com");
+        if let Some(login) = path.strip_prefix("/@") {
+            assert!(
+                qed_core::names::is_reserved(login),
+                "{path} is listed at /@ but {login} is not reserved"
+            );
+        }
+    }
+
+    // Budgets: HTML under 48 KB, and a server time within the page budget.
+    for path in [
+        "/leanprover-community",
+        "/leanprover-community/results",
+        "/ada-sm",
+    ] {
+        let r = a.get(path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert!(r.bytes < 49_152, "{path} is {} bytes", r.bytes);
+        assert!(r.millis < 1500, "{path} took {} ms", r.millis);
+    }
+    let secret = qed_core::sha256_hex(b"budget-token");
+    qed_core::db::signin::start_session(
+        &db.pool,
+        ids[0],
+        &qed_core::sha256_hex(b"budget-token"),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .expect("session");
+    let cookie = format!("__Host-qed-workspace={secret}");
+    let r = a
+        .req(
+            "GET",
+            "/",
+            &[("accept", "text/html"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(r.body.contains("aria-label=\"Your work\""));
+    assert!(r.bytes < 49_152, "signed-in home is {} bytes", r.bytes);
+    assert!(r.millis < 1500, "signed-in home took {} ms", r.millis);
+
+    db.drop().await;
+}

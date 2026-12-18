@@ -94,7 +94,7 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-/// `/sitemaps/pages.xml`: home, Explore, the docs pages and every owner with a listed theorem.
+/// `/sitemaps/pages.xml`: home, Explore, the docs pages and every profile with a verified result.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
         .iter()
@@ -110,9 +110,11 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
             e.published.clone(),
         ));
     }
-    if let Ok(owners) = qed_core::read::owners::listed(&st.db).await {
-        for (login, _) in owners {
-            urls.push((st.cfg.url(&qed_core::read::owners::page(&login)), None));
+    // Profiles with a verified result, in handle order. One file holds the first SITEMAP_MAX.
+    let room = SITEMAP_MAX.saturating_sub(urls.len() as i64);
+    if let Ok(handles) = qed_core::read::owners::indexed_handles(&st.db, "", room).await {
+        for handle in handles {
+            urls.push((st.cfg.url(&qed_core::read::owners::page(&handle)), None));
         }
     }
     let mut s = String::from(

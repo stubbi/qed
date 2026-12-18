@@ -66,19 +66,30 @@ pub async fn projects(pool: &PgPool, login: &str) -> Result<Vec<Project>, sqlx::
         .await
 }
 
-/// Every owner with at least one listed theorem, as its repositories write the login, with the
-/// number of listed theorems. For the sitemap.
-pub async fn listed(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "select min(split_part(substr(p.repo_url, 20), '/', 1)) as login,
-                sum(ps.verified + ps.conditional)::bigint as theorems
-         from projects p join web_project_stats ps on ps.project_id = p.id
-         where p.visibility = 'public' and p.repo_key like 'github.com/%'
-           and p.repo_url like 'https://github.com/%'
-         group by split_part(p.repo_key, '/', 2)
-         having sum(ps.verified + ps.conditional) > 0
-         order by 2 desc",
+/// The handles whose profiles QED indexes, in handle order after `after`: GitHub owners and
+/// accounts that claimed one, each with at least one verified result. Read from the owner summary
+/// view, never from a count over theorems. Keyset paged on the handle.
+pub async fn indexed_handles(
+    pool: &PgPool,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select handle from (
+             select login as handle from web_owner_stats where verified > 0
+             union
+             select substr(i.handle, 5) from identities i
+             where i.handle like 'qed:%'
+               and exists (select 1 from owner_claims c
+                           join web_owner_stats o on o.login = lower(c.login)
+                           where c.identity_id = i.id and o.verified > 0)
+         ) h
+         where handle > $1
+         order by handle
+         limit $2",
     )
+    .bind(after)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }

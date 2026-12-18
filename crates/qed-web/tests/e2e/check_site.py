@@ -6,6 +6,9 @@ least 24 px tall and wide, that focus is visible, that there is one h1, and runs
 
   python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
 
+With QED_E2E_COOKIE set to "name=value" (a session cookie of a development account), it also
+visits the signed-in home and /settings with that cookie.
+
 For public production, pass --production and a --release UUID from a published native smoke.
 The check discovers a listed theorem in that exact public release, or uses --theorem if given.
 It visits public pages at 390 and 1280 px in light and dark without signing in.
@@ -152,7 +155,8 @@ else:
         "explore-filtered": "/explore?q=prime&field=mathematics/arithmetic&status=verified&sort=used",
         "explore-empty": "/explore?q=zzqqxxnothing", "run": run, "workspace-sign-in": "/workspace",
         "connect": "/connect", "about": "/about", "press": "/press", "not-found": "/no/such/page",
-        "profile": "/leanprover-community", "theorem-pair": first("/lefttosolve2", "/t/"),
+        "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
+        "theorem-pair": first("/lefttosolve2", "/t/"),
         "learn": "/learn/lean-4-from-scratch", "learn-episode": "/learn/lean-4-from-scratch/1.2",
         "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
     }
@@ -164,6 +168,15 @@ else:
         pages["theorem-disproof"] = "/t/" + disproof["slug"].split("/", 1)[0] + "/" + urllib.parse.quote(disproof["name"], safe=".'")
         refuted = disproof["statement"].split(": ¬", 1)[-1]
         pages["statement-negation"] = "/search?mode=statement&statement=" + urllib.parse.quote(refuted)
+# The pages that need a session. The cookie comes from the environment, never from a flag, so that
+# it stays out of the process list.
+signed_in_pages = {}
+cookie_pair = os.environ.get("QED_E2E_COOKIE", "")
+if cookie_pair and not args.production:
+    cookie_name, _, cookie_value = cookie_pair.partition("=")
+    if not cookie_name or not cookie_value:
+        parser.error("QED_E2E_COOKIE must be name=value")
+    signed_in_pages = {"home-signed-in": "/", "settings": "/settings"}
 widths = [390, 1280] if args.quick or args.production else [320, 390, 768, 1280, 1920]
 themes = ["light", "dark"]
 failures = []
@@ -484,7 +497,9 @@ with chrome_tmp(), sync_playwright() as p:
         if args.production:
             sys.exit("Could not launch Chrome for the public browser check.")
         raise
-    if pages:
+    for group, cookie in ((pages, None), (signed_in_pages, cookie_pair)):
+        if not group:
+            continue
         for theme in themes:
             for width in widths:
                 ctx = new_browser_context(b,
@@ -492,8 +507,10 @@ with chrome_tmp(), sync_playwright() as p:
                     color_scheme=theme,
                     bypass_csp=not args.production,
                 )
+                if cookie:
+                    ctx.add_cookies([{"name": cookie_name, "value": cookie_value, "url": base}])
                 page = ctx.new_page()
-                for name, path in pages.items():
+                for name, path in group.items():
                     if not path:
                         continue
                     try:
@@ -519,5 +536,5 @@ with chrome_tmp(), sync_playwright() as p:
 
 for failure in failures:
     print("FAIL", failure)
-print(f"{len(failures)} problems in {len(pages)} page types x {len(widths)} widths x {len(themes)} themes")
+print(f"{len(failures)} problems in {len(pages) + len(signed_in_pages)} page types x {len(widths)} widths x {len(themes)} themes")
 sys.exit(1 if failures else 0)
