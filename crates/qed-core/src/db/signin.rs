@@ -490,10 +490,23 @@ pub async fn rename_handle(
         }
         Err(e) => return Err(e.into()),
     }
-    // A follower who already follows the new name keeps that one row.
+    // A follower who already has a row for the new name keeps a single row, the one that points at
+    // the account: the other row goes, whatever it pointed at.
+    sqlx::query(
+        "delete from follows g where g.handle = $3 and g.identity_id is distinct from $1
+         and exists (select 1 from follows f where f.follower_id = g.follower_id
+                     and f.identity_id = $1 and f.handle = $2)",
+    )
+    .bind(id)
+    .bind(&old)
+    .bind(new)
+    .execute(&mut *tx)
+    .await?;
+    // A row already bound to the account under the new name stays; the old-name one is the extra.
     sqlx::query(
         "delete from follows f where f.identity_id = $1 and f.handle = $2
-         and exists (select 1 from follows g where g.follower_id = f.follower_id and g.handle = $3)",
+         and exists (select 1 from follows g where g.follower_id = f.follower_id
+                     and g.handle = $3 and g.identity_id = $1)",
     )
     .bind(id)
     .bind(&old)
@@ -678,6 +691,7 @@ mod handle_tests {
             .execute(&pool)
             .await
             .unwrap();
+        // `other` followed "ada" as an unclaimed login before; the row has no identity.
         // A follow of the same name that did not mean the account.
         let third = account(&pool, "third").await;
         sqlx::query("insert into follows (follower_id, handle) values ($1, 'billing')")
@@ -711,6 +725,21 @@ mod handle_tests {
         let mut both = vec![fan, other];
         both.sort();
         assert_eq!(followers, both);
+        // One row each, and it points at the account.
+        let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "select follower_id, identity_id from follows where handle = 'ada' order by 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, i)| *i == Some(me)), "{rows:?}");
+        assert_eq!(
+            crate::db::follows::followers_of(&pool, Some(me), "ada")
+                .await
+                .unwrap(),
+            2
+        );
         // The follow of the old name by someone who did not follow the account is untouched.
         let n: i64 = sqlx::query_scalar("select count(*) from follows where handle = 'billing'")
             .fetch_one(&pool)
