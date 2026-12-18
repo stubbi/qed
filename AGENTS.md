@@ -187,9 +187,10 @@ same pull request.
 
 ### The head
 
-- Every page builds its `<head>` with `Meta::new` in `crates/qed-web/src/pages/mod.rs`, and names
-  where the thing lives with `Meta::in_context`. No template writes its own title, description,
-  canonical, robots or JSON-LD.
+- Every page builds its `<head>` with `Meta::new` in `crates/qed-web/src/pages/mod.rs`. A page
+  whose thing lives somewhere (a theorem in a project, an episode in a course) names that place
+  with `Meta::in_context`. No template writes its own title, description, canonical, robots or
+  JSON-LD.
 - Title: `{thing} · {context} · QED`, made by `page_title`. The delimiter is a middle dot with a
   space on each side, never `|`, `-` or a dash. The thing comes first, in the words people search
   for: the Lean name of a declaration, the name of a project, the handle of a profile. The context
@@ -204,7 +205,7 @@ same pull request.
 - Canonical: the absolute URL of the page's own address on the canonical origin, built by
   `st.cfg.url`. Query strings for filters, sort order or pages are not part of it.
 - Open Graph tags come from `Meta`. X reads them too, so a page sends only `twitter:card` besides.
-  `og_title` is the title without ` · QED`. A page with its own preview image (a theorem, an
+  `og_title` is the page's own name, without the context and ` · QED`. A page with its own preview image (a theorem, an
   episode) sets it, with an alt text that says what the image shows.
 - The site's `Organization` names QED with "Lean" in its alternate names and description. "QED"
   alone means many things; "QED", "Lean" and "verified proofs" together mean this registry.
@@ -216,8 +217,9 @@ same pull request.
 - `Meta::noindex` (`noindex, follow`) on everything else: anything not verified, queued, failed or
   being checked again, search and filtered results, pages after the first, signed-in views, account
   pages, empty profiles. Responses that are not HTML send the `X-Robots-Tag` header instead.
-- `robots.txt` stays open. A crawler has to fetch a page to read its `noindex`, so a `Disallow`
-  would let it keep the URL indexed.
+- `robots.txt` disallows only `/internal/`, and the crawlers that only train models when
+  `QED_AI_TRAINING=disallow`. Everything else stays open: a crawler has to fetch a page to read its
+  `noindex`, and a `Disallow` would let it keep the URL indexed.
 
 ### Sitemaps and addresses
 
@@ -234,19 +236,20 @@ same pull request.
 
 - Add it with `Meta::ld`. It adds the site's `Organization` node to every page.
 - Choose the schema.org type for what the page is, and fill it only with what the page shows:
-  `WebSite` with a `SearchAction` on the home page, `ProfilePage` for profiles,
-  `SoftwareSourceCode` for projects, `Course` and `LearningResource` for the course, `Dataset` for
-  the data files.
+  `WebSite` with a `SearchAction` on the home page, `SoftwareSourceCode` for theorems, projects and
+  releases, `ProfilePage` for profiles, `Course`, `VideoObject` and `LearningResource` for the
+  course, `Dataset` for the data files, `TechArticle` for docs.
 - Every node carries the properties its type needs: an `Article` or `TechArticle` has
   `headline`, `datePublished`, `dateModified` and `author` (the site's `Organization`).
 - Dates in structured data are the dates of verification runs, or for docs the date of the last
-  change. Never use a type that states a
-  judgement of truth or quality, such as `ClaimReview`, `Review` or a rating.
+  change. Never use a type that states a judgement of truth or quality, such as `ClaimReview`,
+  `Review` or a rating.
 
 ### For agents
 
-- Every indexable page has a Markdown copy: the same address with `.md`, or `Accept:
-  text/markdown`. `meta.markdown` points to it.
+- Every entry page and profile has a Markdown copy at the same address with `.md`, or with
+  `Accept: text/markdown`, and so do the home page and `/connect`. `meta.markdown` links it. A new
+  kind of entry page gets one in the same change.
 - `llms.txt` (`seo::llms`) lists every section of the site an agent may need. A new section goes
   there in the same change.
 - A new capability reaches the API, the MCP server, `connect.md` and `skill/qed/SKILL.md` in the
@@ -255,7 +258,9 @@ same pull request.
 
 ### Checking
 
-- Each page type has a test that reads its title, canonical and robots. A new page type gets one.
+- Each page type is read by `check_head` in `crates/qed-web/tests/common/mod.rs`, which enforces
+  the title, description, canonical, robots and structured data rules above. A new page type gets
+  a `check_head` call in the same change.
 - Before and after a change to pages, run `squirrel audit https://qedsquare.com --level full
   --no-publish` and give the score and the new findings in the pull request.
 

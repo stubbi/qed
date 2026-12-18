@@ -70,7 +70,8 @@ impl Meta {
         let mut m = Meta {
             title: page_title(title, None),
             og_title: title.to_string(),
-            description: util::clip(description, DESCRIPTION_MAX),
+            // `clip` adds an ellipsis after the cut.
+            description: util::clip(description, DESCRIPTION_MAX - 1),
             canonical: st.cfg.url(path),
             robots: None,
             og_type: "website",

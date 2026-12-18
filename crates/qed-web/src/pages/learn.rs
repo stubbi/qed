@@ -871,9 +871,10 @@ pub async fn episode(
     let mut meta = Meta::new(
         &st,
         &canonical,
-        &format!("{} {} · {}", e.code, e.title, c.title),
+        &format!("{} {}", e.code, e.title),
         &description,
-    );
+    )
+    .in_context(&c.title);
     meta.og_image = st.cfg.url(&format!("/og/learn/{}.png", util::seg(&e.code)));
     meta.og_image_alt = format!("Lean 4 from Scratch, episode {}: {}", e.code, e.title);
     let meta = match &e.youtube {
@@ -1012,7 +1013,7 @@ fn task_page(st: &AppState, e: &Episode, n: usize) -> Response {
         "Task {n} of episode {} of {}, {}: {}. Write it here and QED checks it.",
         e.code, c.title, e.title, task.title
     );
-    let mut meta = Meta::new(st, &t.href, &format!("{title} · {}", c.title), &description);
+    let mut meta = Meta::new(st, &t.href, &title, &description).in_context(&c.title);
     meta.og_image = st.cfg.url(&format!("/og/learn/{}.png", util::seg(&e.code)));
     meta.og_image_alt = format!("Lean 4 from Scratch, episode {}: {}", e.code, e.title);
     // Indexed exactly when the episode page is: once its video is out.

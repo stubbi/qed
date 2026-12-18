@@ -669,8 +669,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     if let Some(ty) = t.type_text.as_deref().filter(|_| room >= 30) {
         description.push_str(&format!(" Lean statement: {}", util::clip(ty, room)));
     }
-    let meta = Meta::new(st, &path, &heading, &description).in_context(&t.project_name);
-    let mut meta = meta;
+    let mut meta = Meta::new(st, &path, &heading, &description).in_context(&t.project_name);
     meta.og_type = "article";
     meta.og_image = st.cfg.url(&format!(
         "/og/t/{}/{}.png",

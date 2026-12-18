@@ -96,18 +96,21 @@ pub(crate) async fn page(
         Err(error) => return error.into_response(),
     };
     let release_path = format!("/r/{release}");
-    let mut meta = Meta::new(
-        &state,
-        &canonical,
-        &graph.theorem.name,
-        "The Lean theorem, its verification status and relationships in this release.",
-    )
-    .ld(serde_json::json!({
-        "@type": "TechArticle",
-        "name": graph.theorem.name,
-        "url": state.cfg.url(&canonical),
-        "isPartOf": state.cfg.url(&release_path),
-    }));
+    let place = format!("{}/{}", graph.account, graph.project);
+    let description = format!(
+        "{} in {place}, published on QED: the exact Lean statement, its verification status and the results it uses.",
+        graph.theorem.name
+    );
+    let mut meta = Meta::new(&state, &canonical, &graph.theorem.name, &description)
+        .in_context(&place)
+        .ld(serde_json::json!({
+            "@type": "SoftwareSourceCode",
+            "name": graph.theorem.name,
+            "description": description,
+            "programmingLanguage": "Lean 4",
+            "url": state.cfg.url(&canonical),
+            "isPartOf": state.cfg.url(&release_path),
+        }));
     if graph.withdrawn {
         meta = meta.noindex();
     }

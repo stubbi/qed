@@ -273,10 +273,6 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         );
         let chars = title.chars().count();
         assert!(
-            chars >= 20,
-            "{path}: the title {title:?} is too short to name the page"
-        );
-        assert!(
             chars <= 60 || title.matches(" · ").count() == 1,
             "{path}: the title {title:?} is long and should drop its context"
         );

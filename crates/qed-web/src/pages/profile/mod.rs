@@ -597,7 +597,12 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
     if let Some(a) = &who.account {
         page["dateCreated"] = serde_json::json!(util::rfc3339(&a.created_at));
     }
-    let mut m = Meta::new(st, path, title, description).ld(page);
+    // `{name} · Verified Lean results`: the context goes first when the name is long.
+    let m = match title.split_once(" · ") {
+        Some((name, context)) => Meta::new(st, path, name, description).in_context(context),
+        None => Meta::new(st, path, title, description),
+    };
+    let mut m = m.ld(page);
     m.og_type = "profile";
     m.feed = Some((
         format!("QED: results of {}", side.name),
