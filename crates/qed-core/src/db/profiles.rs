@@ -117,10 +117,16 @@ pub fn validate(input: &ProfileInput) -> Result<Fields, FieldError> {
     })
 }
 
+/// Bidirectional overrides and isolates: they reorder how a name or address reads.
+const BIDI: [char; 9] = [
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}',
+];
+
 fn clean(value: &str, newlines: bool) -> String {
     let kept: String = value
         .chars()
-        .filter(|c| !c.is_ascii_control() || (newlines && *c == '\n'))
+        .filter(|c| (newlines && *c == '\n') || !(c.is_control() || BIDI.contains(c)))
         .collect();
     kept.trim().to_string()
 }
@@ -129,11 +135,22 @@ fn clean(value: &str, newlines: bool) -> String {
 /// check digit of the first fifteen.
 pub fn orcid_valid(id: &str) -> bool {
     let bytes = id.as_bytes();
-    if bytes.len() != 19 || [4, 9, 14].iter().any(|&i| bytes[i] != b'-') {
+    if bytes.len() != 19 {
         return false;
     }
-    let digits: Vec<u8> = bytes.iter().copied().filter(|b| *b != b'-').collect();
-    if !digits[..15].iter().all(u8::is_ascii_digit) {
+    let mut digits = [0u8; 16];
+    let mut n = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if [4, 9, 14].contains(&i) {
+            if b != b'-' {
+                return false;
+            }
+        } else {
+            digits[n] = b;
+            n += 1;
+        }
+    }
+    if n != 16 || !digits[..15].iter().all(u8::is_ascii_digit) {
         return false;
     }
     let total = digits[..15]
@@ -176,7 +193,7 @@ pub async fn save(pool: &PgPool, identity: Uuid, f: &Fields) -> sqlx::Result<()>
     Ok(())
 }
 
-/// Pin results, in order. Each must belong to the account: its project's repository is owned by a
+/// Pin results, in order. Each must be listed and public, and belong to the account: its project's repository is owned by a
 /// GitHub login the account claimed, or the project is the account's own.
 pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(), FieldError> {
     let mut unique: Vec<Uuid> = Vec::with_capacity(ids.len());
@@ -194,13 +211,14 @@ pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(),
            and (p.owner_id = $1
                 or (p.repo_key like 'github.com/%'
                     and split_part(p.repo_key, '/', 2) in
-                        (select login from owner_claims where identity_id = $1)))",
+                        (select login from owner_claims where identity_id = $1)))
+           and t.status in ('verified', 'conditional') and t.visibility = 'public'",
     )
     .bind(identity)
     .bind(&unique)
     .fetch_one(pool)
     .await
-    .map_err(|_| FieldError::Store)?;
+    .map_err(store_error)?;
     if owned != unique.len() as i64 {
         return Err(FieldError::Pin);
     }
@@ -209,8 +227,13 @@ pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(),
         .bind(&unique)
         .execute(pool)
         .await
-        .map_err(|_| FieldError::Store)?;
+        .map_err(store_error)?;
     Ok(())
+}
+
+fn store_error(e: sqlx::Error) -> FieldError {
+    tracing::error!(error = %e, "could not save the pinned results of a profile");
+    FieldError::Store
 }
 
 #[cfg(test)]
@@ -232,6 +255,18 @@ mod tests {
         assert!(orcid_valid("0000-0002-9079-593X"));
         assert!(!orcid_valid("0000000218250097"));
         assert!(!orcid_valid("0000-0002-1825-009"));
+        for bad in [
+            "",
+            "0000-0002-1825-00-7",
+            "0000-0002-1825-----",
+            "XXXX-0002-1825-0097",
+            "00000000000000000000",
+            "0000-0002-1825-0097-",
+            "٠٠٠٠-٠٠٠٢-١٨٢٥-٠٠٩٧",
+            "0000-0002-1825-009é",
+        ] {
+            assert!(!orcid_valid(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -275,6 +310,8 @@ mod tests {
         .unwrap();
         assert_eq!(f.location, "Berlin");
         assert_eq!(f.orcid.as_deref(), Some("0000-0002-9079-593X"));
+        let f = validate(&input("a\u{202E}b\u{2066}c\u{85}d", "")).unwrap();
+        assert_eq!(f.biography, "abcd");
     }
 
     #[test]
@@ -347,6 +384,26 @@ mod tests {
             fields(&pool, me).await.unwrap().pinned,
             vec![mine[2], mine[0]]
         );
+        // A result that is not listed or not public is refused.
+        sqlx::query("update theorems set status = 'pending' where id = $1")
+            .bind(mine[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(set_pins(&pool, me, &[mine[0]]).await, Err(FieldError::Pin));
+        sqlx::query(
+            "update theorems set status = 'verified', visibility = 'private' where id = $1",
+        )
+        .bind(mine[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(set_pins(&pool, me, &[mine[0]]).await, Err(FieldError::Pin));
+        sqlx::query("update theorems set visibility = 'public' where id = $1")
+            .bind(mine[0])
+            .execute(&pool)
+            .await
+            .unwrap();
         let seven = vec![mine[0]; 1]
             .into_iter()
             .chain((0..6).map(|_| Uuid::new_v4()))

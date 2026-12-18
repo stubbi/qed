@@ -35,16 +35,16 @@ pub async fn follow(pool: &PgPool, follower: Uuid, handle: &str) -> Result<bool,
         unfollow(pool, follower, &handle).await?;
         return Ok(false);
     }
-    let identity = identity_of(pool, &handle).await?;
     let done = sqlx::query(
         "insert into follows (follower_id, handle, identity_id)
-         select $1, $2, $4 where (select count(*) from follows where follower_id = $1) < $3
+         select $1, $2, coalesce((select id from identities where handle = 'qed:' || $2),
+                                 (select identity_id from owner_claims where login = $2))
+         where (select count(*) from follows where follower_id = $1) < $3
          on conflict do nothing",
     )
     .bind(follower)
     .bind(&handle)
     .bind(MAX_FOLLOWS)
-    .bind(identity)
     .execute(pool)
     .await?;
     Ok(done.rows_affected() == 1 || following(pool, follower).await?.contains(&handle))
@@ -116,16 +116,27 @@ pub async fn followers_of(
     identity: Option<Uuid>,
     handle: &str,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "select count(distinct f.follower_id) from follows f
-         where (case when $1::uuid is not null then f.identity_id = $1
-                     else f.identity_id is null and f.handle = $2 end)
-           and f.follower_id is distinct from $1",
-    )
-    .bind(identity)
-    .bind(handle.to_ascii_lowercase())
-    .fetch_one(pool)
-    .await
+    let handle = handle.to_ascii_lowercase();
+    match identity {
+        Some(id) => {
+            sqlx::query_scalar(
+                "select count(distinct follower_id) from follows
+                 where identity_id = $1 and follower_id <> $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+        }
+        None => {
+            sqlx::query_scalar(
+                "select count(distinct follower_id) from follows
+                 where identity_id is null and handle = $1",
+            )
+            .bind(handle)
+            .fetch_one(pool)
+            .await
+        }
+    }
 }
 
 /// Results first verified in the past `days` days in repositories of what `follower` follows:
