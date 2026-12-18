@@ -867,7 +867,7 @@ body.home-page { background:#000; }
 
 /* Lean versions: a row per release, its kernels on demand. */
 .tc-nav{display:flex;flex-wrap:wrap;gap:0 24px;margin-top:24px;font-size:14px}
-.tc-nav a,.tc-ask{display:inline-flex;align-items:center;min-height:44px}
+.tc-nav a{display:inline-flex;align-items:center;min-height:44px}
 .tc-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--qa-rule)}
 .tc-list>li{border-bottom:1px solid var(--qa-rule)}
 .tc-list summary,.tc-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;min-height:56px;padding:8px 4px;font-size:14px}
@@ -882,7 +882,6 @@ body.home-page { background:#000; }
 .tc-note{order:2;flex-basis:100%;color:var(--qa-muted)}
 .tc-list .rc-cmp :is(code,td){overflow-wrap:normal}
 .tc-rail .rc-sec:first-child{padding-top:0}
-.tc-ask{margin-left:auto;padding:0 14px;border:1px solid var(--control);border-radius:2px;text-decoration:none}
 
 /* A run's steps, each with its output. */
 .qd .steps { list-style:none; margin:0; padding:0; border-top:1px solid var(--qa-rule); }

@@ -140,7 +140,10 @@ pub async fn get(State(st): State<Shared>) -> Response {
                 page.checked.push(row);
             }
             Stage::Onboarding => page.adding.push(Asked {
-                text: format!("{}, enough to add it.", accounts_asked(t.accounts_asking)),
+                text: format!(
+                    "{}. It is next in line to be added.",
+                    accounts_asked(t.accounts_asking)
+                ),
                 version: t.version,
             }),
             Stage::Requested => page.asked.push(Asked {

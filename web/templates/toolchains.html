@@ -64,11 +64,11 @@
         {%- else %}
         <ul class="tc-list">
         {%- for t in asked %}
-          <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span><a class="tc-ask" href="/workspace">Ask with a proof<span class="sr-only"> on {{ t.version }}</span></a></li>
+          <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span></li>
         {%- endfor %}
         </ul>
         {%- endif %}
-        <p class="rc-caption">To ask for a release, push a proof that pins it. Each account counts once. <a href="/connect">Connect your agent</a></p>
+        <p class="rc-caption">To ask for a release, push a proof that pins it. Each account counts once. <a href="/connect#cli">Push with the QED CLI</a></p>
       </section>
       {%- if !not_checked.is_empty() %}
 

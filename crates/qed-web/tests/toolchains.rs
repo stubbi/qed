@@ -163,7 +163,8 @@ async fn toolchains_page_shows_requested_release_and_accounts_needed() {
         v430.contains("2 accounts asked. 1 more needed to add it."),
         "{v430}"
     );
-    assert!(v430.contains("href=\"/workspace\""), "{v430}");
+    assert!(!asked.contains("href=\"/workspace\""), "{asked}");
+    assert!(asked.contains("href=\"/connect#cli\""), "{asked}");
     let rc = between(asked, "v4.38.0-rc1", "</li>");
     assert!(
         rc.contains("1 account asked. 2 more needed to add it."),
@@ -180,7 +181,10 @@ async fn toolchains_page_shows_requested_release_and_accounts_needed() {
 
     let adding = between(page, "<h2 id=\"adding\">", "</section>");
     assert!(adding.contains("v4.34.1"), "{adding}");
-    assert!(adding.contains("3 accounts asked"), "{adding}");
+    assert!(
+        adding.contains("3 accounts asked. It is next in line to be added."),
+        "{adding}"
+    );
     assert!(!page.contains("No release is being added now."));
 
     let not = between(page, "<h2 id=\"not\">", "</section>");
