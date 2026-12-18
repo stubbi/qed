@@ -19,6 +19,9 @@ pub const WINDOW_DAYS: i64 = 180;
 /// do not move the queue.
 pub const MIN_ACCOUNT_AGE_DAYS: i64 = 7;
 
+/// Unsupported rows shown, most asked for first.
+pub const MAX_UNSUPPORTED: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -80,9 +83,11 @@ struct DemandRow {
     toolchain: String,
     accounts: i64,
     recent_asks: i64,
+    last_ask: DateTime<Utc>,
 }
 
-/// Every served toolchain, then every toolchain people asked for, in display order.
+/// Every served toolchain, then every toolchain people asked for in the window, in display order.
+/// `listed`, `last_run` and so Dormant lag the refresh of `web_toolchain_stats`.
 pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
     // One row per toolchain: the core environment (no packages) if there is one, else the newest.
     // Library environments share the toolchain and carry the same kernels.
@@ -113,7 +118,8 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
                 count(distinct d.account_id) filter (
                     where i.created_at <= now() - make_interval(days => $2::int)
                 ) as accounts,
-                count(*) as recent_asks
+                count(*) as recent_asks,
+                max(d.at) as last_ask
          from toolchain_demand d
          left join identities i on i.id = d.account_id
          where d.at > now() - make_interval(days => $1::int)
@@ -123,12 +129,6 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
     .bind(MIN_ACCOUNT_AGE_DAYS as i32)
     .fetch_all(pool)
     .await?;
-    // Unsupported asks stay visible when old, so a refused string is not silently forgotten.
-    let all_asked: Vec<(String,)> =
-        sqlx::query_as("select distinct toolchain from toolchain_demand")
-            .fetch_all(pool)
-            .await?;
-
     let listed: HashMap<_, _> = stats.iter().map(|(t, n, _)| (t.clone(), *n)).collect();
     let runs: HashMap<_, _> = stats
         .into_iter()
@@ -137,11 +137,6 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
     let demand: HashMap<_, _> = demand
         .into_iter()
         .map(|d| (d.toolchain.clone(), d))
-        .collect();
-    let asked_in_window: std::collections::HashSet<_> = demand
-        .values()
-        .filter(|d| d.recent_asks > 0)
-        .map(|d| d.toolchain.clone())
         .collect();
     let now = Utc::now();
     let window = chrono::Duration::days(WINDOW_DAYS);
@@ -172,20 +167,22 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
             toolchain: env.toolchain,
         });
     }
-    for (asked,) in all_asked {
+    // Asks outside the window are gone from the page, refused strings included.
+    let mut unsupported = Vec::new();
+    for (asked, d) in &demand {
+        let asked = asked.clone();
         if served.contains(&asked) {
             continue;
         }
         let (name, kind) = classify(&asked);
-        let accounts = demand.get(&asked).map_or(0, |d| d.accounts);
+        let accounts = d.accounts;
         let (state, reason) = match kind {
             ToolchainKind::Unsupported(why) => (State::Unsupported, Some(why.to_string())),
             _ if accounts >= WANTED_AT_ACCOUNTS => (State::Onboarding, None),
             // An ask in the window, even from an anonymous or young account, is shown.
-            _ if asked_in_window.contains(&asked) => (State::Requested, None),
-            _ => continue,
+            _ => (State::Requested, None),
         };
-        out.push(Toolchain {
+        let row = Toolchain {
             version: version_of(&name),
             state,
             reason,
@@ -200,8 +197,23 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
             listed: 0,
             last_run: None,
             toolchain: name,
-        });
+        };
+        if state == State::Unsupported {
+            unsupported.push((d.last_ask, row));
+        } else {
+            out.push(row);
+        }
     }
+    // The strings are free text from anyone, so the page shows the most asked for only.
+    unsupported.sort_by(|(at_a, a), (at_b, b)| {
+        (b.accounts_asking, at_b, &b.toolchain).cmp(&(a.accounts_asking, at_a, &a.toolchain))
+    });
+    out.extend(
+        unsupported
+            .into_iter()
+            .take(MAX_UNSUPPORTED)
+            .map(|(_, r)| r),
+    );
     out.sort_by(|a, b| order(a).cmp(&order(b)));
     Ok(out)
 }
@@ -448,7 +460,7 @@ mod tests {
              values ($1, $2, 'v', now(), now(), 'pass', '{}', 'x') returning id",
         )
         .bind(build)
-        .bind(env_id)
+        .bind(None::<String>) // the build names the environment
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -484,6 +496,36 @@ mod tests {
             t.reason.as_deref(),
             Some("nightly toolchains are not served")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_ask_older_than_the_window_is_not_listed() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4:nightly-2020-01-01", 1, 400).await;
+        sqlx::query("update toolchain_demand set at = now() - interval '181 days'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ask(&pool, "leanprover/lean4:nightly-2026-01-01", 1, 30).await;
+        let l = list(&pool).await.unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].toolchain, "leanprover/lean4:nightly-2026-01-01");
+    }
+
+    #[tokio::test]
+    async fn unsupported_rows_are_capped_by_accounts() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        for i in 0..25 {
+            ask(&pool, &format!("junk-{i:02}"), 1, 30).await;
+        }
+        ask(&pool, "junk-popular", 2, 30).await;
+        let l = list(&pool).await.unwrap();
+        assert_eq!(l.len(), MAX_UNSUPPORTED);
+        assert_eq!(l[0].toolchain, "junk-popular");
     }
 
     #[tokio::test]
