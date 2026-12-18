@@ -33,10 +33,21 @@
         <section aria-labelledby="lr-stmt"><h2 id="lr-stmt" class="lr-h3">The holder's statement</h2><blockquote class="lr-quote">{{ s }}</blockquote><p class="lr-small">@{{ handle }} made this statement when claiming the certificate. QED checked the proofs; it cannot check how they were written.</p></section>
         {%- endif %}
         <section aria-labelledby="lr-checks"><h2 id="lr-checks" class="lr-h3">What QED checked</h2>
-          <p class="lr-p">Each task below was solved with a proof that QED built with {{ lean }}, replayed through its kernels and checked for axioms. Each check has an entry in QED's signed log.</p>
+          {%- if kinds.lean %}
+          <p class="lr-p">Each Lean task below was solved with a proof that QED built with {{ lean }}, replayed through its kernels and checked for axioms. Each of these checks has an entry in QED's signed log.</p>
+          {%- endif %}
+          {%- if kinds.questions %}
+          <p class="lr-p">Question tasks were answered on the course page. QED marked one done when every answer was right. They are not proofs and have no log entry.</p>
+          {%- endif %}
+          {%- if kinds.registry %}
+          <p class="lr-p">For a registry trace the holder read QED's record of an entry and gave what it says. The log entry next to it is QED's verification of that entry, not of the holder's work.</p>
+          {%- endif %}
+          {%- if kinds.pull_request %}
+          <p class="lr-p">For a pull request task QED asked GitHub who opened and reviewed the pull request, and GitHub named the holder.</p>
+          {%- endif %}
           <ol class="lr-tasklist">
             {%- for t in tasks %}
-            <li><span class="lr-code">{{ t.task }}</span> <a href="{{ t.href }}">{{ t.title }}</a><span class="lr-small"> · solved {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/api/v1/log/entries/{{ seq }}">log entry {{ seq }}</a>{% endif %}</span></li>
+            <li><span class="lr-code">{{ t.task }}</span> <a href="{{ t.href }}">{{ t.title }}</a><span class="lr-small"> · {% if t.kind == "lean" %}proved, then checked by QED on {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/api/v1/log/entries/{{ seq }}">log entry {{ seq }}</a>{% endif %}{% elif t.kind == "questions" %}answered correctly on {{ t.day }}{% elif t.kind == "registry" %}traced {% if let Some(x) = t.subject %}<a href="{{ x.1 }}">{{ x.0 }}</a>{% else %}an entry{% endif %} to its record on {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/api/v1/log/entries/{{ seq }}">log entry {{ seq }}, the entry's own verification</a>{% endif %}{% elif t.kind == "pull_request" %}{{ t.roles }} {% if let Some(x) = t.subject %}<a href="{{ x.1 }}">pull request {{ x.0 }}</a>{% else %}a pull request{% endif %}, as GitHub showed on {{ t.day }}{% else %}done on {{ t.day }}{% endif %}</span></li>
             {%- endfor %}
           </ol>
         </section>

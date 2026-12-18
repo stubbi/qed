@@ -1325,8 +1325,17 @@ pub async fn progress(
 pub struct Solved {
     pub task: String,
     pub solved_at: DateTime<Utc>,
+    /// For a Lean task, the log entry of the learner's check. For a registry trace, the log
+    /// entry of the entry's own verification, which QED made of someone else's work.
     pub log_seq: Option<i64>,
+    /// What a finding named: the entry's slug for a registry trace, the address for a pull
+    /// request. Absent for Lean and question tasks and on certificates issued before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
+
+/// A solved task as the query reads it: task, version, when, log entry, subject.
+type SolvedRow = (String, String, DateTime<Utc>, Option<i64>, Option<String>);
 
 /// The solved tasks of a learner, in their current versions (`statements`, as for
 /// [`progress`]), with the log entries of their verifications.
@@ -1338,17 +1347,21 @@ pub async fn solved(
 ) -> Result<Vec<Solved>, sqlx::Error> {
     // Lean tasks with the log entry of their check, questions answered, and findings solved
     // with the log entry of the verification they were compared with, if any.
-    let rows: Vec<(String, String, DateTime<Utc>, Option<i64>)> = sqlx::query_as(
-        "select task, sha, at, seq from (
-            select s.task, s.statement_sha256 as sha, s.solved_at as at, l.seq
+    // A finding's subject is the entry's slug as QED resolved it, or the pull request's address.
+    let rows: Vec<SolvedRow> = sqlx::query_as(
+        "select task, sha, at, seq, subject from (
+            select s.task, s.statement_sha256 as sha, s.solved_at as at, l.seq,
+                   null::text as subject
             from learner_solved s join learner_checks c on c.id = s.check_id
             left join log_entries l on l.verification_id = c.verification_id
             where s.learner_id = $1 and s.course = $2
           union all
-            select task, task_sha256, answered_at, null::bigint from learner_answers
+            select task, task_sha256, answered_at, null::bigint, null::text from learner_answers
             where learner_id = $1 and course = $2
           union all
-            select f.task, f.task_sha256, f.settled_at, l.seq
+            select f.task, f.task_sha256, f.settled_at, l.seq,
+                   case when f.kind = 'registry' then coalesce(f.answers->>'entry', f.subject)
+                        else f.subject end
             from learner_findings f left join log_entries l on l.verification_id = f.verification_id
             where f.learner_id = $1 and f.course = $2 and f.state = 'solved'
          ) done order by at, task",
@@ -1362,10 +1375,11 @@ pub async fn solved(
         .into_iter()
         .filter(|(task, sha, ..)| statements.get(task) == Some(sha))
         .filter(|(task, ..)| seen.insert(task.clone()))
-        .map(|(task, _, solved_at, log_seq)| Solved {
+        .map(|(task, _, solved_at, log_seq, subject)| Solved {
             task,
             solved_at,
             log_seq,
+            subject,
         })
         .collect())
 }

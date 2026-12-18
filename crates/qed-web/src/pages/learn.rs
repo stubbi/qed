@@ -679,6 +679,8 @@ pub struct EpisodePage {
     pub tasks: Vec<TaskView>,
     /// Tasks that count toward the episode, without those QED cannot check yet.
     pub counted: usize,
+    /// What the episode's end says once every counted task is done ([`done_line`]).
+    pub done_line: String,
     /// Whether any task is a Lean task.
     pub has_lean: bool,
     /// The part the episode counts toward: `course`, or an optional module's ID.
@@ -694,6 +696,22 @@ pub struct EpisodePage {
     pub rail: Vec<RailModule>,
     pub lean: String,
     pub learn_js: String,
+}
+
+/// The end of an episode: how many tasks are done, and how many of them were proofs QED
+/// checked. Answers, traces and pull requests are done too, but QED built and replayed no proof
+/// for them, so the line does not say it did.
+fn done_line(counted: usize, proofs: usize) -> String {
+    let tasks = match counted {
+        1 => "The task is done.".to_string(),
+        n => format!("All {n} tasks done."),
+    };
+    match proofs {
+        0 => tasks,
+        1 => format!("{tasks} QED checked the proof."),
+        n if n == counted => format!("{tasks} QED checked all {n} proofs."),
+        n => format!("{tasks} QED checked the {n} proofs."),
+    }
 }
 
 fn nav(st: &AppState, e: Option<&Episode>) -> Option<(String, String, String)> {
@@ -813,6 +831,13 @@ pub async fn episode(
             .collect(),
         tasks,
         counted: e.counted_tasks(),
+        done_line: done_line(
+            e.counted_tasks(),
+            e.tasks
+                .iter()
+                .filter(|t| t.counts() && t.kind == TaskKind::Lean)
+                .count(),
+        ),
         has_lean: e.tasks.iter().any(|t| t.kind == TaskKind::Lean),
         part: match m.kind {
             Kind::Optional => m.id.clone(),
@@ -2467,5 +2492,28 @@ async fn recheck(st: &AppState, l: &Learner) {
         {
             tracing::warn!(error = %err, "learn: could not settle a finding");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::done_line;
+
+    /// Only Lean tasks are proofs QED checked; answers, traces and pull requests are done, and
+    /// the line claims no check of them.
+    #[test]
+    fn the_end_of_an_episode_names_only_the_proofs_qed_checked() {
+        assert_eq!(
+            done_line(5, 2),
+            "All 5 tasks done. QED checked the 2 proofs."
+        );
+        assert_eq!(
+            done_line(3, 3),
+            "All 3 tasks done. QED checked all 3 proofs."
+        );
+        assert_eq!(done_line(2, 1), "All 2 tasks done. QED checked the proof.");
+        assert_eq!(done_line(1, 1), "The task is done. QED checked the proof.");
+        assert_eq!(done_line(4, 0), "All 4 tasks done.");
+        assert_eq!(done_line(1, 0), "The task is done.");
     }
 }

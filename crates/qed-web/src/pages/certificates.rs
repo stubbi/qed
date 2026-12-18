@@ -348,12 +348,89 @@ pub async fn claim_post(
 // ---------------------------------------------------------------------------------------------
 // The certificate's page.
 
+/// One task on a certificate, worded by its kind: only a Lean task was a proof QED checked.
 pub struct TaskLine {
     pub task: String,
     pub title: String,
     pub href: String,
     pub day: String,
+    /// `lean`, `questions`, `registry`, `pull_request`, or `unknown` for a task the course no
+    /// longer has.
+    pub kind: &'static str,
+    /// The log entry: of the learner's check for a Lean task, of the entry's own verification
+    /// for a registry trace. Not shown for other kinds.
     pub log: Option<i64>,
+    /// What a registry trace or a pull request named, as a label and a link.
+    pub subject: Option<(String, String)>,
+    /// For a pull request: what the task accepted, `opened`, `reviewed` or `opened or reviewed`.
+    pub roles: String,
+}
+
+/// The kinds of task a certificate lists, for the sentences that say what each kind means.
+#[derive(Default)]
+pub struct Kinds {
+    pub lean: bool,
+    pub questions: bool,
+    pub registry: bool,
+    pub pull_request: bool,
+}
+
+impl Kinds {
+    fn of(lines: &[TaskLine]) -> Kinds {
+        let has = |k: &str| lines.iter().any(|l| l.kind == k);
+        Kinds {
+            lean: has("lean"),
+            questions: has("questions"),
+            registry: has("registry"),
+            pull_request: has("pull_request"),
+        }
+    }
+}
+
+/// How a certificate words one solved task, from its kind in the course as it is now.
+pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
+    use crate::course::TaskKind;
+    let task = c.task(&s.task);
+    let (title, href) = match task {
+        Some((e, n, t)) => (
+            t.title.clone(),
+            format!("/learn/{}/{}#task-{n}", c.slug, util::seg(&e.code)),
+        ),
+        None => (s.task.clone(), format!("/learn/{}", c.slug)),
+    };
+    let kind = match task.map(|(_, _, t)| t.kind) {
+        Some(TaskKind::Lean) => "lean",
+        Some(TaskKind::Questions) => "questions",
+        Some(TaskKind::Registry) => "registry",
+        Some(TaskKind::PullRequest) => "pull_request",
+        None => "unknown",
+    };
+    let subject = s.subject.as_deref().and_then(|x| match kind {
+        "registry" => {
+            let name = x.split_once('/').map_or(x, |(_, n)| n);
+            Some((name.to_string(), util::slug_path(x)))
+        }
+        "pull_request" => crate::pulls::parse_url(x).map(|(owner, repo, n)| {
+            (
+                format!("{owner}/{repo}#{n}"),
+                format!("https://github.com/{owner}/{repo}/pull/{n}"),
+            )
+        }),
+        _ => None,
+    });
+    let roles = task
+        .map(|(_, _, t)| t.pull_request.roles.join(" or "))
+        .unwrap_or_default();
+    TaskLine {
+        task: s.task.clone(),
+        title,
+        href,
+        day: util::day(&s.solved_at),
+        kind,
+        log: s.log_seq.filter(|_| matches!(kind, "lean" | "registry")),
+        subject,
+        roles,
+    }
 }
 
 #[derive(Template)]
@@ -377,6 +454,7 @@ pub struct CertificatePage {
     pub revoked: Option<String>,
     pub statement: Option<&'static str>,
     pub tasks: Vec<TaskLine>,
+    pub kinds: Kinds,
     pub owner: bool,
     pub shown: bool,
     pub linkedin_add: String,
@@ -432,27 +510,8 @@ pub async fn page(
             .unwrap_or_else(|| c.title.clone())
     };
     let url = st.cfg.url(&canonical);
-    let tasks = cert
-        .tasks
-        .0
-        .iter()
-        .map(|s| {
-            let (title, href) = match c.task(&s.task) {
-                Some((e, n, t)) => (
-                    t.title.clone(),
-                    format!("/learn/{}/{}#task-{n}", c.slug, util::seg(&e.code)),
-                ),
-                None => (s.task.clone(), format!("/learn/{}", c.slug)),
-            };
-            TaskLine {
-                task: s.task.clone(),
-                title,
-                href,
-                day: util::day(&s.solved_at),
-                log: s.log_seq,
-            }
-        })
-        .collect();
+    let tasks: Vec<TaskLine> = cert.tasks.0.iter().map(|s| task_line(c, s)).collect();
+    let kinds = Kinds::of(&tasks);
     let description = format!(
         "{} completed {}, solving {} of {} tasks. Every proof was checked by QED. Certificate {}.",
         cert.holder,
@@ -504,6 +563,7 @@ pub async fn page(
         revoked: cert.revoked_at.as_ref().map(util::day),
         statement: ai_statement(cert.ai_use.as_deref()),
         tasks,
+        kinds,
         owner,
         shown: cert.shown,
         linkedin_add: linkedin_add(&cert, &format!("{course_name} certificate"), &url),

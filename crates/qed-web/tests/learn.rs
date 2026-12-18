@@ -1700,6 +1700,168 @@ async fn github_unreachable_leaves_the_finding_waiting() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A certificate says what happened for each task: a proof QED checked, answers, a trace of
+/// someone else's entry, a pull request. Only the proofs are said to be checked by QED, and the
+/// trace's log entry is labelled as the entry's verification.
+#[tokio::test]
+async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for certificates");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let session = sign_in(&site, &db.pool, "kai").await?;
+    link_github(&db.pool, "kai", "octo").await?;
+
+    // The episode's end counts the tasks and names only the proofs as checked.
+    let ep = site.get(&format!("{COURSE}/0.1")).await;
+    assert!(
+        ep.body
+            .contains("Episode 0.1 done. All 5 tasks done. QED checked the 2 proofs."),
+        "{}",
+        ep.body
+    );
+    assert!(!ep.body.contains("tasks checked by QED"), "{}", ep.body);
+
+    let r = post(
+        &site,
+        &format!("{COURSE}/answers"),
+        &session,
+        &[("task", "0.1.1"), ("q0", "1"), ("q1", "0")],
+    )
+    .await;
+    assert_eq!(serde_json::from_str::<Value>(&r.body)?["right"], true);
+    let mut trace = vec![
+        ("task", "0.1.2"),
+        ("subject", "Nat.Prime.two_le"),
+        ("axioms", "propext"),
+        ("status", "Verified"),
+    ];
+    for k in [
+        "Lean default",
+        "Lean paranoid",
+        "nanoda",
+        "lean4lean",
+        "con-leche",
+        "con-ron",
+    ] {
+        trace.push(("kernels", k));
+    }
+    let r = post(&site, &format!("{COURSE}/findings"), &session, &trace).await;
+    assert_eq!(serde_json::from_str::<Value>(&r.body)?["state"], "solved");
+    let r = post(
+        &site,
+        &format!("{COURSE}/findings"),
+        &session,
+        &[
+            ("task", "0.1.3"),
+            (
+                "subject",
+                "https://github.com/leanprover-community/mathlib4/pull/2/files",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(serde_json::from_str::<Value>(&r.body)?["state"], "solved");
+
+    // What the certificate records: the entry QED resolved and the pull request's address.
+    let course = qed_web::course::Course::parse(SHAPES).expect("the shapes course");
+    let (account, learner): (Uuid, Uuid) = sqlx::query_as(
+        "select i.id, l.id from identities i join learners l on l.account_id = i.id
+         where i.handle = 'qed:kai'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut solved =
+        qed_core::db::learn::solved(&db.pool, learner, &course.slug, course.statements()).await?;
+    let subject = |task: &str| {
+        solved
+            .iter()
+            .find(|s| s.task == task)
+            .and_then(|s| s.subject.clone())
+    };
+    assert_eq!(subject("0.1.1"), None);
+    assert_eq!(
+        subject("0.1.2").as_deref(),
+        Some("mathlib/Nat.Prime.two_le")
+    );
+    assert_eq!(
+        subject("0.1.3").as_deref(),
+        Some("https://github.com/leanprover-community/mathlib4/pull/2/files")
+    );
+    // A proof QED checked, with its log entry; the trace's entry is the record's own.
+    for s in &mut solved {
+        if s.task == "0.1.2" {
+            s.log_seq = Some(77);
+        }
+    }
+    solved.push(qed_core::db::learn::Solved {
+        task: "0.1.6".into(),
+        solved_at: chrono::Utc::now(),
+        log_seq: Some(41),
+        subject: None,
+    });
+    let id = qed_core::db::learn::issue(
+        &db.pool,
+        account,
+        &qed_core::db::learn::Issue {
+            course: &course.slug,
+            toolchain: &course.toolchain,
+            part: "course",
+            holder: "Kai Moreau",
+            total: 5,
+            ai_use: Some("none"),
+            shown: false,
+            tasks: &solved,
+        },
+    )
+    .await?;
+    let page = site
+        .get(&format!("/certificates/{}-{}", &id[..4], &id[4..]))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let b = &page.body;
+    assert!(
+        b.contains("Each Lean task below was solved with a proof that QED built with"),
+        "{b}"
+    );
+    assert!(
+        !b.contains("Each task below was solved with a proof"),
+        "{b}"
+    );
+    assert!(
+        b.contains("proved, then checked by QED on")
+            && b.contains(r#"<a href="/api/v1/log/entries/41">log entry 41</a>"#),
+        "{b}"
+    );
+    assert!(
+        b.contains("Question tasks were answered on the course page."),
+        "{b}"
+    );
+    assert!(b.contains("answered correctly on"), "{b}");
+    assert!(
+        b.contains(
+            r#"traced <a href="/t/mathlib/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
+        ),
+        "{b}"
+    );
+    assert!(
+        b.contains(
+            r#"<a href="/api/v1/log/entries/77">log entry 77, the entry's own verification</a>"#
+        ),
+        "{b}"
+    );
+    assert!(b.contains("not of the holder's work"), "{b}");
+    assert!(
+        b.contains(r#"opened or reviewed <a href="https://github.com/leanprover-community/mathlib4/pull/2">pull request leanprover-community/mathlib4#2</a>, as GitHub showed on"#),
+        "{b}"
+    );
+    // Exactly one row says QED checked something: the proof.
+    assert_eq!(b.matches("checked by QED on").count(), 1, "{b}");
+    db.drop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_slow_github_does_not_hold_up_progress() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {

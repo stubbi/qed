@@ -171,7 +171,7 @@
           </section>
           {%- endfor %}
           <div class="lr-done" data-done hidden>
-            <p class="lr-lead"><span class="lr-sq done" aria-hidden="true"></span> Episode {{ code }} done. All {{ counted }} tasks checked by QED.</p>
+            <p class="lr-lead"><span class="lr-sq done" aria-hidden="true"></span> Episode {{ code }} done. {{ done_line }}</p>
             {%- if let Some((c, t, href)) = next %}
             <p class="lr-cta"><a class="xp-btn solid" href="{{ href }}">Start episode {{ c }}: {{ t }}</a></p>
             {%- endif %}
