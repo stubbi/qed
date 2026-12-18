@@ -863,8 +863,10 @@
       frame.focus({ preventScroll: true });
     });
     shut.addEventListener("click", close);
+    // Escape in a field leaves an IME or an autocomplete list; it does not stop the video.
     document.addEventListener("keydown", function (ev) {
-      if (floating && ev.key === "Escape" && !ev.isComposing && !ev.defaultPrevented) close();
+      var field = ev.target.closest && ev.target.closest("input, textarea, select, [contenteditable]");
+      if (floating && ev.key === "Escape" && !ev.isComposing && !ev.defaultPrevented && !field) close();
     });
     document.addEventListener("focusin", function (ev) { if (!bar.contains(ev.target)) before = ev.target; place(); });
     new IntersectionObserver(function (es) {

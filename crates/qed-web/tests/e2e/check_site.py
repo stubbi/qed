@@ -923,6 +923,12 @@ def check_corner(browser):
                 page.screenshot(path=f"{out}/corner-{width}.png")
             if (f["anim"] == "none") != (motion == "reduce"):
                 failures.append(f"{where}: the player's motion is {f['anim']}")
+            # Escape inside a field, such as the Lean field, leaves the player playing.
+            if page.evaluate("(() => { const t = document.querySelector('#qed-learn textarea, #qed-learn input:not([type=hidden])'); if (t) t.focus({ preventScroll: true }); return !!t; })()"):
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+                if not page.evaluate(FLOAT)["on"]:
+                    failures.append(f"{where}: Escape in a field closes the player")
             # The corner controls follow the page content in focus order.
             page.focus(".lr-next a")
             page.keyboard.press("Tab")
