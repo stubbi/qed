@@ -221,8 +221,6 @@ same pull request.
 - `robots.txt` disallows only `/internal/`, and the crawlers that only train models when
   `QED_AI_TRAINING=disallow`. Everything else stays open: a crawler has to fetch a page to read its
   `noindex`, and a `Disallow` would let it keep the URL indexed.
-- `/.well-known/security.txt` (`seo::security_txt`, RFC 9116) names the reporting channel of
-  `SECURITY.md`. When that channel changes, both change in the same pull request.
 
 ### Sitemaps and addresses
 
@@ -237,6 +235,8 @@ same pull request.
   `POST /internal/indexnow`. Nothing calls it yet (#302).
 - Native releases and their proof pages (`/r/…`) are not in the sitemaps and have no Markdown copy
   yet (#303).
+- `/.well-known/security.txt` (`seo::security_txt`, RFC 9116) names the reporting channel of
+  `SECURITY.md`. When that channel changes, both change in the same pull request.
 
 ### Structured data
 

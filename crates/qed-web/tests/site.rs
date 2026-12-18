@@ -174,6 +174,10 @@ async fn the_site_the_api_and_mcp() {
     // security.txt (RFC 9116) names the private channel of SECURITY.md and has not expired.
     let r = a.get("/.well-known/security.txt").await;
     assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.headers[axum::http::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
     assert!(
         r.body
             .contains("Contact: https://github.com/stubbi/qed/security/advisories/new\n")
