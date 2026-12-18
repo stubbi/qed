@@ -354,7 +354,11 @@ pub fn evaluate(
         }
     }
     for line in &req.contains {
-        if !rec.region.lines().any(|l| l.trim() == line.trim()) {
+        if !rec
+            .region
+            .lines()
+            .any(|l| as_written(l).trim() == line.trim())
+        {
             return outcome(
                 "changed",
                 format!(
@@ -664,6 +668,26 @@ fn declarations_in(text: &str) -> usize {
             KEYWORDS.iter().any(|k| word(rest, k).is_some())
         })
         .count()
+}
+
+/// A line of the checked file as the learner wrote it: the course names each `example` at a
+/// line start `theorem qed_example_{k}` (`Course::file`), and a task fixes the line as the
+/// video writes it.
+fn as_written(line: &str) -> std::borrow::Cow<'_, str> {
+    let named = line.strip_prefix("theorem qed_example_").and_then(|rest| {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let after = &rest[digits..];
+        (digits > 0
+            && after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || "({[:⦃".contains(c)))
+        .then_some(after)
+    });
+    match named {
+        Some(after) => format!("example{after}").into(),
+        None => line.into(),
+    }
 }
 
 /// `text` after the word `w` at its start.
@@ -1672,6 +1696,17 @@ mod tests {
         let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "changed");
         assert!(o.detail.unwrap().contains("theorem mine : P := by"));
+        // The checked file names each example; the task fixes it as the video writes it.
+        let req = Requirements {
+            contains: vec!["example : 7 * 8 = 56 := by".into()],
+            ..Requirements::default()
+        };
+        rec.region = "theorem qed_example_1 : 7 * 8 = 56 := by\n  decide\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
+        rec.region = "theorem qed_example_1x : 7 * 8 = 56 := by\n  decide\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
+        rec.region = "theorem qed_example_2 : 7 * 8 = 57 := by\n  decide\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
     }
 
     #[test]

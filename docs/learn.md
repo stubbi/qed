@@ -146,7 +146,7 @@ waits for both.
   equivalence never allows `sorry`;
 - `plan_of`: every theorem of the learner's own solved plan is present with its
   `statement_sha256`, so the definitions it states things about are the plan's too
-  (`plan_changed`); `contains`: the region still has each line (`changed`); `min_theorems`: the
+  (`plan_changed`); `contains`: the region still has each line, an `example` as the learner wrote it (`changed`); `min_theorems`: the
   learner's lines declare at least that many theorems (`missing`);
 - every declaration of the file: `sorry` unless the task allows it. A task that allows `sorry`
   is a plan, and a plan may leave proofs as `sorry`, never definitions: a declaration other than
