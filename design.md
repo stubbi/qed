@@ -29,6 +29,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
+| Learn course page | Changed 2026-12-18 | Title, one line, one button and a sample certificate, then the episodes with one Up next row; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-course-page-design.md) |
 | Learn hints | Changed 2026-12-18 | Up to three hints that open in order, from a direction to the answer, replacing the one folded hint; see [Learn](#learn) |
 
 ## Character
@@ -498,18 +499,31 @@ Explore, Connect your agent and Sign in; the course is linked from the footer as
 The videos live on YouTube; each episode's page plays its video and holds its tasks, and the
 manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.md).
 
-- **Course page.** Label, title, one-paragraph summary, pills (episodes, Lean version, exercises
-  checked by QED), **Start with episode 0.1**. Then the reason the course exists (a proof Lean
-  accepts that proves nothing), how it works, the episode map, the certificate and questions.
-  With progress, a **Continue** card replaces the start buttons.
-- **Episode map.** One table-like list per module with fixed columns: square, number, title with
-  outcome, status. Status says the length once the video is out, **Video soon** when only the
-  tasks are, and **Not out yet** otherwise; an episode that is not out has no link. The optional
-  modules follow under their own rule, side by side on wide screens.
-- **Progress squares.** The square marks a learner's progress: filled when an episode is done
-  (every task solved, or watched when it has none), an inner square when started, outlined when
-  not started, dashed when not out yet. It is the only place the square shows progress, and the
-  legend above the map says so.
+- **Course page.** Changed on 2026-12-18 ([spec](docs/superpowers/specs/2026-12-18-course-page-design.md)).
+  It answers what this is, what you get and where to start, and nothing else. A hero in two
+  columns (one below 900 px): the title (IBM Plex Sans 600, up to 60 px, 1.08, −0.045 em), one
+  line **A free video course in {n} episodes** (14 px, tabular digits) and one solid button
+  **Start episode 0.1**. Beside it, 400 px wide, a sample certificate in the certificate's own
+  styles: the mark, **Your name** muted, the course with the square, and one foot line with the
+  tasks of the certificate's path and an address whose ID can never be issued; an outlined
+  **Sample** tag in its corner. No label, pills, sign-in line, teaser, how it works, certificate
+  section or questions. With progress (drawn by `learn.js`, since the page is cached for
+  everyone): **{done} of {n} tasks done**, **Continue with {code}** to the first episode not done,
+  the learner's name when signed in, **{done} of {n} tasks solved** and a thin bar with one
+  segment per required module. The Sample tag goes once the certificate is claimed. Every number
+  comes from the course file or the learner's progress.
+- **Episode list.** Under the hero after one rule, without heading, legend or intro. One group per
+  module: number and name in a 260 px column on the line of the first episode, the episodes
+  beside it (stacked below 700 px). Each row: code (JetBrains Mono 13 px, muted), title, status;
+  40 px tall, 44 px on touch screens, hover surface `#191917`, 2 px radius. Status: a play mark
+  and the length once the video is out, **Video soon** when only the tasks are, **Not out yet**
+  otherwise, without a link. The one **Up next** row has the hover surface, a 2 px inset bar in
+  ink, a muted **Up next** after the title and a small solid **Play, {n} min** or **Start** in
+  place of the status: episode 0.1 on a first visit, the Continue target with progress. The
+  optional modules follow under **Optional modules**, listed the same way.
+- **Progress squares.** The square marks a learner's progress in the code column: filled when an
+  episode is done (every task solved, or watched when it has none), an inner square when
+  started. Rows show none until there is progress, and an episode not started shows none.
 - **Episode page.** Video, or a placeholder of the same size that says it is not out yet. Title,
   number and length, a progress line under them once there is progress ("Module 1: 2 of 5
   episodes done · Certificate: 7 of 31 tasks"; no bars, no percentages), **By the end of this
@@ -554,7 +568,8 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   points, no streaks. One status message per task and change of state, never per poll.
 - **Code.** Blocks and fields scroll inside themselves and never wrap; no ligatures.
 - **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
-  an HttpOnly cookie; a quiet line says the progress is in this browser only, with **Sign in**.
+  an HttpOnly cookie. After the first solved task the episode page says **Saved in this browser.
+  Sign in to keep it on every device.**
   Signing in from a course page returns to it, and the progress moves to the account.
 - **Video.** The page shows QED's own poster: the card's text in the left 60 % and the play
   button in the empty right part, so that it covers no text at any width. YouTube loads from
