@@ -113,7 +113,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
         who.body
     );
     let page = get(&a, "/leanprover-community", "").await;
-    assert!(page.body.contains("1 follower"));
+    assert!(page.body.contains("<b>1</b> follower"));
     assert!(page.body.contains("data-follow=\"leanprover-community\""));
 
     // A return address on another host is never followed.
@@ -261,5 +261,243 @@ async fn a_follow_follows_the_person() {
             .await
             .unwrap();
     assert_eq!(stored, Some(alice));
+    db.drop().await;
+}
+
+/// What the feed shows: results verified per project and day, runs that checked a project again,
+/// and follows, newest first and paged by an opaque cursor.
+#[tokio::test]
+async fn feed_events_by_scope_and_page() {
+    use qed_core::read::feed::{Cursor, Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let reader = account(&db, "reader").await;
+    let b = account(&db, "b").await;
+    for owner in ["leanprover-community", "lefttosolve2"] {
+        assert!(
+            qed_core::db::follows::follow(pool, reader, owner)
+                .await
+                .unwrap()
+        );
+    }
+
+    // A sweep checks Mathlib again, and does not pass.
+    let sweep: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+             started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select candidate_id, build_id, environment_id, verifier_version,
+                now() - interval '1 hour', now(), 'fail', kernels, attestation, md5(random()::text), 'qed', kind
+         from verifications v
+         where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
+                             where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
+         returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // A hidden result of a followed project never shows.
+    sqlx::query(
+        "update theorems set visibility = 'private'
+         where id = (select t.id from theorems t join projects p on p.id = t.project_id
+                     where p.slug = 'open-math-agents' order by t.first_verified_at desc limit 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let (all, next) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(next.is_none(), "one page holds everything");
+    assert!(
+        all.windows(2).all(|w| w[0].at() >= w[1].at()),
+        "newest first: {all:#?}"
+    );
+    let mut owners = std::collections::BTreeSet::new();
+    for e in &all {
+        if let Event::Verified {
+            owner,
+            project,
+            run_day,
+            count,
+            more_than,
+            first,
+            ..
+        } = e
+        {
+            owners.insert(owner.clone());
+            let n: i64 = sqlx::query_scalar(
+                "select count(*) from theorems t join projects p on p.id = t.project_id
+                 where p.slug = $1 and t.status in ('verified', 'conditional')
+                   and t.visibility = 'public'
+                   and (t.first_verified_at at time zone 'UTC')::date = $2",
+            )
+            .bind(project)
+            .bind(run_day)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(*count, n, "{project} on {run_day}");
+            assert!(!more_than);
+            assert!(!first.is_empty() && first.len() <= 2);
+            for t in first {
+                assert_eq!(&t.project_slug, project);
+                assert_eq!(t.first_verified_at.unwrap().date_naive(), *run_day);
+            }
+        }
+    }
+    assert_eq!(
+        owners.into_iter().collect::<Vec<_>>(),
+        ["leanprover-community", "lefttosolve2"]
+    );
+    let checked: Vec<_> = all
+        .iter()
+        .filter_map(|e| match e {
+            Event::CheckedAgain {
+                project,
+                run_id,
+                passed,
+                toolchain,
+                ..
+            } => Some((project.as_str(), *run_id, *passed, toolchain.clone())),
+            _ => None,
+        })
+        .collect();
+    let v436 = Some("leanprover/lean4:v4.36.0".to_string());
+    let earlier: uuid::Uuid = sqlx::query_scalar(
+        "select v.id from verifications v join builds b on b.id = v.build_id
+         where b.toolchain = 'leanprover/lean4:v4.36.0' and v.id <> $1
+           and b.project_id = (select id from projects where slug = 'mathlib')",
+    )
+    .bind(sweep)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ("mathlib", sweep, false, v436.clone()),
+            ("mathlib", earlier, true, v436)
+        ],
+        "each run once, newest first; Mathlib's first run is not a check again"
+    );
+    assert!(
+        !all.iter().any(|e| matches!(e, Event::Followed { .. })),
+        "nobody followed the reader"
+    );
+
+    // B follows the reader: the reader's own activity says so; the Following tab only once the
+    // reader follows B.
+    assert!(
+        qed_core::db::follows::follow(pool, b, "reader")
+            .await
+            .unwrap()
+    );
+    let followed = |es: &[Event]| {
+        es.iter()
+            .filter_map(|e| match e {
+                Event::Followed { by, .. } => Some(by.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (you, _) = events(pool, Scope::You(reader), None, 50).await.unwrap();
+    assert_eq!(followed(&you), ["b"]);
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(followed(&theirs).is_empty());
+    qed_core::db::follows::follow(pool, reader, "b")
+        .await
+        .unwrap();
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(followed(&theirs), ["b"]);
+
+    // New across QED shows verified results only, from every project, with the same groups as
+    // the scoped walk.
+    let (across, _) = events(pool, Scope::All, None, 50).await.unwrap();
+    assert!(across.iter().all(|e| matches!(e, Event::Verified { .. })));
+    for e in all.iter().filter(|e| matches!(e, Event::Verified { .. })) {
+        assert!(
+            across.iter().any(|a| a.cursor() == e.cursor()),
+            "{:?} is in New across QED",
+            e.cursor()
+        );
+    }
+    let hidden: Vec<String> =
+        sqlx::query_scalar("select slug from theorems where visibility = 'private'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for e in all.iter().chain(&across) {
+        if let Event::Verified { first, .. } = e {
+            assert!(first.iter().all(|t| !hidden.contains(&t.slug)));
+        }
+    }
+    assert!(
+        across.len()
+            > all
+                .iter()
+                .filter(|e| matches!(e, Event::Verified { .. }))
+                .count()
+    );
+
+    // Pages of two are disjoint, and together they are the whole list.
+    for scope in [Scope::Following(reader), Scope::All, Scope::You(reader)] {
+        let (whole, _) = events(pool, scope, None, 50).await.unwrap();
+        let mut paged = Vec::new();
+        let mut after: Option<Cursor> = None;
+        loop {
+            let (page, next) = events(pool, scope, after.as_ref(), 2).await.unwrap();
+            assert!(page.len() <= 2);
+            paged.extend(page.iter().map(Event::cursor));
+            match next {
+                Some(c) => {
+                    let text = c.to_string();
+                    assert_eq!(Cursor::parse(&text), Some(c.clone()));
+                    after = Some(c);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            paged,
+            whole.iter().map(Event::cursor).collect::<Vec<_>>(),
+            "{scope:?}"
+        );
+    }
+    assert_eq!(Cursor::parse("not a cursor"), None);
+
+    // A count stops at 10,000 and says so.
+    sqlx::query(
+        "insert into theorems (project_id, name, slug, status, first_verified_at, last_verified_at)
+         select p.id, 'Many.n' || i, 'qed-dev-examples/Many.n' || i, 'verified',
+                date_trunc('day', now(), 'UTC') + interval '1 minute', now()
+         from projects p, generate_series(1, 10001) i where p.slug = 'qed-dev-examples'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (across, _) = events(pool, Scope::All, None, 1).await.unwrap();
+    match &across[..] {
+        [
+            Event::Verified {
+                project,
+                count,
+                more_than,
+                ..
+            },
+        ] => {
+            assert_eq!(project, "qed-dev-examples");
+            assert_eq!((*count, *more_than), (10_000, true));
+        }
+        other => panic!("{other:#?}"),
+    }
     db.drop().await;
 }

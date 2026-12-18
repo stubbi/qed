@@ -253,6 +253,7 @@ pub fn app(st: Shared) -> Router {
         .route("/data/log.jsonl", get(seo::export_log))
         .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
+        .route("/{page}/{tab}", get(profile_tab))
         .route("/{page}/avatar/{file}", get(avatar::serve))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
@@ -349,7 +350,15 @@ async fn root_file(
         // `/@name` was the address of every profile. A name of a QED page keeps it.
         let name = handle.strip_suffix(".md").unwrap_or(handle);
         if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
-            return pages::profile::get(st, handle, false, q, &headers).await;
+            return pages::profile::get(
+                st,
+                handle,
+                false,
+                pages::profile::Sub::Overview,
+                q,
+                &headers,
+            )
+            .await;
         }
         let mut to = qed_core::read::owners::page(name);
         if name.len() != handle.len() {
@@ -362,7 +371,8 @@ async fn root_file(
     }
     let handle = page.strip_suffix(".md").unwrap_or(&page);
     if qed_core::read::owners::valid_login(handle) && !qed_core::names::is_reserved(handle) {
-        return pages::profile::get(st, &page, true, q, &headers).await;
+        return pages::profile::get(st, &page, true, pages::profile::Sub::Overview, q, &headers)
+            .await;
     }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;
@@ -378,6 +388,39 @@ async fn root_file(
         Uri::try_from(format!("/{page}")).unwrap_or_default(),
     )
     .await
+}
+
+/// `/{handle}/{tab}`: the pages under a profile (`pages::profile::Sub`). Routes of the site's own
+/// pages, such as `/learn/{slug}`, have a fixed first segment and win over this one.
+async fn profile_tab(
+    State(st): State<Shared>,
+    Path((page, tab)): Path<(String, String)>,
+    Query(q): Query<pages::profile::ProfileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let not_found = |st| {
+        let uri =
+            Uri::try_from(format!("/{}/{}", util::seg(&page), util::seg(&tab))).unwrap_or_default();
+        fallback(State(st), uri)
+    };
+    let Some(sub) = pages::profile::Sub::parse(&tab) else {
+        return not_found(st).await;
+    };
+    if let Some(name) = page.strip_prefix('@') {
+        // `/@name/...` is kept only by a name of a QED page, as `/@name` is.
+        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
+            return pages::profile::get(st, name, false, sub, q, &headers).await;
+        }
+        let mut to = format!("{}/{tab}", qed_core::read::owners::page(name));
+        if let Some(after) = &q.after {
+            to.push_str(&format!("?after={}", util::q(after)));
+        }
+        return moved(&to);
+    }
+    if qed_core::read::owners::valid_login(&page) && !qed_core::names::is_reserved(&page) {
+        return pages::profile::get(st, &page, true, sub, q, &headers).await;
+    }
+    not_found(st).await
 }
 
 /// `/mcp`: browsers asking for HTML get the docs page; MCP clients get the server.

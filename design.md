@@ -506,7 +506,7 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   check it. No signature and no seal: the evidence is the list of checks under it, each with its
   log entry. The holder's statement about AI tools is shown as theirs. **Add to LinkedIn**,
   **Share on LinkedIn**, **Copy link**, **Print or save as PDF**. Certificate pages are not indexed.
-- **Badge.** On the holder's profile, under the intro: a 68 px square tile with **L4** and the
+- **Badge.** On the Certificates tab of the holder's profile: a 68 px square tile with **L4** and the
   square, a strip of one small square per module, and the name and date beside it.
 
 ## Pages

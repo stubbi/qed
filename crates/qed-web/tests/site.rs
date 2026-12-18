@@ -528,9 +528,248 @@ async fn the_site_the_api_and_mcp() {
             "{index} is not used by: {sql}\n{plan}"
         );
     }
+    // The feed's three kinds of event, each read through the index made for it.
+    use qed_core::read::feed::{Kind, Scope, plan as feed_plan};
+    let someone = uuid::Uuid::new_v4();
+    // Each probe names the index it must use: (index, the text its condition holds).
+    const PER_PROJECT: (&str, &str) = ("web_theorems_project_listed_new", "project_id =");
+    let feed_plans = [
+        (
+            Kind::Verified,
+            Scope::Following(someone),
+            vec![("web_projects_repo_owner", ""), PER_PROJECT],
+        ),
+        (
+            Kind::Verified,
+            Scope::You(someone),
+            vec![("web_projects_repo_owner", ""), PER_PROJECT],
+        ),
+        (
+            Kind::Verified,
+            Scope::All,
+            vec![
+                (
+                    "web_theorems_listed_public_new",
+                    "ROW(first_verified_at, project_id) <",
+                ),
+                PER_PROJECT,
+            ],
+        ),
+        (
+            Kind::CheckedAgain,
+            Scope::Following(someone),
+            vec![
+                ("web_verifications_finished", "finished_at <="),
+                (
+                    "web_theorems_project_listed_new",
+                    "first_verified_at < v.started_at",
+                ),
+            ],
+        ),
+        (
+            Kind::CheckedAgain,
+            Scope::You(someone),
+            vec![
+                ("web_verifications_finished", "finished_at <="),
+                (
+                    "web_theorems_project_listed_new",
+                    "first_verified_at < v.started_at",
+                ),
+            ],
+        ),
+        (
+            Kind::Followed,
+            Scope::You(someone),
+            vec![("web_follows_identity_recent", "identity_id =")],
+        ),
+        (
+            Kind::Followed,
+            Scope::Following(someone),
+            vec![("web_follows_identity_recent", "identity_id =")],
+        ),
+    ];
+    for (kind, scope, probes) in feed_plans {
+        let plan = feed_plan(&mut conn, kind, scope).await.expect("feed plan");
+        let scans = index_scans(&plan);
+        for (index, cond) in probes {
+            assert!(
+                scans.iter().any(|(i, c)| i == index && c.contains(cond)),
+                "{kind:?} for {scope:?} has no scan of {index} on {cond:?}: {scans:#?}"
+            );
+            if !cond.is_empty() {
+                for (i, c) in &scans {
+                    assert!(
+                        !c.contains(cond)
+                            || i == index
+                            || cond == "project_id =" && !c.contains("first_verified_at"),
+                        "{kind:?} for {scope:?} reads {cond:?} through {i}, not {index}"
+                    );
+                }
+            }
+        }
+        let scanned = seq_scans(&plan);
+        assert!(
+            scanned.is_empty(),
+            "{kind:?} for {scope:?} scans {scanned:?}:\n{plan}"
+        );
+    }
+    // A profile's numbers, activity and most used results: per project, never over every
+    // result or project.
+    use qed_core::read::owners::{Read, plan as profile_plan};
+    let profile_plans = [
+        (
+            Read::Summary,
+            vec![
+                "web_projects_repo_owner",
+                "web_projects_owner",
+                "web_project_stats_key",
+                "web_project_usage_key",
+                "web_project_checks_key",
+            ],
+        ),
+        (
+            Read::First,
+            vec!["web_projects_repo_owner", "web_project_days_key"],
+        ),
+        (
+            Read::Days,
+            vec!["web_projects_repo_owner", "web_project_days_key"],
+        ),
+        (
+            Read::MostUsed,
+            vec![
+                "web_project_usage_key",
+                "web_theorems_listed_id|theorems_pkey",
+            ],
+        ),
+        (Read::Results, vec!["web_theorems_listed_id|theorems_pkey"]),
+        (
+            Read::Uses,
+            vec![
+                "theorems_pkey|web_theorems_listed_id",
+                "web_usage_stats_key",
+            ],
+        ),
+        (
+            Read::Projects,
+            vec!["web_projects_repo_owner", "web_projects_owner"],
+        ),
+    ];
+    for (read, indexes) in profile_plans {
+        let plan = profile_plan(&mut conn, read, "leanprover-community", someone)
+            .await
+            .expect("profile plan");
+        let scans = index_scans(&plan);
+        for index in indexes {
+            assert!(
+                scans.iter().any(|(i, _)| index.split('|').any(|x| x == i)),
+                "{read:?} does not use {index}: {scans:#?}"
+            );
+        }
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
+    }
+    // The people lists: followers are read newest first through an index, so a page never sorts
+    // every follower; the follows of one account are at most MAX_FOLLOWS rows of follows_pkey.
+    // Three hundred accounts that follow ten each give the planner the statistics of a real site.
+    for sql in [
+        "insert into identities (kind, handle, display_name)
+         select 'person', 'qed:plan-' || n, 'Plan ' || n from generate_series(1, 300) n",
+        "insert into follows (follower_id, handle, identity_id, created_at)
+         select f.id, substr(t.handle, 5), t.id, now() - make_interval(mins => k)
+         from generate_series(1, 300) n cross join generate_series(1, 10) k
+         join identities f on f.handle = 'qed:plan-' || n
+         join identities t on t.handle = 'qed:plan-' || ((n + k) % 300 + 1)",
+        "insert into follows (follower_id, handle, created_at)
+         select f.id, 'leanprover-community', now() - make_interval(mins => n)
+         from generate_series(1, 300) n join identities f on f.handle = 'qed:plan-' || n",
+        "analyze follows",
+        "analyze identities",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+    use qed_core::db::follows::{Read as People, plan as people_plan};
+    let people_plans = [
+        (
+            People::Followers,
+            "web_follows_identity_recent",
+            "identity_id =",
+        ),
+        (
+            People::OwnerFollowers,
+            "web_follows_handle_page",
+            "handle =",
+        ),
+        (People::Following, "follows_pkey", "follower_id ="),
+    ];
+    for (read, index, cond) in people_plans {
+        let plan = people_plan(&mut conn, read, someone, "leanprover-community", "plan-7")
+            .await
+            .expect("people plan");
+        let scans = index_scans(&plan);
+        assert!(
+            scans.iter().any(|(i, c)| i == index && c.contains(cond)),
+            "{read:?} has no scan of {index} on {cond:?}: {scans:#?}"
+        );
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
+        if !matches!(read, People::Following) {
+            assert!(
+                !plan.contains("\"Node Type\":\"Sort\""),
+                "{read:?} sorts before the limit:\n{plan}"
+            );
+        }
+    }
     drop(conn);
 
     db.drop().await;
+}
+
+/// The index scans of a JSON query plan (one or more, concatenated): each index with its
+/// condition.
+fn index_scans(plans: &str) -> Vec<(String, String)> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(i) = m.get("Index Name").and_then(|i| i.as_str()) {
+                    let cond = m.get("Index Cond").and_then(|c| c.as_str()).unwrap_or("");
+                    out.push((i.to_string(), cond.to_string()));
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(plans).into_iter::<serde_json::Value>();
+    for v in stream.flatten() {
+        walk(&v, &mut out);
+    }
+    out
+}
+
+/// The tables a JSON query plan (one or more, concatenated) reads by a sequential scan.
+fn seq_scans(plans: &str) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("Node Type").and_then(|t| t.as_str()) == Some("Seq Scan") {
+                    let table = m.get("Relation Name").and_then(|r| r.as_str());
+                    out.push(table.unwrap_or("?").to_string());
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(plans).into_iter::<serde_json::Value>();
+    for v in stream.flatten() {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// UX3-3: an axiom is explained as `native_decide`'s only when the compiler made it. A source can

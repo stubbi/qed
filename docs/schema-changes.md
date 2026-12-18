@@ -3,6 +3,48 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0427_profile_summary.sql (site, 18 Dec 2026)
+
+What a profile reads for its numbers and its most used results (`qed_core::read::owners`), per
+project, so that a page never sums over an account's results.
+
+- `web_project_usage`, a materialized view: per project, `uses` (the sum of `web_usage_stats.used_by`
+  over its listed public results) and `most_used` with `most_used_by` (its six most used results and their uses). Refreshed after
+  `web_usage_stats` with the slow summaries; the site gets MAINTAIN on it, the worker only reads it.
+- `web_project_days`, a materialized view: per project and UTC day, `n`, the listed public results
+  QED first verified that day. The activity grid sums a year of these rows per project.
+- `web_project_checks`, a materialized view: per project, `checked_at`, when a public QED run of it
+  last finished with a verdict, passed or failed. It is the date "last checked by QED".
+- Both are refreshed with the summary views (`stats::VIEWS`); the site gets MAINTAIN on them, the
+  worker only reads them.
+- `web_projects_owner` on `projects (owner_id)` where it is set: the projects an account published
+  itself.
+- `web_follows_handle_page` on `follows (handle, created_at desc, follower_id desc)` where no
+  account is followed: a page of the followers of an unclaimed owner, newest first, without
+  sorting every follower. An account's followers are read through `web_follows_identity_recent`.
+
+## 0426_feed_events.sql (site, 18 Dec 2026)
+
+Indexes for the feed on Home and profiles (`qed_core::read::feed`); no table or column changes.
+Each feed query reads newest first through one of them, or through `web_verifications_finished`
+for Checked again, and stops after the page it needs.
+`tests/site.rs` checks that each query uses them and that none scans a table.
+
+- `web_projects_repo_owner` on `projects (split_part(repo_key, '/', 2))` where the key is a GitHub
+  one: the projects of the owners an account follows or is, without reading every project.
+- `web_theorems_listed_public_new` on `theorems (first_verified_at desc, project_id desc)` where
+  the result is listed and public: New across QED steps from one (time, project) pair to the
+  next, so a run that verified many results at once is one step.
+- `web_theorems_project_listed_new` on `theorems (project_id, first_verified_at desc nulls last,
+  id desc)` where the result is listed and public: a project's days, the count of one day (capped
+  at 10,001 rows), and whether it had results before a run started, each read inside the project.
+- `web_follows_identity_recent` on `follows (identity_id, created_at desc)`: who followed an
+  account, newest first, a page at a time.
+
+Sizes on the seeded development database (402 listed results): `web_theorems_project_listed_new`
+40 kB, `web_projects_repo_owner` and `web_theorems_listed_public_new` 16 kB each,
+`web_follows_identity_recent` 8 kB.
+
 ## 0425_profile_settings.sql (site, 18 Dec 2026)
 
 - New column `identities.avatar_removed_at`: set when an account removes its picture, cleared when

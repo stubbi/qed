@@ -1,52 +1,48 @@
 {% extends "layout.html" %}
 {% block root %}qed-profile{% endblock %}
 {% block main %}
-    <header class="pf-intro qa-gutter">
-      {%- match standing %}
-      {%- when Standing::Account with { github: gh, since, since_iso } %}
-      <p class="pf-label">Account</p>
-      <h1>@{{ login }}</h1>
-      {%- if let Some(n) = name %}<p class="pf-name">{{ n }}</p>{% endif %}
-      <p class="pf-summary">{{ summary }}</p>
-      <p class="pf-claim">Joined <time datetime="{{ since_iso }}">{{ since }}</time>{% if let Some(g) = gh %} · GitHub <a href="https://github.com/{{ g }}" rel="nofollow">{{ g }}</a>{% endif %}</p>
-      {%- when Standing::ClaimedBy with (h) %}
-      <p class="pf-label">Owner</p>
-      <h1>@{{ login }}</h1>
-      <p class="pf-summary">{{ summary }}</p>
-      <p class="pf-claim"><span class="pf-claimed">Claimed</span> by <a href="{{ h|page }}">@{{ h }}</a>, who signed in as the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a>.</p>
-      {%- when Standing::Unclaimed %}
-      <p class="pf-label">Owner</p>
-      <h1>@{{ login }}</h1>
-      <p class="pf-summary">{{ summary }}</p>
-      <p class="pf-claim"><span class="pf-unclaimed">Unclaimed</span> QED attributes these results to the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a> because it owns their repositories. Nobody has signed in as this account yet. <a href="/auth">Sign in with GitHub to claim it</a>.</p>
-      {%- endmatch %}
-      <form method="post" action="/follows" class="pf-follow" data-follow="{{ login.to_ascii_lowercase() }}">
-        <input type="hidden" name="handle" value="{{ login }}"><input type="hidden" name="follow" value="1">
-        <button type="submit" aria-pressed="false">Follow</button>{% if !followers.is_empty() %}<span>{{ followers }}</span>{% endif %}
-      </form>
-      {%- if !badges.is_empty() %}
-      <section class="pf-badges" aria-labelledby="pf-certs">
-        <h2 id="pf-certs">Certificates</h2>
-        <ul>{% for b in badges %}<li><a href="{{ b.href }}" aria-label="{{ b.label }}"><span class="pf-badge" aria-hidden="true"><span class="pf-bmark">L4<i></i></span><span class="pf-bstrip">{% for _ in 0..b.squares %}<i></i>{% endfor %}</span></span><span class="pf-btext"><span class="pf-bname">{{ b.name }}</span><span class="pf-bdetail">{{ b.detail }}</span></span></a></li>{% endfor %}</ul>
-      </section>
-      {%- endif %}
-    </header>
-    <div class="pf-body qa-gutter">
-      <section class="pf-section" aria-labelledby="pf-results">
-        <h2 id="pf-results">Results</h2>
-        {%- if cards.is_empty() %}
-        <p class="pf-caption">None yet. Results appear here once QED verifies a theorem from a GitHub repository this account owns.</p>
-        {%- else %}
-        <p class="pf-caption">Newest first, by the date QED first verified each result.</p>
-        <ol class="xp-list">
-          {%- for c in cards %}
-          {% include "parts/explore_card.html" %}
+    <div class="pf-wrap qa-gutter">
+{% include "parts/profile_side.html" %}
+      <div class="pf-main">
+{% include "parts/profile_tabs.html" %}
+        <dl class="pf-stats">
+          {%- for s in stats %}
+          <div class="pf-stat" data-n="{{ s.n }}"><dt>{{ s.label }}</dt><dd>{{ s.text }}</dd></div>
           {%- endfor %}
-        </ol>
-        {%- if let Some(href) = next %}
-        <p class="pf-next"><a href="{{ href }}" rel="next">More results <span aria-hidden="true">→</span></a></p>
+          <div class="pf-stat"><dt>last checked by QED</dt><dd>{% if let Some(l) = last_checked %}<time datetime="{{ l.1 }}">{{ l.0 }}</time>{% else %}Not yet{% endif %}</dd></div>
+        </dl>
+        {%- if !pins.is_empty() %}
+        <section class="pf-section" aria-labelledby="pf-pins">
+          <div class="pf-shead"><h2 id="pf-pins">{{ pins_label }}</h2>{% if side.account %}<a class="pf-choose" href="/settings/pins" data-own="{{ side.key }}"{% if !side.own %} hidden{% endif %}>Choose pinned results</a>{% endif %}</div>
+          <ol class="xp-list pf-pins">
+            {%- for c in pins %}
+            {% include "parts/explore_card.html" %}
+            {%- endfor %}
+          </ol>
+        </section>
         {%- endif %}
+        {%- if let Some(g) = grid %}
+        <section class="pf-section pf-activity" aria-labelledby="pf-grid-h">
+          <h2 id="pf-grid-h">{{ g.heading }}</h2>
+          <div class="pf-grid" role="img" aria-labelledby="pf-grid-label">
+            {%- for c in g.cells %}<i class="{% if loop.first %}pf-r{{ g.row }} {% endif %}l{{ c.level }}"{% if let Some(t) = c.title %} title="{{ t }}"{% endif %}></i>{% endfor -%}
+          </div>
+          <p class="pf-caption" id="pf-grid-label">{{ g.label }}</p>
+        </section>
         {%- endif %}
-      </section>
+        {%- if !events.is_empty() %}
+        <section class="pf-section" aria-labelledby="pf-recent">
+          <h2 id="pf-recent">Recent activity</h2>
+          <ul class="pf-events">
+            {%- for e in events %}
+            <li>{{ e.html|safe }} <time datetime="{{ e.iso }}">{{ e.day }}</time></li>
+            {%- endfor %}
+          </ul>
+        </section>
+        {%- endif %}
+        {%- if pins.is_empty() && grid.is_none() %}
+        <p class="pf-caption">No results yet. Results appear here once QED verifies a theorem from one of this account's repositories.</p>
+        {%- endif %}
+      </div>
     </div>
 {% endblock %}

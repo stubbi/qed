@@ -83,8 +83,10 @@ Feed events, each from a query:
   mkuhn/analysis-notes". The first two results are shown as the usual result cards, then a link to
   the rest.
 - **Checked again.** A scheduled re-verification finished: "QED checked stubbi/qed-examples again
-  with Lean 4.26. All 16 results still verified." If a result changed status, the event says which
-  and links it.
+  with Lean 4.26. It passed." or "It did not pass.", linking the run page, which lists every
+  result. The event shows only what the run itself recorded, so an old event never changes when a
+  later run replaces the latest verdicts.
+- A count of results in one event is exact up to 10,000 and reads "more than 10,000" above that.
 - **Followed you.** Only in Your activity and in Following when the follower is someone you follow.
 
 **Right, the registry.** The verified count with its counted time, as on the signed-out page.

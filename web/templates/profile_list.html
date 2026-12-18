@@ -1,0 +1,58 @@
+{% extends "layout.html" %}
+{% block root %}qed-profile{% endblock %}
+{% block main %}
+    <div class="pf-wrap qa-gutter">
+{% include "parts/profile_side.html" %}
+      <div class="pf-main">
+{% include "parts/profile_tabs.html" %}
+        <section class="pf-section" aria-labelledby="pf-list">
+          <h2 id="pf-list">{{ heading }}</h2>
+          {%- if let Some(c) = caption %}
+          <p class="pf-caption">{{ c }}</p>
+          {%- endif %}
+          {%- match body %}
+          {%- when Body::Results with { cards, next } %}
+          {%- if !cards.is_empty() %}
+          <ol class="xp-list">
+            {%- for c in cards %}
+            {% include "parts/explore_card.html" %}
+            {%- endfor %}
+          </ol>
+          {%- endif %}
+          {%- if let Some(href) = next %}
+          <p class="pf-next"><a href="{{ href }}" rel="next">More results <span aria-hidden="true">→</span></a></p>
+          {%- endif %}
+          {%- when Body::Projects with (projects) %}
+          {%- if projects.is_empty() %}
+          <p class="pf-caption">None yet.</p>
+          {%- else %}
+          <ul class="pf-list">
+            {%- for p in projects %}
+            <li><div class="pf-ptop">{% if let Some(h) = p.href %}<a class="pf-pname" href="{{ h }}">{{ p.name }}</a>{% else %}<span class="pf-pname">{{ p.name }}</span>{% endif %}<span class="pf-pcount">{{ p.counts }}</span></div>
+              {%- if let Some(d) = p.description %}<p>{{ d }}</p>{% endif %}
+              <p class="pf-pmeta">{% if let Some(l) = p.last %}Last verified <time datetime="{{ l.1 }}">{{ l.0 }}</time>{% endif %}{% if let Some(t) = p.toolchain %} · {{ t }}{% endif %}{% if let Some(l) = p.licence %} · {{ l }}{% endif %}</p></li>
+            {%- endfor %}
+          </ul>
+          {%- endif %}
+          {%- when Body::Certificates with (badges) %}
+          <div class="pf-badges">
+            <ul>{% for b in badges %}<li><a href="{{ b.href }}" aria-label="{{ b.label }}"><span class="pf-badge" aria-hidden="true"><span class="pf-bmark">L4<i></i></span><span class="pf-bstrip">{% for _ in 0..b.squares %}<i></i>{% endfor %}</span></span><span class="pf-btext"><span class="pf-bname">{{ b.name }}</span><span class="pf-bdetail">{{ b.detail }}</span></span></a></li>{% endfor %}</ul>
+          </div>
+          {%- when Body::People with { people, next, empty } %}
+          {%- if people.is_empty() %}
+          <p class="pf-caption">{{ empty }}</p>
+          {%- else %}
+          <ul class="pf-people">
+            {%- for p in people %}
+            <li>{% if let Some(src) = p.avatar %}<img class="pf-pavatar" src="{{ src }}" alt="" width="40" height="40">{% else %}<span class="pf-pavatar pf-initials pf-h{{ p.hue }}" aria-hidden="true">{{ p.initials }}</span>{% endif %}<a href="{{ p.page }}"><b>{{ p.name }}</b>{% if p.name != p.handle %} <span>{{ p.handle }}</span>{% endif %}</a></li>
+            {%- endfor %}
+          </ul>
+          {%- endif %}
+          {%- if let Some(href) = next %}
+          <p class="pf-next"><a href="{{ href }}" rel="next">More <span aria-hidden="true">→</span></a></p>
+          {%- endif %}
+          {%- endmatch %}
+        </section>
+      </div>
+    </div>
+{% endblock %}
