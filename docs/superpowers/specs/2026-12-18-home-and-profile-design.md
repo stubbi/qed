@@ -157,8 +157,8 @@ reserved list and the exception above.
 
 `follows` stores a lower-case name today. A follow of a name that belongs to an account or a claimed
 owner gains that identity's id, backfilled by an additive migration, so a rename or a later change of
-who holds a name never moves a follow to someone else. A follow of an unclaimed GitHub owner is
-stored with the owner's GitHub id. Feed and suggestion queries join on the id.
+who holds a name never moves a follow to someone else. A follow of an unclaimed GitHub owner stays a
+follow of the login, as GitHub itself treats it, and gains the identity when the owner is claimed. Feed and suggestion queries join on the id.
 
 ### Profile fields
 
@@ -182,11 +182,12 @@ QED serves every avatar itself. No page loads an image from another host.
 
 - Avatars are stored in Postgres as `bytea`, two sizes per account, each at most about 100 KB.
   This needs no new infrastructure. A move to object storage is a later measurement's decision.
-- Decoding uses the pure Rust `image` crate with dimension and memory limits checked before decoding,
-  so a hostile file cannot exhaust the process. It runs in the web process behind the upload size
-  limit.
-- GitHub avatars are fetched by the worker as a job, never during a page request. Until a job has
-  stored one, the page shows initials.
+- Dimensions and memory are checked before decoding, so a hostile file cannot exhaust the process.
+  Decoding runs in the web process behind the upload size limit.
+- GitHub avatars are fetched by a background task in the site, which already holds the GitHub
+  client, never inside a page request. Until the task has stored one, the page shows initials.
+- Decoding uses the `png` and `zune-jpeg` crates and resizing uses `tiny-skia`, all already in the
+  build through `resvg`, so no new dependency is added.
 - On sign-in with GitHub, QED queues a fetch of the GitHub avatar at 460 px.
 - The owner can upload a PNG or JPEG of at most 2 MB. QED decodes it, crops it square, resizes it
   to 460 and 96 px, re-encodes it as PNG without metadata and stores the result. The original is
@@ -250,7 +251,7 @@ because results and projects need paging, and each list gets a linkable, indexab
 - How events are stored or derived. A view over existing tables is preferred if its plan stays
   within budget.
 - The ordering of New across QED beyond newest first.
-- The exact queue position wording, if the queue can report one.
+- The queue reports no position today, so a waiting project shows **Queued** without one.
 - Small layout and spacing choices within the mockups and `design.md`.
 
 ## Coordination
