@@ -1,0 +1,449 @@
+//! The Lean toolchains page, as one query (ADR 0052): every toolchain QED serves or was asked
+//! for, its state, the kernels that check it and what people want.
+//!
+//! The site, the API and the MCP server read this and nothing else, so they cannot disagree about
+//! what "wanted" means.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgPool};
+use std::collections::HashMap;
+
+use crate::db::toolchains::{ToolchainKind, classify};
+
+/// Distinct accounts that make a toolchain wanted.
+pub const WANTED_AT_ACCOUNTS: i64 = 3;
+/// How far back a run or an ask counts.
+pub const WINDOW_DAYS: i64 = 180;
+/// An identity must be this old for its ask to count, so that accounts made for the purpose
+/// do not move the queue.
+pub const MIN_ACCOUNT_AGE_DAYS: i64 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// An environment serves it and it ran or was asked for within the window.
+    Serving,
+    /// Served, with no run and no ask within the window.
+    Dormant,
+    /// Not served; enough accounts asked for it.
+    Onboarding,
+    /// Not served; fewer than [`WANTED_AT_ACCOUNTS`] accounts asked.
+    Requested,
+    /// Asked for, and not a release QED would serve.
+    Unsupported,
+}
+
+/// A kernel of a toolchain's profile. The command line and paths of the verifier stay out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kernel {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub counts: bool,
+    #[serde(default)]
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Toolchain {
+    /// `leanprover/lean4:v4.36.0`
+    pub toolchain: String,
+    /// `v4.36.0`
+    pub version: String,
+    pub state: State,
+    /// Why QED does not serve it, for [`State::Unsupported`].
+    pub reason: Option<String>,
+    pub kernel_profile: Option<String>,
+    pub kernels: Vec<Kernel>,
+    /// Distinct accounts (identities old enough) that asked within the window.
+    pub accounts_asking: i64,
+    /// For [`State::Requested`]: how many more accounts make it wanted.
+    pub accounts_needed: i64,
+    /// Public theorems with status verified or conditional, checked in this toolchain.
+    pub listed: i64,
+    /// The newest finished QED verification in an environment of this toolchain.
+    pub last_run: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
+struct EnvRow {
+    toolchain: String,
+    kernel_profile: Option<String>,
+    kernels: serde_json::Value,
+}
+
+#[derive(FromRow)]
+struct DemandRow {
+    toolchain: String,
+    accounts: i64,
+    recent_asks: i64,
+}
+
+/// Every served toolchain, then every toolchain people asked for, in display order.
+pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
+    // One row per toolchain: the core environment (no packages) if there is one, else the newest.
+    // Library environments share the toolchain and carry the same kernels.
+    let envs: Vec<EnvRow> = sqlx::query_as(
+        "select distinct on (toolchain) toolchain, kernel_profile, kernels
+         from environments
+         order by toolchain, (packages = '{}'::jsonb) desc, created_at desc",
+    )
+    .fetch_all(pool)
+    .await?;
+    // A toolchain's row is recent when any of its environments is.
+    let recent_env: Vec<(String,)> = sqlx::query_as(
+        "select distinct toolchain from environments
+         where created_at > now() - make_interval(days => $1::int)",
+    )
+    .bind(WINDOW_DAYS as i32)
+    .fetch_all(pool)
+    .await?;
+
+    // Grouped once: a count per toolchain, not a probe per toolchain.
+    let listed: Vec<(String, i64)> = sqlx::query_as(
+        "select e.toolchain, count(*)
+         from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         join verifications v on v.id = t.latest_verification_id
+         join builds b on b.id = v.build_id
+         join environments e on e.id = coalesce(v.environment_id, b.environment_id)
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'
+         group by e.toolchain",
+    )
+    .fetch_all(pool)
+    .await?;
+    let runs: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "select e.toolchain, max(v.finished_at)
+         from verifications v
+         join environments e on e.id = v.environment_id
+         where coalesce(v.attestation->>'fixture', 'false') <> 'true'
+         group by e.toolchain",
+    )
+    .fetch_all(pool)
+    .await?;
+    let demand: Vec<DemandRow> = sqlx::query_as(
+        "select d.toolchain,
+                count(distinct d.account_id) filter (
+                    where i.created_at <= now() - make_interval(days => $2::int)
+                ) as accounts,
+                count(*) as recent_asks
+         from toolchain_demand d
+         left join identities i on i.id = d.account_id
+         where d.at > now() - make_interval(days => $1::int)
+         group by d.toolchain",
+    )
+    .bind(WINDOW_DAYS as i32)
+    .bind(MIN_ACCOUNT_AGE_DAYS as i32)
+    .fetch_all(pool)
+    .await?;
+    // Unsupported asks stay visible when old, so a refused string is not silently forgotten.
+    let all_asked: Vec<(String,)> =
+        sqlx::query_as("select distinct toolchain from toolchain_demand")
+            .fetch_all(pool)
+            .await?;
+
+    let listed: HashMap<_, _> = listed.into_iter().collect();
+    let runs: HashMap<_, _> = runs.into_iter().collect();
+    let demand: HashMap<_, _> = demand
+        .into_iter()
+        .map(|d| (d.toolchain.clone(), d))
+        .collect();
+    let now = Utc::now();
+    let window = chrono::Duration::days(WINDOW_DAYS);
+
+    let mut out = Vec::new();
+    let mut served = std::collections::HashSet::new();
+    for env in envs {
+        served.insert(env.toolchain.clone());
+        let last_run = runs.get(&env.toolchain).copied();
+        let d = demand.get(&env.toolchain);
+        let active = last_run.is_some_and(|t| now - t <= window)
+            || d.is_some_and(|d| d.recent_asks > 0)
+            || recent_env.iter().any(|(t,)| *t == env.toolchain);
+        out.push(Toolchain {
+            version: version_of(&env.toolchain),
+            state: if active {
+                State::Serving
+            } else {
+                State::Dormant
+            },
+            reason: None,
+            kernel_profile: env.kernel_profile,
+            kernels: kernels_of(&env.kernels),
+            accounts_asking: d.map_or(0, |d| d.accounts),
+            accounts_needed: 0,
+            listed: listed.get(&env.toolchain).copied().unwrap_or(0),
+            last_run,
+            toolchain: env.toolchain,
+        });
+    }
+    for (asked,) in all_asked {
+        if served.contains(&asked) {
+            continue;
+        }
+        let (name, kind) = classify(&asked);
+        let accounts = demand.get(&asked).map_or(0, |d| d.accounts);
+        let (state, reason) = match kind {
+            ToolchainKind::Unsupported(why) => (State::Unsupported, Some(why.to_string())),
+            _ if accounts >= WANTED_AT_ACCOUNTS => (State::Onboarding, None),
+            _ if accounts >= 1 => (State::Requested, None),
+            // Only anonymous or very new accounts asked: nothing to show yet.
+            _ => continue,
+        };
+        out.push(Toolchain {
+            version: version_of(&name),
+            state,
+            reason,
+            kernel_profile: None,
+            kernels: Vec::new(),
+            accounts_asking: accounts,
+            accounts_needed: if state == State::Requested {
+                WANTED_AT_ACCOUNTS - accounts
+            } else {
+                0
+            },
+            listed: 0,
+            last_run: None,
+            toolchain: name,
+        });
+    }
+    out.sort_by(|a, b| order(a).cmp(&order(b)));
+    Ok(out)
+}
+
+/// The part after `leanprover/lean4:`, else the whole trimmed string.
+fn version_of(toolchain: &str) -> String {
+    let t = toolchain.trim();
+    t.strip_prefix("leanprover/lean4:").unwrap_or(t).to_string()
+}
+
+/// Kernels with only what a reader needs. A row that does not parse yields no kernels rather than
+/// failing the page.
+fn kernels_of(json: &serde_json::Value) -> Vec<Kernel> {
+    json.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|k| serde_json::from_value::<Kernel>(k.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `vX.Y.Z` or `vX.Y.Z-rcN` as numbers. A release sorts after its candidates.
+fn version_key(version: &str) -> Option<(u64, u64, u64, u64)> {
+    let v = version.strip_prefix('v')?;
+    let (core, rc) = match v.split_once("-rc") {
+        Some((c, n)) => (c, n.parse::<u64>().ok()?),
+        None => (v, u64::MAX),
+    };
+    let mut parts = core.split('.').map(|p| p.parse::<u64>());
+    let key = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        rc,
+    );
+    parts.next().is_none().then_some(key)
+}
+
+/// Served first (newest version first), then wanted ones by accounts, then the unsupported.
+/// Within a group, versions go in the numeric order described above and unparseable text last.
+fn order(t: &Toolchain) -> impl Ord {
+    let group = match t.state {
+        State::Serving => 0,
+        State::Dormant => 1,
+        State::Onboarding => 2,
+        State::Requested => 3,
+        State::Unsupported => 4,
+    };
+    let accounts = if group >= 2 { t.accounts_asking } else { 0 };
+    (
+        group,
+        std::cmp::Reverse(accounts),
+        std::cmp::Reverse(version_key(&t.version)),
+        t.toolchain.clone(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testdb;
+    use crate::db::toolchains::record_demand;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    const KERNELS: &str = r#"[
+      {"name":"lean-4.33.1","input":"fresh","argv":["/opt/qed-export/v4.33.1/bin/qed-leanchecker","--fresh","{root}"],
+       "from":"x","version":"4.33.1","counts":true,"note":"n","toolchain_dir":"/opt/lean/v4.33.1","family":"lean","own":true},
+      {"name":"lean4lean-4.33.1","input":"fresh","argv":["/opt/lean4lean/bin/qed-lean4lean"],
+       "from":"x","version":"61ff34d","counts":true,"note":"n","toolchain_dir":"/opt/lean/v4.33.1","family":"lean4lean","own":false},
+      {"name":"lean-default-4.36","input":"export","argv":["/opt/lean/v4.36.0/bin/leanchecker"],
+       "from":"x","version":"4.36.0","counts":false,"note":"advisory","family":"lean","own":false}
+    ]"#;
+
+    async fn env(pool: &PgPool, toolchain: &str, packages: &str, kernels: &str, age_days: i32) {
+        sqlx::query(
+            "insert into environments (id, toolchain, packages, kernels, kernel_profile, created_at)
+             values ($1, $2, $3::jsonb, $4::jsonb, 'p', now() - make_interval(days => $5))",
+        )
+        .bind(format!("{toolchain}-{packages}-{age_days}"))
+        .bind(toolchain)
+        .bind(packages)
+        .bind(kernels)
+        .bind(age_days)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn account(pool: &PgPool, age_days: i32) -> Uuid {
+        sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name, created_at)
+             values ('person', $1, 'a', now() - make_interval(days => $2)) returning id",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(age_days)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn ask(pool: &PgPool, toolchain: &str, accounts: usize, age_days: i32) {
+        for _ in 0..accounts {
+            let a = account(pool, age_days).await;
+            record_demand(pool, toolchain, Some(a), "native")
+                .await
+                .unwrap();
+        }
+    }
+
+    fn find<'a>(l: &'a [Toolchain], v: &str) -> &'a Toolchain {
+        l.iter()
+            .find(|t| t.version == v)
+            .unwrap_or_else(|| panic!("{v} missing"))
+    }
+
+    #[tokio::test]
+    async fn served_toolchain_lists_counted_and_advisory_kernels() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        env(&pool, "leanprover/lean4:v4.33.1", "{}", KERNELS, 1).await;
+        let l = list(&pool).await.unwrap();
+        let t = find(&l, "v4.33.1");
+        assert_eq!(t.state, State::Serving);
+        assert_eq!(t.kernels.len(), 3);
+        assert_eq!(t.kernels.iter().filter(|k| k.counts).count(), 2);
+        assert!(
+            t.kernels
+                .iter()
+                .find(|k| k.name == "lean-4.33.1")
+                .unwrap()
+                .own
+        );
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(!json.contains("argv") && !json.contains("/opt/"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn library_environment_does_not_replace_the_core_kernels() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        env(&pool, "leanprover/lean4:v4.33.1", "{}", KERNELS, 5).await;
+        env(
+            &pool,
+            "leanprover/lean4:v4.33.1",
+            r#"{"mathlib":"abc"}"#,
+            "[]",
+            1,
+        )
+        .await;
+        let l = list(&pool).await.unwrap();
+        assert_eq!(find(&l, "v4.33.1").kernels.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn three_accounts_make_a_toolchain_wanted() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4:v4.99.0", 3, 30).await;
+        let t = find(&list(&pool).await.unwrap(), "v4.99.0").clone();
+        assert_eq!(
+            (t.state, t.accounts_asking, t.accounts_needed),
+            (State::Onboarding, 3, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_accounts_need_one_more() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4:v4.99.0", 2, 30).await;
+        let t = find(&list(&pool).await.unwrap(), "v4.99.0").clone();
+        assert_eq!(
+            (t.state, t.accounts_asking, t.accounts_needed),
+            (State::Requested, 2, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_younger_than_seven_days_does_not_count() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4:v4.99.0", 2, 30).await;
+        ask(&pool, "leanprover/lean4:v4.99.0", 1, 2).await;
+        let t = find(&list(&pool).await.unwrap(), "v4.99.0").clone();
+        assert_eq!((t.state, t.accounts_asking), (State::Requested, 2));
+    }
+
+    #[tokio::test]
+    async fn a_nightly_is_unsupported_with_its_reason() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4-nightly:nightly-2026-01-01", 4, 30).await;
+        let l = list(&pool).await.unwrap();
+        let t = l.iter().find(|t| t.state == State::Unsupported).unwrap();
+        assert_eq!(
+            t.reason.as_deref(),
+            Some("nightly toolchains are not served")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_served_toolchain_without_runs_or_asks_is_dormant() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        env(&pool, "leanprover/lean4:v4.10.0", "{}", "[]", 400).await;
+        env(&pool, "leanprover/lean4:v4.11.0", "{}", "[]", 10).await;
+        let l = list(&pool).await.unwrap();
+        assert_eq!(find(&l, "v4.10.0").state, State::Dormant);
+        assert_eq!(find(&l, "v4.11.0").state, State::Serving);
+    }
+
+    #[tokio::test]
+    async fn sorts_by_version_not_text() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        for v in ["v4.10.0", "v4.9.0", "v4.37.0-rc1", "v4.37.0"] {
+            env(&pool, &format!("leanprover/lean4:{v}"), "{}", "[]", 1).await;
+        }
+        let order: Vec<_> = list(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.version)
+            .collect();
+        assert_eq!(order, ["v4.37.0", "v4.37.0-rc1", "v4.10.0", "v4.9.0"]);
+    }
+}
