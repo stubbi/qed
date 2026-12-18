@@ -1,0 +1,56 @@
+name: Bench replay memory
+
+# One-off measurement on this branch only (bench/fc-replay-memory): peak memory of the counted
+# module kernels on the Formal Conjectures root that faulted in production. Not for main.
+on:
+  push:
+    branches: [bench/fc-replay-memory]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      VERIFY: ghcr.io/stubbi/qed-verify@sha256:2d769da48d24010aa266464c0761ae69e55c98726f996d48e829c5bce662207b
+      ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+      ENVID: v4.33.1-fc-9097e2f9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          df -h / /mnt
+          free -g
+          nproc
+      - name: Copy the kernels and the library
+        run: |
+          set -eux
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$VERIFY"
+          docker pull -q "$ENVIMG"
+          v=$(docker create "$VERIFY" true)
+          e=$(docker create "$ENVIMG" true)
+          mkdir -p /mnt/b/opt/lean /mnt/b/opt/qed-export /mnt/b/opt/lean4lean /mnt/b/env
+          docker cp "$v:/opt/lean/v4.33.1" /mnt/b/opt/lean/v4.33.1
+          docker cp "$v:/opt/qed-export/v4.33.1" /mnt/b/opt/qed-export/v4.33.1
+          docker cp "$v:/opt/lean4lean/v4.33.1" /mnt/b/opt/lean4lean/v4.33.1
+          docker cp "$e:/opt/env/$ENVID" /mnt/b/env/$ENVID
+          docker rm "$v" "$e"
+          docker rmi "$VERIFY" "$ENVIMG"
+          ls /mnt/b/env/$ENVID /mnt/b/env/$ENVID/lib/lean | head -20
+          ls /mnt/b/env/$ENVID/lib/lean/FormalConjectures/ErdosProblems | wc -l
+          du -sh /mnt/b/env/$ENVID
+          df -h / /mnt
+      - name: Measure
+        run: |
+          sudo apt-get install -y -qq time >/dev/null
+          sh scripts/bench/replay-memory/measure.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out 184 246
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-memory
+          path: /mnt/b/out
