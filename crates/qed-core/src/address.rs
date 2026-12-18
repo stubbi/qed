@@ -28,7 +28,8 @@ pub fn seg(s: &str) -> String {
 }
 
 /// The path of a project's page: `/` and its address, each segment encoded. A first segment that
-/// is a reserved name is written `@{name}` (ADR 0051).
+/// is a reserved name is written `@{name}` (ADR 0051), except `p` and `src`, which only QED's own
+/// addresses start with and which are written as they are. [`address_of_path`] reads it back.
 pub fn project_path(address: &str) -> String {
     let mut path = String::with_capacity(address.len() + 2);
     for (i, part) in address.split('/').enumerate() {
@@ -39,6 +40,21 @@ pub fn project_path(address: &str) -> String {
         path.push_str(&seg(part));
     }
     path
+}
+
+/// The first segment of an address, from the first (decoded) segment of a path that
+/// [`project_path`] wrote; the inverse of its `@` rule. `None` when the segment cannot start a
+/// project's path: a reserved name without `@` (other than `p` and `src`) is one of the site's
+/// own routes, and `@` before a name that is not reserved, or before `p` or `src`, is never
+/// written.
+pub fn address_of_path(first_segment: &str) -> Option<&str> {
+    let own = |s: &str| OWN_PREFIXES.contains(&s);
+    match first_segment.strip_prefix('@') {
+        Some(name) if crate::names::is_reserved(name) && !own(name) => Some(name),
+        Some(_) => None,
+        None if crate::names::is_reserved(first_segment) && !own(first_segment) => None,
+        None => Some(first_segment),
+    }
 }
 
 /// The path of the page of theorem `name` in the project at `address`.
@@ -84,6 +100,21 @@ mod tests {
             project_path("src/gitlab.com/group/repo"),
             "/src/gitlab.com/group/repo"
         );
+    }
+
+    /// `address_of_path` undoes the `@` of `project_path` and rejects what it never writes.
+    #[test]
+    fn a_first_segment_reads_back_to_its_address() {
+        for address in ["stubbi/x", "explore/x", "runs/x", "p/x", "src/gitlab.com/x"] {
+            let path = project_path(address);
+            let first = path[1..].split('/').next().unwrap();
+            let owner = address.split('/').next().unwrap();
+            assert_eq!(address_of_path(first), Some(owner), "{path}");
+        }
+        assert_eq!(address_of_path("explore"), None);
+        assert_eq!(address_of_path("@stubbi"), None);
+        assert_eq!(address_of_path("@p"), None);
+        assert_eq!(address_of_path("@src"), None);
     }
 
     #[test]
@@ -195,7 +226,7 @@ mod db_tests {
         let alice = identity(&pool, "qed:alice").await;
         let stubbi = identity(&pool, "qed:stubbi").await;
         let github = identity(&pool, "github:someone").await;
-        let rows: [Row; 11] = [
+        let rows: [Row; 13] = [
             (
                 "stubbi.qed-examples",
                 Some("github.com/stubbi/qed-examples"),
@@ -222,11 +253,15 @@ mod db_tests {
             ),
             ("left-to-solve", None, None, Some(github)),
             ("~stubbi.qed-examples", None, None, Some(stubbi)),
+            ("dash-dir", Some("github.com/o/r//-"), None, None),
+            ("dash-repo", Some("github.com/o/-"), None, None),
         ];
         for (slug, key, url, owner) in rows {
             project(&pool, slug, key, url, owner).await;
         }
         let want: Vec<(String, String)> = [
+            ("dash-dir", "p/dash-dir"),
+            ("dash-repo", "p/dash-repo"),
             ("github-deep", "src/github.com/a/b/c"),
             ("github-dir", "stubbi/qed-examples/registry-final"),
             ("gitlab", "src/gitlab.com/group/sub/repo"),
@@ -317,6 +352,140 @@ mod db_tests {
         assert_eq!(addresses(&pool).await, want);
     }
 
+    /// The site writes projects as `qed_web_access`, so the trigger runs with its privileges and
+    /// must read `identities` and `projects` (granted by 0401).
+    #[tokio::test]
+    async fn the_site_role_can_write_a_project() {
+        let Some(pool) = setup().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let alice = identity(&pool, "qed:alice").await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local role qed_web_access")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let address: String = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name, owner_id) values ('~alice.demo', 's', 'demo', $1)
+             returning address",
+        )
+        .bind(alice)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(address, "alice/demo");
+    }
+
+    /// The backfill section of the migration, as it runs at start.
+    fn backfill_sql() -> &'static str {
+        let start = MIGRATION.find("-- Backfill").unwrap();
+        let end = MIGRATION.find("-- Constraints").unwrap();
+        &MIGRATION[start..end]
+    }
+
+    /// 5,000 projects written before the migration: the backfill is one statement, takes no
+    /// advisory lock, finishes in well under a second here, and ranks each address's claimants
+    /// as documented.
+    #[tokio::test]
+    async fn the_backfill_is_set_based() {
+        let Some(pool) = setup().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let o1 = identity(&pool, "qed:o1").await;
+        sqlx::query("alter table projects disable trigger projects_address")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // 2,000 repositories `o{i}/r`; 1,499 older registered projects whose URL names the same
+        // repository; one account project that names `o1/r`; 1,498 plain projects; and two
+        // registered projects of one repository, the older of which keeps it.
+        sqlx::raw_sql(
+            "insert into projects (slug, source_id, name, repo_key, address, created_at)
+             select 'g' || i, 's', 'g', 'github.com/o' || i || '/r', 'before-g' || i, now()
+             from generate_series(1, 2000) i;
+             insert into projects (slug, source_id, name, repo_url, address, created_at)
+             select 'u' || i, 's', 'u', 'https://github.com/o' || i || '/r', 'before-u' || i,
+                    now() - interval '1 day'
+             from generate_series(1, 1499) i;
+             insert into projects (slug, source_id, name, address, created_at)
+             select 'n' || i, 's', 'n', 'before-n' || i, now()
+             from generate_series(1, 1498) i;
+             insert into projects (slug, source_id, name, repo_url, address, created_at) values
+                 ('solo-new', 's', 's', 'https://github.com/solo/x', 'before-solo-new', now()),
+                 ('solo-old', 's', 's', 'https://github.com/solo/x', 'before-solo-old',
+                  now() - interval '1 day');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into projects (slug, source_id, name, owner_id, address)
+             values ('~o1.r', 's', 'r', $1, 'before-o1')",
+        )
+        .bind(o1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("alter table projects enable trigger projects_address")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let started = std::time::Instant::now();
+        sqlx::raw_sql(backfill_sql())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        let locks: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        eprintln!("backfill of 5,000 projects: {took:?}");
+        assert_eq!(locks, 0, "the backfill takes no advisory lock");
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(count("select count(*) from projects").await, 5000);
+        assert_eq!(
+            count("select count(distinct address) from projects").await,
+            5000
+        );
+        assert_eq!(
+            count("select count(*) from projects where address like 'p/%'").await,
+            1499 + 1498 + 1 + 1
+        );
+        let pick = |slug: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("select address from projects where slug = $1")
+                    .bind(slug)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(pick("g1").await, "o1/r");
+        assert_eq!(pick("u1").await, "p/u1");
+        assert_eq!(pick("~o1.r").await, "p/~o1.r");
+        assert_eq!(pick("solo-old").await, "solo/x");
+        assert_eq!(pick("solo-new").await, "p/solo-new");
+    }
+
     /// Rows written before the migration: the backfill gives a GitHub repository its address even
     /// when a QED project with the same `handle/project` is older (ADR 0013).
     #[tokio::test]
@@ -367,12 +536,7 @@ mod db_tests {
             .execute(&pool)
             .await
             .unwrap();
-        let start = MIGRATION.find("-- Backfill").unwrap();
-        let end = MIGRATION.find("-- Constraints").unwrap();
-        sqlx::raw_sql(&MIGRATION[start..end])
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(backfill_sql()).execute(&pool).await.unwrap();
         let want: Vec<(String, String)> = [
             ("anyone", "p/anyone"),
             ("mathlib", "leanprover-community/mathlib4"),
