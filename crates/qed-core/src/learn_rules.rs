@@ -1046,26 +1046,16 @@ fn judge_all(sorry_allowed: bool, rec: &Recorded) -> Outcome {
 /// `error: Main.lean:4:2: text` (Lake) and `Main.lean:4:2: error: text` (Lean). Lines that follow
 /// a message belong to it until the next message or a line of Lake's own.
 pub fn messages(log: &str) -> Vec<Message> {
-    const SEVERITIES: [(&str, Severity); 3] = [
-        ("error:", Severity::Error),
-        ("warning:", Severity::Warning),
-        ("info:", Severity::Info),
-    ];
     let mut out: Vec<Message> = Vec::new();
     let mut open = false;
     for l in log.lines() {
         let t = l.trim_start();
-        let lake = SEVERITIES
-            .iter()
-            .find_map(|(p, s)| t.strip_prefix(p).map(|rest| (*s, rest.trim_start())));
+        let lake = severity(t).map(|(s, rest)| (s, rest.trim_start()));
         let header = match lake {
             // Lake's own lines (`error: Lean exited with code 1`) end a message.
             Some((s, rest)) => located(rest).map(|(line, column, text)| (s, line, column, text)),
             None => located(t).and_then(|(line, column, rest)| {
-                let rest = rest.trim_start();
-                SEVERITIES
-                    .iter()
-                    .find_map(|(p, s)| rest.strip_prefix(p).map(|text| (*s, line, column, text)))
+                severity(rest.trim_start()).map(|(s, text)| (s, line, column, text))
             }),
         };
         if let Some((severity, line, column, text)) = header {
@@ -1093,6 +1083,28 @@ pub fn messages(log: &str) -> Vec<Message> {
         m.text = m.text.trim_end().to_string();
     }
     out
+}
+
+/// The severity `s` starts with and the text after it: `error:`, or a named message such as
+/// `error(lean.unknownIdentifier):`, which Lean 4.36 prints for errors that have a name.
+fn severity(s: &str) -> Option<(Severity, &str)> {
+    const SEVERITIES: [(&str, Severity); 3] = [
+        ("error", Severity::Error),
+        ("warning", Severity::Warning),
+        ("info", Severity::Info),
+    ];
+    SEVERITIES.iter().find_map(|(p, sev)| {
+        let rest = s.strip_prefix(p)?;
+        if let Some(text) = rest.strip_prefix(':') {
+            return Some((*sev, text));
+        }
+        let (name, text) = rest.strip_prefix('(')?.split_once("):")?;
+        let named = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+        named.then_some((*sev, text))
+    })
 }
 
 /// `(line, column, rest)` of text that starts with `<path>.lean:<line>:<col>:`.
@@ -2292,6 +2304,38 @@ mod tests {
         assert_eq!(m[0].severity, Severity::Info);
         assert_eq!(m[0].text, "error: not an error");
         assert!(messages("Build completed successfully.").is_empty());
+    }
+
+    #[test]
+    fn named_errors_of_lean_4_36_are_read() {
+        // Captured from `lean Main.lean` of leanprover/lean4:v4.36.0 in the verifier image.
+        let log = "Main.lean:3:2: error: omega could not prove the goal:\n\
+                   Main.lean:4:28: error(lean.unknownIdentifier): Unknown identifier `foo`\n\
+                   Main.lean:5:17: error(lean.unknownIdentifier): Unknown constant `Nat.foo`\n\
+                   error(lean.unknownIdentifier): Main.lean:7:8: Unknown identifier `nonexist`\n\
+                   error(no name): Main.lean:8:0: not a header";
+        let got: Vec<(Severity, u32, String)> = messages(log)
+            .into_iter()
+            .map(|m| (m.severity, m.line, m.text))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    Severity::Error,
+                    3,
+                    "omega could not prove the goal:".to_string()
+                ),
+                (Severity::Error, 4, "Unknown identifier `foo`".to_string()),
+                (Severity::Error, 5, "Unknown constant `Nat.foo`".to_string()),
+                (
+                    Severity::Error,
+                    7,
+                    "Unknown identifier `nonexist`\nerror(no name): Main.lean:8:0: not a header"
+                        .to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
