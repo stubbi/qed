@@ -25,6 +25,11 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
 | About opening | Approved | Building a foundation for science; accessible and reproducible research as the guiding belief |
 | Interior pages | Selected | One document shell for every page; record pages with a rail; see [Pages](#pages) |
+| One search component | Approved | The same field and suggestions on the hero, explore, the signed-in home and the header; `/` focuses it; see [Search field](#search-field) |
+| Status in lists | Approved | One square and the status word; the re-check date on hover |
+| Provenance on hover | Approved | No visible labels such as "author's docstring"; the source is named on hover |
+| Corner radii | Approved | 2 px for controls, 3 px for containers |
+| Tabs | Approved | One tab style: the active tab in weight 600 with a 2 px accent underline, inactive tabs muted |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
@@ -386,11 +391,24 @@ one. A Lean name with a dot or an underscore puts Theorems first.
 The header search of interior pages has the same list. Without JavaScript the field is a plain
 search field.
 
+### Search field
+
+One partial renders the field on every page. Placeholder **Search theorems**. The same
+suggestions open under it at every size. Pressing `/` outside a text field focuses it.
+
+| Size | Where | Rule |
+| --- | --- | --- |
+| Hero | The copper home | The hero's surface and Search action. The suggestion box matches the explore list. The field has no `required`, so an empty search opens `/explore`. This keeps the page within its 16,384-byte budget. |
+| Main | Explore, the signed-in home | 60 px tall, 56 px below 760 px; 2 px radius |
+| Header | Every other page | 30 px tall, at most 320 px wide, with a `/` key hint. Below 600 px it becomes a search icon that links to `/explore`. |
+
+Theorem suggestions name the project and show the use count, with the typed part marked.
+
 ### Result card
 
-Lean name (JetBrains Mono, the link), then on the right the kernel strip, status and first
-verification date, with **checked again {date}** when a later run exists. Then the author's
-docstring in STIX Two Text italic, two lines at most, labelled **author's docstring**. Then the
+Lean name (JetBrains Mono, the link), then on the right one square with the status word and the first
+verification date. The re-check date is in the hover title and read to screen readers. Then the author's
+docstring in STIX Two Text italic, two lines at most, with no visible label; its source is the hover title. Then the
 Lean statement in a code block, three lines at most: hypotheses in the muted colour, the
 conclusion in full ink. Then field, module, use and **Copy name**. A disproof reads **Disproof of
 {name}**. A conditional result names its reason, such as **Uses native_decide**, in `#e6c18e`.
