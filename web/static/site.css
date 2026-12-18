@@ -104,12 +104,13 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 :is(.sf-main,#qed-home) :is(.sg-h,.sg-p,.sg-u){color:#5f5a50}
 :is(.sf-main,#qed-home) :is(.sg-o:hover,.sg-o.on){background:#e2dbcb}
 :is(.sf-main,#qed-home) .sg-s{border-top-color:#d9d2c3;color:#3a352d}
-.sf-header{flex:0 1 320px;min-width:140px;height:30px;margin-left:auto;padding:0 5px 0 10px;display:flex;background:var(--qa-surface);color:var(--qa-ink);border:1px solid var(--control);border-radius:2px;font-size:13px}
+.sf-header{flex:1 1 140px;max-width:320px;height:30px;margin-left:auto;padding:0 5px 0 10px;display:flex;background:var(--qa-surface);color:var(--qa-ink);border:1px solid var(--control);border-radius:2px;font-size:13px}
 .sf-header:focus-within{outline:2px solid var(--qa-focus);outline-offset:2px}
 .sf-header input::placeholder{color:var(--qa-muted);opacity:1}
 .sf-header .sf-key{color:var(--qa-muted);border-color:var(--control)}
-.qd .qa-find{display:none}
-@media (max-width:599px){.sf-header{display:none}.qd .qa-find{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;margin-left:auto}}
+.qd .qa-header .qa-find{display:none}
+/* Phones: the icon stands for the field and for Explore, so the header keeps one row at 320 px. */
+@media (max-width:599px){.sf-header,.qd .qa-header .qa-find+a{display:none}.qd .qa-header .qa-find{display:inline-flex;min-width:24px;justify-content:center}}
 @media (max-width:759px){.sf-main{height:56px;font-size:16px}.sf.sf-main button{min-width:76px;padding:0 14px;font-size:13px}}
 
 /* Approved registry home. See design.md and ADR 0010. */
