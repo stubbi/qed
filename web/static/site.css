@@ -1034,7 +1034,7 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-reqs li + li { margin-top:2px; }
 #qed-learn .lr-opt { display:flex; gap:10px; align-items:center; min-height:32px; margin-top:4px; padding:4px 0; color:var(--qa-body); font-size:15px; cursor:pointer; }
 #qed-learn :is(.lr-opt,.lr-quiz label) input { flex:none; width:24px; height:24px; min-height:0; margin:0; padding:0; accent-color:var(--qa-ink); }
-.lr-trace fieldset { margin:22px 0 0; padding:0; border:0; }
+.lr-trace fieldset { min-width:0; margin:22px 0 0; padding:0; border:0; }
 .lr-trace legend { padding:0; color:var(--qa-muted); font-size:13px; font-weight:600; }
 .lr-trace > label { margin-top:20px; }
 .lr-why p, .lr-summary p { margin:8px 0 0; }
@@ -1059,7 +1059,8 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-file label:focus-within { outline:2px solid var(--qa-focus); outline-offset:3px; }
 .lr-done { margin-top:36px; padding-top:20px; border-top:1px solid var(--qa-rule); }
 .lr-done .lr-lead { display:flex; gap:10px; align-items:baseline; margin:0; }
-.lr-quiz fieldset { margin:22px 0 0; padding:0; border:0; }
+/* A fieldset is as wide as its widest line by default; min-width:0 lets a long code line scroll inside its pre. */
+.lr-quiz fieldset { min-width:0; margin:22px 0 0; padding:0; border:0; }
 .lr-quiz legend { font-weight:600; }
 .lr-quiz label, .lr-claim fieldset label, .lr-check { display:flex; gap:10px; align-items:baseline; margin-top:8px; color:var(--qa-body); }
 .lr-pn { display:flex; justify-content:space-between; gap:16px; margin-top:56px; padding-top:20px; border-top:1px solid var(--qa-rule); }

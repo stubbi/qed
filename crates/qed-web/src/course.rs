@@ -178,6 +178,12 @@ pub struct Task {
     /// A question in words, shown with the video's answer folded under it. Never graded.
     #[serde(default)]
     pub prompt: Option<Prompt>,
+    /// The region as the video's solution writes it. Never shown on the page. A task whose
+    /// region is not a proof builds its reference file from it, so that `after` can test what
+    /// the region defines; the course's own check (`scripts/check-course.sh`) runs it as a
+    /// learner's answer.
+    #[serde(default)]
+    pub solution: String,
 }
 
 /// What a registry trace asks the learner to read off a QED entry.
@@ -232,12 +238,18 @@ impl Task {
         self.kind == TaskKind::Lean && self.given.trim_end().ends_with(":= by")
     }
 
-    /// The theorem whose proof the region is, when `given` ends with a named one.
+    /// The theorem whose proof the region is, when `given` ends with a named one. Its statement
+    /// may run over several lines: the theorem is the last declaration at the margin.
     pub fn proof_theorem(&self) -> Option<&str> {
         if !self.is_proof() {
             return None;
         }
-        let last = self.given.trim_end().lines().last()?;
+        let last = self
+            .given
+            .trim_end()
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with('\t'))?;
         let rest = last.strip_prefix("theorem ")?;
         rest.split(|c: char| c.is_whitespace() || c == ':')
             .next()
@@ -256,6 +268,20 @@ impl Task {
     /// Whether the task counts toward a part. One that needs an environment QED lacks waits.
     pub fn counts(&self) -> bool {
         self.needs.is_none()
+    }
+
+    /// The region of the task's reference file: `sorry` under a proof, whose starter may be a
+    /// broken proof to repair and whose type does not depend on it; otherwise the video's
+    /// solution, so that the tests in `after` hold of what it defines, or the starter when the
+    /// task has none.
+    pub fn reference_region(&self) -> &str {
+        if self.is_proof() {
+            "  sorry"
+        } else if !self.solution.trim().is_empty() {
+            &self.solution
+        } else {
+            &self.starter
+        }
     }
 }
 
@@ -287,6 +313,8 @@ fn task_hash(toolchain: &str, t: &Task) -> String {
         questions: &'a [Question],
         registry: &'a RegistryAsk,
         pull_request: &'a PullRequestAsk,
+        /// The reference file's region: the expected types and hashes come from it.
+        reference: &'a str,
     }
     let decides = Decides {
         kind: t.kind,
@@ -300,6 +328,7 @@ fn task_hash(toolchain: &str, t: &Task) -> String {
         questions: &t.questions,
         registry: &t.registry,
         pull_request: &t.pull_request,
+        reference: t.reference_region(),
     };
     // Serialising plain structs and vectors cannot fail; the fallback still hashes the task.
     let json = serde_json::to_string(&decides).unwrap_or_else(|e| e.to_string());
@@ -607,7 +636,9 @@ impl Course {
                     "{at}: {x} must be declared at a line start of the fixed Lean"
                 ));
             }
-            if !names.insert(x.as_str()) {
+            // The assignment file declares every task's names, so two tasks may not share one.
+            // An example stays an example there and declares no name.
+            if !x.starts_with("qed_example_") && !names.insert(x.as_str()) {
                 return bad(format!("{at}: {x} is declared twice in the episode"));
             }
         }
@@ -765,20 +796,13 @@ impl Course {
         self.parts().into_iter().find(|p| p.id == id)
     }
 
-    /// The file QED checks first for a Lean task with expected names: the region as the task
-    /// starts, whose declarations have the types a learner's must have. A proof's starter may be
-    /// a broken proof to repair, so a proof's reference has `sorry` in its place; the type of
-    /// the theorem does not depend on it.
+    /// The file QED checks first for a Lean task with expected names, whose declarations have
+    /// the types a learner's must have: [`Task::reference_region`] in place of the region.
     pub fn reference(&self, e: &Episode, n: usize, task: &Task) -> Option<String> {
         if task.kind != TaskKind::Lean || task.expect.is_empty() {
             return None;
         }
-        let region = if task.is_proof() {
-            "  sorry"
-        } else {
-            &task.starter
-        };
-        Some(self.file(e, n, task, region))
+        Some(self.file(e, n, task, task.reference_region()))
     }
 
     /// The Lean file QED checks for a learner's `region` of `task`: the header comment, the
@@ -796,8 +820,8 @@ impl Course {
     /// - Every `expect` name must exist in the learner's verification under exactly that name,
     ///   with the exported type the same name has in [`Course::reference`]. A missing name
     ///   leaves the task unsolved, never solved. The reference is built from the fixed parts and
-    ///   the starter, so a region whose notation changes a fixed theorem's type gives a
-    ///   mismatch.
+    ///   the course's own region ([`Task::reference_region`]), so a region whose notation
+    ///   changes a fixed theorem's type gives a mismatch.
     /// - For an equivalence, `qed_same` must exist under exactly that name, be verified, and
     ///   have an exported type that is structurally `Iff qed_statement T`, where `qed_statement`
     ///   is the constant declared before the region and `T` the exported type of
@@ -1064,11 +1088,24 @@ mod tests {
     fn the_built_in_course_is_valid() {
         let c = Course::builtin();
         assert_eq!(c.slug, "lean-4-from-scratch");
-        assert_eq!(c.episodes.len(), 41);
-        assert_eq!(c.path().count(), 28);
+        // One episode per video: 0.0 to 5.4, C.1 to C.3, and the optional modules.
+        assert_eq!(c.episodes.len(), 42);
+        assert_eq!(c.path().count(), 29);
         assert!(c.task("1.2.1").is_some());
-        assert!(c.task("1.2.4").is_none());
+        assert!(c.task("1.2.3").is_none());
         assert!(c.task("1.2.0").is_none());
+        // Every Lean task carries the video's solution, which the course's own check runs.
+        for e in &c.episodes {
+            for (i, t) in e.tasks.iter().enumerate() {
+                assert_eq!(
+                    t.kind == TaskKind::Lean,
+                    !t.solution.trim().is_empty(),
+                    "{}.{}",
+                    e.code,
+                    i + 1
+                );
+            }
+        }
         let parts = c.parts();
         assert_eq!(parts[0].id, "course");
         assert_eq!(
@@ -1089,13 +1126,14 @@ mod tests {
         assert_eq!(next("M.1").as_deref(), Some("M.2"));
         assert_eq!(next("M.7"), None);
         assert_eq!(c.previous("C.1").map(|e| e.code.as_str()), Some("5.4"));
-        assert!(c.previous("0.1").is_none());
+        assert_eq!(c.previous("0.1").map(|e| e.code.as_str()), Some("0.0"));
+        assert!(c.previous("0.0").is_none());
     }
 
     #[test]
     fn a_proof_goes_under_the_statement() {
         let c = Course::builtin();
-        let (e, n, t) = c.task("1.2.1").unwrap();
+        let (e, n, t) = c.task("1.2.2").unwrap();
         let src = c.file(
             e,
             n,
@@ -1103,8 +1141,11 @@ mod tests {
             "induction n with\n| zero => rfl\n| succ k ih => omega",
         );
         assert!(src.contains(
-            "theorem zero_add' (n : Nat) : 0 + n = n := by\n  induction n with\n  | zero => rfl\n"
+            "theorem succ_add_ex (m n : Nat) :\n    m + 1 + n = m + n + 1 := by\n  induction n with\n  \
+             | zero => rfl\n"
         ));
+        // The statement runs over two lines; the theorem is still the one the region proves.
+        assert_eq!(t.proof_theorem(), Some("succ_add_ex"));
         let line = c.region_line(e, n, t) as usize;
         assert_eq!(src.lines().nth(line - 1), Some("  induction n with"));
         // The whole theorem pasted: the statement is not repeated.
@@ -1121,11 +1162,11 @@ mod tests {
     #[test]
     fn a_proof_is_found_in_a_whole_file() {
         let c = Course::builtin();
-        let (e, _, t1) = c.task("1.2.1").unwrap();
-        let (_, _, t3) = c.task("1.2.3").unwrap();
+        let (e, _, t1) = c.task("1.1.4").unwrap();
+        let (_, _, t3) = c.task("1.1.5").unwrap();
         let file = c.assignment_file(e).replace(
-            "  sorry\n\ntheorem add_zero'",
-            "  induction n with\n  | zero => rfl\n  | succ k ih => omega\n\ntheorem add_zero'",
+            "  sorry\n\ntheorem ex5",
+            "  induction n with\n  | zero => rfl\n  | succ k ih => omega\n\ntheorem ex5",
         );
         assert_eq!(
             proof_in_file(t1, &file).as_deref(),
@@ -1175,10 +1216,12 @@ mod tests {
     #[test]
     fn a_broken_course_is_refused() {
         let mut c = Course::builtin();
-        c.episodes[0].tasks[0].given = "theorem other : True := by".into();
+        // A task whose expected theorem the fixed Lean no longer declares.
+        let first = c.episodes.iter().position(|e| e.code == "1.1").unwrap();
+        c.episodes[first].tasks[0].given = "theorem other : True := by".into();
         assert!(c.validate().is_err());
         let mut c = Course::builtin();
-        c.episodes[1].code = "0.1".into();
+        c.episodes[2].code = "0.1".into();
         assert!(c.validate().is_err());
         let mut c = Course::builtin();
         c.episodes[0].youtube = Some("short".into());
@@ -1368,6 +1411,55 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_of_a_region_that_defines_is_the_solution() {
+        let c = course_with(
+            r#"[{"stars": 1, "title": "Double", "hints": ["h"],
+                "starter": "def double (n : Nat) : Nat := sorry",
+                "after": "example : double 2 = 4 := by decide",
+                "solution": "def double (n : Nat) : Nat := n + n",
+                "expect": ["qed_example_1"], "require": {"varies": ["double"]}},
+               {"stars": 1, "title": "Proof", "hints": ["h"], "given": "example : 1 = 1 := by",
+                "starter": "  exact foo", "solution": "  rfl", "expect": ["qed_example_1"]}]"#,
+        )
+        .unwrap();
+        // The tests in `after` hold of the solution's definition, so the reference builds.
+        let (e, n, t) = c.task("1.1.1").unwrap();
+        assert_eq!(
+            c.reference(e, n, t),
+            Some(c.file(e, n, t, "def double (n : Nat) : Nat := n + n"))
+        );
+        // Under a proof the reference keeps sorry: the type does not depend on the proof.
+        let (e, n, t) = c.task("1.1.2").unwrap();
+        assert_eq!(c.reference(e, n, t), Some(c.file(e, n, t, "  sorry")));
+        // Two tasks may each expect their first example: an example declares no name in the
+        // assignment file.
+        assert_eq!(t.expect, ["qed_example_1"]);
+        // The solution decides the reference, so it is part of what a solution is stored with.
+        let hash = |solution: &str| {
+            course_with(&format!(
+                r#"[{{"stars": 1, "title": "D", "hints": ["h"],
+                    "starter": "def double (n : Nat) : Nat := sorry",
+                    "after": "example : double 2 = 4 := by decide", "solution": "{solution}",
+                    "expect": ["qed_example_1"], "require": {{"varies": ["double"]}}}}]"#
+            ))
+            .unwrap()
+            .statements()
+            .get("1.1.1")
+            .cloned()
+        };
+        assert_ne!(
+            hash("def double (n : Nat) : Nat := n + n"),
+            hash("def double (n : Nat) : Nat := 2 * n")
+        );
+        // Two tasks may not expect the same named theorem.
+        let twice = r#"[{"stars": 1, "title": "A", "hints": ["h"], "given": "theorem a : True := by",
+            "starter": "  sorry", "expect": ["a"]},
+            {"stars": 1, "title": "B", "hints": ["h"], "given": "theorem a : True := by",
+            "starter": "  sorry", "expect": ["a"]}]"#;
+        assert!(course_with(twice).is_err());
+    }
+
+    #[test]
     fn a_constant_that_varies_is_one_the_task_declares() {
         let ok = r#"[{"stars": 1, "title": "D", "hints": ["h"], "given": "def double (n : Nat) : Nat :=",
             "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
@@ -1493,10 +1585,25 @@ mod tests {
     fn the_hash_covers_what_decides_the_outcome() {
         // A proof task keeps the hash it had before tasks had kinds, so solutions stay solved.
         let c = Course::builtin();
-        // Every task of the built-in course is a plain proof: its files and hash are the bytes
-        // QED checked before.
+        // A plain proof of the built-in course: its files and hash are the bytes QED checked
+        // before.
+        let plain = |t: &Task| {
+            t.is_proof()
+                && t.after.trim().is_empty()
+                && t.require.is_empty()
+                && t.needs.is_none()
+                && t.proof_theorem().is_some_and(|n| t.expect == [n])
+        };
+        assert!(
+            c.episodes
+                .iter()
+                .flat_map(|e| &e.tasks)
+                .filter(|t| plain(t))
+                .count()
+                > 20
+        );
         for e in &c.episodes {
-            for (i, t) in e.tasks.iter().enumerate() {
+            for (i, t) in e.tasks.iter().enumerate().filter(|(_, t)| plain(t)) {
                 let (id, n) = (format!("{}.{}", e.code, i + 1), i + 1);
                 let old = format!("{}\n{}\n{}", c.toolchain, t.preamble.trim(), t.given.trim());
                 let old = crate::util::sha256_hex(old.as_bytes());
