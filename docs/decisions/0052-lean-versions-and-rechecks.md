@@ -1,6 +1,6 @@
 # 0052: Lean versions by demand, re-checks by evidence
 
-Status: proposed, 18 Dec 2026. Builds on ADR 0003 (kernel profiles), ADR 0008 (environment images),
+Status: accepted, 18 Dec 2026. Builds on ADR 0003 (kernel profiles), ADR 0008 (environment images),
 ADR 0018 (warm capacity), ADR 0021 and ADR 0048 (library replays), ADR 0023 (module records),
 ADR 0025 (verification at registry scale), the `qed.kernel-build/v1` identity of ADR 0028 and the
 job classes of ADR 0030. Replaces the one-off profile work of stubbi/qed#258 with a rule. Amends the
