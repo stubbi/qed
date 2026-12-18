@@ -1204,3 +1204,601 @@ async fn an_expected_error_counts_only_when_minimal() -> anyhow::Result<()> {
     db.drop().await;
     Ok(())
 }
+
+/// A course with one task of every other shape: questions, a registry trace, a pull request, a
+/// task that needs Mathlib, and a Lean task that prints with `#eval`.
+const SHAPES: &str = r##"{
+  "slug": "lean-4-from-scratch", "title": "Lean 4 from Scratch", "season": "Season 1",
+  "toolchain": "leanprover/lean4:v4.36.0", "summary": "A short test course.",
+  "certificate": {"open": false},
+  "modules": [{"id": "0", "name": "Getting started", "kind": "core"}],
+  "episodes": [{"code": "0.1", "module": "0", "title": "Shapes", "outcome": "Meet each shape",
+    "assignment": "", "stars": 1,
+    "tasks": [
+      {"stars": 1, "title": "Questions", "hint": "h", "kind": "questions", "questions": [
+        {"prompt": "Which one?", "options": ["first", "second", "third"], "answer": 1,
+         "explanation": "The second is right.",
+         "explanations": ["Not the first.", "The second, yes.", "Not the third."]},
+        {"prompt": "And this?", "options": ["yes", "no"], "answer": 0,
+         "explanation": "Yes."}]},
+      {"stars": 1, "title": "Trace", "hint": "h", "kind": "registry",
+       "registry": {"fields": ["axioms", "status", "kernels"]}},
+      {"stars": 1, "title": "Review", "hint": "h", "kind": "pullrequest",
+       "pull_request": {"repository": "leanprover-community/mathlib4",
+                        "roles": ["opened", "reviewed"]}},
+      {"stars": 1, "title": "Mathlib", "hint": "h", "needs": "mathlib",
+       "given": "theorem m : True := by", "starter": "  trivial", "expect": ["m"]},
+      {"stars": 1, "title": "Eval", "hint": "h",
+       "starter": "#eval 2 ^ 10\ntheorem e : True := trivial",
+       "require": {"contains": ["#eval 2 ^ 10"], "min_theorems": 1}}
+    ]}]
+}"##;
+
+/// GitHub as the tests want it: up or down, with one pull request.
+#[derive(Default)]
+struct FakePulls {
+    down: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl qed_web::pulls::PullRequests for FakePulls {
+    async fn pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<qed_web::pulls::PullRequest>, qed_web::identity::ServiceError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(qed_web::identity::ServiceError::Unavailable("GitHub"));
+        }
+        if owner != "leanprover-community" || repo != "mathlib4" {
+            return Ok(None);
+        }
+        Ok(match number {
+            1 => Some(qed_web::pulls::PullRequest {
+                author: "Octo".into(),
+                reviewers: vec!["someone".into()],
+            }),
+            2 => Some(qed_web::pulls::PullRequest {
+                author: "someone".into(),
+                reviewers: vec!["octo".into()],
+            }),
+            3 => Some(qed_web::pulls::PullRequest {
+                author: "someone".into(),
+                reviewers: vec![],
+            }),
+            _ => None,
+        })
+    }
+}
+
+async fn shapes_site(pool: &sqlx::PgPool, pulls: Arc<FakePulls>) -> App {
+    app_with(pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(SHAPES).expect("the shapes course"));
+        st.pulls = pulls;
+    })
+    .await
+}
+
+/// A request that comes from a form without the script: no `Accept: application/json`.
+async fn post_form(site: &App, path: &str, cookies: &str, pairs: &[(&str, &str)]) -> Resp {
+    let mut h = vec![FORM, ORIGIN, ("accept", "text/html")];
+    if !cookies.is_empty() {
+        h.push(("cookie", cookies));
+    }
+    site.req("POST", path, &h, Some(&form(pairs))).await
+}
+
+#[tokio::test]
+async fn answers_to_a_changed_task_do_not_count() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course answers");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let answers = format!("{COURSE}/answers");
+
+    // One wrong: the page says which, never which option is right, and records nothing.
+    let r = post(
+        &site,
+        &answers,
+        "",
+        &[("task", "0.1.1"), ("q0", "2"), ("q1", "0")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["right"], false, "{v}");
+    assert_eq!(v["wrong"], json!([1]), "{v}");
+    assert!(!r.body.contains("second"), "{}", r.body);
+    assert!(!r.body.contains("The second"), "{}", r.body);
+    assert_eq!(v["results"][0]["explanation"], "", "{v}");
+    assert!(
+        cookie(&r, "__Host-qed-learner").is_none(),
+        "nothing to record"
+    );
+
+    // Without the script: a page with the choices kept and the wrong one named.
+    let page = post_form(
+        &site,
+        &answers,
+        "",
+        &[("task", "0.1.1"), ("q0", "2"), ("q1", "0")],
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Question 1"), "{}", page.body);
+    assert!(
+        page.body.contains(r#"name="q0" value="2" checked"#),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains(r#"name="q1" value="0" checked"#),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("The second, yes."), "{}", page.body);
+
+    // All right: recorded with the task's version, and the explanations are shown.
+    let r = post(
+        &site,
+        &answers,
+        "",
+        &[("task", "0.1.1"), ("q0", "1"), ("q1", "0")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["right"], true, "{v}");
+    assert_eq!(v["results"][0]["options"][1], "The second, yes.", "{v}");
+    let guest = cookie(&r, "__Host-qed-learner").expect("a guest cookie");
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &guest).await;
+    assert_eq!(p["answered"], json!(["0.1.1"]), "{p}");
+    assert_eq!(p["parts"][0]["solved"], 1, "{p}");
+    // The task that needs Mathlib counts toward no part.
+    assert_eq!(p["parts"][0]["tasks"], 4, "{p}");
+
+    // Not a questions task.
+    let r = post(&site, &answers, &guest, &[("task", "0.1.2"), ("q0", "0")]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // Signing in keeps the answers.
+    let session = sign_in(&site, &db.pool, "lin").await?;
+    let both = format!("{guest}; {session}");
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &both).await;
+    assert_eq!(p["answered"], json!(["0.1.1"]), "{p}");
+    assert_eq!(p["merged"]["solved"], 1, "{p}");
+    let guest = session;
+
+    // An edited question asks for the answers again.
+    let edited = SHAPES.replace("\"Which one?\"", "\"Which one now?\"");
+    let site2 = common::app_seeded(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(&edited).expect("the edited course"));
+    })
+    .await;
+    let (_, p) = get_json(&site2, &format!("{COURSE}/progress"), &guest).await;
+    assert_eq!(p["answered"], json!([]), "{p}");
+    assert_eq!(p["parts"][0]["solved"], 0, "{p}");
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course findings");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let findings = format!("{COURSE}/findings");
+    let slug = "mathlib/Nat.Prime.two_le";
+    let shown: Uuid =
+        sqlx::query_scalar("select latest_verification_id from theorems where slug = $1")
+            .bind(slug)
+            .fetch_one(&db.pool)
+            .await?;
+    let six = [
+        "Lean default",
+        "Lean paranoid",
+        "nanoda",
+        "lean4lean",
+        "con-leche",
+        "con-ron",
+    ];
+    let trace = |subject: &'static str, axioms: &'static str| {
+        let mut f = vec![
+            ("task", "0.1.2"),
+            ("subject", subject),
+            ("axioms", axioms),
+            ("status", "Verified"),
+        ];
+        f.extend(six.iter().map(|k| ("kernels", *k)));
+        f
+    };
+
+    // By the entry's address: every field matches the record its page shows.
+    let r = post(
+        &site,
+        &findings,
+        "",
+        &trace(
+            "https://qedsquare.com/t/mathlib/Nat.Prime.two_le",
+            "propext",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["state"], "solved", "{v}");
+    assert_eq!(v["verification_id"], json!(shown), "{v}");
+    let guest = cookie(&r, "__Host-qed-learner").expect("a guest cookie");
+    let first = v["id"].as_str().unwrap_or("").to_string();
+
+    // By the declaration's name, with an axiom too many: the field that differs is named.
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace("Nat.Prime.two_le", "propext, Classical.choice"),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["state"], "wrong", "{v}");
+    assert_eq!(v["differs"], json!(["axioms"]), "{v}");
+
+    // The entry is verified again and one kernel now rejects it. The earlier trace keeps the
+    // record it was compared with; a new one is compared with the new record.
+    let again: Uuid = sqlx::query_scalar(
+        "insert into verifications
+            (candidate_id, build_id, verifier_version, started_at, finished_at, result,
+             attestation, attestation_sha256, visibility, kind, subject_sha256, kernels)
+         select candidate_id, build_id, verifier_version, now(), now(), result, attestation,
+                encode(sha256(convert_to(attestation_sha256 || ':again', 'UTF8')), 'hex'),
+                visibility, kind, subject_sha256,
+                jsonb_set(kernels, '{5,verdict}', '\"rejected\"')
+         from verifications where id = $1 returning id",
+    )
+    .bind(shown)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("update theorems set latest_verification_id = $2 where slug = $1")
+        .bind(slug)
+        .bind(again)
+        .execute(&db.pool)
+        .await?;
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace("/t/mathlib/Nat.Prime.two_le", "propext"),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["state"], "wrong", "{v}");
+    assert_eq!(v["differs"], json!(["kernels"]), "{v}");
+    assert_eq!(v["verification_id"], json!(again), "{v}");
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &guest).await;
+    let kept = p["findings"]
+        .as_array()
+        .and_then(|a| a.iter().find(|f| f["id"] == first.as_str()).cloned())
+        .unwrap_or(Value::Null);
+    assert_eq!(kept["state"], "solved", "{p}");
+    assert_eq!(kept["verification_id"], json!(shown), "{p}");
+    assert_eq!(p["parts"][0]["solved"], 1, "{p}");
+
+    // An entry QED does not have.
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace("No.Such.theorem", "propext"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["error"], "no_entry", "{v}");
+
+    // Without the script, the result is a page.
+    let page = post_form(&site, &findings, &guest, &trace(slug, "propext")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("kernels"), "{}", page.body);
+    assert!(
+        page.body.contains("/learn/lean-4-from-scratch/0.1#task-2"),
+        "{}",
+        page.body
+    );
+    db.drop().await;
+    Ok(())
+}
+
+/// Give an account a GitHub identity, as signing in with GitHub does.
+async fn link_github(pool: &sqlx::PgPool, name: &str, login: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into account_logins (provider, subject, identity_id, login)
+         select 'github', '4242', id, $2 from identities where handle = $1",
+    )
+    .bind(format!("qed:{name}"))
+    .bind(login)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pull_request_needs_a_github_identity() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course findings");
+        return Ok(());
+    };
+    let pulls = Arc::new(FakePulls::default());
+    let site = shapes_site(&db.pool, pulls.clone()).await;
+    let findings = format!("{COURSE}/findings");
+    let pr = |n: &'static str| [("task", "0.1.3"), ("subject", n)];
+    let url = "https://github.com/leanprover-community/mathlib4/pull/1";
+
+    let session = sign_in(&site, &db.pool, "ada").await?;
+    for who in ["", session.as_str()] {
+        let r = post(&site, &findings, who, &pr(url)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+        let v: Value = serde_json::from_str(&r.body)?;
+        assert_eq!(v["error"], "github_required", "{v}");
+        assert_eq!(
+            v["message"], "Sign in with GitHub to check a pull request.",
+            "{v}"
+        );
+        assert!(v["next"].as_str().unwrap_or("").contains("GitHub"), "{v}");
+    }
+    assert_eq!(pulls.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    link_github(&db.pool, "ada", "octo").await?;
+    let check = |subject: &'static str| {
+        let session = session.clone();
+        let site = &site;
+        let findings = findings.clone();
+        async move {
+            let r = post(
+                site,
+                &findings,
+                &session,
+                &[("task", "0.1.3"), ("subject", subject)],
+            )
+            .await;
+            (
+                r.status,
+                serde_json::from_str::<Value>(&r.body).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // Opened by them, in any letter case; reviewed by them; neither.
+    let (status, v) = check(url).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "solved", "{v}");
+    let (_, v) = check("https://github.com/leanprover-community/mathlib4/pull/2/files").await;
+    assert_eq!(v["state"], "solved", "{v}");
+    let (_, v) = check("https://github.com/leanprover-community/mathlib4/pull/3").await;
+    assert_eq!(v["state"], "wrong", "{v}");
+    let (_, v) = check("https://github.com/leanprover-community/mathlib4/pull/9").await;
+    assert_eq!(v["state"], "wrong", "{v}");
+    // Another repository, or not a pull request's address, is refused before GitHub is asked.
+    let calls = pulls.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let (status, v) = check("https://github.com/leanprover/lean4/pull/1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "wrong_repository", "{v}");
+    let (status, v) = check("mathlib4 pull 1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_subject", "{v}");
+    assert_eq!(pulls.calls.load(std::sync::atomic::Ordering::SeqCst), calls);
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn github_unreachable_leaves_the_finding_waiting() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course findings");
+        return Ok(());
+    };
+    let pulls = Arc::new(FakePulls::default());
+    pulls.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let site = shapes_site(&db.pool, pulls.clone()).await;
+    let session = sign_in(&site, &db.pool, "grace").await?;
+    link_github(&db.pool, "grace", "octo").await?;
+    let r = post(
+        &site,
+        &format!("{COURSE}/findings"),
+        &session,
+        &[
+            ("task", "0.1.3"),
+            (
+                "subject",
+                "https://github.com/leanprover-community/mathlib4/pull/1",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["state"], "waiting", "{v}");
+    assert!(v["detail"].as_str().unwrap_or("").contains("GitHub"), "{v}");
+
+    // Still down: the finding waits and nothing is wrong or solved.
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["findings"][0]["state"], "waiting", "{p}");
+    assert_eq!(p["parts"][0]["solved"], 0, "{p}");
+
+    // GitHub answers again: the next progress read settles it. (A site that just asked waits a
+    // minute before it asks about the same finding again; a new one has not asked yet.)
+    pulls.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["findings"][0]["state"], "waiting", "{p}");
+    let site = common::app_seeded(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(SHAPES).expect("the shapes course"));
+        st.pulls = pulls.clone();
+    })
+    .await;
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["findings"][0]["state"], "solved", "{p}");
+    assert_eq!(p["parts"][0]["solved"], 1, "{p}");
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mathlib_task_is_not_queued() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let candidates: i64 = sqlx::query_scalar("select count(*) from candidates")
+        .fetch_one(&db.pool)
+        .await?;
+    let r = post(
+        &site,
+        &format!("{COURSE}/checks"),
+        "",
+        &[("task", "0.1.4"), ("proof", "  trivial")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["error"], "unavailable", "{v}");
+    assert!(
+        v["message"].as_str().unwrap_or("").contains("Mathlib"),
+        "{v}"
+    );
+    let after: i64 = sqlx::query_scalar("select count(*) from candidates")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(after, candidates);
+    let checks: i64 = sqlx::query_scalar("select count(*) from learner_checks")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(checks, 0);
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_check_shows_its_kernels_and_outputs() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let (id, guest) = send(
+        &site,
+        "",
+        "0.1.5",
+        "#eval 2 ^ 10\ntheorem e : True := trivial",
+    )
+    .await?;
+    let (candidate, reference, line) = drafts(&db.pool, id).await?;
+    assert!(reference.is_none());
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[("e", "theorem", "T", &[], &[], line + 1)],
+        "",
+    )
+    .await?;
+    // The worker's kernel record and the build step's log, with the output of `#eval`.
+    sqlx::query(
+        "update verifications set kernels = $2,
+            attestation = jsonb_set(attestation, '{steps}', attestation->'steps' || $3)
+         where candidate_id = $1",
+    )
+    .bind(candidate)
+    .bind(json!([
+        {"name": "kernel:lean-default-4.36", "verdict": "accepted", "counts": true},
+        {"name": "kernel:nanoda-4.36", "verdict": "accepted", "counts": true}
+    ]))
+    .bind(json!([{
+        "idx": 2, "name": "build:project", "kind": "build", "command": ["lake"],
+        "image": "local:abc", "sandbox": "bwrap", "started_at": "2026-12-06T10:00:00Z",
+        "finished_at": "2026-12-06T10:00:01Z", "wall_ms": 1000, "cpu_ms": 900,
+        "peak_memory_bytes": 1048576, "exit_code": 0, "signal": null, "verdict": "ok",
+        "counts": false, "reason": "",
+        "log": {"sha256": "00", "bytes": 1, "stored_bytes": 1, "truncated": false,
+                "stream_sha256": "",
+                "text": format!("✔ [2/3] Built Main\ninfo: ./././Main.lean:{line}:0: 1024\ninfo: ./././Main.lean:1:0: not mine")},
+        "outputs": {}
+    }]))
+    .execute(&db.pool)
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    assert_eq!(o["outputs"], json!(["1024"]), "{o}");
+    let kernels = o["kernels"].as_array().cloned().unwrap_or_default();
+    assert!(
+        kernels.contains(&json!({"name": "Lean default", "verdict": "accepted"})),
+        "{o}"
+    );
+    assert!(
+        kernels.contains(&json!({"name": "lean4lean", "verdict": "not_run"})),
+        "{o}"
+    );
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reference_verified_without_closure_hashes_is_verified_again() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = rules_site(&db.pool).await;
+    let (id, guest) = send(&site, "", "0.1.4", "  2 * n").await?;
+    let (_, reference, _) = drafts(&db.pool, id).await?;
+    let reference = reference.expect("a reference");
+    // Verified before QED recorded closure hashes and module graphs for course drafts.
+    verify(&db.pool, reference, "double_two", &["sorryAx"], "T").await?;
+    sqlx::query("update jobs set state = 'done', finished_at = now(), payload = payload - 'course' where payload->>'candidate' = $1::text")
+        .bind(reference)
+        .execute(&db.pool)
+        .await?;
+
+    let (again, _) = send(&site, &guest, "0.1.4", "  n * 2").await?;
+    let (_, same, _) = drafts(&db.pool, again).await?;
+    assert_eq!(same, Some(reference));
+    let (state, job, course): (String, String, Option<bool>) = sqlx::query_as(
+        "select c.state, j.state, (j.payload->>'course')::boolean
+         from candidates c join jobs j on j.payload->>'candidate' = c.id::text where c.id = $1",
+    )
+    .bind(reference)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (state.as_str(), job.as_str(), course),
+        ("queued", "queued", Some(true))
+    );
+    // The check waits for the new verification instead of faulting.
+    let o = outcome(&site, &guest, again).await;
+    assert_ne!(o["state"], "done", "{o}");
+
+    // Once verified with a module graph, the reference is left alone.
+    sqlx::query(
+        "update verifications set attestation_sha256 = repeat('a', 64) where candidate_id = $1",
+    )
+    .bind(reference)
+    .execute(&db.pool)
+    .await?;
+    record(&db.pool, reference, "pass", &[], "").await?;
+    sqlx::query("update jobs set state = 'done' where payload->>'candidate' = $1::text")
+        .bind(reference)
+        .execute(&db.pool)
+        .await?;
+    send(&site, &guest, "0.1.4", "  n + n + 0").await?;
+    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(reference)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "verified");
+    db.drop().await;
+    Ok(())
+}

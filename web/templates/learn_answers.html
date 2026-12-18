@@ -1,0 +1,26 @@
+{% extends "layout.html" %}
+{% block root %}qed-learn{% endblock %}
+{% block main_class %} class="qa-gutter lr-narrow"{% endblock %}
+{% block main %}
+    <h1>{{ title }}</h1>
+    <p class="lr-lead">{{ message }}</p>
+    <form class="lr-quiz" method="post" action="{{ action }}">
+      <input type="hidden" name="task" value="{{ task }}">
+      {%- for q in questions %}
+      <fieldset><legend>Question {{ q.n }}. {{ q.prompt }}</legend>
+        {%- if !q.code.is_empty() %}<pre>{{ q.code }}</pre>{% endif %}
+        {%- for o in q.options %}
+        <label><input type="radio" name="{{ q.name }}" value="{{ o.0 }}"{% if o.2 %} checked{% endif %} required> {{ o.1 }}</label>
+        {%- if !o.3.is_empty() %}
+        <p class="lr-small">{{ o.3 }}</p>
+        {%- endif %}
+        {%- endfor %}
+        <p class="{% if q.right %}lr-ok{% else %}lr-bad{% endif %}">{% if q.right %}Right.{% else %}Not right yet.{% endif %}{% if !q.explanation.is_empty() %} {{ q.explanation }}{% endif %}</p>
+      </fieldset>
+      {%- endfor %}
+      {%- if !right %}
+      <button class="xp-btn solid" type="submit">Check answers</button>
+      {%- endif %}
+    </form>
+    <p class="lr-cta"><a class="xp-btn" href="{{ back.0 }}">Back to {{ back.1 }}</a></p>
+{% endblock %}

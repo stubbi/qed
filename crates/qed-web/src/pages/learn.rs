@@ -198,12 +198,25 @@ fn message_page(
     message: &str,
     items: Vec<(String, bool, String)>,
 ) -> Response {
+    let back = (base(st), st.course.title.clone());
+    message_page_back(st, status, title, message, items, back)
+}
+
+/// A message page whose link leads back to `back` (address, name).
+fn message_page_back(
+    st: &AppState,
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    items: Vec<(String, bool, String)>,
+    back: (String, String),
+) -> Response {
     let page = MessagePage {
         meta: Meta::new(st, &base(st), title, message).noindex(),
         chrome: Chrome::new(st, "learn"),
         title: title.to_string(),
         message: message.to_string(),
-        back: (base(st), st.course.title.clone()),
+        back,
         items,
     };
     private(html_status(&page, Some("noindex"), status))
@@ -690,11 +703,7 @@ fn progress_json(st: &AppState, p: &Progress, l: Option<&Learner>) -> serde_json
         .parts()
         .iter()
         .map(|part| {
-            let done = part
-                .tasks
-                .iter()
-                .filter(|t| p.solved.contains_key(*t))
-                .count();
+            let done = part.tasks.iter().filter(|t| p.done(t)).count();
             let quizzes = part
                 .quizzes
                 .iter()
@@ -712,6 +721,8 @@ fn progress_json(st: &AppState, p: &Progress, l: Option<&Learner>) -> serde_json
         "handle": l.and_then(|l| l.account.as_ref()).map(|a| a.name.clone()),
         "watched": p.watched,
         "solved": solved,
+        "answered": p.answered.keys().collect::<Vec<_>>(),
+        "findings": p.findings.iter().map(finding_json).collect::<Vec<_>>(),
         "open": p.open.iter().map(|(id, task)| json!({"id": id, "task": task})).collect::<Vec<_>>(),
         "quizzes": p.quizzes,
         "parts": parts,
@@ -740,6 +751,9 @@ pub async fn progress(
         Ok(l) => l,
         Err(e) => return db_error(&st, &headers, e),
     };
+    if let Some(l) = &l {
+        recheck_pull_requests(&st, l).await;
+    }
     let p = match &l {
         Some(l) => {
             match learn::progress(
@@ -1048,6 +1062,8 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
         "created_at": util::rfc3339(&c.created_at),
         "checked": c.settled_at.as_ref().map(util::day),
         "lean": util::lean_version(&st.course.toolchain),
+        "kernels": c.kernels,
+        "outputs": c.outputs,
     })
 }
 
@@ -1230,5 +1246,695 @@ pub async fn quiz(
     match &l {
         Some(l) => with_guest(&st, r, l),
         None => private(r),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Questions, registry traces and pull requests.
+
+/// A form's fields, which may repeat (`kernels` from checkboxes).
+type Fields = Vec<(String, String)>;
+
+fn field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Every value given for `name`, each split at `separators`, trimmed, without empty ones.
+fn values(fields: &Fields, name: &str, separators: &[char]) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|(k, _)| k == name)
+        .flat_map(|(_, v)| v.split(separators))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The episode page's place for task `n`.
+fn task_href(st: &AppState, e: &Episode, n: usize) -> (String, String) {
+    (
+        format!("{}#task-{n}", episode_href(st, &e.code)),
+        format!("episode {}", e.code),
+    )
+}
+
+fn refuse_origin(st: &AppState, headers: &HeaderMap) -> Option<Response> {
+    verify_origin(st, headers).err().map(|_| {
+        fail(
+            st,
+            headers,
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+            "This form did not come from qedsquare.com.",
+            "Open the episode's page and try again.",
+        )
+    })
+}
+
+fn no_task(st: &AppState, headers: &HeaderMap) -> Response {
+    fail(
+        st,
+        headers,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "No such task.",
+        "Open the episode's page and pick a task there.",
+    )
+}
+
+/// "1", "1 and 3", "1, 2 and 4".
+fn numbers(ns: &[usize]) -> String {
+    let words: Vec<String> = ns.iter().map(|n| n.to_string()).collect();
+    match words.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+pub struct AnsweredQuestion {
+    pub n: usize,
+    /// The form field: `q0`, `q1`, ….
+    pub name: String,
+    pub prompt: String,
+    pub code: String,
+    /// Index, text, whether the learner chose it, and why it is right or wrong (only once the
+    /// question was answered right).
+    pub options: Vec<(usize, String, bool, String)>,
+    pub right: bool,
+    pub explanation: String,
+}
+
+#[derive(Template)]
+#[template(path = "learn_answers.html")]
+pub struct AnswersPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub title: String,
+    pub message: String,
+    pub action: String,
+    pub task: String,
+    pub questions: Vec<AnsweredQuestion>,
+    pub right: bool,
+    pub back: (String, String),
+}
+
+/// `POST /learn/{course}/answers`: answer every question of a task, as `task` and `q0`, `q1`, …
+/// (the option's index) or as `task` and `answers` (`1,0`). All right records the task in its
+/// current version; otherwise the reply says which questions are wrong, never which option is
+/// right, and the page keeps the learner's choices.
+pub async fn answers(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    Form(fields): Form<Fields>,
+) -> Response {
+    if let Some(r) = refuse_origin(&st, &headers) {
+        return r;
+    }
+    let c = &st.course;
+    let id = field(&fields, "task").unwrap_or("");
+    let Some((e, n, task)) = (slug == c.slug)
+        .then(|| c.task(id))
+        .flatten()
+        .filter(|(_, _, t)| t.kind == TaskKind::Questions)
+    else {
+        return no_task(&st, &headers);
+    };
+    let Some(hash) = c.statements().get(id) else {
+        return no_task(&st, &headers);
+    };
+    let chosen: Vec<Option<usize>> = match field(&fields, "answers") {
+        Some(a) => a.split(',').map(|a| a.trim().parse().ok()).collect(),
+        None => (0..task.questions.len())
+            .map(|i| field(&fields, &format!("q{i}")).and_then(|a| a.trim().parse().ok()))
+            .collect(),
+    };
+    let right: Vec<bool> = task
+        .questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| chosen.get(i).copied().flatten() == Some(q.answer))
+        .collect();
+    let all = right.iter().all(|r| *r);
+    let wrong: Vec<usize> = (0..right.len())
+        .filter(|i| !right[*i])
+        .map(|i| i + 1)
+        .collect();
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let l = match learner(&st, &headers, all.then_some(ip.as_str())).await {
+        Ok(None) if all => return too_many_guests(&st, &headers),
+        Ok(l) => l,
+        Err(err) => return db_error(&st, &headers, err),
+    };
+    if all
+        && let Some(l) = &l
+        && let Err(err) = learn::answer(&st.db, l.id, &c.slug, id, hash).await
+    {
+        return db_error(&st, &headers, err);
+    }
+    let (title, message) = if all {
+        (
+            "Every answer is right".to_string(),
+            "It counts toward the certificate.".to_string(),
+        )
+    } else if wrong.len() == 1 {
+        (
+            "Not right yet".to_string(),
+            format!(
+                "Question {} is not right yet. Change it and send the answers again.",
+                numbers(&wrong)
+            ),
+        )
+    } else {
+        (
+            "Not right yet".to_string(),
+            format!(
+                "Questions {} are not right yet. Change them and send the answers again.",
+                numbers(&wrong)
+            ),
+        )
+    };
+    let r = if wants_json(&headers) {
+        let results: Vec<serde_json::Value> = task
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let (why, options) = if right[i] {
+                    (q.explanation.as_str(), q.explanations.as_slice())
+                } else {
+                    ("", &[][..])
+                };
+                json!({"n": i + 1, "right": right[i], "explanation": why, "options": options})
+            })
+            .collect();
+        axum::Json(json!({
+            "task": id, "right": all, "wrong": wrong, "message": message, "results": results,
+        }))
+        .into_response()
+    } else {
+        let questions = task
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| AnsweredQuestion {
+                n: i + 1,
+                name: format!("q{i}"),
+                prompt: q.prompt.clone(),
+                code: q.code.clone(),
+                options: q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(k, o)| {
+                        let why = if right[i] {
+                            q.explanations.get(k).cloned().unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        (
+                            k,
+                            o.clone(),
+                            chosen.get(i).copied().flatten() == Some(k),
+                            why,
+                        )
+                    })
+                    .collect(),
+                right: right[i],
+                explanation: if right[i] {
+                    q.explanation.clone()
+                } else {
+                    String::new()
+                },
+            })
+            .collect();
+        let page = AnswersPage {
+            meta: Meta::new(&st, &episode_href(&st, &e.code), &title, &message).noindex(),
+            chrome: Chrome::new(&st, "learn"),
+            title,
+            message,
+            action: format!("{}/answers", base(&st)),
+            task: id.to_string(),
+            questions,
+            right: all,
+            back: task_href(&st, e, n),
+        };
+        private(html_status(&page, Some("noindex"), StatusCode::OK))
+    };
+    match &l {
+        Some(l) => with_guest(&st, r, l),
+        None => private(r),
+    }
+}
+
+fn finding_json(f: &learn::Finding) -> serde_json::Value {
+    json!({
+        "id": f.id, "task": f.task, "kind": f.kind, "subject": f.subject, "state": f.state,
+        "detail": f.detail, "verification_id": f.verification_id,
+        "created_at": util::rfc3339(&f.created_at),
+    })
+}
+
+/// A recorded finding, as JSON for the script or as a page that leads back to its task.
+fn finding_reply(
+    st: &AppState,
+    headers: &HeaderMap,
+    l: &Learner,
+    (e, n): (&Episode, usize),
+    f: &learn::Finding,
+    differs: &[&str],
+) -> Response {
+    let r = if wants_json(headers) {
+        let mut v = finding_json(f);
+        v["differs"] = json!(differs);
+        axum::Json(v).into_response()
+    } else {
+        let title = match f.state.as_str() {
+            "solved" => "QED's record agrees",
+            "waiting" => "Waiting for GitHub",
+            _ => "Not right yet",
+        };
+        message_page_back(
+            st,
+            StatusCode::OK,
+            title,
+            f.detail.as_deref().unwrap_or(""),
+            vec![],
+            task_href(st, e, n),
+        )
+    };
+    with_guest(st, r, l)
+}
+
+/// `POST /learn/{course}/findings`: what a learner found about a QED entry (`task`, `subject`,
+/// `axioms`, `status`, `kernels`) or the address of their pull request (`task`, `subject`).
+pub async fn findings(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    Form(fields): Form<Fields>,
+) -> Response {
+    if let Some(r) = refuse_origin(&st, &headers) {
+        return r;
+    }
+    let c = &st.course;
+    let id = field(&fields, "task").unwrap_or("");
+    let Some((e, n, task)) = (slug == c.slug)
+        .then(|| c.task(id))
+        .flatten()
+        .filter(|(_, _, t)| matches!(t.kind, TaskKind::Registry | TaskKind::PullRequest))
+    else {
+        return no_task(&st, &headers);
+    };
+    let Some(hash) = c.statements().get(id) else {
+        return no_task(&st, &headers);
+    };
+    let subject = field(&fields, "subject").unwrap_or("").trim();
+    if subject.is_empty() || subject.len() > 500 {
+        let next = if task.kind == TaskKind::Registry {
+            "Paste the address of the entry's page, or its Lean name."
+        } else {
+            "Paste the address of the pull request on GitHub."
+        };
+        return fail(
+            &st,
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "bad_subject",
+            "Say which one you mean.",
+            next,
+        );
+    }
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    if !st.limiter.hit(CHECKS, &format!("learn:{ip}")).allowed {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "That's 60 checks from here in the past hour.",
+            "Try again later.",
+        );
+    }
+    let new = Finding {
+        course: &c.slug,
+        task: id,
+        task_sha256: hash,
+        episode: (e, n),
+        subject,
+    };
+    if task.kind == TaskKind::Registry {
+        registry_finding(&st, &headers, &ip, &new, &task.registry, &fields).await
+    } else {
+        pull_request_finding(&st, &headers, &new, &task.pull_request).await
+    }
+}
+
+/// What every finding names.
+struct Finding<'a> {
+    course: &'a str,
+    task: &'a str,
+    task_sha256: &'a str,
+    episode: (&'a Episode, usize),
+    subject: &'a str,
+}
+
+/// The slug of the entry a learner names: the address of its page (`…/t/{project}/{name}`), its
+/// slug (`{project}/{name}`), or its Lean name when one public entry has it. `Err` is the reply to send.
+async fn entry_slug(
+    st: &AppState,
+    headers: &HeaderMap,
+    subject: &str,
+) -> Result<Option<String>, Response> {
+    if let Some(i) = subject.find("/t/") {
+        let path = &subject[i + 3..];
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        let decoded: Vec<String> = path
+            .split('/')
+            .map(|p| {
+                percent_encoding::percent_decode_str(p)
+                    .decode_utf8_lossy()
+                    .to_string()
+            })
+            .collect();
+        return Ok(match decoded.split_first() {
+            Some((project, name)) if !project.is_empty() && !name.is_empty() => {
+                Some(format!("{project}/{}", name.join("/")))
+            }
+            _ => None,
+        });
+    }
+    // A Lean name has no slash, so `project/Name` is an entry's slug.
+    if subject.contains('/') {
+        return Ok(Some(subject.to_string()));
+    }
+    let slugs = qed_core::read::theorems::public_slugs_named(&st.db, subject, 2)
+        .await
+        .map_err(|err| db_error(st, headers, err))?;
+    if slugs.len() > 1 {
+        return Err(fail(
+            st,
+            headers,
+            StatusCode::CONFLICT,
+            "ambiguous",
+            &format!("More than one project has a theorem named {subject}."),
+            "Paste the address of the entry's page instead.",
+        ));
+    }
+    Ok(slugs.into_iter().next())
+}
+
+/// A status as a learner may write it: the word the entry page shows.
+fn status_word(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "verified, conditional" | "conditional" | "verified conditional" => "conditional".into(),
+        _ => s,
+    }
+}
+
+async fn registry_finding(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: &str,
+    f: &Finding<'_>,
+    ask: &course::RegistryAsk,
+    fields: &Fields,
+) -> Response {
+    use course::RegistryField;
+    use qed_core::read::kernels;
+    let slug = match entry_slug(st, headers, f.subject).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let entry = match slug {
+        Some(slug) => match qed_core::read::theorems::detail(&st.db, &slug).await {
+            Ok(t) => t,
+            Err(err) => return db_error(st, headers, err),
+        },
+        None => None,
+    };
+    let Some(t) = entry.filter(|t| t.verification_id.is_some()) else {
+        return fail(
+            st,
+            headers,
+            StatusCode::NOT_FOUND,
+            "no_entry",
+            &format!("QED has no verified entry {}.", f.subject),
+            "Paste the address of the entry's page, such as /t/mathlib/Nat.Prime.two_le, or its exact Lean name.",
+        );
+    };
+    // The record as the entry's page shows it: the latest public verification's axioms and
+    // status, and the kernels its strip draws as accepted.
+    let record_axioms: std::collections::BTreeSet<String> =
+        t.axioms.clone().unwrap_or_default().into_iter().collect();
+    let record_kernels: std::collections::BTreeSet<String> =
+        kernels::from_json(t.kernels.as_ref().unwrap_or(&serde_json::Value::Null))
+            .iter()
+            .filter(|k| k.verdict == kernels::Verdict::Accepted)
+            .map(|k| kernels::normalise(&k.name))
+            .collect();
+    let axioms: std::collections::BTreeSet<String> =
+        values(fields, "axioms", &[',', ' ', '\n', '\r', '\t'])
+            .into_iter()
+            .collect();
+    let status = status_word(field(fields, "status").unwrap_or(""));
+    let named = values(fields, "kernels", &[',', '\n', '\r']);
+    let chosen: std::collections::BTreeSet<String> =
+        named.iter().map(|k| kernels::normalise(k)).collect();
+    let mut differs: Vec<&str> = Vec::new();
+    for asked in &ask.fields {
+        let same = match asked {
+            RegistryField::Axioms => axioms == record_axioms,
+            RegistryField::Status => status == t.status,
+            RegistryField::Kernels => chosen == record_kernels,
+        };
+        if !same {
+            differs.push(match asked {
+                RegistryField::Axioms => "axioms",
+                RegistryField::Status => "status",
+                RegistryField::Kernels => "kernels",
+            });
+        }
+    }
+    let when = t.finished_at.as_ref().map(util::day).unwrap_or_default();
+    let (state, detail) = if differs.is_empty() {
+        (
+            "solved",
+            format!(
+                "Your trace matches QED's record of {}, from its verification of {when}.",
+                t.name
+            ),
+        )
+    } else {
+        (
+            "wrong",
+            format!(
+                "These differ from QED's record of {} (verification of {when}): {}. Open the \
+                 entry's page and read them again.",
+                t.name,
+                differs.join(", ")
+            ),
+        )
+    };
+    let l = match learner(st, headers, Some(ip)).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return too_many_guests(st, headers),
+        Err(err) => return db_error(st, headers, err),
+    };
+    let answers = json!({
+        "entry": t.slug, "axioms": axioms, "status": status, "kernels": named,
+    });
+    let new = learn::NewFinding {
+        course: f.course,
+        task: f.task,
+        task_sha256: f.task_sha256,
+        kind: "registry",
+        subject: f.subject,
+        answers: &answers,
+        state,
+        detail: Some(&detail),
+        verification_id: t.verification_id,
+    };
+    match learn::add_finding(&st.db, l.id, &new).await {
+        Ok(row) => finding_reply(st, headers, &l, f.episode, &row, &differs),
+        Err(err) => db_error(st, headers, err),
+    }
+}
+
+/// How long one look at GitHub may take, its retries included.
+const GITHUB_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+/// A shorter wait when a progress read looks again, so that the page is not held up.
+const GITHUB_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What GitHub's answer means for a pull-request task: `waiting` while GitHub cannot be asked,
+/// then `solved` when `login` opened or reviewed it, as the task allows, and `wrong` otherwise.
+fn judge_pull_request(
+    answer: Option<Result<Option<crate::pulls::PullRequest>, crate::identity::ServiceError>>,
+    login: &str,
+    roles: &[String],
+) -> (&'static str, String) {
+    let opens = roles.iter().any(|r| r == "opened");
+    let reviews = roles.iter().any(|r| r == "reviewed");
+    match answer {
+        None | Some(Err(_)) => (
+            "waiting",
+            "GitHub did not answer. QED asks again the next time you open the course, and \
+             nothing counts as wrong meanwhile."
+                .into(),
+        ),
+        Some(Ok(None)) => (
+            "wrong",
+            "GitHub has no pull request at this address.".into(),
+        ),
+        Some(Ok(Some(pr))) => {
+            if opens && pr.author.eq_ignore_ascii_case(login) {
+                (
+                    "solved",
+                    format!("GitHub lists {login} as the author of this pull request."),
+                )
+            } else if reviews && pr.reviewers.iter().any(|r| r.eq_ignore_ascii_case(login)) {
+                (
+                    "solved",
+                    format!("GitHub lists a review by {login} on this pull request."),
+                )
+            } else if opens && reviews {
+                (
+                    "wrong",
+                    format!(
+                        "GitHub lists {} as the author and no review by {login}.",
+                        pr.author
+                    ),
+                )
+            } else if opens {
+                (
+                    "wrong",
+                    format!("GitHub lists {} as the author, not {login}.", pr.author),
+                )
+            } else {
+                (
+                    "wrong",
+                    format!("GitHub lists no review by {login} on this pull request."),
+                )
+            }
+        }
+    }
+}
+
+async fn pull_request_finding(
+    st: &AppState,
+    headers: &HeaderMap,
+    f: &Finding<'_>,
+    ask: &course::PullRequestAsk,
+) -> Response {
+    let l = match learner(st, headers, None).await {
+        Ok(l) => l,
+        Err(err) => return db_error(st, headers, err),
+    };
+    let login = match l.as_ref().and_then(|l| l.account.as_ref()) {
+        Some(a) => match learn::github_login(&st.db, a.id).await {
+            Ok(login) => login,
+            Err(err) => return db_error(st, headers, err),
+        },
+        None => None,
+    };
+    let (Some(l), Some(login)) = (l, login) else {
+        return fail(
+            st,
+            headers,
+            StatusCode::UNAUTHORIZED,
+            "github_required",
+            "Sign in with GitHub to check a pull request.",
+            "Sign in with the GitHub account that opened or reviewed it, then send the address again.",
+        );
+    };
+    let Some((owner, repo, number)) = crate::pulls::parse_url(f.subject) else {
+        return fail(
+            st,
+            headers,
+            StatusCode::BAD_REQUEST,
+            "bad_subject",
+            "This is not the address of a pull request on GitHub.",
+            &format!(
+                "Copy the address from the pull request's page, such as https://github.com/{}/pull/123.",
+                ask.repository
+            ),
+        );
+    };
+    if !format!("{owner}/{repo}").eq_ignore_ascii_case(&ask.repository) {
+        return fail(
+            st,
+            headers,
+            StatusCode::BAD_REQUEST,
+            "wrong_repository",
+            &format!("This pull request is not in {}.", ask.repository),
+            &format!("The task asks for a pull request in {}.", ask.repository),
+        );
+    }
+    let answer = tokio::time::timeout(GITHUB_WAIT, st.pulls.pull_request(&owner, &repo, number))
+        .await
+        .ok();
+    let (state, detail) = judge_pull_request(answer, &login, &ask.roles);
+    let answers = json!({"login": login, "repository": ask.repository, "number": number});
+    let new = learn::NewFinding {
+        course: f.course,
+        task: f.task,
+        task_sha256: f.task_sha256,
+        kind: "pull_request",
+        subject: f.subject,
+        answers: &answers,
+        state,
+        detail: Some(&detail),
+        verification_id: None,
+    };
+    match learn::add_finding(&st.db, l.id, &new).await {
+        Ok(row) => finding_reply(st, headers, &l, f.episode, &row, &[]),
+        Err(err) => db_error(st, headers, err),
+    }
+}
+
+/// Ask GitHub again about a learner's pull requests that wait: a few at a time, each at most
+/// once a minute, so that an outage does not hold up every page. Errors leave them waiting.
+async fn recheck_pull_requests(st: &AppState, l: &Learner) {
+    if l.account.is_none() {
+        return;
+    }
+    let waiting =
+        match learn::waiting_findings(&st.db, l.id, &st.course.slug, "pull_request", 3).await {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::warn!(error = %err, "learn: could not read waiting findings");
+                return;
+            }
+        };
+    for f in waiting {
+        if !st.finding_retry_due(f.id) {
+            continue;
+        }
+        let Some((_, _, task)) = st.course.task(&f.task) else {
+            continue;
+        };
+        let (Some(login), Some((owner, repo, number))) = (
+            f.answers.get("login").and_then(|v| v.as_str()),
+            crate::pulls::parse_url(&f.subject),
+        ) else {
+            continue;
+        };
+        let answer =
+            tokio::time::timeout(GITHUB_RECHECK, st.pulls.pull_request(&owner, &repo, number))
+                .await
+                .ok();
+        let (state, detail) = judge_pull_request(answer, login, &task.pull_request.roles);
+        if state != "waiting"
+            && let Err(err) = learn::settle_finding(&st.db, f.id, state, &detail).await
+        {
+            tracing::warn!(error = %err, "learn: could not settle a finding");
+        }
     }
 }

@@ -16,6 +16,8 @@ reasons for how checks, videos and guests work.
 | `/learn/lean-4-from-scratch/{episode}/{n}` | Task `n` in the Lean playground, with its statement |
 | `/learn/lean-4-from-scratch/{episode}/assignment.lean` | The episode's tasks as one file |
 | `/learn/lean-4-from-scratch/certificate` | What is left, and the claim form |
+| `POST /learn/lean-4-from-scratch/answers` | A questions task's answers (`task`, `q0`, `q1`, …) |
+| `POST /learn/lean-4-from-scratch/findings` | A registry trace (`task`, `subject`, `axioms`, `status`, `kernels`) or a pull request (`task`, `subject`) |
 | `/certificates/{ID}` | A certificate; `/certificates/{ID}.png` is its image |
 | `/og/learn/{episode}.png` | An episode's preview image, also the poster before the video loads |
 
@@ -126,6 +128,30 @@ priority than the registry's own work. Messages are shown with line numbers coun
 learner's first line. Faults are retried by the worker and the check waits meanwhile; a draft
 whose every attempt faulted is queued again when someone sends it. Learners' proofs are never
 published.
+
+## Questions, registry traces and pull requests
+
+A questions task counts when every answer is right, for the version of the task that was
+answered. A wrong answer is named by its number; the reply never says which option is right, and
+the page without the script keeps the learner's choices. An option's own explanation
+(`explanations`, one per option) shows once its question is answered right.
+
+A registry trace names an entry by the address of its page, its slug or its Lean name. QED
+compares the fields the task asks for with the entry's current public record, as its page shows
+it: the set of axioms, the status word, and the set of kernels the strip draws as accepted. The
+finding keeps the ID of that verification, so a later run of the entry does not change it.
+
+A pull request needs an account that signed in with GitHub. It counts when GitHub lists that
+login as its author or as a reviewer, as the task's `roles` allow, and the pull request is in the
+task's `repository`. QED asks GitHub's REST API with a 10-second timeout and three retries. When
+GitHub does not answer, the finding waits and nothing counts as wrong; the next progress read asks
+again, at most once a minute per finding.
+
+A check's JSON also lists each kernel's verdict on the run (`kernels`, as a theorem page's strip
+reads them) and what `#eval` printed in the learner's lines (`outputs`).
+
+A task verified before QED recorded closure hashes has a reference without a module graph. The
+next check of the task queues that reference again, and the check waits for it.
 
 ## Limits
 

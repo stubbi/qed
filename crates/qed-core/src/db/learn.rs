@@ -80,6 +80,7 @@ pub async fn for_guest(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Merged {
     pub episodes: i64,
+    /// Tasks done: Lean tasks solved, questions answered and findings solved.
     pub solved: i64,
     pub checks: i64,
 }
@@ -117,6 +118,13 @@ pub async fn merge(
             .bind(guest)
             .fetch_one(&mut *tx)
             .await?;
+    let answered: i64 = sqlx::query_scalar(
+        "select (select count(*) from learner_answers where learner_id = $1)
+              + (select count(*) from learner_findings where learner_id = $1 and state = 'solved')",
+    )
+    .bind(guest)
+    .fetch_one(&mut *tx)
+    .await?;
     let checks = sqlx::query("update learner_checks set learner_id = $2 where learner_id = $1")
         .bind(guest)
         .bind(to)
@@ -156,6 +164,21 @@ pub async fn merge(
     .bind(to)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "insert into learner_answers (learner_id, course, task, task_sha256, answered_at)
+         select $2, course, task, task_sha256, answered_at from learner_answers where learner_id = $1
+         on conflict (learner_id, course, task, task_sha256)
+         do update set answered_at = least(learner_answers.answered_at, excluded.answered_at)",
+    )
+    .bind(guest)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("update learner_findings set learner_id = $2 where learner_id = $1")
+        .bind(guest)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("delete from learners where id = $1")
         .bind(guest)
         .execute(&mut *tx)
@@ -163,7 +186,7 @@ pub async fn merge(
     tx.commit().await?;
     Ok(Merged {
         episodes,
-        solved,
+        solved: solved + answered,
         checks,
     })
 }
@@ -263,6 +286,9 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
     for &(c, _) in &drafts {
         retry_fault(pool, c).await?;
     }
+    if let Some(&(r, _)) = drafts.get(1) {
+        refresh_reference(pool, r).await?;
+    }
     let requirements =
         serde_json::to_value(s.requirements).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
     let id = sqlx::query_scalar(
@@ -327,6 +353,51 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
     tx.commit().await
 }
 
+/// Queue a task's reference draft again when its verification passed before QED recorded what
+/// the course's rules compare: closure hashes and the module graph (ADR 0014). Without them every
+/// check of the task would fault. A course draft's verification always has a module graph since,
+/// so a missing one marks an older run. The job asks for the graph this time.
+async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let stale: bool = sqlx::query_scalar(
+        "select exists (
+            select 1 from candidates c
+            join lateral (select id, result from verifications
+                          where candidate_id = c.id and visibility = 'private' and runner = 'qed'
+                          order by finished_at desc, id desc limit 1) v on true
+            where c.id = $1 and c.state = 'verified' and v.result = 'pass'
+              and not exists (select 1 from module_graphs g where g.verification_id = v.id))",
+    )
+    .bind(candidate)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !stale {
+        return Ok(());
+    }
+    // Both updates are conditional, so two checks sent at once queue the draft once.
+    let requeued = sqlx::query(
+        "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
+                         locked_by = null, lease_expires_at = null, updated_at = now(),
+                         priority = 300, payload = payload || '{\"course\": true}'
+         where idempotency_key = $1 and state in ('done', 'failed')",
+    )
+    .bind(job_key(candidate))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if requeued == 1 {
+        sqlx::query(
+            "update candidates set state = 'queued', reason = null, updated_at = now()
+             where id = $1 and state = 'verified'",
+        )
+        .bind(candidate)
+        .execute(&mut *tx)
+        .await?;
+        tracing::info!(%candidate, "learn: a reference verified before closure hashes is queued again");
+    }
+    tx.commit().await
+}
+
 /// A check as the episode page shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
@@ -343,6 +414,18 @@ pub struct Check {
     pub log_seq: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub settled_at: Option<DateTime<Utc>>,
+    /// Each kernel's verdict on the run, as the strip of a theorem page shows them; empty until
+    /// the check is settled.
+    pub kernels: Vec<KernelVerdict>,
+    /// What `#eval` printed in the learner's lines, from the build log.
+    pub outputs: Vec<String>,
+}
+
+/// One kernel's verdict on a check's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelVerdict {
+    pub name: String,
+    pub verdict: crate::read::kernels::Verdict,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,7 +479,7 @@ pub async fn check(
     if row.settled_at.is_none() {
         settle_one(pool, blobs, &mut row).await?;
     }
-    describe(pool, &row).await.map(Some)
+    describe(pool, blobs, &row).await.map(Some)
 }
 
 /// Settle every open check of a learner whose verification has finished.
@@ -418,7 +501,11 @@ pub async fn settle(
     Ok(())
 }
 
-async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
+async fn describe(
+    pool: &PgPool,
+    blobs: Option<&dyn BlobStore>,
+    row: &CheckRow,
+) -> Result<Check, sqlx::Error> {
     let (state, run): (String, Option<Uuid>) = sqlx::query_as(
         "select c.state, (select id from runs where candidate_id = c.id and visibility = 'private'
                           order by started_at desc, id desc limit 1)
@@ -451,6 +538,10 @@ async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
         }
         None => None,
     };
+    let (kernels, outputs) = match (row.settled_at, row.verification_id) {
+        (Some(_), Some(v)) => evidence(pool, blobs, row, v).await?,
+        _ => (Vec::new(), Vec::new()),
+    };
     let state = if row.settled_at.is_some() {
         "done"
     } else if state == "running" || run.is_some() {
@@ -469,7 +560,67 @@ async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
         log_seq,
         created_at: row.created_at,
         settled_at: row.settled_at,
+        kernels,
+        outputs,
     })
+}
+
+/// The kernels' verdicts on a settled check's run, read as a theorem page reads them, and what
+/// `#eval` printed in the learner's lines. The log is read only when those lines hold `#eval`.
+async fn evidence(
+    pool: &PgPool,
+    blobs: Option<&dyn BlobStore>,
+    row: &CheckRow,
+    verification: Uuid,
+) -> Result<(Vec<KernelVerdict>, Vec<String>), sqlx::Error> {
+    let (recorded, result, attestation): (serde_json::Value, String, serde_json::Value) =
+        sqlx::query_as("select kernels, result, attestation from verifications where id = $1")
+            .bind(verification)
+            .fetch_one(pool)
+            .await?;
+    let kernels = crate::read::kernels::from_json(&recorded)
+        .into_iter()
+        .map(|k| KernelVerdict {
+            name: k.name,
+            verdict: k.verdict,
+        })
+        .collect();
+    let (lines, region) = learner_lines(pool, row).await?;
+    let built = match result.as_str() {
+        "pass" => Built::Pass,
+        "fail" => Built::Fail,
+        _ => return Ok((kernels, Vec::new())),
+    };
+    if !region.contains("#eval") {
+        return Ok((kernels, Vec::new()));
+    }
+    let (messages, _) = build_log(pool, blobs, verification, &attestation, built).await?;
+    let outputs = messages
+        .into_iter()
+        .filter(|m| m.severity == learn_rules::Severity::Info && lines.contains(&m.line))
+        .map(|m| m.text)
+        .collect();
+    Ok((kernels, outputs))
+}
+
+/// The lines of a check's file the learner wrote, and their text.
+async fn learner_lines(pool: &PgPool, row: &CheckRow) -> Result<(Range<u32>, String), sqlx::Error> {
+    let source: Option<String> = sqlx::query_scalar(
+        "select payload #>> '{spec,revision,source,lean}' from candidates where id = $1",
+    )
+    .bind(row.candidate_id)
+    .fetch_one(pool)
+    .await?;
+    let lines = region_lines(row.proof_line, row.region_end);
+    let region = source
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| lines.contains(&(*i as u32 + 1)))
+        .map(|(_, l)| format!("{l}\n"))
+        .collect();
+    Ok((lines, region))
 }
 
 /// What the reference draft of a task says about its expected names.
@@ -664,21 +815,7 @@ async fn judge(
         Vec::new()
     };
     let declarations = declarations(pool, verification).await?;
-    let source: Option<String> = sqlx::query_scalar(
-        "select payload #>> '{spec,revision,source,lean}' from candidates where id = $1",
-    )
-    .bind(row.candidate_id)
-    .fetch_one(pool)
-    .await?;
-    let lines = region_lines(row.proof_line, row.region_end);
-    let region = source
-        .as_deref()
-        .unwrap_or("")
-        .lines()
-        .enumerate()
-        .filter(|(i, _)| lines.contains(&(*i as u32 + 1)))
-        .map(|(_, l)| format!("{l}\n"))
-        .collect();
+    let (lines, region) = learner_lines(pool, row).await?;
     // The log is read when it can decide: a failed build, or a task that wants no warnings.
     let (messages, log_complete) = if built == Built::Fail || req.clean {
         build_log(pool, blobs, verification, attestation, built).await?
@@ -848,17 +985,179 @@ pub async fn pass_quiz(
     Ok(())
 }
 
+/// Record that a learner answered every question of a task right, in the version of the task
+/// whose hash is `task_sha256`. The answers themselves are not kept.
+pub async fn answer(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    task: &str,
+    task_sha256: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into learner_answers (learner_id, course, task, task_sha256) values ($1, $2, $3, $4)
+         on conflict do nothing",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(task)
+    .bind(task_sha256)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What a learner found about a registry entry or a pull request, and what QED made of it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Finding {
+    pub id: Uuid,
+    pub task: String,
+    #[serde(skip)]
+    pub task_sha256: String,
+    /// `registry` or `pull_request`.
+    pub kind: String,
+    /// The entry or the pull request's address, as the learner gave it.
+    pub subject: String,
+    #[serde(skip)]
+    pub answers: serde_json::Value,
+    /// `solved` or `wrong`, which are final, or `waiting` while QED cannot look yet.
+    pub state: String,
+    pub detail: Option<String>,
+    /// The verification the finding was compared with.
+    pub verification_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+const FINDING_COLUMNS: &str = "id, task, task_sha256, kind, subject, answers, state, detail,
+     verification_id, created_at, settled_at";
+
+/// A finding to record.
+pub struct NewFinding<'a> {
+    pub course: &'a str,
+    pub task: &'a str,
+    pub task_sha256: &'a str,
+    /// `registry` or `pull_request`.
+    pub kind: &'a str,
+    pub subject: &'a str,
+    pub answers: &'a serde_json::Value,
+    /// `solved`, `wrong` or `waiting`.
+    pub state: &'a str,
+    pub detail: Option<&'a str>,
+    pub verification_id: Option<Uuid>,
+}
+
+/// Record a finding. One that is `solved` or `wrong` is settled now.
+pub async fn add_finding(
+    pool: &PgPool,
+    learner: Uuid,
+    f: &NewFinding<'_>,
+) -> Result<Finding, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "insert into learner_findings
+            (learner_id, course, task, task_sha256, kind, subject, answers, state, detail,
+             verification_id, settled_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 case when $8 in ('solved', 'wrong') then now() end)
+         returning {FINDING_COLUMNS}"
+    ))
+    .bind(learner)
+    .bind(f.course)
+    .bind(f.task)
+    .bind(f.task_sha256)
+    .bind(f.kind)
+    .bind(f.subject)
+    .bind(f.answers)
+    .bind(f.state)
+    .bind(f.detail)
+    .bind(f.verification_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// A learner's findings of `kind` that wait for QED to look again, oldest first.
+pub async fn waiting_findings(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    kind: &str,
+    limit: i64,
+) -> Result<Vec<Finding>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select {FINDING_COLUMNS} from learner_findings
+         where learner_id = $1 and course = $2 and kind = $3 and state = 'waiting'
+         order by created_at limit $4"
+    ))
+    .bind(learner)
+    .bind(course)
+    .bind(kind)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Settle a waiting finding as `solved` or `wrong`. A finding already settled stays as it is.
+pub async fn settle_finding(
+    pool: &PgPool,
+    id: Uuid,
+    state: &str,
+    detail: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update learner_findings set state = $2, detail = $3, settled_at = now()
+         where id = $1 and state = 'waiting' and $2 in ('solved', 'wrong')",
+    )
+    .bind(id)
+    .bind(state)
+    .bind(detail)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What a learner has done in a course.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Progress {
     /// Modules whose quiz the learner passed.
     pub quizzes: Vec<String>,
     pub watched: Vec<String>,
-    /// Task ID to when it was solved.
+    /// Lean task ID to when it was solved.
     pub solved: BTreeMap<String, DateTime<Utc>>,
+    /// Questions task ID to when every answer was right.
+    pub answered: BTreeMap<String, DateTime<Utc>>,
+    /// The learner's findings about entries and pull requests, newest first, for the current
+    /// versions of their tasks.
+    pub findings: Vec<Finding>,
     /// Checks still running, with their task.
     pub open: Vec<(Uuid, String)>,
 }
+
+impl Progress {
+    /// Whether a task is done: a Lean task solved, a questions task answered, or a finding
+    /// solved.
+    pub fn done(&self, task: &str) -> bool {
+        self.solved.contains_key(task)
+            || self.answered.contains_key(task)
+            || self
+                .findings
+                .iter()
+                .any(|f| f.task == task && f.state == "solved")
+    }
+}
+
+/// The GitHub login of an account, as GitHub named it when the account last signed in with it.
+pub async fn github_login(pool: &PgPool, account: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select login from account_logins where identity_id = $1 and provider = 'github'
+         order by seen_at desc limit 1",
+    )
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Findings a progress read returns at most.
+const FINDINGS: i64 = 200;
 
 /// What a learner has done. `statements` maps each task to the SHA-256 of its current text; a
 /// solution of an earlier version of a task does not count.
@@ -901,13 +1200,40 @@ pub async fn progress(
     .bind(course)
     .fetch_all(pool)
     .await?;
+    let answered: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "select task, task_sha256, answered_at from learner_answers
+         where learner_id = $1 and course = $2",
+    )
+    .bind(learner)
+    .bind(course)
+    .fetch_all(pool)
+    .await?;
+    let findings: Vec<Finding> = sqlx::query_as(&format!(
+        "select {FINDING_COLUMNS} from learner_findings
+         where learner_id = $1 and course = $2 order by created_at desc, id limit $3"
+    ))
+    .bind(learner)
+    .bind(course)
+    .bind(FINDINGS)
+    .fetch_all(pool)
+    .await?;
+    let current = |task: &str, sha: &str| statements.get(task).is_some_and(|s| s == sha);
     Ok(Progress {
         quizzes,
         watched,
         solved: solved
             .into_iter()
-            .filter(|(task, sha, _)| statements.get(task) == Some(sha))
+            .filter(|(task, sha, _)| current(task, sha))
             .map(|(task, _, at)| (task, at))
+            .collect(),
+        answered: answered
+            .into_iter()
+            .filter(|(task, sha, _)| current(task, sha))
+            .map(|(task, _, at)| (task, at))
+            .collect(),
+        findings: findings
+            .into_iter()
+            .filter(|f| current(&f.task, &f.task_sha256))
             .collect(),
         open,
     })
@@ -929,19 +1255,32 @@ pub async fn solved(
     course: &str,
     statements: &BTreeMap<String, String>,
 ) -> Result<Vec<Solved>, sqlx::Error> {
+    // Lean tasks with the log entry of their check, questions answered, and findings solved
+    // with the log entry of the verification they were compared with, if any.
     let rows: Vec<(String, String, DateTime<Utc>, Option<i64>)> = sqlx::query_as(
-        "select s.task, s.statement_sha256, s.solved_at, l.seq
-         from learner_solved s join learner_checks c on c.id = s.check_id
-         left join log_entries l on l.verification_id = c.verification_id
-         where s.learner_id = $1 and s.course = $2 order by s.solved_at, s.task",
+        "select task, sha, at, seq from (
+            select s.task, s.statement_sha256 as sha, s.solved_at as at, l.seq
+            from learner_solved s join learner_checks c on c.id = s.check_id
+            left join log_entries l on l.verification_id = c.verification_id
+            where s.learner_id = $1 and s.course = $2
+          union all
+            select task, task_sha256, answered_at, null::bigint from learner_answers
+            where learner_id = $1 and course = $2
+          union all
+            select f.task, f.task_sha256, f.settled_at, l.seq
+            from learner_findings f left join log_entries l on l.verification_id = f.verification_id
+            where f.learner_id = $1 and f.course = $2 and f.state = 'solved'
+         ) done order by at, task",
     )
     .bind(learner)
     .bind(course)
     .fetch_all(pool)
     .await?;
+    let mut seen = std::collections::BTreeSet::new();
     Ok(rows
         .into_iter()
         .filter(|(task, sha, ..)| statements.get(task) == Some(sha))
+        .filter(|(task, ..)| seen.insert(task.clone()))
         .map(|(task, _, solved_at, log_seq)| Solved {
             task,
             solved_at,

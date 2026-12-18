@@ -89,6 +89,10 @@ pub struct Question {
     pub answer: usize,
     /// Shown once answered.
     pub explanation: String,
+    /// Why each option is right or wrong, in the order of `options`; shown with a right answer.
+    /// Words only: they decide nothing, so a task without them keeps its hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explanations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -494,6 +498,12 @@ impl Course {
                 for (k, q) in t.questions.iter().enumerate() {
                     if q.options.len() < 2 || q.answer >= q.options.len() {
                         return bad(format!("{at}: question {} has no right option", k + 1));
+                    }
+                    if !q.explanations.is_empty() && q.explanations.len() != q.options.len() {
+                        return bad(format!(
+                            "{at}: question {} explains some options but not all",
+                            k + 1
+                        ));
                     }
                 }
                 return Ok(());
@@ -1080,6 +1090,7 @@ mod tests {
             options: vec!["a".into(), "b".into()],
             answer: 0,
             explanation: "-".into(),
+            explanations: vec![],
         };
         for m in c.modules.iter_mut() {
             m.quiz.push(quiz.clone());
@@ -1125,6 +1136,7 @@ mod tests {
             options: vec!["a".into(), "b".into()],
             answer: 2,
             explanation: "-".into(),
+            explanations: vec![],
         });
         assert!(c.validate().is_err());
     }
@@ -1311,6 +1323,10 @@ mod tests {
             // A question whose answer is not one of its options.
             r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions", "questions": [
                 {"prompt": "?", "options": ["a", "b"], "answer": 2, "explanation": "-"}]}"#,
+            // Explanations for some options only.
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions", "questions": [
+                {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-",
+                 "explanations": ["only a"]}]}"#,
             // Questions with none to ask.
             r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions"}"#,
             // Another kind's data on a task.

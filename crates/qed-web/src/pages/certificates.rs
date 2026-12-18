@@ -156,11 +156,7 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
         .into_iter()
         .filter(|p| !p.tasks.is_empty())
         .map(|p: Part| {
-            let solved = p
-                .tasks
-                .iter()
-                .filter(|t| progress.solved.contains_key(*t))
-                .count();
+            let solved = p.tasks.iter().filter(|t| progress.done(t)).count();
             let quizzes_left: Vec<String> = p
                 .quizzes
                 .iter()
@@ -170,7 +166,7 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
             let missing = p
                 .tasks
                 .iter()
-                .filter(|t| !progress.solved.contains_key(*t))
+                .filter(|t| !progress.done(t))
                 .take(5)
                 .map(|t| {
                     let (ep, n) = t.rsplit_once('.').unwrap_or((t, "1"));
@@ -307,7 +303,7 @@ pub async fn claim_post(
             Ok(p) => p,
             Err(e) => return PageError::Db(e).render(&st, &path),
         };
-    let complete = part.tasks.iter().all(|t| progress.solved.contains_key(t))
+    let complete = part.tasks.iter().all(|t| progress.done(t))
         && part.quizzes.iter().all(|q| progress.quizzes.contains(q))
         && !part.tasks.is_empty();
     if !complete {

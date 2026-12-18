@@ -218,7 +218,9 @@ fn result(name: &str, about: &'static str, k: &serde_json::Value) -> KernelResul
     }
 }
 
-fn normalise(name: &str) -> String {
+/// A kernel's name as one key, however it is written: `Lean default`, `lean-default`,
+/// `kernel:lean-default-4.36` and `leanchecker` are the same kernel.
+pub fn normalise(name: &str) -> String {
     // `kernel:lean-default-4.36` and `kernel:lean4lean-4.33.1` name the kernel and its toolchain.
     let name = name.strip_prefix("kernel:").unwrap_or(name);
     let name = name

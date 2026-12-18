@@ -512,6 +512,24 @@ const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.stat
     from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
 
+/// The slugs of public theorems with exactly this Lean name, at most `limit`, by slug.
+pub async fn public_slugs_named(
+    pool: &PgPool,
+    name: &str,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select t.slug from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         where (t.name collate \"C\") = $1 and t.visibility = 'public'
+         order by t.slug limit $2",
+    )
+    .bind(name)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// Listed theorems with any of these names, those in `prefer` first. One per name.
 pub async fn by_names(
     pool: &PgPool,
