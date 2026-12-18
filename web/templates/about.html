@@ -56,10 +56,10 @@
                 <h3>Check with independent kernels</h3>
                 <p>Several kernels re-check the declarations, each in a separate sandbox. Which verdicts count depends on the Lean version.</p>
                 <details class="qa-detail"><summary>Which kernels count</summary><div>
-                  <p>For Lean 4.36 and later, six kernels count: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron.</p>
+                  <p>Each Lean release has its own kernels. <a href="/toolchains">Lean versions</a> lists every release QED checks, the kernels whose verdicts count for it and the advisory ones.</p>
                   <p>For Lean 4.33.1, Lean's own kernel and lean4lean built for that version count. Without a library, they re-check every declaration loaded, including Lean's own.</p>
                   <p>With Mathlib, they re-check each module the run built, on top of library modules QED built from source. Before replay, QED checks that the module's list of names matches its declarations. No kernel of such a run checks the library itself, so QED does not list its results. A run can be listed once QED has replayed that library and the run names that replay.</p>
-                  <p>The Lean 4.36 kernels also run on Lean 4.33.1 exports in an advisory role. Their verdicts appear in the record and do not affect the result's status.</p>
+                  <p>Kernels built for another release can run in an advisory role. Their verdicts appear in the record and do not affect the result's status.</p>
                   <p>If a kernel that counts crashes or runs out of time or memory, it gives no verdict and the result is not listed. A kernel may decline an axiom it does not support. The result can then be listed only as conditional.</p>
                 </div></details>
               </div>

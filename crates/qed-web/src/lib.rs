@@ -261,6 +261,7 @@ pub fn app(st: Shared) -> Router {
         .route("/cli", get(|| async { moved("/connect#cli") }))
         .route("/about", get(pages::docs::about))
         .route("/press", get(pages::press::get))
+        .route("/toolchains", get(pages::toolchains::get))
         .route("/api", get(|| async { moved("/connect#api") }))
         .route("/data", get(|| async { moved("/connect#data") }))
         .route("/data/theorems.jsonl", get(seo::export_theorems))

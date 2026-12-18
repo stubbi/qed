@@ -248,11 +248,12 @@ use the hashed asset URLs. A public contact address can be set with `QED_PRESS_E
 | Header, interior pages | The search field | `/explore`; below 600 px a search icon |
 | Footer | About | `/about` |
 | Footer | Learn | `/learn`, which leads to the course |
+| Footer | Lean versions | `/toolchains`, the Lean releases QED checks and their kernels |
 | Footer | GitHub | The configured QED repository URL |
 
 Use plain text links. Keep the header quiet and aligned with the mark. The link of the current
 section, in the header or the footer, is underlined in ink and carries `aria-current="page"`.
-The home footer contains About, Learn and GitHub; the document footer adds Press. Keep it within the same viewport as the hero, aligned
+The home footer contains About, Learn and GitHub; the document footer adds Press and Lean versions. Keep it within the same viewport as the hero, aligned
 to the side gutter. The lower corner pause action is an accessibility control, separate from
 footer navigation.
 
@@ -835,7 +836,7 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
 | Signed-in Home and profile HTML | 49,152 bytes uncompressed each |
-| Shared stylesheet | 99,977 bytes uncompressed, as served |
+| Shared stylesheet | 101,500 bytes uncompressed, as served |
 | Site script | 34,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |

@@ -1,0 +1,112 @@
+{% extends "layout.html" %}
+{% block root %}qed-toolchains{% endblock %}
+{% block main %}
+    <header class="rc-head qa-gutter">
+      <p class="qa-label">Registry</p>
+      <h1>Lean versions</h1>
+      <p class="qa-lead">QED checks a proof with the kernels of the Lean release it pins. Each release has its own kernels, and a release that people pin is added. This page lists every release QED checks or has been asked to check. <span class="qa-square" aria-hidden="true"></span></p>
+      <nav class="tc-nav" aria-label="Lean versions by state">
+        <a href="#checked">Checked <span class="rc-count">{{ checked.len() }}</span></a>
+        <a href="#adding">Being added <span class="rc-count">{{ adding.len() }}</span></a>
+        <a href="#asked">Asked for <span class="rc-count">{{ asked.len() }}</span></a>
+        {%- if !not_checked.is_empty() %}
+        <a href="#not">Not checked <span class="rc-count">{{ not_checked.len() }}</span></a>
+        {%- endif %}
+      </nav>
+    </header>
+
+    <div class="rc-body qa-gutter">
+    <div class="rc-main">
+      <section class="rc-sec" aria-labelledby="checked">
+        <h2 id="checked">Checked</h2>
+        {%- if checked.is_empty() %}
+        <p class="rc-muted">QED checks no release yet.</p>
+        {%- else %}
+        <ul class="tc-list">
+        {%- for t in checked %}
+          <li><details id="{{ t.version }}">
+            <summary><span class="tc-v">{{ t.version }}</span>{% if t.latest %}<span class="rc-tag ok">Latest</span>{% endif %}<span class="tc-ks"><span class="strip" role="img" aria-label="{{ t.names }}" title="{{ t.names }}">{% for _ in 0..t.deciding %}<i class="k acc"></i>{% endfor %}{% for _ in 0..t.advisory %}<i class="k acc adv"></i>{% endfor %}</span>{{ t.summary }}</span><span class="tc-end"><span>{{ t.listed }} {{ t.listed_unit }}</span><span>{% if let Some(r) = t.last_run %}last run <time datetime="{{ r.2 }}" title="{{ r.1 }}">{{ r.0 }}</time>{% else %}no run yet{% endif %}</span></span>{% if t.dormant %}<span class="tc-note">Not used for {{ window_days }} days; runs start cold.</span>{% endif %}</summary>
+            <div class="rc-scroll">
+              <table class="rc-cmp">
+                <caption class="sr-only">Kernels of Lean {{ t.version }}</caption>
+                <thead><tr><th scope="col">Kernel</th><th scope="col">Version</th><th scope="col">Family</th><th scope="col">Role</th></tr></thead>
+                <tbody>
+                {%- for k in t.kernels %}
+                  <tr><th scope="row"><span class="strip" aria-hidden="true"><i class="k acc{% if !k.counts %} adv{% endif %}"></i></span> <code>{{ k.name }}</code></th><td>{{ k.version }}</td><td>{{ k.family }}</td><td>{{ k.role }}</td></tr>
+                {%- endfor %}
+                </tbody>
+              </table>
+            </div>
+            <p class="rc-caption">{% if t.advisory > 0 %}Advisory kernels are built for another release. Their verdicts are recorded and do not decide. {% endif %}{% if let Some(p) = t.profile %}Kernel profile <code>{{ p }}</code>.{% endif %}</p>
+          </details></li>
+        {%- endfor %}
+        </ul>
+        {%- endif %}
+      </section>
+
+      <section class="rc-sec" aria-labelledby="adding">
+        <h2 id="adding">Being added</h2>
+        {%- if adding.is_empty() %}
+        <p class="rc-muted">No release is being added now.</p>
+        {%- else %}
+        <ul class="tc-list">
+        {%- for t in adding %}
+          <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span></li>
+        {%- endfor %}
+        </ul>
+        {%- endif %}
+      </section>
+
+      <section class="rc-sec" aria-labelledby="asked">
+        <h2 id="asked">Asked for</h2>
+        {%- if asked.is_empty() %}
+        <p class="rc-muted">No other release has been asked for.</p>
+        {%- else %}
+        <ul class="tc-list">
+        {%- for t in asked %}
+          <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span><a class="tc-ask" href="/workspace">Ask with a proof<span class="sr-only"> on {{ t.version }}</span></a></li>
+        {%- endfor %}
+        </ul>
+        {%- endif %}
+        <p class="rc-caption">To ask for a release, push a proof that pins it. Each account counts once. <a href="/connect">Connect your agent</a></p>
+      </section>
+      {%- if !not_checked.is_empty() %}
+
+      <section class="rc-sec" aria-labelledby="not">
+        <h2 id="not">Not checked</h2>
+        <ul class="tc-list">
+        {%- for t in not_checked %}
+          <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span></li>
+        {%- endfor %}
+        </ul>
+      </section>
+      {%- endif %}
+    </div>
+
+    <aside class="rc-rail tc-rail" aria-label="About Lean versions">
+      <section class="rc-sec" aria-labelledby="tc-about">
+        <h2 id="tc-about">About</h2>
+        <p>A proof is checked by the kernels of the release in its <code>lean-toolchain</code> file. Its page names them.</p>
+        <p>A release is added when {{ wanted_at }} accounts ask for it within {{ window_days }} days. A release nobody used for {{ window_days }} days still runs on request.</p>
+        <p class="tc-more"><a href="/about#checks">How QED checks a proof</a></p>
+      </section>
+      <section class="rc-sec" aria-labelledby="tc-squares">
+        <h2 id="tc-squares">Squares</h2>
+        <ul class="rc-rows">
+          <li><span class="strip" aria-hidden="true"><i class="k acc"></i></span>A kernel that decides</li>
+          {%- if any_advisory %}
+          <li><span class="strip" aria-hidden="true"><i class="k acc adv"></i></span>An advisory kernel</li>
+          {%- endif %}
+        </ul>
+      </section>
+      <section class="rc-sec" aria-labelledby="tc-agents">
+        <h2 id="tc-agents">For agents</h2>
+        <ul class="rc-rows">
+          <li><a href="/api/v1/toolchains"><code>GET /api/v1/toolchains</code></a></li>
+          <li><span><code>list_toolchains</code> on the <a href="/connect#mcp">MCP server</a></span></li>
+        </ul>
+        <p class="rc-caption">Both return this list as JSON.</p>
+      </section>
+    </aside>
+    </div>
+{% endblock %}

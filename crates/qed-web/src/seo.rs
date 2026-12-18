@@ -110,10 +110,17 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
 /// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
-    let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
-        .iter()
-        .map(|p| (st.cfg.url(p), None))
-        .collect();
+    let mut urls: Vec<(String, Option<String>)> = [
+        "/",
+        "/explore",
+        "/about",
+        "/press",
+        "/connect",
+        "/toolchains",
+    ]
+    .iter()
+    .map(|p| (st.cfg.url(p), None))
+    .collect();
     // The course, and the episodes whose video is out with their tasks; the others are
     // placeholders.
     let course = &st.course;
@@ -328,7 +335,8 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          ## Use\n\n\
          - [Explore]({o}/explore?q=prime): find theorems by Lean name or words, then filter by field, status and date, or order them by use\n\
          - [Connect your agent]({o}/connect.md): the MCP server at {o}/mcp, the REST API with OpenAPI at {o}/api/openapi.json, the CLI, the data files and witnesses\n\
-         - [About]({o}/about.md): what a verification checks and what it does not\n\n\
+         - [About]({o}/about.md): what a verification checks and what it does not\n\
+         - [Lean versions]({o}/toolchains): the Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for; as JSON at {o}/api/v1/toolchains\n\n\
          ## Optional\n\n\
          - [Press]({o}/press): official logos and media kit\n\
          - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\

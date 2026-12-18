@@ -16,6 +16,7 @@ pub mod run;
 pub mod search;
 pub mod settings;
 pub mod theorem;
+pub mod toolchains;
 
 use askama::Template;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
