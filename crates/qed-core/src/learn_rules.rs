@@ -353,12 +353,10 @@ pub fn evaluate(
             }
         }
     }
+    // Only code counts: a line kept inside a comment or a string is not Lean the file runs.
+    let code = code_only(&rec.region);
     for line in &req.contains {
-        if !rec
-            .region
-            .lines()
-            .any(|l| as_written(l).trim() == line.trim())
-        {
+        if !code.lines().any(|l| as_written(l).trim() == line.trim()) {
             return outcome(
                 "changed",
                 format!(
@@ -1707,6 +1705,15 @@ mod tests {
         assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
         rec.region = "theorem qed_example_2 : 7 * 8 = 57 := by\n  decide\n".into();
         assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
+        // A line in a block comment or a string is not code.
+        rec.region =
+            "/-\ntheorem qed_example_1 : 7 * 8 = 56 := by\n-/\ntheorem t1 : True := trivial\n"
+                .into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
+        rec.region = "def s := \"\nexample : 7 * 8 = 56 := by\n\"\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "changed");
+        rec.region = "theorem qed_example_1 : 7 * 8 = 56 := by -- the first\n  decide\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
     }
 
     #[test]
@@ -2343,7 +2350,9 @@ mod tests {
 
     #[test]
     fn named_errors_of_lean_4_36_are_read() {
-        // Captured from `lean Main.lean` of leanprover/lean4:v4.36.0 in the verifier image.
+        // The first three lines are captured from `lean Main.lean` of leanprover/lean4:v4.36.0
+        // in the verifier image. The last two are constructed: a named error in Lake's form
+        // (Lake 4.36 drops the name), and a severity whose name is not a Lean name.
         let log = "Main.lean:3:2: error: omega could not prove the goal:\n\
                    Main.lean:4:28: error(lean.unknownIdentifier): Unknown identifier `foo`\n\
                    Main.lean:5:17: error(lean.unknownIdentifier): Unknown constant `Nat.foo`\n\

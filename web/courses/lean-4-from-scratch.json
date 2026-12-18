@@ -1134,7 +1134,7 @@
    "tasks": [
     {
      "stars": 2,
-     "title": "Associativity, without Nat.add_assoc",
+     "title": "Associativity by induction, without Nat.add_assoc",
      "at": "3:24",
      "starter": "-- without Nat.add_assoc\ntheorem add_assoc_ex (x y z : Nat) :\n    x + y + z = x + (y + z) := by\n  sorry",
      "after": "example (x y z : Nat) :\n    x + y + z = x + (y + z) := add_assoc_ex x y z",
@@ -1352,6 +1352,14 @@
      "title": "Six goals, one tactic each",
      "at": "6:19",
      "starter": "-- Finish each goal with decide, omega or simp.\nexample : 7 * 8 = 56 := by\n  sorry\nexample (n : Nat) (h : n + 3 = 10) : n = 7 := by\n  sorry\nexample (x y : Nat) (h : x ≤ y) : x < y + 1 := by\n  sorry\nexample (x y : Nat) : (x + 0) * (y * 1) = x * y := by\n  sorry\nexample (x y : Nat) (h : y = x) : x * y = y * y := by\n  sorry\nexample : 2 ^ 8 - 1 = 255 := by\n  sorry",
+     "expect": [
+      "qed_example_1",
+      "qed_example_2",
+      "qed_example_3",
+      "qed_example_4",
+      "qed_example_5",
+      "qed_example_6"
+     ],
      "require": {
       "clean": true,
       "contains": [
