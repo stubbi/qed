@@ -29,12 +29,12 @@ earlier ones, and the environment each ran in.
    Building runs the project's own code, including lakefiles, macros and `initialize`.
    The worker treats its output as untrusted.
 2. **Export.** `lean4export` writes the compiled environment of each module, as Lean's import loads
-   it. The trusted side and the v4.36 kernels read the export. On v4.33.1 the counted kernels read
+   it. The trusted side and the six bundled kernels read the export. On v4.33.1 the counted kernels read
    the compiled modules, after `qed-modcheck` has refused any module whose names and constants
    disagree (ADR 0005).
-3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
+3. **Kernel replay.** From Lean v4.35 every kernel QED runs re-checks every declaration of the
    export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda,
-   lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.36, per PISA's
+   lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.35, per PISA's
    acceptance docs). On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
    module the run wrote (in the core environment, its whole import closure); the v4.36 kernels run
    beside them and are shown as advisory. A declaration

@@ -1086,7 +1086,7 @@ alone, at its full limits, in a run of its own.
 
 ## Exports
 
-`qed-export` is a small Lean program built against each toolchain (`deploy/lean/`). From v4.36 it
+`qed-export` is a small Lean program built against each toolchain (`deploy/lean/`). From v4.35 it
 uses the `LeanExport` library that Lean bundles; for older toolchains it uses `lean4export` at the
 tag that matches (v4.33.0 for v4.33.1). It writes the module's own constants and their closure in
 format 3.1.0. `--also <names>` adds constants (the comparator's primitives). `--describe-out FILE`
@@ -1226,9 +1226,10 @@ statement and ends in a fault, never in a rejection of the solution.
 Each environment has a measured kernel profile. Only counted kernels decide the result. Advisory
 kernels run, and their verdicts are in the attestation, but they do not decide.
 
-### Lean v4.36.0 and later: `v4.36-six`
+### Lean v4.35.0, v4.36.0 and v4.37.1: `v4.35-six`, `v4.36-six`, `v4.37-six`
 
-All six kernels that Lean bundles, each on the export, each in its own step, all counted:
+Each of these releases bundles six kernels, and its environment runs that release's own six. The
+profile names the release. All six kernels, each on the export, each in its own step, all counted:
 `leanchecker --from-export` (Lean's kernel), `leanchecker-paranoid`, `lean4lean --import`, `nanoda`,
 `con-leche`, `con-ron`; and `lake comparator` for pairs, counted. A kernel rejects with exit code 1;
 `nanoda` rejects by panicking (101) and `lean4lean` by aborting (134). QED cannot tell those from a
@@ -1257,6 +1258,41 @@ closed; QED checks that before writing the file, and an export where a kept decl
 one is refused. The step records how many it left out (`left_out_unsafe`, `left_out_partial`) and
 the SHA-256 of what it checked (`checked_export_sha256`). None of them is listed. A `partial def`
 is listed by the safe opaque constant Lean makes for it, which the kernels do check.
+
+**What each release ships.** Read from the release tarballs, each pinned by the SHA-256 that
+GitHub's release asset digest also gives:
+
+| Release | Tarball SHA-256 | nanoda | Sources that differ from v4.36.0 |
+| --- | --- | --- | --- |
+| v4.35.0 | `7289597a…97268f6d` | 0.4.19 | none of `LeanExport/Basic.lean`, `LeanChecker.lean`, `Lake/CLI/Check.lean` |
+| v4.36.0 | `2b7ab1ed…b2dea6eb` | 0.4.17 | (the reference) |
+| v4.37.1 | `dd354d8f…8873bea1` | 0.4.31 | `LeanChecker.lean`, `Lake/CLI/Check.lean` |
+
+`qed-export` imports only `LeanExport/Basic.lean`, which is the same file in all three. In v4.37.1,
+`LeanChecker.lean` changed only its `--fresh` replay, which these profiles do not use. The
+comparator in v4.37.1 adds a JSON report (`--json`, which QED does not pass), passes
+`LEAN_NUM_THREADS` to its children, and refuses an external kernel that has the name of one it
+runs itself. Its list of primitives is the one of v4.36.0, and its exit codes have the same meaning.
+
+**Measured on each release's own `Init`.** `qed-verify env-replay --root Init` exports all of `Init`
+with the release's `qed-export` and runs each kernel of the environment on it, as a run does
+(`scripts/qualify-environments.sh`, CI run 50370637035 on a GitHub-hosted 4-vCPU runner, the three
+releases side by side). Every kernel accepted. Wall time, CPU time and peak memory:
+
+| Step | v4.35.0 | v4.36.0 | v4.37.1 |
+| --- | --- | --- | --- |
+| export of `Init` | 18 s, 18 s, 964 MiB | 19 s, 18 s, 962 MiB | 16 s, 16 s, 1,012 MiB |
+| `leanchecker` | 78 s, 78 s, 733 MiB | 55 s, 55 s, 739 MiB | 71 s, 71 s, 743 MiB |
+| `leanchecker-paranoid` | 92 s, 92 s, 763 MiB | 63 s, 63 s, 766 MiB | 83 s, 83 s, 763 MiB |
+| `nanoda` | 28 s, 48 s, 417 MiB | 24 s, 46 s, 465 MiB | 31 s, 53 s, 474 MiB |
+| `lean4lean` | 103 s, 102 s, 665 MiB | 103 s, 103 s, 668 MiB | 91 s, 90 s, 669 MiB |
+| `con-leche --jobs=2` | 62 s, 89 s, 468 MiB | 74 s, 110 s, 581 MiB | 34 s, 51 s, 455 MiB |
+| `con-ron --jobs=2` | 29 s, 43 s, 610 MiB | 89 s, 130 s, 1,050 MiB | 25 s, 34 s, 422 MiB |
+
+The runs shared four cores, so wall times vary by up to a third between runs; an earlier run of
+v4.35.0 and v4.37.1 alone took 49 to 82 s for Lean's kernels and lean4lean. The same CI job passes
+the corpus's good pair and the project cases through all six kernels and the comparator in each
+environment (`scripts/smoke-image.sh`), and runs the attack and statement corpora in each.
 
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
@@ -1899,5 +1935,5 @@ Results are in [engine-status.md](engine-status.md).
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
   as given (ADR 0005).
 - A kernel bug shared by every counted kernel would pass. Six independent kernels make that unlikely
-  for v4.36; for v4.33.1 the counted set is two (Lean's kernel and lean4lean), which is weaker, and
+  for v4.35.0, v4.36.0 and v4.37.1; for v4.33.1 the counted set is two (Lean's kernel and lean4lean), which is weaker, and
   the attestation says so.

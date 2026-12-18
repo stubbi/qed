@@ -569,7 +569,7 @@ qed-worker sign-head && qed-worker verify-log
 ```
 
 The attack corpus needs a toolchain and an environment file. Run it once per toolchain profile;
-on v4.36.0 the comparator counts, and only there does it decide a pair:
+from v4.35.0 the comparator counts, and on v4.33.1 it is advisory:
 
 ```
 QED_TEST_ENV=/path/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
@@ -579,6 +579,40 @@ QED_TEST_ENV=/path/env-test-v4.36.0-core.json cargo test -p qed-verify --test at
 The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparator's own source
 (`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
 primitive fails there first.
+
+CI does this in the verify image for every core environment a pull request adds or changes
+(`scripts/qualify-environments.sh`, in the job `image (verify)`). It also replays the release's own
+`Init` with every kernel of the environment, and its log gives each kernel's verdict, time and
+memory.
+
+### Add a Lean release
+
+A release from v4.35.0 on ships the six kernels, `LeanExport` and `lake comparator`. Serving one
+takes one pull request:
+
+1. Download `lean-<version>-linux.tar.zst` from the release, measure its SHA-256, and compare it with
+   the asset digest GitHub gives (`gh api repos/leanprover/lean4/releases/tags/v<version>`).
+2. Unpack it in a new directory. Check that `bin/` holds `leanchecker`, `leanchecker-paranoid`,
+   `lean4lean`, `nanoda_bin`, `con-leche` and `con-ron`, and read nanoda's version from the binary
+   (`strings bin/nanoda_bin | grep 'nanoda_bin 0'`). Compare `src/lean/LeanExport/Basic.lean` and
+   `src/lean/lake/Lake/CLI/Check.lean` with those of the newest release QED serves; a change to
+   either is read before the release is added.
+3. In `deploy/verify/Dockerfile`, add the `LEAN_<version>_SHA256` pin, the version to the download
+   loop and the `build.sh` loop, and one `COPY` per toolchain directory and per `qed-export` binary.
+4. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
+   its paths, versions, nanoda's version and the profile `v<major>.<minor>-six`.
+5. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
+   to `SMOKE_ORDER` in `scripts/tests/mutate.py` and to the count in
+   `the_verify_images_environments_name_its_paths` (`crates/qed-verify/src/env.rs`).
+6. Open the pull request. The verify image job builds the image, smoke-tests it and qualifies the
+   new environment. Add the `qed-modcheck` SHA-256 that the build log prints to
+   `deploy/verify/keyed-binaries.sha256`.
+7. Record the qualification's `Init` measurements in `docs/verification.md`, "Kernels per
+   toolchain". If any kernel rejects or faults on `Init`, or the corpus fails, the release is not
+   added.
+
+The worker reads every environment file in the image, so the release is served once the image is
+deployed.
 
 ### Check step Jobs with runsc
 
