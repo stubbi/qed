@@ -22,7 +22,7 @@
           <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if let Some(w) = p.latest %}<span class="hm-{{ w.tone }}">{% if w.tone == "ok" %}<i class="xp-mark" aria-hidden="true"></i>{% endif %}{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
           {%- endfor %}
           {%- if let Some(a) = all_projects %}
-          <li><a href="{{ page }}/projects">{{ a }}</a></li>
+          <li><a href="{{ page }}?tab=projects">{{ a }}</a></li>
           {%- endif %}
         </ul>
         {%- endif %}

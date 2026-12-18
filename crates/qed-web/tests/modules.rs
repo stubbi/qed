@@ -722,7 +722,8 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
         format!("https://qedsquare.com/v/{earlier}")
     );
 
-    let page = a.get(&format!("/t/{slug}")).await;
+    let address = theorem_page(&db.pool, &slug).await;
+    let page = a.get(&address).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
         page.body
@@ -737,7 +738,7 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
         page.body
             .contains("Later checks use the reused module if they run.")
     );
-    let markdown = a.get(&format!("/t/{slug}.md")).await;
+    let markdown = a.get(&format!("{address}.md")).await;
     assert_eq!(markdown.status, StatusCode::OK);
     assert!(
         markdown

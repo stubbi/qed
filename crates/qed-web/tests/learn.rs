@@ -966,13 +966,13 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     let own = site.req("GET", &at, &[("cookie", &session)], None).await;
     assert!(own.body.contains("Only you see this"));
     assert_eq!(own.headers[header::CACHE_CONTROL], "private, no-store");
-    let profile = site.get("/noor/certificates").await;
+    let profile = site.get("/noor?tab=certificates").await;
     assert!(profile.body.contains("pf-badges"), "{}", profile.body);
     assert!(
         site.get("/noor")
             .await
             .body
-            .contains("href=\"/noor/certificates\"")
+            .contains("href=\"/noor?tab=certificates\"")
     );
     assert!(profile.body.contains(&format!("href=\"{at}\"")));
 
@@ -987,7 +987,7 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     assert!(hide.status.is_redirection());
     assert!(
         !site
-            .get("/noor/certificates")
+            .get("/noor?tab=certificates")
             .await
             .body
             .contains("pf-badges")

@@ -31,9 +31,18 @@ async fn the_site_the_api_and_mcp() {
             .iter()
             .map(|s| s.to_string())
             .collect();
-    indexable.extend(links(&home.body, "/t/"));
+    // Theorems are linked at their old `/t/` addresses still, which move to their own.
+    let mut theorems = links(&home.body, "/t/");
     let explore = a.get("/explore").await;
-    indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
+    theorems.extend(links(&explore.body, "/t/").into_iter().take(15));
+    let mut moved_to = BTreeSet::new();
+    for old in &theorems {
+        let r = a.get(old).await;
+        assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "{old}");
+        moved_to.insert(r.headers[header::LOCATION].to_str().unwrap().to_string());
+    }
+    let theorems = moved_to;
+    indexable.extend(theorems.iter().cloned());
     // AGENTS.md, "Search and agents": titles and descriptions differ on every indexable page, and
     // every entry and the pages agents read first link their Markdown copy.
     let mut titles = std::collections::BTreeMap::new();
@@ -53,7 +62,7 @@ async fn the_site_the_api_and_mcp() {
         if let Some(other) = descriptions.insert(desc.to_string(), path.clone()) {
             panic!("{path} and {other} share the description {desc:?}");
         }
-        if path.starts_with("/t/") || path == "/connect" {
+        if theorems.contains(path) || path == "/connect" {
             assert!(
                 r.body
                     .contains("<link rel=\"alternate\" type=\"text/markdown\""),
@@ -86,7 +95,9 @@ async fn the_site_the_api_and_mcp() {
         !unlisted.is_empty(),
         "the fixtures should include unlisted theorems"
     );
-    hidden.extend(unlisted.iter().map(|s| qed_web::util::slug_path(s)));
+    for slug in &unlisted {
+        hidden.insert(theorem_page(&db.pool, slug).await);
+    }
     for path in &hidden {
         let r = a.get(path).await;
         check_head(path, &r, false);
@@ -104,9 +115,14 @@ async fn the_site_the_api_and_mcp() {
     }
 
     // Errors are pages with noindex and a 404.
-    let r = a.get("/t/mathlib/No.such.theorem").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    assert!(r.body.contains("noindex"));
+    for path in [
+        "/t/mathlib/No.such.theorem",
+        "/leanprover-community/mathlib4/No.such.theorem",
+    ] {
+        let r = a.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(r.body.contains("noindex"), "{path}");
+    }
     let r = a.get("/no/such/page").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
@@ -146,7 +162,7 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "GET",
-            "/t/mathlib/Nat.exists_infinite_primes",
+            "/leanprover-community/mathlib4/Nat.exists_infinite_primes",
             &[("accept", "text/markdown")],
             None,
         )
@@ -158,7 +174,9 @@ async fn the_site_the_api_and_mcp() {
             .starts_with("text/markdown")
     );
     assert!(r.body.starts_with("# Nat.exists_infinite_primes"));
-    let r = a.get("/t/mathlib/Nat.exists_infinite_primes.md").await;
+    let r = a
+        .get("/leanprover-community/mathlib4/Nat.exists_infinite_primes.md")
+        .await;
     assert!(r.body.contains("```lean"));
     for md in ["/index.md", "/about.md", "/connect.md"] {
         let r = a.get(md).await;
@@ -519,7 +537,7 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "GET",
-            "/t/mathlib/Nat.exists_infinite_primes",
+            "/leanprover-community/mathlib4/Nat.exists_infinite_primes",
             &[("accept-encoding", "br")],
             None,
         )
@@ -529,7 +547,10 @@ async fn the_site_the_api_and_mcp() {
         "theorem page is {} bytes compressed",
         r.bytes
     );
-    let r = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
+    let r = a
+        .get("/leanprover-community/mathlib4/Nat.exists_infinite_primes")
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
     assert!(
         r.millis < PAGE_BUDGET_MS,
         "theorem page took {} ms",
@@ -545,7 +566,11 @@ async fn the_site_the_api_and_mcp() {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
     }
-    let plan: serde_json::Value = sqlx::query_scalar("explain (format json) select * from theorems where slug = 'mathlib/Nat.exists_infinite_primes'")
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "explain (format json) select * from theorems
+         where project_id = (select id from projects where address = 'leanprover-community/mathlib4')
+           and name = 'Nat.exists_infinite_primes'",
+    )
         .fetch_one(&db.pool)
         .await
         .expect("plan");
@@ -971,7 +996,8 @@ async fn only_the_compilers_axiom_reads_as_native_decide() {
     .fetch_one(pool)
     .await
     .expect("a theorem proved with native_decide");
-    let page = || async { a.get(&qed_web::util::slug_path(&slug)).await.body };
+    let address = theorem_page(pool, &slug).await;
+    let page = || async { a.get(&address).await.body };
     const NATIVE: &str = "The proof uses native_decide";
     const OWN: &str = "source declares this axiom.";
     let p = page().await;
@@ -1256,11 +1282,11 @@ async fn profiles_in_the_sitemap_and_within_budget() {
     // Budgets: HTML under 48 KB, and a server time within the page budget.
     for path in [
         "/leanprover-community",
-        "/leanprover-community/results",
-        "/leanprover-community/projects",
+        "/leanprover-community?tab=results",
+        "/leanprover-community?tab=projects",
         "/heavy-sm",
-        "/heavy-sm/projects",
-        "/heavy-sm/results",
+        "/heavy-sm?tab=projects",
+        "/heavy-sm?tab=results",
         "/ada-sm",
     ] {
         let r = a.get(path).await;

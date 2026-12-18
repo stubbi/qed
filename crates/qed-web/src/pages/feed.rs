@@ -322,7 +322,7 @@ fn item(e: &Event, pics: &Pictures) -> Item {
             let more = (!owner.is_empty() && (*more_than || *count > shown)).then(|| {
                 (
                     format!("All results of {owner}"),
-                    format!("{}/results", owners::page(owner)),
+                    super::profile::Sub::Results.path(&owners::page(owner)),
                 )
             });
             Item {

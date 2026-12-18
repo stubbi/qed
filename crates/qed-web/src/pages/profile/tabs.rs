@@ -117,7 +117,7 @@ pub(super) async fn page(
             let next = if more {
                 rows.last()
                     .and_then(|r| RecentKey::of(r, Sort::FirstVerified))
-                    .map(|k| format!("{path}?after={}", util::q(&k.encode())))
+                    .map(|k| util::with_query(&path, "after", &k.encode()))
             } else {
                 None
             };
@@ -262,7 +262,7 @@ fn paged(mut people: Vec<Person>, path: &str) -> (Vec<PersonView>, Option<String
     let next = if more {
         people
             .last()
-            .map(|p| format!("{path}?after={}", util::q(&p.handle)))
+            .map(|p| util::with_query(path, "after", &p.handle))
     } else {
         None
     };

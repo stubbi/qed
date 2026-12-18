@@ -133,6 +133,10 @@ pub fn app(st: Shared) -> Router {
         )
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
+        // A nested router's fallback is tried only when no route of the site matches, and the
+        // site's `/{page}/{*rest}` matches every deeper path. As a route, after `route_layer`
+        // as the fallback is, an unknown endpoint keeps its JSON error.
+        .route("/{*rest}", any(api::not_found))
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
         .layer(
             CorsLayer::new()
@@ -158,7 +162,7 @@ pub fn app(st: Shared) -> Router {
     Router::new()
         .route("/", get(pages::home::get))
         .route("/index.md", get(pages::home::markdown_get))
-        .route("/t/{project}/{*name}", get(pages::theorem::get))
+        .route("/t/{project}/{*name}", get(pages::theorem::moved_from_slug))
         .route("/r/{id}", get(native::page))
         .route("/r/{id}/source.json", get(native::download))
         .route("/r/{id}/theorems/{*name}", get(proof_graph::page))
@@ -268,8 +272,7 @@ pub fn app(st: Shared) -> Router {
         .route("/data/log.jsonl", get(seo::export_log))
         .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
-        .route("/{page}/{tab}", get(profile_tab))
-        .route("/{page}/avatar/{file}", get(avatar::serve))
+        .route("/{page}/{*rest}", get(under_page))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
         .route("/sitemap.xml", get(seo::sitemap_index))
@@ -288,7 +291,8 @@ pub fn app(st: Shared) -> Router {
         .route("/favicon.ico", get(og::favicon_ico))
         .route("/og/site.png", get(og::site))
         .route("/og/t/{project}/{file}", get(og::theorem))
-        .route("/badge/{project}/{*name}", get(badge))
+        .route("/og/{*path}", get(og::theorem_at))
+        .route("/badge/{*path}", get(badge))
         .route("/static/{*path}", get(static_file))
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(api::openapi))
@@ -362,33 +366,30 @@ async fn root_file(
     Query(q): Query<pages::profile::ProfileQuery>,
     headers: HeaderMap,
 ) -> Response {
+    // `?tab=` picks a page under the profile; an unknown tab is the overview, as on GitHub.
+    let sub = q
+        .tab
+        .as_deref()
+        .and_then(pages::profile::Sub::tab)
+        .unwrap_or(pages::profile::Sub::Overview);
     if let Some(handle) = page.strip_prefix('@') {
         // `/@name` was the address of every profile. A name of a QED page keeps it.
         let name = handle.strip_suffix(".md").unwrap_or(handle);
         if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
-            return pages::profile::get(
-                st,
-                handle,
-                false,
-                pages::profile::Sub::Overview,
-                q,
-                &headers,
-            )
-            .await;
+            return pages::profile::get(st, handle, false, sub, q, &headers).await;
         }
-        let mut to = qed_core::read::owners::page(name);
+        let mut to = sub.path(&qed_core::read::owners::page(name));
         if name.len() != handle.len() {
             to.push_str(".md");
         }
         if let Some(after) = &q.after {
-            to.push_str(&format!("?after={}", util::q(after)));
+            to = util::with_query(&to, "after", after);
         }
         return moved(&to);
     }
     let handle = page.strip_suffix(".md").unwrap_or(&page);
     if qed_core::read::owners::valid_login(handle) && !qed_core::names::is_reserved(handle) {
-        return pages::profile::get(st, &page, true, pages::profile::Sub::Overview, q, &headers)
-            .await;
+        return pages::profile::get(st, &page, true, sub, q, &headers).await;
     }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;
@@ -406,37 +407,148 @@ async fn root_file(
     .await
 }
 
-/// `/{handle}/{tab}`: the pages under a profile (`pages::profile::Sub`). Routes of the site's own
-/// pages, such as `/learn/{slug}`, have a fixed first segment and win over this one.
-async fn profile_tab(
+/// `/{page}/{*rest}`: everything under a first segment that is not a route of its own. In order:
+/// a profile's pictures and files (`avatar/{file}`, `cite.bib`, `cite.json`, `feed.xml`), then the
+/// project, theorem or run list the path names (`qed_core::read::resolve`), then the old addresses
+/// of profile tabs, which moved to `?tab=`. Routes of the site's own pages, such as
+/// `/learn/{slug}`, have a fixed first segment and win over this one.
+async fn under_page(
     State(st): State<Shared>,
-    Path((page, tab)): Path<(String, String)>,
+    uri: Uri,
     Query(q): Query<pages::profile::ProfileQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let not_found = |st| {
-        let uri =
-            Uri::try_from(format!("/{}/{}", util::seg(&page), util::seg(&tab))).unwrap_or_default();
-        fallback(State(st), uri)
+    let Some(segments) = util::segments(uri.path()) else {
+        return fallback(State(st), uri).await;
     };
-    let Some(sub) = pages::profile::Sub::parse(&tab) else {
-        return not_found(st).await;
+    let (page, rest) = match segments.split_first() {
+        Some((page, rest)) => (page.clone(), rest),
+        None => return fallback(State(st), uri).await,
     };
-    if let Some(name) = page.strip_prefix('@') {
-        // `/@name/...` is kept only by a name of a QED page, as `/@name` is.
-        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
-            return pages::profile::get(st, name, false, sub, q, &headers).await;
+    match rest {
+        [a, file] if a == "avatar" => {
+            return avatar::serve(State(st), Path((page, file.clone()))).await;
         }
-        let mut to = format!("{}/{tab}", qed_core::read::owners::page(name));
-        if let Some(after) = &q.after {
-            to.push_str(&format!("?after={}", util::q(after)));
+        [file] => {
+            if let Some(sub) = pages::profile::Sub::file(file) {
+                return profile_file(st, &uri, &page, sub, q, &headers).await;
+            }
+        }
+        _ => {}
+    }
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await {
+        Ok(Some(found)) => return resolved(st, &uri, &parts, found, &headers).await,
+        Ok(None) => {}
+        Err(e) => return pages::PageError::Db(e).render(&st, uri.path()),
+    }
+    if let [tab] = rest
+        && let Some(sub) = pages::profile::Sub::tab(tab)
+        && let Some(to) = moved_tab(&page, sub, &q)
+    {
+        return to;
+    }
+    fallback(State(st), uri).await
+}
+
+/// The page a resolved path names. A path whose owner or repository is spelled in another case
+/// moves to the stored spelling first.
+async fn resolved(
+    st: Shared,
+    uri: &Uri,
+    parts: &[&str],
+    found: qed_core::read::resolve::Resolved,
+    headers: &HeaderMap,
+) -> Response {
+    use qed_core::read::resolve::Resolved;
+    let address = match &found {
+        Resolved::Project { address, .. }
+        | Resolved::Theorem { address, .. }
+        | Resolved::ProjectRuns { address, .. } => address,
+    };
+    let depth = address.split('/').count();
+    let given = qed_core::address::address_of_path(parts[0])
+        .map(|owner| std::iter::once(owner).chain(parts[1..depth].iter().copied()))
+        .map(|p| p.collect::<Vec<_>>().join("/"));
+    if given.as_deref() != Some(address.as_str()) {
+        // The rest of the path as it came, after the project's segments.
+        let tail: String = uri
+            .path()
+            .split('/')
+            .skip(1 + depth)
+            .map(|s| format!("/{s}"))
+            .collect();
+        let mut to = format!("{}{tail}", qed_core::address::project_path(address));
+        if let Some(query) = uri.query() {
+            to.push('?');
+            to.push_str(query);
         }
         return moved(&to);
     }
-    if qed_core::read::owners::valid_login(&page) && !qed_core::names::is_reserved(&page) {
-        return pages::profile::get(st, &page, true, sub, q, &headers).await;
+    match found {
+        Resolved::Theorem {
+            project_id,
+            address,
+            name,
+        } => pages::theorem::at_address(&st, project_id, &address, &name, headers).await,
+        // The project page and its run list come with the project page.
+        Resolved::Project { .. } | Resolved::ProjectRuns { .. } => {
+            fallback(State(st), uri.clone()).await
+        }
     }
-    not_found(st).await
+}
+
+/// `/{name}/cite.bib`, `/{name}/cite.json` and `/{name}/feed.xml`.
+async fn profile_file(
+    st: Shared,
+    uri: &Uri,
+    page: &str,
+    sub: pages::profile::Sub,
+    q: pages::profile::ProfileQuery,
+    headers: &HeaderMap,
+) -> Response {
+    if let Some(name) = page.strip_prefix('@') {
+        // `/@name/...` is kept only by a name of a QED page, as `/@name` is.
+        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
+            return pages::profile::get(st, name, false, sub, q, headers).await;
+        }
+        return moved(&with_after(
+            &sub.path(&qed_core::read::owners::page(name)),
+            &q,
+        ));
+    }
+    if qed_core::read::owners::valid_login(page) && !qed_core::names::is_reserved(page) {
+        return pages::profile::get(st, page, true, sub, q, headers).await;
+    }
+    fallback(State(st), uri.clone()).await
+}
+
+/// Where the old address `/{page}/{tab}` of a profile tab moved: `/{page}?tab={tab}`. `None`
+/// when `page` cannot be a profile.
+fn moved_tab(
+    page: &str,
+    sub: pages::profile::Sub,
+    q: &pages::profile::ProfileQuery,
+) -> Option<Response> {
+    use qed_core::{names::is_reserved, read::owners};
+    let at = match page.strip_prefix('@') {
+        // `/@name` is kept only by a name of a QED page, as in `root_file`.
+        Some(name) if !owners::valid_login(name) || is_reserved(name) => {
+            format!("/@{}", util::seg(name))
+        }
+        Some(name) => owners::page(name),
+        None if owners::valid_login(page) && !is_reserved(page) => format!("/{}", util::seg(page)),
+        None => return None,
+    };
+    Some(moved(&with_after(&sub.path(&at), q)))
+}
+
+/// `path` with the request's `after` cursor, if it had one.
+fn with_after(path: &str, q: &pages::profile::ProfileQuery) -> String {
+    match &q.after {
+        Some(after) => util::with_query(path, "after", after),
+        None => path.to_string(),
+    }
 }
 
 /// `/mcp`: browsers asking for HTML get the docs page; MCP clients get the server.
@@ -480,19 +592,26 @@ async fn healthz(State(st): State<Shared>) -> Response {
     }
 }
 
-async fn badge(
-    State(st): State<Shared>,
-    Path((project, name)): Path<(String, String)>,
-) -> Response {
-    let name = name.strip_suffix(".svg").unwrap_or(&name).to_string();
-    let (status, polarity) =
-        match qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await {
-            Ok(Some(t)) => (t.status, t.polarity),
-            Ok(None) => ("unknown".into(), None),
-            Err(_) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
-            }
-        };
+/// `/badge/{address}/{name}.svg`, the badge of the theorem at `/{address}/{name}`, and its old
+/// address `/badge/{project}/{name}.svg`.
+async fn badge(State(st): State<Shared>, uri: Uri) -> Response {
+    let path = uri.path().strip_prefix("/badge").unwrap_or_default();
+    let path = path.strip_suffix(".svg").unwrap_or(path);
+    let mut found = pages::theorem::at_path(&st, path).await;
+    if let Ok(None) = found
+        && let Some((project, name)) = path.trim_start_matches('/').split_once('/')
+        && let (Some(project), Some(name)) = (util::decode(project), util::decode(name))
+    {
+        let slug = format!("{project}/{name}");
+        found = qed_core::read::theorems::detail(&st.db, &slug).await;
+    }
+    let (status, polarity) = match found {
+        Ok(Some(t)) => (t.status, t.polarity),
+        Ok(None) => ("unknown".into(), None),
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
     (
         [
             (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),

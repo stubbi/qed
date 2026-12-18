@@ -488,7 +488,7 @@ async fn what_the_first_review_found() {
     .fetch_one(&db.pool)
     .await
     .expect("a listed pair");
-    let page = a.get(&qed_web::util::slug_path(&pair)).await;
+    let page = a.get(&theorem_page(&db.pool, &pair).await).await;
     assert!(
         page.body.contains("Statement file") && page.body.contains("Proof file"),
         "{pair}"
@@ -514,7 +514,7 @@ async fn what_the_first_review_found() {
 
     // UX-4, UX-5: a conditional theorem names declined kernels, its date, and carries
     // "conditional" into the citation and the badge.
-    let c = a.get("/t/qed-dev-native/QedNative.fib_thirty").await;
+    let c = a.get("/p/qed-dev-native/QedNative.fib_thirty").await;
     assert!(
         c.body.contains("declined an axiom"),
         "declined kernels are named"
@@ -569,9 +569,11 @@ async fn what_the_first_review_found() {
     }
 
     // UX-14: the unlisted heading is not small text; theorem pages name their module.
-    let unlisted = a.get("/t/qed-dev-broken/QedBroken.lt_double").await;
+    let unlisted = a.get("/p/qed-dev-broken/QedBroken.lt_double").await;
     assert!(unlisted.body.contains("<h1 class=\"rc-name\">"));
-    let t = a.get("/t/mathlib/Nat.Prime.two_le").await;
+    let t = a
+        .get("/leanprover-community/mathlib4/Nat.Prime.two_le")
+        .await;
     assert!(t.body.contains("<dt>Module</dt>"), "module");
 
     db.drop().await;

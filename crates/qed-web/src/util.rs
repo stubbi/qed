@@ -39,6 +39,30 @@ pub fn q(s: &str) -> String {
     utf8_percent_encode(s, QUERY).to_string()
 }
 
+/// `path` with the query parameter `key={value}` added, after `?` or `&`.
+pub fn with_query(path: &str, key: &str, value: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}{key}={}", q(value))
+}
+
+/// The decoded segments of a request path (`/a/b%2Fc` is `["a", "b/c"]`), so that a segment's
+/// encoded `/` stays inside it. `None` when a segment is not UTF-8 once decoded.
+pub fn segments(path: &str) -> Option<Vec<String>> {
+    path.strip_prefix('/')
+        .unwrap_or(path)
+        .split('/')
+        .map(decode)
+        .collect()
+}
+
+/// Percent-decode part of a path. `None` when it is not UTF-8 once decoded.
+pub fn decode(s: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .ok()
+        .map(|c| c.into_owned())
+}
+
 /// The path of a theorem page.
 pub fn theorem_path(project: &str, name: &str) -> String {
     format!("/t/{}/{}", seg(project), seg(name))

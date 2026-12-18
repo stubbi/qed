@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use qed_core::read::kernels;
 use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
 use qed_core::read::{fields, is_standard_axiom};
@@ -17,6 +17,7 @@ use super::{
 use crate::render;
 use crate::state::Shared;
 use crate::util::{self, esc};
+use uuid::Uuid;
 
 pub struct RunRow {
     pub href: String,
@@ -174,53 +175,116 @@ pub struct UnlistedPage {
     pub reason: Option<String>,
 }
 
-pub async fn get(
+/// `/t/{project}/{name}`, the old address of a theorem page, and its `.md`: moves to the
+/// theorem's address (`qed_core::address::theorem_path`).
+pub async fn moved_from_slug(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
     let path = util::theorem_path(&project, &name);
-    match inner(&st, &project, &name, &headers).await {
-        Ok(r) => r,
-        Err(e) => e.render(&st, &path),
+    let mut found = theorems::address_of_slug(&st.db, &format!("{project}/{name}"))
+        .await
+        .map(|f| f.map(|f| (f, false)));
+    if let (Ok(None), Some(stem)) = (&found, name.strip_suffix(".md")) {
+        found = theorems::address_of_slug(&st.db, &format!("{project}/{stem}"))
+            .await
+            .map(|f| f.map(|f| (f, true)));
+    }
+    match found {
+        Ok(Some(((address, name), md))) => {
+            let mut to = qed_core::address::theorem_path(&address, &name);
+            if md {
+                to.push_str(".md");
+            }
+            let mut r = StatusCode::PERMANENT_REDIRECT.into_response();
+            if let Ok(v) = HeaderValue::from_str(&to) {
+                r.headers_mut().insert(header::LOCATION, v);
+            }
+            r
+        }
+        Ok(None) => match missing(&st, &project, &name).await {
+            Ok(e) | Err(e) => e.render(&st, &path),
+        },
+        Err(e) => PageError::Db(e).render(&st, &path),
     }
 }
 
-async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> PageResult {
+/// The page of theorem `name` in the project at `address`, and its Markdown at `{name}.md`.
+pub async fn at_address(
+    st: &Shared,
+    project_id: Uuid,
+    address: &str,
+    name: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let path = qed_core::address::theorem_path(address, name);
+    match inner(st, project_id, address, name, headers).await {
+        Ok(r) => r,
+        Err(e) => e.render(st, &path),
+    }
+}
+
+/// The theorem at a page path (`/{address}/{name}`, without `.md`), whatever its status, in
+/// any spelling of its owner and repository: for its picture and its badge.
+pub async fn at_path(st: &Shared, path: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
+    let Some(segments) = util::segments(path) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await? {
+        Some(qed_core::read::resolve::Resolved::Theorem {
+            project_id, name, ..
+        }) => theorems::detail_by_project(&st.db, project_id, &name).await,
+        _ => Ok(None),
+    }
+}
+
+/// The not-found page of a theorem QED does not have, with the names nearest to it.
+async fn missing(st: &Shared, project: &str, name: &str) -> Result<PageError, PageError> {
+    let filters = qed_core::read::search::Filters::default();
+    let typed: String = name
+        .chars()
+        .take(qed_core::read::search::QUERY_CHARS)
+        .collect();
+    let near = qed_core::read::search::search(&st.db, &typed, &filters, None, 3).await?;
+    let mut links: Vec<(String, String)> = near
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                format!("{} in {}", r.name, r.project_name),
+                util::slug_path(&r.slug),
+            )
+        })
+        .collect();
+    links.push((
+        format!("Search for {name}"),
+        format!("/explore?q={}", util::q(name)),
+    ));
+    Ok(PageError::not_found_near(
+        format!("QED has no theorem {name} in {project}"),
+        "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
+        links,
+    ))
+}
+
+async fn inner(
+    st: &Shared,
+    project_id: Uuid,
+    address: &str,
+    name: &str,
+    headers: &HeaderMap,
+) -> PageResult {
     let mut as_markdown = wants_markdown(headers);
-    let mut found = theorems::detail(&st.db, &format!("{project}/{name}")).await?;
+    let mut found = theorems::detail_by_project(&st.db, project_id, name).await?;
     if found.is_none()
         && let Some(stem) = name.strip_suffix(".md")
     {
-        found = theorems::detail(&st.db, &format!("{project}/{stem}")).await?;
+        found = theorems::detail_by_project(&st.db, project_id, stem).await?;
         as_markdown = found.is_some();
     }
     let Some(t) = found else {
-        let filters = qed_core::read::search::Filters::default();
-        let typed: String = name
-            .chars()
-            .take(qed_core::read::search::QUERY_CHARS)
-            .collect();
-        let near = qed_core::read::search::search(&st.db, &typed, &filters, None, 3).await?;
-        let mut links: Vec<(String, String)> = near
-            .rows
-            .iter()
-            .map(|r| {
-                (
-                    format!("{} in {}", r.name, r.project_name),
-                    util::slug_path(&r.slug),
-                )
-            })
-            .collect();
-        links.push((
-            format!("Search for {name}"),
-            format!("/explore?q={}", util::q(name)),
-        ));
-        return Err(PageError::not_found_near(
-            format!("QED has no theorem {name} in {project}"),
-            "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
-            links,
-        ));
+        return Err(missing(st, address, name).await?);
     };
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
@@ -244,7 +308,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
 }
 
 fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response {
-    let path = util::theorem_path(&t.project_slug, &t.name);
+    let path = qed_core::address::theorem_path(&t.project_address, &t.name);
     let status = match t.status.as_str() {
         "failed" => match (&t.last_verified_at, &t.finished_at) {
             (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
@@ -319,7 +383,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         Some(c) => crate::api::published(st, c).await?,
         None => (Vec::new(), None),
     };
-    let path = util::theorem_path(&t.project_slug, &t.name);
+    let path = qed_core::address::theorem_path(&t.project_address, &t.name);
     let uses = t.uses.clone().unwrap_or_default();
     let dep_links = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let mut links: HashMap<String, String> = HashMap::new();
@@ -628,12 +692,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
         heading, t.project_name, where_text, commit_short, verified_on, url
     );
-    let badge_path = format!(
-        "/badge/{}/{}.svg",
-        util::seg(&t.project_slug),
-        util::seg(&t.name)
-    );
-    let badge_url = st.cfg.url(&badge_path);
+    let badge_url = st.cfg.url(&format!("/badge{path}.svg"));
     let badge_alt = if disproof {
         "Disproof verified by QED"
     } else if conditional {
@@ -675,11 +734,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     }
     let mut meta = Meta::new(st, &path, &heading, &description).in_context(&t.project_name);
     meta.og_type = "article";
-    meta.og_image = st.cfg.url(&format!(
-        "/og/t/{}/{}.png",
-        util::seg(&t.project_slug),
-        util::seg(&t.name)
-    ));
+    meta.og_image = st.cfg.url(&format!("/og{path}.png"));
     meta.og_image_alt = format!(
         "QED. {} in {}, verified on {}.",
         heading, t.project_name, verified_on

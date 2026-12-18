@@ -348,7 +348,7 @@ async fn home_shows_your_projects_and_their_runs() {
     // Its results beyond the two cards are on the account's results page.
     assert!(
         you.body
-            .contains("<a href=\"/author/results\">All results of author"),
+            .contains("<a href=\"/author?tab=results\">All results of author"),
         "{}",
         you.body
     );

@@ -48,10 +48,10 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     );
 
     // The next page of results is reachable and not indexed.
-    let results = a.get("/leanprover-community/results").await;
+    let results = a.get("/leanprover-community?tab=results").await;
     let next = attr(&results.body, "<p class=\"pf-next\"><a href=\"")
-        .expect("a second page")
-        .replace("&amp;", "&");
+        .map(unescape)
+        .expect("a second page");
     let p2 = a.get(&next).await;
     check_head(&next, &p2, false);
     assert!(p2.body.contains("class=\"xp-card\""));
@@ -79,7 +79,9 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     // Explore and the theorem page link each result to its owner.
     let explore = a.get("/explore").await;
     assert!(explore.body.contains("href=\"/lefttosolve2\""));
-    let theorem = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
+    let theorem = a
+        .get("/leanprover-community/mathlib4/Nat.exists_infinite_primes")
+        .await;
     assert!(
         theorem
             .body
@@ -311,8 +313,8 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         .await
         .unwrap();
     assert_eq!((followers, following), (2, 1));
-    assert!(b.contains("<a href=\"/ada-l/followers\"><b>2</b> followers</a>"));
-    assert!(b.contains("<a href=\"/ada-l/following\"><b>1</b> following</a>"));
+    assert!(b.contains("<a href=\"/ada-l?tab=followers\"><b>2</b> followers</a>"));
+    assert!(b.contains("<a href=\"/ada-l?tab=following\"><b>1</b> following</a>"));
     // Others see the follow form; the owner's own view says Edit profile.
     assert!(b.contains("data-follow=\"ada-l\""));
     assert!(!b.contains(">Edit profile<"));
@@ -434,34 +436,51 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
 
     // Tabs are links, the current one marked.
     assert!(b.contains("<a href=\"/ada-l\" aria-current=\"page\">Overview</a>"));
-    let results = a.get("/ada-l/results").await;
-    check_head("/ada-l/results", &results, true);
+    let results = a.get("/ada-l?tab=results").await;
+    check_head("/ada-l?tab=results", &results, true);
+    assert_eq!(
+        attr(&results.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/ada-l?tab=results")
+    );
     assert!(
         results
             .body
-            .contains("href=\"/ada-l/results\" aria-current=\"page\">Results")
+            .contains("href=\"/ada-l?tab=results\" aria-current=\"page\">Results")
     );
     assert_eq!(results.body.matches("<li class=\"xp-card\">").count(), 20);
     let next = attr(&results.body, "<p class=\"pf-next\"><a href=\"")
-        .expect("a second page")
-        .replace("&amp;", "&");
-    assert!(next.starts_with("/ada-l/results?after="), "{next}");
+        .map(unescape)
+        .expect("a second page");
+    assert!(next.starts_with("/ada-l?tab=results&after="), "{next}");
     let page2 = a.get(&next).await;
     check_head(&next, &page2, false);
     assert!(page2.body.contains("<li class=\"xp-card\">"));
-    let projects = a.get("/ada-l/projects").await;
-    check_head("/ada-l/projects", &projects, true);
+    let projects = a.get("/ada-l?tab=projects").await;
+    check_head("/ada-l?tab=projects", &projects, true);
     assert!(projects.body.contains("open-math-agents"));
-    let list = a.get("/ada-l/followers").await;
-    check_head("/ada-l/followers", &list, false);
+    let list = a.get("/ada-l?tab=followers").await;
+    check_head("/ada-l?tab=followers", &list, false);
     assert!(list.body.contains("Emmy Noether") && list.body.contains("href=\"/noor\""));
-    let follows = a.get("/ada-l/following").await;
+    let follows = a.get("/ada-l?tab=following").await;
     assert!(follows.body.contains("href=\"/physlib-owner\""));
 
     // Old addresses of later pages go to the Results tab.
     let old = a.get("/ada-l?after=abc").await;
     assert_eq!(old.status, StatusCode::PERMANENT_REDIRECT);
-    assert_eq!(old.headers[header::LOCATION], "/ada-l/results?after=abc");
+    assert_eq!(
+        old.headers[header::LOCATION],
+        "/ada-l?tab=results&after=abc"
+    );
+    // The old addresses of the tabs move to `?tab=`, with their cursor.
+    for (from, to) in [
+        ("/ada-l/results?after=abc", "/ada-l?tab=results&after=abc"),
+        ("/ada-l/followers", "/ada-l?tab=followers"),
+        ("/@ada-l/following", "/ada-l?tab=following"),
+    ] {
+        let old = a.get(from).await;
+        assert_eq!(old.status, StatusCode::PERMANENT_REDIRECT, "{from}");
+        assert_eq!(old.headers[header::LOCATION], to, "{from}");
+    }
 
     // Structured data names the person and where else they are.
     let ld = between(b, "<script type=\"application/ld+json\">", "</script>");
@@ -540,8 +559,8 @@ async fn profiles_can_be_cited_and_followed_in_a_feed_reader() {
 
     for missing in [
         "/ada-l/nothing",
-        "/ada-l/certificates",
-        "/nobody-here/results",
+        "/ada-l?tab=certificates",
+        "/nobody-here?tab=results",
     ] {
         assert_eq!(
             a.get(missing).await.status,
@@ -752,7 +771,7 @@ async fn people_lists_name_each_person_once_across_pages() {
 
     // The page shows each follower once, newest follow first.
     let a = app_seeded(pool, |_| {}).await;
-    let list = a.get("/ada-l/followers").await;
+    let list = a.get("/ada-l?tab=followers").await;
     assert_eq!(
         list.body.matches("href=\"/noor\"").count(),
         1,

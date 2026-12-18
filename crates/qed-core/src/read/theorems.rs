@@ -275,6 +275,8 @@ pub struct TheoremDetail {
     pub last_verified_at: Option<DateTime<Utc>>,
     pub project_id: Uuid,
     pub project_slug: String,
+    /// The project's address (`crate::address`), which its pages live under.
+    pub project_address: String,
     pub project_name: String,
     pub project_repo_url: Option<String>,
     pub project_homepage: Option<String>,
@@ -387,15 +389,51 @@ pub const PAIR_ORIGIN_SQL: &str = "(select case when o.origin ? 'repo' then json
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(&DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL))
+    sqlx::query_as(&detail_sql("t.slug = $1"))
         .bind(slug)
         .fetch_optional(pool)
         .await
 }
 
+/// Load the theorem `name` of a project, whatever its status: the theorem at a page path
+/// (`super::resolve`).
+pub async fn detail_by_project(
+    pool: &PgPool,
+    project_id: Uuid,
+    name: &str,
+) -> Result<Option<TheoremDetail>, sqlx::Error> {
+    sqlx::query_as(&detail_sql("t.project_id = $1 and t.name = $2"))
+        .bind(project_id)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The project address and name of the public theorem with this slug: where an old `/t/` address
+/// now points.
+pub async fn address_of_slug(
+    pool: &PgPool,
+    slug: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "select p.address, t.name from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         where t.slug = $1 and t.visibility = 'public'",
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+}
+
+fn detail_sql(theorem: &str) -> String {
+    DETAIL_SQL
+        .replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
+        .replace("$THEOREM", theorem)
+}
+
 const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
-                p.id as project_id, p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
-                p.homepage as project_homepage, p.licence as project_licence, p.description as project_description,
+                p.id as project_id, p.slug as project_slug, p.address as project_address,
+                p.name as project_name, p.repo_url as project_repo_url, p.homepage as project_homepage, p.licence as project_licence, p.description as project_description,
                 s.id as source_id, s.name as source_name, s.url as source_url, s.licence as source_licence,
                 d.id as declaration_id, d.kind, d.module, d.file, d.line, d.type_text, d.type_sha256,
                 coalesce(d.statement_sha256, t.statement_sha256) as statement_sha256, d.value_sha256,
@@ -423,7 +461,7 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join candidates c on c.id = v.candidate_id
-         where t.slug = $1 and t.visibility = 'public'";
+         where $THEOREM and t.visibility = 'public'";
 
 /// One verification run that produced (or tried to produce) this theorem.
 #[derive(Debug, Clone, FromRow, Serialize)]
