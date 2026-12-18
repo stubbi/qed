@@ -36,7 +36,8 @@ pub enum Error {
     #[error("the course's identity is missing; run the migrations")]
     NoIdentity,
     /// A check QED could not judge: expected names without a reference file, or a file with
-    /// neither expected names nor requirements, which would count any verified file.
+    /// neither expected names nor a requirement that asks for something, which would count any
+    /// verified file.
     #[error("the task names nothing to check: {0}")]
     NothingToJudge(&'static str),
 }
@@ -220,14 +221,14 @@ pub struct Submission<'a> {
 
 /// Queue a learner's file. The same file sent again, by anyone, shares its verification.
 pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<Uuid, Error> {
-    // Expected names are compared with the reference; without either, only the requirements
-    // decide, and a task with none would count every verified file.
+    // Expected names are compared with the reference. Without them, a requirement must ask for
+    // something (`Requirements::judges_alone`), or any verified file would count.
     match (s.reference.is_some(), s.expect.is_empty()) {
         (true, true) => return Err(Error::NothingToJudge("a reference without expected names")),
         (false, false) => return Err(Error::NothingToJudge("expected names without a reference")),
-        (false, true) if s.requirements.is_empty() => {
+        (false, true) if !s.requirements.judges_alone() => {
             return Err(Error::NothingToJudge(
-                "neither expected names nor requirements",
+                "neither expected names nor a requirement that asks for something",
             ));
         }
         _ => {}
@@ -472,8 +473,8 @@ async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
 enum Reference {
     /// Not verified yet: the check waits.
     Pending,
-    /// Each expected name with its exported type.
-    Types(Vec<(String, String)>),
+    /// The reference's recorded declarations; every expected name is among them.
+    Declarations(Vec<Decl>),
     /// The task's own file did not verify, or lacks a name: a fault of the course, not of the
     /// learner.
     Broken,
@@ -533,22 +534,17 @@ async fn reference(
     if result != "pass" {
         return Ok(Reference::Broken);
     }
-    let found: Vec<(String, String)> = sqlx::query_as(
-        "select name, type_sha256 from declarations
-         where verification_id = $1 and name = any($2) and type_sha256 <> ''",
-    )
-    .bind(v)
-    .bind(names)
-    .fetch_all(pool)
-    .await?;
-    let mut types = Vec::with_capacity(names.len());
-    for n in names {
-        match found.iter().find(|(name, _)| name == n) {
-            Some(pair) => types.push(pair.clone()),
-            None => return Ok(Reference::Broken),
-        }
-    }
-    Ok(Reference::Types(types))
+    let found = declarations(pool, v).await?;
+    let complete = names.iter().all(|n| {
+        found
+            .iter()
+            .any(|d| &d.name == n && !d.type_sha256.is_empty() && !d.statement_sha256.is_empty())
+    });
+    Ok(if complete {
+        Reference::Declarations(found)
+    } else {
+        Reference::Broken
+    })
 }
 
 const FAULT: &str = "QED could not finish the check. Send it again in a few minutes.";
@@ -634,7 +630,7 @@ async fn judge(
         _ => Vec::new(),
     };
     // A failed build has no declarations to compare, so it does not wait for the reference.
-    let mut expect = Vec::new();
+    let mut fixed = Vec::new();
     if built == Built::Pass
         && let Some(r) = row.reference_id
     {
@@ -648,7 +644,7 @@ async fn judge(
                     Some("QED could not check the task's own statement. This is a fault in the course, not in your code.".to_string()),
                 )));
             }
-            Reference::Types(t) => expect = t,
+            Reference::Declarations(d) => fixed = d,
         }
     }
     let kernels = if built == Built::Pass {
@@ -699,7 +695,7 @@ async fn judge(
         Some(task) => plan(pool, row.learner_id, &row.course, task).await?,
         None => None,
     };
-    let o = learn_rules::evaluate(&req, &expect, &rec, plan.as_deref());
+    let o = learn_rules::evaluate(&req, &names, &fixed, &rec, plan.as_deref());
     Ok(Some((o.code, o.detail)))
 }
 
@@ -716,6 +712,8 @@ struct DeclRow {
     name: String,
     kind: String,
     type_sha256: String,
+    value_sha256: Option<String>,
+    statement_sha256: String,
     axioms: Vec<String>,
     uses: Vec<String>,
     line: Option<i32>,
@@ -724,8 +722,9 @@ struct DeclRow {
 /// The declarations a verification recorded.
 async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sqlx::Error> {
     let rows: Vec<DeclRow> = sqlx::query_as(
-        "select name, kind, type_sha256, axioms, uses, line from declarations
-         where verification_id = $1 order by name",
+        "select name, kind, type_sha256, value_sha256,
+                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, line
+         from declarations where verification_id = $1 order by name",
     )
     .bind(verification)
     .fetch_all(pool)
@@ -736,6 +735,8 @@ async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sq
             name: r.name,
             kind: r.kind,
             type_sha256: r.type_sha256,
+            value_sha256: r.value_sha256,
+            statement_sha256: r.statement_sha256,
             axioms: r.axioms,
             uses: r.uses,
             line: r.line.and_then(|l| u32::try_from(l).ok()),
@@ -777,14 +778,14 @@ async fn build_log(
     Ok((learn_rules::messages(&text), complete))
 }
 
-/// The theorems of the learner's solved plan for `task`, with their exported types: those in
-/// the lines the learner wrote, without the names QED gives (`qed_…`).
+/// The theorems of the learner's solved plan for `task`: those in the lines the learner wrote,
+/// without the names QED gives (`qed_…`).
 async fn plan(
     pool: &PgPool,
     learner: Uuid,
     course: &str,
     task: &str,
-) -> Result<Option<Vec<(String, String)>>, sqlx::Error> {
+) -> Result<Option<Vec<Decl>>, sqlx::Error> {
     let solved: Option<(Option<Uuid>, i32, Option<i32>)> = sqlx::query_as(
         "select c.verification_id, c.proof_line, c.region_end
          from learner_solved s join learner_checks c on c.id = s.check_id
@@ -806,7 +807,6 @@ async fn plan(
             .into_iter()
             .filter(|d| d.kind == "theorem" && !d.name.starts_with("qed_"))
             .filter(|d| d.line.is_some_and(|l| lines.contains(&l)))
-            .map(|d| (d.name, d.type_sha256))
             .collect(),
     ))
 }

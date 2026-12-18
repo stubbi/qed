@@ -918,6 +918,20 @@ pub async fn submit(
             "Paste the lines that come after := by.",
         );
     }
+    // A task that asks for an error takes only deletions from its starter: the error must come
+    // from the starter's code, never from text the learner wrote that prints it.
+    if task.require.error.is_some()
+        && let Err(line) = course::only_deletes(&task.starter, &proof)
+    {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "not_a_deletion",
+            &format!("Only delete lines from the file; this line is new: {line}"),
+            "Start again from the task's code and delete lines until only the error is left.",
+        );
+    }
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     if !st.limiter.hit(CHECKS, &format!("learn:{ip}")).allowed {
         return fail(

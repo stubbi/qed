@@ -56,8 +56,10 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   `given` ends with `:= by`, the region is that theorem's proof and is indented under it.
   `expect` lists names declared at a line start of `given` or `after` whose exported type must
   equal the one in the task's reference file, so a learner cannot change them. Expected names
-  are unique within an episode. A Lean task needs expected names or a requirement: with
-  neither, any verified file would count.
+  are unique within an episode. A Lean task needs expected names, an `error`, an
+  `equivalent`, a `plan_of` or `min_theorems`: otherwise any verified file would count.
+  `varies` lists constants of the task's Lean that the learner defines, such as the body of a
+  definition the region completes; they need expected names.
 - The page shows the video's Lean as it is. In the checked file only, each `example` at a line
   start becomes `theorem qed_example_{k}`, counted from 1: the fixed parts first, then the
   region, so a learner's examples never rename a fixed one.
@@ -84,21 +86,30 @@ QED checks the file as a private native draft (docs/native-projects.md) owned by
 the region as the task starts, or `sorry` when the region is a proof. A check waits for both.
 `qed_core::learn_rules::evaluate` then decides, in this order:
 
-- an expected `error`: the build failed, the first message from the learner's first line onward
+- the region's text: with `clean`, `error`, `equivalent` or `forbid`, no metaprogramming outside
+  comments and strings (`set_option`, `#guard_msgs`, macros, syntax, notation, elaborators,
+  `run_cmd`, `#eval`, `attribute` and the like); and never a declaration named like Lean's own
+  constants (`mk`, `rec`, `match_1`, names starting with `_`), which QED does not record
+  (`forbidden`);
+- an expected `error`: the site takes only the starter with lines deleted; then the build failed, the first message from the learner's first line onward
   is that error and lies in the learner's lines, and those lines hold at most
   `max_declarations` declarations (`other_error`, `not_minimal`);
 - otherwise a failed build is `failed`, with Lean's first error in the learner's lines;
-- every expected name exists under exactly that name with the reference's exported type
-  (`missing`, `changed`);
+- every expected name exists under exactly that name with the reference's exported type, and
+  what it depends on is the task's: the same `statement_sha256` as in the reference, or, when the
+  task lists constants the learner defines (`varies`), the same hashes for every other constant
+  of the reference it reaches, values of definitions included (`missing`, `changed`);
 - `forbid`: no declaration of the file uses a forbidden constant, directly or through other
-  declarations of the file. A private helper, or one whose name starts with `_`, is not among the
-  declarations QED records, so a check that reaches one fails (`forbidden`);
-- `clean`: the whole build log has no warning, and the region has no `set_option` or
-  `#guard_msgs` (`warnings`);
+  declarations of the file. A constant of the file QED does not record (a private helper, a name
+  starting with `_`, a generated name such as `f.match_1`) cannot be followed, so a check that
+  reaches one fails (`forbidden`);
+- `clean`: the whole build log has no warning (`warnings`);
 - `equivalent`: `qed_same` exists under that name, rests on the standard axioms only, and has
-  the exported type `Iff qed_statement T` for `T` the exported type of the learner's theorem
-  (`not_equivalent`);
-- `plan_of`: every theorem of the learner's own solved plan is present with its type
+  the exported type `Iff qed_statement T` for `T` the exported type of the learner's theorem,
+  and that theorem does not reach `qed_statement` or `qed_same` (`not_equivalent`). An
+  equivalence never allows `sorry`;
+- `plan_of`: every theorem of the learner's own solved plan is present with its
+  `statement_sha256`, so the definitions it states things about are the plan's too
   (`plan_changed`); `contains`: the region still has each line (`changed`); `min_theorems`: the
   learner's lines declare at least that many theorems (`missing`);
 - every declaration of the file: `sorry` unless the task allows it, then any axiom beyond

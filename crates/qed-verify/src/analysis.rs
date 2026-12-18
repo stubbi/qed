@@ -622,40 +622,11 @@ pub struct Listed {
     pub sorry_in_proof: bool,
 }
 
-/// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
-/// with « » is Lean's own (`«term_+_»`, `«_aux…»`) unless it names a theorem: a person may call a
-/// theorem `«théorème de l'addition»`.
+/// Names Lean generates for its own bookkeeping, which are checked but not listed
+/// ([`qed_core::listing::auxiliary`], shared with the course's checks, which must know which
+/// constants QED does not list).
 pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
-    // An axiom is a premise of every theorem that uses it, so the page shows its statement, even
-    // one Lean made (`native_decide`'s `…._native.native_decide.ax_1_1`).
-    if kind == Kind::Axiom {
-        return false;
-    }
-    let last = name.rsplit('.').next().unwrap_or(name);
-    name.split('.').any(|p| {
-        p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && kind != Kind::Thm)
-    }) || ["eq_", "match_", "proof_"].iter().any(|prefix| {
-        last.strip_prefix(prefix)
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-    }) || matches!(
-        last,
-        "rec"
-            | "recOn"
-            | "casesOn"
-            | "below"
-            | "brecOn"
-            | "binductionOn"
-            | "ibelow"
-            | "noConfusion"
-            | "noConfusionType"
-            | "injEq"
-            | "inj"
-            | "sizeOf_spec"
-            | "eq_def"
-            | "eq_unfold"
-            | "ind"
-            | "mk"
-    )
+    qed_core::listing::auxiliary(name, kind.as_str())
 }
 
 /// The declarations a project run lists: the own declarations the export step named (its describe

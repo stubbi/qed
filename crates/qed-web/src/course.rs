@@ -520,10 +520,12 @@ impl Course {
         if t.given.trim().is_empty() && t.starter.trim().is_empty() && t.after.trim().is_empty() {
             return bad(format!("{at}: a Lean task needs Lean"));
         }
-        // Without expected names or a requirement, any verified file would count.
-        if t.expect.is_empty() && t.require.is_empty() {
+        // Without expected names or a requirement that asks for something, any verified file
+        // would count.
+        if t.expect.is_empty() && !t.require.judges_alone() {
             return bad(format!(
-                "{at}: a Lean task needs expected names or a requirement"
+                "{at}: a Lean task needs expected names, an error, an equivalence, a plan or \
+                 min_theorems"
             ));
         }
         if t.starter.len() > t.max_region() {
@@ -533,7 +535,7 @@ impl Course {
         }
         // The names the fixed parts declare, as the checked file names them.
         let (given, k) = name_examples(&t.given, 1);
-        let (after, _) = name_examples(&t.after, k);
+        let (after, k) = name_examples(&t.after, k);
         let fixed: Vec<&str> = declared(&given).chain(declared(&after)).collect();
         for x in &t.expect {
             if !fixed.contains(&x.as_str()) {
@@ -546,7 +548,25 @@ impl Course {
             }
         }
         let r = &t.require;
+        // Constants that vary are declared by the task's Lean, and compared only through
+        // expected names.
+        if !r.varies.is_empty() {
+            let (starter, _) = name_examples(&t.starter, k);
+            let declares: Vec<&str> = fixed.iter().copied().chain(declared(&starter)).collect();
+            if t.expect.is_empty() {
+                return bad(format!("{at}: varies needs expected names"));
+            }
+            if let Some(v) = r.varies.iter().find(|v| !declares.contains(&v.as_str())) {
+                return bad(format!(
+                    "{at}: {v} varies, but the task's Lean does not declare it at a line start"
+                ));
+            }
+        }
         if let Some(eq) = &r.equivalent {
+            // Sorry would let any statement be equivalent to the course's.
+            if r.sorry {
+                return bad(format!("{at}: an equivalence never allows sorry"));
+            }
             if eq.theorem.trim().is_empty()
                 || eq.statement.trim().is_empty()
                 || eq.tactic.trim().is_empty()
@@ -896,6 +916,23 @@ fn region_text(task: &Task, region: &str) -> String {
         .to_string()
 }
 
+/// Whether `region` only deletes lines of `starter`: its lines, blank ones aside, are lines of
+/// the starter in the same order (trailing whitespace ignored). An expected-error task takes
+/// only this, so the error comes from the starter's own code and not from text that prints it.
+/// The error names the first line that is new.
+pub fn only_deletes(starter: &str, region: &str) -> Result<(), String> {
+    let mut left = starter.lines().map(str::trim_end);
+    for line in region.replace("\r\n", "\n").lines().map(str::trim_end) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !left.any(|s| s == line) {
+            return Err(line.trim().to_string());
+        }
+    }
+    Ok(())
+}
+
 /// A learner's proof as it goes under the statement: without a copy of the statement pasted
 /// above it, and indented when it starts at the margin, where Lean would read a new command.
 pub fn proof_body(task: &Task, proof: &str) -> String {
@@ -1150,7 +1187,7 @@ mod tests {
         let c = course_with(
             r#"[{"stars": 1, "title": "Ex", "hint": "h",
                 "given": "example : 2 + 2 = 4 := by", "starter": "  sorry",
-                "require": {"clean": true}},
+                "require": {"min_theorems": 1}},
                {"stars": 1, "title": "Yours", "hint": "h", "starter": "example : True := trivial",
                 "after": "example : 1 = 1 := rfl\nexamples_are_not_examples : True := trivial",
                 "expect": ["qed_example_1"]}]"#,
@@ -1210,6 +1247,33 @@ mod tests {
     }
 
     #[test]
+    fn an_error_task_takes_only_deletions() {
+        let starter = "def a := 1\ndef b := 2\n#check foo\n#check bar";
+        assert!(only_deletes(starter, "#check foo").is_ok());
+        assert!(only_deletes(starter, "def a := 1  \r\n\n#check foo\n").is_ok());
+        assert_eq!(
+            only_deletes(starter, "#check foo\ndef a := 1"),
+            Err("def a := 1".into()),
+            "lines keep their order"
+        );
+        assert_eq!(
+            only_deletes(
+                starter,
+                "example : True := by fail \"unknown identifier 'foo'\""
+            ),
+            Err("example : True := by fail \"unknown identifier 'foo'\"".into())
+        );
+    }
+
+    #[test]
+    fn a_constant_that_varies_is_one_the_task_declares() {
+        let ok = r#"[{"stars": 1, "title": "D", "hint": "h", "given": "def double (n : Nat) : Nat :=",
+            "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
+            "expect": ["double_two"], "require": {"varies": ["double"]}}]"#;
+        assert!(course_with(ok).is_ok());
+    }
+
+    #[test]
     fn validation_needs_what_each_requirement_uses() {
         let ok = r#"{"stars": 1, "title": "A", "hint": "h", "given": "theorem a : True := by",
                      "starter": "  sorry", "expect": ["a"]}"#;
@@ -1217,6 +1281,18 @@ mod tests {
         let broken = [
             // A Lean task with nothing to check: any verified file would count.
             r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial"}"#,
+            // Requirements that only restrict ask for nothing either.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
+                "require": {"clean": true, "forbid": ["Nat.add_comm"], "sorry": true}}"#,
+            // An equivalence with sorry allowed.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem mine : True := trivial",
+                "require": {"sorry": true, "equivalent": {"theorem": "mine",
+                "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
+            // A constant that varies without expected names, or that the task does not declare.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "def d := 1",
+                "require": {"min_theorems": 1, "varies": ["d"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+                "starter": "  trivial", "expect": ["b"], "require": {"varies": ["zz"]}}"#,
             // An expected name the fixed parts do not declare.
             r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
                 "expect": ["b"]}"#,

@@ -40,12 +40,26 @@ pub struct Requirements {
     pub plan_of: Option<String>,
     /// The fewest theorems the file must declare.
     pub min_theorems: u32,
+    /// Constants of the reference file the learner's region defines, such as the definition a
+    /// program task asks for. Every other constant of the reference that an expected
+    /// declaration depends on must be the same in the learner's file, value included.
+    pub varies: Vec<String>,
 }
 
 impl Requirements {
     /// Whether the task asks for nothing beyond a verified file.
     pub fn is_empty(&self) -> bool {
         *self == Requirements::default()
+    }
+
+    /// Whether the requirements alone ask for something of the learner, without expected
+    /// names: an error, an equivalence, a plan to keep or theorems to write. `clean`, `forbid`,
+    /// `sorry`, `contains` and `varies` only restrict what else a file does.
+    pub fn judges_alone(&self) -> bool {
+        self.error.is_some()
+            || self.equivalent.is_some()
+            || self.plan_of.is_some()
+            || self.min_theorems > 0
     }
 }
 
@@ -79,6 +93,11 @@ pub struct Decl {
     pub name: String,
     pub kind: String,
     pub type_sha256: String,
+    /// The hash of its value as an expression: it names constants without following them.
+    pub value_sha256: Option<String>,
+    /// What it states, in its environment: its type with the closure hashes of the constants
+    /// the type mentions, values of definitions included (`qed-verify`, `export.rs`).
+    pub statement_sha256: String,
     pub axioms: Vec<String>,
     /// The constants its type and value refer to.
     pub uses: Vec<String>,
@@ -146,20 +165,24 @@ pub const CODES: &[&str] = &[
     "fault",
 ];
 
-/// Judge a learner's file against a task's requirements, in a fixed order: an expected error,
-/// a failed build, the expected names, `forbid`, `clean`, `equivalent`, `plan_of`, `contains`,
-/// `min_theorems`, then the judgement of every declaration.
+/// Judge a learner's file against a task's requirements, in a fixed order: what the region may
+/// not hold, an expected error, a failed build, the expected names, `forbid`, `clean`,
+/// `equivalent`, `plan_of`, `contains`, `min_theorems`, then the judgement of every declaration.
 ///
-/// `expect` holds each expected name with its exported type in the task's reference file;
-/// `plan` the theorems of the learner's solved plan with their types, when the task builds on
-/// one. Every fact used is either from the kernel-checked export (names, exported types, axioms,
-/// uses) or from Lean's build log, which only ever makes a check fail.
+/// `expect` names the declarations the task fixes; `reference` is what the verification of the
+/// task's reference file recorded; `plan` the theorems of the learner's solved plan, when the
+/// task builds on one. Every fact used is from the kernel-checked export (names, hashes, axioms,
+/// uses), from Lean's build log, or from the learner's text, which is only ever read to refuse.
 pub fn evaluate(
     req: &Requirements,
-    expect: &[(String, String)],
+    expect: &[String],
+    reference: &[Decl],
     rec: &Recorded,
-    plan: Option<&[(String, String)]>,
+    plan: Option<&[Decl]>,
 ) -> Outcome {
+    if let Some(o) = refused_text(req, &rec.region) {
+        return o;
+    }
     if let Some(want) = &req.error {
         return expected_error(want, req.max_declarations.unwrap_or(0), rec);
     }
@@ -182,36 +205,16 @@ pub fn evaluate(
             ),
         };
     }
-    let by_name: BTreeMap<&str, &Decl> = rec
+    let own: BTreeMap<&str, &Decl> = rec
         .declarations
         .iter()
         .map(|d| (d.name.as_str(), d))
         .collect();
-    for (name, ty) in expect {
-        match by_name.get(name.as_str()) {
-            None => {
-                return outcome(
-                    "missing",
-                    format!(
-                        "The file built, but it has no declaration called {name}. Keep the task's \
-                         statements as they are, outside any namespace of yours."
-                    ),
-                );
-            }
-            Some(d) if &d.type_sha256 != ty => {
-                return outcome(
-                    "changed",
-                    format!(
-                        "{name} in the file does not have the task's statement. Your code \
-                         must leave the task's own lines meaning what they say."
-                    ),
-                );
-            }
-            Some(_) => {}
-        }
+    if let Some(o) = fixed(expect, reference, &req.varies, &own) {
+        return o;
     }
     if !req.forbid.is_empty()
-        && let Some(o) = forbidden(&req.forbid, &by_name)
+        && let Some(o) = forbidden(&req.forbid, &own)
     {
         return o;
     }
@@ -221,7 +224,7 @@ pub fn evaluate(
         return o;
     }
     if let Some(eq) = &req.equivalent {
-        let Some(mine) = by_name.get(eq.theorem.trim()) else {
+        let Some(mine) = own.get(eq.theorem.trim()) else {
             return outcome(
                 "missing",
                 format!(
@@ -230,8 +233,13 @@ pub fn evaluate(
                 ),
             );
         };
+        // A theorem stated through the course's own proposition is equivalent to it by
+        // `Iff.rfl`, and says nothing of the learner's.
+        if let Some(o) = self_reference(mine, &own) {
+            return o;
+        }
         let want = iff_type_sha256(STATEMENT, &mine.type_sha256);
-        let same = by_name.get(SAME).is_some_and(|d| {
+        let same = own.get(SAME).is_some_and(|d| {
             Some(&d.type_sha256) == want.as_ref() && d.axioms.iter().all(|a| standard(a))
         });
         if !same {
@@ -248,23 +256,30 @@ pub fn evaluate(
                 ),
             );
         };
-        for (name, ty) in plan {
-            match by_name.get(name.as_str()) {
+        for p in plan {
+            match own.get(p.name.as_str()) {
                 None => {
                     return outcome(
                         "plan_changed",
                         format!(
-                            "Your plan has the theorem {name}, and this file does not. Keep every \
-                             theorem of your plan."
+                            "Your plan has the theorem {}, and this file does not. Keep every \
+                             theorem of your plan.",
+                            p.name
                         ),
                     );
                 }
-                Some(d) if &d.type_sha256 != ty => {
+                // The statement hash covers the definitions the statement mentions, values
+                // included, so a definition changed under a kept name is caught.
+                Some(d)
+                    if p.statement_sha256.is_empty()
+                        || d.statement_sha256 != p.statement_sha256 =>
+                {
                     return outcome(
                         "plan_changed",
                         format!(
-                            "{name} states something else here than in your plan. Prove the \
-                             statements you planned."
+                            "{} states something else here than in your plan, or rests on \
+                             definitions that changed. Prove the statements you planned.",
+                            p.name
                         ),
                     );
                 }
@@ -301,6 +316,128 @@ pub fn evaluate(
         }
     }
     judge_all(req.sorry, rec)
+}
+
+/// The expected declarations. Each must exist under exactly its name with the reference's
+/// exported type. A type hash names the constants it mentions without following them, so a
+/// region that declares a fixed definition first (and then `#exit`, or a namespace that moves
+/// the course's copy away) would keep the type. So the constants an expected declaration
+/// depends on are compared too:
+///
+/// - with nothing in `varies`, its `statement_sha256` must equal the reference's. It covers the
+///   closure of the constants its type mentions, values of definitions included.
+/// - with constants that vary, every constant of the reference reached from it through `uses`,
+///   except those, must have the reference's kind and type hash, and a definition also its value
+///   hash. Theorems are compared by type: their proofs may differ.
+fn fixed(
+    expect: &[String],
+    reference: &[Decl],
+    varies: &[String],
+    own: &BTreeMap<&str, &Decl>,
+) -> Option<Outcome> {
+    let fixed: BTreeMap<&str, &Decl> = reference.iter().map(|d| (d.name.as_str(), d)).collect();
+    let changed = |name: &str, why: String| {
+        Some(outcome(
+            "changed",
+            format!(
+                "{name} in the file does not have the task's statement{why}. Your code must leave \
+                 the task's own lines meaning what they say."
+            ),
+        ))
+    };
+    for name in expect {
+        let Some(&d) = own.get(name.as_str()) else {
+            return Some(outcome(
+                "missing",
+                format!(
+                    "The file built, but it has no declaration called {name}. Keep the task's \
+                     statements as they are, outside any namespace of yours."
+                ),
+            ));
+        };
+        let Some(r) = fixed.get(name.as_str()) else {
+            return Some(outcome(
+                "fault",
+                "QED could not check the task's own statement. This is a fault in the course, not \
+                 in your code."
+                    .into(),
+            ));
+        };
+        if d.type_sha256 != r.type_sha256 {
+            return changed(name, String::new());
+        }
+        if varies.is_empty() {
+            if r.statement_sha256.is_empty() || d.statement_sha256 != r.statement_sha256 {
+                return changed(name, ": a definition it rests on changed".into());
+            }
+            continue;
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::from([name.as_str()]);
+        let mut stack = vec![d];
+        while let Some(d) = stack.pop() {
+            for u in &d.uses {
+                let u = u.as_str();
+                if !seen.insert(u) {
+                    continue;
+                }
+                if let Some(r) = fixed.get(u)
+                    && !varies.iter().any(|v| v == u)
+                {
+                    let Some(mine) = own.get(u) else {
+                        return changed(name, format!(": {u} is not the task's"));
+                    };
+                    let same = mine.kind == r.kind
+                        && mine.type_sha256 == r.type_sha256
+                        && (r.kind == "theorem" || mine.value_sha256 == r.value_sha256);
+                    if !same {
+                        return changed(name, format!(": {u} is not the task's"));
+                    }
+                }
+                if let Some(next) = own.get(u) {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The learner's theorem of an equivalence must not rest on the course's proposition or on the
+/// equivalence itself, directly or through the file's own declarations, nor on a constant QED
+/// cannot look into.
+fn self_reference(mine: &Decl, own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
+    let mut seen: BTreeSet<&str> = BTreeSet::from([mine.name.as_str()]);
+    let mut stack = vec![mine];
+    while let Some(d) = stack.pop() {
+        for u in &d.uses {
+            let u = u.as_str();
+            if u == STATEMENT || u == SAME {
+                return Some(outcome(
+                    "not_equivalent",
+                    format!(
+                        "{} refers to {u}, the course's own statement. Write the statement in \
+                         your own words.",
+                        mine.name
+                    ),
+                ));
+            }
+            if let Some(next) = own.get(u) {
+                if seen.insert(u) {
+                    stack.push(next);
+                }
+            } else if unseen(u, own) {
+                return Some(outcome(
+                    "not_equivalent",
+                    format!(
+                        "{} uses {u}, and QED cannot look inside it. Declare your helpers as \
+                         plain theorems and definitions with names of your own.",
+                        d.name
+                    ),
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The constant that holds the course's proposition, and the theorem that relates it to the
@@ -447,16 +584,26 @@ fn quote(m: &Message, region: &Range<u32>) -> String {
     format!("{place}: {}", text.join("\n").trim_end())
 }
 
-/// Whether a name may hide a declaration QED does not list: Lean's private names
-/// (`_private.…`), names with a part that starts with `_` or is quoted, and abstracted proofs
-/// (`….proof_1`). The verifier records such constants among `uses`, but not what they use.
-fn hidden(name: &str) -> bool {
-    let last = name.rsplit('.').next().unwrap_or(name);
-    name.split('.')
+/// Whether a constant a declaration uses may be one of the file's that QED does not list, so
+/// that QED cannot see what it uses: a name the verifier leaves out
+/// ([`listing::auxiliary`]) whose parent is a declaration of the file, or that has no parent, or
+/// a part starting with `_` or `«` (Lean's private and hygienic names). A generated name of a
+/// constant from outside the file, such as `Prod.mk` or `Nat.rec`, is fine. A region cannot
+/// declare such names itself ([`refused_text`]).
+fn unseen(name: &str, own: &BTreeMap<&str, &Decl>) -> bool {
+    if name
+        .split('.')
         .any(|p| p.starts_with('_') || p.starts_with('«'))
-        || last
-            .strip_prefix("proof_")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    if !listing::auxiliary(name, "") {
+        return false;
+    }
+    match name.rsplit_once('.') {
+        Some((parent, _)) => own.contains_key(parent),
+        None => true,
+    }
 }
 
 /// The first forbidden constant reached from a declaration of the file through the file's own
@@ -464,7 +611,7 @@ fn hidden(name: &str) -> bool {
 fn forbidden(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> {
     let banned: BTreeSet<&str> = forbid.iter().map(|f| f.trim()).collect();
     let mut direct: Option<(&str, &str)> = None;
-    let mut unseen: Option<(&str, &str)> = None;
+    let mut hidden: Option<(&str, &str)> = None;
     for (&top, &d) in own {
         let mut seen: BTreeSet<&str> = BTreeSet::from([top]);
         let mut stack = vec![d];
@@ -486,8 +633,8 @@ fn forbidden(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> 
                     if seen.insert(u) {
                         stack.push(next);
                     }
-                } else if hidden(u) {
-                    unseen.get_or_insert((d.name.as_str(), u));
+                } else if unseen(u, own) {
+                    hidden.get_or_insert((d.name.as_str(), u));
                 }
             }
         }
@@ -498,7 +645,7 @@ fn forbidden(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> 
             format!("{d} uses {u}. The task asks you to do without it."),
         ));
     }
-    unseen.map(|(d, u)| {
+    hidden.map(|(d, u)| {
         outcome(
             "forbidden",
             format!(
@@ -511,23 +658,9 @@ fn forbidden(forbid: &[String], own: &BTreeMap<&str, &Decl>) -> Option<Outcome> 
     })
 }
 
-/// A `clean` requirement: the whole build log, and no warning in it. An option or a message
-/// filter in the learner's lines could silence a warning, so neither is taken.
+/// A `clean` requirement: the whole build log, and no warning in it. What could silence a
+/// warning is refused before ([`refused_text`]).
 fn unclean(rec: &Recorded) -> Option<Outcome> {
-    let silencer = rec.region.lines().find(|l| {
-        let l = l.trim_start();
-        word(l, "set_option").is_some() || l.starts_with("#guard_msgs")
-    });
-    if let Some(l) = silencer {
-        return Some(outcome(
-            "warnings",
-            format!(
-                "The task asks for code without warnings, and `{}` could hide them. Take it out \
-                 and fix what Lean warns about.",
-                l.trim()
-            ),
-        ));
-    }
     if !rec.log_complete {
         return Some(outcome(
             "fault",
@@ -540,6 +673,238 @@ fn unclean(rec: &Recorded) -> Option<Outcome> {
         .iter()
         .find(|m| m.severity == Severity::Warning)
         .map(|m| outcome("warnings", quote(m, &rec.region_lines)))
+}
+
+/// Words that change what Lean reads, prints or checks: options, message filters, linters,
+/// macros, syntax, elaborators and code run while the file is built. A task whose requirement
+/// reads the build log or follows what declarations use (`clean`, `error`, `equivalent`,
+/// `forbid`) takes none of them.
+const META: &[&str] = &[
+    "set_option",
+    "#guard_msgs",
+    "guard_msgs",
+    "nolint",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "elab",
+    "elab_rules",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "#eval",
+    "initialize",
+    "builtin_initialize",
+    "attribute",
+];
+
+/// Parts of an attribute's name that make it a hook into Lean's elaborator.
+const META_ATTRIBUTES: &[&str] = &["elab", "macro", "tactic", "command", "term_parser"];
+
+/// What the learner's text may not hold, read outside comments and string literals:
+/// metaprogramming where a requirement depends on it, and anywhere a declaration with a name the
+/// verifier does not list.
+fn refused_text(req: &Requirements, region: &str) -> Option<Outcome> {
+    let code = code_only(region);
+    let reads =
+        req.clean || req.error.is_some() || req.equivalent.is_some() || !req.forbid.is_empty();
+    if reads {
+        let token = tokens(&code)
+            .find(|t| META.contains(&t.trim_end_matches('!')))
+            .map(str::to_string)
+            .or_else(|| {
+                attributes(&code)
+                    .into_iter()
+                    .find(|a| META_ATTRIBUTES.iter().any(|m| a.contains(m)))
+                    .map(|a| format!("@[{a}]"))
+            });
+        if let Some(t) = token {
+            return Some(outcome(
+                "forbidden",
+                format!("This task does not take {t}. Remove it and check again."),
+            ));
+        }
+    }
+    declared_names(&code)
+        .into_iter()
+        .find(|n| {
+            let last = n.rsplit('.').next().unwrap_or(n);
+            listing::auxiliary_last(last) || last.starts_with('_')
+        })
+        .map(|n| {
+            outcome(
+                "forbidden",
+                format!("Use another name for {n}: QED cannot follow names like this one."),
+            )
+        })
+}
+
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || "_'.!?#«»".contains(c)
+}
+
+/// The words of `code`: runs of characters that make up Lean names and `#commands`.
+fn tokens(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !ident_char(c))
+        .filter(|t| !t.is_empty())
+}
+
+/// The insides of every `@[…]` in `code`.
+fn attributes(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = code;
+    while let Some(i) = rest.find("@[") {
+        let after = &rest[i + 2..];
+        let end = after.find(']').unwrap_or(after.len());
+        out.push(after[..end].to_string());
+        rest = &after[end..];
+    }
+    out
+}
+
+/// The names `code` declares: the name after each declaration keyword, wherever it stands, with
+/// « » taken off as Lean does.
+fn declared_names(code: &str) -> Vec<String> {
+    const KEYWORDS: &[&str] = &[
+        "theorem",
+        "lemma",
+        "def",
+        "abbrev",
+        "instance",
+        "structure",
+        "inductive",
+        "class",
+        "axiom",
+        "opaque",
+    ];
+    let mut out = Vec::new();
+    let mut rest = code;
+    while !rest.is_empty() {
+        let start = rest.find(ident_char).unwrap_or(rest.len());
+        rest = &rest[start..];
+        let end = rest.find(|c: char| !ident_char(c)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        if KEYWORDS.contains(&word) {
+            let after = rest.trim_start();
+            let n = after.find(|c: char| !ident_char(c)).unwrap_or(after.len());
+            let name: String = after[..n]
+                .chars()
+                .filter(|c| *c != '«' && *c != '»')
+                .collect();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// `text` with comments and string literals blanked, keeping the code inside `{…}` of a string,
+/// where an interpolated string holds terms.
+fn code_only(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut depth = 0usize; // nesting of `/- … -/`
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if depth > 0 {
+            if c == '/' && next == Some('-') {
+                depth += 1;
+                i += 2;
+            } else if c == '-' && next == Some('/') {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if c == '/' && next == Some('-') {
+            depth = 1;
+            i += 2;
+            out.push(' ');
+            continue;
+        }
+        if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        let prev_ident = i > 0 && ident_char(chars[i - 1]);
+        if c == 'r' && !prev_ident && matches!(next, Some('"') | Some('#')) {
+            // A raw string: `r"…"`, `r#"…"#`, ending at a quote and as many hashes.
+            let hashes = chars[i + 1..].iter().take_while(|c| **c == '#').count();
+            if chars.get(i + 1 + hashes) == Some(&'"') {
+                i += hashes + 2;
+                loop {
+                    if i >= chars.len() {
+                        break;
+                    }
+                    if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                        i += hashes + 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
+        }
+        if c == '\'' && !prev_ident {
+            // A character literal: `'a'`, `'\n'`, `'"'`.
+            let len = if next == Some('\\') { 4 } else { 3 };
+            if chars.get(i + len - 1) == Some(&'\'') {
+                i += len;
+                out.push(' ');
+                continue;
+            }
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '{' => {
+                        // Interpolated terms stay code.
+                        i += 1;
+                        out.push(' ');
+                        let mut braces = 1;
+                        while i < chars.len() && braces > 0 {
+                            match chars[i] {
+                                '{' => braces += 1,
+                                '}' => braces -= 1,
+                                _ => {}
+                            }
+                            if braces > 0 {
+                                out.push(chars[i]);
+                            }
+                            i += 1;
+                        }
+                        out.push(' ');
+                    }
+                    _ => i += 1,
+                }
+            }
+            i += 1;
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Every declaration of the file: `sorry` (unless allowed), then other axioms, then the kernels.
@@ -715,10 +1080,26 @@ mod tests {
             name: name.into(),
             kind: "theorem".into(),
             type_sha256: ty.into(),
+            value_sha256: None,
+            statement_sha256: format!("s:{ty}"),
             axioms: vec!["propext".into()],
             uses: vec![],
             line: Some(line),
         }
+    }
+
+    /// `evaluate` with expected names and plan theorems given as (name, type): the reference and
+    /// the plan state each with the statement hash `decl` gives that type.
+    fn eval(
+        req: &Requirements,
+        expect: &[(String, String)],
+        rec: &Recorded,
+        plan: Option<&[(String, String)]>,
+    ) -> Outcome {
+        let names: Vec<String> = expect.iter().map(|(n, _)| n.clone()).collect();
+        let reference: Vec<Decl> = expect.iter().map(|(n, t)| decl(n, t, 1)).collect();
+        let plan: Option<Vec<Decl>> = plan.map(|p| p.iter().map(|(n, t)| decl(n, t, 1)).collect());
+        evaluate(req, &names, &reference, rec, plan.as_deref())
     }
 
     fn uses(mut d: Decl, names: &[&str]) -> Decl {
@@ -783,7 +1164,7 @@ mod tests {
     #[test]
     fn a_verified_file_with_the_expected_types_is_solved() {
         let rec = passed(vec![decl("double_two", "T", 9), decl("helper", "H", 5)]);
-        let o = evaluate(
+        let o = eval(
             &Requirements::default(),
             &expect(&[("double_two", "T")]),
             &rec,
@@ -802,11 +1183,11 @@ mod tests {
     fn an_expected_name_with_another_type_is_changed_and_without_it_missing() {
         let req = Requirements::default();
         let rec = passed(vec![decl("double_two", "U", 9)]);
-        let o = evaluate(&req, &expect(&[("double_two", "T")]), &rec, None);
+        let o = eval(&req, &expect(&[("double_two", "T")]), &rec, None);
         assert_eq!(code(&o), "changed");
         assert!(o.detail.unwrap().contains("double_two"));
         let rec = passed(vec![decl("other", "T", 9)]);
-        let o = evaluate(&req, &expect(&[("double_two", "T")]), &rec, None);
+        let o = eval(&req, &expect(&[("double_two", "T")]), &rec, None);
         assert_eq!(code(&o), "missing");
         assert!(o.detail.unwrap().contains("double_two"));
     }
@@ -816,7 +1197,7 @@ mod tests {
     #[test]
     fn a_namespace_opened_in_the_region_leaves_the_fixed_theorem_missing() {
         let rec = passed(vec![decl("Mine.double_two", "T", 9)]);
-        let o = evaluate(
+        let o = eval(
             &Requirements::default(),
             &expect(&[("double_two", "T")]),
             &rec,
@@ -832,7 +1213,7 @@ mod tests {
     fn notation_or_a_redeclared_name_never_solves_a_fixed_theorem() {
         let req = Requirements::default();
         let rec = passed(vec![decl("double_two", "type under new notation", 9)]);
-        let o = evaluate(&req, &expect(&[("double_two", "T")]), &rec, None);
+        let o = eval(&req, &expect(&[("double_two", "T")]), &rec, None);
         assert_eq!(code(&o), "changed");
 
         let rec = failed(
@@ -851,7 +1232,7 @@ mod tests {
             }),
             ..Requirements::default()
         };
-        let o = evaluate(&eq, &[], &rec, None);
+        let o = eval(&eq, &[], &rec, None);
         assert_eq!(code(&o), "failed");
         assert_eq!(
             o.detail.as_deref(),
@@ -869,7 +1250,7 @@ mod tests {
             ],
             "x",
         );
-        let o = evaluate(&Requirements::default(), &[], &rec, None);
+        let o = eval(&Requirements::default(), &[], &rec, None);
         assert_eq!(code(&o), "failed");
         assert_eq!(
             o.detail.as_deref(),
@@ -877,14 +1258,14 @@ mod tests {
         );
         // An error only outside the learner's lines is named by its place in the file.
         let rec = failed(vec![msg(Severity::Error, 11, "unsolved goals")], "x");
-        let o = evaluate(&Requirements::default(), &[], &rec, None);
+        let o = eval(&Requirements::default(), &[], &rec, None);
         assert_eq!(
             o.detail.as_deref(),
             Some("Line 11, column 3, of the file: unsolved goals")
         );
         let rec = failed(vec![], "x");
         assert!(
-            evaluate(&Requirements::default(), &[], &rec, None)
+            eval(&Requirements::default(), &[], &rec, None)
                 .detail
                 .unwrap()
                 .contains("playground")
@@ -903,29 +1284,26 @@ mod tests {
             vec![msg(Severity::Error, 5, "unknown identifier 'foo'")],
             one,
         );
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
 
         let two = "def a := 1\n@[simp] private theorem t : foo := rfl\n";
         let rec = failed(
             vec![msg(Severity::Error, 6, "unknown identifier 'foo'")],
             two,
         );
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "not_minimal");
         assert!(o.detail.unwrap().contains('2'));
 
         let rec = failed(vec![msg(Severity::Error, 5, "type mismatch")], one);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "other_error");
-        assert_eq!(
-            code(&evaluate(&req, &[], &passed(vec![]), None)),
-            "other_error"
-        );
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "other_error");
+        assert_eq!(code(&eval(&req, &[], &passed(vec![]), None)), "other_error");
         // An error in the fixed lines after the region is not the learner's example.
         let rec = failed(
             vec![msg(Severity::Error, 9, "unknown identifier 'foo'")],
             one,
         );
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "other_error");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "other_error");
         // A message the learner printed (with `#eval`) comes before any error text it holds, so
         // the first message decides.
         let rec = failed(
@@ -935,7 +1313,7 @@ mod tests {
             ],
             one,
         );
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "other_error");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "other_error");
         // Messages of the fixed lines before the region do not count.
         let rec = failed(
             vec![
@@ -944,7 +1322,7 @@ mod tests {
             ],
             one,
         );
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
     }
 
     // Review Focus 2: the forbidden constant reached through a helper the learner wrote is
@@ -960,7 +1338,7 @@ mod tests {
             uses(decl("helper", "H", 5), &["step"]),
             uses(decl("step", "S", 6), &["Nat.add_comm", "Nat.add"]),
         ]);
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "forbidden");
         let d = o.detail.unwrap();
         assert!(d.contains("Nat.add_comm"), "{d}");
@@ -968,7 +1346,7 @@ mod tests {
         assert!(d.contains("helper") || d.contains("mine"), "{d}");
 
         let clean = passed(vec![uses(decl("mine", "T", 9), &["Nat.add"])]);
-        assert_eq!(code(&evaluate(&req, &[], &clean, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &clean, None)), "solved");
     }
 
     // A private helper, or one whose name starts with `_`, is not among the declarations QED
@@ -986,7 +1364,7 @@ mod tests {
             "«_aux»",
         ] {
             let rec = passed(vec![uses(decl("mine", "T", 9), &[hidden, "Nat.add"])]);
-            let o = evaluate(&req, &[], &rec, None);
+            let o = eval(&req, &[], &rec, None);
             assert_eq!(code(&o), "forbidden", "{hidden}");
             assert!(o.detail.unwrap().contains(hidden));
         }
@@ -996,7 +1374,7 @@ mod tests {
             &["_private.Main.0.helper"],
         )]);
         assert_eq!(
-            code(&evaluate(&Requirements::default(), &[], &rec, None)),
+            code(&eval(&Requirements::default(), &[], &rec, None)),
             "solved"
         );
     }
@@ -1008,12 +1386,12 @@ mod tests {
             ..Requirements::default()
         };
         let mut rec = passed(vec![decl("mine", "T", 5)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
         rec.messages = vec![
             msg(Severity::Info, 6, "4"),
             msg(Severity::Warning, 6, "unused variable `h`"),
         ];
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "warnings");
         assert_eq!(
             o.detail.as_deref(),
@@ -1021,7 +1399,7 @@ mod tests {
         );
         rec.messages.clear();
         rec.log_complete = false;
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "fault");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "fault");
         // An option or a message filter in the region could hide the warnings.
         rec.log_complete = true;
         for hide in [
@@ -1029,7 +1407,7 @@ mod tests {
             "#guard_msgs (drop warning) in\n",
         ] {
             rec.region = format!("{hide}theorem mine : P := by simp\n");
-            assert_eq!(code(&evaluate(&req, &[], &rec, None)), "warnings", "{hide}");
+            assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden", "{hide}");
         }
     }
 
@@ -1050,13 +1428,13 @@ mod tests {
         let t = hex_of(1);
         let same = iff_type_sha256("qed_statement", &t).unwrap();
         let rec = passed(vec![decl("mine", &t, 5), decl("qed_same", &same, 12)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
 
         // Another constant in place of the course's statement, as a namespace in the region
         // would make it.
         let other = iff_type_sha256("Mine.qed_statement", &t).unwrap();
         let rec = passed(vec![decl("mine", &t, 5), decl("qed_same", &other, 12)]);
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "not_equivalent");
         assert_eq!(
             o.detail.as_deref(),
@@ -1075,23 +1453,23 @@ mod tests {
                 12,
             ),
         ]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "not_equivalent");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "not_equivalent");
         // `qed_same` missing, renamed, or resting on sorry or another axiom.
         let rec = passed(vec![decl("mine", &t, 5), decl("Mine.qed_same", &same, 12)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "not_equivalent");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "not_equivalent");
         for ax in [&["sorryAx"][..], &["Mine.cheat"][..]] {
             let rec = passed(vec![
                 decl("mine", &t, 5),
                 axioms(decl("qed_same", &same, 12), ax),
             ]);
-            assert_eq!(code(&evaluate(&req, &[], &rec, None)), "not_equivalent");
+            assert_eq!(code(&eval(&req, &[], &rec, None)), "not_equivalent");
         }
         // Without the learner's theorem there is nothing to compare.
         let rec = passed(vec![decl("qed_same", &same, 12)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "missing");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "missing");
         // The fixed proof of the equivalence failed after the learner's lines.
         let rec = failed(vec![msg(Severity::Error, 12, "simp made no progress")], "x");
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "not_equivalent");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "not_equivalent");
     }
 
     #[test]
@@ -1130,18 +1508,15 @@ mod tests {
         };
         let plan = expect(&[("step_one", "A"), ("main", "M")]);
         let rec = passed(vec![decl("step_one", "A", 5), decl("main", "M", 7)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, Some(&plan))), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, Some(&plan))), "solved");
         let rec = passed(vec![decl("step_one", "A", 5), decl("main", "M2", 7)]);
-        let o = evaluate(&req, &[], &rec, Some(&plan));
+        let o = eval(&req, &[], &rec, Some(&plan));
         assert_eq!(code(&o), "plan_changed");
         assert!(o.detail.unwrap().contains("main"));
         let rec = passed(vec![decl("main", "M", 7)]);
-        assert_eq!(
-            code(&evaluate(&req, &[], &rec, Some(&plan))),
-            "plan_changed"
-        );
+        assert_eq!(code(&eval(&req, &[], &rec, Some(&plan))), "plan_changed");
         // No solved plan to build on.
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "plan_changed");
         assert!(o.detail.unwrap().contains("P.1"));
     }
@@ -1153,10 +1528,10 @@ mod tests {
             ..Requirements::default()
         };
         let rec = passed(vec![decl("mine", "T", 5)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
         let mut rec = rec;
         rec.region = "theorem mine : Q := by\n  simp\n".into();
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "changed");
         assert!(o.detail.unwrap().contains("theorem mine : P := by"));
     }
@@ -1171,11 +1546,11 @@ mod tests {
         let mut d = decl("f", "F", 6);
         d.kind = "def".into();
         let rec = passed(vec![decl("given", "G", 3), decl("a", "A", 5), d]);
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "missing");
         assert!(o.detail.unwrap().contains('2'));
         let rec = passed(vec![decl("a", "A", 5), decl("b", "B", 7)]);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
     }
 
     #[test]
@@ -1185,26 +1560,264 @@ mod tests {
             decl("a", "A", 5),
             axioms(decl("b", "B", 6), &["sorryAx"]),
         ]);
-        let o = evaluate(&req, &[], &rec, None);
+        let o = eval(&req, &[], &rec, None);
         assert_eq!(code(&o), "sorry");
         assert!(o.detail.unwrap().contains('b'));
         let plan = Requirements {
             sorry: true,
             ..Requirements::default()
         };
-        assert_eq!(code(&evaluate(&plan, &[], &rec, None)), "solved");
+        assert_eq!(code(&eval(&plan, &[], &rec, None)), "solved");
 
         let rec = passed(vec![axioms(decl("a", "A", 5), &["propext", "Mine.cheat"])]);
-        let o = evaluate(&plan, &[], &rec, None);
+        let o = eval(&plan, &[], &rec, None);
         assert_eq!(code(&o), "axioms");
         assert!(o.detail.unwrap().contains("Mine.cheat"));
 
         let mut rec = passed(vec![decl("a", "A", 5)]);
         rec.kernels.truncate(1);
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "fault");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "fault");
         rec.kernels.clear();
         rec.declarations.clear();
-        assert_eq!(code(&evaluate(&req, &[], &rec, None)), "fault");
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "fault");
+    }
+
+    // Fix round 1, A1: the region declares the fixed definition and theorem first, then `#exit`
+    // (or a namespace), so the course's copies never count. The theorem's type names `spec`
+    // and hashes the same; its statement hash covers `spec`'s value and does not.
+    fn spec_reference() -> Vec<Decl> {
+        let mut spec = decl("spec", "Prop", 9);
+        spec.kind = "def".into();
+        spec.value_sha256 = Some("hard".into());
+        spec.statement_sha256 = "s:spec".into();
+        let mut t = uses(decl("t", "T", 10), &["spec"]);
+        t.statement_sha256 = "s:t with hard spec".into();
+        vec![spec, t]
+    }
+
+    fn spec_learner(value: &str, statement: &str) -> Vec<Decl> {
+        let mut r = spec_reference();
+        r[0].value_sha256 = Some(value.into());
+        r[0].line = Some(5);
+        r[1].statement_sha256 = statement.into();
+        r[1].line = Some(6);
+        r
+    }
+
+    #[test]
+    fn a_fixed_definition_declared_first_and_exit_is_changed() {
+        let names = vec!["t".to_string()];
+        let reference = spec_reference();
+        let honest = passed(spec_learner("hard", "s:t with hard spec"));
+        let req = Requirements::default();
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &honest, None)),
+            "solved"
+        );
+        let rec = passed(spec_learner("True", "s:t with spec := True"));
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &rec, None)),
+            "changed"
+        );
+        // With a constant that varies, the walk compares `spec` by value.
+        let req = Requirements {
+            varies: vec!["helper".into()],
+            ..Requirements::default()
+        };
+        let o = evaluate(&req, &names, &reference, &rec, None);
+        assert_eq!(code(&o), "changed");
+        assert!(o.detail.unwrap().contains("spec"));
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &honest, None)),
+            "solved"
+        );
+        // A constant that varies may differ.
+        let req = Requirements {
+            varies: vec!["spec".into()],
+            ..Requirements::default()
+        };
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &rec, None)),
+            "solved"
+        );
+    }
+
+    #[test]
+    fn a_namespace_that_moves_the_fixed_copies_away_is_changed() {
+        let names = vec!["t".to_string()];
+        let reference = spec_reference();
+        let mut decls = spec_learner("True", "s:t with spec := True");
+        let mut moved = spec_reference();
+        for d in &mut moved {
+            d.name = format!("Junk.{}", d.name);
+        }
+        decls.extend(moved);
+        let rec = passed(decls);
+        let req = Requirements::default();
+        assert_eq!(
+            code(&evaluate(&req, &names, &reference, &rec, None)),
+            "changed"
+        );
+    }
+
+    #[test]
+    fn a_plan_whose_definition_changed_is_not_kept() {
+        let req = Requirements {
+            plan_of: Some("P.1".into()),
+            ..Requirements::default()
+        };
+        let mut main = decl("main", "Good id", 5);
+        main.statement_sha256 = "s:main with Good hard".into();
+        let plan = vec![main.clone()];
+        let rec = passed(vec![main.clone()]);
+        assert_eq!(code(&evaluate(&req, &[], &[], &rec, Some(&plan))), "solved");
+        main.statement_sha256 = "s:main with Good := True".into();
+        let rec = passed(vec![main]);
+        assert_eq!(
+            code(&evaluate(&req, &[], &[], &rec, Some(&plan))),
+            "plan_changed"
+        );
+    }
+
+    // A3: a learner theorem stated through the course's proposition is equivalent to it by
+    // `Iff.rfl`.
+    #[test]
+    fn a_statement_through_qed_statement_is_not_equivalent() {
+        let req = equivalence();
+        let t = hex_of(3);
+        let same = iff_type_sha256("qed_statement", &t).unwrap();
+        let rec = passed(vec![
+            uses(decl("mine", &t, 5), &["qed_statement"]),
+            decl("qed_same", &same, 12),
+        ]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "not_equivalent");
+        let mut s = uses(decl("S", "Prop", 5), &["qed_statement"]);
+        s.kind = "def".into();
+        let rec = passed(vec![
+            s,
+            uses(decl("mine", &t, 6), &["S"]),
+            decl("qed_same", &same, 12),
+        ]);
+        let o = eval(&req, &[], &rec, None);
+        assert_eq!(code(&o), "not_equivalent");
+        assert!(o.detail.unwrap().contains("qed_statement"));
+    }
+
+    // A4: names the verifier does not list, declared by the learner.
+    #[test]
+    fn a_helper_named_like_lean_s_own_cannot_carry_a_forbidden_constant() {
+        let req = Requirements {
+            forbid: vec!["Nat.add_comm".into()],
+            ..Requirements::default()
+        };
+        // Through the closure, without the declaration in sight (as a macro could hide it).
+        let mut rec = passed(vec![uses(decl("mine", "T", 6), &["mk"])]);
+        rec.region = "theorem mine : P := by simp\n".into();
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden");
+        let mut f = decl("f", "F", 5);
+        f.kind = "def".into();
+        let rec = passed(vec![f, uses(decl("mine", "T", 6), &["f.match_1"])]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "forbidden");
+        // Declared in the region: refused by its name, whatever the closure says.
+        for (text, name) in [
+            (
+                "theorem mk (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
+                "mk",
+            ),
+            (
+                "theorem cheat.mk (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
+                "cheat.mk",
+            ),
+            ("namespace cheat\ntheorem «mk» : True := trivial\n", "mk"),
+            ("#check 1 theorem foo.rec : True := trivial\n", "foo.rec"),
+        ] {
+            let mut rec = passed(vec![uses(decl("mine", "T", 6), &["cheat.mk"])]);
+            rec.region = text.into();
+            let o = eval(&req, &[], &rec, None);
+            assert_eq!(code(&o), "forbidden", "{text}");
+            assert_eq!(
+                o.detail.as_deref(),
+                Some(
+                    format!("Use another name for {name}: QED cannot follow names like this one.")
+                        .as_str()
+                )
+            );
+        }
+        // A generated name of a constant from outside the file is fine.
+        let rec = passed(vec![uses(
+            decl("mine", "T", 6),
+            &["Prod.mk", "Prod", "Nat.rec"],
+        )]);
+        assert_eq!(code(&eval(&req, &[], &rec, None)), "solved");
+    }
+
+    // A5: metaprogramming anywhere in the region, outside comments and strings.
+    #[test]
+    fn metaprogramming_is_refused_where_a_requirement_depends_on_it() {
+        let clean = Requirements {
+            clean: true,
+            ..Requirements::default()
+        };
+        let forbid = Requirements {
+            forbid: vec!["Nat.add_comm".into()],
+            ..Requirements::default()
+        };
+        let error = Requirements {
+            error: Some("unknown identifier 'foo'".into()),
+            max_declarations: Some(1),
+            ..Requirements::default()
+        };
+        let cases: [(&Requirements, &str, &str); 6] = [
+            (
+                &clean,
+                "theorem mine : P := by set_option linter.all false in simp\n",
+                "set_option",
+            ),
+            (
+                &forbid,
+                "macro \"cheat\" : tactic => `(tactic| sorry)\n",
+                "macro",
+            ),
+            (&error, "#eval IO.println \"x\"\n#check foo\n", "#eval"),
+            (&clean, "@[command_elab] def x := 1\n", "@[command_elab]"),
+            (
+                &forbid,
+                "def s := s!\"{by run_tac pure ()}\"\nsyntax \"x\" : term\n",
+                "syntax",
+            ),
+            (
+                &clean,
+                "def r := r#\"a\" \"#\nnotation \"x\" => 1\n",
+                "notation",
+            ),
+        ];
+        for (req, text, token) in cases {
+            let mut rec = passed(vec![decl("mine", "T", 5)]);
+            rec.result = if req.error.is_some() {
+                Built::Fail
+            } else {
+                Built::Pass
+            };
+            rec.region = text.into();
+            let o = eval(req, &[], &rec, None);
+            assert_eq!(code(&o), "forbidden", "{text}");
+            assert_eq!(
+                o.detail.as_deref(),
+                Some(
+                    format!("This task does not take {token}. Remove it and check again.").as_str()
+                ),
+                "{text}"
+            );
+        }
+        // Words in comments and strings, and tasks without such a requirement, are fine.
+        let mut rec = passed(vec![decl("mine", "T", 5)]);
+        rec.region = "-- set_option\n/- macro /- nested -/ elab -/\ndef s := \"#eval\"\n".into();
+        assert_eq!(code(&eval(&clean, &[], &rec, None)), "solved");
+        rec.region = "macro \"x\" : term => `(1)\n".into();
+        assert_eq!(
+            code(&eval(&Requirements::default(), &[], &rec, None)),
+            "solved"
+        );
     }
 
     #[test]

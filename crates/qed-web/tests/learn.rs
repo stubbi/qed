@@ -100,8 +100,9 @@ async fn verify(
     .fetch_one(pool)
     .await?;
     sqlx::query(
-        "insert into declarations (verification_id, name, kind, type_text, type_sha256, axioms)
-         values ($1, $2, 'theorem', '', $3, $4)",
+        "insert into declarations
+            (verification_id, name, kind, type_text, type_sha256, statement_sha256, axioms)
+         values ($1, $2, 'theorem', '', $3, 's:' || $3, $4)",
     )
     .bind(verification)
     .bind(theorem)
@@ -711,11 +712,12 @@ const RULES: &str = r##"{
        "require": {"sorry": true, "min_theorems": 1}},
       {"stars": 2, "title": "Project", "hint": "h", "starter": "-",
        "require": {"plan_of": "0.1.1"}},
-      {"stars": 1, "title": "Error", "hint": "h", "starter": "#check foo",
+      {"stars": 1, "title": "Error", "hint": "h",
+       "starter": "def a := 1\ndef b := 2\n#check foo\n#check bar",
        "require": {"error": "unknown identifier 'foo'", "max_declarations": 1}},
       {"stars": 1, "title": "Double", "hint": "h", "given": "def double (n : Nat) : Nat :=",
        "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
-       "expect": ["double_two"], "require": {"forbid": ["Nat.add"]}}
+       "expect": ["double_two"], "require": {"forbid": ["Nat.add"], "varies": ["double"]}}
     ]}]
 }"##;
 
@@ -786,8 +788,9 @@ async fn record(
         let strings = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         sqlx::query(
             "insert into declarations
-                (verification_id, name, kind, type_text, type_sha256, axioms, uses, line)
-             values ($1, $2, $3, '', $4, $5, $6, $7)",
+                (verification_id, name, kind, type_text, type_sha256, statement_sha256, axioms,
+                 uses, line)
+             values ($1, $2, $3, '', $4, 's:' || $4, $5, $6, $7)",
         )
         .bind(verification)
         .bind(name)
@@ -1079,17 +1082,36 @@ async fn an_expected_error_counts_only_when_minimal() -> anyhow::Result<()> {
     record(&db.pool, candidate, "fail", &[], &log).await?;
     assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
 
-    let (id, _) = send(&site, &guest, "0.1.3", "#check 1").await?;
+    let (id, _) = send(&site, &guest, "0.1.3", "def a := 1").await?;
     let (candidate, ..) = drafts(&db.pool, id).await?;
     record(&db.pool, candidate, "pass", &[], "").await?;
     assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
 
-    let printed = "#eval IO.println \"x\"\n#check bar";
-    let (id, _) = send(&site, &guest, "0.1.3", printed).await?;
-    let (candidate, _, line) = drafts(&db.pool, id).await?;
-    let log = fail_with(line, &format!("info: ./././Main.lean:{line}:0: x\n"));
-    record(&db.pool, candidate, "fail", &[], &log).await?;
-    assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
+    // Fix round 1, A2: text that writes the expected error itself is new text, and an error
+    // task takes only deletions from its starter.
+    for forged in [
+        "example : True := by fail \"unknown identifier 'foo'\"",
+        "run_cmd Lean.logErrorAt (← `(foo)) \"unknown identifier 'foo'\"",
+        "#check foo\nexample : True := by throwError \"x\"",
+    ] {
+        let r = post(
+            &site,
+            &format!("{COURSE}/checks"),
+            &guest,
+            &[("task", "0.1.3"), ("proof", forged)],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{forged}: {}", r.body);
+        let body: Value = serde_json::from_str(&r.body)?;
+        assert_eq!(body["error"], "not_a_deletion", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Only delete lines from the file; this line is new: "),
+            "{body}"
+        );
+    }
     db.drop().await;
     Ok(())
 }
