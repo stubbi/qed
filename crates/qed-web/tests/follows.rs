@@ -376,7 +376,7 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let quiet = "<li>QED development examples<span class=\"hm-sub\"><i class=\"xp-mark\" aria-hidden=\"true\"></i><span class=\"sr-only\">Latest run passed. </span>";
+    let quiet = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-ok\"><i class=\"xp-mark\" aria-hidden=\"true\"></i>Passed</span> · ";
     assert!(get(&a, "/", &me).await.body.contains(quiet));
     // The owner's projects are checked 75 times after the examples' latest run: Mathlib and two
     // more repositories, five new builds each, five runs per build.
@@ -430,6 +430,22 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
     let home = get(&a, "/", &me).await;
     assert_home(&home);
     assert!(home.body.contains(quiet), "{}", home.body);
+    // A failed newest run is named in words too, not left to look like an idle project.
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at,
+             finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select v.build_id, v.environment_id, v.verifier_version, now(),
+                now() + interval '1 day', 'fail', v.kernels, v.attestation, md5('failed'),
+                'qed', v.kind
+         from verifications v join builds b on b.id = v.build_id
+         join projects p on p.id = b.project_id where p.slug = 'qed-dev-examples' limit 1",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let failed = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-bad\">Did not pass</span> · ";
+    let home = get(&a, "/", &me).await;
+    assert!(home.body.contains(failed), "{}", home.body);
     db.drop().await;
 }
 

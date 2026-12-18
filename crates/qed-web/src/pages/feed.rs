@@ -118,10 +118,8 @@ pub struct Outcome {
 pub struct ProjectView {
     pub name: String,
     pub href: Option<String>,
-    /// Queued or Running, when its newest run has not finished.
-    pub waiting: Option<Outcome>,
-    /// Its newest finished run passed.
-    pub passed: bool,
+    /// How its newest run went, or Queued or Running while it has not finished.
+    pub latest: Option<Outcome>,
     pub counts: String,
     pub checked: Option<(String, String)>,
 }
@@ -437,8 +435,7 @@ async fn left(
                     None => repo,
                 },
                 href,
-                waiting: latest.filter(|r| waiting(r)).map(outcome),
-                passed: latest.is_some_and(|r| r.result == "pass"),
+                latest: latest.map(outcome),
                 counts,
                 checked: checked
                     .iter()
