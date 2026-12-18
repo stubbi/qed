@@ -127,14 +127,24 @@
         signIn.setAttribute("href", me.url);
         var newProof = $("header nav a[data-new-proof]");
         if (newProof) newProof.hidden = false;
+        // On your own profile, the link to choose what it pins.
+        all("[data-own]").forEach(function (a) {
+          if (a.getAttribute("data-own") === me.handle) a.hidden = false;
+        });
         // Follow buttons say whether this account follows the page already.
         all("form[data-follow]").forEach(function (f) {
           // On your own page, settings instead of following yourself.
           if (f.getAttribute("data-follow") === me.handle) {
             var s = document.createElement("a");
-            s.href = "/settings";
-            s.className = "pf-settings";
-            s.textContent = "Settings";
+            if (f.closest(".pf-side")) {
+              s.href = "/settings#profile";
+              s.className = "pf-edit";
+              s.textContent = "Edit profile";
+            } else {
+              s.href = "/settings";
+              s.className = "pf-settings";
+              s.textContent = "Settings";
+            }
             f.replaceWith(s);
             return;
           }

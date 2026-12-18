@@ -400,6 +400,8 @@ pub struct Profile {
     pub claims: Vec<String>,
     /// The GitHub login it signs in with, as GitHub last wrote it.
     pub github: Option<String>,
+    /// `person`, `organisation` or `agent`.
+    pub kind: String,
 }
 
 /// The account with `handle`, if there is one.
@@ -407,7 +409,8 @@ pub async fn profile(pool: &PgPool, handle: &str) -> Result<Option<Profile>, sql
     sqlx::query_as(
         "select i.id, substr(i.handle, 5) as handle, i.display_name as name, i.created_at,
                 coalesce((select array_agg(c.login order by c.login) from owner_claims c where c.identity_id = i.id), '{}') as claims,
-                (select l.login from account_logins l where l.identity_id = i.id and l.provider = 'github' order by l.seen_at desc limit 1) as github
+                (select l.login from account_logins l where l.identity_id = i.id and l.provider = 'github' order by l.seen_at desc limit 1) as github,
+                i.kind
          from identities i where i.handle = $1",
     )
     .bind(format!("qed:{}", handle.to_ascii_lowercase()))

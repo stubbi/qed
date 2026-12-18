@@ -22,7 +22,7 @@ pub const SITEMAP_SIZE: i64 = 45_000;
 /// The most URLs one sitemap file may hold.
 pub const SITEMAP_MAX: i64 = 50_000;
 
-fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
+pub(crate) fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
     r.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
@@ -178,7 +178,7 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-fn atom(
+pub(crate) fn atom(
     st: &Shared,
     title: &str,
     self_path: &str,

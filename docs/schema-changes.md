@@ -3,6 +3,17 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0427_profile_summary.sql (site, 18 Dec 2026)
+
+What a profile reads for its numbers and its most used results (`qed_core::read::owners`), per
+project, so that a page never sums over an account's results.
+
+- `web_project_usage`, a materialized view: per project, `uses` (the sum of `web_usage_stats.used_by`
+  over its listed public results) and `most_used` with `most_used_by` (its six most used results and their uses). Refreshed after
+  `web_usage_stats` with the slow summaries; the site gets MAINTAIN on it, the worker only reads it.
+- `web_projects_owner` on `projects (owner_id)` where it is set: the projects an account published
+  itself.
+
 ## 0426_feed_events.sql (site, 18 Dec 2026)
 
 Indexes for the feed on Home and profiles (`qed_core::read::feed`); no table or column changes.

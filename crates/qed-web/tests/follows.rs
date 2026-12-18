@@ -113,7 +113,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
         who.body
     );
     let page = get(&a, "/leanprover-community", "").await;
-    assert!(page.body.contains("1 follower"));
+    assert!(page.body.contains("<b>1</b> follower"));
     assert!(page.body.contains("data-follow=\"leanprover-community\""));
 
     // A return address on another host is never followed.

@@ -294,7 +294,7 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     let made = post(&b, "/auth/new", "handle=someone&name=Some+One", &pending).await;
     assert!(made.body.contains("url=/someone"), "{}", made.body);
     let owner = get(&b, "/leanprover-community", "").await;
-    assert!(owner.body.contains("Unclaimed"));
+    assert!(owner.body.contains("Not claimed yet"));
     db.drop().await;
 }
 
@@ -337,7 +337,7 @@ async fn email_codes_sign_in_and_are_limited() {
     assert!(made.body.contains("url=/ada"), "{}", made.body);
     let profile = get(&a, "/ada", "").await;
     assert!(profile.body.contains("Ada Lovelace"));
-    assert!(profile.body.contains("None yet. Results appear here"));
+    assert!(profile.body.contains("No results yet. Results appear here"));
 
     // The address now signs in to its account directly.
     let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
@@ -421,7 +421,7 @@ async fn handles_that_are_github_logins_need_that_github_account() {
     .unwrap();
     let owner = get(&a, "/leanprover-community", "").await;
     assert_eq!(owner.status, StatusCode::OK);
-    assert!(owner.body.contains("Unclaimed"), "{}", owner.body);
+    assert!(owner.body.contains("Not claimed yet"), "{}", owner.body);
     db.drop().await;
 }
 

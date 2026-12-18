@@ -613,6 +613,49 @@ async fn the_site_the_api_and_mcp() {
             "{kind:?} for {scope:?} scans {scanned:?}:\n{plan}"
         );
     }
+    // A profile's numbers, activity and most used results: per project, never over every
+    // result or project.
+    use qed_core::read::owners::{Read, plan as profile_plan};
+    let profile_plans = [
+        (
+            Read::Summary,
+            vec![
+                "web_projects_repo_owner",
+                "web_projects_owner",
+                "web_project_stats_key",
+                "web_project_usage_key",
+            ],
+        ),
+        (
+            Read::First,
+            vec!["web_projects_repo_owner", "web_project_stats_key"],
+        ),
+        (
+            Read::Days,
+            vec!["web_projects_repo_owner", "web_theorems_project_listed_new"],
+        ),
+        (
+            Read::MostUsed,
+            vec![
+                "web_project_usage_key",
+                "web_theorems_listed_id|theorems_pkey",
+            ],
+        ),
+    ];
+    for (read, indexes) in profile_plans {
+        let plan = profile_plan(&mut conn, read, "leanprover-community", someone)
+            .await
+            .expect("profile plan");
+        let scans = index_scans(&plan);
+        for index in indexes {
+            assert!(
+                scans.iter().any(|(i, _)| index.split('|').any(|x| x == i)),
+                "{read:?} does not use {index}: {scans:#?}"
+            );
+        }
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
+    }
     drop(conn);
 
     db.drop().await;

@@ -139,6 +139,91 @@ pub async fn followers_of(
     }
 }
 
+/// Someone in a list of followers or of follows.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Person {
+    /// The handle of an account, or the login of a GitHub owner.
+    pub handle: String,
+    /// The account's name, or the owner's login.
+    pub name: String,
+    /// The page name the picture is addressed under and its SHA-256, when there is a picture.
+    pub avatar_page: Option<String>,
+    pub avatar_sha256: Option<String>,
+}
+
+/// Most people one page of followers or follows lists.
+pub const PAGE: i64 = 50;
+
+/// The accounts that follow the person `identity`, or, for an owner nobody claimed, the login
+/// `handle`: by handle, the `limit` after the handle `after`.
+pub async fn followers_page(
+    pool: &PgPool,
+    identity: Option<Uuid>,
+    handle: &str,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Person>, sqlx::Error> {
+    let which = if identity.is_some() {
+        "f.identity_id = $1 and f.follower_id <> $1"
+    } else {
+        "f.identity_id is null and f.handle = $2"
+    };
+    sqlx::query_as(&format!(
+        "select * from (
+             select distinct substr(i.handle, 5) as handle, i.display_name as name,
+                    case when a.sha256 is not null then substr(i.handle, 5) end as avatar_page,
+                    a.sha256 as avatar_sha256
+             from follows f
+             join identities i on i.id = f.follower_id and i.handle like 'qed:%'
+             left join avatars a on a.identity_id = i.id
+             where {which}) x
+         where handle collate \"C\" > $3 collate \"C\"
+         order by handle collate \"C\" limit $4"
+    ))
+    .bind(identity)
+    .bind(handle.to_ascii_lowercase())
+    .bind(after.unwrap_or(""))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The handles `follower` follows, as [`following`] names them, with names and pictures: by
+/// handle, the `limit` after the handle `after`. An account follows at most [`MAX_FOLLOWS`].
+pub async fn following_page(
+    pool: &PgPool,
+    follower: Uuid,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Person>, sqlx::Error> {
+    sqlx::query_as(
+        "select handle, name, avatar_page, avatar_sha256 from (
+             select case when f.identity_id is null or owner then f.handle
+                         else substr(i.handle, 5) end as handle,
+                    case when f.identity_id is null then f.handle
+                         when owner then f.handle
+                         else i.display_name end as name,
+                    case when a.sha256 is not null then substr(i.handle, 5)
+                         when g.sha256 is not null then f.handle end as avatar_page,
+                    coalesce(a.sha256, g.sha256) as avatar_sha256
+             from follows f
+             left join identities i on i.id = f.identity_id
+             cross join lateral (select exists (
+                 select 1 from owner_claims c
+                 where c.login = f.handle and c.identity_id = f.identity_id) as owner) o
+             left join avatars a on a.identity_id = f.identity_id and i.handle like 'qed:%'
+             left join avatars g on g.github_id = f.handle and f.identity_id is null
+             where f.follower_id = $1) x
+         where handle collate \"C\" > $2 collate \"C\"
+         order by handle collate \"C\" limit $3",
+    )
+    .bind(follower)
+    .bind(after.unwrap_or(""))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// The GitHub owners the account `$1` follows, as a query of one column `login`: owners it follows
 /// directly, and the owners claimed by accounts it follows; never the account's own.
 pub(crate) const FOLLOWED_LOGINS: &str = "
