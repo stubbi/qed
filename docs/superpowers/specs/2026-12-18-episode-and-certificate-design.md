@@ -118,9 +118,10 @@ No judgement words. The JSON form of the certificate carries the same fields.
 
 ## 7. A copied final project doesn't count
 
-When C.3 settles as solved, QED computes the project's fingerprint: SHA-256 over the sorted list
-of the statement hashes (`statement_sha256`) of the plan's theorems. If another learner already
-has a solved C.3 with the same fingerprint, this check fails with the outcome **Same project as
+When C.3 settles as solved, QED computes the project's fingerprint: SHA-256 over the sorted,
+deduplicated statement hashes (`statement_sha256`) of the theorems in the submitted file, without
+`qed_` names. If another learner has a solved C.3 with the same fingerprint that was submitted
+earlier (by the check's submission time), this check fails with the outcome **Same project as
 an earlier submission** and the message: "This project's statements match a final project that
 another learner submitted on {date}. Final projects must be your own. Change or extend the
 statements and check again." The earlier learner is never named. A learner may resubmit their
