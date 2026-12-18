@@ -97,14 +97,14 @@ train), shipped with `scripts/ship.sh <branch>`.
   `/learn` → the course index (unchanged).
   `sign_up_refuses_a_reserved_handle`: POST `/auth/new` with handle `explore` → 422 and body
   contains "reserved for a QED page".
-- [ ] **Step 2: Run** `cargo test -p qed-web --test profile --test site` — expect FAIL.
+- [ ] **Step 2: Run** `cargo test -p qed-web --test profile --test site` : expect FAIL.
 - [ ] **Step 3: Implement.** `root_file` serves a valid, non-reserved `page` as a profile; `@x`
   redirects 308 to `owners::page(x)` unless reserved, in which case it serves the profile. Profile
   canonical, JSON-LD `url`, sitemap entries and `owners::of` use `owners::page`. Update the test at
   `owners.rs:96`. `signin::handle_free` returns `NameReserved` first. Replace every `/@` link listed
   above. Write ADR 0051 (status accepted, 18 Dec 2026): handles move to `/{name}`, the reserved list,
   reserved logins and existing reserved handles keep `/@`, amends ADR 0013.
-- [ ] **Step 4: Run** `cargo test --all` — expect PASS; `rg -n '"/@|/@\{' crates web` shows only
+- [ ] **Step 4: Run** `cargo test --all` : expect PASS; `rg -n '"/@|/@\{' crates web` shows only
   `owners::page` and the redirect.
 - [ ] **Step 5: Commit** `feat(web): serve profiles at /{handle}`.
 
@@ -159,10 +159,10 @@ train), shipped with `scripts/ship.sh <branch>`.
 - [ ] **Step 2: Write failing DB test** `a_follow_follows_the_person` in `tests/follows.rs`: A
   follows `qed:alice`; alice renames to `alice2` (`signin::rename`); a new account takes `alice`;
   A's following list has `alice2`, not the new `alice`, and the new account's follower count is 0.
-- [ ] **Step 3: Run** `cargo test -p qed-core profiles && cargo test -p qed-web --test follows` — FAIL.
+- [ ] **Step 3: Run** `cargo test -p qed-core profiles && cargo test -p qed-web --test follows` : FAIL.
 - [ ] **Step 4: Implement** migration, module, follows changes, roles arrays (bump lengths),
   schema-changes entry.
-- [ ] **Step 5: Run** `cargo test --all` including `every_relation_has_the_privileges_of_its_kind` — PASS.
+- [ ] **Step 5: Run** `cargo test --all` including `every_relation_has_the_privileges_of_its_kind` : PASS.
 - [ ] **Step 6: Commit** `feat(core): store profile fields and follow identities`.
 
 ### Task 3: Avatars
@@ -200,8 +200,8 @@ train), shipped with `scripts/ship.sh <branch>`.
   bytes → `Format`; 2 MB + 1 → `TooLarge`.
 - [ ] **Step 2: Write failing DB test** `avatars_are_served_immutable`: `put` for an identity,
   GET the URL from `avatar::url` → 200 `image/png`, immutable cache header; a stale sha → 404.
-- [ ] **Step 3: Run** — FAIL. **Step 4: Implement.** **Step 5: Run** `cargo test --all` and
-  `cargo deny check` — PASS.
+- [ ] **Step 3: Run** : FAIL. **Step 4: Implement.** **Step 5: Run** `cargo test --all` and
+  `cargo deny check` : PASS.
 - [ ] **Step 6: Commit** `feat(web): store and serve avatars`.
 
 ### Task 4: Profile settings
@@ -276,9 +276,9 @@ train), shipped with `scripts/ship.sh <branch>`.
   `aria-current="page"` on the active one; `/stubbi/results?after=` pages by 20; unclaimed owner
   page has "Not claimed yet" and no "Edit profile"; `cite.bib` parses as one entry; profile with 0
   verified has `noindex`; `p.bytes < 49_152`; HTML contains no `src="http` (no external images).
-- [ ] **Step 2: Run** — FAIL. **Step 3: Implement** to the mockup layout in the spec (side column
+- [ ] **Step 2: Run** : FAIL. **Step 3: Implement** to the mockup layout in the spec (side column
   296 px, 240 px avatar; stacked at < 768 px with 96 px avatar). **Step 4: Run** `cargo test --all`
-  — PASS.
+  : PASS.
 - [ ] **Step 5: Browser check** with `scripts/dev.sh` and the e2e script (Task 9 adds the pages):
   390 and 1280, light and dark, keyboard only. Save screenshots for the PR.
 - [ ] **Step 6: Commit** `feat(web): profile overview, tabs and citation`.
@@ -371,8 +371,8 @@ train), shipped with `scripts/ship.sh <branch>`.
 - Add `tab` to `PARAMS`.
 
 - [ ] **Step 1:** add calls to the tables in `answers_match_the_generated_schemas` and the bad-args
-  table (unknown handle, `tab=x`), run — FAIL.
-- [ ] **Step 2:** implement, update the docs the doc test reads, run `cargo test --all` — PASS.
+  table (unknown handle, `tab=x`), run : FAIL.
+- [ ] **Step 2:** implement, update the docs the doc test reads, run `cargo test --all` : PASS.
 - [ ] **Step 3: Commit** `feat(web): profiles and the feed in the API and MCP`.
 
 ### Task 9: Search engines, budgets and the browser check
@@ -386,9 +386,9 @@ train), shipped with `scripts/ship.sh <branch>`.
 - Test: `crates/qed-web/tests/site.rs`
 
 - [ ] **Step 1:** tests: sitemap lists `/leanprover-community`, never `/@…` unless reserved; profile
-  and signed-in home `< 49_152` bytes and under the list-page server-time budget; run — FAIL.
-- [ ] **Step 2:** implement; run `cargo test --all` — PASS; run the e2e script against
-  `scripts/dev.sh` (`docs/web.md:234`) with `--quick` and with a dev cookie — zero axe violations.
+  and signed-in home `< 49_152` bytes and under the list-page server-time budget; run : FAIL.
+- [ ] **Step 2:** implement; run `cargo test --all` : PASS; run the e2e script against
+  `scripts/dev.sh` (`docs/web.md:234`) with `--quick` and with a dev cookie : zero axe violations.
 - [ ] **Step 3: Commit** `test(web): budget and check the new pages`.
 
 ### Task 10: Live on qedsquare.com
