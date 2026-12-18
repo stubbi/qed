@@ -227,10 +227,13 @@ async fn theorem_suggestions_name_their_project() {
          declare pid uuid;
          declare n text;
          begin
-           foreach n in array array['stubbi/qed-examples', 'stubbi/qed-examples/registry-client'] loop
+           -- A registered project keeps the operator's name; suggestions name its repository.
+           foreach n in array array['stubbi/qed-examples', 'stubbi/qed-examples/registry-client',
+                                    'leanprover-community/registered4'] loop
              insert into projects (slug, source_id, name, fields, repo_key, repo_url)
-             select replace(n, '/', '-'), source_id, n, fields, 'github.com/' || n,
-                    'https://github.com/' || n
+             select replace(n, '/', '-'), source_id,
+                    case when n like 'leanprover%' then 'Registered' else n end, fields,
+                    'github.com/' || n, 'https://github.com/' || n
              from projects where slug = 'mathlib' returning id into pid;
              insert into theorems (project_id, name, slug, title, fields, latest_declaration_id,
                                    latest_verification_id, status, first_verified_at,
@@ -244,7 +247,7 @@ async fn theorem_suggestions_name_their_project() {
     )
     .execute(&db.pool)
     .await
-    .expect("two projects with one theorem name");
+    .expect("three projects with one theorem name");
     let a = app_seeded(&db.pool, |_| {}).await;
     let v = json(&a, "/api/v1/suggest?q=total_sw").await;
     let mut names: Vec<&str> = v["theorems"]
@@ -257,7 +260,11 @@ async fn theorem_suggestions_name_their_project() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["stubbi/qed-examples", "stubbi/qed-examples/registry-client"],
+        [
+            "leanprover-community/registered4",
+            "stubbi/qed-examples",
+            "stubbi/qed-examples/registry-client"
+        ],
         "{v}"
     );
 }
