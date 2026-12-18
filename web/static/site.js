@@ -611,3 +611,33 @@
     });
   }
 })();
+
+// Settings: a live count for the biography and for the pinned results. The pages work without it.
+(function () {
+  var bio = document.querySelector("textarea[data-count]");
+  if (bio) {
+    var out = document.getElementById(bio.getAttribute("data-count"));
+    var show = function () {
+      if (!out) return;
+      out.hidden = false;
+      out.textContent = bio.value.length + " of 160 used.";
+    };
+    bio.addEventListener("input", show);
+    show();
+  }
+  var form = document.getElementById("pins-form");
+  if (form) {
+    var boxes = form.querySelectorAll("input[data-pin]");
+    var kept = form.querySelectorAll("input[data-kept]").length;
+    var max = parseInt(form.getAttribute("data-max"), 10) || 6;
+    var count = document.getElementById("pn-count");
+    var update = function () {
+      var n = kept;
+      for (var i = 0; i < boxes.length; i++) if (boxes[i].checked) n++;
+      if (count) count.textContent = n + " of " + max + " chosen";
+      for (var j = 0; j < boxes.length; j++) boxes[j].disabled = n >= max && !boxes[j].checked;
+    };
+    form.addEventListener("change", update);
+    update();
+  }
+})();

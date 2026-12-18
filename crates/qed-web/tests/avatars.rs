@@ -223,3 +223,63 @@ async fn github_pictures_are_fetched_in_the_background_and_never_replace_an_uplo
     );
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_removed_picture_is_not_fetched_again_at_the_next_sign_in() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let gh = Arc::new(PictureGitHub {
+        picture: fixture("square.png"),
+        fetched: AtomicUsize::new(0),
+    });
+    let fake = gh.clone();
+    let (st, _a) = site(&db.pool, move |s| s.github = Some(fake as Arc<dyn GitHub>)).await;
+    let removed = person(&db.pool, "remover").await;
+    let control = person(&db.pool, "control").await;
+
+    avatar::refresh_github(
+        st.clone(),
+        AvatarOwner::Identity(control),
+        Some("77".into()),
+    );
+    assert_eq!(
+        until_stored(&db.pool, &AvatarOwner::Identity(control)).await,
+        Some(Source::GitHub),
+        "the fake serves pictures"
+    );
+    avatars::remove(&st.db, removed).await.expect("removed");
+    avatar::refresh_github(
+        st.clone(),
+        AvatarOwner::Identity(removed),
+        Some("77".into()),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        avatars::stored_at(&db.pool, &AvatarOwner::Identity(removed))
+            .await
+            .expect("read"),
+        None
+    );
+    assert_eq!(
+        gh.fetched.load(Ordering::SeqCst),
+        1,
+        "only the control fetched"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_fetch_schedule_ignores_the_case_of_a_login() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let (st, _a) = site(&db.pool, |_| {}).await;
+    assert!(st.avatar_fetch_due(&AvatarOwner::GitHub("Lean-Org".into())));
+    assert!(!st.avatar_fetch_due(&AvatarOwner::GitHub("lean-org".into())));
+    st.avatar_fetched(&AvatarOwner::GitHub("LEAN-ORG".into()), true);
+    assert!(!st.avatar_fetch_due(&AvatarOwner::GitHub("lean-org".into())));
+    db.drop().await;
+}

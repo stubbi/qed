@@ -25,6 +25,8 @@ pub enum Error {
     HandleReserved,
     #[error("That name is reserved for a QED page. Choose another handle.")]
     NameReserved,
+    #[error("Only a handle that QED now reserves for a page can be changed here.")]
+    NotReserved,
     #[error("This sign-in has expired. Start again.")]
     Expired,
     #[error(transparent)]
@@ -450,6 +452,64 @@ pub async fn rename(pool: &PgPool, owner: Uuid, name: &str) -> Result<(), Error>
     Ok(())
 }
 
+/// Change the handle of an account whose handle is now reserved for a QED page (ADR 0051). The
+/// new handle is checked as at sign-up; `github_login` is the GitHub login the account signs in
+/// with, which may take a handle of the same name. Follows that point at the account move to the
+/// new handle. The old address is not redirected, so a later holder of the name is not
+/// mistaken for the account.
+pub async fn rename_handle(
+    pool: &PgPool,
+    id: Uuid,
+    new: &str,
+    github_login: Option<&str>,
+) -> Result<(), Error> {
+    let old: String = sqlx::query_scalar("select substr(handle, 5) from identities where id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    if !crate::names::is_reserved(&old) {
+        return Err(Error::NotReserved);
+    }
+    let proof = Proof {
+        login: github_login.map(str::to_string),
+        ..Proof::default()
+    };
+    handle_free(pool, new, &proof).await?;
+    let mut tx = pool.begin().await?;
+    let moved = sqlx::query("update identities set handle = $2 where id = $1 and handle = $3")
+        .bind(id)
+        .bind(format!("qed:{new}"))
+        .bind(format!("qed:{old}"))
+        .execute(&mut *tx)
+        .await;
+    match moved {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return Err(Error::HandleTaken),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(Error::HandleTaken);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    // A follower who already follows the new name keeps that one row.
+    sqlx::query(
+        "delete from follows f where f.identity_id = $1 and f.handle = $2
+         and exists (select 1 from follows g where g.follower_id = f.follower_id and g.handle = $3)",
+    )
+    .bind(id)
+    .bind(&old)
+    .bind(new)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("update follows set handle = $3 where identity_id = $1 and handle = $2")
+        .bind(id)
+        .bind(&old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Hand out a passkey challenge for five minutes: for registering, with the account; for signing
 /// in, without one.
 pub async fn new_challenge(
@@ -576,4 +636,89 @@ pub async fn account(pool: &PgPool, id: Uuid) -> Result<Option<Account>, sqlx::E
         .bind(id)
         .fetch_optional(pool)
         .await
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    async fn account(pool: &PgPool, handle: &str) -> Uuid {
+        sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name)
+             values ('person', $1, 'Someone') returning id",
+        )
+        .bind(format!("qed:{handle}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reserved_handle_is_renamed_and_the_followers_stay() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let me = account(&pool, "billing").await;
+        let fan = account(&pool, "fan").await;
+        let other = account(&pool, "other").await;
+        // Two followers of the account; one already follows the name the account takes next.
+        for who in [fan, other] {
+            sqlx::query(
+                "insert into follows (follower_id, handle, identity_id) values ($1, 'billing', $2)",
+            )
+            .bind(who)
+            .bind(me)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("insert into follows (follower_id, handle) values ($1, 'ada')")
+            .bind(other)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A follow of the same name that did not mean the account.
+        let third = account(&pool, "third").await;
+        sqlx::query("insert into follows (follower_id, handle) values ($1, 'billing')")
+            .bind(third)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (bad, e) in [
+            ("A", "InvalidHandle"),
+            ("settings", "NameReserved"),
+            ("fan", "HandleTaken"),
+        ] {
+            let err = rename_handle(&pool, me, bad, None).await.unwrap_err();
+            assert!(format!("{err:?}").starts_with(e), "{bad}: {err:?}");
+        }
+        rename_handle(&pool, me, "ada", None).await.unwrap();
+        let handle: String = sqlx::query_scalar("select handle from identities where id = $1")
+            .bind(me)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(handle, "qed:ada");
+        // Both followers follow the account's new handle; `other` already did, and keeps one row.
+        let mut followers: Vec<Uuid> =
+            sqlx::query_scalar("select follower_id from follows where handle = 'ada'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        followers.sort();
+        let mut both = vec![fan, other];
+        both.sort();
+        assert_eq!(followers, both);
+        // The follow of the old name by someone who did not follow the account is untouched.
+        let n: i64 = sqlx::query_scalar("select count(*) from follows where handle = 'billing'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        // A handle that is not reserved cannot be changed here.
+        let again = rename_handle(&pool, me, "ada-two", None).await;
+        assert!(matches!(again, Err(Error::NotReserved)), "{again:?}");
+    }
 }

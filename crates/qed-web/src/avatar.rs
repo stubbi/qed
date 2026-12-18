@@ -375,6 +375,43 @@ fn encode(sq: Square, limit: usize) -> Result<Vec<u8>, AvatarError> {
     Err(AvatarError::Decode)
 }
 
+/// Why a picture was not decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("Too many pictures are being processed. Try again in a minute.")]
+    Busy,
+    #[error(transparent)]
+    Picture(#[from] AvatarError),
+    #[error("QED could not process this picture. Try again in a minute.")]
+    Failed,
+}
+
+/// [`normalise`] on a blocking thread, with at most [`crate::state::AVATAR_DECODES`] pictures
+/// decoded at once. With `wait`, a caller that gets no turn in that time is told `Busy`; without
+/// it, a background task waits its turn.
+pub async fn decode(
+    st: &AppState,
+    bytes: Vec<u8>,
+    wait: Option<std::time::Duration>,
+) -> Result<Normalised, DecodeError> {
+    let turn = st.avatar_decodes.clone().acquire_owned();
+    let permit = match wait {
+        Some(wait) => tokio::time::timeout(wait, turn)
+            .await
+            .map_err(|_| DecodeError::Busy)?,
+        None => turn.await,
+    }
+    .map_err(|_| DecodeError::Failed)?;
+    tokio::task::spawn_blocking(move || {
+        let done = normalise(&bytes);
+        drop(permit);
+        done
+    })
+    .await
+    .map_err(|_| DecodeError::Failed)?
+    .map_err(DecodeError::Picture)
+}
+
 /// How long a picture from GitHub is kept before QED asks GitHub again.
 const WEEK: chrono::TimeDelta = chrono::TimeDelta::days(7);
 
@@ -424,6 +461,12 @@ async fn fetch(
     owner: &AvatarOwner,
     github_id: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let AvatarOwner::Identity(id) = owner
+        && avatars::removed(&st.db, *id).await?
+    {
+        // The account removed its picture: GitHub's does not come back.
+        return Ok(());
+    }
     match avatars::stored_at(&st.db, owner).await? {
         Some((_, Source::Upload)) => return Ok(()),
         Some((at, Source::GitHub)) if chrono::Utc::now() - at < WEEK => return Ok(()),
@@ -439,7 +482,7 @@ async fn fetch(
         (None, AvatarOwner::Identity(_)) => return Ok(()),
     };
     let bytes = gh.avatar(&id).await?;
-    let pic = tokio::task::spawn_blocking(move || normalise(&bytes)).await??;
+    let pic = decode(st, bytes, None).await?;
     avatars::put(&st.db, owner, Source::GitHub, &pic).await?;
     Ok(())
 }

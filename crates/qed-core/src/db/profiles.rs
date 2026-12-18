@@ -231,6 +231,48 @@ pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(),
     Ok(())
 }
 
+/// A result an account may pin.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Pinnable {
+    pub id: Uuid,
+    pub name: String,
+    /// The project's slug.
+    pub project: String,
+    /// How many listed results use it.
+    pub used_by: i64,
+}
+
+/// The same results `set_pins` accepts, by use, most used first, `limit` from `offset`, and how
+/// many there are.
+pub async fn pinnable(
+    pool: &PgPool,
+    identity: Uuid,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<(Vec<Pinnable>, i64)> {
+    let from = "from theorems t join projects p on p.id = t.project_id";
+    let eligible = "where (p.owner_id = $1
+                or (p.repo_key like 'github.com/%'
+                    and split_part(p.repo_key, '/', 2) in
+                        (select login from owner_claims where identity_id = $1)))
+           and t.status in ('verified', 'conditional') and t.visibility = 'public'";
+    let total: i64 = sqlx::query_scalar(&format!("select count(*) {from} {eligible}"))
+        .bind(identity)
+        .fetch_one(pool)
+        .await?;
+    let rows = sqlx::query_as(&format!(
+        "select t.id, t.name, p.slug as project, coalesce(u.used_by, 0)::int8 as used_by
+         {from} left join web_usage_stats u on u.name = t.name {eligible}
+         order by used_by desc, t.name, t.id limit $2 offset $3"
+    ))
+    .bind(identity)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
 fn store_error(e: sqlx::Error) -> FieldError {
     tracing::error!(error = %e, "could not save the pinned results of a profile");
     FieldError::Store

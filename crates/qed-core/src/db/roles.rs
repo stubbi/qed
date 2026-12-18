@@ -122,10 +122,10 @@ const WEB_INSERTS_COLUMNS: [(&str, &[&str]); 5] = [
 ];
 
 /// Columns the site updates by column only: when a client asked again for an item that a source
-/// refused for what GitHub showed (ADR 0045), and the account a follow points at.
+/// refused for what GitHub showed (ADR 0045), and the account a follow points at and its handle.
 const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 2] = [
     ("batch_publications", &["requested_at"]),
-    ("follows", &["identity_id"]),
+    ("follows", &["handle", "identity_id"]),
 ];
 
 /// Whether the site may `privilege` on `table`.

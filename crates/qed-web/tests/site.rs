@@ -631,6 +631,13 @@ fn every_top_level_route_is_reserved() {
             names::is_reserved(first),
             "{first} is routed but not reserved"
         );
+        // A route `X.md` is the Markdown of the page `X`, so `X` is a page of QED too.
+        if let Some(stem) = first.strip_suffix(".md") {
+            assert!(
+                names::is_reserved(stem),
+                "{first} is routed but {stem} is not reserved"
+            );
+        }
     }
     for name in
         "settings admin api new login signup docs blog help support security terms privacy home"

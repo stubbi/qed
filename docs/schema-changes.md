@@ -3,6 +3,14 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0425_profile_settings.sql (site, 18 Dec 2026)
+
+- New column `identities.avatar_removed_at`: set when an account removes its picture, cleared when
+  it uploads one. While it is set, signing in with GitHub does not fetch the GitHub picture again.
+  Writer: site.
+- The site may also update `follows.handle`, so that a handle change (offered only to an account
+  whose handle was reserved after it chose it) keeps the account's followers.
+
 ## 0424_native_profiles.sql (site, 18 Dec 2026)
 
 - New columns on `identities`: `biography` (at most 160 characters), `affiliation` (100),

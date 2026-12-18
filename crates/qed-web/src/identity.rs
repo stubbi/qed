@@ -241,8 +241,11 @@ impl GitHub for GitHubApp {
             ))
             .send()
             .await
-            .and_then(|r| r.error_for_status())
             .map_err(|_| ServiceError::Unavailable("GitHub"))?;
+        // Only a 2xx answer is a picture: a redirect or an error page is not one.
+        if !r.status().is_success() {
+            return Err(ServiceError::Unavailable("GitHub"));
+        }
         let max = crate::avatar::MAX_BYTES;
         let too_large = || ServiceError::Rejected("the picture is larger than 2 MB".into());
         if r.content_length().is_some_and(|n| n > max as u64) {

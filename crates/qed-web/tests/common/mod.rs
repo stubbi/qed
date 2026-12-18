@@ -73,6 +73,23 @@ impl App {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Resp {
+        self.req_bytes(
+            method,
+            uri,
+            headers,
+            body.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+        )
+        .await
+    }
+
+    /// Like [`App::req`], with a body that is not text.
+    pub async fn req_bytes(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(uri);
         if !headers
             .iter()
@@ -83,12 +100,7 @@ impl App {
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let req = b
-            .body(
-                body.map(|s| Body::from(s.to_string()))
-                    .unwrap_or_else(Body::empty),
-            )
-            .expect("request");
+        let req = b.body(Body::from(body)).expect("request");
         let t = Instant::now();
         let resp = self.router.clone().oneshot(req).await.expect("response");
         let status = resp.status();
