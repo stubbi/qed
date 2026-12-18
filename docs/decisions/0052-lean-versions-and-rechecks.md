@@ -43,8 +43,10 @@ kernel binary needs a new replay. It does not say which earlier runs to repeat.
 
 **The evidence to answer that is already stored.** Every run records its environment, its verifier
 version and its kernel binaries by SHA-256 (ADR 0025). Every declaration row records which counted
-kernels accepted or declined it (`declarations.kernels`). The blob store keeps exports by hash. A
-theorem's status (`theorems.status`) is stored when the worker records the run, by `listing.rs`.
+kernels accepted or declined it, by kernel name (`declarations.kernels`). The blob store keeps
+exports by hash up to `QED_KEEP_EXPORTS_UP_TO` bytes (256 MiB by default). The environment sweep
+(`crates/qed-worker/src/sweep.rs`) re-runs every verified or failed candidate of a toolchain, with a
+full build, whenever an environment of that toolchain appears. A theorem's status (`theorems.status`) is stored when the worker records the run, by `listing.rs`.
 
 ## Decision
 
@@ -68,8 +70,9 @@ onboardings. Which toolchains are wanted, and by how many candidates, is a query
 
 QED onboards wanted toolchains (decision 3) in order of the candidates waiting for each. It starts
 at most `QED_ONBOARD_PER_WEEK` (default 2) a week. A request on a wanted toolchain that is not served
-yet is no longer refused. It becomes `pending_resolution` (ADR 0025) with the reason
-`toolchain_onboarding`, the toolchain and its place in the order. It runs when the environment
+yet is no longer refused. It becomes `pending_toolchain`, with the toolchain and its place in the
+order. This is a new pending state beside ADR 0025's `pending_resolution` and
+`pending_dependencies`, and it joins the status contract of #175 step 63. It runs when the environment
 serves. A request on a toolchain that is not wanted yet gets the error "QED has no environment for …"
 (`crates/qed-worker/src/verify.rs`), which now also says how many more requests would make it wanted.
 
@@ -101,7 +104,9 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
      built-in support names has the same `closure_sha256` in both. `closure_sha256` covers each
      constant and everything it refers to (`docs/verification.md`, "Hashes"), so a changed
      `Decidable.intro` under an unchanged `Nat.mod` shows. The list of special-cased constants comes
-     from the kernel's source. A test fails when the kernel's built-ins change and the list does not.
+     from the kernel's source. For each kernel a test reads the source files of its built-in support
+     at the pinned commit, collects every constant name they mention, and fails when one is missing
+     from the list.
 
    The second rule lets the v4.36 export kernels count on a later release that left those
    definitions unchanged. It is new trust surface with its own attack fixtures. Every other kernel
@@ -162,7 +167,8 @@ avoid confusion with advisory kernels. A record holds:
   that build has its own identity and passes decision 3's gate like any other.
 
 A record lands through a pull request, as policy does. Records are never edited. A correction is a
-new record that supersedes the old one. Each record is appended to the hash-chained log (ADR 0003),
+new record that supersedes the old one, and `relist` (decision 6) runs again for both scopes. A
+record that withdraws a defect restores what the stored kernel results support, without a run. Each record is appended to the hash-chained log (ADR 0003),
 so anyone can check when QED knew of a defect and what it did about it.
 
 ### 6. What a defect does
@@ -201,33 +207,57 @@ image.** These can mislead every kernel at once. Every in-scope declaration whos
 affected identity becomes `rechecking`, or `unchecked` while no fix exists. The scope predicate
 keeps this narrow. A defect that cannot be narrowed applies to all.
 
-**`may_accept` in the toolchain outside the kernel.** A bug in the elaborator or the compiler does
-not change a kernel's verdict. It gets a record for the pages and causes no listing change.
+**`may_accept` in the toolchain outside the kernel.** A bug in the elaborator does not change a
+kernel's verdict. It gets a record for the pages and causes no listing change. A bug in the compiler
+can make `native_decide`'s axiom prove a false statement. Its record has the scope "rests on
+`native_decide`'s axiom", and those `conditional` declarations are handled as for the exporter
+above.
 
-**`may_reject` and `may_fault`.** No listing changes. Decision 7 queues the failed and faulted
-candidates in scope again, at background priority. Something wrongly refused can then be listed.
+**`may_reject` and `may_fault`.** No listing changes. Once `fixed_by` names a fix for T, or T's
+profile no longer counts the affected kernel, decision 7 queues the failed and faulted candidates in
+scope again, at background priority. Something wrongly refused can then be listed. Before that, a
+re-run would repeat the same result, so none is queued.
 
 ### 7. Re-checks
 
-**Successor environments.** An environment S succeeds an environment E when the two have the same
-toolchain manifest, library image and verifier trusted side, and differ only in kernel builds. A
-re-check runs in a successor environment of the run it re-checks. This amends the rule that a run in
-another environment changes no listing: a run in a successor of the listing's environment, of the
-same subject, lists and takes back as a run in the same environment does. A failed re-check takes
-the listing back. A passing one lists under its own verdicts.
+**Successor environments.** An environment S succeeds an environment E when both serve the same
+toolchain string and every difference between them is named by one reason: the `fixed_by` of a
+defect record, or a profile change that passed decision 3's gate. The environment file records
+`succeeds` and the reason. The difference may be a kernel build, a patched own checker, the
+exporter, the comparator, the verifier's trusted side or the image. A re-check runs in a successor
+of the environment of the run it re-checks.
+
+This amends two rules of `docs/verification.md`, "Re-verification":
+
+- A run in another environment changes no listing. Now a run in a successor of the listing's
+  environment, of the same subject, lists and takes back as a run in the same environment does, for
+  the declarations in the reason's scope. A failed re-check takes the listing back. A passing one
+  lists under its own verdicts.
+- Each new environment of a toolchain gets a sweep. A successor gets none. Its runs come from
+  `recheck` jobs and the strengthen pass alone, within their budget. Other new environments keep the
+  sweep.
 
 **Paths.** A re-check takes the cheapest path that is enough, and every path ends in an attestation:
 
 1. **Relist.** Decision 6, a stored-results job with no run.
-2. **Kernel only.** For an export-profile run, run every counted kernel of S on the export the earlier
-   run checked, read from the blob store and matched against its `checked_export_sha256`. No build
-   runs. The run's verdict comes from its own kernels alone.
-3. **Full run.** For a module-replay run, for a defect in the build, the export or the module reader,
-   and when the export is not kept. ADR 0023's rule stands: a re-run of judged inputs builds every
-   module from source and reuses no module record.
+2. **Kernel only.** Only for a defect whose `affects` names kernel builds alone, on an export-profile
+   run. The trusted side reads the earlier run's raw export, its own-declaration inventory and its
+   describe lines from the blob store, each matched against the hash in that run's attestation. It
+   derives each kernel's checked export again with the same filters (`standard_axioms_only`, unsafe
+   and partial) and requires each to match the recorded `checked_export_sha256`. Then every counted
+   kernel of S runs on it. No build runs. The attestation names the earlier run and the hashes it
+   reused, and the verdict comes from S's kernels alone.
 
-Exports of listed runs are kept in the blob store for as long as anything is listed from them. Before
-this is the default, measure their storage on the 92-pair cohort and one Mathlib project.
+   This amends ADR 0023's rule that a re-run of judged inputs rebuilds from source, for this path
+   only. The defect is in a kernel, so the build and the export are not in question, and both were
+   made in the sandbox and sealed by hash. The daily sample keeps the rule and rebuilds.
+3. **Full run.** For a module-replay run, for a defect in anything else, and when an input of path 2
+   is not kept.
+
+Path 2 needs the raw export, the inventory and the describe lines of each listed run, past
+`QED_KEEP_EXPORTS_UP_TO`. Measure their storage on the 92-pair cohort and one Mathlib project first.
+Keep them for as long as anything is listed from them only if that measurement fits the storage
+budget. Otherwise path 3 serves.
 
 **Scheduling.** Re-checks are their own job kind, `recheck`, whose subject is a run and the defect
 that queued it. They pass the fair admission gate with library work (ADR 0030, #175 step 24), in
@@ -244,19 +274,22 @@ declarations affected, re-checked and waiting.
 
 ### 8. New kernels without a defect
 
-A new kernel for a served toolchain, once it passed decision 3's gate, makes a successor environment.
-New runs use it. A **strengthen pass** runs the new kernel alone, as an advisory step, on the kept
-exports of listed declarations. It runs at the lowest priority, in spare room only, starting with the
-weakest profiles.
+A new kernel for a served toolchain, once it passed decision 3's gate, makes a successor environment
+S. New runs use it. A **strengthen pass** runs at the lowest priority, in spare room only, starting
+with the weakest profiles. For each listed or `unchecked` declaration of an export-profile run in E,
+it makes a kernel-only run in S, as in decision 7, path 2. It runs only the counted kernels of S that
+have no result on the same checked export (by `checked_export_sha256`) in the earlier run.
 
-Its results are combined with the earlier run's only when both checked the same export, by
-`checked_export_sha256`. The combined acceptance set is the earlier run's plus the new kernel's, and
-`relist` judges it. It can only add evidence: an `unchecked` declaration can become listed.
+The run's attestation names the earlier run and the reused kernel results. The combined acceptance
+set is judged under S's profile only, and only when every counted kernel of S has a result on that
+same checked export. The page names both runs and the date of each. A pass can only add evidence: an
+`unchecked` declaration can become listed.
 
-A rejection by the new kernel of a listed declaration is a disagreement between kernels. It changes
-no listing by itself. It queues a full re-check in the successor environment, where the new kernel
-counts (decision 7), and an alert fires. Its result decides the listing. The disagreement becomes a
-defect record against whichever side is wrong.
+A rejection by a new counted kernel of a listed declaration is a disagreement between kernels. The
+declaration becomes `rechecking`, out of search, until a defect record names the side that is wrong.
+An alert fires at once and again when a disagreement is open for 14 days. The record then decides
+through `relist`: against the new kernel, the declaration lists again without it; against the
+accepting kernels, the rule fails and the declaration follows decision 6.
 
 ### 9. The daily sample
 
@@ -270,8 +303,11 @@ images that no longer reproduce and builds that differ.
   candidates that import Mathlib also need their library environments, which follow #175.
 - **Costs per toolchain:** one onboarding (build, corpus, measurement) and its storage while
   dormant. Record both for the first three toolchains onboarded and add the numbers here.
-- **Costs per defect:** a `relist` job over the affected declarations, an indexed query on
-  `declarations.kernels` at millions of rows. Runs happen only where the evidence falls below the
+- **Costs per defect:** a `relist` job over the affected declarations. `affects` names binaries,
+  and `declarations.kernels` names kernels, so the job starts from a new indexed table of each run's
+  kernel steps (run, kernel name, binary SHA-256, kernel-build digest). It selects the affected runs
+  first, then their declarations by run. Measure the job at 10 million declarations before step 5
+  ships. Runs happen only where the evidence falls below the
   listing rule. That is rare for a defect in one non-own kernel on six-kernel profiles. It is certain
   for a defect in T's own checker on any profile, and for any kernel defect on two-kernel profiles.
 - Release candidates multiply environments. The demand rule limits this to the ones tracked projects
@@ -291,8 +327,8 @@ images that no longer reproduce and builds that differ.
   month. It answers the maintenance question of decision 1, which no verdict depends on.
 - **Re-run everything a defect touches.** It is correct but expensive. `relist` shows that a defect
   in one kernel outside the own family needs no run on a six-kernel profile.
-- **Count newer kernels on older exports.** Measured unsound on v4.33.1, and reported unsound on v4.34
-  (Context). Decision 3 allows it only where closure hashes show the definitions equal.
+- **Count newer kernels on older exports.** Not shown sound. QED measured refusals on v4.33.1, and
+  #258 reports one on v4.34 (Context). Decision 3 allows it only where closure hashes show the definitions equal.
 
 ## Left open
 
@@ -306,13 +342,14 @@ images that no longer reproduce and builds that differ.
 Each step is one pull request:
 
 1. `toolchain_demand` query and `/toolchains` page, API and MCP (decision 2), read only.
-2. `toolchain_onboarding` pending state, and the error that says what would make a toolchain wanted
+2. `pending_toolchain` state, and the error that says what would make a toolchain wanted
    (decisions 2 and 4).
 3. Onboarding pipeline and the closure-hash rule, with v4.34.1 and v4.35.0 as its first two
    toolchains (decision 3, #258).
 4. `defects` table, log entries and the first scope predicates (decision 5).
-5. `relist` job, the `rechecking` status and its migration (decision 6).
-6. Successor environments and the amended take-back rule in `docs/verification.md` (decision 7).
+5. Run kernel table, `relist` job, the `rechecking` status and its migration (decision 6).
+6. Successor environments, the amended take-back rule and the sweep exception in
+   `docs/verification.md` and `sweep.rs` (decision 7).
 7. Kept exports measurement, then the kernel-only path (decision 7).
 8. `recheck` job kind, ordering and budget (decision 7).
 9. Strengthen pass (decision 8).
