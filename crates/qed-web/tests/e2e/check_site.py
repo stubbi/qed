@@ -502,7 +502,7 @@ def check_course_page(browser):
     for width in (390, 1280):
         ctx = new_browser_context(browser, viewport={"width": width, "height": 900}, bypass_csp=True)
         page = ctx.new_page()
-        page.route("**" + COURSE + "/progress", lambda r: r.fulfill(
+        page.route("**" + COURSE + "/progress*", lambda r: r.fulfill(
             status=200, content_type="application/json", body=json.dumps(fake)))
         page.goto(base + COURSE, wait_until="networkidle")
         label = f"course page {width}"
@@ -533,6 +533,27 @@ def check_course_page(browser):
             failures.append(f"{label}: scrolls sideways")
         page.screenshot(path=f"{out}/course-progress-{width}.png")
         ctx.close()
+    # Everything on the path done: no Continue and no Up next row; a guest has no empty bar.
+    path = [c for c, _ in rows if c[0] not in ("M", "P")]
+    every = [f"{c}.{i}" for c, n in rows for i in range(1, int(n) + 1)]
+    part = dict(real["parts"][0], solved=real["parts"][0]["tasks"])
+    finished = dict(real, done=every, solved=every, watched=path, parts=[part] + real["parts"][1:],
+                    modules=[dict(m, done=True) for m in real["modules"]])
+    ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, bypass_csp=True)
+    page = ctx.new_page()
+    page.goto(base + COURSE, wait_until="networkidle")
+    if page.evaluate("getComputedStyle(document.querySelector('[data-bar]')).display") != "none":
+        failures.append("course page guest: the empty progress bar takes space")
+    page.route("**" + COURSE + "/progress*", lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps(finished)))
+    page.goto(base + COURSE, wait_until="networkidle")
+    got = page.evaluate("""() => ({
+      go: getComputedStyle(document.querySelector('[data-go]')).display,
+      next: document.querySelectorAll('.lr-row.next').length,
+    })""")
+    if got["go"] != "none" or got["next"] != 0:
+        failures.append(f"course page, everything done: {got}")
+    ctx.close()
 
 
 def check_course(browser):

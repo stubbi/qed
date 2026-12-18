@@ -941,7 +941,7 @@ pub async fn task_link(
 // Progress, watching, checks and quizzes: what `learn.js` calls.
 
 /// A signed-in learner's name for the course page's certificate, and the ID of the course
-/// certificate they claimed.
+/// certificate they claimed. Only the course page asks for it (`?hero=1`).
 #[derive(Default)]
 struct Holder {
     name: Option<String>,
@@ -959,18 +959,12 @@ async fn holder(st: &AppState, account: &Account) -> Result<Holder, sqlx::Error>
             certificate: Some(super::certificates::display_id(&cert.id)),
         });
     }
-    let display: Option<String> =
-        sqlx::query_scalar("select display_name from identities where id = $1")
-            .bind(account.id)
-            .fetch_optional(&st.db)
-            .await?
-            .flatten();
+    let display = qed_core::db::signin::profile(&st.db, &account.name)
+        .await?
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty());
     Ok(Holder {
-        name: Some(
-            display
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| account.name.clone()),
-        ),
+        name: Some(display.unwrap_or_else(|| account.name.clone())),
         certificate: None,
     })
 }
@@ -1047,9 +1041,16 @@ fn progress_json(
 }
 
 /// `GET /learn/{course}/progress`: what this browser or account has done.
+#[derive(Deserialize)]
+pub struct ProgressQuery {
+    /// Set by the course page, the only page that shows the holder.
+    hero: Option<String>,
+}
+
 pub async fn progress(
     State(st): State<Shared>,
     Path(slug): Path<String>,
+    Query(q): Query<ProgressQuery>,
     headers: HeaderMap,
 ) -> Response {
     if slug != st.course.slug {
@@ -1094,11 +1095,11 @@ pub async fn progress(
         None => false,
     };
     let holder = match l.as_ref().and_then(|l| l.account.as_ref()) {
-        Some(a) => match holder(&st, a).await {
+        Some(a) if q.hero.is_some() => match holder(&st, a).await {
             Ok(h) => h,
             Err(e) => return db_error(&st, &headers, e),
         },
-        None => Holder::default(),
+        _ => Holder::default(),
     };
     let r = axum::Json(progress_json(&st, &p, l.as_ref(), github, &holder)).into_response();
     match &l {

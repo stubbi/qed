@@ -578,7 +578,10 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     assert!(page.body.contains("<span class=\"lr-st v\">6 min</span>"));
     assert!(page.body.contains("A free video course in 1 episode<"));
     assert!(page.body.contains(">1 task solved<"));
+    // The holder is fetched only for the course page's hero.
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["name"], Value::Null);
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress?hero=1"), &session).await;
     assert_eq!(
         p["name"], "noor",
         "a learner without a display name has their handle"
@@ -711,8 +714,14 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     )
     .await;
     assert_eq!(twice.headers[header::LOCATION].to_str()?, at);
-    // The course page's certificate is now theirs: their name and its ID.
-    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    // The course page's certificate is now theirs: their name and its ID. The sample's ID
+    // names no certificate.
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress?hero=1"), &session).await;
+    assert!(
+        qed_core::db::learn::certificate(&db.pool, qed_web::pages::learn::SAMPLE_ID)
+            .await?
+            .is_none()
+    );
     assert_eq!(p["name"], "Noor Haddad");
     assert_eq!(p["certificate"], at.trim_start_matches("/certificates/"));
 

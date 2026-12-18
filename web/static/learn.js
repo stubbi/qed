@@ -127,7 +127,9 @@
   // The course page with progress: the count, Continue, the Up next row and the certificate as
   // it stands. The server draws the first visit; nothing here runs before there is progress.
   function courseHero() {
-    var rows = all("a.lr-row[data-ep]"), next = null, part = progress.parts[0];
+    // Continue follows the certificate's path, as the server's Start does; optional modules are
+    // listed but never chosen.
+    var rows = all(".lr-mod:not([data-optional]) a.lr-row[data-ep]"), next = null, part = progress.parts[0];
     for (var i = 0; i < rows.length && !next; i++) if (state(rows[i].getAttribute("data-ep")) !== "done") next = rows[i];
     all(".lr-eps").forEach(function (l) { l.classList.add("has"); });
     all(".lr-row.next").forEach(function (r) {
@@ -139,7 +141,6 @@
       var st = $(".lr-st", next), video = st.classList.contains("v"), min = /min$/.test(st.textContent);
       next.classList.add("next");
       var t = $(".lr-t", next);
-      t.insertBefore(document.createTextNode(" "), $(".lr-state", t));
       t.insertBefore(node("span", "lr-up", "Up next"), $(".lr-state", t));
       next.appendChild(node("span", "lr-go" + (video ? " v" : ""), video ? (min ? "Play, " + st.textContent : "Play") : "Start"));
       if (go) {
@@ -168,7 +169,8 @@
       (mods.length ? ", " + done + " of " + mods.length + " modules done" : ""));
   }
   function load() {
-    return fetch(base + "/progress", { credentials: "same-origin", headers: json })
+    // Only the course page shows the holder's name and certificate, so only it asks for them.
+    return fetch(base + "/progress" + ($("[data-cert]") ? "?hero=1" : ""), { credentials: "same-origin", headers: json })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (p) { if (p) { p.done = p.done || p.solved || []; progress = p; paint(); } return p; })
       .catch(function () {});

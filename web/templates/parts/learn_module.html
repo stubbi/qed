@@ -1,8 +1,8 @@
-<div class="lr-mod">
+<div class="lr-mod"{% if h == 3 %} data-optional{% endif %}>
         <h{{ h }} class="lr-mh">{% if m.label != m.name %}<span class="sr-only">{{ m.label }}: </span>{% endif %}<span class="lr-code" aria-hidden="true">{{ m.id }}</span>{{ m.name }}</h{{ h }}>
         <ol>
         {%- for e in m.episodes %}
-          <li>{% if let Some(href) = e.href %}<a class="lr-row{% if e.next.is_some() %} next{% endif %}" href="{{ href }}" data-ep="{{ e.code }}" data-tasks="{{ e.tasks }}">{% else %}<span class="lr-row off">{% endif %}<span class="lr-code">{{ e.code }}</span><span class="lr-t">{{ e.title }}{% if e.next.is_some() %} <span class="lr-up">Up next</span>{% endif %}</span><span class="lr-st{% if e.video %} v{% endif %}">{{ e.status }}</span>{% if let Some(go) = e.next %}<span class="lr-go{% if e.video %} v{% endif %}">{{ go }}</span>{% endif %}{% if e.href.is_some() %}</a>{% else %}</span>{% endif %}</li>
+          <li>{% if let Some(href) = e.href %}<a class="lr-row{% if e.next.is_some() %} next{% endif %}" href="{{ href }}" data-ep="{{ e.code }}" data-tasks="{{ e.tasks }}">{% else %}<span class="lr-row off">{% endif %}<span class="lr-code">{{ e.code }}</span><span class="lr-t">{{ e.title }}{% if e.next.is_some() %}<span class="lr-up">Up next</span>{% endif %}</span><span class="lr-st{% if e.video %} v{% endif %}">{{ e.status }}</span>{% if let Some(go) = e.next %}<span class="lr-go{% if e.video %} v{% endif %}">{{ go }}</span>{% endif %}{% if e.href.is_some() %}</a>{% else %}</span>{% endif %}</li>
         {%- endfor %}
         </ol>
       </div>
