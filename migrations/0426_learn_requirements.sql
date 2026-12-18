@@ -12,7 +12,12 @@ alter table learner_checks
     alter column reference_id drop not null,
     add column expect         text[],
     add column requirements   jsonb not null default '{}',
-    add column region_sha256  text check (length(region_sha256) = 64);
+    add column region_sha256  text;
+-- Added `not valid`, as every check in the course migrations is, so that no check scans its
+-- table under the `alter`'s ACCESS EXCLUSIVE lock. The column is new, so every existing row is
+-- null and passes; new rows are checked.
+alter table learner_checks add constraint learner_checks_region_sha256_check
+    check (length(region_sha256) = 64) not valid;
 
 -- A question task a learner answered right. The answers themselves are not kept: the page
 -- grades them and stores only that the task, in this version of its text, is done.

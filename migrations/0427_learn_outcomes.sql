@@ -5,11 +5,17 @@
 -- the file, as a proof did.
 -- Described for the site in docs/schema-changes.md.
 
+-- Both checks are added `not valid`, so that neither scans `learner_checks` under the `alter`'s
+-- ACCESS EXCLUSIVE lock. Nothing is lost: every existing outcome passed the narrower check this
+-- one replaces, and `region_end` is new, so it is null in every existing row. New and updated
+-- rows are checked.
 alter table learner_checks drop constraint learner_checks_outcome_check;
 alter table learner_checks add constraint learner_checks_outcome_check
     check (outcome in ('solved', 'failed', 'changed', 'missing', 'sorry', 'axioms', 'warnings',
                        'forbidden', 'other_error', 'not_minimal', 'not_equivalent',
-                       'plan_changed', 'fault'));
+                       'plan_changed', 'fault')) not valid;
 
 -- The first line after the learner's region, counted from 1 like `proof_line`.
-alter table learner_checks add column region_end int check (region_end >= proof_line);
+alter table learner_checks add column region_end int;
+alter table learner_checks add constraint learner_checks_region_end_check
+    check (region_end >= proof_line) not valid;

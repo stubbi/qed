@@ -10,8 +10,10 @@ to, transitively. New table `module_graphs`: one row per verification of a cours
 constant its own module adds, auxiliary and unlisted ones included, and the constants it refers to
 directly. Both are written for course drafts only (docs/verification.md, Listing); null or absent
 for other runs and older rows. Writer: the worker, in the transaction that records the run.
-`module_graphs` is evidence: the worker appends and never changes a row. No verdict or attestation
-changes.
+`module_graphs` is evidence: the worker appends and never changes a row. The column's check
+(`declarations_closure_sha256_check`, 64 lowercase hex digits) is added `not valid`, so the
+migration does not scan `declarations` under its lock; every existing row is null. No verdict or
+attestation changes.
 
 ## 0427_learn_outcomes.sql (site, 18 Dec 2026)
 
@@ -19,6 +21,7 @@ changes.
 `not_equivalent` and `plan_changed`, the outcomes of `qed_core::learn_rules::evaluate`. New
 column `region_end`: the first line after the learner's region, so messages and declarations are
 placed inside or outside it; null on older rows, whose region runs to the end of the file.
+Both checks are added `not valid`, so the migration does not scan the table under its lock.
 Writer: the site, as before. No verdict or attestation changes.
 
 ## 0426_learn_requirements.sql (site, 18 Dec 2026)

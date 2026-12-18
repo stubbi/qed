@@ -1544,6 +1544,41 @@ mod tests {
         }
     }
 
+    /// A check added with its column, or a constraint added without `not valid`, scans the whole
+    /// table under the `alter`'s ACCESS EXCLUSIVE lock; on `declarations` every page would wait.
+    #[test]
+    fn the_course_migrations_add_checks_without_a_scan() {
+        let migrations = [
+            include_str!("../../../../migrations/0426_learn_requirements.sql"),
+            include_str!("../../../../migrations/0427_learn_outcomes.sql"),
+            include_str!("../../../../migrations/0428_course_module_graphs.sql"),
+        ];
+        for sql in migrations {
+            let code: String = sql
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for statement in code.split(';').map(str::trim) {
+                if !statement.starts_with("alter table") {
+                    continue;
+                }
+                for clause in statement.split(",\n") {
+                    assert!(
+                        !(clause.contains("add column") && clause.contains("check")),
+                        "a check added with its column scans the table: {clause}"
+                    );
+                }
+                if statement.contains("add constraint") && statement.contains("check") {
+                    assert!(
+                        statement.ends_with("not valid"),
+                        "a check is added without `not valid`: {statement}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn older_checks_run_to_the_end_of_the_file() {
         assert_eq!(region_lines(5, Some(8)), 5..8);
