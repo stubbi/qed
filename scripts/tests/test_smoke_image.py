@@ -157,7 +157,8 @@ class SmokeVerify(unittest.TestCase):
         logged = re.findall(r"^sha256: ([0-9a-f]{64}  \S+)$", result.stdout, re.M)
         self.assertEqual(logged, (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())
         self.assertEqual([line.split("  ")[1] for line in logged],
-                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
+                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.35.0/bin/qed-modcheck",
+                          "/opt/qed-export/v4.36.0/bin/qed-modcheck", "/opt/qed-export/v4.37.1/bin/qed-modcheck",
                           "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
 
     def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
