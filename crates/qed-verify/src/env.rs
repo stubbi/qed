@@ -883,7 +883,7 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 2, "the two core environments");
+        assert_eq!(seen, 4, "the four core environments");
     }
 
     /// ADR 0032: the library's one directory holds most of an import closure's modules, so it is

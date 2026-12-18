@@ -82,14 +82,16 @@ test "$(dpkg-query -W -f "\${Version}" bubblewrap)" = "$BUBBLEWRAP_VERSION"
 test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION%%-*}"
 test ! -u /usr/bin/bwrap && test ! -g /usr/bin/bwrap
 sha256sum '"${keyed[*]}"'
-for v in 4.33.1 4.36.0; do
+for v in 4.33.1 4.35.0 4.36.0 4.37.1; do
   /opt/lean/v$v/bin/lean --version | grep -q "version $v"
   /opt/lean/v$v/bin/lake --version >/dev/null
   test -x /opt/qed-export/v$v/bin/qed-export
   test -x /opt/qed-export/v$v/bin/qed-modcheck
 done
-for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
-  test -x /opt/lean/v4.36.0/bin/$k
+for v in 4.35.0 4.36.0 4.37.1; do
+  for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
+    test -x /opt/lean/v$v/bin/$k
+  done
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
@@ -124,7 +126,7 @@ for line in "${expected[@]}"; do
     fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names; the library replay is keyed by it"
   echo "sha256: $actual"
 done
-echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and both Lean toolchains with their kernels, exporters and module checkers"
+echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and every Lean toolchain with its kernels, exporters and module checkers"
 
 # The verifications below are independent, and each kernel uses one core: they run side by side,
 # at most one per core, the slowest first. Each is judged once all have finished, in a fixed order,
@@ -169,7 +171,8 @@ chmod -R a+rX "$spec"
 # A directory-scoped project can contain a challenge and solution that declare the
 # same theorem. Exercise the real kernels, export ownership and final comparison.
 project_fixtures=crates/qed-verify/tests/fixtures/projects
-for env in v4.36.0-core v4.33.1-core; do
+core_envs=(v4.37.1-core v4.36.0-core v4.35.0-core v4.33.1-core)
+for env in "${core_envs[@]}"; do
   for case_name in accepted weaker linked; do
     repo="$spec/$env-$case_name"
     mkdir -p "$repo/proof"
@@ -224,19 +227,27 @@ pair v4.33.1-core
 project v4.36.0-core accepted
 project v4.36.0-core weaker
 pair v4.36.0-core
+project v4.35.0-core accepted
+project v4.35.0-core weaker
+pair v4.35.0-core
+project v4.37.1-core accepted
+project v4.37.1-core weaker
+pair v4.37.1-core
 project v4.33.1-core linked
 project v4.36.0-core linked
+project v4.35.0-core linked
+project v4.37.1-core linked
 wait
-[[ "${#runs[@]}" == 8 ]] || fail "started ${#runs[@]} verifications, not 8"
+[[ "${#runs[@]}" == 16 ]] || fail "started ${#runs[@]} verifications, not 16"
 
-for env in v4.36.0-core v4.33.1-core; do
+for env in "${core_envs[@]}"; do
   out="$(cat "$spec/pair-$env.out")"
   finished "pair-$env" || fail "the good pair did not pass in $env: $out"
   [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
   echo "ok: the good pair passes in $env"
 done
 
-for env in v4.36.0-core v4.33.1-core; do
+for env in "${core_envs[@]}"; do
   for case_name in accepted weaker linked; do
     finished "project-$env-$case_name" || fail "no project attestation for $env $case_name"
     out="$(cat "$spec/project-$env-$case_name.out")"

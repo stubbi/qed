@@ -1429,8 +1429,16 @@ mod tests {
     fn mounted_library_inherits_current_kernel_policy_and_exact_lean_build() -> anyhow::Result<()> {
         for (core_json, library_profile) in [
             (
+                include_str!("../../../deploy/verify/environments/env-v4.35.0-core.json"),
+                "v4.35-six",
+            ),
+            (
                 include_str!("../../../deploy/verify/environments/env-v4.36.0-core.json"),
                 "v4.36-six",
+            ),
+            (
+                include_str!("../../../deploy/verify/environments/env-v4.37.1-core.json"),
+                "v4.37-six",
             ),
             (
                 include_str!("../../../deploy/verify/environments/env-v4.33.1-core.json"),

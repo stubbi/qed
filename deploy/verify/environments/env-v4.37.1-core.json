@@ -1,0 +1,124 @@
+{
+ "id": "v4.37.1-core",
+ "toolchain": "leanprover/lean4:v4.37.1",
+ "toolchain_dir": "/opt/lean/v4.37.1",
+ "lean_path": [],
+ "packages": {},
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake"
+ ],
+ "exporter": "/opt/qed-export/v4.37.1/bin/qed-export",
+ "reference": "/opt/qed/environments/reference-v4.37.1.json",
+ "kernel_profile": "v4.37-six",
+ "kernels": [
+  {
+   "name": "lean-default",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "lean-paranoid",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "nanoda",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "0.4.31",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "nanoda",
+   "own": false
+  },
+  {
+   "name": "lean4lean",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean4lean",
+   "own": false
+  },
+  {
+   "name": "con-leche",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false
+  },
+  {
+   "name": "con-ron",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false
+  }
+ ],
+ "comparator": {
+  "lake": "/opt/lean/v4.37.1/bin/lake",
+  "toolchain_dir": "/opt/lean/v4.37.1",
+  "from": "leanprover/lean4:v4.37.1",
+  "counts": true,
+  "note": ""
+ }
+}
