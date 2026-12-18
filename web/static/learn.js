@@ -49,7 +49,7 @@
   // ------------------------------------------------------------------------------------------
   // Progress.
 
-  var progress = { watched: [], solved: [], open: [], quizzes: [], parts: [], signed_in: false };
+  var progress = { watched: [], solved: [], done: [], open: [], quizzes: [], parts: [], signed_in: false };
   var episode = root.getAttribute("data-episode");
 
   function taskCount(code) {
@@ -57,7 +57,7 @@
     return row ? Number(row.getAttribute("data-tasks")) : 0;
   }
   function solvedIn(code) {
-    return progress.solved.filter(function (t) { return t.slice(0, t.lastIndexOf(".")) === code; }).length;
+    return progress.done.filter(function (t) { return t.slice(0, t.lastIndexOf(".")) === code; }).length;
   }
   function state(code) {
     var n = taskCount(code), s = solvedIn(code), w = progress.watched.indexOf(code) >= 0;
@@ -74,11 +74,32 @@
       label.textContent = st === "done" ? ", done" : st === "part" ? ", started" : "";
     });
     all("[data-task]").forEach(function (t) {
-      var done = progress.solved.indexOf(t.getAttribute("data-task")) >= 0;
+      var done = progress.done.indexOf(t.getAttribute("data-task")) >= 0;
       var mark = $("[data-mark]", t), note = $("[data-solved]", t);
       if (mark) mark.className = "lr-sq" + (done ? " done" : "");
       if (note) note.hidden = !done;
     });
+    all("[data-index]").forEach(function (a) {
+      var done = progress.done.indexOf(a.getAttribute("data-index")) >= 0;
+      $(".lr-sq", a).className = "lr-sq" + (done ? " done" : "");
+      $("[data-index-state]", a).textContent = done ? ", solved" : "";
+    });
+    all("[data-github]").forEach(function (g) { g.hidden = !!progress.github; });
+    var doneBlock = $("[data-done]");
+    if (doneBlock) doneBlock.hidden = state(episode) !== "done" || Number(root.getAttribute("data-tasks")) === 0;
+    // Under the title: how far this module and the certificate are. Nothing before any progress.
+    var line = $("[data-progress]");
+    if (line) {
+      var mod = $('.lr-rail ol[data-module="' + root.getAttribute("data-module") + '"]');
+      var eps = mod ? all("li", mod).length : 0;
+      var epsDone = mod ? all("[data-ep]", mod).filter(function (a) { return state(a.getAttribute("data-ep")) === "done"; }).length : 0;
+      var pid = root.getAttribute("data-part"), part = progress.parts.filter(function (x) { return x.id === pid; })[0];
+      var bits = [];
+      if (eps) bits.push(root.getAttribute("data-module-label") + ": " + epsDone + " of " + eps + " episodes done");
+      if (part) bits.push((pid === "course" ? "Certificate: " : "Badge: ") + part.solved + " of " + part.tasks + " tasks");
+      line.textContent = bits.join(" · ");
+      line.hidden = progress.done.length + progress.watched.length === 0 || !bits.length;
+    }
     var watched = $("[data-watched]");
     if (watched) {
       var on = progress.watched.indexOf(episode) >= 0, b = $("button", watched);
@@ -86,7 +107,7 @@
       b.setAttribute("aria-pressed", on ? "true" : "false");
       b.textContent = on ? "Watched" : "Mark as watched";
     }
-    var some = progress.solved.length + progress.watched.length > 0;
+    var some = progress.done.length + progress.watched.length > 0;
     all("[data-guest]").forEach(function (g) { g.hidden = progress.signed_in || !some; });
     var cont = $("[data-continue]");
     if (cont && some) {
@@ -115,14 +136,14 @@
   function load() {
     return fetch(base + "/progress", { credentials: "same-origin", headers: json })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (p) { if (p) { progress = p; paint(); } return p; })
+      .then(function (p) { if (p) { p.done = p.done || p.solved || []; progress = p; paint(); } return p; })
       .catch(function () {});
   }
   load().then(function (p) {
     // A check that was running when the page was left is picked up again.
     (p && p.open || []).forEach(function (o) {
       var t = $('[data-task="' + o.task + '"]');
-      if (t) follow(t, base + "/checks/" + o.id);
+      if (t && t.follow) t.follow(base + "/checks/" + o.id);
     });
   });
 
@@ -198,90 +219,334 @@
     try { return m[1] === "code" ? decodeURIComponent(m[2]) : (unlz(m[2]) || text); } catch (e) { return text; }
   }
 
-  var steps = { build: "building the file", export: "exporting it", analyze: "reading the theorems" };
-  function stepText(c) {
-    if (c.state === "queued") return "Waiting for a sandbox";
-    var s = c.step || "";
-    if (/^kernel:/.test(s)) return "replaying it through " + s.slice(7);
-    return steps[s] || "checking it";
-  }
-  function show(el, html) { el.textContent = ""; html.forEach(function (n) { el.appendChild(n); }); }
   function node(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
+  function show(el, nodes) { el.textContent = ""; nodes.forEach(function (n) { if (n) el.appendChild(n); }); }
+  function para(cls, parts) {
+    var p = node("p", cls);
+    parts.forEach(function (x) { p.appendChild(typeof x === "string" ? document.createTextNode(x) : x); });
+    return p;
+  }
+  function code(text) { return node("code", "", text); }
+  function labelled(label, text, cls) {
+    var id = "lr-x" + Math.random().toString(36).slice(2, 9);
+    var l = node("p", "lr-fixed", label); l.id = id;
+    var pre = node("pre", "lr-code" + (cls ? " " + cls : ""), text);
+    pre.tabIndex = 0; pre.setAttribute("aria-labelledby", id);
+    return [l, pre];
+  }
+  function clock(iso) {
+    var d = iso ? new Date(iso) : new Date();
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  // One message per change of state, never per poll: the region is read only when it changes.
+  function say(t, text) {
+    var live = $("[data-live]", t);
+    if (live && live.textContent !== text) live.textContent = text;
+  }
+  function markDone(id) {
+    if (progress.done.indexOf(id) < 0) progress.done.push(id);
+    paint();
+  }
 
-  function render(t, c) {
-    var out = $("[data-result]", t);
-    if (c.state !== "done") {
-      var p = node("p", "lr-small");
-      p.appendChild(node("span", "lr-ld"));
-      p.appendChild(document.createTextNode(" " + (c.state === "queued" ? "Waiting for a sandbox" : "QED is " + stepText(c)) + "."));
-      show(out, [p]);
-      return;
+  // The steps of a run as the learner reads them, in order, each with its state in words.
+  var PHASES = [["build", "Build the file"], ["export", "Export what Lean checked"], ["kernel:", "Replay in each kernel"], ["analy", "Read the theorems"]];
+  function phases(c) {
+    return PHASES.map(function (p) {
+      var mine = (c.steps || []).filter(function (s) { return s.name.indexOf(p[0]) === 0; });
+      var st = !mine.length ? "waiting"
+        : mine.some(function (s) { return s.status === "failed" || s.status === "no verdict"; }) ? "stopped"
+        : mine.some(function (s) { return s.status === "running"; }) ? "running"
+        : mine.every(function (s) { return s.status !== "pending" && s.status !== "queued"; }) ? "done" : "waiting";
+      return [p[1], st];
+    });
+  }
+
+  function solvedNodes(t, c) {
+    var names = c.theorems || [], shown = names.slice(0, 6);
+    var head = para("lr-lead lr-ok", ["Solved. " + c.lean + " accepted "]);
+    if (!shown.length) head.appendChild(document.createTextNode("your code"));
+    shown.forEach(function (n, i) { if (i) head.appendChild(document.createTextNode(", ")); head.appendChild(code(n)); });
+    if (names.length > shown.length) head.appendChild(document.createTextNode(" and " + (names.length - shown.length) + " more"));
+    head.appendChild(document.createTextNode("."));
+    var out = [head];
+    if (c.marks && c.marks.length) {
+      var strip = node("span", "strip lg");
+      strip.setAttribute("role", "img");
+      strip.setAttribute("aria-label", c.kernels_text);
+      c.marks.forEach(function (k) { strip.appendChild(node("i", "k " + k.class)); });
+      var words = node("span", "", c.kernels_text);
+      words.setAttribute("aria-hidden", "true");
+      out.push(para("lr-ev", [strip, " ", words]));
     }
-    if (c.outcome === "solved") {
-      var ok = node("p", "lr-ok");
-      ok.appendChild(node("span", "lr-sq done"));
-      ok.appendChild(document.createTextNode(" Solved. QED checked it with " + c.lean + "."));
-      if (c.log) {
-        ok.appendChild(document.createTextNode(" "));
-        var a = node("a", "", "Log entry " + c.log.seq);
-        a.href = c.log.url;
-        ok.appendChild(a);
+    if (c.axioms_text) out.push(node("p", "lr-p", c.axioms_text));
+    if (c.outputs && c.outputs.length) out = out.concat(labelled("What #eval printed", c.outputs.join("\n")));
+    return out;
+  }
+  function failedNodes(t, c, sent) {
+    var e = c.error, out;
+    if (c.outcome === "fault") {
+      out = [node("p", "lr-lead", "QED could not finish this check. Your code is saved in this browser. Try again in a minute.")];
+      if (c.detail) out.push(node("p", "lr-p", c.detail));
+      return out;
+    }
+    if (!e) return [node("p", "lr-lead lr-bad", "Not solved. " + (c.detail || ""))];
+    out = [node("p", "lr-lead lr-bad", "Not solved. " + e.plain)];
+    var lines = (c.region || sent || "").replace(/\n$/, "").split("\n");
+    if (e.line && lines.length >= e.line) {
+      var id = "lr-x" + Math.random().toString(36).slice(2, 9);
+      var l = node("p", "lr-fixed", "Your code"); l.id = id;
+      var pre = node("pre", "lr-code lr-lines"); pre.tabIndex = 0; pre.setAttribute("aria-labelledby", id);
+      for (var n = Math.max(1, e.line - 2); n <= Math.min(lines.length, e.line + 2); n++) {
+        var row = n === e.line ? node("mark") : document.createDocumentFragment();
+        row.appendChild(node("span", "lr-ln", n === e.line ? "line " + n : String(n)));
+        row.appendChild(document.createTextNode(lines[n - 1]));
+        pre.appendChild(row);
+        pre.appendChild(document.createTextNode("\n"));
       }
-      show(out, [ok]);
-      if (progress.solved.indexOf(c.task) < 0) progress.solved.push(c.task);
-      paint();
-      return;
+      out.push(l, pre);
     }
-    var head = { sorry: "Not solved yet: the proof still has sorry.", axioms: "Not solved: the proof uses an extra axiom.",
-      missing: "Not solved: the theorem is missing.", fault: "QED could not finish the check." }[c.outcome] || "Not solved yet.";
-    show(out, [node("p", "lr-bad", head), node("pre", "lr-err", c.detail || "")]);
-  }
-  function follow(t, url) {
-    var wait = 1200, tries = 0;
-    var tick = function () {
-      fetch(url, { credentials: "same-origin", headers: json })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (c) {
-          if (!c) return;
-          render(t, c);
-          if (c.state !== "done" && tries++ < 400) setTimeout(tick, wait = Math.min(wait * 1.3, 5000));
-        })
-        .catch(function () { setTimeout(tick, 5000); });
-    };
-    tick();
+    // For "unsolved goals" the message ends with the goal: show it once.
+    var inMessage = e.goal && e.message.replace(/\s+$/, "").slice(-e.goal.length) === e.goal;
+    out = out.concat(labelled("Lean's message" + (inMessage ? ", with the goal still to prove" : ""), e.message, "lr-err"));
+    if (e.goal && !inMessage) out = out.concat(labelled("Still to prove", e.goal));
+    return out;
   }
 
-  all("[data-check]").forEach(function (form) {
-    var t = form.closest("[data-task]"), task = t.getAttribute("data-task");
-    var area = $("textarea", form), link = $("[data-playground]", form), button = $('button[type="submit"]', form);
-    var key = "qed-learn:" + course + ":" + task, starter = area.value;
+  function lean(t) {
+    var form = $("[data-check]", t);
+    if (!form) return;
+    var id = t.getAttribute("data-task"), n = t.id.replace("task-", "");
+    var area = $("textarea", form), link = $("[data-playground]", form), button = $("[data-send]", form);
+    var out = $("[data-result]", form);
+    var key = "qed-learn:" + course + ":" + id, starter = area.value;
     var saved = stored(key);
     if (saved && saved !== starter) area.value = saved;
-    var sync = function () {
+    var sent = null, last = "", timer = null, ticking = null;
+    try { sent = JSON.parse(stored(key + ":sent") || "null"); } catch (e) {}
+    var stale = node("p", "lr-small");
+    function sync() {
       var text = fromPlayground(area.value);
       var file = /^\s*(import|theorem|--)/.test(text) ? text : area.getAttribute("data-header") + "\n" + text + "\n";
       link.setAttribute("href", "https://live.lean-lang.org/#code=" + encodeURIComponent(file));
-    };
-    var timer;
+      stale.textContent = sent && out.childNodes.length && fromPlayground(area.value) !== sent.text
+        ? "You changed the code since then. Check again to test the new version." : "";
+    }
     area.addEventListener("input", function () {
       clearTimeout(timer);
       timer = setTimeout(function () { store(key, area.value === starter ? null : area.value); sync(); }, 300);
     });
     sync();
+    function busy(on) {
+      button.setAttribute("aria-disabled", on ? "true" : "false");
+      button.textContent = on ? "Checking…" : "Check with QED";
+      if (!on) { clearInterval(ticking); ticking = null; }
+    }
+    function render(c) {
+      if (c.state !== "done") {
+        var word = c.state === "queued" ? "waits for a sandbox" : "is being checked";
+        if (last !== c.state) say(t, "Task " + n + " " + word + ".");
+        last = c.state;
+        var since = Date.parse(c.created_at) || Date.now();
+        var head = para("lr-p", [node("span", "lr-ld"), " Task " + n + " " + word + ". "]);
+        head.firstChild.setAttribute("aria-hidden", "true");
+        var secs = node("span", "", "");
+        head.appendChild(secs);
+        head.appendChild(document.createTextNode(" A check takes a minute or two. You can keep editing."));
+        var list = node("ol", "lr-steps");
+        phases(c).forEach(function (p) {
+          var li = node("li", p[1] === "running" ? "now" : "");
+          li.appendChild(node("span", "", p[0]));
+          li.appendChild(document.createTextNode(" "));
+          li.appendChild(node("span", "lr-code", p[1]));
+          list.appendChild(li);
+        });
+        var tick = function () { secs.textContent = Math.max(0, Math.round((Date.now() - since) / 1000)) + " s so far."; };
+        tick();
+        clearInterval(ticking);
+        ticking = setInterval(tick, 1000);
+        show(out, [head, list]);
+        return;
+      }
+      busy(false);
+      var nodes = c.outcome === "solved" ? solvedNodes(t, c) : failedNodes(t, c, sent && sent.text);
+      var foot = para("lr-small", ["Checked the version you sent at " + clock(c.created_at) + "."]);
+      if (c.log) {
+        var a = node("a", "", "QED log entry " + c.log.seq);
+        a.href = c.log.url;
+        foot.appendChild(document.createTextNode(" "));
+        foot.appendChild(a);
+      }
+      nodes.push(foot, stale);
+      var next = t.nextElementSibling;
+      if (c.outcome === "solved" && next && next.matches("[data-task]")) {
+        var go = node("a", "", "Next: Task " + next.id.replace("task-", ""));
+        go.href = "#" + next.id;
+        nodes.push(para("lr-p", [go]));
+      }
+      show(out, nodes);
+      sync();
+      if (last !== "done") say(t, "Task " + n + ": " + (c.outcome === "solved" ? "solved." : nodes[0].textContent));
+      last = "done";
+      if (c.outcome === "solved") markDone(id);
+    }
+    function follow(url) {
+      var wait = 1200, tries = 0;
+      busy(true);
+      var poll = function () {
+        fetch(url, { credentials: "same-origin", headers: json })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (c) {
+            if (!c) { busy(false); return; }
+            render(c);
+            if (c.state !== "done" && tries++ < 400) setTimeout(poll, wait = Math.min(wait * 1.3, 5000));
+          })
+          .catch(function () { setTimeout(poll, 5000); });
+      };
+      poll();
+    }
+    t.follow = follow;
     form.addEventListener("submit", function (ev) {
       ev.preventDefault();
-      button.disabled = true;
-      var out = $("[data-result]", t);
-      show(out, [node("p", "lr-small", "Sending the proof to QED.")]);
-      post(base + "/checks", { task: task, proof: fromPlayground(area.value) }).then(function (j) {
-        button.disabled = false;
-        if (j.status !== 202) { show(out, [node("p", "lr-bad", (j.message || "That did not work.") + " " + (j.next || ""))]); return; }
-        follow(t, j.url);
+      if (button.getAttribute("aria-disabled") === "true") return;
+      var text = fromPlayground(area.value);
+      sent = { text: text };
+      store(key + ":sent", JSON.stringify(sent));
+      last = "";
+      busy(true);
+      show(out, [node("p", "lr-p", "Sending your code to QED.")]);
+      say(t, "Sending task " + n + " to QED.");
+      post(base + "/checks", { task: id, proof: text }).then(function (j) {
+        if (j.status !== 202) {
+          busy(false);
+          show(out, [node("p", "lr-bad", (j.message || "That did not work.") + " " + (j.next || ""))]);
+          say(t, "Task " + n + ": " + out.textContent);
+          return;
+        }
+        follow(j.url);
       }, function () {
-        button.disabled = false;
+        busy(false);
         show(out, [node("p", "lr-bad", "QED could not be reached. Check your connection and try again.")]);
+        say(t, "Task " + n + ": QED could not be reached.");
       });
     });
+    // A project's file is too much work to keep only in this browser.
+    var file = $("[data-file]", form);
+    if (file && window.Blob && window.FileReader) {
+      file.hidden = false;
+      $("[data-save]", file).addEventListener("click", function () {
+        var a = node("a");
+        a.href = URL.createObjectURL(new Blob([area.value], { type: "text/plain" }));
+        a.download = "task-" + id.replace(/\./g, "-") + ".lean";
+        document.body.appendChild(a); a.click(); a.remove();
+      });
+      $("[data-load]", file).addEventListener("change", function (ev) {
+        var f = ev.target.files[0];
+        if (!f) return;
+        var r = new FileReader();
+        r.onload = function () { area.value = String(r.result); store(key, area.value); sync(); area.focus(); };
+        r.readAsText(f);
+      });
+    }
+  }
+
+  // Questions: feedback under each question, and a summary that links to those to look at again.
+  function questions(t) {
+    var form = $("[data-answers]", t);
+    if (!form) return;
+    var id = t.getAttribute("data-task"), sets = all("fieldset[data-q]", form), summary = $("[data-summary]", form);
+    sets.forEach(function (f) {
+      f.addEventListener("change", function () { var w = $("[data-why]", f); w.hidden = true; w.textContent = ""; });
+    });
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var fields = { task: id }, chosen = [];
+      sets.forEach(function (f, i) {
+        var c = $("input:checked", f);
+        chosen.push(c ? Number(c.value) : null);
+        if (c) fields["q" + i] = c.value;
+      });
+      post(base + "/answers", fields).then(function (j) {
+        if (!j.results) { show(summary, [node("p", "lr-bad", (j.message || "That did not work.") + " " + (j.next || ""))]); summary.hidden = false; summary.focus(); return; }
+        var again = [];
+        j.results.forEach(function (r, i) {
+          var why = $("[data-why]", sets[i]);
+          why.hidden = false;
+          if (chosen[i] === null) { show(why, [node("p", "lr-bad", "Choose an answer.")]); again.push(i); return; }
+          if (!r.right) { show(why, [node("p", "lr-bad", "Not this one.")]); again.push(i); return; }
+          var lines = [node("p", "lr-ok", "Right." + (r.explanation ? " " + r.explanation : ""))];
+          var mine = r.options && r.options[chosen[i]];
+          if (mine) lines.push(node("p", "lr-small", mine));
+          show(why, lines);
+        });
+        var right = j.results.length - again.length, s = node("p", again.length ? "" : "lr-ok");
+        s.appendChild(document.createTextNode(right + " of " + j.results.length + " right." + (again.length ? " " : " It counts toward the certificate.")));
+        if (again.length) {
+          s.appendChild(document.createTextNode("Look again at "));
+          again.forEach(function (i, k) {
+            if (k) s.appendChild(document.createTextNode(k === again.length - 1 ? " and " : ", "));
+            var a = node("a", "", "question " + (i + 1)); a.href = "#" + sets[i].id; s.appendChild(a);
+          });
+          s.appendChild(document.createTextNode("."));
+        }
+        show(summary, [s]);
+        summary.hidden = false;
+        summary.focus();
+        if (j.right) markDone(id);
+      });
+    });
+  }
+
+  // Registry traces and pull requests: the answers stay in this browser while the learner looks.
+  function finding(t) {
+    var form = $("[data-finding]", t);
+    if (!form) return;
+    var id = t.getAttribute("data-task"), n = t.id.replace("task-", ""), out = $("[data-result]", form);
+    var key = "qed-learn:" + course + ":" + id + ":fields";
+    var keep = all("[data-keep]", form);
+    var saved = {};
+    try { saved = JSON.parse(stored(key) || "{}") || {}; } catch (e) {}
+    keep.forEach(function (el, i) {
+      var v = saved[i];
+      if (v === undefined) return;
+      if (el.type === "checkbox" || el.type === "radio") el.checked = !!v; else el.value = v;
+    });
+    form.addEventListener("change", function () {
+      var v = {};
+      keep.forEach(function (el, i) { v[i] = el.type === "checkbox" || el.type === "radio" ? el.checked : el.value; });
+      store(key, JSON.stringify(v));
+    });
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var button = $("[data-send]", form);
+      if (button.getAttribute("aria-disabled") === "true") return;
+      var body = new URLSearchParams(new FormData(form));
+      button.setAttribute("aria-disabled", "true");
+      show(out, [node("p", "lr-p", t.getAttribute("data-kind") === "pullrequest" ? "Asking GitHub." : "Comparing with QED's record.")]);
+      fetch(base + "/findings", { method: "POST", credentials: "same-origin", headers: json, body: body })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { j.status = r.status; return j; }); })
+        .then(function (j) {
+          button.setAttribute("aria-disabled", "false");
+          var p;
+          if (j.status !== 200) p = node("p", "lr-bad", (j.message || "That did not work.") + " " + (j.next || ""));
+          else if (j.state === "solved") p = node("p", "lr-ok", "Solved. " + (j.detail || ""));
+          else if (j.state === "waiting") p = node("p", "lr-p", j.detail || "");
+          else p = node("p", "lr-bad", "Not right yet. " + (j.detail || ""));
+          show(out, [p]);
+          say(t, "Task " + n + ": " + p.textContent);
+          if (j.state === "solved") markDone(id);
+        }, function () {
+          button.setAttribute("aria-disabled", "false");
+          show(out, [node("p", "lr-bad", "QED could not be reached. Check your connection and try again.")]);
+        });
+    });
+  }
+
+  all("[data-task]").forEach(function (t) { lean(t); questions(t); finding(t); });
+  // A note on a prompt stays in this browser; QED never reads it.
+  all("[data-note]").forEach(function (a) {
+    var key = "qed-learn:" + course + ":note:" + a.id;
+    a.value = stored(key) || "";
+    a.addEventListener("input", function () { store(key, a.value || null); });
   });
 
   // ------------------------------------------------------------------------------------------

@@ -138,6 +138,10 @@ def production_pages(request):
     }
 
 
+COURSE = "/learn/lean-4-from-scratch"
+shapes = False
+
+
 def first(path, prefix):
     html = urllib.request.urlopen(base + path).read().decode()
     i = html.find('href="' + prefix)
@@ -168,6 +172,11 @@ else:
         pages["theorem-disproof"] = "/t/" + disproof["slug"].split("/", 1)[0] + "/" + urllib.parse.quote(disproof["name"], safe=".'")
         refuted = disproof["statement"].split(": ¬", 1)[-1]
         pages["statement-negation"] = "/search?mode=statement&statement=" + urllib.parse.quote(refuted)
+    # With the fixture of every task shape (QED_DEV_COURSE, docs/learn.md), one episode per shape.
+    shapes = "data-kind=\"registry\"" in urllib.request.urlopen(base + COURSE + "/4.5").read().decode()
+    if shapes:
+        for code in ["0.2", "1.3", "3.3", "4.1", "4.5", "5.2", "C.3", "M.7", "P.1"]:
+            pages["learn-" + code] = COURSE + "/" + code
 # The pages that need a session. The cookie comes from the environment, never from a flag, so that
 # it stays out of the process list.
 signed_in_pages = {}
@@ -457,6 +466,75 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
             failures.append(f"{label}: a long Lean name makes it scroll sideways by {wide} px")
 
 
+SOLVED = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "solved", "created_at": "2026-12-18T10:00:00Z",
+          "lean": "Lean 4.36.0", "theorems": ["add_comm'"], "steps": [], "outputs": [],
+          "marks": [{"name": "Lean default", "verdict": "accepted", "class": "acc"},
+                    {"name": "nanoda", "verdict": "accepted", "class": "acc"}],
+          "kernels_text": "Kernels: Lean default and nanoda accepted.",
+          "axioms_text": "Axioms: none.", "log": {"seq": 7, "url": "/api/v1/log/entries/7"}}
+
+
+def check_course(browser):
+    """The course's tasks with the keyboard alone, with a screen reader's names, and without
+    JavaScript. Checks are answered by a stand-in for the server: no worker runs here."""
+    ctx = new_browser_context(browser, viewport={"width": 390, "height": 900}, bypass_csp=True)
+    page = ctx.new_page()
+    # Questions, by keyboard only: Tab to an option, arrows choose, Enter sends.
+    page.goto(base + COURSE + "/0.2", wait_until="networkidle")
+    page.focus("#task-3 input[name=q0]")
+    page.keyboard.press("ArrowDown")
+    for _ in range(3):  # the next question, past its scrollable Lean
+        page.keyboard.press("Tab")
+        if page.evaluate("document.activeElement.name") == "q1":
+            break
+    else:
+        failures.append("course: Tab does not move from one question to the next")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Tab")
+    if page.evaluate("document.activeElement.textContent") != "Check answers":
+        failures.append("course: Tab does not reach Check answers after the last question")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.activeElement.matches('[data-summary]')", timeout=5000)
+    summary = page.inner_text("#task-3 [data-summary]")
+    if " of 2 right." not in summary:
+        failures.append(f"course: the questions' summary reads {summary!r}")
+    # Fixed parts are labelled in words, and the region is a native field Tab leaves.
+    page.goto(base + COURSE + "/1.3", wait_until="networkidle")
+    names = page.evaluate("""() => [...document.querySelectorAll('#task-1 pre')].map(p =>
+      (document.getElementById(p.getAttribute('aria-labelledby')) || {}).textContent)""")
+    if "QED adds this before your code" not in names:
+        failures.append(f"course: the fixed Lean has no label: {names}")
+    page.focus("#lr-p1")
+    page.keyboard.press("Tab")
+    if page.evaluate("document.activeElement.id") == "lr-p1":
+        failures.append("course: Tab does not leave the proof field")
+    # The result appears in place; the strip has a name that lists each kernel.
+    page.route("**/checks", lambda r: r.fulfill(status=202, content_type="application/json",
+               body=json.dumps({"id": "c1", "url": COURSE + "/checks/c1", "task": "1.3.1"})))
+    page.route("**/checks/c1", lambda r: r.fulfill(status=200, content_type="application/json",
+               body=json.dumps(SOLVED)))
+    page.click("#task-1 [data-send]")
+    page.wait_for_selector("#task-1 .strip[role=img]")
+    label = page.get_attribute("#task-1 .strip", "aria-label") or ""
+    if "Lean default" not in label or "nanoda" not in label:
+        failures.append(f"course: the kernel strip is named {label!r}")
+    live = page.inner_text("#task-1 [data-live]")
+    if live != "Task 1: solved.":
+        failures.append(f"course: the live region says {live!r}")
+    ctx.close()
+    # Without JavaScript the forms post and the server answers with a page.
+    ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, java_script_enabled=False)
+    page = ctx.new_page()
+    page.goto(base + COURSE + "/0.2", wait_until="load")
+    page.check("#task-3 input[name=q0][value='1']")
+    page.click("#task-3 [data-send]")
+    page.wait_for_load_state("load")
+    body = page.inner_text("main")
+    if "Right." not in body or "Choose an answer." not in body:
+        failures.append("course: without JavaScript the answers page does not say which is right")
+    ctx.close()
+
+
 def new_browser_context(browser, **options):
     if loopback_tls:
         # The held profile routes only the canonical name to the local TLS bridge.
@@ -532,6 +610,8 @@ with chrome_tmp(), sync_playwright() as p:
                             raise
                         failures.append(f"{name} {width} {theme}: could not load or check the public page")
                 ctx.close()
+    if shapes and not args.production:
+        check_course(b)
     b.close()
 
 for failure in failures:

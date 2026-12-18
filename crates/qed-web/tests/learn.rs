@@ -491,7 +491,7 @@ const SMALL: &str = r#"{
     "chapters": [["0:00", "Start"], ["1:30", "The proof"]],
     "tasks": [{"stars": 1, "title": "Two and two",
       "given": "theorem two_add_two : 2 + 2 = 4 := by", "starter": "  sorry",
-      "expect": ["two_add_two"], "hint": "Try rfl."}]}]
+      "expect": ["two_add_two"], "hints": ["Try rfl."]}]}]
 }"#;
 
 #[tokio::test]
@@ -707,15 +707,15 @@ const RULES: &str = r##"{
   "episodes": [{"code": "0.1", "module": "0", "title": "Rules", "outcome": "Meet each rule",
     "assignment": "", "stars": 1,
     "tasks": [
-      {"stars": 1, "title": "Plan", "hint": "h",
+      {"stars": 1, "title": "Plan", "hints": ["h"],
        "starter": "theorem step : True := sorry\ntheorem main : True := sorry",
        "require": {"sorry": true, "min_theorems": 1}},
-      {"stars": 2, "title": "Project", "hint": "h", "starter": "-",
+      {"stars": 2, "title": "Project", "hints": ["h"], "starter": "-",
        "require": {"plan_of": "0.1.1"}},
-      {"stars": 1, "title": "Error", "hint": "h",
+      {"stars": 1, "title": "Error", "hints": ["h"],
        "starter": "def a := 1\ndef b := 2\n#check foo\n#check bar",
        "require": {"error": "unknown identifier 'foo'", "max_declarations": 1}},
-      {"stars": 1, "title": "Double", "hint": "h", "given": "def double (n : Nat) : Nat :=",
+      {"stars": 1, "title": "Double", "hints": ["h"], "given": "def double (n : Nat) : Nat :=",
        "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
        "expect": ["double_two"], "require": {"forbid": ["Nat.add"], "varies": ["double"]}}
     ]}]
@@ -1215,20 +1215,20 @@ const SHAPES: &str = r##"{
   "episodes": [{"code": "0.1", "module": "0", "title": "Shapes", "outcome": "Meet each shape",
     "assignment": "", "stars": 1,
     "tasks": [
-      {"stars": 1, "title": "Questions", "hint": "h", "kind": "questions", "questions": [
+      {"stars": 1, "title": "Questions", "hints": ["h"], "kind": "questions", "questions": [
         {"prompt": "Which one?", "options": ["first", "second", "third"], "answer": 1,
          "explanation": "The second is right.",
          "explanations": ["Not the first.", "The second, yes.", "Not the third."]},
         {"prompt": "And this?", "options": ["yes", "no"], "answer": 0,
          "explanation": "Yes."}]},
-      {"stars": 1, "title": "Trace", "hint": "h", "kind": "registry",
+      {"stars": 1, "title": "Trace", "hints": ["h"], "kind": "registry",
        "registry": {"fields": ["axioms", "status", "kernels"]}},
-      {"stars": 1, "title": "Review", "hint": "h", "kind": "pullrequest",
+      {"stars": 1, "title": "Review", "hints": ["h"], "kind": "pullrequest",
        "pull_request": {"repository": "leanprover-community/mathlib4",
                         "roles": ["opened", "reviewed"]}},
-      {"stars": 1, "title": "Mathlib", "hint": "h", "needs": "mathlib",
+      {"stars": 1, "title": "Mathlib", "hints": ["h"], "needs": "mathlib",
        "given": "theorem m : True := by", "starter": "  trivial", "expect": ["m"]},
-      {"stars": 1, "title": "Eval", "hint": "h",
+      {"stars": 1, "title": "Eval", "hints": ["h"],
        "starter": "#eval 2 ^ 10\ntheorem e : True := trivial",
        "require": {"contains": ["#eval 2 ^ 10"], "min_theorems": 1}}
     ]}]
@@ -1915,6 +1915,222 @@ async fn a_reference_verified_without_closure_hashes_is_verified_again() -> anyh
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(state, "verified");
+    db.drop().await;
+    Ok(())
+}
+
+/// The fixture with one task of every shape (`tests/fixtures/course-shapes.json`).
+const ALL_SHAPES: &str = include_str!("fixtures/course-shapes.json");
+
+#[tokio::test]
+async fn every_task_shape_has_its_form_and_says_what_counts() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course pages");
+        return Ok(());
+    };
+    let site = app_with(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(ALL_SHAPES).expect("the fixture"));
+    })
+    .await;
+    let page = |code: &str| {
+        let path = format!("{COURSE}/{code}");
+        let site = &site;
+        async move {
+            let r = site.get(&path).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+            assert!(!r.body.contains("style="), "{path}");
+            r.body
+        }
+    };
+
+    // A proof: the fixed parts are labelled in words, the requirements come first, and the
+    // hints open one after another.
+    let b = page("1.3").await;
+    let req = b.find("To solve it").expect("requirements");
+    let field = b.find("<textarea id=\"lr-p1\"").expect("the region");
+    assert!(req < field, "requirements before the first attempt");
+    for line in [
+        "Lean accepts your proof of <code>add_comm&#39;</code>",
+        "No <code>sorry</code>",
+        "No warnings",
+        "Without <code>Nat.add_comm</code>",
+        "Only Lean&#39;s standard axioms",
+    ] {
+        assert!(b.contains(&format!("<li>{line}</li>")), "{line}");
+    }
+    assert!(b.contains("<p class=\"lr-fixed\" id=\"lr-g1\">QED adds this before your code</p>"));
+    assert!(b.contains("aria-labelledby=\"lr-g1\">theorem add_comm&#39;"));
+    assert!(b.contains("<label class=\"lr-fixed lr-yours\" for=\"lr-p1\">Your proof</label>"));
+    assert!(b.contains("wrap=\"off\""), "code scrolls, never wraps");
+    assert!(b.contains("Shown in the video at 5:40"));
+    let ladder = ["Hint 1 of 3", "Hint 2 of 3", "Hint 3 of 3"].map(|h| b.find(h).expect(h));
+    assert!(ladder[0] < ladder[1] && ladder[1] < ladder[2]);
+    assert!(b.contains("<summary>The video's answer</summary>"));
+    assert!(b.contains("<p class=\"lr-meta\" data-progress hidden></p>"));
+
+    // Fixed Lean after the region, and an error to keep.
+    let b = page("P.1").await;
+    assert!(b.contains("QED adds this after your code"));
+    let b = page("3.3").await;
+    assert!(b.contains("Must fail with: <code>unknown identifier &#39;foo&#39;</code>"));
+    assert!(b.contains("<li>Only delete lines</li>"));
+    let b = page("4.1").await;
+    assert!(b.contains("QED proves your statement says the same as the sentence"));
+    let b = page("C.3").await;
+    assert!(b.contains("Keep every theorem of your plan from task <code>C.1.1</code>"));
+    assert!(b.contains("data-load"), "a project's file can be loaded");
+
+    // Questions: a fieldset per question and one button, usable without a script.
+    let b = page("0.2").await;
+    assert_eq!(b.matches("<fieldset id=\"task-3-q").count(), 2);
+    assert!(b.contains("<legend>Question 1. "));
+    assert!(b.contains(">Check answers</button>"));
+    assert!(b.contains("action=\"/learn/lean-4-from-scratch/answers\""));
+
+    // A registry trace and a pull request.
+    let b = page("4.5").await;
+    for field in [
+        "name=\"subject\"",
+        "name=\"verification\"",
+        "name=\"axioms\" value=\"Classical.choice\"",
+        "name=\"status\" value=\"conditional\"",
+        "name=\"kernels\" value=\"nanoda\"",
+    ] {
+        assert!(b.contains(field), "{field}");
+    }
+    assert!(b.contains(">Check with QED</button>"));
+    let b = page("M.7").await;
+    assert!(b.contains(">Check on GitHub</button>"));
+    assert!(b.contains("Opened by you or reviewed by you"));
+
+    // A task QED cannot check yet has no button.
+    let b = page("5.2").await;
+    assert!(b.contains(
+        "QED checks this task once it has Mathlib for Lean 4.36.0. Use the Lean playground meanwhile."
+    ));
+    assert!(!b.contains(">Check with QED</button>"));
+    assert!(b.contains("Open in the Lean playground"));
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = shapes_site(&db.pool, Arc::default()).await;
+    let html = |guest: String, id: Uuid| {
+        let site = &site;
+        async move {
+            site.req(
+                "GET",
+                &format!("{COURSE}/checks/{id}"),
+                &[("cookie", guest.as_str())],
+                None,
+            )
+            .await
+        }
+    };
+
+    // While it runs the page without the script reloads itself and says so.
+    let (id, guest) = send(
+        &site,
+        "",
+        "0.1.5",
+        "#eval 2 ^ 10\ntheorem e : True := trivial",
+    )
+    .await?;
+    let r = html(guest.clone(), id).await;
+    assert!(
+        r.body
+            .contains("<meta http-equiv=\"refresh\" content=\"5\">")
+    );
+    assert!(r.body.contains("This page reloads every 5 seconds."));
+
+    // Solved: the theorem, the strip with its text, the axioms and the version judged.
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[("e", "theorem", "T", &["propext"], &[], line + 1)],
+        "",
+    )
+    .await?;
+    sqlx::query("update verifications set kernels = $2 where candidate_id = $1")
+        .bind(candidate)
+        .bind(json!([
+            {"name": "kernel:lean-default-4.36", "verdict": "accepted", "counts": true},
+            {"name": "kernel:nanoda-4.36", "verdict": "accepted", "counts": true}
+        ]))
+        .execute(&db.pool)
+        .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    assert_eq!(o["theorems"], json!(["e"]), "{o}");
+    assert_eq!(
+        o["axioms_text"],
+        "Axioms: Lean's standard axioms only (propext)."
+    );
+    let text = o["kernels_text"].as_str().unwrap_or("");
+    assert!(
+        text.starts_with("Kernels: Lean default and nanoda accepted. ")
+            && text.contains("did not run."),
+        "{text}"
+    );
+    let r = html(guest.clone(), id).await;
+    assert!(!r.body.contains("http-equiv=\"refresh\""));
+    assert!(
+        r.body
+            .contains("Solved. Lean 4.36.0 accepted <code>e</code>.")
+    );
+    assert!(r.body.contains(&format!(
+        "<span class=\"strip lg\" role=\"img\" aria-label=\"{}\">",
+        text.replace('\'', "&#39;")
+    )));
+    assert!(r.body.contains("Checked the version you sent at "));
+
+    // Failed: the learner's line, one plain sentence, and Lean's message in full.
+    let (id, guest) = send(
+        &site,
+        &guest,
+        "0.1.5",
+        "#eval 2 ^ 10\ntheorem e : True := by\n  exact ih",
+    )
+    .await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "fail",
+        &[],
+        &format!(
+            "error: ./././Main.lean:{}:8: unknown identifier 'ih'",
+            line + 2
+        ),
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "failed", "{o}");
+    assert_eq!(o["error"]["line"], 3, "{o}");
+    assert_eq!(
+        o["error"]["plain"],
+        "Line 3 of your code: Lean does not know the name `ih`."
+    );
+    let r = html(guest, id).await;
+    assert!(
+        r.body
+            .contains("Not solved. Line 3 of your code: Lean does not know the name `ih`.")
+    );
+    assert!(
+        r.body
+            .contains("<mark><span class=\"lr-ln\">line 3</span>  exact ih</mark>"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("unknown identifier &#39;ih&#39;</pre>"));
     db.drop().await;
     Ok(())
 }

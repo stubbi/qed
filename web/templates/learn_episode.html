@@ -1,6 +1,6 @@
 {% extends "layout.html" %}
 {% block root %}qed-learn{% endblock %}
-{% block root_attrs %} data-course="{{ slug }}" data-episode="{{ code }}" data-tasks="{{ tasks.len() }}"{% endblock %}
+{% block root_attrs %} data-course="{{ slug }}" data-episode="{{ code }}" data-tasks="{{ counted }}" data-module="{{ quiz_module }}" data-module-label="{{ module_label }}" data-part="{{ part }}"{% endblock %}
 {% block main_class %} class="qa-gutter"{% endblock %}
 {% block main %}
     <nav class="lr-crumbs" aria-label="Breadcrumb"><ol><li><a href="{{ base }}">{{ course_title }}</a></li><li>{{ module_label }}: {{ module_name }}</li></ol></nav>
@@ -15,7 +15,8 @@
         <div class="lr-video lr-soon"><p class="lr-soontitle">The video for episode {{ code }} is not out yet.</p><p>{% if !tasks.is_empty() %}The tasks below are ready.{% else %}This page fills in when it is.{% endif %}</p></div>
         {%- endif %}
         <h1>{{ title }}</h1>
-        <p class="lr-meta"><span class="lr-code">{{ code }}</span>{% if let Some(m) = minutes %} · {{ m }} min{% endif %}{% if !tasks.is_empty() %} · {{ tasks.len() }} tasks{% endif %}</p>
+        <p class="lr-meta"><span class="lr-code">{{ code }}</span>{% if let Some(m) = minutes %} · {{ m }} min{% endif %}{% if tasks.len() == 1 %} · 1 task{% else if !tasks.is_empty() %} · {{ tasks.len() }} tasks{% endif %}</p>
+        <p class="lr-meta" data-progress hidden></p>
         <p class="lr-lead">By the end of this episode you can {{ outcome }}.</p>
         <form class="lr-watched" method="post" action="{{ base }}/watched" data-watched>
           <input type="hidden" name="episode" value="{{ code }}"><input type="hidden" name="watched" value="1">
@@ -30,26 +31,151 @@
         {%- if !tasks.is_empty() %}
         <section class="lr-tasks" aria-labelledby="lr-tasks">
           <h2 id="lr-tasks">Tasks</h2>
-          <p class="lr-p">Write each proof in the Lean playground or your own editor, then paste it here. QED checks it with {{ lean }}. <a href="{{ base }}/{{ code }}/assignment.lean" download>Download all {{ tasks.len() }} as one file</a>.</p>
+          {%- if has_lean %}
+          <p class="lr-p">QED checks each Lean task with {{ lean }}. Try ideas in the Lean playground, where Lean answers as you type, then send your code here. <a href="{{ base }}/{{ code }}/assignment.lean" download>Download the Lean tasks as one file</a>.{% if let Some(href) = statements_episode %} QED checks the Lean statement as written; whether it says what you meant is your part (<a href="{{ href }}">episode 4.1</a>).{% endif %}</p>
+          {%- endif %}
+          {%- if tasks.len() > 1 %}
+          <ol class="lr-index" aria-label="Tasks of this episode">
+            {%- for t in tasks %}
+            <li><a href="#task-{{ t.n }}" data-index="{{ t.id }}"><span class="lr-sq" aria-hidden="true"></span>Task {{ t.n }}<span class="sr-only" data-index-state></span></a></li>
+            {%- endfor %}
+          </ol>
+          {%- endif %}
           {%- for t in tasks %}
-          <section id="task-{{ t.n }}" class="lr-task" aria-labelledby="lr-t{{ t.n }}" data-task="{{ t.id }}" data-theorem="{{ t.theorem }}">
+          <section id="task-{{ t.n }}" class="lr-task" aria-labelledby="lr-t{{ t.n }}" data-task="{{ t.id }}" data-kind="{{ t.kind }}" data-theorem="{{ t.theorem }}">
             <h3 id="lr-t{{ t.n }}"><span class="lr-sq" aria-hidden="true" data-mark></span>Task {{ t.n }}. {{ t.title }}</h3>
-            <p class="lr-meta"><span aria-label="{{ t.stars_label }}">{{ t.stars }}</span> · {{ t.minutes }}<span data-solved hidden> · Solved</span></p>
-            <pre>{{ t.statement }}</pre>
+            <p class="lr-meta"><span role="img" aria-label="{{ t.stars_label }}">{{ t.stars }}</span> · {{ t.minutes }}{% if let Some(at) = t.at %}{% if let Some(id) = youtube %} · <a href="https://www.youtube.com/watch?v={{ id }}&amp;t={{ at.1 }}s" data-t="{{ at.1 }}">Shown in the video at {{ at.0 }}</a>{% endif %}{% endif %}<span data-solved hidden> · Solved</span></p>
+            <p class="lr-reqh" id="lr-r{{ t.n }}">To solve it</p>
+            <ul class="lr-reqs" aria-labelledby="lr-r{{ t.n }}">
+              {%- for r in t.requirements %}
+              <li>{{ r.text }}{% if !r.code.is_empty() %}<code>{{ r.code }}</code>{% endif %}{{ r.tail }}</li>
+              {%- endfor %}
+            </ul>
+            {%- if t.kind == "lean" %}
+            {%- if t.needs_mathlib %}
+            {%- if !t.given.is_empty() %}
+            <p class="lr-fixed" id="lr-g{{ t.n }}">QED adds this before your code</p>
+            <pre class="lr-code" tabindex="0" aria-labelledby="lr-g{{ t.n }}">{{ t.given }}</pre>
+            {%- endif %}
+            <p class="lr-fixed" id="lr-s{{ t.n }}">Your code starts as</p>
+            <pre class="lr-code" tabindex="0" aria-labelledby="lr-s{{ t.n }}">{{ t.starter }}</pre>
+            <p class="lr-note lr-wait">QED checks this task once it has Mathlib for {{ lean }}. Use the Lean playground meanwhile.</p>
+            <div class="lr-acts"><a class="xp-btn" href="{{ t.playground }}" target="_blank" rel="noopener">Open in the Lean playground</a></div>
+            {%- else %}
             <form method="post" action="{{ base }}/checks" data-check>
               <input type="hidden" name="task" value="{{ t.id }}">
-              <label class="sr-only" for="lr-p{{ t.n }}">Your proof of task {{ t.n }}</label>
-              <textarea id="lr-p{{ t.n }}" name="proof" rows="{{ t.rows }}" spellcheck="false" autocapitalize="off" autocomplete="off" data-header="{{ t.header }}">{{ t.starter }}</textarea>
+              {%- if !t.given.is_empty() %}
+              <p class="lr-fixed" id="lr-g{{ t.n }}">QED adds this before your code</p>
+              <pre class="lr-code" tabindex="0" aria-labelledby="lr-g{{ t.n }}">{{ t.given }}</pre>
+              {%- endif %}
+              <label class="lr-fixed lr-yours" for="lr-p{{ t.n }}">{% if t.proof %}Your proof{% else %}Your code{% endif %}</label>
+              <textarea id="lr-p{{ t.n }}" name="proof" rows="{{ t.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-describedby="lr-n{{ t.n }}" data-header="{{ t.header }}">{{ t.starter }}</textarea>
+              {%- if !t.after.is_empty() %}
+              <p class="lr-fixed" id="lr-a{{ t.n }}">QED adds this after your code</p>
+              <pre class="lr-code" tabindex="0" aria-labelledby="lr-a{{ t.n }}">{{ t.after }}</pre>
+              {%- endif %}
+              {%- if t.project %}
+              <div class="lr-file" data-file hidden><button class="xp-btn" type="button" data-save>Download the file</button><label class="xp-btn">Load a file<input type="file" accept=".lean,text/plain" data-load></label></div>
+              {%- endif %}
               <div class="lr-acts">
-                <button class="xp-btn solid" type="submit">Check with QED</button>
-                <a href="{{ t.playground }}" target="_blank" rel="noopener" data-playground>Open in the Lean playground</a>
+                <button class="xp-btn solid" type="submit" data-send>Check with QED</button>
+                <a class="xp-btn" href="{{ t.playground }}" target="_blank" rel="noopener" data-playground>Open in the Lean playground</a>
               </div>
-              <p class="lr-small">Paste the lines after <code>:= by</code>, a whole file, or a playground link.</p>
-              <div class="lr-result" role="status" aria-live="polite" data-result></div>
+              <p class="lr-small" id="lr-n{{ t.n }}">{% if t.proof %}Write the lines after <code>:= by</code>. You can also paste a whole file or a playground link.{% else %}You can also paste a whole file or a playground link.{% endif %}</p>
+              <div class="lr-result" data-result></div>
+              <p class="sr-only" role="status" data-live></p>
             </form>
-            <details class="lr-hint"><summary>Hint</summary><p>{{ t.hint }}</p></details>
+            {%- endif %}
+            {%- else if t.kind == "questions" %}
+            <form class="lr-quiz" method="post" action="{{ base }}/answers" data-answers novalidate>
+              <input type="hidden" name="task" value="{{ t.id }}">
+              <div class="lr-summary" tabindex="-1" data-summary hidden></div>
+              {%- for q in t.questions %}
+              <fieldset id="task-{{ t.n }}-q{{ q.n }}" data-q>
+                <legend>Question {{ q.n }}. {{ q.prompt }}</legend>
+                {%- if !q.code.is_empty() %}<pre class="lr-code" tabindex="0" aria-label="Lean for question {{ q.n }}">{{ q.code }}</pre>{% endif %}
+                {%- for o in q.options %}
+                <label class="lr-opt"><input type="radio" name="{{ q.name }}" value="{{ o.0 }}"> <span>{{ o.1 }}</span></label>
+                {%- endfor %}
+                <div class="lr-why" data-why hidden></div>
+              </fieldset>
+              {%- endfor %}
+              <div class="lr-acts"><button class="xp-btn solid" type="submit" data-send>Check answers</button></div>
+              <p class="sr-only" role="status" data-live></p>
+            </form>
+            {%- else if t.kind == "registry" %}
+            <form class="lr-trace" method="post" action="{{ base }}/findings" data-finding>
+              <input type="hidden" name="task" value="{{ t.id }}">
+              <p class="lr-p"><a href="/explore">Find an entry on Explore</a>, open its page and read it. Your answers stay in this browser while you look.</p>
+              <label class="lr-fixed" for="lr-e{{ t.n }}">The entry: the address of its page, or its Lean name</label>
+              <input id="lr-e{{ t.n }}" name="subject" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" data-keep>
+              <label class="lr-fixed" for="lr-v{{ t.n }}">The run you read, if it is not the latest (optional)</label>
+              <input id="lr-v{{ t.n }}" name="verification" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="lr-vn{{ t.n }}" data-keep>
+              <p class="lr-small" id="lr-vn{{ t.n }}">Paste the address of a run, <code>/v/…</code>, from the entry's list of runs. Left empty, QED compares with the latest run.</p>
+              {%- if t.asks.0 %}
+              <fieldset><legend>Axioms the entry rests on</legend>
+                {%- for a in ["propext", "Classical.choice", "Quot.sound", "sorryAx"] %}
+                <label class="lr-opt"><input type="checkbox" name="axioms" value="{{ a }}" data-keep> <code>{{ a }}</code></label>
+                {%- endfor %}
+                <label class="lr-fixed" for="lr-x{{ t.n }}">Other axioms, comma separated</label>
+                <input id="lr-x{{ t.n }}" name="axioms" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-keep>
+              </fieldset>
+              {%- endif %}
+              {%- if t.asks.1 %}
+              <fieldset><legend>Status</legend>
+                <label class="lr-opt"><input type="radio" name="status" value="verified" data-keep> Verified</label>
+                <label class="lr-opt"><input type="radio" name="status" value="conditional" data-keep> Verified, conditional</label>
+              </fieldset>
+              {%- endif %}
+              {%- if t.asks.2 %}
+              <fieldset><legend>Kernels that accepted it</legend>
+                {%- for k in kernels %}
+                <label class="lr-opt"><input type="checkbox" name="kernels" value="{{ k }}" data-keep> {{ k }}</label>
+                {%- endfor %}
+              </fieldset>
+              {%- endif %}
+              <div class="lr-acts"><button class="xp-btn solid" type="submit" data-send>Check with QED</button></div>
+              <div class="lr-result" data-result></div>
+              <p class="sr-only" role="status" data-live></p>
+            </form>
+            {%- else %}
+            <form class="lr-trace" method="post" action="{{ base }}/findings" data-finding>
+              <input type="hidden" name="task" value="{{ t.id }}">
+              <p class="lr-p" data-github>QED matches the pull request to your GitHub account. <a href="/auth?next={{ base }}/{{ code }}">Sign in with GitHub</a> first.</p>
+              <label class="lr-fixed" for="lr-e{{ t.n }}">The address of the pull request</label>
+              <input id="lr-e{{ t.n }}" name="subject" type="url" required autocomplete="off" spellcheck="false" data-keep>
+              <div class="lr-acts"><button class="xp-btn solid" type="submit" data-send>Check on GitHub</button></div>
+              <div class="lr-result" data-result></div>
+              <p class="sr-only" role="status" data-live></p>
+            </form>
+            {%- endif %}
+            {%- if let Some(h) = t.hints.first() %}
+            <details class="lr-hint"><summary>{% if t.hints.len() == 1 %}Hint{% else %}Hint 1 of {{ t.hints.len() }}{% endif %}</summary><p>{{ h }}</p>
+              {%- if let Some(h) = t.hints.get(1) %}
+              <details class="lr-hint"><summary>Hint 2 of {{ t.hints.len() }}</summary><p>{{ h }}</p>
+                {%- if let Some(h) = t.hints.get(2) %}
+                <details class="lr-hint"><summary>Hint 3 of 3</summary><p>{{ h }}</p></details>
+                {%- endif %}
+              </details>
+              {%- endif %}
+            </details>
+            {%- endif %}
+            {%- if let Some(p) = t.prompt %}
+            <div class="lr-prompt">
+              <label class="lr-fixed lr-yours" for="lr-q{{ t.n }}">{{ p.0 }}</label>
+              <textarea id="lr-q{{ t.n }}" rows="3" class="lr-answer" aria-describedby="lr-qn{{ t.n }}" data-note></textarea>
+              <p class="lr-small" id="lr-qn{{ t.n }}">Your answer stays in this browser. QED does not check it.</p>
+              <details class="lr-hint"><summary>The video's answer</summary><p>{{ p.1 }}</p></details>
+            </div>
+            {%- endif %}
           </section>
           {%- endfor %}
+          <div class="lr-done" data-done hidden>
+            <p class="lr-lead"><span class="lr-sq done" aria-hidden="true"></span> Episode {{ code }} done. All {{ counted }} tasks checked by QED.</p>
+            {%- if let Some((c, t, href)) = next %}
+            <p class="lr-cta"><a class="xp-btn solid" href="{{ href }}">Start episode {{ c }}: {{ t }}</a></p>
+            {%- endif %}
+          </div>
           <p class="lr-small" hidden data-guest>Saved in this browser only. <a href="/auth?next={{ base }}/{{ code }}">Sign in</a> to keep your progress and continue on another device.</p>
         </section>
         {%- endif %}
@@ -84,7 +210,7 @@
       <nav class="lr-rail" aria-label="All episodes">
         {%- for m in rail %}
         <h2>{{ m.id }} · {{ m.name }}</h2>
-        <ol>
+        <ol data-module="{{ m.id }}">
           {%- for e in m.episodes %}
           <li>{% if let Some(href) = e.2 %}<a href="{{ href }}" data-ep="{{ e.0 }}" data-tasks="{{ e.4 }}"{% if e.3 %} aria-current="page"{% endif %}><span class="lr-sq" aria-hidden="true"></span><span class="lr-code">{{ e.0 }}</span> {{ e.1 }}</a>{% else %}<span class="off"><span class="lr-sq soon" aria-hidden="true"></span><span class="lr-code">{{ e.0 }}</span> {{ e.1 }}</span>{% endif %}</li>
           {%- endfor %}

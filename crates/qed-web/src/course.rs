@@ -141,7 +141,11 @@ pub struct Task {
     /// One to three: about 5 minutes, about 15, 30 or more.
     pub stars: u8,
     pub title: String,
-    pub hint: String,
+    /// One to three hints, from a direction to the answer; the page opens them in order.
+    pub hints: Vec<String>,
+    /// The moment of the video that shows the task's method, `m:ss`.
+    #[serde(default)]
+    pub at: Option<String>,
     #[serde(default)]
     pub kind: TaskKind,
     /// Lines before everything else, such as `import Mathlib`.
@@ -211,6 +215,13 @@ pub struct Prompt {
     pub answer: String,
 }
 
+impl Episode {
+    /// Tasks that count toward a part: all but those QED cannot check yet.
+    pub fn counted_tasks(&self) -> usize {
+        self.tasks.iter().filter(|t| t.counts()).count()
+    }
+}
+
 impl Task {
     pub fn minutes(&self) -> &'static str {
         stars_minutes(self.stars)
@@ -249,7 +260,7 @@ impl Task {
 }
 
 /// The SHA-256 a solution of `t` is stored with: the toolchain and every field that decides the
-/// outcome, but not the words around it (title, hint, prompt).
+/// outcome, but not the words around it (title, hints, prompt, the moment of the video).
 fn task_hash(toolchain: &str, t: &Task) -> String {
     // A plain proof task keeps the hash tasks had before they had kinds and requirements, so
     // the learners who solved one stay solved. Every other field is at its default there, and
@@ -337,6 +348,24 @@ fn name_examples(text: &str, mut k: usize) -> (String, usize) {
     (lines.join("\n"), k)
 }
 
+/// Whether `t` is a moment of a video as the course writes it: `m:ss` or `h:mm:ss`.
+fn is_moment(t: &str) -> bool {
+    let parts: Vec<&str> = t.split(':').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts[1..].iter().all(|p| p.len() == 2 && p < &"60")
+}
+
+/// Seconds from the start of a video to the moment `m:ss` or `h:mm:ss`.
+pub fn seconds(t: &str) -> u32 {
+    t.split(':').fold(0u32, |acc, p| {
+        acc.saturating_mul(60)
+            .saturating_add(p.trim().parse::<u32>().unwrap_or(0))
+    })
+}
+
 pub fn stars_minutes(stars: u8) -> &'static str {
     match stars {
         1 => "about 5 minutes",
@@ -369,6 +398,22 @@ impl Course {
     /// When the built-in file is not a valid course; a test checks that it is.
     pub fn builtin() -> Course {
         Course::parse(BUILTIN).expect("web/courses/lean-4-from-scratch.json is a valid course")
+    }
+
+    /// The course the site serves: the built-in one. A debug build takes the file named by
+    /// `QED_DEV_COURSE` instead, so that the browser checks can show every task shape
+    /// (`crates/qed-web/tests/fixtures/course-shapes.json`) without adding them to the course.
+    ///
+    /// # Panics
+    /// At start-up, when that file does not read or is not a valid course.
+    pub fn for_site() -> Course {
+        #[cfg(debug_assertions)]
+        if let Some(path) = std::env::var_os("QED_DEV_COURSE") {
+            let json =
+                std::fs::read_to_string(&path).expect("QED_DEV_COURSE names a readable file");
+            return Course::parse(&json).expect("QED_DEV_COURSE names a valid course");
+        }
+        Course::builtin()
     }
 
     pub fn parse(json: &str) -> Result<Course, Invalid> {
@@ -442,8 +487,17 @@ impl Course {
                 if !(1..=3).contains(&t.stars) {
                     return bad(format!("{at} needs one to three stars"));
                 }
-                if t.title.trim().is_empty() || t.hint.trim().is_empty() {
-                    return bad(format!("{at}: give a title and a hint"));
+                if t.title.trim().is_empty() {
+                    return bad(format!("{at}: give a title"));
+                }
+                if !(1..=3).contains(&t.hints.len()) || t.hints.iter().any(|h| h.trim().is_empty())
+                {
+                    return bad(format!("{at}: give one to three hints"));
+                }
+                if let Some(m) = &t.at
+                    && !is_moment(m)
+                {
+                    return bad(format!("{at}: the moment of the video is m:ss, not {m}"));
                 }
                 if let Some(p) = &t.prompt
                     && (p.ask.trim().is_empty() || p.answer.trim().is_empty())
@@ -1157,11 +1211,11 @@ mod tests {
     #[test]
     fn the_region_sits_between_the_fixed_parts() {
         let c = course_with(
-            r#"[{"stars": 1, "title": "Double", "hint": "h", "preamble": "import Std",
+            r#"[{"stars": 1, "title": "Double", "hints": ["h"], "preamble": "import Std",
                 "given": "def double (n : Nat) : Nat :=", "starter": "  sorry",
                 "after": "theorem double_two : double 2 = 4 := by\n  rfl",
                 "expect": ["double_two"]},
-               {"stars": 1, "title": "Free", "hint": "h", "starter": "def x := 1",
+               {"stars": 1, "title": "Free", "hints": ["h"], "starter": "def x := 1",
                 "require": {"min_theorems": 1}}]"#,
         )
         .unwrap();
@@ -1197,10 +1251,10 @@ mod tests {
     #[test]
     fn examples_are_named_only_in_the_checked_file() {
         let c = course_with(
-            r#"[{"stars": 1, "title": "Ex", "hint": "h",
+            r#"[{"stars": 1, "title": "Ex", "hints": ["h"],
                 "given": "example : 2 + 2 = 4 := by", "starter": "  sorry",
                 "require": {"min_theorems": 1}},
-               {"stars": 1, "title": "Yours", "hint": "h", "starter": "example : True := trivial",
+               {"stars": 1, "title": "Yours", "hints": ["h"], "starter": "example : True := trivial",
                 "after": "example : 1 = 1 := rfl\nexamples_are_not_examples : True := trivial",
                 "expect": ["qed_example_1"]}]"#,
         )
@@ -1233,7 +1287,7 @@ mod tests {
     #[test]
     fn the_equivalence_theorem_follows_the_learners_file() {
         let c = course_with(
-            r#"[{"stars": 2, "title": "Say it", "hint": "h",
+            r#"[{"stars": 2, "title": "Say it", "hints": ["h"],
                 "starter": "theorem mine : ∀ n : Nat, n + 0 = n := by\n  sorry",
                 "require": {"equivalent": {"theorem": "mine",
                   "statement": "∀ n : Nat, n + 0 = n", "tactic": "exact Iff.rfl"}}}]"#,
@@ -1278,8 +1332,44 @@ mod tests {
     }
 
     #[test]
+    fn the_fixture_with_every_task_shape_is_a_valid_course() {
+        let c = Course::parse(include_str!("../tests/fixtures/course-shapes.json"))
+            .expect("tests/fixtures/course-shapes.json");
+        let kinds: std::collections::BTreeSet<_> = c
+            .episodes
+            .iter()
+            .flat_map(|e| e.tasks.iter().map(|t| format!("{:?}", t.kind)))
+            .collect();
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+    }
+
+    #[test]
+    fn a_task_has_one_to_three_hints_and_a_moment_of_the_video() {
+        let task = |hints: &str, extra: &str| {
+            course_with(&format!(
+                r#"[{{"stars": 1, "title": "A", "hints": {hints}, "given": "theorem a : True := by",
+                      "starter": "  sorry", "expect": ["a"]{extra}}}]"#
+            ))
+        };
+        assert!(task(r#"["a direction", "the next goal", "the proof"]"#, "").is_ok());
+        assert!(task(r#"["h"]"#, r#", "at": "4:12""#).is_ok());
+        assert!(task(r#"["h"]"#, r#", "at": "1:02:03""#).is_ok());
+        assert!(task("[]", "").is_err(), "no hint");
+        assert!(task(r#"["a", "b", "c", "d"]"#, "").is_err(), "four hints");
+        assert!(task(r#"["a", " "]"#, "").is_err(), "an empty hint");
+        for bad in ["4", "4:6", "4:60", "a:12", ":12"] {
+            assert!(
+                task(r#"["h"]"#, &format!(r#", "at": "{bad}""#)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(seconds("4:12"), 252);
+        assert_eq!(seconds("1:02:03"), 3723);
+    }
+
+    #[test]
     fn a_constant_that_varies_is_one_the_task_declares() {
-        let ok = r#"[{"stars": 1, "title": "D", "hint": "h", "given": "def double (n : Nat) : Nat :=",
+        let ok = r#"[{"stars": 1, "title": "D", "hints": ["h"], "given": "def double (n : Nat) : Nat :=",
             "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
             "expect": ["double_two"], "require": {"varies": ["double"]}}]"#;
         assert!(course_with(ok).is_ok());
@@ -1287,74 +1377,74 @@ mod tests {
 
     #[test]
     fn validation_needs_what_each_requirement_uses() {
-        let ok = r#"{"stars": 1, "title": "A", "hint": "h", "given": "theorem a : True := by",
+        let ok = r#"{"stars": 1, "title": "A", "hints": ["h"], "given": "theorem a : True := by",
                      "starter": "  sorry", "expect": ["a"]}"#;
         assert!(course_with(&format!("[{ok}]")).is_ok());
         let broken = [
             // A Lean task with nothing to check: any verified file would count.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial"}"#,
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "theorem b : True := trivial"}"#,
             // Requirements that only restrict ask for nothing either.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "theorem b : True := trivial",
                 "require": {"clean": true, "forbid": ["Nat.add_comm"], "sorry": true}}"#,
             // An equivalence with sorry allowed.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem mine : True := trivial",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "theorem mine : True := trivial",
                 "require": {"sorry": true, "equivalent": {"theorem": "mine",
                 "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
             // A constant that varies without expected names, or that the task does not declare.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "def d := 1",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "def d := 1",
                 "require": {"min_theorems": 1, "varies": ["d"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "given": "theorem b : True := by",
                 "starter": "  trivial", "expect": ["b"], "require": {"varies": ["zz"]}}"#,
             // An expected name the fixed parts do not declare.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "theorem b : True := trivial",
                 "expect": ["b"]}"#,
             // The learner's theorem of an equivalence must be the learner's.
-            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "given": "theorem b : True := by",
                 "starter": "  trivial", "require": {"equivalent": {"theorem": "b",
                 "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
             // An expected error without a bound on what the learner may write.
-            r##"{"stars": 1, "title": "B", "hint": "h", "starter": "#check x",
+            r##"{"stars": 1, "title": "B", "hints": ["h"], "starter": "#check x",
                 "require": {"error": "unknown identifier 'x'"}}"##,
             // A plan from a task that does not exist, or is no Lean task.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
                 "require": {"plan_of": "1.1.9"}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
                 "require": {"plan_of": "1.1.3"}}"#,
             // A question whose answer is not one of its options.
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions", "questions": [
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "questions", "questions": [
                 {"prompt": "?", "options": ["a", "b"], "answer": 2, "explanation": "-"}]}"#,
             // Explanations for some options only.
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions", "questions": [
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "questions", "questions": [
                 {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-",
                  "explanations": ["only a"]}]}"#,
             // Questions with none to ask.
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions"}"#,
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "questions"}"#,
             // Another kind's data on a task.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
                 "registry": {"fields": ["axioms"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
                 "pull_request": {"repository": "a/b", "roles": ["opened"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "registry",
                 "registry": {"fields": ["axioms"]},
                 "pull_request": {"repository": "a/b", "roles": ["opened"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "pullrequest",
                 "pull_request": {"repository": "a/b", "roles": ["opened"]},
                 "registry": {"fields": ["status"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "registry",
                 "registry": {"fields": ["axioms"]}, "starter": "-"}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "pullrequest",
                 "pull_request": {"repository": "a/b", "roles": ["opened"]}, "questions": [
                 {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-"}]}"#,
             // An equivalence under a proof, where qed_statement would land inside it.
-            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "given": "theorem b : True := by",
                 "starter": "  trivial", "require": {"equivalent": {"theorem": "mine",
                 "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
             // A requirement name the course does not know.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-", "require": {"clear": true}}"#,
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-", "require": {"clear": true}}"#,
             // An environment QED does not know.
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-", "needs": "physlib"}"#,
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-", "needs": "physlib"}"#,
         ];
-        let question = r#"{"stars": 1, "title": "Q", "hint": "h", "kind": "questions",
+        let question = r#"{"stars": 1, "title": "Q", "hints": ["h"], "kind": "questions",
             "questions": [{"prompt": "?", "options": ["a", "b"], "answer": 1, "explanation": "-"}]}"#;
         for b in broken {
             assert!(
@@ -1364,13 +1454,13 @@ mod tests {
         }
         // The same requirements, complete, are accepted.
         let fine = [
-            r##"{"stars": 1, "title": "B", "hint": "h", "starter": "#check x",
+            r##"{"stars": 1, "title": "B", "hints": ["h"], "starter": "#check x",
                 "require": {"error": "unknown identifier 'x'", "max_declarations": 0}}"##,
-            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
                 "require": {"plan_of": "1.1.1", "min_theorems": 3}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "registry",
                 "registry": {"fields": ["axioms", "status", "kernels"]}}"#,
-            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+            r#"{"stars": 1, "title": "B", "hints": ["h"], "kind": "pullrequest",
                 "pull_request": {"repository": "leanprover-community/mathlib4",
                 "roles": ["opened", "reviewed"]}}"#,
         ];
@@ -1385,12 +1475,12 @@ mod tests {
     #[test]
     fn tasks_that_need_mathlib_do_not_count() {
         let c = course_with(
-            r#"[{"stars": 1, "title": "A", "hint": "h", "given": "theorem a : True := by",
+            r#"[{"stars": 1, "title": "A", "hints": ["h"], "given": "theorem a : True := by",
                  "starter": "  sorry", "expect": ["a"]},
-                {"stars": 1, "title": "M", "hint": "h", "preamble": "import Mathlib",
+                {"stars": 1, "title": "M", "hints": ["h"], "preamble": "import Mathlib",
                  "given": "theorem m : True := by", "starter": "  sorry", "expect": ["m"],
                  "needs": "mathlib"},
-                {"stars": 1, "title": "P", "hint": "h", "prompt": {"ask": "Why?",
+                {"stars": 1, "title": "P", "hints": ["h"], "prompt": {"ask": "Why?",
                  "answer": "Because."}, "kind": "questions", "questions": [
                  {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-"}]}]"#,
         )
@@ -1425,7 +1515,7 @@ mod tests {
         }
         let hash = |hint: &str, extra: &str| {
             course_with(&format!(
-                r#"[{{"stars": 1, "title": "A", "hint": "{hint}", "given": "theorem a : True := by",
+                r#"[{{"stars": 1, "title": "A", "hints": ["{hint}"], "given": "theorem a : True := by",
                       "starter": "  sorry", "expect": ["a"]{extra}}}]"#
             ))
             .unwrap()

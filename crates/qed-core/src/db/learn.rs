@@ -427,6 +427,14 @@ pub struct Check {
     pub kernels: Vec<KernelVerdict>,
     /// What `#eval` printed in the learner's lines, from the build log.
     pub outputs: Vec<String>,
+    /// The theorems the check judged: the task's expected names, then the theorems of the
+    /// learner's lines, without the names QED gives (`qed_…`); empty until settled.
+    pub theorems: Vec<String>,
+    /// Every axiom a declaration of the file rests on, `sorryAx` included; empty until settled.
+    pub axioms: Vec<String>,
+    /// The learner's lines as the checked file holds them, so that a message's line can be
+    /// shown in them; empty until settled.
+    pub region: String,
 }
 
 /// One kernel's verdict on a check's run.
@@ -546,9 +554,9 @@ async fn describe(
         }
         None => None,
     };
-    let (kernels, outputs) = match (row.settled_at, row.verification_id) {
+    let found = match (row.settled_at, row.verification_id) {
         (Some(_), Some(v)) => evidence(pool, blobs, row, v).await?,
-        _ => (Vec::new(), Vec::new()),
+        _ => Evidence::default(),
     };
     let state = if row.settled_at.is_some() {
         "done"
@@ -568,19 +576,33 @@ async fn describe(
         log_seq,
         created_at: row.created_at,
         settled_at: row.settled_at,
-        kernels,
-        outputs,
+        kernels: found.kernels,
+        outputs: found.outputs,
+        theorems: found.theorems,
+        axioms: found.axioms,
+        region: found.region,
     })
 }
 
-/// The kernels' verdicts on a settled check's run, read as a theorem page reads them, and what
-/// `#eval` printed in the learner's lines. The log is read only when those lines hold `#eval`.
+/// What a settled check's run shows beyond its outcome.
+#[derive(Default)]
+struct Evidence {
+    kernels: Vec<KernelVerdict>,
+    outputs: Vec<String>,
+    theorems: Vec<String>,
+    axioms: Vec<String>,
+    region: String,
+}
+
+/// The kernels' verdicts on a settled check's run, read as a theorem page reads them, the
+/// theorems it judged and their axioms, and what `#eval` printed in the learner's lines. The log
+/// is read only when those lines hold `#eval`.
 async fn evidence(
     pool: &PgPool,
     blobs: Option<&dyn BlobStore>,
     row: &CheckRow,
     verification: Uuid,
-) -> Result<(Vec<KernelVerdict>, Vec<String>), sqlx::Error> {
+) -> Result<Evidence, sqlx::Error> {
     let (recorded, result, attestation): (serde_json::Value, String, serde_json::Value) =
         sqlx::query_as("select kernels, result, attestation from verifications where id = $1")
             .bind(verification)
@@ -594,21 +616,53 @@ async fn evidence(
         })
         .collect();
     let (lines, region) = learner_lines(pool, row).await?;
+    let declared = declarations(pool, verification).await?;
+    let expect = row.expect.clone().unwrap_or_default();
+    let mut theorems: Vec<String> = expect
+        .iter()
+        .filter(|n| declared.iter().any(|d| &d.name == *n))
+        .cloned()
+        .collect();
+    let mut mine: Vec<(u32, String)> = declared
+        .iter()
+        .filter(|d| d.kind == "theorem" && !d.name.starts_with("qed_"))
+        .filter(|d| !expect.contains(&d.name))
+        .filter_map(|d| {
+            d.line
+                .filter(|l| lines.contains(l))
+                .map(|l| (l, d.name.clone()))
+        })
+        .collect();
+    mine.sort();
+    theorems.extend(mine.into_iter().map(|(_, n)| n));
+    let axioms: Vec<String> = declared
+        .iter()
+        .flat_map(|d| d.axioms.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut found = Evidence {
+        kernels,
+        outputs: Vec::new(),
+        theorems,
+        axioms,
+        region: region.clone(),
+    };
     let built = match result.as_str() {
         "pass" => Built::Pass,
         "fail" => Built::Fail,
-        _ => return Ok((kernels, Vec::new())),
+        _ => return Ok(found),
     };
     if !region.contains("#eval") {
-        return Ok((kernels, Vec::new()));
+        return Ok(found);
     }
     let (messages, _) = build_log(pool, blobs, verification, &attestation, built).await?;
-    let outputs = messages
+    found.outputs = messages
         .into_iter()
         .filter(|m| m.severity == learn_rules::Severity::Info && lines.contains(&m.line))
         .map(|m| m.text)
         .collect();
-    Ok((kernels, outputs))
+    Ok(found)
 }
 
 /// The lines of a check's file the learner wrote, and their text.

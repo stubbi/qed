@@ -39,7 +39,7 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
     "chapters": [["0:00", "The goal"], ["2:10", "induction"]],
     "tasks": [{"stars": 1, "title": "Repeat the proof from the video",
       "given": "theorem zero_add' (n : Nat) : 0 + n = n := by", "starter": "  sorry",
-      "expect": ["zero_add'"], "hint": "…"}]
+      "expect": ["zero_add'"], "at": "4:12", "hints": ["…", "…", "…"]}]
   }]
 }
 ```
@@ -76,6 +76,9 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 - `needs: "mathlib"` marks a task QED cannot check yet. It counts toward no part.
 - `prompt` (`{"ask", "answer"}`) is a question in words with the video's answer folded under
   it. It is never graded.
+- `hints` holds one to three hints, which the page opens in order: a direction, the shape of the
+  next goal, then the video's proof. Only the last may give the answer. `at` (`m:ss`) is the
+  moment of the video that shows the task's method. Neither decides an outcome.
 - `stars`: 1 is about five minutes, 2 about fifteen, 3 half an hour or more.
 - A quiz question is `{"prompt", "code", "options", "answer", "explanation"}`, `answer` the index
   of the right option. A module's quiz shows on its last episode; every answer must be right.
@@ -151,7 +154,20 @@ GitHub does not answer within 25 seconds, the finding waits and nothing counts a
 progress read asks again, at most once a minute per finding and for 5 seconds in all.
 
 A check's JSON also lists each kernel's verdict on the run (`kernels`, as a theorem page's strip
-reads them) and what `#eval` printed in the learner's lines (`outputs`).
+reads them; `marks` with the class of each square and `kernels_text`, the strip's text
+alternative), the theorems it judged (`theorems`), the axioms of the file (`axioms`,
+`axioms_text`), what `#eval` printed in the learner's lines (`outputs`) and those lines
+(`region`). A failed check has `error`: the line of the learner's code, one plain sentence, Lean's
+first message and the goal left. The sentence comes from a fixed table of how Lean's messages
+start (`crates/qed-web/src/lean_messages.rs`); a message outside it gets "Lean reported an error
+on line 3" and no guess. A registry trace's `verification` may be the address of a run page
+(`/v/{id}`) as well as its ID.
+
+The page shows every task shape. To see them all without adding tasks to the course, run a
+debug build with `QED_DEV_COURSE=crates/qed-web/tests/fixtures/course-shapes.json`; the browser
+check (`crates/qed-web/tests/e2e/check_site.py`) then also visits one episode per shape and checks
+questions by keyboard, the names of the fixed Lean and of the kernel strip, and the forms without
+JavaScript. Release builds ignore the variable.
 
 A task verified before QED recorded closure hashes has a reference without a module graph. The
 next check of the task queues that reference again, once, and the check waits for it. The worker

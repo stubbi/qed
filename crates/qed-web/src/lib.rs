@@ -17,6 +17,7 @@ pub mod course;
 pub mod downloads;
 mod filters;
 pub mod identity;
+mod lean_messages;
 pub mod mcp;
 pub mod metrics;
 pub mod modules;

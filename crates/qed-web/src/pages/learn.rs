@@ -338,7 +338,7 @@ fn module_view(st: &AppState, m: &course::Module) -> ModuleView {
         .episodes_of(&m.id)
         .map(|e| EpRow {
             code: e.code.clone(),
-            tasks: e.tasks.len(),
+            tasks: e.counted_tasks(),
             title: e.title.clone(),
             outcome: e.outcome.clone(),
             href: e.open().then(|| episode_href(st, &e.code)),
@@ -434,14 +434,217 @@ pub struct TaskView {
     pub stars: String,
     pub stars_label: String,
     pub minutes: &'static str,
-    pub statement: String,
+    /// `lean`, `questions`, `registry` or `pullrequest`.
+    pub kind: &'static str,
+    /// The moment of the video that shows the method: `m:ss` and its second.
+    pub at: Option<(String, u32)>,
+    /// What counts, one plain line each, shown before the first attempt.
+    pub requirements: Vec<Req>,
+    pub hints: Vec<String>,
+    /// The question and the video's answer.
+    pub prompt: Option<(String, String)>,
+    /// Lean before the learner's region, as the video shows it.
+    pub given: String,
     pub starter: String,
+    /// Lean after the learner's region.
+    pub after: String,
     pub rows: usize,
-    pub hint: String,
     pub theorem: String,
     pub playground: String,
-    /// The file's lines before the proof, for the script's playground links.
+    /// The file's lines before the region, for the script's playground links.
     pub header: String,
+    /// The region is a tactic proof under the last line of `given`.
+    pub proof: bool,
+    /// The region holds a whole development (`plan_of`, `min_theorems`).
+    pub project: bool,
+    /// QED cannot check it yet: it needs Mathlib.
+    pub needs_mathlib: bool,
+    pub questions: Vec<AskView>,
+    /// For a registry trace: whether it asks for the axioms, the status, the kernels.
+    pub asks: (bool, bool, bool),
+    /// For a pull request: the repository on GitHub.
+    pub repository: String,
+}
+
+/// One requirement of a task: words, then code if any, then words.
+pub struct Req {
+    pub text: String,
+    pub code: String,
+    pub tail: String,
+}
+
+impl Req {
+    fn words(text: &str) -> Req {
+        Req {
+            text: text.into(),
+            code: String::new(),
+            tail: String::new(),
+        }
+    }
+
+    fn code(text: &str, code: &str, tail: &str) -> Req {
+        Req {
+            text: text.into(),
+            code: code.into(),
+            tail: tail.into(),
+        }
+    }
+}
+
+/// What a task asks for, one line each, in the order the learner meets them.
+fn requirements(t: &course::Task) -> Vec<Req> {
+    let r = &t.require;
+    let mut out = Vec::new();
+    match t.kind {
+        TaskKind::Questions => out.push(Req::words("Every answer right")),
+        TaskKind::Registry => out.push(Req::words("Your answers match QED's record of the entry")),
+        TaskKind::PullRequest => {
+            let opens = t.pull_request.roles.iter().any(|x| x == "opened");
+            let reviews = t.pull_request.roles.iter().any(|x| x == "reviewed");
+            out.push(Req::code(
+                "A pull request in ",
+                &t.pull_request.repository,
+                "",
+            ));
+            out.push(Req::words(match (opens, reviews) {
+                (true, true) => "Opened by you or reviewed by you",
+                (true, false) => "Opened by you",
+                _ => "Reviewed by you",
+            }));
+            out.push(Req::words("A draft counts. It does not need to be merged"));
+        }
+        TaskKind::Lean => {
+            if let Some(want) = &r.error {
+                out.push(Req::code("Must fail with: ", want.trim(), ""));
+                out.push(Req::words("Only delete lines"));
+                match r.max_declarations.unwrap_or(0) {
+                    0 => out.push(Req::words("No declarations left in your code")),
+                    n => out.push(Req::words(&format!(
+                        "At most {} in your code",
+                        util::plural(n as i64, "declaration", "declarations")
+                    ))),
+                }
+                return out;
+            }
+            match t.proof_theorem() {
+                Some(name) => out.push(Req::code("Lean accepts your proof of ", name, "")),
+                None => out.push(Req::words("Lean accepts the file")),
+            }
+            if r.sorry {
+                out.push(Req::code("", "sorry", " is fine in a plan"));
+            } else {
+                out.push(Req::code("No ", "sorry", ""));
+            }
+            if r.clean {
+                out.push(Req::words("No warnings"));
+            }
+            for f in &r.forbid {
+                out.push(Req::code("Without ", f.trim(), ""));
+            }
+            if let Some(eq) = &r.equivalent {
+                out.push(Req::code("Name your theorem ", eq.theorem.trim(), ""));
+                out.push(Req::words(
+                    "QED proves your statement says the same as the sentence",
+                ));
+            }
+            for line in &r.contains {
+                out.push(Req::code("Keep the line ", line.trim(), ""));
+            }
+            if let Some(plan) = &r.plan_of {
+                out.push(Req::code(
+                    "Keep every theorem of your plan from task ",
+                    plan,
+                    "",
+                ));
+            }
+            if r.min_theorems > 0 {
+                out.push(Req::words(&format!(
+                    "At least {} of your own",
+                    util::plural(r.min_theorems as i64, "theorem", "theorems")
+                )));
+            }
+            out.push(Req::words("Only Lean's standard axioms"));
+        }
+    }
+    out
+}
+
+fn task_view(c: &course::Course, e: &Episode, i: usize, t: &course::Task) -> TaskView {
+    let lean = t.kind == TaskKind::Lean;
+    let project = t.require.plan_of.is_some() || t.require.min_theorems > 0;
+    let asked = |f: course::RegistryField| t.registry.fields.contains(&f);
+    TaskView {
+        id: format!("{}.{}", e.code, i + 1),
+        n: i + 1,
+        title: t.title.clone(),
+        stars: "★".repeat(t.stars as usize),
+        stars_label: util::plural(t.stars as i64, "star", "stars"),
+        minutes: t.minutes(),
+        kind: match t.kind {
+            TaskKind::Lean => "lean",
+            TaskKind::Questions => "questions",
+            TaskKind::Registry => "registry",
+            TaskKind::PullRequest => "pullrequest",
+        },
+        at: t
+            .at
+            .as_ref()
+            .filter(|_| e.youtube.is_some())
+            .map(|m| (m.clone(), course::seconds(m))),
+        requirements: requirements(t),
+        hints: t.hints.clone(),
+        prompt: t.prompt.as_ref().map(|p| (p.ask.clone(), p.answer.clone())),
+        given: t.given.trim_end().to_string(),
+        starter: t.starter.clone(),
+        after: t.after.trim().to_string(),
+        rows: if project {
+            24
+        } else {
+            (t.starter.lines().count() + 2).clamp(3, 16)
+        },
+        theorem: t.proof_theorem().unwrap_or_default().to_string(),
+        playground: if lean {
+            c.playground(e, i + 1, t, &t.starter)
+        } else {
+            String::new()
+        },
+        header: if lean {
+            c.before_region(e, i + 1, t)
+        } else {
+            String::new()
+        },
+        proof: t.is_proof(),
+        project,
+        needs_mathlib: t.needs.as_deref() == Some("mathlib"),
+        questions: t
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(k, q)| AskView {
+                n: k + 1,
+                name: format!("q{k}"),
+                prompt: q.prompt.clone(),
+                code: q.code.clone(),
+                options: q.options.iter().cloned().enumerate().collect(),
+            })
+            .collect(),
+        asks: (
+            asked(course::RegistryField::Axioms),
+            asked(course::RegistryField::Status),
+            asked(course::RegistryField::Kernels),
+        ),
+        repository: t.pull_request.repository.clone(),
+    }
+}
+
+/// A question of a questions task.
+pub struct AskView {
+    pub n: usize,
+    /// The form field: `q0`, `q1`, ….
+    pub name: String,
+    pub prompt: String,
+    pub code: String,
+    pub options: Vec<(usize, String)>,
 }
 
 pub struct QuestionView {
@@ -476,6 +679,16 @@ pub struct EpisodePage {
     pub poster: String,
     pub chapters: Vec<(String, u32, String)>,
     pub tasks: Vec<TaskView>,
+    /// Tasks that count toward the episode, without those QED cannot check yet.
+    pub counted: usize,
+    /// Whether any task is a Lean task.
+    pub has_lean: bool,
+    /// The part the episode counts toward: `course`, or an optional module's ID.
+    pub part: String,
+    /// The kernels QED runs, for a registry trace's checkboxes.
+    pub kernels: Vec<&'static str>,
+    /// The episode that shows how to read a statement, linked once from the tasks.
+    pub statements_episode: Option<String>,
     pub quiz: Vec<QuestionView>,
     pub quiz_module: String,
     pub next: Option<(String, String, String)>,
@@ -483,12 +696,6 @@ pub struct EpisodePage {
     pub rail: Vec<RailModule>,
     pub lean: String,
     pub learn_js: String,
-}
-
-fn seconds(t: &str) -> u32 {
-    t.split(':').fold(0u32, |acc, p| {
-        acc * 60 + p.trim().parse::<u32>().unwrap_or(0)
-    })
 }
 
 fn nav(st: &AppState, e: Option<&Episode>) -> Option<(String, String, String)> {
@@ -516,27 +723,11 @@ pub async fn episode(
         return PageError::not_found("This episode has no module.", "Open the course page.")
             .render(&st, &path);
     };
-    // Only Lean tasks have a form here yet; the other kinds keep their numbers.
     let tasks = e
         .tasks
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.kind == TaskKind::Lean)
-        .map(|(i, t)| TaskView {
-            id: format!("{}.{}", e.code, i + 1),
-            n: i + 1,
-            title: t.title.clone(),
-            stars: "★".repeat(t.stars as usize),
-            stars_label: util::plural(t.stars as i64, "star", "stars"),
-            minutes: t.minutes(),
-            statement: t.given.clone(),
-            starter: t.starter.clone(),
-            rows: (t.starter.lines().count() + 2).clamp(3, 12),
-            hint: t.hint.clone(),
-            theorem: t.proof_theorem().unwrap_or_default().to_string(),
-            playground: c.playground(e, i + 1, t, &t.starter),
-            header: c.before_region(e, i + 1, t),
-        })
+        .map(|(i, t)| task_view(c, e, i, t))
         .collect();
     let last_of_module = c.episodes_of(&e.module).last().map(|l| l.code == e.code);
     let quiz = if last_of_module == Some(true) {
@@ -567,7 +758,7 @@ pub async fn episode(
                         x.title.clone(),
                         x.open().then(|| episode_href(&st, &x.code)),
                         x.code == e.code,
-                        x.tasks.len(),
+                        x.counted_tasks(),
                     )
                 })
                 .collect(),
@@ -620,9 +811,23 @@ pub async fn episode(
         chapters: e
             .chapters
             .iter()
-            .map(|(t, n)| (t.clone(), seconds(t), n.clone()))
+            .map(|(t, n)| (t.clone(), course::seconds(t), n.clone()))
             .collect(),
         tasks,
+        counted: e.counted_tasks(),
+        has_lean: e.tasks.iter().any(|t| t.kind == TaskKind::Lean),
+        part: match m.kind {
+            Kind::Optional => m.id.clone(),
+            _ => "course".into(),
+        },
+        kernels: qed_core::read::kernels::KERNELS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect(),
+        statements_episode: c
+            .episode("4.1")
+            .filter(|x| x.open() && x.code != e.code)
+            .map(|x| episode_href(&st, &x.code)),
         quiz,
         quiz_module: m.id.clone(),
         next: nav(&st, c.next(&e.code)),
@@ -696,7 +901,12 @@ pub async fn task_link(
 // ---------------------------------------------------------------------------------------------
 // Progress, watching, checks and quizzes: what `learn.js` calls.
 
-fn progress_json(st: &AppState, p: &Progress, l: Option<&Learner>) -> serde_json::Value {
+fn progress_json(
+    st: &AppState,
+    p: &Progress,
+    l: Option<&Learner>,
+    github: bool,
+) -> serde_json::Value {
     let c = &st.course;
     let solved: Vec<&String> = p.solved.keys().collect();
     let parts: Vec<serde_json::Value> = c
@@ -719,8 +929,11 @@ fn progress_json(st: &AppState, p: &Progress, l: Option<&Learner>) -> serde_json
     json!({
         "signed_in": l.is_some_and(|l| l.account.is_some()),
         "handle": l.and_then(|l| l.account.as_ref()).map(|a| a.name.clone()),
+        "github": github,
         "watched": p.watched,
         "solved": solved,
+        "done": p.solved.keys().chain(p.answered.keys()).chain(p.found.keys())
+            .collect::<std::collections::BTreeSet<_>>(),
         "answered": p.answered.keys().collect::<Vec<_>>(),
         "findings": p.findings.iter().map(finding_json).collect::<Vec<_>>(),
         "open": p.open.iter().map(|(id, task)| json!({"id": id, "task": task})).collect::<Vec<_>>(),
@@ -771,7 +984,14 @@ pub async fn progress(
         }
         None => Progress::default(),
     };
-    let r = axum::Json(progress_json(&st, &p, l.as_ref())).into_response();
+    let github = match l.as_ref().and_then(|l| l.account.as_ref()) {
+        Some(a) => match learn::github_login(&st.db, a.id).await {
+            Ok(login) => login.is_some(),
+            Err(e) => return db_error(&st, &headers, e),
+        },
+        None => false,
+    };
+    let r = axum::Json(progress_json(&st, &p, l.as_ref(), github)).into_response();
     match &l {
         Some(l) => with_guest(&st, r, l),
         None => private(r),
@@ -1054,7 +1274,78 @@ pub async fn submit(
     with_guest(&st, r, &l)
 }
 
+/// One kernel's square for a check: its name, its verdict in words and the class of its mark.
+pub struct KernelMark {
+    pub name: String,
+    pub verdict: &'static str,
+    pub class: &'static str,
+}
+
+fn kernel_marks(c: &Check) -> Vec<KernelMark> {
+    c.kernels
+        .iter()
+        .map(|k| KernelMark {
+            name: k.name.clone(),
+            verdict: k.verdict.label(),
+            class: k.verdict.class(),
+        })
+        .collect()
+}
+
+/// The strip's text alternative: every kernel and its verdict, grouped by verdict in the strip's
+/// order: "Kernels: Lean default and nanoda accepted. lean4lean did not run."
+fn kernels_text(marks: &[KernelMark]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for k in marks {
+        let verdict = if k.class == "nr" {
+            "did not run"
+        } else {
+            k.verdict
+        };
+        match groups.iter_mut().find(|(v, _)| *v == verdict) {
+            Some((_, names)) => names.push(&k.name),
+            None => groups.push((verdict, vec![&k.name])),
+        }
+    }
+    let sentences: Vec<String> = groups
+        .iter()
+        .map(|(verdict, names)| {
+            let list = match names.split_last() {
+                Some((last, [])) => last.to_string(),
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            };
+            format!("{list} {verdict}.")
+        })
+        .collect();
+    format!("Kernels: {}", sentences.join(" "))
+}
+
+/// The axioms line of a solved check: "Axioms: none", or the list, with Lean's standard ones
+/// named as such.
+fn axioms_text(axioms: &[String]) -> String {
+    if axioms.is_empty() {
+        return "Axioms: none.".into();
+    }
+    let standard = axioms
+        .iter()
+        .all(|a| qed_core::listing::STANDARD_AXIOMS.contains(&a.as_str()));
+    if standard {
+        format!(
+            "Axioms: Lean's standard axioms only ({}).",
+            axioms.join(", ")
+        )
+    } else {
+        format!("Axioms: {}.", axioms.join(", "))
+    }
+}
+
 fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
+    let marks = kernel_marks(c);
+    let explained = crate::lean_messages::explain(
+        c.outcome.as_deref().unwrap_or(""),
+        c.detail.as_deref().unwrap_or(""),
+    );
     json!({
         "id": c.id, "task": c.task, "state": c.state, "outcome": c.outcome,
         "detail": c.detail, "step": c.step, "steps": c.steps,
@@ -1063,6 +1354,13 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
         "checked": c.settled_at.as_ref().map(util::day),
         "lean": util::lean_version(&st.course.toolchain),
         "kernels": c.kernels,
+        "marks": marks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "class": k.class})).collect::<Vec<_>>(),
+        "kernels_text": (!marks.is_empty()).then(|| kernels_text(&marks)),
+        "theorems": c.theorems,
+        "axioms": c.axioms,
+        "axioms_text": c.settled_at.is_some().then(|| axioms_text(&c.axioms)),
+        "error": explained,
+        "region": c.region,
         "outputs": c.outputs,
     })
 }
@@ -1078,10 +1376,55 @@ pub struct CheckPage {
     pub state: String,
     pub outcome: String,
     pub detail: String,
-    pub step: String,
     pub log: Option<i64>,
     /// This page, to look again while the check runs.
     pub again: String,
+    /// When the check was sent, as `HH:MM` UTC.
+    pub sent: String,
+    /// The steps of the run, named, with their state in words.
+    pub steps: Vec<(String, String)>,
+    pub lean: String,
+    pub theorems: Vec<String>,
+    pub marks: Vec<KernelMark>,
+    pub kernels_text: String,
+    pub axioms_text: String,
+    pub outputs: Vec<String>,
+    pub error: Option<crate::lean_messages::Explained>,
+    /// The learner's lines around the error: number, text, whether it is the error's line.
+    pub excerpt: Vec<(u32, String, bool)>,
+    /// Lean's message ends with the goal still to prove, so it is not shown twice.
+    pub goal_in_message: bool,
+}
+
+/// Up to two lines either side of `line` of the learner's `region`, counted from 1.
+fn excerpt(region: &str, line: Option<u32>) -> Vec<(u32, String, bool)> {
+    let Some(line) = line else {
+        return Vec::new();
+    };
+    region
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i as u32 + 1, l.to_string()))
+        .filter(|(n, _)| n + 2 >= line && *n <= line + 2)
+        .map(|(n, l)| (n, l, n == line))
+        .collect()
+}
+
+/// A run's step in the learner's words.
+fn step_name(name: &str) -> String {
+    if let Some(k) = name.strip_prefix("kernel:") {
+        return format!("Replay in the kernel {k}");
+    }
+    if name.starts_with("build") {
+        return "Build the file".into();
+    }
+    if name.starts_with("export") {
+        return "Export what Lean checked".into();
+    }
+    if name.starts_with("analy") {
+        return "Read the theorems".into();
+    }
+    name.replace('_', " ")
 }
 
 /// `GET /learn/{course}/checks/{id}`: a check, as JSON for the script or as a page that reloads
@@ -1126,6 +1469,11 @@ pub async fn check(
         Some((e, _, t)) => (e.code.clone(), t.title.clone()),
         None => (String::new(), c.task.clone()),
     };
+    let marks = kernel_marks(&c);
+    let error = crate::lean_messages::explain(
+        c.outcome.as_deref().unwrap_or(""),
+        c.detail.as_deref().unwrap_or(""),
+    );
     let page = CheckPage {
         meta: Meta::new(&st, &format!("{}/checks/{id}", base(&st)), "Your check", "").noindex(),
         chrome: Chrome::new(&st, "learn"),
@@ -1139,9 +1487,34 @@ pub async fn check(
         state: c.state.clone(),
         outcome: c.outcome.clone().unwrap_or_default(),
         detail: c.detail.clone().unwrap_or_default(),
-        step: c.step.clone().unwrap_or_default(),
         log: c.log_seq,
         again: format!("{}/checks/{id}", base(&st)),
+        sent: c.created_at.format("%H:%M").to_string(),
+        steps: c
+            .steps
+            .iter()
+            .map(|s| (step_name(&s.name), s.status.clone()))
+            .collect(),
+        lean: util::lean_version(&st.course.toolchain),
+        theorems: c.theorems.clone(),
+        kernels_text: if marks.is_empty() {
+            String::new()
+        } else {
+            kernels_text(&marks)
+        },
+        marks,
+        axioms_text: axioms_text(&c.axioms),
+        outputs: c.outputs.clone(),
+        excerpt: excerpt(&c.region, error.as_ref().and_then(|e| e.line)),
+        goal_in_message: error
+            .as_ref()
+            .and_then(|e| {
+                e.goal
+                    .as_ref()
+                    .map(|g| e.message.trim_end().ends_with(g.as_str()))
+            })
+            .unwrap_or(false),
+        error,
     };
     private(html_status(&page, Some("noindex"), StatusCode::OK))
 }
@@ -1325,6 +1698,8 @@ pub struct AnsweredQuestion {
     /// question was answered right).
     pub options: Vec<(usize, String, bool, String)>,
     pub right: bool,
+    /// Whether the learner chose an option at all.
+    pub answered: bool,
     pub explanation: String,
 }
 
@@ -1476,6 +1851,7 @@ pub async fn answers(
                     })
                     .collect(),
                 right: right[i],
+                answered: chosen.get(i).copied().flatten().is_some(),
                 explanation: if right[i] {
                     q.explanation.clone()
                 } else {
@@ -1660,6 +2036,15 @@ async fn entry_slug(
     Ok(slugs.into_iter().next())
 }
 
+/// The ID of the run a learner names: the address of its page (`…/v/{id}`) or the ID itself.
+fn run_id(v: &str) -> &str {
+    let v = v.trim();
+    match v.rfind("/v/") {
+        Some(i) => v[i + 3..].split(['/', '?', '#']).next().unwrap_or(""),
+        None => v,
+    }
+}
+
 /// A status as a learner may write it: the word the entry page shows.
 fn status_word(s: &str) -> String {
     let s = s.trim().to_ascii_lowercase();
@@ -1744,7 +2129,7 @@ async fn registry_finding(
     // status, and the kernels its strip draws as accepted, as the entry's page shows them. A
     // form that names the run it showed (`verification`) is compared with that run, as the
     // entry's list of runs shows it, so a later run cannot change the answer under the learner.
-    let shown = match field(fields, "verification").map(str::trim) {
+    let shown = match field(fields, "verification").map(run_id) {
         None | Some("") => None,
         Some(v) => match v.parse::<Uuid>() {
             Ok(v) => Some(v),

@@ -84,7 +84,7 @@
      "expect": [
       "two_add_two"
      ],
-     "hint": "Both sides compute to the same number, so rfl or decide closes the goal."
+     "hints": ["Both sides compute to the same number, so rfl or decide closes the goal."]
     },
     {
      "stars": 2,
@@ -94,7 +94,7 @@
      "expect": [
       "t"
      ],
-     "hint": "Lean accepts a proof. Before you write one, decide what the theorem tells you about n. omega finishes it."
+     "hints": ["Lean accepts a proof. Before you write one, decide what the theorem tells you about n. omega finishes it."]
     }
    ]
   },
@@ -118,7 +118,7 @@
      "expect": [
       "two_pow_ten"
      ],
-     "hint": "Run #eval 2 ^ 10 first. Then decide or rfl closes the goal."
+     "hints": ["Run #eval 2 ^ 10 first. Then decide or rfl closes the goal."]
     },
     {
      "stars": 1,
@@ -128,7 +128,7 @@
      "expect": [
       "seven_div_two"
      ],
-     "hint": "Run #eval 7 / 2. Division of natural numbers rounds down, so rfl or decide proves it."
+     "hints": ["Run #eval 7 / 2. Division of natural numbers rounds down, so rfl or decide proves it."]
     }
    ]
   },
@@ -152,7 +152,7 @@
      "expect": [
       "fix_one"
      ],
-     "hint": "Read the error under the red line. Lean does not know the word you typed."
+     "hints": ["Read the error under the red line. Lean does not know the word you typed."]
     },
     {
      "stars": 2,
@@ -162,7 +162,7 @@
      "expect": [
       "fix_two"
      ],
-     "hint": "The goal panel lists h : m = n above the goal. Rewrite with it, or use h.symm."
+     "hints": ["The goal panel lists h : m = n above the goal. Rewrite with it, or use h.symm."]
     },
     {
      "stars": 3,
@@ -172,7 +172,7 @@
      "expect": [
       "fix_three"
      ],
-     "hint": "After rw [h] the goal panel says No goals. What does Lean say about the line after that?"
+     "hints": ["After rw [h] the goal panel says No goals. What does Lean say about the line after that?"]
     }
    ]
   },
@@ -209,7 +209,7 @@
      "expect": [
       "zero_add'"
      ],
-     "hint": "Start with induction n with. The zero case closes with rfl. In the successor case the goal is 0 + (k + 1) = k + 1, and rw [← Nat.add_assoc, ih] finishes it."
+     "hints": ["Start with induction n with. The zero case closes with rfl. In the successor case the goal is 0 + (k + 1) = k + 1, and rw [← Nat.add_assoc, ih] finishes it."]
     },
     {
      "stars": 1,
@@ -219,7 +219,7 @@
      "expect": [
       "add_zero'"
      ],
-     "hint": "Addition recurses on its second argument, so n + 0 reduces to n by definition. rfl is enough."
+     "hints": ["Addition recurses on its second argument, so n + 0 reduces to n by definition. rfl is enough."]
     },
     {
      "stars": 2,
@@ -229,7 +229,7 @@
      "expect": [
       "succ_add'"
      ],
-     "hint": "Induct on n, the argument addition recurses on. Both cases close by rewriting."
+     "hints": ["Induct on n, the argument addition recurses on. Both cases close by rewriting."]
     }
    ]
   },

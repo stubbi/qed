@@ -113,7 +113,7 @@ impl AppState {
             registry_packages: None,
             downloads: Arc::default(),
             dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            course: Arc::new(crate::course::Course::builtin()),
+            course: Arc::new(crate::course::Course::for_site()),
             live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),

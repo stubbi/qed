@@ -29,6 +29,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
+| Learn hints | Changed 2026-12-18 | Up to three hints that open in order, from a direction to the answer, replacing the one folded hint; see [Learn](#learn) |
 
 ## Character
 
@@ -510,10 +511,38 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   not started, dashed when not out yet. It is the only place the square shows progress, and the
   legend above the map says so.
 - **Episode page.** Video, or a placeholder of the same size that says it is not out yet. Title,
-  number and length, **By the end of this episode you can …**, **Mark as watched**, chapters.
-  Each task: stars and time, the statement, a field for the proof with **Check with QED** and
-  **Open in the Lean playground**, the hint folded. The rail lists every episode. A quiz closes a
-  module when it has one.
+  number and length, a progress line under them once there is progress ("Module 1: 2 of 5
+  episodes done · Certificate: 7 of 31 tasks"; no bars, no percentages), **By the end of this
+  episode you can …**, **Mark as watched**, chapters, then an index of the tasks when there is
+  more than one. The rail lists every episode. A quiz closes a module when it has one. When every
+  task is done, one block after the last says so and links the next episode.
+- **Each task.** Heading, stars and time, and **Shown in the video at m:ss** where the video
+  shows the method. Then **To solve it**: the requirements, one plain line each ("No warnings",
+  "Without `Nat.add_assoc`", "Only delete lines"), before the first attempt. Then the input,
+  the result under the button, the hints, and the prompt.
+  - *Lean*: the fixed Lean before the region labelled **QED adds this before your code**, the
+    region as a native textarea labelled **Your proof** or **Your code** (16 px, no wrapping,
+    Tab leaves it), the fixed Lean after it labelled **QED adds this after your code**,
+    **Check with QED** and **Open in the Lean playground**. A project task's field is 24 rows
+    with **Download the file** and **Load a file**. A task that needs Mathlib shows its Lean, one
+    sentence that QED checks it once it has Mathlib, and the playground link, without a button.
+  - *Questions*: a fieldset per question, **Check answers**; feedback under each question and a
+    summary above that links to the questions to look at again and takes focus.
+  - *Registry trace*: the entry, the run read (optional), axioms and kernels as checkboxes, the
+    status as radios, **Check with QED**. *Pull request*: the address, **Check on GitHub**.
+  - *Prompt*: the question, an optional note kept in the browser, and the video's answer folded.
+- **Hints.** Up to three, each folded inside the one before so they open in order: a direction,
+  the shape of the next goal, then the video's proof. Changed on 2026-12-18 from one folded hint:
+  a first hint that gave the whole proof taught copying, and graded hints on demand are what the
+  research supports (docs/research/learn-ux.md).
+- **Results.** In place with the script, on the check page without it (which reloads every five
+  seconds while the check runs). While checking: named steps and the seconds so far; the learner
+  can keep editing. Solved: the theorems and the Lean version, the kernel strip with its text
+  alternative, the axioms, the log entry, and the time of the version judged. Not solved: the
+  learner's line marked with the word "line" and its number, one plain sentence from a fixed
+  table of Lean's messages, Lean's first message in full, and the goal left. No praise, no
+  points, no streaks. One status message per task and change of state, never per poll.
+- **Code.** Blocks and fields scroll inside themselves and never wrap; no ligatures.
 - **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
   an HttpOnly cookie; a quiet line says the progress is in this browser only, with **Sign in**.
   Signing in from a course page returns to it, and the progress moves to the account.
