@@ -168,7 +168,8 @@ There is always something that can be improved. Finding it is part of every task
 - Accessibility: WCAG 2.2 AA. Check every UI change at 390 and 1280 px, light and dark, with the
   keyboard only.
 - SEO: every public page has a canonical URL, a title that names the thing, a meta description, and
-  structured data; nothing unverified is indexable.
+  structured data; nothing unverified is indexable. "Search and agents" below has the rules for
+  each part.
 - Other registries, catalogues and the projects that motivated QED are internal context. They may
   appear in internal research docs (`docs/sources.md`, `docs/distribution.md`, `docs/product.md`,
   `docs/research/`),
@@ -177,6 +178,86 @@ There is always something that can be improved. Finding it is part of every task
   commit and licence, the same way for every source. Before the repository goes public, the
   internal docs move out of it.
 - Commit subjects: imperative, under 72 characters, scoped (`feat(web): …`, `fix(verify): …`).
+
+## Search and agents
+
+People find QED through search engines, and more and more through the agent they prove with. Both
+read the same pages. Apply these rules whenever a page is added, changed, moved or removed, in the
+same pull request.
+
+### The head
+
+- Every page builds its `<head>` with `Meta::new` in `crates/qed-web/src/pages/mod.rs`, and names
+  where the thing lives with `Meta::in_context`. No template writes its own title, description,
+  canonical, robots or JSON-LD.
+- Title: `{thing} · {context} · QED`, made by `page_title`. The delimiter is a middle dot with a
+  space on each side, never `|`, `-` or a dash. The thing comes first, in the words people search
+  for: the Lean name of a declaration, the name of a project, the handle of a profile. The context
+  says where the thing lives, such as the project. The site name comes last, once. Aim for 30 to 60
+  characters. A docs page names what it is for ("Connect your agent over MCP and the API", not
+  "Connect"). A short Lean name may give a shorter title, which is fine. A long Lean name is never
+  shortened: `page_title` leaves the context out first.
+- Description: one or two plain sentences, 120 to 160 characters, different on every page. It says
+  what the page holds. An entry's description starts with its name, project, status and the date
+  of the run behind it; the Lean statement fills the rest and may end in an ellipsis. It follows
+  the Writing rules below. `Meta` cuts anything longer than 160 characters at a word.
+- Canonical: the absolute URL of the page's own address on the canonical origin, built by
+  `st.cfg.url`. Query strings for filters, sort order or pages are not part of it.
+- Open Graph tags come from `Meta`. X reads them too, so a page sends only `twitter:card` besides.
+  `og_title` is the title without ` · QED`. A page with its own preview image (a theorem, an
+  episode) sets it, with an alt text that says what the image shows.
+- The site's `Organization` names QED with "Lean" in its alternate names and description. "QED"
+  alone means many things; "QED", "Lean" and "verified proofs" together mean this registry.
+
+### What search engines may index
+
+- Indexable: verified entries and the pages built from them, the docs, the course and the press
+  page. A page shows its verification status and date wherever it shows an entry.
+- `Meta::noindex` (`noindex, follow`) on everything else: anything not verified, queued, failed or
+  being checked again, search and filtered results, pages after the first, signed-in views, account
+  pages, empty profiles. Responses that are not HTML send the `X-Robots-Tag` header instead.
+- `robots.txt` stays open. A crawler has to fetch a page to read its `noindex`, so a `Disallow`
+  would let it keep the URL indexed.
+
+### Sitemaps and addresses
+
+- Every indexable page is in exactly one sitemap, and no other page is. Docs pages are listed in
+  `sitemap_pages` in `crates/qed-web/src/seo.rs`. Entries go in the sharded sitemaps.
+- `lastmod` is the date the content last changed, for an entry the date of its latest
+  verification. It is never the time of the request.
+- An address, once public, keeps working. A page that moves answers 308 to its new address, and
+  the sitemap, `llms.txt`, feeds, the data files and IndexNow move with it. A page that is removed
+  leaves the sitemap in the same change.
+- The worker tells IndexNow when a page is listed, changes status or is withdrawn.
+
+### Structured data
+
+- Add it with `Meta::ld`. It adds the site's `Organization` node to every page.
+- Choose the schema.org type for what the page is, and fill it only with what the page shows:
+  `WebSite` with a `SearchAction` on the home page, `ProfilePage` for profiles,
+  `SoftwareSourceCode` for projects, `Course` and `LearningResource` for the course, `Dataset` for
+  the data files.
+- Every node carries the properties its type needs: an `Article` or `TechArticle` has
+  `headline`, `datePublished`, `dateModified` and `author` (the site's `Organization`).
+- Dates in structured data are the dates of verification runs, or for docs the date of the last
+  change. Never use a type that states a
+  judgement of truth or quality, such as `ClaimReview`, `Review` or a rating.
+
+### For agents
+
+- Every indexable page has a Markdown copy: the same address with `.md`, or `Accept:
+  text/markdown`. `meta.markdown` points to it.
+- `llms.txt` (`seo::llms`) lists every section of the site an agent may need. A new section goes
+  there in the same change.
+- A new capability reaches the API, the MCP server, `connect.md` and `skill/qed/SKILL.md` in the
+  same change. An MCP tool's description says what it returns and when to use it, in the words an
+  agent working on a Lean proof would use.
+
+### Checking
+
+- Each page type has a test that reads its title, canonical and robots. A new page type gets one.
+- Before and after a change to pages, run `squirrel audit https://qedsquare.com --level full
+  --no-publish` and give the score and the new findings in the pull request.
 
 ## Writing
 

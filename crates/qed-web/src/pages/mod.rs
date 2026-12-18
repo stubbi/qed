@@ -25,6 +25,25 @@ use qed_core::read::kernels::{self, KernelResult};
 use crate::state::AppState;
 use crate::util::{self, esc};
 
+/// The longest title search results show in full, in characters.
+pub const TITLE_MAX: usize = 60;
+/// The longest description search results show in full, in characters.
+pub const DESCRIPTION_MAX: usize = 160;
+
+/// A page's `<title>`: `{thing} · {context} · QED`. The thing is never shortened; the context is
+/// left out when it would take the title past [`TITLE_MAX`].
+pub fn page_title(thing: &str, context: Option<&str>) -> String {
+    if thing == "QED" {
+        return thing.to_string();
+    }
+    match context.filter(|c| !c.is_empty() && *c != "QED") {
+        Some(c) if format!("{thing} · {c} · QED").chars().count() <= TITLE_MAX => {
+            format!("{thing} · {c} · QED")
+        }
+        _ => format!("{thing} · QED"),
+    }
+}
+
 /// What goes in `<head>`.
 pub struct Meta {
     pub title: String,
@@ -46,17 +65,12 @@ pub struct Meta {
 
 impl Meta {
     /// A page at `path` on the canonical origin. `title` is the page's own name; the site name is
-    /// added after it.
+    /// added after it (AGENTS.md, "Search and agents").
     pub fn new(st: &AppState, path: &str, title: &str, description: &str) -> Meta {
-        let full = if title == "QED" {
-            title.to_string()
-        } else {
-            format!("{title} · QED")
-        };
         let mut m = Meta {
-            title: full,
+            title: page_title(title, None),
             og_title: title.to_string(),
-            description: util::clip(description, 300),
+            description: util::clip(description, DESCRIPTION_MAX),
             canonical: st.cfg.url(path),
             robots: None,
             og_type: "website",
@@ -70,6 +84,8 @@ impl Meta {
                 "@type": "Organization",
                 "@id": st.cfg.url("/#org"),
                 "name": "QED",
+                "alternateName": ["QED Lean registry", "qedsquare"],
+                "description": "The registry of Lean-verified proofs.",
                 "url": st.cfg.url("/"),
                 "logo": st.cfg.url("/icon-512.png"),
                 "sameAs": [st.cfg.repo_url.clone()]
@@ -79,6 +95,12 @@ impl Meta {
         m.json_ld =
             serde_json::json!({"@context": "https://schema.org", "@graph": [org]}).to_string();
         m
+    }
+    /// Name the place the thing lives in the title: `{thing} · {context} · QED`, or `{thing} · QED`
+    /// when the context would make the title longer than [`TITLE_MAX`].
+    pub fn in_context(mut self, context: &str) -> Meta {
+        self.title = page_title(&self.og_title, Some(context));
+        self
     }
     /// Keep the page out of search engines but let them follow its links.
     pub fn noindex(mut self) -> Meta {
@@ -449,3 +471,30 @@ impl PageError {
 
 /// The result type of page handlers: a response, or an error to render.
 pub type PageResult = Result<Response, PageError>;
+
+#[cfg(test)]
+mod title_tests {
+    use super::{TITLE_MAX, page_title};
+
+    #[test]
+    fn titles_end_with_the_site_name_once() {
+        assert_eq!(page_title("QED", None), "QED");
+        assert_eq!(page_title("Press kit", None), "Press kit · QED");
+        assert_eq!(page_title("Press kit", Some("QED")), "Press kit · QED");
+        assert_eq!(
+            page_title("Nat.Prime.two_le", Some("Mathlib")),
+            "Nat.Prime.two_le · Mathlib · QED"
+        );
+    }
+
+    #[test]
+    fn the_context_goes_first_and_the_name_is_never_cut() {
+        let long = "String.Pos.Raw.extract.go₁_add_right_cancel_of_something_long";
+        assert_eq!(
+            page_title(long, Some("leanprover-community/batteries")),
+            format!("{long} · QED")
+        );
+        let t = page_title("Array.back_scanl", Some("leanprover-community/batteries"));
+        assert!(t.chars().count() <= TITLE_MAX, "{t}");
+    }
+}

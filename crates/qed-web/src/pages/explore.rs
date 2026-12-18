@@ -1036,7 +1036,7 @@ pub async fn get(
             count_search(&st, &ask.q, &headers, &peer).await;
         }
         let title = if ask.q.is_empty() {
-            "Explore".to_string()
+            "Explore verified Lean theorems".to_string()
         } else {
             format!("Explore: {}", util::clip(&ask.q, 60))
         };

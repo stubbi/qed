@@ -656,18 +656,21 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         ("Explore".to_string(), "/explore".to_string()),
         (heading.clone(), path.clone()),
     ];
+    // Facts first: the name, where it lives, the status and the date. The Lean statement fills
+    // what is left of the length search results show: 17 characters of label, one of ellipsis.
     let mut description = format!(
-        "{} in {}, verified by QED on {}. Lean statement: {}",
-        heading,
-        t.project_name,
-        verified_on,
-        util::clip(t.type_text.as_deref().unwrap_or(""), 140)
+        "{} in {}, verified by QED on {}.",
+        heading, t.project_name, verified_on
     );
     if t.status == "conditional" {
         description.push_str(&format!(" Conditional on {}.", other_axioms.join(", ")));
     }
-    let mut meta = Meta::new(st, &path, &heading, &description);
-    meta.title = format!("{} · {} · QED", heading, t.project_name);
+    let room = super::DESCRIPTION_MAX.saturating_sub(description.chars().count() + 18);
+    if let Some(ty) = t.type_text.as_deref().filter(|_| room >= 30) {
+        description.push_str(&format!(" Lean statement: {}", util::clip(ty, room)));
+    }
+    let meta = Meta::new(st, &path, &heading, &description).in_context(&t.project_name);
+    let mut meta = meta;
     meta.og_type = "article";
     meta.og_image = st.cfg.url(&format!(
         "/og/t/{}/{}.png",

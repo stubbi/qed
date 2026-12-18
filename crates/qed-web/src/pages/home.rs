@@ -132,9 +132,9 @@ fn per_session(mut r: Response, signed_out: bool) -> Response {
 async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
     let c = st.counts().await?;
     let listed = c.verified + c.conditional;
-    let description = "QED is the registry of Lean-verified results. Search exact statements, their assumptions and the evidence of each verification.";
-    let mut meta = Meta::new(st, "/", "The proof registry", description);
-    meta.og_title = "The proof registry · QED".into();
+    let description = "QED is the registry of verified Lean 4 proofs. Search exact Lean statements, their assumptions and the evidence of each verification.";
+    let mut meta = Meta::new(st, "/", "The registry of verified Lean proofs", description);
+    meta.og_title = "QED, the registry of verified Lean proofs".into();
     meta.markdown = Some("/index.md".into());
     let meta = meta.ld(serde_json::json!({
         "@context": "https://schema.org",
