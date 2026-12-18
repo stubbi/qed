@@ -54,10 +54,16 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
 fi
 env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/\1/p' <<<"$*")"
 [[ -n "$env" && "$*" == *'--test-threads=1'* ]] || exit 64
-# Without root and CAP_SYS_ADMIN the corpora would run without bubblewrap.
-[[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* ]] || { echo "test result: FAILED. no sandbox"; exit 101; }
+# Without root and CAP_SYS_ADMIN the corpora would run without bubblewrap; only the attacks named
+# exactly run so.
+[[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* ]] || [[ "$*" == *' --exact '* ]] ||
+  { echo "test result: FAILED. no sandbox"; exit 101; }
 if [[ "$*" == *'/target/debug/deps/attacks-1'* && "${FAIL_ATTACKS:-}" == "$env" ]]; then
   echo "test n01 ... FAILED"; echo "test result: FAILED. 59 passed; 1 failed"; exit 101
+fi
+if [[ "$*" == *' --exact '* ]]; then
+  [[ "${RENAMED:-}" == 1 ]] && { echo "test result: ok. 0 passed; 0 failed"; exit 0; }
+  echo "test result: ok. 1 passed; 0 failed"; exit 0
 fi
 echo "test result: ok. 60 passed; 0 failed"
 """
@@ -126,6 +132,10 @@ class QualifyEnvironments(unittest.TestCase):
             self.assertIn(f"{env} Init kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB, {{}}", result.stdout)
             self.assertIn(f"replay log of {env}", result.stdout)
             self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
+        calls = self.calls.read_text()
+        self.assertIn("--user 0:0", next(c for c in calls.splitlines() if "--skip=n10_dependency_adds_false" in c))
+        self.assertIn("--user 65534:65534",
+                      next(c for c in calls.splitlines() if c.endswith("--exact n10_dependency_adds_false")))
         edited = self.commit({"4.36.0": environment("4.36.0", ("lean-default", "nanoda", "con-ron"))})
         result = self.qualify(head, edited)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -169,6 +179,12 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("bubblewrap does not start a sandbox in qed-verify:test", result.stderr)
         self.assertNotIn("QED_TEST_ENV=", self.calls.read_text())
+
+    def test_an_unsandboxed_attack_that_matches_no_test_fails_the_qualification(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, RENAMED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.35.0-core", result.stderr)
 
     def test_a_failed_attack_fails_the_qualification_with_its_log(self):
         head = self.commit({"4.35.0": environment("4.35.0"), "4.37.1": environment("4.37.1")})

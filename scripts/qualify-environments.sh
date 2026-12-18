@@ -93,9 +93,13 @@ with_bwrap --entrypoint /usr/bin/bwrap "$ref" --unshare-pid --unshare-ipc --unsh
   --unshare-cgroup-try --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev \
   --proc /proc --tmpfs /tmp /bin/true || fail "bubblewrap does not start a sandbox in $ref"
 
+# Attacks with a fetch step. Bubblewrap gives a step a network through slirp4netns, which the image
+# does not carry (pods get theirs from Kubernetes), so these run without bubblewrap, as the step user.
+unsandboxed=(n10_dependency_adds_false)
+
 # Writes the Init replay, the attack corpus and the statement corpus of <env> to $work/logs.
 qualify() {
-  local env="$1" file="/opt/qed/environments/env-$1.json"
+  local env="$1" file="/opt/qed/environments/env-$1.json" status=0
   # The image's shell runs the replay and prints its record.
   # shellcheck disable=SC2016
   as_step --entrypoint /bin/sh "$ref" -c '
@@ -109,10 +113,16 @@ qualify() {
   jq -e --slurpfile e "$dir/env-$env.json" '.result == "pass" and
     ([.steps[] | select(.kind == "kernel") | .name] | sort) == ([$e[0].kernels[].name | "kernel:" + .] | sort) and
     all(.steps[] | select(.kind == "kernel"); .verdict == "ok")' "$work/logs/$env.replay.json" >/dev/null || return 1
-  for test in "$attacks" "$statements"; do
-    with_bwrap --env "QED_TEST_ENV=$file" --entrypoint "/target/$test" "$ref" --test-threads=1 \
-      >>"$work/logs/$env.tests.log" 2>&1 || return 1
-  done
+  with_bwrap --env "QED_TEST_ENV=$file" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
+    "${unsandboxed[@]/#/--skip=}" >>"$work/logs/$env.tests.log" 2>&1 || return 1
+  as_step --env "QED_TEST_ENV=$file" --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact \
+    "${unsandboxed[@]}" >"$work/logs/$env.unsandboxed.log" 2>&1 || status=1
+  cat "$work/logs/$env.unsandboxed.log" >>"$work/logs/$env.tests.log"
+  # A name that no longer matches a test would run nothing and pass.
+  grep -q "^test result: ok. ${#unsandboxed[@]} passed;" "$work/logs/$env.unsandboxed.log" || return 1
+  ((status == 0)) || return 1
+  with_bwrap --env "QED_TEST_ENV=$file" --entrypoint "/target/$statements" "$ref" --test-threads=1 \
+    >>"$work/logs/$env.tests.log" 2>&1 || return 1
 }
 
 pids=()
