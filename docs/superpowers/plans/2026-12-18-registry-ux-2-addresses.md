@@ -21,6 +21,7 @@
 - Names reserved in `qed_core::names::RESERVED` only grow. The test `every_top_level_route_is_reserved` stays green.
 - Who owns a name follows ADR 0013: when a GitHub owner and a QED handle could take the same project address, the GitHub repository wins, and the other project gets the fallback.
 - Commit subjects: imperative, under 72 characters, scoped. End each commit message with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- After rebasing on the SEO branch (`docs/seo-rules`): build page meta with `Meta::new(..).in_context(..)` and `page_title`; new pages (project page, run page at `/runs/…`) must pass `tests/common/mod.rs` `check_head`. Do not change existing title or description strings.
 - Work only in `/Users/jannesstubbemann/repos/qed-wt-ux`.
 
 ## Review Focus
