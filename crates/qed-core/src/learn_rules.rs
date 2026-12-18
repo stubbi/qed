@@ -44,6 +44,12 @@ pub struct Requirements {
     /// program task asks for. Every other constant of the reference that an expected
     /// declaration depends on must be the same in the learner's file, value included.
     pub varies: Vec<String>,
+    /// The plan must be the learner's own project: no other learner has solved this task with
+    /// a plan of the same statements ([`project_sha256`], `same_project`). QED sets it on the
+    /// course's final submission; a course file cannot. Left out of the JSON when false, so
+    /// that the hash of every other task stays as it was.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_project: bool,
 }
 
 impl Requirements {
@@ -206,7 +212,9 @@ pub struct Outcome {
     pub detail: Option<String>,
 }
 
-/// Every outcome code [`evaluate`] gives. Only `solved` counts.
+/// Every outcome code a check can end with: those [`evaluate`] gives, and `same_project`, which
+/// the settle step gives when another learner solved the final submission with the same
+/// project first. Only `solved` counts.
 pub const CODES: &[&str] = &[
     "solved",
     "failed",
@@ -220,8 +228,24 @@ pub const CODES: &[&str] = &[
     "not_minimal",
     "not_equivalent",
     "plan_changed",
+    "same_project",
     "fault",
 ];
+
+/// A final project's fingerprint: SHA-256 of the canonical JSON array of its plan's statement
+/// hashes, sorted and without repeats, so that neither the order nor the names of the theorems,
+/// nor a statement made twice, make another project. `None` for a plan without statements.
+pub fn project_sha256(plan: &[Decl]) -> Option<String> {
+    let statements: BTreeSet<&str> = plan
+        .iter()
+        .map(|d| d.statement_sha256.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if statements.is_empty() {
+        return None;
+    }
+    crate::canonical::sha256_of_serializable(&statements).ok()
+}
 
 /// Judge a learner's file against a task's requirements, in a fixed order: what the region may
 /// not hold, an expected error, a failed build, the expected names, `forbid`, `clean`,
@@ -1187,6 +1211,26 @@ mod tests {
                 standard_axioms_only: false,
             },
         ]
+    }
+
+    #[test]
+    fn a_projects_fingerprint_is_its_set_of_statements() {
+        let plan = [decl("step", "A", 1), decl("main", "M", 2)];
+        let fp = project_sha256(&plan).expect("a plan with statements");
+        assert_eq!(fp.len(), 64);
+        // Order and names do not matter, and a statement stated twice is the same project.
+        let swapped = [decl("other", "M", 1), decl("step", "A", 2)];
+        assert_eq!(project_sha256(&swapped), Some(fp.clone()));
+        let twice = [
+            decl("step", "A", 1),
+            decl("main", "M", 2),
+            decl("again", "A", 3),
+        ];
+        assert_eq!(project_sha256(&twice), Some(fp.clone()));
+        // Another statement is another project.
+        let other = [decl("step", "A", 1), decl("main", "N", 2)];
+        assert_ne!(project_sha256(&other), Some(fp));
+        assert_eq!(project_sha256(&[]), None);
     }
 
     fn decl(name: &str, ty: &str, line: u32) -> Decl {

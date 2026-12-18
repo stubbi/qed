@@ -3,6 +3,16 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0429_learn_project_fingerprint.sql (site, 18 Dec 2026)
+
+`learner_checks.outcome` may also be `same_project`: the course's final submission solved by
+another learner first with the same project. New column `learner_solved.project_sha256`: the
+fingerprint of the project a solved final submission judged (docs/learn.md); null for every
+other task and for older rows. Its check (`learner_solved_project_sha256_check`, 64 lowercase
+hex digits) and the widened outcome check are added `not valid`, so the migration does not scan
+either table under its lock. New partial index `learner_solved_project` on `(course, task,
+project_sha256)` for the lookup. Writer: the site, as before. No verdict or attestation changes.
+
 ## 0428_course_module_graphs.sql (engine, 18 Dec 2026)
 
 New column `declarations.closure_sha256`: the Merkle hash of a constant and everything it refers

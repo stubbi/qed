@@ -146,12 +146,16 @@ pub async fn merge(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "insert into learner_solved (learner_id, course, task, statement_sha256, check_id, solved_at)
-         select $2, course, task, statement_sha256, check_id, solved_at from learner_solved
-         where learner_id = $1
+        "insert into learner_solved
+            (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256)
+         select $2, course, task, statement_sha256, check_id, solved_at, project_sha256
+         from learner_solved where learner_id = $1
          on conflict (learner_id, course, task, statement_sha256) do update
             set check_id = case when excluded.solved_at < learner_solved.solved_at
                                 then excluded.check_id else learner_solved.check_id end,
+                project_sha256 = case when excluded.solved_at < learner_solved.solved_at
+                                      then excluded.project_sha256
+                                      else learner_solved.project_sha256 end,
                 solved_at = least(learner_solved.solved_at, excluded.solved_at)",
     )
     .bind(guest)
@@ -778,22 +782,34 @@ async fn settle_one(
     if finished(pool, row.candidate_id).await?.is_none() {
         return Ok(());
     }
-    let (outcome, detail, verification) = match latest(pool, row.candidate_id).await? {
-        None => ("fault", Some(FAULT.to_string()), None),
-        Some((v, result, attestation)) if result == "pass" || result == "fail" => {
-            let built = if result == "pass" {
-                Built::Pass
-            } else {
-                Built::Fail
-            };
-            match judge(pool, blobs, row, v, built, &attestation).await? {
-                None => return Ok(()),
-                Some((o, d)) => (o, d, Some(v)),
+    let (mut outcome, mut detail, verification, project) =
+        match latest(pool, row.candidate_id).await? {
+            None => ("fault", Some(FAULT.to_string()), None, None),
+            Some((v, result, attestation)) if result == "pass" || result == "fail" => {
+                let built = if result == "pass" {
+                    Built::Pass
+                } else {
+                    Built::Fail
+                };
+                match judge(pool, blobs, row, v, built, &attestation).await? {
+                    None => return Ok(()),
+                    Some((o, d, p)) => (o, d, Some(v), p),
+                }
             }
-        }
-        Some((v, ..)) => ("fault", Some(FAULT.to_string()), Some(v)),
-    };
+            Some((v, ..)) => ("fault", Some(FAULT.to_string()), Some(v), None),
+        };
     let mut tx = pool.begin().await?;
+    if outcome == "solved"
+        && let Some(fp) = &project
+        && let Some(at) = earlier_project(&mut tx, row, fp).await?
+    {
+        outcome = "same_project";
+        detail = Some(format!(
+            "This project's statements match a final project that another learner submitted on \
+             {}. Final projects must be your own. Change or extend the statements and check again.",
+            at.format("%-d %B %Y")
+        ));
+    }
     let settled: Option<DateTime<Utc>> = sqlx::query_scalar(
         "update learner_checks set outcome = $2, detail = $3, verification_id = $4, settled_at = now()
          where id = $1 and settled_at is null returning settled_at",
@@ -808,8 +824,9 @@ async fn settle_one(
         && outcome == "solved"
     {
         sqlx::query(
-            "insert into learner_solved (learner_id, course, task, statement_sha256, check_id, solved_at)
-             values ($1, $2, $3, $4, $5, $6) on conflict do nothing",
+            "insert into learner_solved
+                (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256)
+             values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing",
         )
         .bind(row.learner_id)
         .bind(&row.course)
@@ -817,6 +834,7 @@ async fn settle_one(
         .bind(&row.statement_sha256)
         .bind(row.id)
         .bind(at)
+        .bind(&project)
         .execute(&mut *tx)
         .await?;
     }
@@ -828,6 +846,38 @@ async fn settle_one(
     Ok(())
 }
 
+/// When another learner first solved the final submission with the project whose fingerprint
+/// is `project`. The learner's own earlier submissions do not count: they may submit their
+/// project again. A lock on the fingerprint, held to the end of the transaction that records the
+/// solve, keeps two learners who settle the same project at once from both counting.
+async fn earlier_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &CheckRow,
+    project: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "learn-project:{}:{}:{project}",
+            row.course, row.task
+        ))
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query_scalar(
+        "select min(solved_at) from learner_solved
+         where course = $1 and task = $2 and project_sha256 = $3 and learner_id <> $4",
+    )
+    .bind(&row.course)
+    .bind(&row.task)
+    .bind(project)
+    .bind(row.learner_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// What [`judge`] makes of a check: the outcome, what the page says about it, and for a solved
+/// final submission the fingerprint of its project.
+type Judged = (&'static str, Option<String>, Option<String>);
+
 /// The outcome of a check whose verification passed or failed, or `None` while the task's
 /// reference is still being verified.
 async fn judge(
@@ -837,10 +887,10 @@ async fn judge(
     verification: Uuid,
     built: Built,
     attestation: &serde_json::Value,
-) -> Result<Option<(&'static str, Option<String>)>, sqlx::Error> {
+) -> Result<Option<Judged>, sqlx::Error> {
     let Ok(req) = serde_json::from_value::<Requirements>(row.requirements.clone()) else {
         tracing::error!(check = %row.id, "learn: a check's requirements do not read");
-        return Ok(Some(("fault", Some(FAULT.to_string()))));
+        return Ok(Some(("fault", Some(FAULT.to_string()), None)));
     };
     // Checks from before requirements expected the one theorem they name.
     let names = match &row.expect {
@@ -861,6 +911,7 @@ async fn judge(
                 return Ok(Some((
                     "fault",
                     Some("QED could not check the task's own statement. This is a fault in the course, not in your code.".to_string()),
+                    None,
                 )));
             }
             Reference::Declarations(d) => fixed = d,
@@ -873,6 +924,7 @@ async fn judge(
                 return Ok(Some((
                     "fault",
                     Some("QED could not read the evidence of this check.".into()),
+                    None,
                 )));
             }
         }
@@ -914,7 +966,12 @@ async fn judge(
         None => None,
     };
     let o = learn_rules::evaluate(&req, &names, &fixed, &rec, plan.as_deref());
-    Ok(Some((o.code, o.detail)))
+    // The final submission's project is compared with other learners' when it settles.
+    let project = match (o.code, req.own_project, plan.as_deref()) {
+        ("solved", true, Some(p)) => learn_rules::project_sha256(p),
+        _ => None,
+    };
+    Ok(Some((o.code, o.detail, project)))
 }
 
 /// The learner's lines from a check's columns. Checks from before `region_end` ran to the end
@@ -1552,7 +1609,7 @@ mod tests {
 
     #[test]
     fn every_outcome_is_allowed_by_the_schema() {
-        let migration = include_str!("../../../../migrations/0427_learn_outcomes.sql");
+        let migration = include_str!("../../../../migrations/0429_learn_project_fingerprint.sql");
         for code in learn_rules::CODES {
             assert!(migration.contains(&format!("'{code}'")), "{code}");
         }
@@ -1566,6 +1623,7 @@ mod tests {
             include_str!("../../../../migrations/0426_learn_requirements.sql"),
             include_str!("../../../../migrations/0427_learn_outcomes.sql"),
             include_str!("../../../../migrations/0428_course_module_graphs.sql"),
+            include_str!("../../../../migrations/0429_learn_project_fingerprint.sql"),
         ];
         for sql in migrations {
             let code: String = sql

@@ -92,7 +92,7 @@ def variants(t):
 # without an outcome says nothing about the starter.
 CODES = {
     "solved", "failed", "changed", "missing", "sorry", "axioms", "warnings", "forbidden",
-    "other_error", "not_minimal", "not_equivalent", "plan_changed", "fault",
+    "other_error", "not_minimal", "not_equivalent", "plan_changed", "same_project", "fault",
 }
 
 

@@ -453,6 +453,9 @@ impl Course {
     pub fn parse(json: &str) -> Result<Course, Invalid> {
         let mut c: Course = serde_json::from_str(json).map_err(|e| Invalid(e.to_string()))?;
         c.validate()?;
+        if let Some((e, t)) = c.final_submission() {
+            c.episodes[e].tasks[t].require.own_project = true;
+        }
         for e in &c.episodes {
             for (i, t) in e.tasks.iter().enumerate() {
                 // The toolchain is part of the task: a new Lean release asks for new solutions.
@@ -461,6 +464,25 @@ impl Course {
             }
         }
         Ok(c)
+    }
+
+    /// The task whose solve completes the final project, as indices of its episode and of the
+    /// task in it: on the last episode of the path, when that is the project's, the last Lean
+    /// task built on a plan (`plan_of`). Another learner's project does not count there
+    /// ([`Requirements::own_project`]).
+    fn final_submission(&self) -> Option<(usize, usize)> {
+        let e = self
+            .episodes
+            .iter()
+            .rposition(|e| self.kind_of(e) != Kind::Optional)?;
+        if self.kind_of(&self.episodes[e]) != Kind::Project {
+            return None;
+        }
+        let t = self.episodes[e]
+            .tasks
+            .iter()
+            .rposition(|t| t.kind == TaskKind::Lean && t.require.plan_of.is_some())?;
+        Some((e, t))
     }
 
     /// Each task's ID to the SHA-256 of what decides its outcome.
@@ -558,6 +580,11 @@ impl Course {
         names: &mut std::collections::HashSet<&'a str>,
     ) -> Result<(), Invalid> {
         let bad = |m: String| Err(Invalid(m));
+        if t.require.own_project {
+            return bad(format!(
+                "{at}: QED sets own_project on the final submission; a course file cannot"
+            ));
+        }
         let lean_parts = !t.given.is_empty()
             || !t.starter.is_empty()
             || !t.after.is_empty()
@@ -1703,5 +1730,28 @@ mod tests {
             hash("h", r#", "after": "theorem b : True := trivial""#)
         );
         assert_ne!(plain, hash("h", r#", "needs": "mathlib""#));
+    }
+
+    #[test]
+    fn only_the_final_submission_must_be_the_learners_own_project() {
+        let c = Course::builtin();
+        let own: Vec<String> = c
+            .episodes
+            .iter()
+            .flat_map(|e| {
+                e.tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.require.own_project)
+                    .map(move |(i, _)| format!("{}.{}", e.code, i + 1))
+            })
+            .collect();
+        assert_eq!(own, ["C.3.1"]);
+        // A course file cannot ask for it: QED sets it on the final submission alone.
+        let set = r#"[{"stars": 1, "title": "P", "hints": ["h"], "starter": "-",
+            "require": {"sorry": true, "min_theorems": 1}},
+            {"stars": 1, "title": "B", "hints": ["h"], "starter": "-",
+            "require": {"plan_of": "1.1.1", "own_project": true}}]"#;
+        assert!(course_with(set).is_err());
     }
 }

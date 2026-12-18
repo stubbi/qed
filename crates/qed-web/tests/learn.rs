@@ -1223,6 +1223,168 @@ async fn a_plan_check_compares_with_the_learners_own_plan() -> anyhow::Result<()
     Ok(())
 }
 
+/// A final project of three episodes, as the course has it: a plan, a project built on it, and
+/// the submission that counts.
+const PROJECT: &str = r##"{
+  "slug": "lean-4-from-scratch", "title": "Lean 4 from Scratch", "season": "Season 1",
+  "toolchain": "leanprover/lean4:v4.36.0", "summary": "A short test course.",
+  "certificate": {"open": false},
+  "modules": [{"id": "C", "name": "Final project", "kind": "project"}],
+  "episodes": [
+    {"code": "C.1", "module": "C", "title": "Plan", "outcome": "Plan", "assignment": "",
+     "stars": 1, "tasks": [{"stars": 1, "title": "Write your plan", "hints": ["h"],
+       "starter": "-", "require": {"sorry": true, "min_theorems": 1}}]},
+    {"code": "C.2", "module": "C", "title": "Build", "outcome": "Build", "assignment": "",
+     "stars": 1, "tasks": [{"stars": 2, "title": "Build your project", "hints": ["h"],
+       "starter": "-", "require": {"sorry": true, "plan_of": "C.1.1"}}]},
+    {"code": "C.3", "module": "C", "title": "Submit", "outcome": "Submit", "assignment": "",
+     "stars": 1, "tasks": [{"stars": 2, "title": "Submit your project", "hints": ["h"],
+       "starter": "-", "require": {"plan_of": "C.1.1"}}]}]
+}"##;
+
+/// Send a region and settle its check on the given declarations, each `(name, type, line in the
+/// region)`. A file sent before shares its verification, which is recorded once.
+async fn check_with(
+    site: &App,
+    pool: &sqlx::PgPool,
+    cookies: &str,
+    task: &str,
+    region: &str,
+    theorems: &[(&str, &str, i32)],
+) -> anyhow::Result<(Value, String)> {
+    let (id, cookie) = send(site, cookies, task, region).await?;
+    let (candidate, _, line) = drafts(pool, id).await?;
+    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(pool)
+        .await?;
+    if state != "verified" {
+        let axioms: &[&str] = if region.contains("sorry") {
+            &["sorryAx"]
+        } else {
+            &[]
+        };
+        let decls: Vec<D<'_>> = theorems
+            .iter()
+            .map(|&(n, ty, at)| (n, "theorem", ty, axioms, axioms, line + at))
+            .collect();
+        record(pool, candidate, "pass", &decls, "").await?;
+    }
+    Ok((outcome(site, &cookie, id).await, cookie))
+}
+
+#[tokio::test]
+async fn a_final_project_counts_for_one_learner_only() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = app_with(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(PROJECT).expect("the project course"));
+    })
+    .await;
+    let pool = &db.pool;
+    let plan = "theorem step : True := sorry\ntheorem main : True := sorry";
+    let both = [("step", "A", 0), ("main", "M", 1)];
+    let project = "theorem step : True := trivial\ntheorem main : True := step";
+
+    // The first learner plans and submits.
+    let (o, first) = check_with(&site, pool, "", "C.1.1", plan, &both).await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let (o, _) = check_with(&site, pool, &first, "C.3.1", project, &both).await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let when: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select solved_at from learner_solved where task = 'C.3.1'")
+            .fetch_one(pool)
+            .await?;
+
+    // A second learner with the same statements: the project builds, and the submission does
+    // not count. The page does not say who the first learner is.
+    let (o, second) = check_with(&site, pool, "", "C.1.1", plan, &both).await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let (o, _) = check_with(&site, pool, &second, "C.2.1", project, &both).await?;
+    assert_eq!(
+        o["outcome"], "solved",
+        "only the final submission compares projects: {o}"
+    );
+    let (o, _) = check_with(&site, pool, &second, "C.3.1", project, &both).await?;
+    assert_eq!(o["outcome"], "same_project", "{o}");
+    assert_eq!(
+        o["detail"],
+        format!(
+            "This project's statements match a final project that another learner submitted on \
+             {}. Final projects must be your own. Change or extend the statements and check again.",
+            when.format("%-d %B %Y")
+        )
+    );
+    let solved: i64 =
+        sqlx::query_scalar("select count(*) from learner_solved where task = 'C.3.1'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(solved, 1, "a copied project is not recorded as solved");
+
+    // The first learner may submit their own project again.
+    let again = "theorem step : True := trivial\n\ntheorem main : True := step";
+    let (o, _) = check_with(
+        &site,
+        pool,
+        &first,
+        "C.3.1",
+        again,
+        &[("step", "A", 0), ("main", "M", 2)],
+    )
+    .await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+
+    // Other statements are another project.
+    let own = [("own", "O", 0)];
+    let (o, third) = check_with(
+        &site,
+        pool,
+        "",
+        "C.1.1",
+        "theorem own : 1 = 1 := sorry",
+        &own,
+    )
+    .await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let (o, _) = check_with(
+        &site,
+        pool,
+        &third,
+        "C.3.1",
+        "theorem own : 1 = 1 := rfl",
+        &own,
+    )
+    .await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+
+    // The same statements in another order are the same project.
+    let swapped = [("main", "M", 0), ("step", "A", 1)];
+    let (o, fourth) = check_with(
+        &site,
+        pool,
+        "",
+        "C.1.1",
+        "theorem main : True := sorry\ntheorem step : True := sorry",
+        &swapped,
+    )
+    .await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let (o, _) = check_with(
+        &site,
+        pool,
+        &fourth,
+        "C.3.1",
+        "theorem main : True := trivial\ntheorem step : True := main",
+        &swapped,
+    )
+    .await?;
+    assert_eq!(o["outcome"], "same_project", "{o}");
+    db.drop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_expected_error_counts_only_when_minimal() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {

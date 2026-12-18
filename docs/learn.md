@@ -160,6 +160,15 @@ waits for both.
   `propext`, `Classical.choice` and `Quot.sound` (`axioms`), then the kernels: the toolchain's
   own checker and one of another family must have accepted the run (`fault` otherwise).
 
+A final project counts for one learner. The final submission is the last Lean task with
+`plan_of` on the last episode of the path, when that episode is the project's (C.3.1); QED marks
+it `own_project` when it loads the course, and a course file cannot set the flag. When a check of
+it would be solved, QED takes the project's fingerprint: SHA-256 of the canonical JSON array of
+the statement hashes of the plan's theorems, sorted and without repeats. If another learner
+solved the final submission first with the same fingerprint, the check ends `same_project` and
+says on which date, never by whom. The learner's own earlier submissions do not count against
+them. The fingerprint is stored with the solve (`learner_solved.project_sha256`).
+
 Only `solved` counts. ADR 0014 explains why nothing the learner writes can make a fixed check
 pass. A solution counts for the version of the task it solved: editing any field that decides the
 outcome, or the course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A
