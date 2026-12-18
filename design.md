@@ -537,7 +537,8 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   the course is done. No breadcrumb, outcome line, rail of episodes, Tasks heading or progress
   line.
 - **Each task.** A row is a `details`: the progress square, **Task {i}.** and the title in 17 px
-  600, and on the right the stars, or **Solved** once solved, a chevron and **Open on its own**.
+  600, and on the right the stars, or **Solved** once solved, a chevron and **Open on its own**, which follows the summary in focus order whether the row is
+  open or folded.
   Rows are 56 px tall. When the page loads only the first unsolved task is open, or the task the
   address names (`#task-2`); a solve opens the next unsolved one. The body: the requirements as
   short tags (13 px, 1 px rule, 2 px radius; "No sorry", "Standard axioms only", "Without
@@ -559,8 +560,8 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   - *Prompt*: the question, an optional note kept in the browser, and the video's answer folded.
 - **Task page.** `/learn/{course}/{code}/{i}`, section 3 of the spec, up to 820 px wide. One line:
   `← {code} {episode title}` and **Task {i} of {k}**. The task's title as the h1 with its
-  square, the stars and **Shown in the video at m:ss**, which opens the episode with the player
-  set to that moment. Then the same body as in the list, with a field of at least 14 lines.
+  square, the stars and **Shown in the video at m:ss**, which opens the episode at the video;
+  the player starts at that moment when pressed, and YouTube loads only then. Then the same body as in the list, with a field of at least 14 lines.
   After a solve: the result, then **Next: task {i+1}** or **Next episode**. It works without a
   script, has its own canonical address and is indexed when its episode is. Any other number is
   a 404 that names the episode's task count and links to it. Drafts, hint rungs and solved
@@ -575,10 +576,12 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   server lost, or one still running after 400 polls, ends with "QED lost track of this check.
   Your code is still in the field. Check again." and the button works again; server errors are
   tried again, more slowly each time. Solved, on the surface with a 2 px green inset bar and no
-  praise: **Solved.**, the Lean version and the theorems it built, **Kernels**, the strip with
-  one square per kernel of the run and **{a} of {k} accepted** (counted kernels; the strip's text
-  alternative names every kernel and its verdict, an advisory kernel's square short), the axioms,
-  the log entry, and one small line that QED checked the Lean statement as written. Not solved: the learner's lines
+  praise: **Solved.**, the task's requirements in full as small text, the Lean version and the
+  theorems it built, the strip with one square per kernel of the run and **{a} of {k} counted
+  kernels accepted**, with **; {n} advisory kernels also ran** when they did, as on a theorem
+  page (the strip's text alternative names every kernel and its verdict, an advisory kernel's
+  square short), the axioms, the log entry, and one small line that QED checked the Lean
+  statement as written. Not solved: the requirements in full under the result line, then the learner's lines
   with bare numbers in a right-aligned gutter, the error's line marked and named "Error on line
   N" for screen readers, one plain sentence from a fixed table of Lean's messages, Lean's first
   message in full, and the goal left. A proof that stops early is reported by Lean at the `by`
@@ -589,10 +592,12 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
 - **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
   an HttpOnly cookie. After a guest's first solved task in this browser, once, the line **Saved in
   this browser. Sign in to keep it on every device.** follows that task's result. Never for a
-  signed-in learner.
+  signed-in learner, and not before `/progress` has answered that this is a guest.
   Signing in from a course page returns to it, and the progress moves to the account.
-- **Video.** The page shows QED's own poster: the card's text in the left 60 % and the play
-  button in the empty right part, so that it covers no text at any width. YouTube loads from
+- **Video.** The page shows QED's own poster with a centred play button, 72 by 52 px (60 by 44
+  under 520 px), solid `#f3f0e8` with a `#201d18` mark, as the approved episode page has it
+  (changed on 2026-12-18; the title above the video carries the name, so the button may cover
+  the poster's). YouTube loads from
   `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
 - **Certificate.** A4 on its side (297 by 210 mm), light paper: the mark and the ID, a rule, the holder's name in
   STIX, the course with the square, its scope, then tasks solved, Lean version, date and where to
