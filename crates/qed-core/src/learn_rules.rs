@@ -261,7 +261,7 @@ pub fn evaluate(
         // The learner's own lines first, then the `by` that opens their proof.
         let mine = errors()
             .find(|m| region.contains(&m.line))
-            .or_else(|| errors().find(|m| m.line + 1 == region.start));
+            .or_else(|| errors().find(|m| m.line + 1 == region.start && unsolved(&m.text)));
         return match mine.or(first) {
             Some(m) => outcome("failed", quote(m, &rec.region_lines)),
             None => outcome(
@@ -678,7 +678,8 @@ fn word<'a>(text: &'a str, w: &str) -> Option<&'a str> {
 /// A message with its place: lines of the learner's code counted from their first.
 ///
 /// Two places outside the region still belong to the learner. Lean reports a proof that stops
-/// early ("unsolved goals") at the `by` that opens it, on the line before the region. And code
+/// early ("unsolved goals") at the `by` that opens it, on the line before the region; any other
+/// message there is about the course's own statement and keeps its place in the file. And code
 /// the learner left open (a bracket, a `match`) makes Lean fail to read the first line after it.
 fn quote(m: &Message, region: &Range<u32>) -> String {
     let after = region.end != u32::MAX
@@ -686,7 +687,7 @@ fn quote(m: &Message, region: &Range<u32>) -> String {
         && unreadable(&m.text);
     let place = if region.contains(&m.line) {
         format!("Line {} of your code", m.line - region.start + 1)
-    } else if m.line + 1 == region.start {
+    } else if m.line + 1 == region.start && unsolved(&m.text) {
         BEFORE_REGION.to_string()
     } else if after {
         AFTER_REGION.to_string()
@@ -702,6 +703,13 @@ fn quote(m: &Message, region: &Range<u32>) -> String {
 pub const BEFORE_REGION: &str = "The line before your code";
 /// The place [`quote`] gives a message Lean could not read just after the learner's code.
 pub const AFTER_REGION: &str = "The line after your code";
+
+/// Whether Lean's message says the proof ended with goals left.
+fn unsolved(text: &str) -> bool {
+    text.trim_start()
+        .to_lowercase()
+        .starts_with("unsolved goals")
+}
 
 /// Whether Lean's message says it could not read the code: a parse error.
 fn unreadable(text: &str) -> bool {
@@ -1340,6 +1348,16 @@ mod tests {
         assert_eq!(
             o.detail.as_deref(),
             Some("The line before your code: unsolved goals\nn : Nat\n⊢ n = n")
+        );
+        // Any other message on that line is about the course's statement, not the learner's.
+        let rec = failed(
+            vec![msg(Severity::Error, 4, "type mismatch\n  h\nhas type")],
+            "x",
+        );
+        let o = eval(&Requirements::default(), &[], &rec, None);
+        assert_eq!(
+            o.detail.as_deref(),
+            Some("Line 4, column 3, of the file: type mismatch\n  h\nhas type")
         );
         // Code left open breaks the first line after the region; other messages there do not.
         let rec = failed(

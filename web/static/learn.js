@@ -300,8 +300,10 @@
     // The learner's lines without blank ones at the end: around the error's line, or the last
     // three when the error is next to the end of their code.
     var lines = (c.region || sent || "").replace(/\s+$/, "").split("\n");
+    // An empty region has nothing to show, as on the server.
+    var written = lines.some(function (x) { return x.trim() !== ""; });
     var from = 0, to = -1;
-    if (e.at_end && lines[0] !== "") { from = Math.max(1, lines.length - 2); to = lines.length; }
+    if (e.at_end && written) { from = Math.max(1, lines.length - 2); to = lines.length; }
     else if (e.line && lines.length >= e.line) { from = Math.max(1, e.line - 2); to = Math.min(lines.length, e.line + 2); }
     if (to >= from && from > 0) {
       var id = "lr-x" + Math.random().toString(36).slice(2, 9);

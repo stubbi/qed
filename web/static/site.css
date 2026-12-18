@@ -955,9 +955,9 @@ body.home-page { background:#000; }
 #qed-learn pre { margin:10px 0 0; padding:12px 14px; border-radius:2px; background:var(--code-bg); font:400 14px/1.65 var(--mono); white-space:pre; overflow-x:auto; overflow-wrap:normal; }
 /* Lean that scrolls sideways fades at the right edge until its end is in view: the first layer
    scrolls with the text and covers the shade at the end. No script needed. */
-#qed-learn pre { background:linear-gradient(to right, transparent, var(--code-bg) 14px) right / 32px 100% no-repeat local, linear-gradient(to left, #000c, transparent) right / 32px 100% no-repeat scroll, var(--code-bg); }
+#qed-learn pre { background:linear-gradient(to right, transparent, var(--code-bg) 14px) right / 56px 100% no-repeat local, linear-gradient(to left, #000e, transparent) right / 56px 100% no-repeat scroll, var(--code-bg); }
 /* With the script, the text itself fades (learn.js); a focused block keeps its whole outline. */
-#qed-learn pre.lr-more:not(:focus-visible) { -webkit-mask-image:linear-gradient(to left, transparent, #000 48px); mask-image:linear-gradient(to left, transparent, #000 48px); }
+#qed-learn pre.lr-more:not(:focus-visible) { -webkit-mask-image:linear-gradient(to left, transparent 8px, #000 80px); mask-image:linear-gradient(to left, transparent 8px, #000 80px); }
 /* The fixed Lean of a task reads as the statement it is, at the size of the field below it. */
 #qed-learn pre.lr-code { color:var(--qa-body); font-size:15px; }
 .lr-card { border:1px solid #2a2a27; border-radius:3px; background:#151514; padding:20px 22px; }

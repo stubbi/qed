@@ -118,14 +118,9 @@ pub fn explain(outcome: &str, detail: &str) -> Option<Explained> {
     let first = message.lines().next().unwrap_or("");
     let goal = goal(&message);
     if place == BEFORE_REGION || place == AFTER_REGION {
-        let plain = if place == BEFORE_REGION && first.to_lowercase().starts_with("unsolved goals")
-        {
+        // `quote` gives the place before the region to "unsolved goals" only.
+        let plain = if place == BEFORE_REGION {
             "Your proof ends before the goal is proved.".to_string()
-        } else if place == BEFORE_REGION {
-            match sentence(first) {
-                Some(s) => format!("At the end of your proof: {s}"),
-                None => "Lean reported an error at the end of your proof.".into(),
-            }
         } else {
             // Only messages saying Lean could not read the code get this place.
             "Lean could not read the line after your code. Look at the end of your code.".into()
@@ -292,6 +287,22 @@ mod tests {
         assert_eq!(
             e.plain,
             "Lean could not read the line after your code. Look at the end of your code."
+        );
+    }
+
+    #[test]
+    fn an_error_in_the_courses_statement_is_not_the_learners() {
+        // `quote` keeps the file's place for anything but "unsolved goals" on the `by` line.
+        let e = explain(
+            "failed",
+            "Line 4, column 30, of the file: type mismatch\n  h\nhas type",
+        )
+        .unwrap();
+        assert_eq!(e.line, None);
+        assert!(!e.at_end);
+        assert_eq!(
+            e.plain,
+            "Line 4 of the file, outside your code: a term does not have the type Lean expected here."
         );
     }
 

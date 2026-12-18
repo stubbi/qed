@@ -2192,7 +2192,7 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
         "{o}"
     );
     assert_eq!(o["error"]["at_end"], true);
-    let r = html(guest, id).await;
+    let r = html(guest.clone(), id).await;
     assert!(
         r.body
             .contains("Not solved. Your proof ends before the goal is proved.")
@@ -2207,6 +2207,34 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
     );
     assert!(r.body.contains("⊢ m + n = n + m</pre>"));
     assert!(!r.body.contains("outside your code"));
+
+    // Any other error on that line is in the course's statement: it is not put on the learner.
+    let (id, guest) = send(&site, &guest, "0.1.6", "  omega").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "fail",
+        &[],
+        &format!(
+            "error: ./././Main.lean:{}:30: type mismatch\n  h\nhas type",
+            line - 1
+        ),
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["error"]["at_end"], false, "{o}");
+    assert_eq!(o["error"]["line"], serde_json::Value::Null, "{o}");
+    assert_eq!(
+        o["error"]["plain"],
+        format!(
+            "Line {} of the file, outside your code: a term does not have the type Lean expected here.",
+            line - 1
+        )
+    );
+    let r = html(guest.clone(), id).await;
+    assert!(!r.body.contains("The end of your code"));
+    assert!(!r.body.contains("Your proof ends"));
     db.drop().await;
     Ok(())
 }
