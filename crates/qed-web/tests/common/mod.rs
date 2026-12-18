@@ -298,8 +298,8 @@ pub fn unescape(s: &str) -> String {
         .replace("&#60;", "<")
         .replace("&#62;", ">")
         .replace("&gt;", ">")
-        .replace("&amp;", "&")
         .replace("&#38;", "&")
+        .replace("&amp;", "&")
 }
 
 /// Every profile URL the sitemap index lists, read through its numbered files.

@@ -195,8 +195,8 @@ same pull request.
   space on each side, never `|`, `-` or a dash. The thing comes first, in the words people search
   for: the Lean name of a declaration, the name of a project, the handle of a profile. The context
   says where the thing lives, such as the project. The site name comes last, once. Aim for 30 to 60
-  characters. A docs page names what it is for ("Connect your agent over MCP and the API", not
-  "Connect"). A short Lean name may give a shorter title, which is fine. A long Lean name is never
+  characters. A docs page names what it is for, such as "Connect your agent over MCP and the
+  API". A short Lean name may give a shorter title, which is fine. A long Lean name is never
   shortened: `page_title` leaves the context out first.
 - Description: one or two plain sentences, 120 to 160 characters, different on every page. It says
   what the page holds. An entry's description starts with its name, project, status and the date
@@ -205,8 +205,8 @@ same pull request.
 - Canonical: the absolute URL of the page's own address on the canonical origin, built by
   `st.cfg.url`. Query strings for filters, sort order or pages are not part of it.
 - Open Graph tags come from `Meta`. X reads them too, so a page sends only `twitter:card` besides.
-  `og_title` is the page's own name, without the context and ` · QED`. A page with its own preview image (a theorem, an
-  episode) sets it, with an alt text that says what the image shows.
+  `og_title` is the page's own name, without the context and ` · QED`. A page with its own preview
+  image (a theorem, an episode) sets it, with an alt text that says what the image shows.
 - The site's `Organization` names QED with "Lean" in its alternate names and description. "QED"
   alone means many things; "QED", "Lean" and "verified proofs" together mean this registry.
 
@@ -216,8 +216,8 @@ same pull request.
   page. A page shows its verification status and date wherever it shows an entry.
 - `Meta::noindex` (`noindex, follow`) on everything else: anything not verified, queued, failed or
   being checked again, search and filtered results, pages after the first, signed-in views, account
-  pages, empty profiles. Pages send the `X-Robots-Tag` header as well, and responses that are not HTML send only the
-  header.
+  pages, empty profiles. Pages send the `X-Robots-Tag` header as well, and responses that are not
+  HTML send only the header.
 - `robots.txt` disallows only `/internal/`, and the crawlers that only train models when
   `QED_AI_TRAINING=disallow`. Everything else stays open: a crawler has to fetch a page to read its
   `noindex`, and a `Disallow` would let it keep the URL indexed.
