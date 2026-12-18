@@ -197,7 +197,8 @@ same pull request.
   says where the thing lives, such as the project. The site name comes last, once. Aim for 30 to 60
   characters. A docs page names what it is for, such as "Connect your agent over MCP and the
   API". A short Lean name may give a shorter title, which is fine. A long Lean name is never
-  shortened: `page_title` leaves the context out first.
+  shortened: `page_title` first shortens a context that is a path to its last part
+  (`leanprover-community/batteries` to `batteries`), then leaves the context out.
 - Description: one or two plain sentences, 120 to 160 characters, different on every page. It says
   what the page holds. An entry's description starts with its name, project, status and the date
   of the run behind it; the Lean statement fills the rest and may end in an ellipsis. It follows
