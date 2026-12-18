@@ -60,9 +60,10 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 31] = [
+const WEB_WRITES: [(&str, &[&str]); 32] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
+    ("avatars", &["insert", "update", "delete"]),
     ("candidates", &["insert", "update"]),
     ("certificates", &["insert", "update"]),
     ("discussion_comments", &["insert"]),
@@ -121,8 +122,11 @@ const WEB_INSERTS_COLUMNS: [(&str, &[&str]); 5] = [
 ];
 
 /// Columns the site updates by column only: when a client asked again for an item that a source
-/// refused for what GitHub showed (ADR 0045).
-const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 1] = [("batch_publications", &["requested_at"])];
+/// refused for what GitHub showed (ADR 0045), and the account a follow points at.
+const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 2] = [
+    ("batch_publications", &["requested_at"]),
+    ("follows", &["identity_id"]),
+];
 
 /// Whether the site may `privilege` on `table`.
 fn web_writes(table: &str, privilege: &str) -> bool {

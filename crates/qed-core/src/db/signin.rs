@@ -373,7 +373,18 @@ pub async fn claim(
     .bind(github_id)
     .execute(pool)
     .await?;
-    Ok(done.rows_affected() == 1)
+    let claimed = done.rows_affected() == 1;
+    if claimed {
+        // Follows of the owner from before the claim now point at the account.
+        sqlx::query(
+            "update follows set identity_id = $1 where identity_id is null and handle = $2",
+        )
+        .bind(owner)
+        .bind(login.to_ascii_lowercase())
+        .execute(pool)
+        .await?;
+    }
+    Ok(claimed)
 }
 
 /// A QED account as its profile shows it.

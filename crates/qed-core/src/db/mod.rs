@@ -24,6 +24,7 @@ pub mod package_admission;
 pub mod package_artifacts;
 pub mod package_capture_retry;
 pub mod private_dependencies;
+pub mod profiles;
 pub mod record;
 pub mod registry;
 #[cfg(test)]

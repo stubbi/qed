@@ -3,6 +3,18 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0424_native_profiles.sql (site, 18 Dec 2026)
+
+- New columns on `identities`: `biography` (at most 160 characters), `affiliation` (100),
+  `location` (60), `website` (`https://` only, 200), `orcid` (checked format; the site also checks
+  the check digit) and `pinned` (at most 6 theorem ids). Writer: site.
+- New table `avatars`: one image per account (`identity_id`) or per GitHub account (`github_id`),
+  a large and a small copy with size limits, and the SHA-256 of the source. Writer: site.
+- New column `follows.identity_id` and index `follows_identity`: a follow points at the account
+  or claimed owner it meant when it was made, so a handle that changes hands keeps its old
+  followers away from the new holder. Backfilled from account handles, then from owner claims.
+  The site may update only this column.
+
 ## 0423_library_replays_status.sql (engine, 14 Dec 2026)
 
 - New index `library_replays_status` on `library_replays (image_sha256, kernels_sha256,
