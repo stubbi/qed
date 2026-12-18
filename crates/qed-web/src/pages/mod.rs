@@ -30,16 +30,21 @@ pub const TITLE_MAX: usize = 60;
 /// The longest description search results show in full, in characters.
 pub const DESCRIPTION_MAX: usize = 160;
 
-/// A page's `<title>`: `{thing} · {context} · QED`. The thing is never shortened; the context is
-/// left out when it would take the title past [`TITLE_MAX`].
+/// A page's `<title>`: `{thing} · {context} · QED`. The thing is never shortened. When the title
+/// would pass [`TITLE_MAX`], a context that is a path (`leanprover-community/batteries`) gives
+/// its last part (`batteries`), and when that does not fit either the context is left out.
 pub fn page_title(thing: &str, context: Option<&str>) -> String {
     if thing == "QED" {
         return thing.to_string();
     }
-    match context.filter(|c| !c.is_empty() && *c != "QED") {
-        Some(c) if format!("{thing} · {c} · QED").chars().count() <= TITLE_MAX => {
-            format!("{thing} · {c} · QED")
-        }
+    let fits = |c: &str| format!("{thing} · {c} · QED").chars().count() <= TITLE_MAX;
+    let context = context.filter(|c| !c.is_empty() && *c != "QED");
+    let short = context
+        .and_then(|c| c.rsplit('/').next())
+        .filter(|c| !c.is_empty());
+    match (context, short) {
+        (Some(c), _) if fits(c) => format!("{thing} · {c} · QED"),
+        (_, Some(c)) if fits(c) => format!("{thing} · {c} · QED"),
         _ => format!("{thing} · QED"),
     }
 }
@@ -510,5 +515,20 @@ mod title_tests {
         );
         let t = page_title("Array.back_scanl", Some("leanprover-community/batteries"));
         assert!(t.chars().count() <= TITLE_MAX, "{t}");
+    }
+
+    #[test]
+    fn a_path_that_does_not_fit_gives_its_last_part() {
+        assert_eq!(
+            page_title(
+                "BitVec.toNat_ofFnLEAux",
+                Some("leanprover-community/batteries")
+            ),
+            "BitVec.toNat_ofFnLEAux · batteries · QED"
+        );
+        assert_eq!(
+            page_title("Nat.add_comm", Some("leanprover-community/batteries")),
+            "Nat.add_comm · leanprover-community/batteries · QED"
+        );
     }
 }
