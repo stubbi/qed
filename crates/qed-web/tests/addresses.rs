@@ -61,6 +61,7 @@ async fn seed_addresses(pool: &PgPool) -> Vec<(String, String, String)> {
     )
     .await;
     theorem(pool, repo, TEMPLATE, "Registry.total").await;
+    theorem(pool, repo, TEMPLATE, "Nat.le_α'").await;
     let dir = project(
         pool,
         "stubbi.qed-examples.registry",
@@ -86,6 +87,11 @@ async fn seed_addresses(pool: &PgPool) -> Vec<(String, String, String)> {
             "/stubbi/qed-examples/Registry.total".into(),
             "stubbi.qed-examples".into(),
             "Registry.total".into(),
+        ),
+        (
+            "/stubbi/qed-examples/Nat.le_%CE%B1%27".into(),
+            "stubbi.qed-examples".into(),
+            "Nat.le_α'".into(),
         ),
         (
             "/stubbi/qed-examples/registry/total_swap_shift".into(),
@@ -241,6 +247,22 @@ async fn addresses_have_one_spelling() {
         "the Projects tab is current"
     );
 
+    // Markdown has no tabs: a `.md` address keeps `.md` and drops the tab.
+    let r = a.get("/@leanprover-community.md?tab=results").await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(location(&r), "/leanprover-community.md");
+    let r = a.get("/leanprover-community.md?tab=results").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.starts_with("# "), "{}", r.body);
+
+    // A picture address names a `.png`; anything else under `/og/` is not found.
+    for path in [
+        "/og/stubbi/qed-examples/Registry.total",
+        "/og/stubbi/qed-examples/Registry.total.svg",
+    ] {
+        assert_eq!(a.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+
     // A profile's files and pictures keep their paths.
     let r = a.get("/leanprover-community/cite.bib").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -253,10 +275,15 @@ async fn addresses_have_one_spelling() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.body, "There is no such picture.");
 
-    // A path that names no project is the site's 404.
+    // A path that names no project is the site's 404. An encoded `/` is part of one segment, so
+    // it never joins an owner, repository or directory.
     for path in [
         "/nobody/nothing/Foo.bar",
         "/stubbi/qed-examples-x/Registry.total",
+        "/stubbi/qed-examples%2Fregistry",
+        "/stubbi/qed-examples%2Fregistry/total_swap_shift",
+        "/stubbi%2Fqed-examples/x",
+        "/stubbi%2Fqed-examples/Registry.total",
     ] {
         let r = a.get(path).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");

@@ -396,13 +396,13 @@ pub async fn theorem(
 /// `/og/{address}/{name}.png`: the picture of the theorem at `/{address}/{name}`.
 pub async fn theorem_at(State(st): State<Shared>, uri: Uri) -> Response {
     let path = uri.path().strip_prefix("/og").unwrap_or_default();
-    let found = match path.strip_suffix(".png") {
-        Some(page) => crate::pages::theorem::at_path(&st, page)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
+    let Some(page) = path.strip_suffix(".png") else {
+        return (StatusCode::NOT_FOUND, "There is no such picture.").into_response();
     };
+    let found = crate::pages::theorem::at_path(&st, page)
+        .await
+        .ok()
+        .flatten();
     theorem_png(st, found).await
 }
 

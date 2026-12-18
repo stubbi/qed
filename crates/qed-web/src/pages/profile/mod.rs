@@ -218,10 +218,11 @@ async fn inner(
         Ok(who) => who,
         Err(login) => {
             // One address per page: the login in lower case.
-            let mut to = sub.path(&owners::page(&login));
+            let mut at = owners::page(&login);
             if md_path {
-                to.push_str(".md");
+                at.push_str(".md");
             }
+            let mut to = sub.path(&at);
             if let Some(a) = &q.after {
                 to = util::with_query(&to, "after", a);
             }

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use qed_core::read::kernels;
 use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
 use qed_core::read::{fields, is_standard_axiom};
@@ -196,11 +196,7 @@ pub async fn moved_from_slug(
             if md {
                 to.push_str(".md");
             }
-            let mut r = StatusCode::PERMANENT_REDIRECT.into_response();
-            if let Ok(v) = HeaderValue::from_str(&to) {
-                r.headers_mut().insert(header::LOCATION, v);
-            }
-            r
+            crate::moved(&to)
         }
         Ok(None) => match missing(&st, &project, &name).await {
             Ok(e) | Err(e) => e.render(&st, &path),

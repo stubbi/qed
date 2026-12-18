@@ -76,9 +76,13 @@ pub async fn resolve(pool: &PgPool, segments: &[&str]) -> sqlx::Result<Option<Re
     }))
 }
 
-/// The prefixes of `parts` joined with `/`, shortest first, at most [`MAX_SEGMENTS`] long.
+/// The prefixes of `parts` joined with `/`, shortest first, at most [`MAX_SEGMENTS`] long. They
+/// end before the first part with a `/` in it (an encoded `/` in the path): such a part is one
+/// segment, never an owner, a repository and a directory at once. So a prefix of `n` parts is an
+/// address of `n` segments, and the caller can count the path segments an address took.
 fn prefixes(parts: &[&str]) -> Vec<String> {
-    (1..=parts.len().min(MAX_SEGMENTS))
+    let whole = parts.iter().take_while(|p| !p.contains('/')).count();
+    (1..=whole.min(MAX_SEGMENTS))
         .map(|n| parts[..n].join("/"))
         .collect()
 }
@@ -109,6 +113,8 @@ mod tests {
         assert_eq!(prefixes(&["a", "b", "c"]), ["a", "a/b", "a/b/c"]);
         let deep = ["x"; 12];
         assert_eq!(prefixes(&deep).len(), MAX_SEGMENTS);
+        assert_eq!(prefixes(&["a", "b/c", "d"]), ["a"]);
+        assert!(prefixes(&["a/b", "c"]).is_empty());
     }
 
     #[test]
@@ -202,6 +208,17 @@ mod db_tests {
         );
         assert_eq!(at(&["explore", "x", "y"]).await, None);
         assert_eq!(at(&["stubbi", "other", "y"]).await, None);
+        // An encoded `/` stays in its segment: no address is made of it.
+        assert_eq!(
+            at(&["stubbi", "qed/sub"]).await,
+            None,
+            "a directory needs its own segment"
+        );
+        assert_eq!(at(&["stubbi/qed", "x"]).await, None);
+        assert_eq!(
+            at(&["stubbi", "qed", "sub/x"]).await,
+            theorem(repo, "stubbi/qed", "sub/x")
+        );
         assert_eq!(at(&[]).await, None);
     }
 }

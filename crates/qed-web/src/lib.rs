@@ -366,10 +366,12 @@ async fn root_file(
     Query(q): Query<pages::profile::ProfileQuery>,
     headers: HeaderMap,
 ) -> Response {
-    // `?tab=` picks a page under the profile; an unknown tab is the overview, as on GitHub.
+    // `?tab=` picks a page under the profile; an unknown tab is the overview, as on GitHub. The
+    // Markdown copy is the overview's alone, so `.md` ignores the tab.
     let sub = q
         .tab
         .as_deref()
+        .filter(|_| !page.ends_with(".md"))
         .and_then(pages::profile::Sub::tab)
         .unwrap_or(pages::profile::Sub::Overview);
     if let Some(handle) = page.strip_prefix('@') {
@@ -378,10 +380,11 @@ async fn root_file(
         if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
             return pages::profile::get(st, handle, false, sub, q, &headers).await;
         }
-        let mut to = sub.path(&qed_core::read::owners::page(name));
+        let mut at = qed_core::read::owners::page(name);
         if name.len() != handle.len() {
-            to.push_str(".md");
+            at.push_str(".md");
         }
+        let mut to = sub.path(&at);
         if let Some(after) = &q.after {
             to = util::with_query(&to, "after", after);
         }
@@ -466,9 +469,14 @@ async fn resolved(
         | Resolved::Theorem { address, .. }
         | Resolved::ProjectRuns { address, .. } => address,
     };
+    // `resolve` matches an address of `depth` segments against the first `depth` path segments
+    // (an encoded `/` never joins two), so the project's part of the path is `parts[..depth]`.
     let depth = address.split('/').count();
-    let given = qed_core::address::address_of_path(parts[0])
-        .map(|owner| std::iter::once(owner).chain(parts[1..depth].iter().copied()))
+    let (Some(first), Some(others)) = (parts.first(), parts.get(1..depth)) else {
+        return fallback(State(st), uri.clone()).await;
+    };
+    let given = qed_core::address::address_of_path(first)
+        .map(|owner| std::iter::once(owner).chain(others.iter().copied()))
         .map(|p| p.collect::<Vec<_>>().join("/"));
     if given.as_deref() != Some(address.as_str()) {
         // The rest of the path as it came, after the project's segments.
@@ -650,7 +658,7 @@ async fn static_file(State(st): State<Shared>, Path(path): Path<String>) -> Resp
 }
 
 /// A page that moved for good: browsers and crawlers follow it and keep the method.
-fn moved(to: &str) -> Response {
+pub(crate) fn moved(to: &str) -> Response {
     let mut r = StatusCode::PERMANENT_REDIRECT.into_response();
     if let Ok(v) = HeaderValue::from_str(to) {
         r.headers_mut().insert(header::LOCATION, v);

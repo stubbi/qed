@@ -625,6 +625,11 @@ async fn the_site_the_api_and_mcp() {
         ("web_search_constants_last", "select name, last, n::int8 from web_search_constants
              where name = any(array['Nat.Prime']::text[]) or last = any(array['prime']::text[])".to_string()),
         ("web_search_constants_n", "select greatest(coalesce(max(n), 0), 1)::float8 from web_search_constants".to_string()),
+        // Every page under an address: qed_core::read::resolve looks up all its prefixes at once.
+        ("projects_address", "select id, address from projects
+             where address = any(array['leanprover-community', 'leanprover-community/mathlib4',
+                                       'leanprover-community/mathlib4/Nat.Prime.two_le'])
+               and visibility = 'public'".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
