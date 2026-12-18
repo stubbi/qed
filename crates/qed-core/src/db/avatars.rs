@@ -75,6 +75,7 @@ pub async fn put(
     } else {
         "github_id"
     };
+    let mut tx = pool.begin().await?;
     let stored = sqlx::query(&format!(
         "insert into avatars (identity_id, github_id, source, large, small, sha256)
          select $1, $2, $3, $4, $5, $6
@@ -91,14 +92,15 @@ pub async fn put(
     .bind(&pic.large)
     .bind(&pic.small)
     .bind(&pic.sha256)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if let (Some(id), Source::Upload, 1) = (identity, source, stored.rows_affected()) {
         sqlx::query("update identities set avatar_removed_at = null where id = $1")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(stored.rows_affected() == 1)
 }
 

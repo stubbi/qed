@@ -742,9 +742,11 @@ async fn pins_page(
 ) -> Response {
     let r: Result<Response, PageError> = async {
         let page = page.clamp(1, 100_000);
+        // Only pins that can still be saved are carried along, so a result that became private
+        // cannot lock the editor.
         let chosen = match chosen {
-            Some(c) => c,
-            None => profiles::fields(&st.db, account.id).await?.pinned,
+            Some(c) => profiles::eligible_among(&st.db, account.id, &c).await?,
+            None => profiles::eligible_pins(&st.db, account.id).await?,
         };
         let (found, total) =
             profiles::pinnable(&st.db, account.id, PIN_PAGE, (page - 1) * PIN_PAGE).await?;
