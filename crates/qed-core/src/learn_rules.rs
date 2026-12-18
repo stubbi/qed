@@ -360,7 +360,7 @@ pub fn evaluate(
             return outcome(
                 "changed",
                 format!(
-                    "Your code does not have the line `{}`. The task asks for it as written.",
+                    "Your code no longer has the line `{}`. Put it back as the task gave it.",
                     line.trim()
                 ),
             );

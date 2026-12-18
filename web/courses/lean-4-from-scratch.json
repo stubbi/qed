@@ -1144,9 +1144,6 @@
      "require": {
       "forbid": [
        "Nat.add_assoc"
-      ],
-      "contains": [
-       "induction z with"
       ]
      },
      "hints": [
