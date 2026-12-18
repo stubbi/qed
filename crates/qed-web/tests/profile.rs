@@ -277,6 +277,13 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
     check_head("/ada-l", &p, true);
     let b = &p.body;
     assert!(b.contains("<h1 class=\"pf-name\">Ada Lovelace</h1>"), "{b}");
+    // The side column shows the entry `cite.bib` serves, note and all.
+    let bib = a.get("/ada-l/cite.bib").await.body;
+    assert!(bib.contains("note = {Accessed "), "{bib}");
+    assert!(
+        b.contains(&format!("<pre>{}</pre>", bib.replace('&', "&amp;"))),
+        "{bib}\n{b}"
+    );
     assert!(b.contains("<p class=\"pf-handle\">ada-l</p>"));
     assert!(b.contains("<p class=\"pf-bio\">Writes Lean proofs about lists &"));
     for fact in [
@@ -339,6 +346,12 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         .filter_map(|x| x.split('"').next()?.parse().ok())
         .collect();
     assert_eq!(numbers, vec![s.verified, s.conditional, s.uses]);
+    // The description counts what the first number counts.
+    assert!(s.verified < 1000, "{s:?}");
+    assert!(
+        b.contains(&format!(". {} verified Lean result", s.verified)),
+        "{b}"
+    );
     let last = s
         .last_checked
         .unwrap()
@@ -380,6 +393,44 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         .unwrap();
     let pinned = a.get("/ada-l").await.body;
     assert!(pinned.contains("<h2 id=\"pf-pins\">Pinned</h2>"));
+    // The API says what the page says of each pin: its status and the dates of its runs.
+    let api: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/accounts/ada-l").await.body).unwrap();
+    let pins = api["pinned"].as_array().expect("pinned");
+    assert_eq!(pins.len(), 1, "{api}");
+    assert_eq!(pins[0]["status"], "verified");
+    assert!(pins[0]["last_verified_at"].is_string(), "{api}");
+    assert!(pins[0]["first_verified_at"].is_string(), "{api}");
+    // So do the newest results of a feed event.
+    let feed: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/feed?tab=all").await.body).unwrap();
+    let first = feed["events"][0]["first"].as_array().expect("first");
+    assert!(!first.is_empty(), "{feed}");
+    for t in first {
+        assert!(t["status"].is_string(), "{t}");
+        assert!(t["last_verified_at"].is_string(), "{t}");
+    }
+    // A result of a project that is not public cannot be pinned.
+    let hide = |v: &'static str| {
+        sqlx::query(
+            "update projects set visibility = $1
+             where id = (select project_id from theorems where id = $2)",
+        )
+        .bind(v)
+        .bind(pin)
+    };
+    hide("private").execute(&db.pool).await.unwrap();
+    assert!(
+        qed_core::db::profiles::eligible_among(&db.pool, id, &[pin])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (choices, _) = qed_core::db::profiles::pinnable(&db.pool, id, 1000, 0)
+        .await
+        .unwrap();
+    assert!(choices.iter().all(|c| c.id != pin));
+    hide("public").execute(&db.pool).await.unwrap();
 
     // Tabs are links, the current one marked.
     assert!(b.contains("<a href=\"/ada-l\" aria-current=\"page\">Overview</a>"));
@@ -429,7 +480,8 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
     );
     let same = page["mainEntity"]["sameAs"].to_string();
     assert!(same.contains("https://orcid.org/0000-0002-1825-0097"));
-    assert!(same.contains("https://ada.example.org/notes"));
+    // The website is the owner's word; sameAs names only accounts QED can point to.
+    assert!(!same.contains("https://ada.example.org/notes"));
 
     assert!(p.bytes < 49_152, "/ada-l weighs {} bytes", p.bytes);
     db.drop().await;

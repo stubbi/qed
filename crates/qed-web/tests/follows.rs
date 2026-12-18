@@ -48,6 +48,7 @@ async fn signed_in(db: &Db, handle: &str, token: &str) -> (uuid::Uuid, String) {
 fn assert_home(r: &Resp) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(r.headers[header::VARY].to_str().unwrap().contains("Cookie"));
     // The sideways row is a tab stop only where it scrolls, which the script decides; as sent it
     // is plain lists, so a wide screen has no stop on a block that does not scroll.
     assert!(r.body.contains("<div class=\"hm-row\">"));
@@ -90,10 +91,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
     assert_eq!(current_tab(&home.body), "New across QED");
     assert!(home.body.contains("class=\"xp-card\""));
     assert!(home.body.contains("No projects yet."));
-    assert!(
-        home.body
-            .contains("href=\"/workspace\">Verify a repository</a>")
-    );
+    assert!(home.body.contains("href=\"/workspace\">New proof</a>"));
     // People to follow are there while the feed has events.
     assert!(home.body.contains("People to follow"));
     assert!(
@@ -106,6 +104,24 @@ async fn following_fills_home_and_the_mark_leads_there() {
         home.body
             .contains("href=\"/explore?field=mathematics\">Mathematics</a>")
     );
+    // A stored picture shows at 96 pixels in suggestions and feed rows; others keep initials.
+    let sha = "a".repeat(64);
+    sqlx::query(
+        "insert into avatars (github_id, source, large, small, sha256)
+         values ('leanprover-community', 'github', '\\x00', '\\x00', $1)",
+    )
+    .bind(&sha)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let pictured = get(&a, "/", &me).await;
+    let src = format!("<img class=\"hm-av\" src=\"/leanprover-community/avatar/{sha}-96.png\"");
+    assert!(
+        pictured.body.matches(&src).count() >= 2,
+        "{}",
+        pictured.body
+    );
+    assert!(pictured.body.contains("class=\"hm-av pf-initials"));
     // Signed out, `/` is the registry.
     let landing = get(&a, "/", "").await;
     assert_eq!(landing.status, StatusCode::OK);
@@ -777,6 +793,92 @@ async fn your_activity_includes_native_projects() {
         )),
         "{you:#?}"
     );
+    db.drop().await;
+}
+
+/// The login an account signs in with is not a claim: until GitHub confirms the account still
+/// holds it, that owner's repositories are not the account's activity (ADR 0013).
+#[tokio::test]
+async fn your_activity_follows_claims_not_the_sign_in_login() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let me = account(&db, "renamed").await;
+    sqlx::query(
+        "insert into account_logins (provider, subject, identity_id, login)
+         values ('github', '4242', $1, 'leanprover-community')",
+    )
+    .bind(me)
+    .execute(pool)
+    .await
+    .unwrap();
+    let owners = |es: &[Event]| {
+        es.iter()
+            .filter_map(|e| match e {
+                Event::Verified { owner, .. } | Event::CheckedAgain { owner, .. } => {
+                    Some(owner.clone())
+                }
+                Event::Followed { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (you, _) = events(pool, Scope::You(me), None, 50).await.unwrap();
+    assert!(owners(&you).is_empty(), "{you:#?}");
+    // Once the account claims the owner, its work is the account's.
+    qed_core::db::signin::claim(pool, me, "leanprover-community", "4242")
+        .await
+        .unwrap();
+    let (you, _) = events(pool, Scope::You(me), None, 50).await.unwrap();
+    assert!(
+        owners(&you).iter().any(|o| o == "leanprover-community"),
+        "{you:#?}"
+    );
+    db.drop().await;
+}
+
+/// Following shows the projects that followed accounts published on QED themselves.
+#[tokio::test]
+async fn following_includes_native_projects_of_followed_accounts() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let reader = account(&db, "reader").await;
+    let author = account(&db, "author").await;
+    sqlx::query(
+        "update projects set owner_id = $1, repo_url = null, repo_key = null
+         where slug = 'qed-dev-examples'",
+    )
+    .bind(author)
+    .execute(pool)
+    .await
+    .unwrap();
+    let native = |es: &[Event]| {
+        es.iter().any(|e| {
+            matches!(e, Event::Verified { project, owner, .. }
+                     if project == "qed-dev-examples" && owner == "author")
+        })
+    };
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(!native(&theirs), "{theirs:#?}");
+    assert!(
+        qed_core::db::follows::follow(pool, reader, "author")
+            .await
+            .unwrap()
+    );
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(native(&theirs), "{theirs:#?}");
     db.drop().await;
 }
 

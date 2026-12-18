@@ -35,18 +35,40 @@ fn title(who: &Who) -> String {
     format!("Verified Lean results of {}", who.name())
 }
 
-/// `/{handle}/cite.bib`: one `@misc` entry. The author is braced so that BibTeX keeps the name
-/// as written.
-pub(super) fn bibtex(st: &Shared, who: &Who) -> Response {
-    let today = Utc::now().format("%Y-%m-%d");
-    let name = tex(&who.name());
-    let body = format!(
+/// The profile's `@misc` entry, as `cite.bib` serves it and the side column shows it.
+pub(super) fn entry(st: &crate::state::AppState, who: &Who) -> String {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    misc(
+        &who.login.to_ascii_lowercase(),
+        &who.name(),
+        &title(who),
+        &st.cfg.url(&who.page),
+        &today,
+    )
+}
+
+/// One `@misc` entry. The author is braced so that BibTeX keeps the name as written; every
+/// field is escaped, so no name can end a field or the entry early.
+fn misc(key: &str, name: &str, title: &str, url: &str, today: &str) -> String {
+    format!(
         "@misc{{qed-{key},\n  author = {{{{{name}}}}},\n  title = {{{title}}},\n  publisher = {{QED}},\n  url = {{{url}}},\n  note = {{Accessed {today}}}\n}}\n",
-        key = who.login.to_ascii_lowercase(),
-        title = tex(&title(who)),
-        url = st.cfg.url(&who.page),
-    );
-    seo::text(body, "application/x-bibtex; charset=utf-8", 3600)
+        key = tex(key),
+        name = tex(name),
+        title = tex(title),
+        url = tex_url(url),
+    )
+}
+
+/// An address in a BibTeX field: braces and backslashes cannot occur in it unescaped.
+fn tex_url(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '{' | '}' | '\\') && !c.is_control())
+        .collect()
+}
+
+/// `/{handle}/cite.bib`: the profile's `@misc` entry.
+pub(super) fn bibtex(st: &Shared, who: &Who) -> Response {
+    seo::text(entry(st, who), "application/x-bibtex; charset=utf-8", 3600)
 }
 
 /// `/{handle}/cite.json`: the same entry in CSL-JSON, as a dataset.
@@ -98,5 +120,27 @@ mod tests {
         assert_eq!(tex("Ada } @misc{x"), "Ada  @miscx");
         assert_eq!(tex("R&D_lab 100%"), "R\\&D\\_lab 100\\%");
         assert_eq!(tex("a\\b\nc"), "ab c");
+    }
+
+    #[test]
+    fn an_entry_escapes_every_field() {
+        let e = misc(
+            "r-d",
+            "R&D }Lab{ 100% \\end",
+            "Verified Lean results of R&D }Lab{",
+            "https://qedsquare.com/r-d",
+            "2026-12-18",
+        );
+        assert_eq!(
+            e,
+            "@misc{qed-r-d,\n  author = {{R\\&D Lab 100\\% end}},\n  title = {Verified Lean results of R\\&D Lab},\n  publisher = {QED},\n  url = {https://qedsquare.com/r-d},\n  note = {Accessed 2026-12-18}\n}\n"
+        );
+        // Braces balance, so the entry ends where it should.
+        let depth = e.chars().fold(0i32, |d, c| match c {
+            '{' => d + 1,
+            '}' => d - 1,
+            _ => d,
+        });
+        assert_eq!(depth, 0);
     }
 }

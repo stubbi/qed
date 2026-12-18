@@ -80,6 +80,31 @@ impl Avatar {
             hue: hue(login),
         }
     }
+
+    /// The 96 pixel picture of the page `owners::page(login)` when `pics` holds one, else
+    /// initials.
+    fn of(name: &str, login: &str, pics: &Pictures) -> Avatar {
+        Avatar {
+            src: pics
+                .get(&login.to_ascii_lowercase())
+                .map(|sha| format!("{}/avatar/{sha}-96.png", owners::page(login))),
+            ..Avatar::initials(name, login)
+        }
+    }
+}
+
+/// The stored pictures of the names on a page, by lower-case name: the SHA-256 that addresses
+/// each.
+type Pictures = std::collections::HashMap<String, String>;
+
+/// The names whose pictures a page of the feed shows: each event's owner, or the follower.
+fn pictured(e: &Event) -> Option<&str> {
+    match e {
+        Event::Verified { owner, .. } | Event::CheckedAgain { owner, .. } => {
+            (!owner.is_empty()).then_some(owner.as_str())
+        }
+        Event::Followed { by, .. } => Some(by.as_str()),
+    }
 }
 
 /// How a run ended, or that it has not yet.
@@ -281,17 +306,16 @@ fn feed_param(scope: Scope) -> &'static str {
     }
 }
 
-/// The picture of an event's owner: initials of the GitHub owner, or of the project when it has
-/// none.
-fn owner_avatar(owner: &str, project: &str) -> Avatar {
+/// The picture of an event's owner: the owner's, or initials of the project when it has none.
+fn owner_avatar(owner: &str, project: &str, pics: &Pictures) -> Avatar {
     if owner.is_empty() {
         Avatar::initials(project, project)
     } else {
-        Avatar::initials(owner, owner)
+        Avatar::of(owner, owner, pics)
     }
 }
 
-fn item(e: &Event) -> Item {
+fn item(e: &Event, pics: &Pictures) -> Item {
     let view = event(e, "you", true);
     match e {
         Event::Verified {
@@ -311,20 +335,20 @@ fn item(e: &Event) -> Item {
             });
             Item {
                 view,
-                avatar: owner_avatar(owner, project),
+                avatar: owner_avatar(owner, project, pics),
                 cards: first.iter().map(Card::plain).collect(),
                 more,
             }
         }
         Event::CheckedAgain { owner, project, .. } => Item {
             view,
-            avatar: owner_avatar(owner, project),
+            avatar: owner_avatar(owner, project, pics),
             cards: Vec::new(),
             more: None,
         },
         Event::Followed { by, .. } => Item {
             view,
-            avatar: Avatar::initials(by, by),
+            avatar: Avatar::of(by, by, pics),
             cards: Vec::new(),
             more: None,
         },
@@ -338,6 +362,21 @@ struct Mine {
     repo_url: Option<String>,
     verified: i64,
     conditional: i64,
+    /// It has listed results, so the Projects tab of the profile lists it.
+    listed: bool,
+}
+
+/// The projects Your projects shows, and the link to the rest. A project whose newest run is
+/// queued or running comes first, so a new one shows however many others there are. The link
+/// counts what the Projects tab lists: the projects with listed results.
+fn arrange(mut mine: Vec<Mine>, waiting: &[Uuid]) -> (Vec<Mine>, Option<String>) {
+    // A stable sort: otherwise largest first, as the profile lists them.
+    mine.sort_by_key(|m| !waiting.contains(&m.id));
+    let listed = mine.iter().filter(|m| m.listed).count();
+    mine.truncate(PROJECTS);
+    let shown = mine.iter().filter(|m| m.listed).count();
+    let all = (listed > shown).then(|| format!("All {} projects", util::n(listed as i64)));
+    (mine, all)
 }
 
 async fn left(
@@ -357,6 +396,7 @@ async fn left(
             conditional: p.conditional,
             name: p.name,
             repo_url: p.repo_url,
+            listed: true,
         })
         .collect();
     // A project with runs and no listed result yet, such as one waiting for its first run.
@@ -368,11 +408,22 @@ async fn left(
                 repo_url: r.project_repo_url.clone(),
                 verified: 0,
                 conditional: 0,
+                listed: false,
             });
         }
     }
-    let all = (mine.len() > PROJECTS).then(|| format!("All {} projects", mine.len()));
-    mine.truncate(PROJECTS);
+    // Runs come newest first: a project's first run here is its newest.
+    let mut seen = Vec::new();
+    let mut waiting_ids = Vec::new();
+    for r in &runs {
+        if !seen.contains(&r.project_id) {
+            seen.push(r.project_id);
+            if waiting(r) {
+                waiting_ids.push(r.project_id);
+            }
+        }
+    }
+    let (mine, all) = arrange(mine, &waiting_ids);
     let ids: Vec<Uuid> = mine.iter().map(|m| m.id).collect();
     let checked = owners::checked(&st.db, &ids).await?;
     // Each project's latest run, read for that project, so a busy project never hides another's.
@@ -460,8 +511,19 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
     // The registry.
     let c = st.counts().await?;
     let total = registry::verified_results(&st.db, &c).await?;
-    let suggestions = follows::suggestions(&st.db, account.id, SUGGESTIONS)
+    let suggested = follows::suggestions(&st.db, account.id, SUGGESTIONS).await?;
+    // The pictures of everyone the page names, in one read.
+    let names: Vec<String> = events
+        .iter()
+        .filter_map(pictured)
+        .map(str::to_string)
+        .chain(suggested.iter().map(|s| s.handle.clone()))
+        .collect();
+    let pics: Pictures = qed_core::db::avatars::by_names(&st.db, &names)
         .await?
+        .into_iter()
+        .collect();
+    let suggestions = suggested
         .into_iter()
         .map(|s| {
             let mut about = Vec::new();
@@ -474,7 +536,7 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
             about.push(format!("{} verified", util::n(s.verified)));
             SuggestionView {
                 page: owners::page(&s.handle),
-                avatar: Avatar::initials(&s.handle, &s.handle),
+                avatar: Avatar::of(&s.handle, &s.handle, &pics),
                 about: about.join(" · "),
                 back: s.follows_you,
                 handle: s.handle,
@@ -538,7 +600,7 @@ async fn inner(st: &Shared, account: &Account, q: &HomeQuery) -> PageResult {
         all_projects,
         runs,
         tabs: tabs(scope, follows_anyone),
-        items: events.iter().map(item).collect(),
+        items: events.iter().map(|e| item(e, &pics)).collect(),
         empty,
         older,
         registry_count: util::n(total),
@@ -670,6 +732,35 @@ mod tests {
             run_label(&run("pass", serde_json::json!([]))),
             "qed-examples @ 9f3c2a1"
         );
+    }
+
+    #[test]
+    fn a_waiting_project_shows_and_the_link_counts_the_projects_tab() {
+        let mine = |n: u128, listed: bool| Mine {
+            id: Uuid::from_u128(n),
+            name: format!("p{n}"),
+            repo_url: None,
+            verified: 0,
+            conditional: 0,
+            listed,
+        };
+        // Seven listed projects and a new one waiting for its first run.
+        let mut all: Vec<Mine> = (1..=7).map(|n| mine(n, true)).collect();
+        all.push(mine(8, false));
+        let (shown, link) = arrange(all, &[Uuid::from_u128(8)]);
+        assert_eq!(shown.len(), PROJECTS);
+        assert_eq!(shown[0].id, Uuid::from_u128(8), "the waiting project first");
+        assert_eq!(shown[1].id, Uuid::from_u128(1), "then largest first");
+        assert_eq!(link.as_deref(), Some("All 7 projects"));
+        // Six listed and one waiting: every listed one is not shown, so the link stays.
+        let mut all: Vec<Mine> = (1..=6).map(|n| mine(n, true)).collect();
+        all.push(mine(8, false));
+        let (_, link) = arrange(all, &[Uuid::from_u128(8)]);
+        assert_eq!(link.as_deref(), Some("All 6 projects"));
+        // Nothing hidden, no link; a project without listed results is not counted.
+        let (shown, link) = arrange(vec![mine(1, true), mine(8, false)], &[]);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(link, None);
     }
 
     #[test]

@@ -963,8 +963,9 @@ pub struct Profile {
     pub uses: i64,
     /// When QED last ran one of these projects; null before the first run.
     pub last_checked: Option<String>,
-    /// Up to six results the account chose to show first. Empty for a GitHub owner.
-    pub pinned: Vec<TheoremRef>,
+    /// Up to six results the account chose to show first, each with its status and the dates of
+    /// its runs. Empty for a GitHub owner.
+    pub pinned: Vec<TheoremItem>,
 }
 
 /// One entry of the feed.
@@ -987,8 +988,8 @@ pub struct FeedEvent {
     pub count: Option<i64>,
     /// `verified`: true when more than `count` results were verified, and `count` is 10,000.
     pub more_than: Option<bool>,
-    /// `verified`: the newest results of the day.
-    pub first: Vec<TheoremRef>,
+    /// `verified`: the newest results of the day, each with its status and the dates of its runs.
+    pub first: Vec<TheoremItem>,
     /// `checked_again`: the run.
     pub verification: Option<VerificationRef>,
     /// `checked_again`: whether the run passed.

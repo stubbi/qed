@@ -14,6 +14,8 @@ pub use qed_core::db::avatars::{AvatarOwner, Normalised, Size, Source};
 use crate::identity::GitHub;
 use crate::state::{AppState, Shared};
 
+pub mod budget;
+
 /// The largest file QED reads: an upload, or an answer from GitHub.
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest width or height QED decodes.
@@ -387,21 +389,18 @@ pub enum DecodeError {
 }
 
 /// [`normalise`] on a blocking thread, with at most [`crate::state::AVATAR_DECODES`] pictures
-/// decoded at once. With `wait`, a caller that gets no turn in that time is told `Busy`; without
-/// it, a background task waits its turn.
+/// decoded at once. A caller that gets no turn within `wait` is told `Busy`, so no upload or
+/// fetch holds its bytes in a queue without end.
 pub async fn decode(
     st: &AppState,
     bytes: Vec<u8>,
-    wait: Option<std::time::Duration>,
+    wait: std::time::Duration,
 ) -> Result<Normalised, DecodeError> {
     let turn = st.avatar_decodes.clone().acquire_owned();
-    let permit = match wait {
-        Some(wait) => tokio::time::timeout(wait, turn)
-            .await
-            .map_err(|_| DecodeError::Busy)?,
-        None => turn.await,
-    }
-    .map_err(|_| DecodeError::Failed)?;
+    let permit = tokio::time::timeout(wait, turn)
+        .await
+        .map_err(|_| DecodeError::Busy)?
+        .map_err(|_| DecodeError::Failed)?;
     tokio::task::spawn_blocking(move || {
         let done = normalise(&bytes);
         drop(permit);
@@ -435,10 +434,14 @@ pub fn small(url: &str) -> String {
     }
 }
 
+/// How long a background fetch waits for its turn to decode before it gives up.
+const DECODE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Fetch `owner`'s picture from GitHub in a background task, if none is stored or the stored one
 /// came from GitHub more than a week ago. An uploaded picture is never replaced. `github_id` is
 /// GitHub's numeric ID of the account; without one, an unclaimed owner's login is looked up first.
-/// The caller never waits: this only checks whether a fetch is due and starts it.
+/// The caller never waits: this only checks whether a fetch is due and starts it. Fetches stay
+/// within the process's [`budget`]: one over it is skipped, and a later page read tries again.
 pub fn refresh_github(st: Shared, owner: AvatarOwner, github_id: Option<String>) {
     let Some(gh) = st.github.clone() else {
         return;
@@ -446,13 +449,30 @@ pub fn refresh_github(st: Shared, owner: AvatarOwner, github_id: Option<String>)
     if !st.avatar_fetch_due(&owner) {
         return;
     }
+    let Some(turn) = st.avatar_budget.start() else {
+        st.avatar_fetch_skipped(&owner);
+        return;
+    };
     tokio::spawn(async move {
         let done = fetch(&st, gh.as_ref(), &owner, github_id).await;
-        if let Err(e) = &done {
-            tracing::warn!(error = %e, ?owner, "fetching a picture from GitHub failed");
+        drop(turn);
+        match done {
+            Ok(Fetch::Done) => st.avatar_fetched(&owner, true),
+            Ok(Fetch::OverBudget) => st.avatar_fetch_skipped(&owner),
+            Err(e) => {
+                tracing::warn!(error = %e, ?owner, "fetching a picture from GitHub failed");
+                st.avatar_fetched(&owner, false);
+            }
         }
-        st.avatar_fetched(&owner, done.is_ok());
     });
+}
+
+/// How a fetch ended without an error.
+enum Fetch {
+    /// The picture is stored, or there is none to store.
+    Done,
+    /// The hour's budget of calls to GitHub was spent before this fetch asked.
+    OverBudget,
 }
 
 async fn fetch(
@@ -460,31 +480,35 @@ async fn fetch(
     gh: &dyn GitHub,
     owner: &AvatarOwner,
     github_id: Option<String>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Fetch, Box<dyn std::error::Error + Send + Sync>> {
     if let AvatarOwner::Identity(id) = owner
         && avatars::removed(&st.db, *id).await?
     {
         // The account removed its picture: GitHub's does not come back.
-        return Ok(());
+        return Ok(Fetch::Done);
     }
+    // A picture fetched recently, by this replica or another, needs no call to GitHub.
     match avatars::stored_at(&st.db, owner).await? {
-        Some((_, Source::Upload)) => return Ok(()),
-        Some((at, Source::GitHub)) if chrono::Utc::now() - at < WEEK => return Ok(()),
+        Some((_, Source::Upload)) => return Ok(Fetch::Done),
+        Some((at, Source::GitHub)) if chrono::Utc::now() - at < WEEK => return Ok(Fetch::Done),
         _ => {}
+    }
+    if !st.avatar_budget.take() {
+        return Ok(Fetch::OverBudget);
     }
     let id = match (github_id, owner) {
         (Some(id), _) => id,
         (None, AvatarOwner::GitHub(login)) => match gh.account_id(login).await? {
             Some(id) => id.to_string(),
             // No GitHub account has the login now: the page keeps its initials.
-            None => return Ok(()),
+            None => return Ok(Fetch::Done),
         },
-        (None, AvatarOwner::Identity(_)) => return Ok(()),
+        (None, AvatarOwner::Identity(_)) => return Ok(Fetch::Done),
     };
     let bytes = gh.avatar(&id).await?;
-    let pic = decode(st, bytes, None).await?;
+    let pic = decode(st, bytes, DECODE_WAIT).await?;
     avatars::put(&st.db, owner, Source::GitHub, &pic).await?;
-    Ok(())
+    Ok(Fetch::Done)
 }
 
 /// `GET /{page}/avatar/{sha256}.png` and `…/{sha256}-96.png`. The address names the content, so

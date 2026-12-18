@@ -2088,7 +2088,7 @@ pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiEr
             qed_core::read::owners::results(&st.db, &ids)
                 .await?
                 .iter()
-                .map(|(row, _)| theorem_ref(st, &row.project_slug, &row.name))
+                .map(|(row, _)| item(st, row))
                 .collect()
         }
         None => Vec::new(),
@@ -2214,12 +2214,8 @@ fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
         by: None,
         by_url: None,
     };
-    let named = |owner: &str, project: &str| {
-        if owner.is_empty() {
-            project.to_string()
-        } else {
-            format!("{owner}/{project}")
-        }
+    let named = |owner: &str, project: &str, repo_url: &Option<String>| {
+        crate::pages::profile::overview::project_name(owner, project, repo_url.as_deref(), true)
     };
     match e {
         Event::Verified {
@@ -2244,19 +2240,20 @@ fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
                 run_day: Some(run_day.to_string()),
                 count: Some(*count),
                 more_than: Some(*more_than),
-                first: first
-                    .iter()
-                    .map(|t| theorem_ref(st, &t.project_slug, &t.name))
-                    .collect(),
+                first: first.iter().map(|t| item(st, t)).collect(),
                 ..base(
                     "verified",
-                    format!("{n} verified in {} on {run_day}.", named(owner, project)),
+                    format!(
+                        "{n} verified in {} on {run_day}.",
+                        named(owner, project, repo_url)
+                    ),
                 )
             }
         }
         Event::CheckedAgain {
             owner,
             project,
+            repo_url,
             run_id,
             passed,
             toolchain,
@@ -2264,14 +2261,19 @@ fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
         } => r::FeedEvent {
             owner: set(owner),
             project: Some(project.clone()),
+            repo_url: repo_url.clone(),
             verification: Some(verification_ref(st, *run_id)),
             passed: Some(*passed),
             toolchain: toolchain.clone(),
             ..base(
                 "checked_again",
                 format!(
-                    "QED checked {} again. {}",
-                    named(owner, project),
+                    "QED checked {} again{}. {}",
+                    named(owner, project, repo_url),
+                    toolchain
+                        .as_deref()
+                        .map(|t| format!(" with {}", util::lean_version(t)))
+                        .unwrap_or_default(),
                     if *passed {
                         "It passed."
                     } else {

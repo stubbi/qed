@@ -38,12 +38,7 @@
         {%- endif %}
         <details class="pf-cite">
           <summary>Cite these results</summary>
-          <pre>@misc{qed-{{ side.key }},
-  author = {{ "{{" }}{{ side.name }}{{ "}}" }},
-  title = {Verified Lean results of {{ side.name }}},
-  publisher = {QED},
-  url = {{ "{" }}{{ side.url }}{{ "}" }}
-}</pre>
+          <pre>{{ side.bibtex }}</pre>
           <p><a href="{{ side.page }}/cite.bib">BibTeX</a> <span aria-hidden="true">·</span> <a href="{{ side.page }}/cite.json">CSL-JSON</a></p>
         </details>
         <p class="pf-links"><a href="{{ side.page }}/feed.xml">Atom feed</a> <span aria-hidden="true">·</span> <a href="/api/v1/accounts/{{ side.key }}">JSON</a></p>

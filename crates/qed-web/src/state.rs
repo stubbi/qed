@@ -54,6 +54,8 @@ pub struct AppState {
     avatar_fetches: Mutex<HashMap<crate::avatar::AvatarOwner, Instant>>,
     /// Pictures decoded at once: a few at a time bound the memory an upload or a fetch needs.
     pub avatar_decodes: Arc<tokio::sync::Semaphore>,
+    /// How many pictures the process fetches from GitHub, an hour and at once.
+    pub avatar_budget: crate::avatar::budget::FetchBudget,
 }
 
 /// Pictures QED decodes at the same time.
@@ -112,6 +114,7 @@ impl AppState {
             claim_checks: Mutex::new(HashMap::new()),
             avatar_fetches: Mutex::new(HashMap::new()),
             avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
+            avatar_budget: crate::avatar::budget::FetchBudget::default(),
         }
     }
 
@@ -160,6 +163,14 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         let wait = if ok { AVATAR_WEEK } else { AVATAR_RETRY };
         m.insert(fetch_key(owner), Instant::now() + wait);
+    }
+
+    /// A fetch of `owner`'s picture was skipped by a limit: the next page read may try again.
+    pub fn avatar_fetch_skipped(&self, owner: &crate::avatar::AvatarOwner) {
+        self.avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fetch_key(owner));
     }
 
     /// Home and status counts, cached for 60 seconds.

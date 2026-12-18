@@ -541,7 +541,11 @@ async fn the_site_the_api_and_mcp() {
         (
             Kind::Verified,
             Scope::Following(someone),
-            vec![("web_projects_repo_owner", ""), PER_PROJECT],
+            vec![
+                ("web_projects_repo_owner", ""),
+                ("web_projects_owner", ""),
+                PER_PROJECT,
+            ],
         ),
         (
             Kind::Verified,
@@ -563,11 +567,16 @@ async fn the_site_the_api_and_mcp() {
                 PER_PROJECT,
             ],
         ),
+        // Checked again starts from the scope's projects: each one's newest builds, and each
+        // build's newest runs. It never walks every run of QED.
         (
             Kind::CheckedAgain,
             Scope::Following(someone),
             vec![
-                ("web_verifications_finished", "finished_at <="),
+                ("web_projects_repo_owner", ""),
+                ("web_projects_owner", ""),
+                ("web_builds_project_recent", "created_at <="),
+                ("web_verifications_build_recent", "build_id ="),
                 (
                     "web_theorems_project_listed_new",
                     "first_verified_at < v.started_at",
@@ -578,8 +587,10 @@ async fn the_site_the_api_and_mcp() {
             Kind::CheckedAgain,
             Scope::You(someone),
             vec![
+                ("web_projects_repo_owner", ""),
                 ("web_projects_owner", ""),
-                ("web_verifications_finished", "finished_at <="),
+                ("web_builds_project_recent", "created_at <="),
+                ("web_verifications_build_recent", "build_id ="),
                 (
                     "web_theorems_project_listed_new",
                     "first_verified_at < v.started_at",
@@ -621,6 +632,12 @@ async fn the_site_the_api_and_mcp() {
             scanned.is_empty(),
             "{kind:?} for {scope:?} scans {scanned:?}:\n{plan}"
         );
+        if kind == Kind::CheckedAgain {
+            assert!(
+                !scans.iter().any(|(i, _)| i == "web_verifications_finished"),
+                "{kind:?} for {scope:?} walks every run of QED: {scans:#?}"
+            );
+        }
     }
     // A profile's numbers, activity and most used results: per project, never over every
     // result or project.

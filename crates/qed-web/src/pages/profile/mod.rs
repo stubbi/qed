@@ -364,6 +364,8 @@ pub struct Side {
     pub key: String,
     /// The page is rendered for its owner.
     pub own: bool,
+    /// The `@misc` entry of `cite.bib`.
+    pub bibtex: String,
 }
 
 /// A tab of the main column.
@@ -491,6 +493,7 @@ async fn side(st: &AppState, who: &Who, own: bool) -> Result<Side, PageError> {
         facts,
         key: who.login.to_ascii_lowercase(),
         own,
+        bibtex: cite::entry(st, who),
     })
 }
 
@@ -561,7 +564,8 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
     let same_as: Vec<String> = side
         .facts
         .iter()
-        .filter(|f| matches!(f.label, "GitHub" | "ORCID iD" | "Website"))
+        // Accounts QED can name: GitHub and ORCID. A website is the owner's own claim.
+        .filter(|f| matches!(f.label, "GitHub" | "ORCID iD"))
         .filter_map(|f| f.href.clone())
         .collect();
     let mut entity = serde_json::json!({
