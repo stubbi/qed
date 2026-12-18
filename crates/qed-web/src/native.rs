@@ -179,7 +179,7 @@ pub(crate) async fn push_reply(
     if !limit.allowed {
         return Err(ApiError::limited(&limit, "draft uploads an hour"));
     }
-    let (id, created) = native::enqueue(&state.db, owner, project, revision)
+    let (id, created) = native::enqueue(&state.db, owner, project, revision, "native")
         .await
         .map_err(api_error)?;
     Ok((draft_reply(state, owner.id, id).await?, created))

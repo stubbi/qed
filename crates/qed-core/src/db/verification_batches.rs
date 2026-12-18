@@ -271,7 +271,7 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
             .await?;
             if !served {
                 let toolchain = revision.toolchain().to_string();
-                drop(tx);
+                tx.rollback().await?;
                 crate::db::toolchains::record_demand(
                     pool,
                     &toolchain,
@@ -768,8 +768,6 @@ mod tests {
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
     }
 
-    /// A statement pair's job carries its account and environment, the key a pair group claims
-    /// by (ADR 0046); a same-name pair's job carries none.
     #[tokio::test]
     async fn a_refused_source_toolchain_is_counted_without_a_batch() {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -846,8 +844,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batches, 0);
+        // The quota counters read these rows, so a refusal spends none of the client's allowance.
+        let items: i64 = sqlx::query_scalar("select count(*) from verification_batch_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(items, 0);
     }
 
+    /// A statement pair's job carries its account and environment, the key a pair group claims
+    /// by (ADR 0046); a same-name pair's job carries none.
     #[tokio::test]
     async fn only_a_statement_pair_gets_a_group_key() {
         let Some(pool) = crate::db::testdb::pool().await else {

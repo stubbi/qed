@@ -114,7 +114,8 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         "theorem Discovery.fixtureProof : True := trivial".into(),
         None,
     )?;
-    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let (draft, _) =
+        native::enqueue(&db.pool, &account, "source-project", &revision, "native").await?;
     let verification: Uuid = sqlx::query_scalar(
         "insert into verifications
             (candidate_id, verifier_version, started_at, finished_at, result,

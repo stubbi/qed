@@ -142,19 +142,21 @@ pub const OWNER_ACTIVE: &str = concat!(
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
-/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`.
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. `via` (`native` or `learn`)
+/// only labels the toolchain demand of a refusal.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
     project: &str,
     revision: &Revision,
+    via: &str,
 ) -> Result<(Uuid, bool), Error> {
     let active: i64 = sqlx::query_scalar(OWNER_ACTIVE)
         .bind(owner.id)
         .fetch_one(pool)
         .await?;
     let priority = share_priority(active, OWNER_SHARE);
-    enqueue_at(pool, owner, project, revision, priority, &json!({})).await
+    enqueue_at(pool, owner, project, revision, priority, &json!({}), via).await
 }
 
 /// [`enqueue`] at the interactive `priority` the caller chose, with `extra` in the payload of the
@@ -172,6 +174,7 @@ pub async fn enqueue_at(
     revision: &Revision,
     priority: i32,
     extra: &Value,
+    via: &str,
 ) -> Result<(Uuid, bool), Error> {
     if !is_name(project) {
         return Err(Error::InvalidName);
@@ -236,8 +239,8 @@ pub async fn enqueue_at(
     if !supported {
         // Nothing of this attempt stays: roll the project and its name back, and keep only the
         // ask, so the toolchains page can show what people want served (ADR 0052).
-        drop(tx);
-        crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), "native")
+        tx.rollback().await?;
+        crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), via)
             .await?;
         return Err(Error::UnsupportedToolchain);
     }
@@ -651,6 +654,10 @@ pub async fn browser_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attestation::{InputFile, SourceSubject};
+    use crate::db::native_graph;
+    use crate::db::record::{self, DeclarationRow};
+    use crate::run::StepVerdict;
 
     #[tokio::test]
     async fn a_refused_toolchain_is_counted_and_leaves_no_project() -> anyhow::Result<()> {
@@ -675,7 +682,7 @@ mod tests {
         let unserved = "leanprover/lean4:v4.99.0-rc1";
         let revision = Revision::new(unserved.into(), "theorem t : True := trivial".into(), None)?;
         for _ in 0..2 {
-            let refused = enqueue(&pool, &owner, "proj", &revision).await;
+            let refused = enqueue(&pool, &owner, "proj", &revision, "native").await;
             assert!(matches!(refused, Err(Error::UnsupportedToolchain)));
         }
         let rows: Vec<(String, Option<Uuid>, String)> =
@@ -693,10 +700,6 @@ mod tests {
         assert_eq!(kept, 0);
         Ok(())
     }
-    use crate::attestation::{InputFile, SourceSubject};
-    use crate::db::native_graph;
-    use crate::db::record::{self, DeclarationRow};
-    use crate::run::StepVerdict;
 
     #[tokio::test]
     async fn pending_archives_skip_drafts_and_receipts_and_resume_after_unfinished_batches()
@@ -820,7 +823,7 @@ mod tests {
             .bind(revision.toolchain())
             .execute(&pool)
             .await?;
-        let (candidate, _) = enqueue(&pool, &alice, "research", &revision).await?;
+        let (candidate, _) = enqueue(&pool, &alice, "research", &revision, "native").await?;
         assert!(matches!(
             publish(&pool, alice.id, candidate, Uuid::new_v4()).await,
             Err(Error::VerificationChanged)
@@ -1123,9 +1126,13 @@ mod tests {
         );
         let mut sent = Vec::new();
         for n in 0..5 {
-            sent.push(enqueue(&pool, &agent, "flood", &nth_draft(n)?).await?.0);
+            sent.push(
+                enqueue(&pool, &agent, "flood", &nth_draft(n)?, "native")
+                    .await?
+                    .0,
+            );
         }
-        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?).await?;
+        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?, "native").await?;
         let mut priorities = Vec::new();
         for &c in &sent {
             priorities.push(priority_of(&pool, c).await?);
@@ -1168,8 +1175,8 @@ mod tests {
             return Ok(());
         };
         let owner = sender(&pool, "client").await?;
-        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?, "native").await?;
+        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?, "native").await?;
         sqlx::query("update jobs set state = 'done', finished_at = now() where kind = 'verify'")
             .execute(&pool)
             .await?;
@@ -1202,8 +1209,8 @@ mod tests {
                 .execute(&pool)
                 .await?;
         }
-        enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(0)?, "native").await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(1)?, "native").await?;
         let swept = |c: Uuid| {
             sqlx::query_scalar::<_, i32>("select priority from jobs where idempotency_key = $1")
                 .bind(format!("verify:{c}:sweep:0"))
