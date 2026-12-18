@@ -31,6 +31,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
 | Learn course page | Changed 2026-12-18 | Title, one line, one button and a sample certificate, then the episodes with one Up next row; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-course-page-design.md) |
 | Learn episode page | Changed 2026-12-18 | Title and facts, the video, then one folding row per task with the first unsolved one open, and the next episode; each task also on its own page; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md) |
+| Learn episode layouts | Changed 2026-12-18 | Side by side at 1200 px and wider, chosen with a switch and remembered; a playing video keeps playing in the lower right corner while the stacked page scrolls; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md) |
 | Learn hints | Changed 2026-12-18 | Up to three hints that open in order, from a direction to the answer, replacing the one folded hint; see [Learn](#learn) |
 
 ## Character
@@ -526,7 +527,7 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   episode is done (every task solved, or watched when it has none), an inner square when
   started. Rows show none until there is progress, and an episode not started shows none.
 - **Episode page.** Changed on 2026-12-18 ([spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md),
-  section 1). Stacked at every width, up to 1000 px wide. One line: the course name on the
+  section 1). Stacked by default, up to 1000 px wide (Side by side, below, is the other layout). One line: the course name on the
   left, the previous and next codes (`← 1.1`, `1.3 →`) on the right. The title (IBM Plex Sans
   600, up to 36 px), one line of facts `{code} · {n} min · {k} tasks`, then the video, or a
   placeholder of the same size that says it is not out yet. Under it **Chapters**, folded, and
@@ -599,6 +600,28 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   (changed on 2026-12-18; the title above the video carries the name, so the button may cover
   the poster's). YouTube loads from
   `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
+- **Side by side.** Spec section 2, changed on 2026-12-18. At 1200 px and wider, on an episode
+  with tasks, the top line ends with a two-option switch **Stacked | Side by side** (13 px, 1 px
+  rule, 2 px radius, the chosen option in ink). Side by side, the page grows to 1360 px: the
+  title and facts line run across the full width, then the video, its Chapters and Mark as
+  watched in a column of 54 %, held at the top while the tasks scroll beside it, 40 px apart. The
+  first task row has no rule above and no top padding, so its title starts level with the
+  video's top edge. The choice is kept in `localStorage` (`qed-learn:layout`) for every episode.
+  Stacked is the default; below 1200 px, on an episode without tasks, and without a script the
+  switch is not shown and the page is stacked.
+- **Corner player.** Spec section 4, changed on 2026-12-18. Stacked layout only. While the video
+  plays and its box has scrolled fully out of view, the same player is fixed in the lower right
+  corner, 300 px wide (200 px up to 600 px), 16 px from the edges and above the safe area, with
+  a shadow and a 44 px bar under it on the surface: **{code} at m:ss**, **Back to video** and a
+  close button named **Close player**. The iframe stays where it is in the document and only
+  its box changes to fixed position, so the video does not reload or lose its place; its place
+  keeps its height. Playing is the player's own state from YouTube's iframe messages (playing
+  or buffering); a paused or ended video does not float. Back to video scrolls up and gives the
+  player focus; Close player and Escape pause it and return it. It slides in over 0.2 s, and
+  appears without motion when motion is reduced. Its bar comes after the page content in
+  focus order. Above an open on-screen keyboard it rises with the visual viewport, and when it
+  would cover the Check button of the task the learner is in, it moves up above the button, or
+  goes back into its place if there is no room.
 - **Certificate.** A4 on its side (297 by 210 mm), light paper: the mark and the ID, a rule, the holder's name in
   STIX, the course with the square, its scope, then tasks solved, Lean version, date and where to
   check it. No signature and no seal: the evidence is the list of checks under it, each with its
