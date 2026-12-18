@@ -235,6 +235,8 @@ same pull request.
   `POST /internal/indexnow`. Nothing calls it yet (#302).
 - Native releases and their proof pages (`/r/…`) are not in the sitemaps and have no Markdown copy
   yet (#303).
+- `/.well-known/security.txt` (`seo::security_txt`, RFC 9116) names the reporting channel of
+  `SECURITY.md`. When that channel changes, both change in the same pull request.
 
 ### Structured data
 
