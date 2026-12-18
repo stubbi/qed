@@ -462,6 +462,9 @@ async fn a_certificate_from_before_the_record_still_renders() -> anyhow::Result<
     assert!(!b.contains(">Record</h2>"), "{b}");
     assert!(b.contains(">What QED checked</h2>"));
     assert!(b.contains("<a href=\"/api/v1/log/entries/9\">log entry 9</a>"));
+    // Each task links its own page, which opens it without JavaScript.
+    assert!(b.contains(&format!("<a href=\"{COURSE}/C.3/1\">")), "{b}");
+    assert!(!b.contains("#task-"), "{b}");
     let r = site
         .req("GET", "/certificates/C7K3-M9P2.json", &[], None)
         .await;

@@ -171,7 +171,7 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
                 .take(5)
                 .map(|t| {
                     let (ep, n) = t.rsplit_once('.').unwrap_or((t, "1"));
-                    (t.clone(), format!("{base}/{ep}#task-{n}"))
+                    (t.clone(), format!("{base}/{}/{n}", util::seg(ep)))
                 })
                 .collect();
             PartView {
@@ -412,7 +412,7 @@ pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
     let (title, href) = match task {
         Some((e, n, t)) => (
             t.title.clone(),
-            format!("/learn/{}/{}#task-{n}", c.slug, util::seg(&e.code)),
+            format!("/learn/{}/{}/{n}", c.slug, util::seg(&e.code)),
         ),
         None => (s.task.clone(), format!("/learn/{}", c.slug)),
     };

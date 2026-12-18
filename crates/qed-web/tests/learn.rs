@@ -639,6 +639,14 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
         )
         .await;
     assert!(claim.body.contains("0 of 1"), "{}", claim.body);
+    // A task left to solve links its own page.
+    assert!(
+        claim
+            .body
+            .contains(&format!("<a href=\"{COURSE}/0.1/1\">Task 0.1.1</a>")),
+        "{}",
+        claim.body
+    );
     let early = post(
         &site,
         &format!("{COURSE}/certificate"),
