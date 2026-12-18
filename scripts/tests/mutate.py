@@ -400,6 +400,8 @@ MUTATIONS = [
     ("the qualification runs the corpora without bubblewrap", "scripts/qualify-environments.sh",
      '    with_bwrap --env "QED_TEST_ENV=$file"', '    as_step --env "QED_TEST_ENV=$file"',
      "test_qualify_environments"),
+    ("the qualification runs the corpora when bubblewrap does not start", "scripts/qualify-environments.sh",
+     '|| fail "bubblewrap does not start a sandbox in $ref"', '|| true', "test_qualify_environments"),
     ("CI does not qualify new environments", CI,
      'run: scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"',
      'run: "true"', "test_qualify_environments"),

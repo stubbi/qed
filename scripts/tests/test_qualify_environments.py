@@ -30,6 +30,10 @@ if [[ "$*" == *'cargo test'* ]]; then
 fi
 [[ "$*" == *'--network none'* && "$*" == *'--read-only'* ]] || exit 64
 file="${*: -1}"
+if [[ "$*" == *'--entrypoint /usr/bin/bwrap'* ]]; then
+  [[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* && "${NO_BWRAP:-}" != 1 ]] || exit 1
+  exit 0
+fi
 if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
   [[ "$*" == *'--user 65534:65534'* && "$*" == *'--cap-drop ALL'* && "$*" != *'SYS_ADMIN'* ]] || exit 64
   env="${file##*/env-}"; env="${env%.json}"
@@ -119,7 +123,7 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.qualified(), ["v4.35.0-core", "v4.37.1-core"])
         for env in ("v4.35.0-core", "v4.37.1-core"):
-            self.assertIn(f"{env} Init kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB", result.stdout)
+            self.assertIn(f"{env} Init kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB, {{}}", result.stdout)
             self.assertIn(f"replay log of {env}", result.stdout)
             self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
         edited = self.commit({"4.36.0": environment("4.36.0", ("lean-default", "nanoda", "con-ron"))})
@@ -158,6 +162,13 @@ class QualifyEnvironments(unittest.TestCase):
         result = self.qualify(self.base, head, EXIT_AFTER_RECORD="v4.35.0-core")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("qualification failed in v4.35.0-core", result.stderr)
+
+    def test_stops_before_the_corpora_when_bubblewrap_does_not_start(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, NO_BWRAP="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bubblewrap does not start a sandbox in qed-verify:test", result.stderr)
+        self.assertNotIn("QED_TEST_ENV=", self.calls.read_text())
 
     def test_a_failed_attack_fails_the_qualification_with_its_log(self):
         head = self.commit({"4.35.0": environment("4.35.0"), "4.37.1": environment("4.37.1")})

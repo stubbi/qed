@@ -80,11 +80,17 @@ as_step() {
   confined --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 "$@"
 }
 # Root with Docker's default capabilities and CAP_SYS_ADMIN, which bubblewrap needs to make the
-# namespaces and mounts of a sandbox.
+# namespaces and mounts of a sandbox. A fresh /proc cannot be mounted over Docker's masked paths.
 with_bwrap() {
   confined --user 0:0 --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
-    --security-opt apparmor=unconfined "$@"
+    --security-opt apparmor=unconfined --security-opt systempaths=unconfined "$@"
 }
+# Without a working bubblewrap the corpora would run their steps unconfined and fail for that, so
+# the sandbox a step gets must start first (the namespaces of `bwrap_argv` in
+# crates/qed-verify/src/local.rs).
+with_bwrap --entrypoint /usr/bin/bwrap "$ref" --unshare-pid --unshare-ipc --unshare-uts \
+  --unshare-cgroup-try --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev \
+  --proc /proc --tmpfs /tmp /bin/true || fail "bubblewrap does not start a sandbox in $ref"
 
 # Writes the Init replay, the attack corpus and the statement corpus of <env> to $work/logs.
 qualify() {
@@ -126,10 +132,10 @@ for env in "${envs[@]}"; do
   echo "::group::$env: attack and statement corpora"
   cat "$work/logs/$env.tests.log" 2>/dev/null || true
   echo "::endgroup::"
-  # Each step of the Init replay: verdict, wall and CPU time, peak memory.
+  # Each step of the Init replay: verdict, wall and CPU time, peak memory, and what it recorded.
   jq -r --arg env "$env" '.steps[] | "\($env) Init \(.name): \(.verdict), counts \(.counts), "
     + "\(.wall_ms / 1000 | floor) s wall, \(.cpu_ms / 1000 | floor) s CPU, "
-    + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs.checked_export_sha256 // .outputs.export_sha256 // "-")"' \
+    + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs | tojson)"' \
     "$work/logs/$env.replay.json" 2>/dev/null || echo "$env: no Init replay record"
   grep -E '^test result:' "$work/logs/$env.tests.log" 2>/dev/null | sed "s/^/$env /" || true
 done
