@@ -2088,7 +2088,7 @@ pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiEr
             qed_core::read::owners::results(&st.db, &ids)
                 .await?
                 .iter()
-                .map(|(row, _)| theorem_ref(st, &row.project_slug, &row.name))
+                .map(|(row, _)| item(st, row))
                 .collect()
         }
         None => Vec::new(),
@@ -2244,10 +2244,7 @@ fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
                 run_day: Some(run_day.to_string()),
                 count: Some(*count),
                 more_than: Some(*more_than),
-                first: first
-                    .iter()
-                    .map(|t| theorem_ref(st, &t.project_slug, &t.name))
-                    .collect(),
+                first: first.iter().map(|t| item(st, t)).collect(),
                 ..base(
                     "verified",
                     format!("{n} verified in {} on {run_day}.", named(owner, project)),

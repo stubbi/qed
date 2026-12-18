@@ -380,6 +380,23 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
         .unwrap();
     let pinned = a.get("/ada-l").await.body;
     assert!(pinned.contains("<h2 id=\"pf-pins\">Pinned</h2>"));
+    // The API says what the page says of each pin: its status and the dates of its runs.
+    let api: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/accounts/ada-l").await.body).unwrap();
+    let pins = api["pinned"].as_array().expect("pinned");
+    assert_eq!(pins.len(), 1, "{api}");
+    assert_eq!(pins[0]["status"], "verified");
+    assert!(pins[0]["last_verified_at"].is_string(), "{api}");
+    assert!(pins[0]["first_verified_at"].is_string(), "{api}");
+    // So do the newest results of a feed event.
+    let feed: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/feed?tab=all").await.body).unwrap();
+    let first = feed["events"][0]["first"].as_array().expect("first");
+    assert!(!first.is_empty(), "{feed}");
+    for t in first {
+        assert!(t["status"].is_string(), "{t}");
+        assert!(t["last_verified_at"].is_string(), "{t}");
+    }
 
     // Tabs are links, the current one marked.
     assert!(b.contains("<a href=\"/ada-l\" aria-current=\"page\">Overview</a>"));

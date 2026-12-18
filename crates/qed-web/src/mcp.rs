@@ -329,7 +329,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get a verification run")),
         Tool::new(
             "get_profile",
-            "A profile by handle: a QED account or a GitHub owner with verified results. Returns what the owner wrote about themselves (biography, affiliation, location, website, ORCID iD; their words, not QED's), how many results QED verified for them, how many are conditional, how often other results use them, the date of the last run, pinned results and the canonical address. Use it to find out who stands behind a project or to cite an owner.",
+            "A profile by handle: a QED account or a GitHub owner with verified results. Returns what the owner wrote about themselves (biography, affiliation, location, website, ORCID iD; their words, not QED's), how many results QED verified for them, how many are conditional, how often other results use them, the date of the last run, pinned results with the status and run dates of each, and the canonical address. Use it to find out who stands behind a project or to cite an owner.",
             input::<ProfileArgs>(),
         )
         .with_title("Get a profile")
@@ -337,7 +337,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get a profile")),
         Tool::new(
             "get_feed",
-            "What changed in QED, newest first, 20 events to a page: results first verified, projects checked again (with the run and whether it passed) and new followers. tab all needs no token and shows the whole registry. tab following (what the owners you follow did) and tab you (your own projects and who followed you) need a QED access token in the HTTP Authorization header. Pass next_cursor as after for the next page. Use it to see what is new since your last look.",
+            "What changed in QED, newest first, 20 events to a page: results first verified (the newest two with the status and run dates of each), projects checked again (with the run and whether it passed) and new followers. tab all needs no token and shows the whole registry. tab following (what the owners you follow did) and tab you (your own projects and who followed you) need a QED access token in the HTTP Authorization header. Pass next_cursor as after for the next page. Use it to see what is new since your last look.",
             input::<FeedArgs>(),
         )
         .with_title("Get the feed")
