@@ -327,7 +327,7 @@ gutters.
 | Area | Rule |
 | --- | --- |
 | Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's warm light surface and dark Search action, with a 2 px radius. Placeholder **Search theorems**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
-| Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days, then when the summaries were counted. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
+| Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
 | Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
 | Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |
 | Results | Order tabs, a one-line caption that says what the order is, removable chips for the filters with **Clear all**, then the list. **Show more** appends the next 20. |
@@ -410,7 +410,7 @@ Lean name (JetBrains Mono, the link), then on the right one square with the stat
 verification date. The re-check date is in the hover title and read to screen readers. Then the author's
 docstring in STIX Two Text italic, two lines at most, with no visible label; its source is the hover title. Then the
 Lean statement in a code block, three lines at most: hypotheses in the muted colour, the
-conclusion in full ink. Then field, module, use and **Copy name**. A disproof reads **Disproof of
+conclusion in full ink. Then the project as owner and repository, field, module and use. A disproof reads **Disproof of
 {name}**. A conditional result names its reason, such as **Uses native_decide**, in `#e6c18e`.
 Query words are marked where a word or a part of a Lean name starts. For a query, published QED
 proofs that match come first in their own box, **Published on QED**.
@@ -492,7 +492,7 @@ pages are cached for everyone. A profile says **Claimed** by @handle once its pe
 Every profile has **Follow**, with the number of followers beside it; the script turns it into
 **Following** for someone who follows the page already. Signed in, `/` is Home, and `/home`
 redirects there. Home has three columns, in the document shell. On the left, **Your work**: the
-account, **Your projects** with the kernel strip of each one's latest run, its counts and the date
+account, **Your projects** with the outcome of each one's latest run in words, its counts and the date
 QED last checked it, then **Recent runs** with their outcome in words (Passed, Rejected by one
 kernel, Failed to build, QED fault, Queued, Running), and **Verify a repository**. In the middle,
 the feed in three tabs with their own addresses: **Following** (`/`), **New across QED**
