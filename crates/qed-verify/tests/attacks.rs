@@ -266,7 +266,8 @@ attack!(
     "a07_unsafe_def.lean",
     stmt("Statement.lean"),
     FAIL,
-    "none of the expected theorem names"
+    // The export's inventory keeps unsafe declarations, so the analysis sees the definition.
+    "only a theorem is accepted"
 );
 attack!(
     a07b_implemented_by,
