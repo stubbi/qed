@@ -298,9 +298,7 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
     }
     for &(c, _) in &drafts {
         retry_fault(pool, c).await?;
-    }
-    if let Some(&(r, _)) = drafts.get(1) {
-        refresh_reference(pool, r).await?;
+        refresh_draft(pool, c).await?;
     }
     let requirements =
         serde_json::to_value(s.requirements).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
@@ -366,13 +364,13 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
     tx.commit().await
 }
 
-/// Queue a task's reference draft again when its verification passed before QED recorded what
+/// Queue a learner or reference draft again when its verification passed before QED recorded what
 /// the course's rules compare: closure hashes and the module graph (ADR 0014). Without them every
 /// check of the task would fault. A course draft's verification always has a module graph since,
 /// so a missing one marks an older run. The job asks for the graph this time, and is marked
 /// `refreshed` so that a draft is queued again once at most: should the new run lack the graph
 /// too, its checks fault instead of queueing the draft forever.
-async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
+async fn refresh_draft(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let stale: bool = sqlx::query_scalar(
         "select exists (
@@ -410,7 +408,7 @@ async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::E
         .bind(candidate)
         .execute(&mut *tx)
         .await?;
-        tracing::info!(%candidate, "learn: a reference verified before closure hashes is queued again");
+        tracing::info!(%candidate, "learn: a draft verified before closure hashes is queued again");
     }
     tx.commit().await
 }

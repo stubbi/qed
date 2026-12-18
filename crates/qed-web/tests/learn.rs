@@ -2461,6 +2461,91 @@ async fn rehash(pool: &sqlx::PgPool, candidate: Uuid) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_learner_draft_verified_without_course_evidence_is_refreshed_once() -> anyhow::Result<()>
+{
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = rules_site(&db.pool).await;
+    let (id, guest) = send(&site, "", "0.1.4", "  2 * n").await?;
+    let (candidate, reference, line) = drafts(&db.pool, id).await?;
+    let reference = reference.expect("a reference");
+    let declarations = [
+        ("double", "def", "F", &[][..], &["Nat.mul"][..], line - 1),
+        (
+            "double_two",
+            "theorem",
+            "T",
+            &["propext"][..],
+            &["double"][..],
+            line + 2,
+        ),
+    ];
+    record(&db.pool, reference, "pass", &declarations, "").await?;
+    // The identical learner file passed before course graphs and closure hashes existed.
+    verify(&db.pool, candidate, "double_two", &[], "T").await?;
+    let (old_id, old_attestation): (Uuid, Value) =
+        sqlx::query_as("select id, attestation from verifications where candidate_id = $1")
+            .bind(candidate)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query("update jobs set state = 'done', finished_at = now() where payload->>'candidate' in ($1::text, $2::text)")
+        .bind(candidate)
+        .bind(reference)
+        .execute(&db.pool)
+        .await?;
+
+    let (again, _) = send(&site, &guest, "0.1.4", "  2 * n").await?;
+    assert_eq!(drafts(&db.pool, again).await?.0, candidate);
+    let (state, job, course, refreshed): (String, String, Option<bool>, Option<bool>) =
+        sqlx::query_as(
+            "select c.state, j.state, (j.payload->>'course')::boolean,
+                (j.payload->>'refreshed')::boolean
+         from candidates c join jobs j on j.payload->>'candidate' = c.id::text where c.id = $1",
+        )
+        .bind(candidate)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(
+        (state.as_str(), job.as_str(), course, refreshed),
+        ("queued", "queued", Some(true), Some(true))
+    );
+    let waiting = outcome(&site, &guest, again).await;
+    assert_ne!(waiting["state"], "done", "{waiting}");
+
+    // A worker records fresh evidence. Resubmitting it settles without another refresh.
+    rehash(&db.pool, candidate).await?;
+    record(&db.pool, candidate, "pass", &declarations, "").await?;
+    sqlx::query("update jobs set state = 'done' where payload->>'candidate' = $1::text")
+        .bind(candidate)
+        .execute(&db.pool)
+        .await?;
+    let (done, _) = send(&site, &guest, "0.1.4", "  2 * n").await?;
+    let result = outcome(&site, &guest, done).await;
+    assert_eq!(result["outcome"], "solved", "{result}");
+    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "verified");
+    let unchanged: Value =
+        sqlx::query_scalar("select attestation from verifications where id = $1")
+            .bind(old_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(unchanged, old_attestation);
+    let runs: i64 =
+        sqlx::query_scalar("select count(*) from verifications where candidate_id = $1")
+            .bind(candidate)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(runs, 2);
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reference_verified_without_closure_hashes_is_verified_again() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is required for the course checks");
