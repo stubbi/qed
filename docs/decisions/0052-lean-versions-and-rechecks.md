@@ -65,7 +65,8 @@ A toolchain is the exact string of a `lean-toolchain` file: a release or a relea
 toolchain is **wanted** when one of these pins it:
 
 - the head commit of a tracked project, or a source selection;
-- verification requests from at least three distinct accounts in the last 180 days.
+- verification requests from at least three distinct accounts in the last 180 days. An account
+  counts when it is at least seven days old and not suspended.
 
 Ingest selects whole public catalogues, so the first rule makes nearly every toolchain that a
 public project pins wanted. That is intended: every theorem of every project QED can build.
@@ -74,17 +75,18 @@ A single request does not make a toolchain wanted. This keeps one account from s
 onboardings. Which toolchains are wanted, and by how many candidates, is a query.
 
 QED onboards wanted toolchains (decision 3) in order of the candidates waiting for each. It starts
-at most `QED_ONBOARD_PER_WEEK` (default 2) a week. A request on a wanted toolchain that is not
-served yet is no longer refused. It becomes `pending_toolchain`, with the toolchain and its place in
-the order. This is a new pending state beside ADR 0025's `pending_resolution` and
-`pending_dependencies`, and it joins the status contract of #175 step 63. It runs when the
-environment serves. A request on a toolchain that is not wanted yet gets the error "QED has no
-environment for …" (`crates/qed-worker/src/verify.rs`), which now also says how many more requests
-would make it wanted.
+at most `QED_ONBOARD_PER_WEEK` (default 2) a week. A request on a release or release candidate that
+is not served yet is no longer refused, whether the toolchain is wanted yet or not. It becomes
+`pending_toolchain` and counts as demand. Its status names the toolchain and says either how many
+more accounts would make it wanted or its place in the onboarding order. This is a new pending
+state beside ADR 0025's `pending_resolution` and `pending_dependencies`, and it joins the status
+contract of #175 step 63. It runs when the environment serves. When the gate of decision 3 fails
+and the toolchain becomes `unsupported`, held requests stay held and show the reason. They run if a
+later gate passes, and their owner can withdraw them at any time.
 
-Nightly toolchains and forks of Lean are out of scope. A request on one is recorded as
-`unsupported` with that reason. It still counts as demand, so that the scope can be revisited with
-numbers.
+Nightly toolchains and forks of Lean are out of scope. A request on one is refused with that reason
+("QED has no environment for …", `crates/qed-worker/src/verify.rs`) and recorded as `unsupported`.
+It still counts as demand, so that the scope can be revisited with numbers.
 
 This decision covers core environments: the toolchain and no library. A candidate that imports
 Mathlib also needs a library for its toolchain and Mathlib commit. Libraries come from the registry
@@ -104,21 +106,11 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
 
    Each kernel binary gets its `qed.kernel-build/v1` identity.
 2. Export T's `Init` and `Lean`, and write T's reference table (`qed-verify reference`).
-3. Choose the counted kernels. A kernel counts on T only if one of these holds:
-   - it was built for T;
-   - T and the toolchain it was built for use the same export format version, and every constant its
-     built-in support names has the same `closure_sha256` in both. `closure_sha256` covers each
-     constant and everything it refers to (`docs/verification.md`, "Hashes"), so a changed
-     `Decidable.intro` under an unchanged `Nat.mod` shows. The list of special-cased constants comes
-     from the kernel's source. For each kernel a test reads the source files of its built-in support
-     at the pinned commit, collects every constant name they mention, and fails when one is missing
-     from the list. Names built in code escape such a test, so a second one runs fixtures that
-     change each special-cased definition in a copy of T's `Init` and requires the kernel to stop
-     counting.
-
-   The second rule lets the v4.36 export kernels count on a later release that left those
-   definitions unchanged. It is new trust surface with its own attack fixtures. Every other kernel
-   that starts runs as advisory.
+3. Choose the counted kernels. A kernel counts on T only if it was built for T. From v4.35.0 on,
+   Lean releases ship their own kernels, exporter and comparator, so each release brings a full
+   counted set. Every other kernel that starts runs as advisory. Counting a kernel built for
+   another toolchain, where the definitions its built-in support relies on are unchanged, is left
+   open: no test is known that would catch a constant missing from such a list.
 4. Run the attack corpus and the good fixtures on the proposed profile. The gate passes when every
    attack is refused, every good fixture passes, and the counted set meets the listing rule: T's own
    checker and a kernel of another family.
@@ -128,9 +120,10 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
    review. The merge train merges it after the checks. A person reviews policy. No person writes a
    verdict.
 
-The goal is a serving environment within 14 days of a toolchain becoming wanted. An alert fires
-when a wanted toolchain has waited longer. The queue length is a metric. If it grows, raise
-`QED_ONBOARD_PER_WEEK` or the review capacity.
+The goal is a serving environment within 14 days of a toolchain becoming wanted. An alert fires when
+a wanted toolchain has waited longer. The toolchains already wanted when the pipeline ships (#258)
+are a backlog with a dated plan of their own, and the alert starts after it is cleared. The queue
+length is a metric. If it grows, raise `QED_ONBOARD_PER_WEEK` or the review capacity.
 
 The same gate (steps 3 to 5) applies to every later change of a profile: a new kernel build for a
 served toolchain is used only after it passes. When the attack corpus grows, or the verifier's
@@ -177,7 +170,8 @@ avoid confusion with advisory kernels. A record holds:
 A record lands through a pull request, as policy does. Records are never edited. A correction is a
 new record that supersedes the old one, and `relist` (decision 6) runs again for both scopes. A
 record that withdraws a defect runs `relist` again only for declarations whose current status that
-record's `relist` set. It never passes over a later run of the same subject. Each record is appended
+record's `relist` set. It never passes over a later run of the same subject, and it still removes
+the builds of every other active record. Each record is appended
 to the hash-chained log (ADR 0003), so anyone can check when QED knew of a defect and what it did
 about it.
 
@@ -187,7 +181,9 @@ about it.
 this ADR changes either. A theorem's status is derived from them by the listing rule
 (`listing.rs`), which is policy. Today the worker stores the status once, when it records the run. A
 defect record changes the policy, so a new worker job, `relist`, runs the same `listing.rs` rule
-again on the stored kernel results, with the affected kernels removed, and stores the new status. No
+again on the stored kernel results and stores the new status. It always removes the builds of
+every active record, of any effect, whose scope covers the declaration, never only those of the
+record that started it. A record is active until a later record supersedes or withdraws it. No
 person and no hand-written query sets a status. A migration adds `rechecking` to
 `theorems_status_check`.
 
@@ -223,10 +219,12 @@ can make `native_decide`'s axiom prove a false statement. Its record has the sco
 `native_decide`'s axiom", and those `conditional` declarations are handled as for the exporter
 above.
 
-**`may_reject` and `may_fault`.** No listing changes. Once `fixed_by` names a fix for T, or T's
-profile no longer counts the affected kernel, decision 7 queues the failed and faulted candidates in
-scope again, at background priority. Something wrongly refused can then be listed. Before that, a
-re-run would repeat the same result, so none is queued.
+**`may_reject` and `may_fault`.** `relist` judges the declarations in scope without the affected
+builds. A declaration whose remaining stored results meet the rule is listed again, with no run.
+This is how a wrong rejection by a new kernel (decision 8) is undone. For the others, once
+`fixed_by` names a fix for T, or T's profile no longer counts the affected kernel, decision 7 queues
+the failed and faulted candidates in scope again, at background priority. Before that, a re-run
+would repeat the same result, so none is queued.
 
 ### 7. Re-checks
 
@@ -238,7 +236,7 @@ build, a patched own checker, the exporter, the comparator, the verifier's trust
 image. Succession is a chain: E, S1, S2 and so on, one reason per link. A re-check of a run in E
 runs in the newest link of E's chain, and its scope is the union of the scopes of the links between.
 
-This amends two rules of `docs/verification.md`, "Re-verification":
+This amends three rules of `docs/verification.md`, "Re-verification":
 
 - A run in another environment changes no listing. Now a run in a later link of the chain of the
   listing's environment, of the same subject, lists and takes back as a run in the same environment
@@ -248,18 +246,23 @@ This amends two rules of `docs/verification.md`, "Re-verification":
 - Each new environment of a toolchain gets a sweep. A successor gets none. Its runs come from
   `recheck` jobs and the strengthen pass alone, within their budget. Other new environments keep the
   sweep.
+- A fault changes no listing. Now a second fault of a counted kernel in a strengthen or `recheck`
+  run on a listed declaration makes it `rechecking` (decision 8).
 
 **Paths.** A re-check takes the cheapest path that is enough, and every path ends in an attestation:
 
 1. **Relist.** Decision 6, a stored-results job with no run.
 2. **Kernel only.** Only for a defect whose `affects` names kernel builds alone, on an
-   export-profile run. The trusted side reads the earlier run's raw export, its own-declaration
-   inventory and its describe lines from the blob store, each matched against the hash in that run's
-   attestation. It has each kernel's checked export derived again with the same filters
-   (`standard_axioms_only`, unsafe and partial), in a sandboxed step as today, and requires each to
-   match the recorded `checked_export_sha256`. The trusted side reads only the hashes. Then every
-   counted kernel of S runs on it. No build runs. The attestation names the earlier run and the
-   hashes it reused, and the verdict comes from S's kernels alone.
+   export-profile run, and only when every link of the chain between the run's environment and S
+   changed kernel builds alone. A link that changed the exporter, the comparator, the verifier's
+   trusted side or the image sends the run to path 3, because the earlier export may rest on it. The
+   trusted side reads the earlier run's raw export, its own-declaration inventory and its describe
+   lines from the blob store, each matched against the hash in that run's attestation. It has each
+   kernel's checked export derived again with the same filters (`standard_axioms_only`, unsafe and
+   partial), in a sandboxed step as today, and requires each to match the recorded
+   `checked_export_sha256`. The trusted side reads only the hashes. Then every counted kernel of S
+   runs on it. No build runs. The attestation names the earlier run and the hashes it reused, and
+   the verdict comes from S's kernels alone.
 
    This amends ADR 0023's rule that a re-run of judged inputs rebuilds from source, for this path
    only. The defect is in a kernel, so the build and the export are not in question, and both were
@@ -294,7 +297,8 @@ it makes a kernel-only run in S, as in decision 7, path 2. It runs only the coun
 that have no result on the same checked export (by `checked_export_sha256`) in the earlier run.
 Results are matched by `qed.kernel-build/v1` digest and binary SHA-256, never by kernel name, so a
 new build of lean4lean runs even though E's lean4lean has a result. A result from a binary that a
-defect record affects is never reused.
+defect record affects is never reused. Where the inputs of path 2 were not kept, the pass skips the
+declaration: it only adds evidence, so it never falls back to a full run.
 
 The run's attestation names the earlier run and the reused kernel results. The combined acceptance
 set is judged under S's profile only, and only when every counted kernel of S has a result on that
@@ -333,8 +337,6 @@ images that no longer reproduce and builds that differ.
   profile, and for any kernel defect on two-kernel profiles.
 - Release candidates multiply environments. The demand rule limits this to the ones tracked projects
   or several accounts pin.
-- Decision 3's rule of equal closure hashes is new trust surface. It gets its own fixtures and the
-  second reviewer.
 - A `may_accept` defect can take many declarations out of search for a while. That follows principle
   1: QED does not call verified what its current policy would not list.
 - New surfaces: `/toolchains`, the `rechecking` status, `defects` and `recheck` fields on theorem
@@ -349,12 +351,12 @@ images that no longer reproduce and builds that differ.
 - **Re-run everything a defect touches.** It is correct but expensive. `relist` shows that a defect
   in one kernel outside the own family needs no run on a six-kernel profile.
 - **Count newer kernels on older exports.** Not shown sound. QED measured refusals on v4.33.1, and
-  #258 reports one on v4.34 (Context). Decision 3 allows it only where closure hashes show the
-  definitions equal.
+  #258 reports one on v4.34 (Context).
 
 ## Left open
 
 - Nightly toolchains and forks of Lean (decision 2).
+- Counting a kernel on a toolchain it was not built for (decision 3).
 - A signal that a listed project still builds on the latest release (decision 1).
 - Retention of kept exports, after the measurement in decision 7.
 - Whether a defect record should notify the project's owner by email or webhook.
@@ -364,10 +366,10 @@ images that no longer reproduce and builds that differ.
 Each step is one pull request:
 
 1. `toolchain_demand` query and `/toolchains` page, API and MCP (decision 2), read only.
-2. `pending_toolchain` state, and the error that says what would make a toolchain wanted
-   (decisions 2 and 4).
-3. Onboarding pipeline and the closure-hash rule, with v4.34.1 and v4.35.0 as its first two
-   toolchains (decision 3, #258).
+2. `pending_toolchain` state for held requests, with the accounts still needed (decisions 2
+   and 4).
+3. Onboarding pipeline, with v4.34.1, v4.35.0 and v4.37.1 as its first toolchains (decision 3,
+   #258).
 4. `defects` table, log entries and the first scope predicates (decision 5).
 5. Run kernel table, `relist` job, the `rechecking` status and its migration (decision 6).
 6. Successor chains, the amended take-back rule and the sweep exception in `docs/verification.md`
