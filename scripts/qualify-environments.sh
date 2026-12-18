@@ -12,8 +12,8 @@
 # Both corpora are built with the Rust image of the verify image's own build stage. Everything runs
 # in the verify image with no network and a read-only root. The Init replay runs as the step user.
 # The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
-# check that the sandbox contains what they write. Bubblewrap needs root and CAP_SYS_ADMIN there,
-# so the corpora get both, in a container of their own. The environments run side by side.
+# check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
+# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The environments run side by side.
 # Run it from the repository's root:
 #
 #   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
@@ -79,10 +79,11 @@ confined() {
 as_step() {
   confined --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 "$@"
 }
-# Root with Docker's default capabilities and CAP_SYS_ADMIN, which bubblewrap needs to make the
-# namespaces and mounts of a sandbox. A fresh /proc cannot be mounted over Docker's masked paths.
+# Root with Docker's default capabilities, CAP_SYS_ADMIN, which bubblewrap needs to make the
+# namespaces and mounts of a sandbox, and CAP_NET_ADMIN, to bring up the loopback of its network
+# namespace. A fresh /proc cannot be mounted over Docker's masked paths.
 with_bwrap() {
-  confined --user 0:0 --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+  confined --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt seccomp=unconfined \
     --security-opt apparmor=unconfined --security-opt systempaths=unconfined "$@"
 }
 # Without a working bubblewrap the corpora would run their steps unconfined and fail for that, so
