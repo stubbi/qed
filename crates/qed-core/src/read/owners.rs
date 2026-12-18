@@ -106,7 +106,7 @@ pub struct Summary {
     pub conditional: i64,
     /// Uses of these results by other listed results.
     pub uses: i64,
-    /// When QED last verified any result of these projects.
+    /// When a QED run of any of these projects last finished with a verdict, passed or failed.
     pub last_checked: Option<DateTime<Utc>>,
 }
 
@@ -117,7 +117,8 @@ fn summary_sql() -> String {
                 coalesce(sum(s.conditional), 0)::int8 as conditional,
                 (select coalesce(sum(u.uses), 0)::int8 from web_project_usage u
                  where u.project_id in (select id from ps)) as uses,
-                max(s.last_verified_at) as last_checked
+                (select max(c.checked_at) from web_project_checks c
+                 where c.project_id in (select id from ps)) as last_checked
          from ps join web_project_stats s on s.project_id = ps.id"
     )
 }
@@ -143,35 +144,32 @@ pub const ACTIVITY_DAYS: i64 = 365;
 fn first_sql() -> String {
     format!(
         "with ps as ({OWNED})
-         select min(s.first_verified_at) from ps join web_project_stats s on s.project_id = ps.id"
+         select min(f.day) from ps cross join lateral (
+             select d.day from web_project_days d where d.project_id = ps.id
+             order by d.day limit 1) f"
     )
 }
 
 fn days_sql() -> String {
     format!(
         "with ps as ({OWNED})
-         select (x.at at time zone 'UTC')::date as day, count(*)::int8 as n
-         from ps cross join lateral (
-             -- `offset 0` keeps this a scan per project of web_theorems_project_listed_new,
-             -- never one over every result of the year.
-             select t.first_verified_at as at from theorems t
-             where t.project_id = ps.id and t.status in {LISTED_SQL} and t.visibility = 'public'
-               and t.first_verified_at >= $3
-             offset 0) x
-         group by 1 order by 1"
+         select d.day, sum(d.n)::int8 as n
+         from ps join web_project_days d on d.project_id = ps.id and d.day >= $3
+         group by d.day order by d.day"
     )
 }
 
 /// Results first verified per UTC day, from the day of the profile's first result or a year
 /// before today, whichever is later, to today: one entry per day, days without results too. Empty
-/// when the profile has no result.
+/// when the profile has no result. Read from `web_project_days`, one row per project and day, so
+/// no request counts results.
 pub async fn activity(
     pool: &PgPool,
     logins: &[String],
     native_owner: Option<Uuid>,
 ) -> sqlx::Result<Vec<(NaiveDate, i64)>> {
     let logins = lower(logins);
-    let first: Option<DateTime<Utc>> = sqlx::query_scalar(&first_sql())
+    let first: Option<NaiveDate> = sqlx::query_scalar(&first_sql())
         .bind(&logins)
         .bind(native_owner)
         .fetch_one(pool)
@@ -180,17 +178,14 @@ pub async fn activity(
         return Ok(Vec::new());
     };
     let today = Utc::now().date_naive();
-    let start = first
-        .date_naive()
-        .max(today - TimeDelta::days(ACTIVITY_DAYS - 1));
+    let start = first.max(today - TimeDelta::days(ACTIVITY_DAYS - 1));
     if start > today {
         return Ok(Vec::new());
     }
-    let from = start.and_hms_opt(0, 0, 0).map(|t| t.and_utc());
     let counted: Vec<(NaiveDate, i64)> = sqlx::query_as(&days_sql())
         .bind(&logins)
         .bind(native_owner)
-        .bind(from)
+        .bind(start)
         .fetch_all(pool)
         .await?;
     Ok(dense(start, today, &counted))
@@ -241,23 +236,24 @@ pub async fn most_used(
 
 /// The listed public results `ids`, in that order, each with the number of listed results that
 /// use it. An id that is not listed and public is left out.
+fn results_sql() -> String {
+    format!(
+        "{ROW_SELECT} where t.id = any($1) and t.status in {LISTED_SQL} and t.visibility = 'public'"
+    )
+}
+
+const USES_SQL: &str = "select t.id, u.used_by from theorems t
+     join web_usage_stats u on u.name = t.name where t.id = any($1)";
+
 pub async fn results(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(TheoremRow, i64)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<TheoremRow> = sqlx::query_as(&format!(
-        "{ROW_SELECT} where t.id = any($1) and t.status in {LISTED_SQL} and t.visibility = 'public'"
-    ))
-    .bind(ids)
-    .fetch_all(pool)
-    .await?;
-    let uses: Vec<(Uuid, i64)> = sqlx::query_as(
-        "select t.id, u.used_by from theorems t join web_usage_stats u on u.name = t.name
-         where t.id = any($1)",
-    )
-    .bind(ids)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<TheoremRow> = sqlx::query_as(&results_sql())
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    let uses: Vec<(Uuid, i64)> = sqlx::query_as(USES_SQL).bind(ids).fetch_all(pool).await?;
     Ok(ids
         .iter()
         .filter_map(|id| {
@@ -268,20 +264,24 @@ pub async fn results(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(TheoremRo
         .collect())
 }
 
+fn projects_sql() -> String {
+    format!(
+        "select * from ({PROJECT_SELECT} where p.id in ({OWNED})) x
+         where theorems > 0 order by theorems desc, name"
+    )
+}
+
 /// The public projects of a profile with at least one listed result, largest first.
 pub async fn projects_of(
     pool: &PgPool,
     logins: &[String],
     native_owner: Option<Uuid>,
 ) -> sqlx::Result<Vec<Project>> {
-    sqlx::query_as(&format!(
-        "select * from ({PROJECT_SELECT} where p.id in ({OWNED})) x
-         where theorems > 0 order by theorems desc, name"
-    ))
-    .bind(lower(logins))
-    .bind(native_owner)
-    .fetch_all(pool)
-    .await
+    sqlx::query_as(&projects_sql())
+        .bind(lower(logins))
+        .bind(native_owner)
+        .fetch_all(pool)
+        .await
 }
 
 /// The queries of a profile, for [`plan`].
@@ -291,6 +291,12 @@ pub enum Read {
     First,
     Days,
     MostUsed,
+    /// The rows of chosen results, by id.
+    Results,
+    /// How often each chosen result is used.
+    Uses,
+    /// The projects tab.
+    Projects,
 }
 
 /// The plan of `read` for the owner `login` and the account `owner`, as JSON text, for the
@@ -306,15 +312,29 @@ pub async fn plan(
         Read::First => first_sql(),
         Read::Days => days_sql(),
         Read::MostUsed => most_used_sql(),
+        Read::Results => results_sql(),
+        Read::Uses => USES_SQL.to_owned(),
+        Read::Projects => projects_sql(),
     };
+    if matches!(read, Read::Results | Read::Uses) {
+        // Six ids, as a profile pins at most six results.
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+        return Ok(sqlx::query_scalar::<_, serde_json::Value>(&format!(
+            "explain (format json) {sql}"
+        ))
+        .bind(ids)
+        .fetch_one(conn)
+        .await?
+        .to_string());
+    }
     let explain = format!("explain (format json) {sql}");
     let q = sqlx::query_scalar::<_, serde_json::Value>(&explain)
         .bind(vec![login.to_ascii_lowercase()])
         .bind(Some(owner));
     let q = match read {
-        Read::Days => q.bind(Some(Utc::now() - TimeDelta::days(ACTIVITY_DAYS))),
+        Read::Days => q.bind(Utc::now().date_naive() - TimeDelta::days(ACTIVITY_DAYS)),
         Read::MostUsed => q.bind(6_i64),
-        Read::Summary | Read::First => q,
+        _ => q,
     };
     Ok(q.fetch_one(conn).await?.to_string())
 }

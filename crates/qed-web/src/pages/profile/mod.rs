@@ -548,10 +548,12 @@ async fn badges(st: &AppState, who: &Who) -> Vec<super::certificates::Badge> {
 /// indexed only once QED verified one of its results.
 fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, description: &str) -> Meta {
     let canonical = st.cfg.url(&who.page);
-    let kind = match who.account.as_ref().map(|a| a.kind.as_str()) {
-        Some("organisation") => "Organization",
+    // A GitHub owner nobody claimed may be a person or an organisation, and QED does not know
+    // which, so its entity has no type. An account says what it is.
+    let kind = who.account.as_ref().map(|a| match a.kind.as_str() {
+        "organisation" => "Organization",
         _ => "Person",
-    };
+    });
     let same_as: Vec<String> = side
         .facts
         .iter()
@@ -559,7 +561,6 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
         .filter_map(|f| f.href.clone())
         .collect();
     let mut entity = serde_json::json!({
-        "@type": kind,
         "name": side.name,
         "alternateName": who.login,
         "identifier": who.login,
@@ -571,6 +572,9 @@ fn meta(st: &AppState, who: &Who, side: &Side, path: &str, title: &str, descript
     }
     if !side.biography.is_empty() {
         entity["description"] = serde_json::json!(side.biography);
+    }
+    if let Some(kind) = kind {
+        entity["@type"] = serde_json::json!(kind);
     }
     if !who.fields.affiliation.is_empty() {
         entity["affiliation"] =

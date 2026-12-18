@@ -522,9 +522,186 @@ async fn unclaimed_owners_and_empty_accounts() {
     assert!(p.body.contains("class=\"pf-avatar pf-initials pf-h"));
     assert!(!p.body.contains("src=\"http"));
 
+    // QED does not know whether an owner nobody claimed is a person or an organisation.
+    let ld = between(
+        &p.body,
+        "<script type=\"application/ld+json\">",
+        "</script>",
+    );
+    let ld: serde_json::Value = serde_json::from_str(ld).unwrap();
+    let page = ld["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["@type"] == "ProfilePage")
+        .expect("a ProfilePage");
+    assert_eq!(page["mainEntity"]["name"], "lefttosolve2");
+    assert!(page["mainEntity"].get("@type").is_none(), "{page}");
+
     let (_, _) = account(&db.pool, "new-here", "New Here").await;
     let empty = a.get("/new-here").await;
     check_head("/new-here", &empty, false);
     assert!(empty.body.contains("New Here"));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_failed_check_moves_the_date_of_the_last_check() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let (id, _, _) = ada(&db.pool).await;
+    let logins = vec![
+        "leanprover-community".to_string(),
+        "lefttosolve2".to_string(),
+    ];
+    let before = qed_core::read::owners::summary(&db.pool, &logins, Some(id))
+        .await
+        .unwrap();
+    let verified_before: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select max(last_verified_at) from web_project_stats")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+    // QED checks Mathlib again a day after anything else, and the run fails.
+    let failed: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+             started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select candidate_id, build_id, environment_id, verifier_version,
+                m.at + interval '1 day', m.at + interval '1 day 1 hour', 'fail', kernels,
+                attestation, md5(random()::text), 'qed', kind
+         from verifications v, (select max(finished_at) as at from verifications) m
+         where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
+                             where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
+         returning date_trunc('second', finished_at)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    qed_core::read::stats::refresh(&db.pool).await.unwrap();
+
+    let after = qed_core::read::owners::summary(&db.pool, &logins, Some(id))
+        .await
+        .unwrap();
+    let last = after.last_checked.expect("a last check");
+    assert!(
+        before.last_checked.is_some_and(|b| b < last),
+        "{before:?} {after:?}"
+    );
+    assert_eq!(chrono::SubsecRound::trunc_subsecs(last, 0), failed);
+    // The run verified nothing new, so the verified numbers stay as they were.
+    assert_eq!(
+        (after.verified, after.conditional),
+        (before.verified, before.conditional)
+    );
+    let verified_after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select max(last_verified_at) from web_project_stats")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(verified_after, verified_before);
+
+    let p = a.get("/ada-l").await;
+    let stamp = failed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(p.body.contains(&format!("datetime=\"{stamp}\"")), "{stamp}");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn people_lists_name_each_person_once_across_pages() {
+    use qed_core::db::follows::{followers_page, following_page};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = &db.pool;
+    seed(pool).await;
+    let (ada, _, _) = ada(pool).await;
+    let (grace, _) = account(pool, "grace", "Grace Hopper").await;
+    let noor: uuid::Uuid =
+        sqlx::query_scalar("select id from identities where handle = 'qed:noor'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    // Follows made under an old handle still name the same person.
+    assert!(
+        qed_core::db::follows::follow(pool, ada, "grace")
+            .await
+            .unwrap()
+    );
+    for (follower, old, who) in [
+        (ada, "grace-old", grace),
+        (noor, "ada-old", ada),
+        (grace, "ada-l", ada),
+    ] {
+        sqlx::query(
+            "insert into follows (follower_id, handle, identity_id, created_at)
+             values ($1, $2, $3, now() - interval '1 day')
+             on conflict do nothing",
+        )
+        .bind(follower)
+        .bind(old)
+        .bind(who)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let all: Vec<String> = following_page(pool, ada, None, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.handle)
+        .collect();
+    assert_eq!(all, vec!["grace", "physlib-owner"]);
+    let mut paged = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = following_page(pool, ada, after.as_deref(), 1)
+            .await
+            .unwrap();
+        let Some(p) = page.into_iter().next() else {
+            break;
+        };
+        after = Some(p.handle.clone());
+        paged.push(p.handle);
+    }
+    assert_eq!(paged, all);
+
+    let all: Vec<String> = followers_page(pool, Some(ada), "ada-l", None, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.handle)
+        .collect();
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec!["emmy", "grace", "noor"], "{all:?}");
+    let mut paged = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = followers_page(pool, Some(ada), "ada-l", after.as_deref(), 1)
+            .await
+            .unwrap();
+        let Some(p) = page.into_iter().next() else {
+            break;
+        };
+        after = Some(p.handle.clone());
+        paged.push(p.handle);
+    }
+    assert_eq!(paged, all);
+
+    // The page shows each follower once, newest follow first.
+    let a = app_seeded(pool, |_| {}).await;
+    let list = a.get("/ada-l/followers").await;
+    assert_eq!(
+        list.body.matches("href=\"/noor\"").count(),
+        1,
+        "{}",
+        list.body
+    );
     db.drop().await;
 }

@@ -624,15 +624,16 @@ async fn the_site_the_api_and_mcp() {
                 "web_projects_owner",
                 "web_project_stats_key",
                 "web_project_usage_key",
+                "web_project_checks_key",
             ],
         ),
         (
             Read::First,
-            vec!["web_projects_repo_owner", "web_project_stats_key"],
+            vec!["web_projects_repo_owner", "web_project_days_key"],
         ),
         (
             Read::Days,
-            vec!["web_projects_repo_owner", "web_theorems_project_listed_new"],
+            vec!["web_projects_repo_owner", "web_project_days_key"],
         ),
         (
             Read::MostUsed,
@@ -640,6 +641,18 @@ async fn the_site_the_api_and_mcp() {
                 "web_project_usage_key",
                 "web_theorems_listed_id|theorems_pkey",
             ],
+        ),
+        (Read::Results, vec!["web_theorems_listed_id|theorems_pkey"]),
+        (
+            Read::Uses,
+            vec![
+                "theorems_pkey|web_theorems_listed_id",
+                "web_usage_stats_key",
+            ],
+        ),
+        (
+            Read::Projects,
+            vec!["web_projects_repo_owner", "web_projects_owner"],
         ),
     ];
     for (read, indexes) in profile_plans {
@@ -655,6 +668,57 @@ async fn the_site_the_api_and_mcp() {
         }
         let scanned = seq_scans(&plan);
         assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
+    }
+    // The people lists: followers are read newest first through an index, so a page never sorts
+    // every follower; the follows of one account are at most MAX_FOLLOWS rows of follows_pkey.
+    // Three hundred accounts that follow ten each give the planner the statistics of a real site.
+    for sql in [
+        "insert into identities (kind, handle, display_name)
+         select 'person', 'qed:plan-' || n, 'Plan ' || n from generate_series(1, 300) n",
+        "insert into follows (follower_id, handle, identity_id, created_at)
+         select f.id, substr(t.handle, 5), t.id, now() - make_interval(mins => k)
+         from generate_series(1, 300) n cross join generate_series(1, 10) k
+         join identities f on f.handle = 'qed:plan-' || n
+         join identities t on t.handle = 'qed:plan-' || ((n + k) % 300 + 1)",
+        "insert into follows (follower_id, handle, created_at)
+         select f.id, 'leanprover-community', now() - make_interval(mins => n)
+         from generate_series(1, 300) n join identities f on f.handle = 'qed:plan-' || n",
+        "analyze follows",
+        "analyze identities",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+    use qed_core::db::follows::{Read as People, plan as people_plan};
+    let people_plans = [
+        (
+            People::Followers,
+            "web_follows_identity_recent",
+            "identity_id =",
+        ),
+        (
+            People::OwnerFollowers,
+            "web_follows_handle_page",
+            "handle =",
+        ),
+        (People::Following, "follows_pkey", "follower_id ="),
+    ];
+    for (read, index, cond) in people_plans {
+        let plan = people_plan(&mut conn, read, someone, "leanprover-community", "plan-7")
+            .await
+            .expect("people plan");
+        let scans = index_scans(&plan);
+        assert!(
+            scans.iter().any(|(i, c)| i == index && c.contains(cond)),
+            "{read:?} has no scan of {index} on {cond:?}: {scans:#?}"
+        );
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
+        if !matches!(read, People::Following) {
+            assert!(
+                !plan.contains("\"Node Type\":\"Sort\""),
+                "{read:?} sorts before the limit:\n{plan}"
+            );
+        }
     }
     drop(conn);
 

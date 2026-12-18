@@ -11,8 +11,17 @@ project, so that a page never sums over an account's results.
 - `web_project_usage`, a materialized view: per project, `uses` (the sum of `web_usage_stats.used_by`
   over its listed public results) and `most_used` with `most_used_by` (its six most used results and their uses). Refreshed after
   `web_usage_stats` with the slow summaries; the site gets MAINTAIN on it, the worker only reads it.
+- `web_project_days`, a materialized view: per project and UTC day, `n`, the listed public results
+  QED first verified that day. The activity grid sums a year of these rows per project.
+- `web_project_checks`, a materialized view: per project, `checked_at`, when a public QED run of it
+  last finished with a verdict, passed or failed. It is the date "last checked by QED".
+- Both are refreshed with the summary views (`stats::VIEWS`); the site gets MAINTAIN on them, the
+  worker only reads them.
 - `web_projects_owner` on `projects (owner_id)` where it is set: the projects an account published
   itself.
+- `web_follows_handle_page` on `follows (handle, created_at desc, follower_id desc)` where no
+  account is followed: a page of the followers of an unclaimed owner, newest first, without
+  sorting every follower. An account's followers are read through `web_follows_identity_recent`.
 
 ## 0426_feed_events.sql (site, 18 Dec 2026)
 
