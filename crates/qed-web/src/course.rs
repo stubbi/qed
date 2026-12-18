@@ -476,6 +476,14 @@ impl Course {
         if t.kind != TaskKind::Questions && !t.questions.is_empty() {
             return bad(format!("{at}: only a questions task has questions"));
         }
+        if t.kind != TaskKind::Registry && t.registry != RegistryAsk::default() {
+            return bad(format!("{at}: only a registry task reads an entry"));
+        }
+        if t.kind != TaskKind::PullRequest && t.pull_request != PullRequestAsk::default() {
+            return bad(format!(
+                "{at}: only a pull-request task names a pull request"
+            ));
+        }
         match t.kind {
             TaskKind::Lean => {}
             TaskKind::Questions => {
@@ -541,8 +549,16 @@ impl Course {
                 ));
             }
             // The learner writes the theorem; one the course fixed would prove nothing of theirs.
-            if fixed.contains(&eq.theorem.as_str()) {
+            if fixed.contains(&eq.theorem.as_str())
+                || ["qed_statement", "qed_same"].contains(&eq.theorem.trim())
+            {
                 return bad(format!("{at}: {} is the learner's to write", eq.theorem));
+            }
+            // `qed_statement` follows `given`; after a `:= by` it would land inside the proof.
+            if t.is_proof() {
+                return bad(format!(
+                    "{at}: an equivalence needs a region that is not a proof"
+                ));
             }
         }
         if r.error.is_some() != r.max_declarations.is_some() {
@@ -675,19 +691,36 @@ impl Course {
     }
 
     /// The Lean file QED checks for a learner's `region` of `task`: the header comment, the
-    /// preamble, `given`, the region, `after`, and the equivalence the task asks Lean to prove.
+    /// preamble, `given`, for an equivalence `def qed_statement : Prop := ({statement})`, the
+    /// region, `after`, and for an equivalence
+    /// `theorem qed_same : qed_statement ↔ type_of% @{theorem} := by {tactic}`.
     /// Examples at a line start are named `theorem qed_example_{k}`: those of the fixed parts
     /// first, so a region can never change the name of a fixed one.
+    ///
+    /// Everything after the region is text the learner can reach: notation, macros, an open
+    /// `namespace`, `#exit` or `end` in the region change what Lean makes of `after` and of
+    /// `qed_same`, or keep them from being elaborated at all. The position of a fixed
+    /// declaration in this file therefore proves nothing. Judging must hold to these rules:
+    ///
+    /// - Every `expect` name must exist in the learner's verification under exactly that name,
+    ///   with the exported type the same name has in [`Course::reference`]. A missing name
+    ///   leaves the task unsolved, never solved. The reference is built from the fixed parts and
+    ///   the starter, so a region whose notation changes a fixed theorem's type gives a
+    ///   mismatch.
+    /// - For an equivalence, `qed_same` must exist under exactly that name, be verified, and
+    ///   have an exported type that is structurally `Iff qed_statement T`, where `qed_statement`
+    ///   is the constant declared before the region and `T` the exported type of
+    ///   `equivalent.theorem`. The course's proposition sits in `qed_statement`, before the
+    ///   region, so no learner text can change it. Its proof may come from anywhere: the kernel
+    ///   checks it, and only its type matters.
     pub fn file(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
-        let (given, k) = name_examples(&task.given, 1);
+        let (given, k) = checked_given(task);
         let (after, k) = name_examples(&task.after, k);
         let (region, _) = name_examples(&region_text(task, region), k);
         let mut s = self.compose(e, n, task, &given, &region, &after);
         if let Some(eq) = &task.require.equivalent {
-            // Parenthesised, so a statement with a binder cannot swallow the `↔`.
             s.push_str(&format!(
-                "\ntheorem qed_same : ({}) ↔ type_of% @{} := by {}\n",
-                eq.statement.trim(),
+                "\ntheorem qed_same : qed_statement ↔ type_of% @{} := by {}\n",
                 eq.theorem.trim(),
                 eq.tactic.trim()
             ));
@@ -749,8 +782,10 @@ impl Course {
 
     /// The line of [`Course::file`] where the learner's region starts, counted from 1.
     pub fn region_line(&self, e: &Episode, n: usize, task: &Task) -> i32 {
-        // Naming examples changes no line count, so the page's header measures the file's.
-        self.header(e, n, task, &task.given).lines().count() as i32 + 1
+        self.header(e, n, task, &checked_given(task).0)
+            .lines()
+            .count() as i32
+            + 1
     }
 
     /// The assignment file of an episode: every Lean task with its starter.
@@ -811,6 +846,22 @@ impl Episode {
     pub fn open(&self) -> bool {
         self.released() || !self.tasks.is_empty()
     }
+}
+
+/// `given` as the checked file has it, and the next free example number: examples named, then
+/// the course's proposition of an equivalence, where no learner text can reach it.
+fn checked_given(task: &Task) -> (String, usize) {
+    let (mut given, k) = name_examples(&task.given, 1);
+    if let Some(eq) = &task.require.equivalent {
+        if !given.trim().is_empty() {
+            given = format!("{}\n\n", given.trim_end());
+        }
+        // Parenthesised, so a statement with a binder cannot swallow what follows; continuation
+        // lines indented, so Lean does not read them as new commands.
+        let statement = eq.statement.trim().lines().collect::<Vec<_>>().join("\n  ");
+        given.push_str(&format!("def qed_statement : Prop := ({statement})"));
+    }
+    (given, k)
 }
 
 /// A learner's region as it goes into the file: a proof as [`proof_body`] places it, any other
@@ -1112,11 +1163,20 @@ mod tests {
         )
         .unwrap();
         let (e, n, t) = c.task("1.1.1").unwrap();
-        let file = c.file(e, n, t, "theorem mine : ∀ m : Nat, m + 0 = m := by\n  simp");
-        assert!(file.ends_with(
-            "  simp\n\ntheorem qed_same : (∀ n : Nat, n + 0 = n) ↔ type_of% @mine := by \
-             exact Iff.rfl\n"
-        ));
+        let region = "theorem mine : ∀ m : Nat, m + 0 = m := by\n  simp";
+        let file = c.file(e, n, t, region);
+        // The course's proposition is fixed before the region, where the learner's notation,
+        // macros and namespaces cannot reach it; qed_same only refers to it.
+        assert_eq!(
+            file,
+            format!(
+                "-- T, episode 1.1, task 1\n\ndef qed_statement : Prop := (∀ n : Nat, n + 0 = n)\n\
+                 {region}\n\ntheorem qed_same : qed_statement ↔ type_of% @mine := by \
+                 exact Iff.rfl\n"
+            )
+        );
+        let line = c.region_line(e, n, t) as usize;
+        assert_eq!(file.lines().nth(line - 1), region.lines().next());
         // The playground is the learner's file; the equivalence is QED's addition.
         assert!(!c.playground(e, n, t, "  simp").contains("qed_same"));
     }
@@ -1147,6 +1207,26 @@ mod tests {
                 {"prompt": "?", "options": ["a", "b"], "answer": 2, "explanation": "-"}]}"#,
             // Questions with none to ask.
             r#"{"stars": 1, "title": "B", "hint": "h", "kind": "questions"}"#,
+            // Another kind's data on a task.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+                "registry": {"fields": ["axioms"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-",
+                "pull_request": {"repository": "a/b", "roles": ["opened"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+                "registry": {"fields": ["axioms"]},
+                "pull_request": {"repository": "a/b", "roles": ["opened"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+                "pull_request": {"repository": "a/b", "roles": ["opened"]},
+                "registry": {"fields": ["status"]}}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "registry",
+                "registry": {"fields": ["axioms"]}, "starter": "-"}"#,
+            r#"{"stars": 1, "title": "B", "hint": "h", "kind": "pullrequest",
+                "pull_request": {"repository": "a/b", "roles": ["opened"]}, "questions": [
+                {"prompt": "?", "options": ["a", "b"], "answer": 0, "explanation": "-"}]}"#,
+            // An equivalence under a proof, where qed_statement would land inside it.
+            r#"{"stars": 1, "title": "B", "hint": "h", "given": "theorem b : True := by",
+                "starter": "  trivial", "require": {"equivalent": {"theorem": "mine",
+                "statement": "True", "tactic": "exact Iff.rfl"}}}"#,
             // A requirement name the course does not know.
             r#"{"stars": 1, "title": "B", "hint": "h", "starter": "-", "require": {"clear": true}}"#,
             // An environment QED does not know.

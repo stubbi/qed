@@ -62,8 +62,12 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   region, so a learner's examples never rename a fixed one.
 - `require` lists what QED must find beyond a verified file (`qed_core::learn_rules`):
   `clean`, `forbid`, `error` with `max_declarations`, `equivalent`, `sorry`, `contains`,
-  `plan_of`, `min_theorems`. With `equivalent`, the file ends with
-  `theorem qed_same : ({statement}) ↔ type_of% @{theorem} := by {tactic}`.
+  `plan_of`, `min_theorems`. With `equivalent`, `def qed_statement : Prop := ({statement})`
+  follows `given`, before the region, and the file ends with
+  `theorem qed_same : qed_statement ↔ type_of% @{theorem} := by {tactic}`. Lean after the
+  region can be changed by the region (notation, namespaces, `#exit`), so a task counts only
+  when every expected name and `qed_same` exist under exactly those names with the right
+  exported types (`Course::file`).
 - `needs: "mathlib"` marks a task QED cannot check yet. It counts toward no part.
 - `prompt` (`{"ask", "answer"}`) is a question in words with the video's answer folded under
   it. It is never graded.
@@ -90,5 +94,5 @@ Learners' proofs are never published.
 
 ## Limits
 
-60 checks an hour per address, and 20 new guests; proofs up to 16 kB. A guest's cookie lasts
-400 days. Every form works without the script: errors and quiz results come back as pages.
+60 checks an hour per address, and 20 new guests; proofs up to 16 kB, and the region of a
+project task (one with `plan_of` or `min_theorems`) up to 64 kB. A guest's cookie lasts 400 days. Every form works without the script: errors and quiz results come back as pages.
