@@ -53,12 +53,12 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
   exit 0
 fi
 env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/\1/p' <<<"$*")"
-[[ -n "$env" && "$*" == *'--test-threads=1'* ]] || exit 64
+[[ -n "$env" && "$*" == *'--test-threads=1'* && "$*" == *'--workdir /src/crates/qed-verify'* ]] || exit 64
 # Without root and CAP_SYS_ADMIN the corpora would run without bubblewrap; only the attacks named
 # exactly run so.
 [[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* ]] || [[ "$*" == *' --exact '* ]] ||
   { echo "test result: FAILED. no sandbox"; exit 101; }
-if [[ "$*" == *'/target/debug/deps/attacks-1'* && "${FAIL_ATTACKS:-}" == "$env" ]]; then
+if [[ "$*" == *'/target/debug/deps/attacks-1'* && "$*" != *' --exact '* && "${FAIL_ATTACKS:-}" == "$env" ]]; then
   echo "test n01 ... FAILED"; echo "test result: FAILED. 59 passed; 1 failed"; exit 101
 fi
 if [[ "$*" == *' --exact '* ]]; then
