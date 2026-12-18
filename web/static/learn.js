@@ -162,8 +162,15 @@
 
   // The episode's tasks fold to their rows: one open at a time when the page loads, the first
   // unsolved one, unless the address names a task or the learner already opened one.
+  // What this browser last knew was solved, so the rows fold right the first time; /progress
+  // corrects it, and nothing moves once the learner has opened a row or entered one.
+  var DONE = "qed-learn:" + course + ":done";
+  try { progress.done = JSON.parse(stored(DONE) || "[]") || []; } catch (e) {}
   var rows = all(".lr-tasks details.lr-fold"), touched = false;
-  rows.forEach(function (d) { d.addEventListener("click", function (ev) { if (ev.target.closest("summary")) touched = true; }); });
+  rows.forEach(function (d) {
+    d.addEventListener("click", function (ev) { if (ev.target.closest("summary")) touched = true; });
+    d.addEventListener("focusin", function () { touched = true; });
+  });
   function target() {
     var m = /^#task-(\d+)/.exec(location.hash), t = m && document.getElementById("task-" + m[1]);
     return t && $("details.lr-fold", t);
@@ -186,7 +193,17 @@
     // Only the course page shows the holder's name and certificate, so only it asks for them.
     return fetch(base + "/progress" + ($("[data-cert]") ? "?hero=1" : ""), { credentials: "same-origin", headers: json })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (p) { if (p) { p.done = p.done || p.solved || []; progress = p; paint(); arrange(); } return p; })
+      .then(function (p) {
+        if (!p) return p;
+        p.done = p.done || p.solved || [];
+        // Only a loaded answer says who this is: the guest's note waits for it.
+        p.loaded = true;
+        progress = p;
+        store(DONE, JSON.stringify(p.done));
+        paint();
+        arrange();
+        return p;
+      })
       .catch(function () {});
   }
   load().then(function (p) {
@@ -303,8 +320,9 @@
   var NOTE = "qed-learn:" + course + ":signin-note";
   function markDone(id, t, after) {
     if (progress.done.indexOf(id) < 0) progress.done.push(id);
+    store(DONE, JSON.stringify(progress.done));
     paint();
-    if (!t || !after || progress.signed_in || stored(NOTE)) return;
+    if (!t || !after || !progress.loaded || progress.signed_in !== false || stored(NOTE)) return;
     store(NOTE, "1");
     var a = node("a", "", "Sign in");
     a.href = "/auth?next=" + location.pathname;
@@ -331,6 +349,17 @@
 
   // What QED checked, without praise: the Lean version and what it built, the kernels, the
   // axioms and the log entry.
+  // What the task asks for, in full, under the result line: the task's own list, as words.
+  function asked(t) {
+    var items = all("[aria-labelledby^='lr-r'] li", t);
+    if (!items.length) return null;
+    var p = node("p", "lr-small lr-asked", "To solve it: ");
+    items.forEach(function (li, i) {
+      if (i) p.appendChild(document.createTextNode(" · "));
+      Array.prototype.forEach.call(li.childNodes, function (n) { p.appendChild(n.cloneNode(true)); });
+    });
+    return p;
+  }
   function solvedNodes(t, c) {
     var names = c.theorems || [], shown = names.slice(0, 6);
     var built = para("lr-p", [c.lean + " built "]);
@@ -340,13 +369,15 @@
     built.appendChild(document.createTextNode("."));
     var box = node("div", "lr-solved");
     box.appendChild(node("p", "lr-lead lr-ok", "Solved."));
+    var wants = asked(t);
+    if (wants) box.appendChild(wants);
     box.appendChild(built);
     if (c.marks && c.marks.length) {
       var strip = node("span", "strip");
       strip.setAttribute("role", "img");
       strip.setAttribute("aria-label", c.kernels_text);
       c.marks.forEach(function (k) { strip.appendChild(node("i", "k " + k.class + (k.advisory ? " adv" : ""))); });
-      box.appendChild(para("lr-ev", ["Kernels ", strip, " " + c.accepted + "."]));
+      box.appendChild(para("lr-ev", [strip, " " + c.accepted + "."]));
     }
     if (c.axioms_text) box.appendChild(node("p", "lr-p", c.axioms_text));
     if (c.log) {
@@ -370,8 +401,8 @@
       if (c.detail) out.push(node("p", "lr-p", c.detail));
       return out;
     }
-    if (!e) return [node("p", "lr-lead lr-bad", "Not solved. " + (c.detail || ""))];
-    out = [node("p", "lr-lead lr-bad", "Not solved. " + e.plain)];
+    if (!e) return [node("p", "lr-lead lr-bad", "Not solved. " + (c.detail || "")), asked(t)];
+    out = [node("p", "lr-lead lr-bad", "Not solved. " + e.plain), asked(t)];
     // The learner's lines without blank ones at the end: around the error's line, or the last
     // three when the error is next to the end of their code.
     var lines = (c.region || sent || "").replace(/\s+$/, "").split("\n");

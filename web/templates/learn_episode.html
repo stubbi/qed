@@ -39,13 +39,14 @@
       <section class="lr-tasks" aria-label="Tasks">
         {%- for t in tasks %}
         <div class="lr-task" id="task-{{ t.n }}" data-task="{{ t.id }}" data-kind="{{ t.kind }}" data-theorem="{{ t.theorem }}">
-          <a class="lr-own" href="{{ t.href }}">Open on its own<span class="sr-only">: task {{ t.n }}</span></a>
           <details class="lr-fold"{% if loop.first %} open{% endif %}>
             <summary><span class="lr-sq" aria-hidden="true" data-mark></span><span class="lr-tt">Task {{ t.n }}. {{ t.title }}</span><span class="lr-st"><span role="img" aria-label="{{ t.stars_label }}" data-stars>{{ t.stars }}</span><span data-solved hidden>Solved</span></span></summary>
             <div class="lr-body">
+            {%- include "parts/learn_own.html" %}
             {% include "parts/learn_task.html" %}
             </div>
           </details>
+          {%- include "parts/learn_own.html" %}
         </div>
         {%- endfor %}
       </section>

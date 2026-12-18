@@ -114,7 +114,8 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
         .iter()
         .map(|p| (st.cfg.url(p), None))
         .collect();
-    // The course, and the episodes whose video is out; the others are placeholders.
+    // The course, and the episodes whose video is out with their tasks; the others are
+    // placeholders.
     let course = &st.course;
     urls.push((st.cfg.url(&format!("/learn/{}", course.slug)), None));
     for e in course.episodes.iter().filter(|e| e.released()) {
@@ -123,6 +124,17 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
                 .url(&format!("/learn/{}/{}", course.slug, util::seg(&e.code))),
             e.published.clone(),
         ));
+        // Each task's own page is indexed with its episode.
+        for n in 1..=e.tasks.len() {
+            urls.push((
+                st.cfg.url(&format!(
+                    "/learn/{}/{}/{n}",
+                    course.slug,
+                    util::seg(&e.code)
+                )),
+                e.published.clone(),
+            ));
+        }
     }
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",

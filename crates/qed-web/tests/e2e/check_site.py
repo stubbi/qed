@@ -471,7 +471,7 @@ SOLVED = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "solved", "cr
           "lean": "Lean 4.36.0", "theorems": ["add_comm'"], "steps": [], "outputs": [],
           "marks": [{"name": "Lean default", "verdict": "accepted", "class": "acc"},
                     {"name": "nanoda", "verdict": "accepted", "class": "acc"}],
-          "kernels_text": "Kernels: Lean default and nanoda accepted.", "accepted": "2 of 2 accepted",
+          "kernels_text": "Kernels: Lean default and nanoda accepted.", "accepted": "2 of 2 counted kernels accepted",
           "axioms_text": "Axioms: none.", "log": {"seq": 7, "url": "/api/v1/log/entries/7"}}
 
 
@@ -700,7 +700,8 @@ def check_episode(browser):
     page.click("#task-1 [data-send]")
     page.wait_for_selector("#task-1 .lr-solved")
     result = page.inner_text("#task-1 .lr-solved")
-    for words in ["Solved.", "Lean 4.36.0 built", "2 of 2 accepted", "Axioms: none.", "Log entry 7"]:
+    for words in ["Solved.", "To solve it: ", "Lean 4.36.0 built", "2 of 2 counted kernels accepted",
+                  "Axioms: none.", "Log entry 7"]:
         if words not in result:
             failures.append(f"task page: the result lacks {words!r}: {result!r}")
     if not page.is_visible("[data-then] a"):
@@ -720,6 +721,28 @@ def check_episode(browser):
     if page.locator("text=Saved in this browser.").count():
         failures.append("episode: the guest note shows again")
     ctx.close()
+    # A signed-in learner never sees the note, and neither does anyone while /progress has not
+    # answered; neither case uses up the guest's one note.
+    for who, reply in [("signed in", {"status": 200, "content_type": "application/json", "body": json.dumps(
+            {"watched": [], "done": [], "open": [], "quizzes": [], "parts": [], "signed_in": True})}),
+                       ("progress failed", {"status": 503, "body": ""})]:
+        ctx = new_browser_context(browser, viewport={"width": 390, "height": 900}, bypass_csp=True)
+        page = ctx.new_page()
+        # A handler with two parameters is given the request as the second: bind the reply.
+        page.route("**/progress*", (lambda answer: lambda r: r.fulfill(**answer))(reply))
+        page.route("**/checks", lambda r: r.fulfill(status=202, content_type="application/json",
+                   body=json.dumps({"id": "c1", "url": COURSE + "/checks/c1", "task": "1.2.1"})))
+        page.route("**/checks/c1", lambda r: r.fulfill(status=200, content_type="application/json",
+                   body=json.dumps(dict(SOLVED, task="1.2.1"))))
+        page.goto(base + COURSE + "/1.2/1", wait_until="networkidle")
+        page.click("#task-1 [data-send]")
+        page.wait_for_selector("#task-1 .lr-solved")
+        page.wait_for_timeout(300)
+        if page.locator("text=Saved in this browser.").count():
+            failures.append(f"task page, {who}: the guest note shows")
+        if page.evaluate("localStorage.getItem('qed-learn:lean-4-from-scratch:signin-note')"):
+            failures.append(f"task page, {who}: the guest's one note is used up")
+        ctx.close()
 
 
 def new_browser_context(browser, **options):

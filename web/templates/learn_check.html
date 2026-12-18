@@ -19,9 +19,10 @@
     {%- else if outcome == "solved" %}
     <div class="lr-solved">
       <p class="lr-lead lr-ok">Solved.</p>
+      {% include "parts/learn_asked.html" %}
       <p class="lr-p">{{ lean }} built {% if theorems.is_empty() %}your code{% else %}{% for n in theorems %}{% if loop.index > 1 %}, {% endif %}<code>{{ n }}</code>{% endfor %}{% endif %}.</p>
       {%- if !marks.is_empty() %}
-      <p class="lr-ev">Kernels <span class="strip" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> {{ accepted }}.</p>
+      <p class="lr-ev"><span class="strip" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> {{ accepted }}.</p>
       {%- endif %}
       <p class="lr-p">{{ axioms_text }}</p>
       {%- if let Some(seq) = log %}<p class="lr-p"><a href="/api/v1/log/entries/{{ seq }}">Log entry {{ seq }}</a></p>{% endif %}
@@ -37,6 +38,7 @@
     {%- else %}
     {%- if let Some(e) = error %}
     <p class="lr-lead lr-bad">Not solved. {{ e.plain }}</p>
+    {% include "parts/learn_asked.html" %}
     {%- if !excerpt.is_empty() %}
     <p class="lr-fixed" id="lr-mine">{% if e.at_end %}The end of your code{% else %}Your code{% endif %}</p>
     <pre class="lr-code lr-lines" tabindex="0" aria-labelledby="lr-mine">{% for l in excerpt %}{% if l.2 %}<mark><span class="lr-ln"><span class="sr-only">Error on line </span>{{ l.0 }}</span>{{ l.1 }}</mark>{% else %}<span class="lr-ln">{{ l.0 }}</span>{{ l.1 }}{% endif %}
@@ -53,6 +55,7 @@
     {%- if !detail.is_empty() %}<p class="lr-p">{{ detail }}</p>{% endif %}
     {%- else %}
     <p class="lr-lead lr-bad">Not solved. {{ detail }}</p>
+    {% include "parts/learn_asked.html" %}
     {%- endif %}
     <p class="lr-small">Checked the version you sent at {{ sent }} UTC.</p>
     {%- endif %}

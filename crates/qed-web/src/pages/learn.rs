@@ -1543,15 +1543,24 @@ fn kernels_text(marks: &[KernelMark]) -> String {
     format!("Kernels: {}", sentences.join(" "))
 }
 
-/// The count under a solved check's strip: "6 of 6 accepted", counted kernels only, as the
-/// listing rule counts them. Advisory kernels are in the strip and its text alternative.
+/// The count beside a solved check's strip, in the words of a theorem page: "6 of 6 counted
+/// kernels accepted; 1 advisory kernel also ran", so that it accounts for every square drawn.
 fn accepted_text(c: &Check) -> String {
-    let counted = c.kernels.iter().filter(|k| k.counts);
-    let accepted = counted
-        .clone()
-        .filter(|k| k.verdict == qed_core::read::kernels::Verdict::Accepted)
-        .count();
-    format!("{accepted} of {} accepted", counted.count())
+    use qed_core::read::kernels::{Tally, Verdict};
+    Tally {
+        accepted: c
+            .kernels
+            .iter()
+            .filter(|k| k.counts && k.verdict == Verdict::Accepted)
+            .count(),
+        counted: c.kernels.iter().filter(|k| k.counts).count(),
+        advisory: c
+            .kernels
+            .iter()
+            .filter(|k| !k.counts && k.verdict != Verdict::NotRun)
+            .count(),
+    }
+    .sentence()
 }
 
 /// The axioms line of a solved check: "Axioms: none", or the list, with Lean's standard ones
@@ -1625,8 +1634,10 @@ pub struct CheckPage {
     pub theorems: Vec<String>,
     pub marks: Vec<KernelMark>,
     pub kernels_text: String,
-    /// "6 of 6 accepted" ([`accepted_text`]).
+    /// "6 of 6 counted kernels accepted" ([`accepted_text`]).
     pub accepted: String,
+    /// What the task asks for, in full, under the result.
+    pub requirements: Vec<Req>,
     pub axioms_text: String,
     /// The episode that shows how to read a statement.
     pub statements_episode: Option<String>,
@@ -1731,13 +1742,14 @@ pub async fn check(
     if wants_json(&headers) {
         return with_guest(&st, axum::Json(check_json(&st, &c)).into_response(), &l);
     }
-    let (back, title, statements) = match st.course.task(&c.task) {
+    let (back, title, statements, reqs) = match st.course.task(&c.task) {
         Some((e, n, t)) => (
             task_href(&st, e, n).0,
             t.title.clone(),
             statements_episode(&st, e),
+            requirements(t),
         ),
-        None => (base(&st), c.task.clone(), None),
+        None => (base(&st), c.task.clone(), None, vec![]),
     };
     let marks = kernel_marks(&c);
     let stopped = q.refresh.as_deref() == Some("0");
@@ -1776,6 +1788,7 @@ pub async fn check(
             kernels_text(&marks)
         },
         accepted: accepted_text(&c),
+        requirements: reqs,
         marks,
         axioms_text: axioms_text(&c.axioms),
         statements_episode: statements,

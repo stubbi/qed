@@ -2702,9 +2702,18 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
     assert!(r.body.contains("<p class=\"lr-lead lr-ok\">Solved.</p>"));
     assert!(r.body.contains("Lean 4.36.0 built <code>e</code>."));
     let accepted = o["accepted"].as_str().unwrap_or("");
+    // The count accounts for every square: the advisory kernel is named as such.
     assert!(
-        accepted.ends_with(" accepted") && accepted.contains(" of "),
+        accepted.contains(" counted kernels accepted")
+            && accepted.ends_with("; 1 advisory kernel also ran"),
         "{o}"
+    );
+    // The task's requirements in full, under the result line.
+    assert!(
+        r.body
+            .contains("<p class=\"lr-small lr-asked\">To solve it: "),
+        "{}",
+        r.body
     );
     assert!(r.body.contains(&format!(
         "<span class=\"strip\" role=\"img\" aria-label=\"{}\">",
@@ -2859,7 +2868,17 @@ async fn an_episode_opens_one_task_and_ends_with_the_next() -> anyhow::Result<()
         "one primary button"
     );
     assert!(open.contains("<ul class=\"lr-tags\" aria-hidden=\"true\"><li>No sorry</li>"));
-    assert_eq!(b.matches("Open on its own").count(), 3);
+    // Each row has the link twice: inside it for an open row, after it for a folded one, so
+    // that it follows the summary in focus order either way. CSS shows one.
+    assert_eq!(b.matches("Open on its own").count(), 6);
+    let row = b.split("id=\"task-2\"").nth(1).unwrap_or("");
+    let summary = row.find("</summary>").unwrap_or(usize::MAX);
+    let inner = row.find("class=\"lr-own\"").unwrap_or(0);
+    let body = row.find("class=\"lr-tags\"").unwrap_or(0);
+    assert!(
+        summary < inner && inner < body,
+        "the link comes between the summary and the body"
+    );
     assert!(b.contains(&format!("<a class=\"lr-own\" href=\"{COURSE}/1.2/2\">")));
     assert!(
         b.contains("<p class=\"lr-meta\"><span class=\"lr-code\">1.2</span> · 9 min · 3 tasks</p>")
@@ -2953,6 +2972,19 @@ async fn every_task_has_its_own_page() -> anyhow::Result<()> {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}");
         assert!(r.body.contains("Episode 1.2 has 3 tasks"), "{bad}");
     }
+    // The sitemap lists the task pages of each episode whose video is out, and no others.
+    let map = site.get("/sitemaps/pages.xml").await.body;
+    for i in 1..=3 {
+        assert!(
+            map.contains(&format!("<loc>https://qedsquare.com{COURSE}/1.2/{i}</loc>")),
+            "{i}"
+        );
+    }
+    assert!(!map.contains(&format!("{COURSE}/1.2/4<")));
+    assert!(
+        !map.contains(&format!("{COURSE}/0.1/1<")),
+        "0.1 has no video"
+    );
     db.drop().await;
     Ok(())
 }
