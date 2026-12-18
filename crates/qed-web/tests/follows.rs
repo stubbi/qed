@@ -285,13 +285,12 @@ async fn feed_events_by_scope_and_page() {
         );
     }
 
-    // A sweep checks Mathlib again: a new run of its build records the same declarations, and
-    // one result no longer passes.
+    // A sweep checks Mathlib again, and does not pass.
     let sweep: uuid::Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
              started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
          select candidate_id, build_id, environment_id, verifier_version,
-                now() - interval '1 hour', now(), 'pass', kernels, attestation, md5(random()::text), 'qed', kind
+                now() - interval '1 hour', now(), 'fail', kernels, attestation, md5(random()::text), 'qed', kind
          from verifications v
          where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
                              where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
@@ -300,31 +299,13 @@ async fn feed_events_by_scope_and_page() {
     .fetch_one(pool)
     .await
     .unwrap();
+    // A hidden result of a followed project never shows.
     sqlx::query(
-        "insert into declarations (verification_id, name, kind, module, type_text, type_sha256, axioms)
-         select $1, d.name, d.kind, d.module, d.type_text, d.type_sha256, d.axioms
-         from theorems t join declarations d on d.id = t.latest_declaration_id
-         join projects p on p.id = t.project_id where p.slug = 'mathlib'",
-    )
-    .bind(sweep)
-    .execute(pool)
-    .await
-    .unwrap();
-    let changed: uuid::Uuid = sqlx::query_scalar(
-        "update theorems set status = 'failed', latest_verification_id = $1
+        "update theorems set visibility = 'private'
          where id = (select t.id from theorems t join projects p on p.id = t.project_id
-                     where p.slug = 'mathlib' order by t.name limit 1)
-         returning id",
+                     where p.slug = 'open-math-agents' order by t.first_verified_at desc limit 1)",
     )
-    .bind(sweep)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let mathlib_listed: i64 = sqlx::query_scalar(
-        "select count(*) from theorems t join projects p on p.id = t.project_id
-         where p.slug = 'mathlib' and t.status in ('verified', 'conditional')",
-    )
-    .fetch_one(pool)
+    .execute(pool)
     .await
     .unwrap();
 
@@ -343,6 +324,7 @@ async fn feed_events_by_scope_and_page() {
             project,
             run_day,
             count,
+            more_than,
             first,
             ..
         } = e
@@ -360,6 +342,7 @@ async fn feed_events_by_scope_and_page() {
             .await
             .unwrap();
             assert_eq!(*count, n, "{project} on {run_day}");
+            assert!(!more_than);
             assert!(!first.is_empty() && first.len() <= 2);
             for t in first {
                 assert_eq!(&t.project_slug, project);
@@ -376,20 +359,32 @@ async fn feed_events_by_scope_and_page() {
         .filter_map(|e| match e {
             Event::CheckedAgain {
                 project,
+                run_id,
+                passed,
                 toolchain,
-                still,
-                changed,
                 ..
-            } => Some((project.as_str(), toolchain.clone(), *still, changed)),
+            } => Some((project.as_str(), *run_id, *passed, toolchain.clone())),
             _ => None,
         })
         .collect();
-    let (project, toolchain, still, changes) =
-        checked.first().expect("the sweep is an event of its own");
-    assert_eq!(*project, "mathlib");
-    assert_eq!(toolchain.as_deref(), Some("leanprover/lean4:v4.36.0"));
-    assert_eq!(*still, mathlib_listed, "results still verified");
-    assert_eq!(changes.iter().map(|t| t.id).collect::<Vec<_>>(), [changed]);
+    let v436 = Some("leanprover/lean4:v4.36.0".to_string());
+    let earlier: uuid::Uuid = sqlx::query_scalar(
+        "select v.id from verifications v join builds b on b.id = v.build_id
+         where b.toolchain = 'leanprover/lean4:v4.36.0' and v.id <> $1
+           and b.project_id = (select id from projects where slug = 'mathlib')",
+    )
+    .bind(sweep)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ("mathlib", sweep, false, v436.clone()),
+            ("mathlib", earlier, true, v436)
+        ],
+        "each run once, newest first; Mathlib's first run is not a check again"
+    );
     assert!(
         !all.iter().any(|e| matches!(e, Event::Followed { .. })),
         "nobody followed the reader"
@@ -424,9 +419,27 @@ async fn feed_events_by_scope_and_page() {
         .unwrap();
     assert_eq!(followed(&theirs), ["b"]);
 
-    // New across QED shows verified results only, from every project.
+    // New across QED shows verified results only, from every project, with the same groups as
+    // the scoped walk.
     let (across, _) = events(pool, Scope::All, None, 50).await.unwrap();
     assert!(across.iter().all(|e| matches!(e, Event::Verified { .. })));
+    for e in all.iter().filter(|e| matches!(e, Event::Verified { .. })) {
+        assert!(
+            across.iter().any(|a| a.cursor() == e.cursor()),
+            "{:?} is in New across QED",
+            e.cursor()
+        );
+    }
+    let hidden: Vec<String> =
+        sqlx::query_scalar("select slug from theorems where visibility = 'private'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for e in all.iter().chain(&across) {
+        if let Event::Verified { first, .. } = e {
+            assert!(first.iter().all(|t| !hidden.contains(&t.slug)));
+        }
+    }
     assert!(
         across.len()
             > all
@@ -460,5 +473,31 @@ async fn feed_events_by_scope_and_page() {
         );
     }
     assert_eq!(Cursor::parse("not a cursor"), None);
+
+    // A count stops at 10,000 and says so.
+    sqlx::query(
+        "insert into theorems (project_id, name, slug, status, first_verified_at, last_verified_at)
+         select p.id, 'Many.n' || i, 'qed-dev-examples/Many.n' || i, 'verified',
+                date_trunc('day', now(), 'UTC') + interval '1 minute', now()
+         from projects p, generate_series(1, 10001) i where p.slug = 'qed-dev-examples'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (across, _) = events(pool, Scope::All, None, 1).await.unwrap();
+    match &across[..] {
+        [
+            Event::Verified {
+                project,
+                count,
+                more_than,
+                ..
+            },
+        ] => {
+            assert_eq!(project, "qed-dev-examples");
+            assert_eq!((*count, *more_than), (10_000, true));
+        }
+        other => panic!("{other:#?}"),
+    }
     db.drop().await;
 }

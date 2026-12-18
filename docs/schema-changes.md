@@ -6,17 +6,21 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 ## 0426_feed_events.sql (site, 18 Dec 2026)
 
 Indexes for the feed on Home and profiles (`qed_core::read::feed`); no table or column changes.
-Sizes on the seeded development database: 16 kB, 16 kB, 16 kB and 8 kB. `tests/site.rs` checks
-that each feed query uses them.
+Each feed query reads newest first through one of them and stops after the page it needs.
+`tests/site.rs` checks that each query uses them and that none scans a table.
 
 - `web_projects_repo_owner` on `projects (split_part(repo_key, '/', 2))` where the key is a GitHub
   one: the projects of the owners an account follows or is, without reading every project.
-- `web_candidates_project` on `candidates (project_id)`: the pairs of a project, for the runs that
-  checked them again.
-- `web_theorems_unlisted_verification` on `theorems (latest_verification_id)` where the status is
-  not listed: the results a run took off the list. Only unlisted rows are in it.
-- `web_follows_identity_recent` on `follows (identity_id, created_at desc)`: who
-  followed an account, newest first, one page at a time.
+- `web_theorems_listed_public_new` on `theorems (first_verified_at desc, project_id desc)` where
+  the result is listed and public: New across QED steps from one (time, project) pair to the next,
+  so a run that verified many results at once is one step. It also answers the count of a
+  project's results on one day from the index alone.
+- `web_verifications_build_checked` on `verifications (build_id, finished_at desc, id desc)` for
+  public QED runs with a verdict: the newest runs of a build, a page at a time.
+- `web_follows_identity_recent` on `follows (identity_id, created_at desc)`: who followed an
+  account, newest first, a page at a time.
+
+Sizes on the seeded development database (402 listed results): 16 kB, 16 kB, 16 kB and 8 kB.
 
 ## 0425_profile_settings.sql (site, 18 Dec 2026)
 

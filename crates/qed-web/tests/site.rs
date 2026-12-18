@@ -542,17 +542,20 @@ async fn the_site_the_api_and_mcp() {
             Scope::You(someone),
             &["web_projects_repo_owner", "web_theorems_project_new"],
         ),
-        (Kind::Verified, Scope::All, &["web_theorems_project_new"]),
+        (
+            Kind::Verified,
+            Scope::All,
+            &["web_theorems_listed_public_new", "web_theorems_project_new"],
+        ),
         (
             Kind::CheckedAgain,
             Scope::Following(someone),
-            &[
-                "web_projects_repo_owner",
-                "web_verifications_build",
-                "web_candidates_project",
-                "web_theorems_unlisted_verification",
-                "declarations_verification_id_name_key",
-            ],
+            &["web_projects_repo_owner", "web_verifications_build_checked"],
+        ),
+        (
+            Kind::CheckedAgain,
+            Scope::You(someone),
+            &["web_projects_repo_owner", "web_verifications_build_checked"],
         ),
         (
             Kind::Followed,
@@ -573,14 +576,11 @@ async fn the_site_the_api_and_mcp() {
                 "{kind:?} for {scope:?} does not use {index}:\n{plan}"
             );
         }
-        // New across QED starts from every public project, a table of thousands of rows; every
-        // other table is read through an index.
-        for scanned in seq_scans(&plan) {
-            assert!(
-                scope == Scope::All && scanned == "projects",
-                "{kind:?} for {scope:?} scans {scanned}:\n{plan}"
-            );
-        }
+        let scanned = seq_scans(&plan);
+        assert!(
+            scanned.is_empty(),
+            "{kind:?} for {scope:?} scans {scanned:?}:\n{plan}"
+        );
     }
     drop(conn);
 

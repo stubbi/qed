@@ -4,11 +4,12 @@
 //!
 //! - **Verified**: results QED verified for the first time, one event per project and UTC day.
 //! - **Checked again**: a QED run of a project that already had verified results, one event per
-//!   project and UTC day. A pair counts when the same pair passed a run before.
+//!   run, described only by what the run itself recorded: its verdict and its toolchain.
 //! - **Followed**: an account followed the reader.
 //!
-//! Each query reads at most `limit + 1` events older than the cursor, through the indexes of
-//! `migrations/0426_feed_events.sql` and `0103_web_scale.sql`; `tests/site.rs` checks the plans.
+//! Each query reads events older than the cursor newest first through an index
+//! (`migrations/0426_feed_events.sql`, `0103_web_scale.sql`) and stops after `limit + 1`;
+//! `tests/site.rs` checks the plans. A count in an event stops at [`MAX_COUNT`].
 //! Days are UTC days. An event sorts by its time and then by its key, so a page ends at a
 //! well-defined place even when two events share a time.
 
@@ -48,23 +49,25 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub enum Event {
     /// `count` results of `project` were first verified on `run_day`; `first` holds the newest two.
+    /// When `more_than` is set there were more than [`MAX_COUNT`] and `count` is `MAX_COUNT`.
     Verified {
         owner: String,
         project: String,
         repo_url: Option<String>,
         run_day: NaiveDate,
         count: i64,
+        more_than: bool,
         first: Vec<TheoremRow>,
         at: DateTime<Utc>,
     },
-    /// QED ran `project` again. `still` results it had verified before passed again; `changed`
-    /// holds results it had verified before that are no longer listed after the run.
+    /// QED ran `project` again in the run `run_id` (the verification, `/v/{run_id}`), which
+    /// passed or did not.
     CheckedAgain {
         owner: String,
         project: String,
+        run_id: Uuid,
+        passed: bool,
         toolchain: Option<String>,
-        still: i64,
-        changed: Vec<TheoremRow>,
         at: DateTime<Utc>,
     },
     /// The account with handle `by` followed the reader.
@@ -81,11 +84,11 @@ pub struct Cursor {
 /// Most events one call returns.
 pub const MAX_LIMIT: i64 = 100;
 
-/// Most changed results one event names.
-const MAX_CHANGED: usize = 10;
+/// Highest count of results an event states exactly.
+pub const MAX_COUNT: i64 = 10_000;
 
 impl Event {
-    /// When it happened: the newest result of the day, the end of the newest run, the follow.
+    /// When it happened: the newest result of the day, the end of the run, the follow.
     pub fn at(&self) -> DateTime<Utc> {
         match self {
             Event::Verified { at, .. }
@@ -100,9 +103,7 @@ impl Event {
             Event::Verified {
                 project, run_day, ..
             } => format!("v:{project}:{run_day}"),
-            Event::CheckedAgain { project, at, .. } => {
-                format!("c:{project}:{}", at.date_naive())
-            }
+            Event::CheckedAgain { run_id, .. } => format!("c:{run_id}"),
             Event::Followed { by, .. } => format!("f:{by}"),
         };
         Cursor { at: self.at(), key }
@@ -195,20 +196,18 @@ pub async fn plan(conn: &mut PgConnection, kind: Kind, scope: Scope) -> sqlx::Re
     };
     let sqls = match kind {
         Kind::Verified => vec![verified_sql(scope), first_sql()],
-        Kind::CheckedAgain => vec![checked_sql(scope), changed_sql()],
+        Kind::CheckedAgain => vec![checked_sql(scope)],
         Kind::Followed => vec![followed_sql(scope)],
     };
     let mut out = String::new();
     for (i, sql) in sqls.iter().enumerate() {
         let explain = format!("explain (format json) {sql}");
         let q = sqlx::query_scalar::<_, serde_json::Value>(&explain);
-        // The second query of a kind reads rows of the groups the first found.
+        // The second query of Verified reads the rows of the groups the first found.
         let q = if i == 0 {
             p.bind_scalar(q)
-        } else if kind == Kind::Verified {
-            q.bind(vec![Uuid::nil()]).bind(vec![start.at])
         } else {
-            q.bind(vec![Uuid::nil()])
+            q.bind(vec![Uuid::nil()]).bind(vec![start.at])
         };
         out.push_str(&q.fetch_one(&mut *conn).await?.to_string());
     }
@@ -265,20 +264,21 @@ fn older(at: &str, key: &str) -> String {
 fn scope_ctes(scope: Scope) -> String {
     let owned = |logins: &str| {
         format!(
-            "logins as ({logins}),
+            "logins as materialized ({logins}),
              ps(pid, slug) as (
-                 select p.id, p.slug from projects p
-                 where p.visibility = 'public' and p.repo_key like 'github.com/%'
-                   and split_part(p.repo_key, '/', 2) in (select login from logins)),"
+                 select p.id, p.slug from logins l
+                 cross join lateral (
+                     select p.id, p.slug from projects p
+                     where p.repo_key like 'github.com/%'
+                       and split_part(p.repo_key, '/', 2) = l.login
+                       and p.visibility = 'public') p),"
         )
     };
     match scope {
         Scope::Following(_) => owned(FOLLOWED_LOGINS),
         Scope::You(_) => owned(OWN_LOGINS),
-        Scope::All => {
-            "ps(pid, slug) as (select p.id, p.slug from projects p where p.visibility = 'public'),"
-                .to_string()
-        }
+        // New across QED walks every listed result instead (`all_groups`).
+        Scope::All => String::new(),
     }
 }
 
@@ -322,18 +322,17 @@ fn day_key(kind: &str, slug: &str, day: &str) -> String {
     format!("'{kind}:' || {slug} || ':' || to_char({day} at time zone 'UTC', 'YYYY-MM-DD')")
 }
 
-/// Verified events: two passes over the projects in scope. The first finds each project's newest
-/// day after the cursor; only the `$4` projects with the newest such days can hold the next `$4`
-/// events, and the second pass walks their days.
-fn verified_sql(scope: Scope) -> String {
+/// The groups `groups(pid, slug, day, at, key)` of an account's scope: two passes over its
+/// projects. The first finds each project's newest day after the cursor; only the `$4` projects
+/// with the newest such days can hold the next `$4` events, and the second pass walks their days.
+fn scoped_groups(scope: Scope) -> String {
     let ctes = scope_ctes(scope);
     let heads = walk("heads", "ps", "2");
     let walked = walk("walked", "top", "$4 + 1");
     let key = day_key("v", "w.slug", "w.day");
     let newer = older("w.at", "k.key");
-    let l = listed("t");
     format!(
-        "with recursive {ctes}
+        "{ctes}
          {heads},
          keyed as (
              select w.pid, w.slug, w.at, k.key from heads w
@@ -347,12 +346,85 @@ fn verified_sql(scope: Scope) -> String {
          groups as (
              select w.pid, w.slug, w.day, w.at, k.key from walked w
              cross join lateral (select {key} as key) k where {newer}
-             order by w.at desc, k.key collate \"C\" desc limit $4)
+             order by w.at desc, k.key collate \"C\" desc limit $4)"
+    )
+}
+
+/// The groups `groups(pid, slug, day, at, key)` of New across QED, from one walk over every
+/// listed public result, newest first, through `web_theorems_listed_public_new`. Each step skips
+/// to the next (time, project) pair, so a run that verified many results at once costs one step.
+/// The first pair of a project and day starts its group; the group's time is the newest result of
+/// that day, one probe of `web_theorems_project_new`. The walk stops after `$4` groups older
+/// than the cursor.
+fn all_groups() -> String {
+    let lp = listed("t");
+    let head = |pair: &str| {
+        format!(
+            "cross join lateral (select date_trunc('day', {pair}.ts, 'UTC') as day,
+                                        {pair}.pid::text || ':' || ({pair}.ts at time zone 'UTC')::date::text as gk) g
+             cross join lateral (
+                 select p.slug, (
+                     select t.first_verified_at from theorems t
+                     where t.project_id = {pair}.pid and {lp}
+                       and t.first_verified_at < g.day + interval '24 hours'
+                     order by t.first_verified_at desc nulls last, t.id desc limit 1) as at
+                 from (select 1) one
+                 left join projects p on p.id = {pair}.pid and p.visibility = 'public') h
+             cross join lateral (select {key} as key) k",
+            key = day_key("v", "h.slug", "g.day")
+        )
+    };
+    let ok = format!(
+        "coalesce(h.slug is not null and h.at is not null and {}, false)",
+        older("h.at", "k.key")
+    );
+    format!(
+        "w(ts, pid, seen, found, fresh, valid, slug, day, at, key) as (
+             select n.ts, n.pid, array[g.gk], ({ok})::int, true, {ok}, h.slug, g.day, h.at, k.key
+             from (
+                 select t.first_verified_at as ts, t.project_id as pid from theorems t
+                 where {lp} and t.first_verified_at <= $2
+                 order by t.first_verified_at desc, t.project_id desc limit 1) n
+             {seed_head}
+             union all
+             select n.ts, n.pid,
+                    case when f.fresh then w.seen || g.gk else w.seen end,
+                    w.found + (f.fresh and {ok})::int, f.fresh, f.fresh and {ok},
+                    h.slug, g.day, h.at, k.key
+             from w
+             cross join lateral (
+                 select t.first_verified_at as ts, t.project_id as pid from theorems t
+                 where {lp} and (t.first_verified_at, t.project_id) < (w.ts, w.pid)
+                 order by t.first_verified_at desc, t.project_id desc limit 1) n
+             {step_head}
+             cross join lateral (select not (g.gk = any(w.seen)) as fresh) f
+             where w.found < $4),
+         groups as (
+             select pid, slug, day, at, key from w where valid
+             order by at desc, key collate \"C\" desc limit $4)",
+        seed_head = head("n"),
+        step_head = head("n"),
+    )
+}
+
+/// Verified events: the groups of the scope, each with its project and its exact count up to
+/// [`MAX_COUNT`].
+fn verified_sql(scope: Scope) -> String {
+    let groups = match scope {
+        Scope::All => all_groups(),
+        _ => scoped_groups(scope),
+    };
+    let l = listed("t");
+    let cap = MAX_COUNT + 1;
+    format!(
+        "with recursive {groups}
          select g.pid, g.slug, g.day, (g.day at time zone 'UTC')::date as run_day, g.at,
                 {OWNER} as owner, p.repo_url,
-                (select count(*) from theorems t
-                 where t.project_id = g.pid and {l} and t.first_verified_at >= g.day
-                   and t.first_verified_at < g.day + interval '24 hours') as count
+                (select count(*) from (
+                     select 1 from theorems t
+                     where t.project_id = g.pid and {l} and t.first_verified_at >= g.day
+                       and t.first_verified_at < g.day + interval '24 hours'
+                     limit {cap}) c) as count
          from groups g join projects p on p.id = g.pid"
     )
 }
@@ -415,7 +487,8 @@ async fn verified(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<V
                 project: g.slug,
                 repo_url: g.repo_url,
                 run_day: g.run_day,
-                count: g.count,
+                count: g.count.min(MAX_COUNT),
+                more_than: g.count > MAX_COUNT,
                 first,
                 at: g.at,
             }
@@ -423,120 +496,57 @@ async fn verified(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<V
         .collect())
 }
 
-/// Runs that checked a project in scope again, one group per project and day, with what they
-/// found. A project run counts when the project had listed results first verified before it
-/// started; a pair run when the same pair passed before it. `still` adds, for the newest project
-/// run of the day, the declarations it recorded less those it verified for the first time and
-/// those it took off the list, and the pairs that passed again that day.
+/// Runs that checked a project in scope again: for each public build of each project, its QED
+/// runs with a verdict, newest first through `web_verifications_build_checked`, at most `$4`
+/// each. A run counts when the project had listed results first verified before it started.
+/// Pairs are left out: each is one result, and its runs are on its own page.
 fn checked_sql(scope: Scope) -> String {
     let ctes = scope_ctes(scope);
     let l = listed("t");
-    let key = day_key("c", "x.slug", "x.day");
-    let newer = older("x.at", "x.key");
-    let qed = "v.runner = 'qed' and v.visibility = 'public' and v.result in ('pass', 'fail')
-               and v.finished_at < date_trunc('day', $2::timestamptz, 'UTC') + interval '24 hours'";
+    let newer = older("v.finished_at", "'c:' || v.id::text");
     format!(
         "with {ctes}
          runs as (
-             select s.pid, s.slug, v.id as vid, v.started_at, v.finished_at as at, v.result,
-                    coalesce(b.toolchain, e.toolchain) as toolchain, false as pair, null::uuid as cand
-             from ps s
+             select s.pid, s.slug, r.* from ps s
              join builds b on b.project_id = s.pid and b.visibility = 'public'
-             join verifications v on v.build_id = b.id
-             left join environments e on e.id = v.environment_id
-             where {qed}
-               and exists (select 1 from theorems t where t.project_id = s.pid and {l}
-                           and t.first_verified_at < v.started_at)
-             union all
-             select s.pid, s.slug, v.id, v.started_at, v.finished_at, v.result, e.toolchain, true, c.id
-             from ps s
-             join candidates c on c.project_id = s.pid and c.visibility = 'public'
-             join verifications v on v.candidate_id = c.id and v.build_id is null
-             left join environments e on e.id = v.environment_id
-             where {qed}
-               and exists (select 1 from verifications b4 where b4.candidate_id = c.id
-                           and b4.runner = 'qed' and b4.result = 'pass' and b4.visibility = 'public'
-                           and b4.finished_at < v.started_at)),
-         days as (
-             select pid, slug, date_trunc('day', at, 'UTC') as day, max(at) as at,
-                    (array_agg(toolchain order by at desc, vid desc))[1] as toolchain,
-                    (array_agg(vid order by at desc, vid desc) filter (where not pair))[1] as build_vid,
-                    (array_agg(started_at order by at desc, vid desc) filter (where not pair))[1] as build_started,
-                    (array_agg(at order by at desc, vid desc) filter (where not pair))[1] as build_at,
-                    count(distinct cand) filter (where pair and result = 'pass') as pairs_passed,
-                    array_agg(vid) as vids
-             from runs group by pid, slug, date_trunc('day', at, 'UTC')),
-         groups as (
-             select x.*, {key} as key from days x),
-         page as (
-             select x.* from groups x where {newer}
-             order by x.at desc, x.key collate \"C\" desc limit $4)
-         select x.slug, x.at, x.toolchain, x.vids, {OWNER} as owner,
-                x.pairs_passed + case when x.build_vid is null then 0 else
-                    (select count(*) from declarations d where d.verification_id = x.build_vid)
-                    - (select count(*) from theorems t where t.project_id = x.pid and {l}
-                       and t.first_verified_at >= x.build_started and t.first_verified_at <= x.build_at)
-                    - (select count(*) from theorems t where t.latest_verification_id = x.build_vid
-                       and t.status not in {LISTED_SQL} and t.first_verified_at is not null)
-                end as still
-         from page x join projects p on p.id = x.pid"
-    )
-}
-
-/// Results that runs `$1` took off the list, having been verified before: at most
-/// [`MAX_CHANGED`] for each run.
-fn changed_sql() -> String {
-    format!(
-        "{ROW_SELECT}
-         where t.id in (
-             select x.id from unnest($1::uuid[]) g(vid)
              cross join lateral (
-                 select t2.id from theorems t2
-                 where t2.latest_verification_id = g.vid and t2.status not in {LISTED_SQL}
-                   and t2.first_verified_at is not null
-                 limit {MAX_CHANGED}) x)
-         order by t.name, t.id"
+                 select v.id as run_id, v.finished_at as at, v.result = 'pass' as passed,
+                        coalesce(b.toolchain, (select e.toolchain from environments e
+                                               where e.id = v.environment_id)) as toolchain
+                 from verifications v
+                 where v.build_id = b.id and v.runner = 'qed' and v.visibility = 'public'
+                   and v.result in ('pass', 'fail') and v.finished_at <= $2 and {newer}
+                   and exists (select 1 from theorems t where t.project_id = s.pid and {l}
+                               and t.first_verified_at < v.started_at)
+                 order by v.finished_at desc, v.id desc limit $4) r)
+         select r.slug, r.run_id, r.passed, r.toolchain, r.at, {OWNER} as owner
+         from runs r join projects p on p.id = r.pid
+         order by r.at desc, r.run_id desc limit $4"
     )
 }
 
 #[derive(FromRow)]
 struct CheckedRow {
     slug: String,
-    at: DateTime<Utc>,
+    run_id: Uuid,
+    passed: bool,
     toolchain: Option<String>,
-    vids: Vec<Uuid>,
+    at: DateTime<Utc>,
     owner: String,
-    still: i64,
 }
 
 async fn checked_again(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<Vec<Event>> {
     let sql = checked_sql(scope);
-    let groups: Vec<CheckedRow> = p.bind(sqlx::query_as(&sql)).fetch_all(pool).await?;
-    if groups.is_empty() {
-        return Ok(Vec::new());
-    }
-    let vids: Vec<Uuid> = groups.iter().flat_map(|g| g.vids.clone()).collect();
-    let rows: Vec<TheoremRow> = sqlx::query_as(&changed_sql())
-        .bind(vids)
-        .fetch_all(pool)
-        .await?;
-    Ok(groups
+    let rows: Vec<CheckedRow> = p.bind(sqlx::query_as(&sql)).fetch_all(pool).await?;
+    Ok(rows
         .into_iter()
-        .map(|g| {
-            let changed = rows
-                .iter()
-                .filter(|t| t.verification_id.is_some_and(|v| g.vids.contains(&v)))
-                .take(MAX_CHANGED)
-                .cloned()
-                .collect();
-            Event::CheckedAgain {
-                owner: g.owner,
-                project: g.slug,
-                toolchain: g.toolchain,
-                still: g.still,
-                changed,
-                at: g.at,
-            }
+        .map(|r| Event::CheckedAgain {
+            owner: r.owner,
+            project: r.slug,
+            run_id: r.run_id,
+            passed: r.passed,
+            toolchain: r.toolchain,
+            at: r.at,
         })
         .collect())
 }

@@ -4,12 +4,14 @@
 create index web_projects_repo_owner on projects (split_part(repo_key, '/', 2))
     where repo_key like 'github.com/%';
 
--- The pair candidates of a project, for the runs that checked it again.
-create index web_candidates_project on candidates (project_id) where project_id is not null;
+-- Every listed public result, newest first, with its project: New across QED steps from one
+-- (time, project) pair to the next.
+create index web_theorems_listed_public_new on theorems (first_verified_at desc, project_id desc)
+    where status in ('verified', 'conditional') and visibility = 'public';
 
--- The results a run took off the list: few, since a listed result is the usual case.
-create index web_theorems_unlisted_verification on theorems (latest_verification_id)
-    where status not in ('verified', 'conditional');
+-- The QED runs of a build that have a verdict, newest first.
+create index web_verifications_build_checked on verifications (build_id, finished_at desc, id desc)
+    where runner = 'qed' and visibility = 'public' and result in ('pass', 'fail');
 
 -- The follows of an account, newest first.
 create index web_follows_identity_recent on follows (identity_id, created_at desc);
