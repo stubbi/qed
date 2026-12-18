@@ -232,7 +232,8 @@ kernel strip, the axioms and the log entry. The course asks for no project title
 is the name of the first theorem of the learner's plan (C.1.1). The record has three facts:
 the dates of the first and last solve on the certificate, the number of checks the learner sent
 for tasks on its path, and how many of its Lean tasks were solved by the first check of the task
-as it is now. QED computes the record and picks the project's check when it issues the
+as it is now. Both counts leave out checks that ended in a `fault`, which is QED's failure, and
+checks that had not settled. A path without Lean tasks has no first-check line. QED computes the record and picks the project's check when it issues the
 certificate, and stores both with it (`certificates.record`), so the page does not change
 afterwards. The run behind the project is read from its verification, which does not change
 either. Certificates issued before the record have none: their page shows neither section.

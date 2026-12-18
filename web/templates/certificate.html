@@ -48,7 +48,9 @@
           <ul class="lr-tasklist">
             <li>{{ r.worked }}</li>
             <li>{{ r.checks }}</li>
-            <li>{{ r.first_check }}</li>
+            {%- if let Some(f) = r.first_check %}
+            <li>{{ f }}</li>
+            {%- endif %}
           </ul>
           <p class="lr-small">Counted from the holder's checks when QED issued the certificate.</p>
         </section>

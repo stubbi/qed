@@ -1488,9 +1488,11 @@ pub struct Record {
     /// When the first and the last task on the certificate were solved.
     pub worked_from: DateTime<Utc>,
     pub worked_to: DateTime<Utc>,
-    /// Every check the learner sent for a task on the certificate's path.
+    /// The checks the learner sent for tasks on the certificate's path that settled with an
+    /// outcome other than `fault`.
     pub checks: i64,
-    /// The Lean tasks on the path whose first check, of the task as it is now, solved it.
+    /// The Lean tasks on the path whose first check of the task as it is now, not counting
+    /// faults and unsettled checks, solved it.
     pub first_check: i64,
     /// The Lean tasks on the path.
     pub lean_tasks: i64,
@@ -1534,9 +1536,12 @@ pub async fn record(
     ) else {
         return Ok(None);
     };
+    // Only checks that settled with a verdict on the learner's work count: a `fault` is QED's
+    // own failure, and a check still running has no outcome yet.
     let checks: i64 = sqlx::query_scalar(
         "select count(*) from learner_checks
-         where learner_id = $1 and course = $2 and task = any($3)",
+         where learner_id = $1 and course = $2 and task = any($3)
+           and outcome is not null and outcome <> 'fault'",
     )
     .bind(learner)
     .bind(course)
@@ -1556,6 +1561,7 @@ pub async fn record(
             from learner_checks c join unnest($3::text[], $4::text[]) as t(task, sha)
               on t.task = c.task and t.sha = c.statement_sha256
             where c.learner_id = $1 and c.course = $2
+              and c.outcome is not null and c.outcome <> 'fault'
             order by c.task, c.created_at, c.id
          ) first where outcome = 'solved'",
     )

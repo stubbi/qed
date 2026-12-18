@@ -202,6 +202,22 @@ async fn check(
     Ok(v["outcome"].as_str().unwrap_or("").to_string())
 }
 
+/// Send a region for a task and leave its check to the worker; returns the check's ID.
+async fn send(site: &App, session: &str, task: &str, region: &str) -> anyhow::Result<Uuid> {
+    let r = post(
+        site,
+        &format!("{COURSE}/checks"),
+        session,
+        &[("task", task), ("proof", region)],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    Ok(serde_json::from_str::<Value>(&r.body)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .parse()?)
+}
+
 /// The log entry of the verification that judged the last check of `task`.
 async fn log_entry(pool: &sqlx::PgPool, task: &str, seq: i64) -> anyhow::Result<()> {
     let v: Uuid = sqlx::query_scalar(
@@ -241,6 +257,22 @@ async fn a_certificate_leads_with_the_final_project_and_its_record() -> anyhow::
     // The project before the plan does not count; then the plan, the project, the submission.
     let early = check(&site, pool, &session, "C.2.1", project, &both).await?;
     assert_eq!(early, "plan_changed");
+    // The plan's first check ends in a fault, QED's own failure, as the worker settles one. It
+    // is not the learner's first check: the next one is.
+    let faulted = send(
+        &site,
+        &session,
+        "C.1.1",
+        "theorem two_le_four : 2 ≤ 4 := sorry",
+    )
+    .await?;
+    sqlx::query(
+        "update learner_checks set outcome = 'fault', settled_at = now(),
+            detail = 'QED could not finish the check.' where id = $1",
+    )
+    .bind(faulted)
+    .execute(pool)
+    .await?;
     assert_eq!(
         check(&site, pool, &session, "C.1.1", plan, &both).await?,
         "solved"
@@ -259,6 +291,14 @@ async fn a_certificate_leads_with_the_final_project_and_its_record() -> anyhow::
         "solved"
     );
     log_entry(pool, "C.3.1", 41).await?;
+    // A check still running when the certificate is issued has no outcome and does not count.
+    send(
+        &site,
+        &session,
+        "C.3.1",
+        "theorem pending : True := trivial",
+    )
+    .await?;
 
     let issued = post(
         &site,
@@ -329,6 +369,10 @@ async fn a_certificate_leads_with_the_final_project_and_its_record() -> anyhow::
             .to_str()?
             .starts_with("application/json")
     );
+    // Cached as the page is, so a revocation or a corrected name shows at once; never indexed.
+    assert_eq!(r.headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-cache");
+    assert!(r.headers["x-robots-tag"].to_str()?.contains("noindex"));
     let j: Value = serde_json::from_str(&r.body)?;
     assert_eq!(j["id"], at.trim_start_matches("/certificates/"));
     assert_eq!(j["holder"], "Ada Byron");

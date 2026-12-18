@@ -470,7 +470,8 @@ pub struct ProjectView {
 pub struct RecordView {
     pub worked: String,
     pub checks: String,
-    pub first_check: String,
+    /// Absent when the path has no Lean task.
+    pub first_check: Option<String>,
 }
 
 /// The project a certificate's record names, if the check that submitted it solved the task.
@@ -531,11 +532,13 @@ fn record_view(r: &learn::Record) -> RecordView {
             format!("Worked from {from} to {to}")
         },
         checks: format!("{} run", plural(r.checks, "check", "checks")),
-        first_check: format!(
-            "{} of {} passed on the first check",
-            r.first_check,
-            plural(r.lean_tasks, "Lean task", "Lean tasks")
-        ),
+        first_check: (r.lean_tasks > 0).then(|| {
+            format!(
+                "{} of {} passed on the first check",
+                r.first_check,
+                plural(r.lean_tasks, "Lean task", "Lean tasks")
+            )
+        }),
     }
 }
 
@@ -781,10 +784,8 @@ async fn as_json(st: Shared, id: &str) -> Response {
         "tasks": tasks,
     });
     let mut r = axum::Json(body).into_response();
-    r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
-    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r.headers_mut()
         .insert("x-robots-tag", HeaderValue::from_static("noindex"));
     r
@@ -905,4 +906,39 @@ pub async fn badges(st: &AppState, account: uuid::Uuid) -> Vec<Badge> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(first_check: i64, lean_tasks: i64) -> learn::Record {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .unwrap_or_default();
+        learn::Record {
+            worked_from: at,
+            worked_to: at + chrono::Duration::days(2),
+            checks: 1,
+            first_check,
+            lean_tasks,
+            project: None,
+        }
+    }
+
+    #[test]
+    fn the_record_reads_as_three_facts() {
+        let r = record_view(&record(1, 1));
+        assert_eq!(r.worked, "Worked from 10 Dec 2026 to 12 Dec 2026");
+        assert_eq!(r.checks, "1 check run");
+        assert_eq!(
+            r.first_check.as_deref(),
+            Some("1 of 1 Lean task passed on the first check")
+        );
+    }
+
+    #[test]
+    fn a_path_without_lean_tasks_has_no_first_check_line() {
+        assert_eq!(record_view(&record(0, 0)).first_check, None);
+    }
 }
