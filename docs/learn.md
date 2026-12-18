@@ -35,6 +35,11 @@ time (`scripts/tests/test_course_from_videos.py`).
 | `/og/learn/{episode}.png` | An episode's preview image |
 | `/og/learn/{episode}-poster.png` | The poster before the video loads: the text kept clear of the play button |
 
+Every `POST` needs the header `Origin` with the site's base URL (`Origin: https://qedsquare.com`
+in production, the configured origin elsewhere), as a browser sends it from the site's own pages.
+A script or an agent sets it itself. Without it the reply is 403 with the code `invalid_origin`,
+and its `next` names the header to send.
+
 Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; the task links
 `qedsquare.com/learn/lean-4-from-scratch/1.2/1` open a task in the playground directly.
 

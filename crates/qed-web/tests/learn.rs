@@ -1862,6 +1862,60 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A POST without the site's Origin is refused, and the reply tells a script or an agent which
+/// header to send: the configured origin, whatever host the site runs on.
+#[tokio::test]
+async fn a_post_without_the_origin_names_the_header_to_send() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course");
+        return Ok(());
+    };
+    let site = app_with(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(SHAPES).expect("the shapes course"));
+        st.cfg.origin = "https://staging.example.org".into();
+        st.cfg.host = "staging.example.org".into();
+    })
+    .await;
+    for (path, task) in [
+        ("checks", "0.1.6"),
+        ("answers", "0.1.1"),
+        ("findings", "0.1.2"),
+        ("watched", ""),
+        ("quiz", ""),
+    ] {
+        let body = form(&[
+            ("task", task),
+            ("episode", "0.1"),
+            ("module", "0"),
+            ("proof", "  trivial"),
+        ]);
+        for origin in [None, Some("https://qedsquare.com")] {
+            let mut h = vec![FORM, JSON, ("host", "staging.example.org")];
+            if let Some(o) = origin {
+                h.push(("origin", o));
+            }
+            let r = site
+                .req("POST", &format!("{COURSE}/{path}"), &h, Some(&body))
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.body);
+            let v: Value = serde_json::from_str(&r.body)?;
+            assert_eq!(v["error"], "invalid_origin", "{path}: {v}");
+            assert_eq!(
+                v["message"], "This request did not come from staging.example.org.",
+                "{path}: {v}"
+            );
+            assert!(
+                v["next"].as_str().unwrap_or("").contains(
+                    "sends the header Origin: https://staging.example.org with every POST"
+                ),
+                "{path}: {v}"
+            );
+        }
+    }
+    db.drop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_slow_github_does_not_hold_up_progress() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {

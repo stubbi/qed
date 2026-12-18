@@ -1048,15 +1048,8 @@ pub async fn watched(
     headers: HeaderMap,
     Form(f): Form<WatchedForm>,
 ) -> Response {
-    if verify_origin(&st, &headers).is_err() {
-        return fail(
-            &st,
-            &headers,
-            StatusCode::FORBIDDEN,
-            "invalid_origin",
-            "This form did not come from qedsquare.com.",
-            "Open the episode's page and try again.",
-        );
+    if let Some(r) = refuse_origin(&st, &headers) {
+        return r;
     }
     if slug != st.course.slug || st.course.episode(&f.episode).is_none() {
         return fail(
@@ -1101,15 +1094,8 @@ pub async fn submit(
     headers: HeaderMap,
     Form(f): Form<CheckForm>,
 ) -> Response {
-    if verify_origin(&st, &headers).is_err() {
-        return fail(
-            &st,
-            &headers,
-            StatusCode::FORBIDDEN,
-            "invalid_origin",
-            "This form did not come from qedsquare.com.",
-            "Open the episode's page and try again.",
-        );
+    if let Some(r) = refuse_origin(&st, &headers) {
+        return r;
     }
     let c = &st.course;
     // Questions, registry traces and pull requests are answered elsewhere.
@@ -1599,15 +1585,8 @@ pub async fn quiz(
     headers: HeaderMap,
     Form(fields): Form<Vec<(String, String)>>,
 ) -> Response {
-    if verify_origin(&st, &headers).is_err() {
-        return fail(
-            &st,
-            &headers,
-            StatusCode::FORBIDDEN,
-            "invalid_origin",
-            "This form did not come from qedsquare.com.",
-            "Open the episode's page and try again.",
-        );
+    if let Some(r) = refuse_origin(&st, &headers) {
+        return r;
     }
     let field = |name: &str| {
         fields
@@ -1724,6 +1703,8 @@ fn task_href(st: &AppState, e: &Episode, n: usize) -> (String, String) {
     )
 }
 
+/// Every POST of the course must name the site as its `Origin`, as a browser does for a form
+/// sent from the site's own page. A script or an agent sends the header itself.
 fn refuse_origin(st: &AppState, headers: &HeaderMap) -> Option<Response> {
     verify_origin(st, headers).err().map(|_| {
         fail(
@@ -1731,8 +1712,12 @@ fn refuse_origin(st: &AppState, headers: &HeaderMap) -> Option<Response> {
             headers,
             StatusCode::FORBIDDEN,
             "invalid_origin",
-            "This form did not come from qedsquare.com.",
-            "Open the episode's page and try again.",
+            &format!("This request did not come from {}.", st.cfg.host),
+            &format!(
+                "Send it from the episode's page. A script or an agent sends the header \
+                 Origin: {} with every POST.",
+                st.cfg.origin
+            ),
         )
     })
 }

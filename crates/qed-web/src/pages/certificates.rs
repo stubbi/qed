@@ -251,7 +251,7 @@ pub async fn claim_post(
 ) -> Response {
     let path = format!("/learn/{slug}/certificate");
     if verify_origin(&st, &headers).is_err() {
-        return PageError::BadRequest("This form did not come from qedsquare.com.".into())
+        return PageError::BadRequest(format!("This form did not come from {}.", st.cfg.host))
             .render(&st, &path);
     }
     let c = &st.course;
@@ -594,7 +594,7 @@ pub async fn update(
 ) -> Response {
     let path = format!("/certificates/{id}");
     if verify_origin(&st, &headers).is_err() {
-        return PageError::BadRequest("This form did not come from qedsquare.com.".into())
+        return PageError::BadRequest(format!("This form did not come from {}.", st.cfg.host))
             .render(&st, &path);
     }
     let Some(account) = crate::auth::current(&st, &headers).await else {
