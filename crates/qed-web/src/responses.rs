@@ -917,3 +917,95 @@ pub struct ReusedFrom {
     pub url: Option<String>,
     pub api_url: Option<String>,
 }
+
+/// A profile: a QED account, or a GitHub owner whose repositories QED verified. The text fields
+/// are the owner's own words, never a verdict.
+#[derive(Serialize, JsonSchema)]
+pub struct Profile {
+    /// The name in the profile's address, in lower case, as in `canonical_url`.
+    pub handle: String,
+    /// `account` for a QED account, `github_owner` for a GitHub owner. A GitHub owner may be
+    /// claimed (`claimed`, `claimed_by`) and still answers as `github_owner`.
+    #[schemars(extend("enum" = ["account", "github_owner"]))]
+    pub kind: &'static str,
+    /// The account's name, or the owner's login.
+    pub display_name: String,
+    /// Plain text, at most 160 characters; null when unset.
+    pub biography: Option<String>,
+    /// Plain text, at most 100 characters; null when unset.
+    pub affiliation: Option<String>,
+    /// Plain text, at most 60 characters; null when unset.
+    pub location: Option<String>,
+    /// One https address, at most 200 characters; null when unset.
+    pub website: Option<String>,
+    /// An ORCID iD with a valid check digit, as the owner entered it; null when unset.
+    pub orcid: Option<String>,
+    /// The GitHub login: the one the account signs in with, or the owner's.
+    pub github: Option<String>,
+    pub canonical_url: String,
+    /// An absolute https address of the picture at 460 pixels; null when there is none.
+    pub avatar_url: Option<String>,
+    /// False for a GitHub owner nobody has claimed.
+    pub claimed: bool,
+    /// The handle of the QED account that claimed this GitHub owner; null for an account and for
+    /// an unclaimed owner.
+    pub claimed_by: Option<String>,
+    /// When the account was created, RFC 3339; null for a GitHub owner.
+    pub joined: Option<String>,
+    pub followers: i64,
+    /// Accounts this account follows; null for a GitHub owner.
+    pub following: Option<i64>,
+    /// Results QED verified with no conditions.
+    pub verified: i64,
+    /// Results QED verified that depend on assumptions beyond the standard axioms.
+    pub conditional: i64,
+    /// How many times other results use these.
+    pub uses: i64,
+    /// When QED last ran one of these projects; null before the first run.
+    pub last_checked: Option<String>,
+    /// Up to six results the account chose to show first. Empty for a GitHub owner.
+    pub pinned: Vec<TheoremRef>,
+}
+
+/// One entry of the feed.
+#[derive(Serialize, JsonSchema)]
+pub struct FeedEvent {
+    #[schemars(extend("enum" = ["verified", "checked_again", "followed"]))]
+    pub kind: &'static str,
+    /// When it happened, RFC 3339.
+    pub at: String,
+    /// The event in one sentence.
+    pub summary: String,
+    /// The GitHub owner or account handle of the project; null for a follow and for a project
+    /// that has no owner.
+    pub owner: Option<String>,
+    pub project: Option<String>,
+    pub repo_url: Option<String>,
+    /// `verified`: the day the results were first verified, `YYYY-MM-DD`.
+    pub run_day: Option<String>,
+    /// `verified`: how many results; exact up to 10,000.
+    pub count: Option<i64>,
+    /// `verified`: true when more than `count` results were verified, and `count` is 10,000.
+    pub more_than: Option<bool>,
+    /// `verified`: the newest results of the day.
+    pub first: Vec<TheoremRef>,
+    /// `checked_again`: the run.
+    pub verification: Option<VerificationRef>,
+    /// `checked_again`: whether the run passed.
+    pub passed: Option<bool>,
+    pub toolchain: Option<String>,
+    /// `followed`: the handle of the account that followed.
+    pub by: Option<String>,
+    /// `followed`: that account's profile.
+    pub by_url: Option<String>,
+}
+
+/// A page of the feed, newest first.
+#[derive(Serialize, JsonSchema)]
+pub struct Feed {
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: &'static str,
+    pub events: Vec<FeedEvent>,
+    /// Pass as `after` for the next page; null on the last page. The text is opaque.
+    pub next_cursor: Option<String>,
+}

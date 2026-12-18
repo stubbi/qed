@@ -32,6 +32,10 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
             .contains("href=\"https://github.com/leanprover-community\"")
     );
     assert!(p.body.contains("class=\"xp-card\""));
+    assert!(
+        p.body
+            .contains("<a href=\"/api/v1/accounts/leanprover-community\">JSON</a>")
+    );
     assert!(p.body.contains("\"@type\":\"ProfilePage\""));
     assert!(
         !p.body.contains("github.com/leanprover/cslib"),
@@ -82,7 +86,7 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
             .contains("<a href=\"/leanprover-community\">leanprover-community</a>")
     );
 
-    let sitemap = a.get("/sitemaps/pages.xml").await.body;
+    let sitemap = sitemap_profiles(&a).await;
     assert!(sitemap.contains("<loc>https://qedsquare.com/leanprover-community</loc>"));
     assert!(sitemap.contains("<loc>https://qedsquare.com/lefttosolve2</loc>"));
     db.drop().await;

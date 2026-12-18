@@ -33,10 +33,41 @@ pub struct Fields {
     pub pinned: Vec<Uuid>,
 }
 
+/// The text fields that have a length limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Biography,
+    Affiliation,
+    Location,
+    Website,
+}
+
+impl Field {
+    /// The name people read in a message.
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Biography => "Biography",
+            Field::Affiliation => "Affiliation",
+            Field::Location => "Location",
+            Field::Website => "Website",
+        }
+    }
+
+    /// The name of the field in forms and in the API.
+    pub fn key(self) -> &'static str {
+        match self {
+            Field::Biography => "biography",
+            Field::Affiliation => "affiliation",
+            Field::Location => "location",
+            Field::Website => "website",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldError {
-    /// The field's name and its limit in characters.
-    TooLong(&'static str, usize),
+    /// The field and its limit in characters.
+    TooLong(Field, usize),
     Website,
     Orcid,
     Pin,
@@ -44,10 +75,23 @@ pub enum FieldError {
     Store,
 }
 
+impl FieldError {
+    /// The form and API name of the field the error is about; empty when it is about none.
+    pub fn field(&self) -> &'static str {
+        match self {
+            FieldError::TooLong(field, _) => field.key(),
+            FieldError::Website => "website",
+            FieldError::Orcid => "orcid",
+            FieldError::Pin | FieldError::Store => "",
+        }
+    }
+}
+
 impl fmt::Display for FieldError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FieldError::TooLong(name, max) => {
+            FieldError::TooLong(field, max) => {
+                let name = field.label();
                 write!(f, "{name} is longer than {max} characters. Shorten it.")
             }
             FieldError::Website => f.write_str(
@@ -77,9 +121,9 @@ pub fn validate(input: &ProfileInput) -> Result<Fields, FieldError> {
     let affiliation = clean(&input.affiliation, false);
     let location = clean(&input.location, false);
     for (name, value, max) in [
-        ("Biography", &biography, 160),
-        ("Affiliation", &affiliation, 100),
-        ("Location", &location, 60),
+        (Field::Biography, &biography, 160),
+        (Field::Affiliation, &affiliation, 100),
+        (Field::Location, &location, 60),
     ] {
         if value.chars().count() > max {
             return Err(FieldError::TooLong(name, max));
@@ -93,7 +137,7 @@ pub fn validate(input: &ProfileInput) -> Result<Fields, FieldError> {
         && !website.chars().any(char::is_whitespace)
     {
         if website.chars().count() > 200 {
-            return Err(FieldError::TooLong("Website", 200));
+            return Err(FieldError::TooLong(Field::Website, 200));
         }
         Some(website)
     } else {
@@ -353,7 +397,7 @@ mod tests {
         let long = "a".repeat(161);
         assert_eq!(
             validate(&input(&long, "")).unwrap_err(),
-            FieldError::TooLong("Biography", 160)
+            FieldError::TooLong(Field::Biography, 160)
         );
         assert!(validate(&input(&"a".repeat(160), "")).is_ok());
     }

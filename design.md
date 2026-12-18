@@ -27,6 +27,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Interior pages | Selected | One document shell for every page; record pages with a rail; see [Pages](#pages) |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
+| Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
 
 ## Character
@@ -428,15 +429,28 @@ statements appear only under Explore's **Open** status, with the count line **{n
 no kernel strip, because squares of accepted kernels would read as a proof. They are never
 counted as verified and never indexed. When a later run proves the statement, it becomes a
 verified result and keeps its page.
-## Owners
+## Profiles
 
 Every result names its owner and repository, as `owner / repository`, in the card's last row and
 at the top of its page. The owner is the GitHub account that owns the repository, read from its
-address, never from a name in a file or an email address. `/@{login}` is the owner's page, in the
-document shell: **Owner**, the handle as the title, the counts, and an **Unclaimed** tag with one
-sentence that says why QED attributes these results to this account. Then **Results** with
-Explore's cards. Other letter cases of the login redirect to the one its repositories use. A
-result without a GitHub repository shows the repository name alone. QED has no project pages.
+address, never from a name in a file or an email address. `/{handle}` is the profile of an account
+or of a GitHub owner, in the document shell. `/@{handle}` redirects to it with 308, and stays the
+address only of a login that is also a QED page name. Other letter cases of a login redirect to
+the lower-case one.
+
+At 1280 px the side column holds the identity: avatar, name, handle, biography, **Edit profile**
+for the owner or **Follow** for everyone else, follower and following counts as links, then the
+facts that are set (affiliation, location, website, GitHub, ORCID iD, joined date), then **Cite
+these results**, the Atom feed and the JSON form. The main column has tabs with their own
+addresses: Overview, **Results**, **Projects**, **Certificates**, and the lists **Followers** and
+**Following**. The overview shows four numbers (verified, conditional, uses by other results, date
+of the last check), **Pinned** results, the activity grid and **Recent activity**. The grid uses
+round cells, never the square. At 390 px the avatar is 96 px beside the name, two numbers show,
+and the grid is hidden.
+
+An owner nobody claimed shows the GitHub avatar, the login and **Not claimed yet** with a link to
+sign in with GitHub. It has no biography, pins or edit action. A profile with no verified result
+is not indexed and is not in the sitemap. QED has no pages for projects as such.
 
 ## Sign in
 
@@ -448,9 +462,8 @@ for the six digits with a numeric, one-time-code field. Someone new
 lands on **Choose your handle**, with the GitHub login suggested when it is free, and a name. The
 handle of a GitHub owner QED lists is reserved for the person who signs in as that account. After
 signing in, the header's **Sign in** becomes **@handle**, set by the script from `/auth/me`, since
-pages are cached for everyone. An account's page says **Account**, the name, when it joined and its
-GitHub login. An owner's page says **Claimed** by @handle once its person signs in, or
-**Unclaimed** with a link to sign in.
+pages are cached for everyone. A profile says **Claimed** by @handle once its person signs in, or
+**Not claimed yet** with a link to sign in.
 
 ## Following and Home
 
@@ -575,9 +588,10 @@ motion and browser restoration. `web/tests/milky-way.test.mjs` exercises the rea
 gate through pause, resume, pending frames and a paused canvas resize. The Rust landing test uses
 a real database and covers fixture exclusion, native navigation, metadata and asset delivery.
 
-| Resource | Maximum, enforced by the landing test |
+| Resource | Maximum, enforced by a test |
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
+| Signed-in Home and profile HTML | 49,152 bytes uncompressed each |
 | Shared stylesheet | 91,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |

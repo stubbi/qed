@@ -119,7 +119,7 @@ impl Who {
     }
 
     /// Whose picture the page shows.
-    fn avatar_owner(&self) -> AvatarOwner {
+    pub(crate) fn avatar_owner(&self) -> AvatarOwner {
         match &self.account {
             Some(a) => AvatarOwner::Identity(a.id),
             None => AvatarOwner::GitHub(self.login.to_ascii_lowercase()),
@@ -227,7 +227,11 @@ async fn inner(
 }
 
 /// The profile `handle` names, or, when the page has another address, the login to redirect to.
-async fn resolve(st: &Shared, handle: &str, root: bool) -> Result<Result<Who, String>, PageError> {
+pub(crate) async fn resolve(
+    st: &Shared,
+    handle: &str,
+    root: bool,
+) -> Result<Result<Who, String>, PageError> {
     let missing = || {
         if root {
             return PageError::not_found(

@@ -21,6 +21,8 @@ use crate::util::{self, xml};
 pub const SITEMAP_SIZE: i64 = 45_000;
 /// The most URLs one sitemap file may hold.
 pub const SITEMAP_MAX: i64 = 50_000;
+/// Profiles per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
+pub const PROFILE_SHARD: i64 = 45_000;
 
 pub(crate) fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
@@ -68,6 +70,10 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
         Ok(b) => b.len().max(1),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     };
+    let profile_shards = match st.profile_bounds(PROFILE_SHARD).await {
+        Ok(b) => b.len().max(1),
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
     let last = theorems::latest(&st.db, 1)
         .await
         .ok()
@@ -90,11 +96,19 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
             i + 1
         ));
     }
+    for i in 0..profile_shards {
+        s.push_str(&format!(
+            "<sitemap><loc>{}/sitemaps/profiles-{}.xml</loc></sitemap>\n",
+            st.cfg.origin,
+            i + 1
+        ));
+    }
     s.push_str("</sitemapindex>\n");
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-/// `/sitemaps/pages.xml`: home, Explore, the docs pages and every owner with a listed theorem.
+/// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
+/// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
         .iter()
@@ -109,11 +123,6 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
                 .url(&format!("/learn/{}/{}", course.slug, util::seg(&e.code))),
             e.published.clone(),
         ));
-    }
-    if let Ok(owners) = qed_core::read::owners::listed(&st.db).await {
-        for (login, _) in owners {
-            urls.push((st.cfg.url(&qed_core::read::owners::page(&login)), None));
-        }
     }
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
@@ -132,6 +141,9 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
 
 /// `/sitemaps/theorems-{n}.xml`: one shard of listed theorems in id order, with `lastmod`.
 pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+    if file.starts_with("profiles-") {
+        return sitemap_profiles(st, &file).await;
+    }
     let n: i64 = match file
         .strip_prefix("theorems-")
         .and_then(|f| f.strip_suffix(".xml"))
@@ -172,6 +184,53 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
                 .as_ref()
                 .map(|t| format!("<lastmod>{}</lastmod>", util::rfc3339(t)))
                 .unwrap_or_default()
+        ));
+    }
+    s.push_str("</urlset>\n");
+    text(s, "application/xml; charset=utf-8", 600)
+}
+
+/// `/sitemaps/profiles-{n}.xml`: one shard of the profiles QED indexes, in handle order. A shard
+/// runs from its first handle to the next shard's, so no profile falls between two shards.
+async fn sitemap_profiles(st: Shared, file: &str) -> Response {
+    let n: usize = match file
+        .strip_prefix("profiles-")
+        .and_then(|f| f.strip_suffix(".xml"))
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if n >= 1 => n,
+        _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
+    };
+    let bounds = match st.profile_bounds(PROFILE_SHARD).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    if n > bounds.len().max(1) {
+        return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
+    }
+    let i = n - 1;
+    // The first shard is open at its start, so a handle that sorts before the cached first
+    // bound is still listed.
+    let from = if i == 0 { "" } else { bounds[i].as_str() };
+    let handles = match qed_core::read::owners::indexed_handles(
+        &st.db,
+        from,
+        bounds.get(i + 1).map(String::as_str),
+        SITEMAP_MAX,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
+    let mut s = String::with_capacity(handles.len() * 80 + 200);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for h in handles {
+        s.push_str(&format!(
+            "<url><loc>{}</loc></url>\n",
+            xml(&st.cfg.url(&qed_core::read::owners::page(&h)))
         ));
     }
     s.push_str("</urlset>\n");

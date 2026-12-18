@@ -465,7 +465,11 @@ async fn the_site_the_api_and_mcp() {
         r.bytes
     );
     let r = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
-    assert!(r.millis < 1500, "theorem page took {} ms", r.millis);
+    assert!(
+        r.millis < PAGE_BUDGET_MS,
+        "theorem page took {} ms",
+        r.millis
+    );
     for path in ["/", "/explore", "/explore?q=prime", "/connect"] {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
@@ -798,6 +802,37 @@ fn index_scans(plans: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The scans below a Sort that no Limit stops: a sort of everything before the limit.
+fn unlimited_sorts(plans: &str) -> Vec<String> {
+    fn walk(v: &serde_json::Value, sorted: bool, limited: bool, out: &mut Vec<String>) {
+        let kind = v.get("Node Type").and_then(|t| t.as_str()).unwrap_or("");
+        let (sorted, limited) = match kind {
+            "Sort" => (true, false),
+            "Limit" => (sorted, true),
+            _ => (sorted, limited),
+        };
+        if kind.ends_with("Scan") && kind != "Subquery Scan" && sorted && !limited {
+            let rel = v.get("Relation Name").and_then(|r| r.as_str());
+            out.push(format!("{kind} on {}", rel.unwrap_or("?")));
+        }
+        if let Some(children) = v.get("Plans").and_then(|p| p.as_array()) {
+            for c in children {
+                walk(c, sorted, limited, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for v in serde_json::Deserializer::from_str(plans)
+        .into_iter::<serde_json::Value>()
+        .flatten()
+    {
+        for entry in v.as_array().into_iter().flatten() {
+            walk(&entry["Plan"], false, false, &mut out);
+        }
+    }
+    out
+}
+
 /// The tables a JSON query plan (one or more, concatenated) reads by a sequential scan.
 fn seq_scans(plans: &str) -> Vec<String> {
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
@@ -933,4 +968,237 @@ fn every_top_level_route_is_reserved() {
     {
         assert!(names::RESERVED.contains(&name), "{name} must be reserved");
     }
+}
+
+/// The server time one page may take on the seeded database, for list pages, profiles and Home.
+const PAGE_BUDGET_MS: u128 = 1500;
+
+/// 120 projects of three results each, to be given to one account: a profile much heavier than
+/// the seeded ones.
+async fn seed_heavy(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "do $$
+         declare pid uuid; k int;
+         begin
+           create temp table t0 as select * from theorems
+             where project_id = (select id from projects where slug = 'mathlib') limit 3;
+           for k in 1..120 loop
+             insert into projects (slug, source_id, name, fields, repo_key, repo_url)
+             select 'heavy-' || k, source_id, 'heavy-' || k, fields,
+                    'github.com/heavy-' || k || '/x', 'https://github.com/heavy-' || k || '/x'
+             from projects where slug = 'mathlib' returning id into pid;
+             create temp table t1 as select * from t0;
+             update t1 set id = gen_random_uuid(), project_id = pid,
+                 slug = 'heavy-' || k || '/' || name || '.hv', name = name || '.hv';
+             insert into theorems select * from t1;
+             drop table t1;
+           end loop;
+         end $$",
+    )
+    .execute(pool)
+    .await
+    .expect("heavy projects");
+}
+
+/// Profiles are listed in the sitemap at their own address, and only once QED verified a result:
+/// owners, accounts that claimed one, and accounts that published a verified project themselves.
+/// The profile and the signed-in home stay within the page and server-time budgets.
+#[tokio::test]
+async fn profiles_in_the_sitemap_and_within_budget() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    // Accounts: one claims a listed owner, one published a verified project, one published only a
+    // conditional result, and one has nothing.
+    let mut ids = std::collections::BTreeMap::new();
+    for handle in ["ada-sm", "native-sm", "cond-sm", "idle-sm"] {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name) values ('person', $1, $2) returning id",
+        )
+        .bind(format!("qed:{handle}"))
+        .bind(handle)
+        .fetch_one(&db.pool)
+        .await
+        .expect("identity");
+        ids.insert(handle, id);
+    }
+    sqlx::query("insert into owner_claims (login, identity_id, github_id) values ('leanprover-community', $1, '7')")
+        .bind(ids["ada-sm"])
+        .execute(&db.pool)
+        .await
+        .expect("claim");
+    for (slug, who) in [
+        ("qed-dev-examples", "native-sm"),
+        ("qed-dev-native", "cond-sm"),
+    ] {
+        sqlx::query("update projects set owner_id = $1 where slug = $2")
+            .bind(ids[who])
+            .bind(slug)
+            .execute(&db.pool)
+            .await
+            .expect("owner");
+    }
+    let heavy: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:heavy-sm', 'Heavy') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("heavy identity");
+    seed_heavy(&db.pool).await;
+    sqlx::query("update projects set owner_id = $1 where slug like 'heavy-%'")
+        .bind(heavy)
+        .execute(&db.pool)
+        .await
+        .expect("heavy owner");
+    qed_core::read::stats::refresh(&db.pool)
+        .await
+        .expect("refresh");
+    qed_core::read::stats::refresh_slow(&db.pool)
+        .await
+        .expect("refresh");
+
+    let all = sitemap_profiles(&a).await;
+    for want in [
+        "/leanprover-community</loc>",
+        "/ada-sm</loc>",
+        "/native-sm</loc>",
+        "/heavy-sm</loc>",
+    ] {
+        assert!(all.contains(want), "sitemap lacks {want}");
+    }
+    // No verified result, or conditional results only: not listed, and the page is not indexed.
+    for handle in ["idle-sm", "cond-sm"] {
+        assert!(!all.contains(&format!("/{handle}<")), "{handle} is listed");
+        let r = a.get(&format!("/{handle}")).await;
+        assert!(
+            r.body.contains("<meta name=\"robots\" content=\"noindex"),
+            "/{handle} is indexable"
+        );
+    }
+    let pages = a.get("/sitemaps/pages.xml").await;
+    assert!(!pages.body.contains("/ada-sm"), "pages.xml lists profiles");
+    for loc in all.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        let path = url.trim_start_matches("https://qedsquare.com");
+        if let Some(login) = path.strip_prefix("/@") {
+            assert!(
+                qed_core::names::is_reserved(login),
+                "{path} is listed at /@ but {login} is not reserved"
+            );
+        }
+    }
+
+    // Shards: three profiles per file reach every profile once, with no gap between files.
+    let every = qed_core::read::owners::indexed_handles(&db.pool, "", None, 1000)
+        .await
+        .expect("handles");
+    let bounds = qed_core::read::owners::indexed_bounds(&db.pool, 3)
+        .await
+        .expect("bounds");
+    assert_eq!(bounds.len(), every.len().div_ceil(3));
+    let mut joined = vec![];
+    for (i, from) in bounds.iter().enumerate() {
+        joined.extend(
+            qed_core::read::owners::indexed_handles(
+                &db.pool,
+                if i == 0 { "" } else { from },
+                bounds.get(i + 1).map(String::as_str),
+                1000,
+            )
+            .await
+            .expect("shard"),
+        );
+    }
+    assert_eq!(joined, every, "shards drop or repeat a profile");
+    let missing = a.get("/sitemaps/profiles-99.xml").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // The query reads indexed sources and stops at its limit; it never reads every account.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    sqlx::query("analyze")
+        .execute(&mut *conn)
+        .await
+        .expect("analyze");
+    // Sorting off: the query must get its order from the indexes, or the plan is not the one a
+    // large site would run.
+    for setting in ["set enable_seqscan = off", "set enable_sort = off"] {
+        sqlx::query(setting)
+            .execute(&mut *conn)
+            .await
+            .expect("setting");
+    }
+    let plan = qed_core::read::owners::indexed_handles_plan(&mut conn, 45_000)
+        .await
+        .expect("plan");
+    let scans = index_scans(&plan);
+    for index in ["web_owner_stats_key", "identities_handle_key"] {
+        assert!(
+            scans.iter().any(|(i, _)| i == index),
+            "no scan of {index}: {scans:#?}"
+        );
+    }
+    assert!(
+        seq_scans(&plan).is_empty(),
+        "the sitemap query scans {:?}:\n{plan}",
+        seq_scans(&plan)
+    );
+    assert!(
+        plan.matches("\"Node Type\":\"Limit\"").count() >= 4,
+        "the query and each branch stop at the limit:\n{plan}"
+    );
+    drop(conn);
+    assert_eq!(
+        unlimited_sorts(&plan),
+        Vec::<String>::new(),
+        "the sitemap query sorts a full set before a limit:\n{plan}"
+    );
+
+    // Budgets: HTML under 48 KB, and a server time within the page budget.
+    for path in [
+        "/leanprover-community",
+        "/leanprover-community/results",
+        "/leanprover-community/projects",
+        "/heavy-sm",
+        "/heavy-sm/projects",
+        "/heavy-sm/results",
+        "/ada-sm",
+    ] {
+        let r = a.get(path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert!(r.bytes < 49_152, "{path} is {} bytes", r.bytes);
+        assert!(r.millis < PAGE_BUDGET_MS, "{path} took {} ms", r.millis);
+    }
+    let secret = qed_core::sha256_hex(b"budget-token");
+    qed_core::db::signin::start_session(
+        &db.pool,
+        heavy,
+        &qed_core::sha256_hex(b"budget-token"),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .expect("session");
+    let cookie = format!("__Host-qed-workspace={secret}");
+    let r = a
+        .req(
+            "GET",
+            "/",
+            &[("accept", "text/html"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(r.body.contains("aria-label=\"Your work\""));
+    assert!(r.bytes < 49_152, "signed-in home is {} bytes", r.bytes);
+    assert!(
+        r.millis < PAGE_BUDGET_MS,
+        "signed-in home took {} ms",
+        r.millis
+    );
+
+    db.drop().await;
 }

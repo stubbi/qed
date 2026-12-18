@@ -194,6 +194,8 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |
+| `get_profile` | An account or GitHub owner by handle: the owner's own words, result counts, last run, pinned results |
+| `get_feed` | What changed in QED, newest first. `tab` all needs no token; following and you need one |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
 | `get_step_log` | One step's output |
 | `get_run_file` | A run's `spec.json` and `environment.json`, to repeat it as a witness |
