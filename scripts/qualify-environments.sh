@@ -13,8 +13,8 @@
 # in the verify image with no network and a read-only root. The Init replay runs as the step user.
 # The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
 # check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
-# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The environments run side by side.
-# Run it from the repository's root:
+# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The environments run
+# side by side. Run it from the repository's root:
 #
 #   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
 #
