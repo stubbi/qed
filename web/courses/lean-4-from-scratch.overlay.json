@@ -605,13 +605,15 @@
       "clean": true,
       "contains": [
        "  decide"
-      ],
-      "min_theorems": 1
+      ]
      },
      "hints": [
       "decide computes whether the statement is true. Read what its message says about this one.",
       "The proof is fine. The statement is false: 2 + 2 is not 5.",
       "Change 5 to 4, and keep decide."
+     ],
+     "expect": [
+      "qed_example_1"
      ]
     }
    ]
@@ -648,12 +650,12 @@
       }
      ],
      "prompt": {
-      "ask": "Why does b promise nothing, even though Lean accepts it?",
+      "ask": "Why does that theorem promise nothing, even though Lean accepts it?",
       "answer": "No natural number n satisfies n = n + 1, so its assumption h can never hold, and b promises nothing. a and c say something real: every n > 3 is not 0, and 2 * n = 6 forces n = 3."
      },
      "hints": [
-      "@video",
-      "Try small numbers in each assumption. For b, put n = 0, then n = 1: is n = n + 1 ever true?"
+      "For each theorem, try a few small numbers for n. Does any of them make the assumption h true?",
+      "@video"
      ]
     }
    ]
@@ -707,8 +709,8 @@
       "ex3"
      ],
      "hints": [
+      "The goal mentions x, and h1 tells you what x is.",
       "@video",
-      "Turn x into y first, then y into z.",
       "rw [h1], then rw [h2]."
      ]
     },
@@ -838,8 +840,8 @@
       "swap_last"
      ],
      "hints": [
+      "A calc block starts with the left side, x + y + z, and changes it one step per line.",
       "@video",
-      "Three links: x + (y + z), then x + (z + y), then x + z + y.",
       "The video's proof: calc x + y + z = x + (y + z) := by rw [Nat.add_assoc], then _ = x + (z + y) := by rw [Nat.add_comm y z], then _ = x + z + y := by rw [← Nat.add_assoc]."
      ]
     },
@@ -903,8 +905,8 @@
       "min_theorems": 6
      },
      "hints": [
+      "Sort the six goals first: numbers only, arithmetic with variables, or cleanup such as + 0 and * 1.",
       "@video",
-      "Look at each goal: is it numbers only, arithmetic with variables and facts, or cleanup of + 0 and * 1?",
       "In order: decide, omega, omega, simp, simp [h], decide."
      ]
     }
@@ -977,8 +979,8 @@
       "modus_ponens"
      ],
      "hints": [
+      "The goal has two arrows. What does intro do with each?",
       "@video",
-      "intro hpq hp takes both if-parts. Then the goal is Q.",
       "intro hpq hp, apply hpq, then exact hp."
      ]
     },
@@ -1067,9 +1069,9 @@
       "distrib"
      ],
      "hints": [
+      "h is an and. Take it apart first.",
       "@video",
-      "rcases h with ⟨hp, hqr⟩, then rcases hqr with hq | hr gives two goals.",
-      "First case: left, then exact ⟨hp, hq⟩. Second case: right, then exact ⟨hp, hr⟩."
+      "rcases h with ⟨hp, hqr⟩, rcases hqr with hq | hr. First case: left, exact ⟨hp, hq⟩. Second case: right, exact ⟨hp, hr⟩."
      ]
     },
     {
@@ -1110,9 +1112,9 @@
       "de_morgan_1"
      ],
      "hints": [
+      "The goal is an and of two nots. Which tactic splits an and into two goals?",
       "@video",
-      "constructor gives two goals, ¬P and ¬Q. For ¬P: intro hp, and the goal is False.",
-      "intro hp, apply h, left, exact hp. Then the same for Q, with right."
+      "constructor. For ¬P: intro hp, apply h, left, exact hp. Then the same for Q, with right."
      ]
     },
     {
@@ -1181,9 +1183,9 @@
       "le_myMax_right"
      ],
      "hints": [
+      "myMax hides an if. Make it visible first.",
       "@video",
-      "unfold myMax, then by_cases h : m ≤ n. In the first case rw [ite_eq_left h] leaves n ≤ n.",
-      "Case m ≤ n: rw [ite_eq_left h], exact Nat.le_refl n. Otherwise: rw [ite_eq_right h], omega."
+      "unfold myMax, by_cases h : m ≤ n. Then rw [ite_eq_left h], exact Nat.le_refl n, and in the other case rw [ite_eq_right h], omega."
      ]
     },
     {
@@ -1226,8 +1228,8 @@
       "qed_example_1"
      ],
      "hints": [
+      "Lemma names read like their statements. Say 0 * n = 0 in words, then search for it with exact? or Loogle.",
       "@video",
-      "Read 0 * n = 0 as a name: zero, then mul. exact? finds it too.",
       "exact Nat.zero_mul n."
      ]
     },
@@ -1333,7 +1335,7 @@
      ],
      "hints": [
       "Compare has type with is expected to have type in the message.",
-      "h says y = x, and the goal is x = y. rw [h] rewrites the x away.",
+      "h says y = x, and the goal is x = y. rw [h] turns each y in the goal into x, and x = x closes by itself.",
       "rw [h]. exact h.symm works too."
      ]
     },
@@ -1364,8 +1366,8 @@
       "qed_example_1"
      ],
      "hints": [
-      "@video",
-      "The goal x = z has no y. Which fact changes x?",
+      "Read the first line of the message: what did rw look for, and is it in the goal?",
+      "The goal x = z has no y, so rw [h2] finds nothing. Which fact changes x? For each rewrite, ask which side of the equation rw looks for.",
       "rw [h1], then rw [h2]."
      ]
     },
@@ -1419,8 +1421,8 @@
       "answer": "Unfold half first, so that omega sees x / 2: unfold half, then omega."
      },
      "hints": [
+      "Which theorem has the error? Start from that one.",
       "@video",
-      "Only half_le fails. Which other declaration does it need?",
       "Keep def half and theorem half_le with its omega. Delete the rest."
      ]
     }
@@ -1506,8 +1508,9 @@
       }
      ],
      "hints": [
+      "Read each statement aloud, and compare it with the sentence in its comment.",
       "@video",
-      "Compare each statement with its sentence, word by word: ≤ or <, what 5 - 100 is, what x / 0 is, and which comes first, ∀ or ∃."
+      "Compare word by word: ≤ or <, what 5 - 100 is, what x / 0 is, and which comes first, ∀ or ∃."
      ]
     },
     {
@@ -1539,8 +1542,8 @@
       }
      },
      "hints": [
-      "Write the sentence piece by piece: for every n, if 0 < n, then there is an m that n is one more than.",
-      "∀ n : Nat, 0 < n → ∃ m, m + 1 = n. To prove it: intro n h, then give the witness n - 1.",
+      "Write the sentence piece by piece: for every n, if 0 < n, then there is an m with n = m + 1.",
+      "To prove it, intro n and the fact 0 < n, then give the witness: the number one below n.",
       "The video's answer: theorem pred_exists : ∀ n : Nat, 0 < n → ∃ m, m + 1 = n, proved by intro n h, then exact ⟨n - 1, by omega⟩."
      ]
     }
@@ -1600,6 +1603,7 @@
       }
      ],
      "hints": [
+      "Which axioms does each theorem rest on? Lean can tell you.",
       "@video",
       "#print axioms follows every lemma a proof uses, so a sorry in helper shows up in the list of t3."
      ]
@@ -1687,6 +1691,7 @@
       }
      ],
      "hints": [
+      "Look at each proof in three ways: its axioms, its assumptions, and its definitions.",
       "@video",
       "e2: what does native_decide add? e3: can n be below 4 and above 9? e4: read Small for n = 1000."
      ]
@@ -1735,6 +1740,7 @@
       }
      ],
      "hints": [
+      "Run the review routine on each proof, one step at a time, and stop at the first step that fails.",
       "@video",
       "Proof A: what does #eval rev [1, 2, 3] print? Proof B: what does #print axioms times_two list?"
      ]
@@ -1819,6 +1825,7 @@
       "answer": "For Nat.add_comm, the Loogle query Nat, ?m + ?n = ?n + ?m lists Nat.add_comm first, from Init.Data.Nat.Basic. Its statement: Nat.add_comm (n m : Nat) : n + m = m + n."
      },
      "hints": [
+      "Open one result on QED's registry and read its page from the top.",
       "@video",
       "On the result's page, Axioms lists what it rests on, and the status is the word under the title."
      ]
@@ -1846,8 +1853,8 @@
      ],
      "needs": "mathlib",
      "hints": [
+      "Mathlib names follow the statement. What would you call (x + y) ^ n written out?",
       "@video",
-      "#check add_pow shows (x + y) ^ n as a sum.",
       "exact add_pow x y n."
      ]
     },
@@ -1882,7 +1889,8 @@
      ],
      "needs": "mathlib",
      "hints": [
-      "‖a‖ is the norm, the length of a. The name follows the statement: norm, add, le.",
+      "‖a‖ is the norm, the length of a. Read the statement as words, then search Loogle for its shape.",
+      "The name follows the statement: norm, add, le.",
       "exact norm_add_le a b."
      ]
     },
@@ -1899,6 +1907,7 @@
      ],
      "needs": "mathlib",
      "hints": [
+      "Say the left side in words, then search for it with exact? or Loogle.",
       "The name reads the left side: add, then sq.",
       "exact add_sq x y."
      ]
@@ -1953,8 +1962,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "√3 is irrational because 3 is prime. Mathlib has a lemma for the square root of any prime.",
       "@video",
-      "have hp : Nat.Prime 3 := by norm_num. Then hp.irrational_sqrt says that the square root of 3 is irrational.",
       "The video's proof: have hp : Nat.Prime 3 := by norm_num, have h := hp.irrational_sqrt, then simpa using h."
      ]
     }
@@ -2020,6 +2029,7 @@
       "answer": "For the video's example, Nat.exists_infinite_primes: for every n there is a prime p with n ≤ p, so there are infinitely many primes. Its axioms are propext, Classical.choice and Quot.sound, with no sorryAx."
      },
      "hints": [
+      "Pick one verified result on QED and open its page.",
       "@video",
       "On the entry's page, the strip under the title has one square per kernel of the run."
      ]
@@ -2043,12 +2053,12 @@
      },
      "require": {
       "sorry": true,
-      "min_theorems": 2
+      "min_theorems": 1
      },
      "hints": [
+      "Start from a result you can prove on paper, sized to a few weeks.",
       "@video",
-      "Above each statement, a comment in plain words. Then the statement, with sorry for its proof. State theorems only, and give every definition its real body: the next episodes compare your statements with this plan.",
-      "The video's plan: pay, every amount from 8 cents on can be paid with 3 and 5 cent coins, and seven, 7 cents can't be paid."
+      "Above each statement, a comment in plain words. Then the statement, with sorry for its proof. Leave proofs as sorry, never definitions: give every def its real body, because the next episodes compare your statements with this plan. The video's plan: pay and seven."
      ]
     }
    ]
@@ -2073,8 +2083,8 @@
       "plan_of": "C.1.1"
      },
      "hints": [
+      "Before you fill any proof, outline it: the steps you would write on paper, each a have that ends in sorry.",
       "@video",
-      "Outline each theorem with have steps that end in sorry, and make the file build. Then fill the easiest hole first.",
       "The video's pay: have hr : n % 3 = 0 ∨ n % 3 = 1 ∨ n % 3 = 2 := by omega, rcases hr, and one exact ⟨x, y, by omega⟩ per case."
      ]
     }
@@ -2099,9 +2109,9 @@
       "plan_of": "C.1.1"
      },
      "hints": [
+      "Three checks before you submit: the file, the axioms, the statements.",
       "@video",
-      "Check 1: no red and no orange in any file. Check 2: no sorryAx in #print axioms. Check 3: reread each statement against its comment.",
-      "The video's project: pay and seven, both proved, with #print axioms pay and #print axioms seven at the end."
+      "Check 1: no red and no orange in any file. Check 2: no sorryAx in #print axioms. Check 3: reread each statement against its comment."
      ]
     }
    ]
@@ -2132,8 +2142,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Two sets are equal when they have the same elements. Which tactic says that?",
       "@video",
-      "From left to right, unpack y ∈ f '' (f ⁻¹' t) with Set.mem_image. From right to left, hf y gives an x with f x = y.",
       "The video's proof: ext y, constructor. First: intro hy, rw [Set.mem_image] at hy, obtain ⟨x, hx, hxy⟩ := hy, rw [← hxy], exact hx. Then: intro hy, obtain ⟨x, rfl⟩ := hf y, exact ⟨x, hy, rfl⟩."
      ]
     },
@@ -2254,8 +2264,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Try linarith first. When it gives up, it needs one more fact.",
       "@video",
-      "Which square is 0 at x = 2? (x - 2) ^ 2 = x ^ 2 - 4 * x + 4.",
       "linarith [sq_nonneg (x - 2)]."
      ]
     },
@@ -2277,8 +2287,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Try linarith first. When it gives up, it needs one more fact.",
       "@video",
-      "(x - y) ^ 2 ≥ 0 rearranges to the goal.",
       "linarith [sq_nonneg (x - y)]."
      ]
     },
@@ -2334,8 +2344,8 @@
      ],
      "needs": "mathlib",
      "hints": [
+      "Read the three sorrys in order. Each one is a fact the proof needs about p.",
       "@video",
-      "pp: minFac_prime needs n ! + 1 ≠ 1, and omega gets that from hn. h1: dvd_factorial needs 0 < p and p ≤ n.",
       "The video's gaps: minFac_prime (by omega), dvd_factorial pp.pos h, and pp.not_dvd_one ((Nat.dvd_add_right h1).1 h2)."
      ]
     }
@@ -2367,9 +2377,9 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Work on y alone: write y as y * 1, and 1 as x * x⁻¹.",
       "@video",
-      "Work on y: rw [← mul_one y, ← mul_inv_cancel x, ← mul_assoc, h], and the goal becomes z * x * x⁻¹ = z.",
-      "Then rw [mul_assoc, mul_inv_cancel, mul_one]."
+      "rw [← mul_one y, ← mul_inv_cancel x, ← mul_assoc, h], then rw [mul_assoc, mul_inv_cancel, mul_one]."
      ]
     }
    ]
@@ -2400,8 +2410,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Start as for 1 / (n + 1): intro ε hε, then find an N with 1 / ε < N.",
       "@video",
-      "After intro ε hε, obtain ⟨N, hN⟩ := exists_nat_gt (1 / ε), use N, intro n hn. abs_of_pos removes the absolute value.",
       "The video's proof: have h : (N : ℝ) ≤ n := by exact_mod_cast hn, have h0 : (0 : ℝ) ≤ n := by positivity, rw [abs_of_pos (by positivity)], rw [one_div_lt (by positivity) hε], then linarith."
      ]
     },
@@ -2456,7 +2466,8 @@
      },
      "needs": "mathlib",
      "hints": [
-      "@video",
+      "The length of a joined list is a sum. Which lemma says so?",
+      "List.length_append gives xs.length + ys.length. Then the two sides differ only in order.",
       "rw [List.length_append, Nat.add_comm]."
      ]
     },
@@ -2514,8 +2525,8 @@
      },
      "needs": "mathlib",
      "hints": [
+      "Read the conclusion 0 ≤ x * y in words, then guess the name.",
       "@video",
-      "mul_nonneg: 0 ≤ a → 0 ≤ b → 0 ≤ a * b.",
       "exact mul_nonneg hx hy."
      ]
     },
@@ -2620,9 +2631,9 @@
       ]
      },
      "hints": [
+      "Each function is one line of arithmetic. Check the tests below your code: they say what each must give.",
       "@video",
-      "triple n is 3 * n. The perimeter of a w by h rectangle is 2 * (w + h).",
-      "minutes hrs mins is 60 * hrs + mins."
+      "triple n is 3 * n, perimeter w h is 2 * (w + h), and minutes hrs mins is 60 * hrs + mins."
      ]
     }
    ]
@@ -2681,8 +2692,8 @@
       ]
      },
      "hints": [
+      "Each function needs one line for the empty list and one for x :: xs.",
       "@video",
-      "Write each with two lines, | [] => ... and | x :: xs => ..., where the call is on xs.",
       "The video's product: | [] => 1 and | x :: xs => x * product xs."
      ]
     }
@@ -2712,8 +2723,8 @@
       "perimeter_turn"
      ],
      "hints": [
+      "turn swaps width and height. What does r.turn.perimeter become when you write it out?",
       "@video",
-      "turn swaps width and height. Write the goal out with show.",
       "show 2 * (r.height + r.width) = 2 * (r.width + r.height), then omega."
      ]
     }
@@ -2735,7 +2746,7 @@
       "of": "statement",
       "text": true
      },
-     "after": "example : halve 20 = [20, 10, 5, 2, 1] := by simp [halve]\nexample : logb 10 1234 = 3 := by simp [logb]",
+     "after": "example : halve 20 = [20, 10, 5, 2, 1] := by simp [halve]\nexample : halve 0 = [] := by simp [halve]\nexample : logb 10 1234 = 3 := by simp [logb]\nexample : logb 10 5 = 0 := by simp [logb]",
      "solution": {
       "of": "solution",
       "blocks": [
@@ -2746,7 +2757,9 @@
      },
      "expect": [
       "qed_example_1",
-      "qed_example_2"
+      "qed_example_2",
+      "qed_example_3",
+      "qed_example_4"
      ],
      "require": {
       "varies": [
@@ -2755,9 +2768,9 @@
       ]
      },
      "hints": [
+      "Read Lean's message for each definition: what can't it show?",
       "@video",
-      "halve: stop at zero with if n = 0 then [] else .... logb: Lean cannot see that n / b gets smaller, so say what decreases and prove it.",
-      "The video's fix: under logb, termination_by n and decreasing_by exact Nat.div_lt_self (by omega) (by omega)."
+      "halve: if n = 0 then [] else n :: halve (n / 2). logb: add termination_by n, then decreasing_by exact Nat.div_lt_self (by omega) (by omega)."
      ]
     }
    ]
@@ -2804,8 +2817,8 @@
       "qed_example_2"
      ],
      "hints": [
+      "Prove ins_perm first, by induction on ys; sort_perm then uses it.",
       "@video",
-      "ins_perm: in the cons case, by_cases hxy : x ≤ y. The first case closes with simp [ins, hxy]; the second needs simp [ins, hxy], then exact (List.Perm.cons y ih).trans (List.Perm.swap x y ys).",
       "sort_perm: induction xs with, exact List.Perm.nil, then exact (ins_perm x (sort xs)).trans (List.Perm.cons x ih)."
      ]
     }
@@ -2831,11 +2844,17 @@
       "of": "solution",
       "text": true
      },
-     "after": "example (y : Nat) (h : y % 400 = 0) :\n    isLeap y = true := leap_of_400 y h\nexample (xs : List Nat) :\n    rev xs = xs.reverse := rev_eq xs\nexample (xs : List Nat) :\n    hamming xs xs = 0 := hamming_self xs",
+     "after": "example : isLeap 2000 = true := by decide\nexample : isLeap 1900 = false := by decide\nexample : isLeap 2024 = true := by decide\nexample : isLeap 2023 = false := by decide\nexample : rev [1, 2, 3] = [3, 2, 1] := by decide\nexample : hamming [1, 2, 3] [1, 5, 3] = 1 := by decide\nexample (y : Nat) (h : y % 400 = 0) :\n    isLeap y = true := leap_of_400 y h\nexample (xs : List Nat) :\n    rev xs = xs.reverse := rev_eq xs\nexample (xs : List Nat) :\n    hamming xs xs = 0 := hamming_self xs",
      "expect": [
       "qed_example_1",
       "qed_example_2",
-      "qed_example_3"
+      "qed_example_3",
+      "qed_example_4",
+      "qed_example_5",
+      "qed_example_6",
+      "qed_example_7",
+      "qed_example_8",
+      "qed_example_9"
      ],
      "require": {
       "varies": [

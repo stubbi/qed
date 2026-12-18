@@ -987,6 +987,22 @@ fn judge_all(sorry_allowed: bool, rec: &Recorded) -> Outcome {
             ),
         );
     }
+    // A plan may leave proofs open, never definitions: a later task compares its statements,
+    // and a statement about a definition that is `sorry` says nothing that can be kept.
+    if sorry_allowed
+        && let Some(d) = rec
+            .declarations
+            .iter()
+            .find(|d| d.kind != "theorem" && d.axioms.iter().any(|a| a == "sorryAx"))
+    {
+        return outcome(
+            "sorry",
+            format!(
+                "Plans may leave proofs as sorry, not definitions: {}.",
+                d.name
+            ),
+        );
+    }
     for d in &rec.declarations {
         let extra: Vec<&str> = d
             .axioms
@@ -1677,6 +1693,22 @@ mod tests {
             sorry: true,
             ..Requirements::default()
         };
+        assert_eq!(code(&eval(&plan, &[], &rec, None)), "solved");
+        // A plan leaves proofs open, never definitions.
+        let rec = passed(vec![
+            kind(axioms(decl("double", "D", 3), &["sorryAx"]), "def"),
+            axioms(decl("b", "B", 6), &["sorryAx"]),
+        ]);
+        let o = eval(&plan, &[], &rec, None);
+        assert_eq!(code(&o), "sorry");
+        assert_eq!(
+            o.detail.as_deref(),
+            Some("Plans may leave proofs as sorry, not definitions: double.")
+        );
+        let rec = passed(vec![
+            kind(decl("double", "D", 3), "def"),
+            axioms(decl("b", "B", 6), &["sorryAx"]),
+        ]);
         assert_eq!(code(&eval(&plan, &[], &rec, None)), "solved");
 
         let rec = passed(vec![axioms(decl("a", "A", 5), &["propext", "Mine.cheat"])]);

@@ -73,7 +73,10 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   `expect` lists names declared at a line start of `given` or `after` whose exported type must
   equal the one in the task's reference file, so a learner cannot change them. Expected names
   are unique within an episode, since the assignment file declares every task's names; an
-  example is the exception, as it declares no name there. A Lean task needs expected names, an `error`, an
+  example is the exception, as it declares no name there. A region that is not a proof may
+  also have its own examples expected, numbered after the fixed ones, when the task's
+  `solution` declares them: the reference is built from the solution, so it fixes their
+  statements (episode 0.2: `2 + 2 = 4`, where `1 = 1` would also build). A Lean task needs expected names, an `error`, an
   `equivalent`, a `plan_of` or `min_theorems`: otherwise any verified file would count.
   `varies` lists constants of the task's Lean that the learner defines, such as the body of a
   definition the region completes; they need expected names.
@@ -90,7 +93,10 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   exported types (`Course::file`).
 - `solution` is the region as the video's solution writes it. The page never shows it. Every
   Lean task has one: the course's own check runs it as a learner's answer, and a task whose
-  region is not a proof builds its reference file from it (below).
+  region is not a proof builds its reference file from it (below). The solutions sit in the
+  repository's course file, `web/courses/lean-4-from-scratch.json`. They are the videos'
+  public answers, shown in the videos themselves, and the site never serves them: `Task` is read
+  from the file and never written to a page, the API or MCP.
 - `needs: "mathlib"` marks a task QED cannot check yet. It counts toward no part.
 - `prompt` (`{"ask", "answer"}`) is a question in words with the video's answer folded under
   it. It is never graded.
@@ -108,8 +114,10 @@ QED checks the file as a private native draft (docs/native-projects.md) owned by
 `agent:qed-learn`. A task with expected names also has a reference file, checked once per task:
 `sorry` when the region is a proof; otherwise the task's `solution`, so that tests in `after`
 hold of the definitions the region writes (the region as it starts when there is no solution).
-The reference is part of the task's hash, so changing it starts the task's checks afresh. A
-check waits for both.
+When a task has expected names, the reference's region is part of the task's hash, so changing
+it starts the task's checks afresh. Without expected names there is no reference, and the hash
+leaves the solution out: rewording a comment in a video's solution unsolves nothing. A check
+waits for both.
 `qed_core::learn_rules::evaluate` then decides, in this order:
 
 - the region's text: with `clean`, `error`, `equivalent` or `forbid`, no metaprogramming outside
@@ -140,7 +148,10 @@ check waits for both.
   `statement_sha256`, so the definitions it states things about are the plan's too
   (`plan_changed`); `contains`: the region still has each line (`changed`); `min_theorems`: the
   learner's lines declare at least that many theorems (`missing`);
-- every declaration of the file: `sorry` unless the task allows it, then any axiom beyond
+- every declaration of the file: `sorry` unless the task allows it. A task that allows `sorry`
+  is a plan, and a plan may leave proofs as `sorry`, never definitions: a declaration other than
+  a theorem that rests on `sorryAx` is `sorry` ("Plans may leave proofs as sorry, not
+  definitions: name."), since a later task's `plan_of` compares statements about it. Then any axiom beyond
   `propext`, `Classical.choice` and `Quot.sound` (`axioms`), then the kernels: the toolchain's
   own checker and one of another family must have accepted the run (`fault` otherwise).
 

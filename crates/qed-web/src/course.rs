@@ -313,7 +313,8 @@ fn task_hash(toolchain: &str, t: &Task) -> String {
         questions: &'a [Question],
         registry: &'a RegistryAsk,
         pull_request: &'a PullRequestAsk,
-        /// The reference file's region: the expected types and hashes come from it.
+        /// The reference file's region: the expected types and hashes come from it. Without
+        /// expected names there is no reference, and its text decides nothing.
         reference: &'a str,
     }
     let decides = Decides {
@@ -328,7 +329,11 @@ fn task_hash(toolchain: &str, t: &Task) -> String {
         questions: &t.questions,
         registry: &t.registry,
         pull_request: &t.pull_request,
-        reference: t.reference_region(),
+        reference: if t.expect.is_empty() {
+            ""
+        } else {
+            t.reference_region()
+        },
     };
     // Serialising plain structs and vectors cannot fail; the fallback still hashes the task.
     let json = serde_json::to_string(&decides).unwrap_or_else(|e| e.to_string());
@@ -630,10 +635,22 @@ impl Course {
         let (given, k) = name_examples(&t.given, 1);
         let (after, k) = name_examples(&t.after, k);
         let fixed: Vec<&str> = declared(&given).chain(declared(&after)).collect();
+        // An example of a region that is not a proof, numbered after the fixed ones, when the
+        // video's solution declares it: the reference is built from the solution, so its type
+        // is fixed there, and the learner cannot change it (`2 + 2 = 4`, not `1 = 1`).
+        let (solved, _) = name_examples(&t.solution, k);
+        let region: Vec<&str> = if t.is_proof() {
+            Vec::new()
+        } else {
+            declared(&solved)
+                .filter(|n| n.starts_with("qed_example_"))
+                .collect()
+        };
         for x in &t.expect {
-            if !fixed.contains(&x.as_str()) {
+            if !fixed.contains(&x.as_str()) && !region.contains(&x.as_str()) {
                 return bad(format!(
-                    "{at}: {x} must be declared at a line start of the fixed Lean"
+                    "{at}: {x} must be declared at a line start of the fixed Lean, or be an \
+                     example of the solution"
                 ));
             }
             // The assignment file declares every task's names, so two tasks may not share one.
@@ -1451,6 +1468,40 @@ mod tests {
             hash("def double (n : Nat) : Nat := n + n"),
             hash("def double (n : Nat) : Nat := 2 * n")
         );
+        // Without expected names nothing is compared with a reference, so rewording the
+        // solution leaves solved tasks solved.
+        let unjudged = |solution: &str| {
+            course_with(&format!(
+                r#"[{{"stars": 1, "title": "P", "hints": ["h"], "starter": "theorem t : True := by\n  sorry",
+                    "solution": "{solution}", "require": {{"min_theorems": 1}}}}]"#
+            ))
+            .unwrap()
+            .statements()
+            .get("1.1.1")
+            .cloned()
+        };
+        assert_eq!(
+            unjudged("-- A plan.\\ntheorem t : True := trivial"),
+            unjudged("-- The plan.\\ntheorem t : True := trivial")
+        );
+        // The region's own example may be expected when the solution declares it: the
+        // reference, built from the solution, fixes its statement.
+        let fix = |solution: &str| {
+            course_with(&format!(
+                r#"[{{"stars": 1, "title": "F", "hints": ["h"],
+                    "starter": "example : 2 + 2 = 5 := by\n  decide", "solution": "{solution}",
+                    "expect": ["qed_example_1"]}}]"#
+            ))
+        };
+        let c = fix("example : 2 + 2 = 4 := by\\n  decide").unwrap();
+        let (e, n, t) = c.task("1.1.1").unwrap();
+        assert!(
+            c.reference(e, n, t)
+                .unwrap()
+                .contains("theorem qed_example_1 : 2 + 2 = 4")
+        );
+        assert!(fix("theorem four : 2 + 2 = 4 := by decide").is_err());
+        assert!(fix("").is_err());
         // Two tasks may not expect the same named theorem.
         let twice = r#"[{"stars": 1, "title": "A", "hints": ["h"], "given": "theorem a : True := by",
             "starter": "  sorry", "expect": ["a"]},
