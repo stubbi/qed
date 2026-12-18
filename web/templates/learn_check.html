@@ -17,11 +17,16 @@
     {%- endif %}
     <p class="lr-cta"><a class="xp-btn solid" href="{{ again }}">Look again</a></p>
     {%- else if outcome == "solved" %}
-    <p class="lr-lead lr-ok">Solved. {{ lean }} accepted {% if theorems.is_empty() %}your code{% else %}{% for n in theorems %}{% if loop.index > 1 %}, {% endif %}<code>{{ n }}</code>{% endfor %}{% endif %}.</p>
-    {%- if !marks.is_empty() %}
-    <p class="lr-ev"><span class="strip lg" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> <span aria-hidden="true">{{ kernels_text }}</span></p>
-    {%- endif %}
-    <p class="lr-p">{{ axioms_text }}</p>
+    <div class="lr-solved">
+      <p class="lr-lead lr-ok">Solved.</p>
+      <p class="lr-p">{{ lean }} built {% if theorems.is_empty() %}your code{% else %}{% for n in theorems %}{% if loop.index > 1 %}, {% endif %}<code>{{ n }}</code>{% endfor %}{% endif %}.</p>
+      {%- if !marks.is_empty() %}
+      <p class="lr-ev">Kernels <span class="strip" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> {{ accepted }}.</p>
+      {%- endif %}
+      <p class="lr-p">{{ axioms_text }}</p>
+      {%- if let Some(seq) = log %}<p class="lr-p"><a href="/api/v1/log/entries/{{ seq }}">Log entry {{ seq }}</a></p>{% endif %}
+      <p class="lr-small">QED checked the Lean statement as written. Whether it says what you meant is for you to read{% if let Some(href) = statements_episode %} (<a href="{{ href }}">episode 4.1</a>){% endif %}.</p>
+    </div>
     {%- if !outputs.is_empty() %}
     <p class="lr-fixed" id="lr-out">What <code>#eval</code> printed</p>
     <pre class="lr-code" tabindex="0" aria-labelledby="lr-out">{% for o in outputs %}{{ o }}
@@ -51,6 +56,6 @@
     {%- endif %}
     <p class="lr-small">Checked the version you sent at {{ sent }} UTC.</p>
     {%- endif %}
-    {%- if let Some(seq) = log %}<p class="lr-small">QED's log has this check as <a href="/api/v1/log/entries/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}
+    {%- if outcome != "solved" %}{% if let Some(seq) = log %}<p class="lr-small">QED's log has this check as <a href="/api/v1/log/entries/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}{% endif %}
     <p class="lr-cta"><a class="xp-btn" href="{{ back }}">Back to the task</a></p>
 {% endblock %}

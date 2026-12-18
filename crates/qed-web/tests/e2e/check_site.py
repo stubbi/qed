@@ -162,6 +162,7 @@ else:
         "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
         "theorem-pair": first("/lefttosolve2", "/t/"),
         "learn": "/learn/lean-4-from-scratch", "learn-episode": "/learn/lean-4-from-scratch/1.2",
+        "learn-task": "/learn/lean-4-from-scratch/1.2/1",
         "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
     }
     # A disproof's page, and the statement it refutes asked as "Already proved?", which lists it as
@@ -470,7 +471,7 @@ SOLVED = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "solved", "cr
           "lean": "Lean 4.36.0", "theorems": ["add_comm'"], "steps": [], "outputs": [],
           "marks": [{"name": "Lean default", "verdict": "accepted", "class": "acc"},
                     {"name": "nanoda", "verdict": "accepted", "class": "acc"}],
-          "kernels_text": "Kernels: Lean default and nanoda accepted.",
+          "kernels_text": "Kernels: Lean default and nanoda accepted.", "accepted": "2 of 2 accepted",
           "axioms_text": "Axioms: none.", "log": {"seq": 7, "url": "/api/v1/log/entries/7"}}
 
 
@@ -561,8 +562,9 @@ def check_course(browser):
     JavaScript. Checks are answered by a stand-in for the server: no worker runs here."""
     ctx = new_browser_context(browser, viewport={"width": 390, "height": 900}, bypass_csp=True)
     page = ctx.new_page()
-    # Questions, by keyboard only: Tab to an option, arrows choose, Enter sends.
-    page.goto(base + COURSE + "/0.2", wait_until="networkidle")
+    # Questions, by keyboard only: Tab to an option, arrows choose, Enter sends. The address
+    # names the task, which opens it.
+    page.goto(base + COURSE + "/0.2#task-3", wait_until="networkidle")
     page.focus("#task-3 input[name=q0]")
     page.keyboard.press("ArrowDown")
     for _ in range(3):  # the next question, past its scrollable Lean
@@ -653,13 +655,70 @@ def check_course(browser):
     # Without JavaScript the forms post and the server answers with a page.
     ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, java_script_enabled=False)
     page = ctx.new_page()
-    page.goto(base + COURSE + "/0.2", wait_until="load")
+    page.goto(base + COURSE + "/0.2/3", wait_until="load")
     page.check("#task-3 input[name=q0][value='1']")
     page.click("#task-3 [data-send]")
     page.wait_for_load_state("load")
     body = page.inner_text("main")
     if "Right." not in body or "Choose an answer." not in body:
         failures.append("course: without JavaScript the answers page does not say which is right")
+    ctx.close()
+    check_episode(browser)
+
+
+def check_episode(browser):
+    """The episode page and a task's own page share one learner's state: drafts, hint rungs and
+    solved tasks. A guest is told once, after the first solve, where it is kept."""
+    ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, bypass_csp=True)
+    page = ctx.new_page()
+    done = []
+    def progress(r):
+        r.fulfill(status=200, content_type="application/json", body=json.dumps(
+            {"watched": [], "done": done, "open": [], "quizzes": [], "parts": [], "signed_in": False}))
+    page.route("**/progress*", progress)
+    page.route("**/checks", lambda r: r.fulfill(status=202, content_type="application/json",
+               body=json.dumps({"id": "c1", "url": COURSE + "/checks/c1", "task": "1.2.1"})))
+    page.route("**/checks/c1", lambda r: r.fulfill(status=200, content_type="application/json",
+               body=json.dumps(dict(SOLVED, task="1.2.1"))))
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    page.evaluate("localStorage.clear()")
+    page.reload(wait_until="networkidle")
+    opened = page.evaluate("[...document.querySelectorAll('details.lr-fold')].map(d => d.open)")
+    if opened[:1] != [True] or any(opened[1:]):
+        failures.append(f"episode: only the first task opens, got {opened}")
+    # A draft and an opened hint show on the task's own page.
+    page.fill("#lr-p1", "  induction n")
+    page.wait_for_timeout(400)
+    page.click("#task-1 details[data-hint='1'] > summary")
+    page.wait_for_timeout(200)
+    page.goto(base + COURSE + "/1.2/1", wait_until="networkidle")
+    if page.input_value("#lr-p1") != "  induction n":
+        failures.append("task page: the draft from the episode page is not there")
+    if not page.evaluate("document.querySelector(\"details[data-hint='1']\").open"):
+        failures.append("task page: the hint opened on the episode page is closed")
+    # After a solve: what QED checked, the next step, and the guest's note once.
+    page.click("#task-1 [data-send]")
+    page.wait_for_selector("#task-1 .lr-solved")
+    result = page.inner_text("#task-1 .lr-solved")
+    for words in ["Solved.", "Lean 4.36.0 built", "2 of 2 accepted", "Axioms: none.", "Log entry 7"]:
+        if words not in result:
+            failures.append(f"task page: the result lacks {words!r}: {result!r}")
+    if not page.is_visible("[data-then] a"):
+        failures.append("task page: no next step after a solve")
+    if page.locator("text=Saved in this browser.").count() != 1:
+        failures.append("task page: the guest is not told once where the solve is kept")
+    page.click("#task-1 [data-send]")
+    page.wait_for_timeout(500)
+    if page.locator("text=Saved in this browser.").count() != 1:
+        failures.append("task page: the guest note shows more than once")
+    # Back on the episode, the solved task folds and the next one opens.
+    done.append("1.2.1")
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    opened = page.evaluate("[...document.querySelectorAll('details.lr-fold')].map(d => d.open)")
+    if opened[:2] != [False, True]:
+        failures.append(f"episode: with task 1 solved, task 2 should be the open one, got {opened}")
+    if page.locator("text=Saved in this browser.").count():
+        failures.append("episode: the guest note shows again")
     ctx.close()
 
 

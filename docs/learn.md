@@ -26,7 +26,7 @@ time (`scripts/tests/test_course_from_videos.py`).
 | `/learn/lean-4-from-scratch` | The course page |
 | `/learn/{episode}` | Short address for videos, such as `/learn/1.2`; redirects to the episode |
 | `/learn/lean-4-from-scratch/{episode}` | The episode: video, tasks, quiz |
-| `/learn/lean-4-from-scratch/{episode}/{n}` | Task `n` in the Lean playground, with its statement |
+| `/learn/lean-4-from-scratch/{episode}/{n}` | Task `n` on its own page, counted from 1; its playground link is on the page |
 | `/learn/lean-4-from-scratch/{episode}/assignment.lean` | The episode's tasks as one file |
 | `/learn/lean-4-from-scratch/certificate` | What is left, and the claim form |
 | `POST /learn/lean-4-from-scratch/answers` | A questions task's answers (`task`, `q0`, `q1`, …) |
@@ -41,7 +41,7 @@ A script or an agent sets it itself. Without it the reply is 403 with the code `
 and its `next` names the header to send.
 
 Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; the task links
-`qedsquare.com/learn/lean-4-from-scratch/1.2/1` open a task in the playground directly.
+`qedsquare.com/learn/lean-4-from-scratch/1.2/1` open a task on its own page.
 
 ## The file
 

@@ -454,8 +454,12 @@ pub struct TaskView {
     pub kind: &'static str,
     /// The moment of the video that shows the method: `m:ss` and its second.
     pub at: Option<(String, u32)>,
-    /// What counts, one plain line each, shown before the first attempt.
+    /// What counts, one plain line each, for screen readers.
     pub requirements: Vec<Req>,
+    /// The same, as short tags on screen ([`tags`]).
+    pub tags: Vec<Req>,
+    /// The task's own page: `/learn/{course}/{episode}/{n}`.
+    pub href: String,
     pub hints: Vec<String>,
     /// The question and the video's answer.
     pub prompt: Option<(String, String)>,
@@ -587,6 +591,71 @@ fn requirements(t: &course::Task) -> Vec<Req> {
     out
 }
 
+/// What a task asks for as short tags, in the order of [`requirements`]. The code a learner must
+/// match stays in the tag; the full sentences are read to screen readers.
+fn tags(t: &course::Task) -> Vec<Req> {
+    let r = &t.require;
+    let mut out = Vec::new();
+    match t.kind {
+        TaskKind::Questions => out.push(Req::words("Every answer right")),
+        TaskKind::Registry => out.push(Req::words("Matches QED's record")),
+        TaskKind::PullRequest => {
+            let opens = t.pull_request.roles.iter().any(|x| x == "opened");
+            let reviews = t.pull_request.roles.iter().any(|x| x == "reviewed");
+            out.push(Req::code("", &t.pull_request.repository, ""));
+            out.push(Req::words(match (opens, reviews) {
+                (true, true) => "Opened or reviewed by you",
+                (true, false) => "Opened by you",
+                _ => "Reviewed by you",
+            }));
+            out.push(Req::words("Drafts count"));
+        }
+        TaskKind::Lean => {
+            if let Some(want) = &r.error {
+                out.push(Req::code("Fails with ", want.trim(), ""));
+                out.push(Req::words("Only delete lines"));
+                match r.max_declarations.unwrap_or(0) {
+                    0 => out.push(Req::words("No declarations left")),
+                    n => out.push(Req::words(&format!(
+                        "At most {}",
+                        util::plural(n as i64, "declaration", "declarations")
+                    ))),
+                }
+                return out;
+            }
+            out.push(Req::words(if r.sorry {
+                "sorry allowed"
+            } else {
+                "No sorry"
+            }));
+            if r.clean {
+                out.push(Req::words("No warnings"));
+            }
+            for f in &r.forbid {
+                out.push(Req::code("Without ", f.trim(), ""));
+            }
+            if let Some(eq) = &r.equivalent {
+                out.push(Req::code("Theorem named ", eq.theorem.trim(), ""));
+                out.push(Req::words("Says the same as the sentence"));
+            }
+            for line in &r.contains {
+                out.push(Req::code("Keep ", line.trim(), ""));
+            }
+            if let Some(plan) = &r.plan_of {
+                out.push(Req::code("Keeps the plan of task ", plan, ""));
+            }
+            if r.min_theorems > 0 {
+                out.push(Req::words(&format!(
+                    "At least {} of your own",
+                    util::plural(r.min_theorems as i64, "theorem", "theorems")
+                )));
+            }
+            out.push(Req::words("Standard axioms only"));
+        }
+    }
+    out
+}
+
 fn task_view(c: &course::Course, e: &Episode, i: usize, t: &course::Task) -> TaskView {
     let lean = t.kind == TaskKind::Lean;
     let project = t.require.plan_of.is_some() || t.require.min_theorems > 0;
@@ -610,6 +679,8 @@ fn task_view(c: &course::Course, e: &Episode, i: usize, t: &course::Task) -> Tas
             .filter(|_| e.youtube.is_some())
             .map(|m| (m.clone(), course::seconds(m))),
         requirements: requirements(t),
+        tags: tags(t),
+        href: format!("/learn/{}/{}/{}", c.slug, util::seg(&e.code), i + 1),
         hints: t.hints.clone(),
         prompt: t.prompt.as_ref().map(|p| (p.ask.clone(), p.answer.clone())),
         given: t.given.trim_end().to_string(),
@@ -668,13 +739,6 @@ pub struct QuestionView {
     pub options: Vec<(usize, String)>,
 }
 
-pub struct RailModule {
-    pub id: String,
-    pub name: String,
-    /// Code, title, link when it is open, whether it is this page, and how many tasks it has.
-    pub episodes: Vec<(String, String, Option<String>, bool, usize)>,
-}
-
 #[derive(Template)]
 #[template(path = "learn_episode.html")]
 pub struct EpisodePage {
@@ -685,9 +749,6 @@ pub struct EpisodePage {
     pub base: String,
     pub code: String,
     pub title: String,
-    pub outcome: String,
-    pub module_label: String,
-    pub module_name: String,
     pub youtube: Option<String>,
     pub minutes: Option<u32>,
     pub poster: String,
@@ -695,44 +756,67 @@ pub struct EpisodePage {
     pub tasks: Vec<TaskView>,
     /// Tasks that count toward the episode, without those QED cannot check yet.
     pub counted: usize,
-    /// What the episode's end says once every counted task is done ([`done_line`]).
-    pub done_line: String,
-    /// Whether any task is a Lean task.
+    /// Whether any task is a Lean task: the page offers them as one file.
     pub has_lean: bool,
-    /// The part the episode counts toward: `course`, or an optional module's ID.
-    pub part: String,
     /// The kernels QED runs, for a registry trace's checkboxes.
     pub kernels: Vec<&'static str>,
-    /// The episode that shows how to read a statement, linked once from the tasks.
+    /// The episode that shows how to read a statement, linked from a solved check's result.
     pub statements_episode: Option<String>,
     pub quiz: Vec<QuestionView>,
     pub quiz_module: String,
     pub next: Option<(String, String, String)>,
     pub previous: Option<(String, String, String)>,
-    pub rail: Vec<RailModule>,
+    /// No episode follows this one: the page ends with the course, or the certificate.
+    pub last: bool,
     pub lean: String,
     pub learn_js: String,
 }
 
-/// The end of an episode: how many tasks are done, and how many of them were proofs QED
-/// checked. Answers, traces and pull requests are done too, but QED built and replayed no proof
-/// for them, so the line does not say it did.
-fn done_line(counted: usize, proofs: usize) -> String {
-    let tasks = match counted {
-        1 => "The task is done.".to_string(),
-        n => format!("All {n} tasks done."),
-    };
-    match proofs {
-        0 => tasks,
-        1 => format!("{tasks} QED checked the proof."),
-        n if n == counted => format!("{tasks} QED checked all {n} proofs."),
-        n => format!("{tasks} QED checked the {n} proofs."),
-    }
+/// `/learn/{course}/{episode}/{n}`: one task on its own page, with the same body as in the
+/// episode's list (spec 2026-12-18-episode-and-certificate-design.md, section 3).
+#[derive(Template)]
+#[template(path = "learn_task.html")]
+pub struct TaskPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub slug: String,
+    pub base: String,
+    pub code: String,
+    /// The episode's title and page.
+    pub episode_title: String,
+    pub episode: String,
+    pub t: TaskView,
+    /// How many tasks the episode has.
+    pub total: usize,
+    /// The moment of the video that shows the method, as the episode page's address.
+    pub at: Option<(String, String)>,
+    /// After a solve: the next task, or the next episode, or the course page.
+    pub then: (String, String),
+    pub kernels: Vec<&'static str>,
+    pub statements_episode: Option<String>,
+    pub lean: String,
+    pub learn_js: String,
 }
 
 fn nav(st: &AppState, e: Option<&Episode>) -> Option<(String, String, String)> {
     e.filter(|e| e.open())
         .map(|e| (e.code.clone(), e.title.clone(), episode_href(st, &e.code)))
+}
+
+/// The kernels QED runs, for a registry trace's checkboxes.
+fn kernel_names() -> Vec<&'static str> {
+    qed_core::read::kernels::KERNELS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The episode that shows how to read a statement, unless it is this one.
+fn statements_episode(st: &AppState, e: &Episode) -> Option<String> {
+    st.course
+        .episode("4.1")
+        .filter(|x| x.open() && x.code != e.code)
+        .map(|x| episode_href(st, &x.code))
 }
 
 pub async fn episode(
@@ -776,26 +860,6 @@ pub async fn episode(
     } else {
         vec![]
     };
-    let rail = c
-        .modules
-        .iter()
-        .map(|m| RailModule {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            episodes: c
-                .episodes_of(&m.id)
-                .map(|x| {
-                    (
-                        x.code.clone(),
-                        x.title.clone(),
-                        x.open().then(|| episode_href(&st, &x.code)),
-                        x.code == e.code,
-                        x.counted_tasks(),
-                    )
-                })
-                .collect(),
-        })
-        .collect();
     let canonical = episode_href(&st, &e.code);
     let description = format!(
         "Episode {} of {}: {}. By the end you can {}. Exercises are checked by QED.",
@@ -834,9 +898,6 @@ pub async fn episode(
         base: base(&st),
         code: e.code.clone(),
         title: e.title.clone(),
-        outcome: lower_first(&e.outcome),
-        module_label: module_label(m),
-        module_name: m.name.clone(),
         youtube: e.youtube.clone(),
         minutes: e.minutes,
         poster: format!("/og/learn/{}-poster.png", util::seg(&e.code)),
@@ -847,31 +908,14 @@ pub async fn episode(
             .collect(),
         tasks,
         counted: e.counted_tasks(),
-        done_line: done_line(
-            e.counted_tasks(),
-            e.tasks
-                .iter()
-                .filter(|t| t.counts() && t.kind == TaskKind::Lean)
-                .count(),
-        ),
         has_lean: e.tasks.iter().any(|t| t.kind == TaskKind::Lean),
-        part: match m.kind {
-            Kind::Optional => m.id.clone(),
-            _ => "course".into(),
-        },
-        kernels: qed_core::read::kernels::KERNELS
-            .iter()
-            .map(|(name, _)| *name)
-            .collect(),
-        statements_episode: c
-            .episode("4.1")
-            .filter(|x| x.open() && x.code != e.code)
-            .map(|x| episode_href(&st, &x.code)),
+        kernels: kernel_names(),
+        statements_episode: statements_episode(&st, e),
         quiz,
         quiz_module: m.id.clone(),
         next: nav(&st, c.next(&e.code)),
         previous: nav(&st, c.previous(&e.code)),
-        rail,
+        last: c.next(&e.code).is_none(),
         lean: util::lean_version(&c.toolchain),
         learn_js: st.assets.url("learn.js"),
     };
@@ -886,7 +930,7 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// `/learn/{course}/{episode}/{n}`: task `n` in the Lean playground, and
+/// `/learn/{course}/{episode}/{n}`: task `n` on its own page, and
 /// `/learn/{course}/{episode}/assignment.lean`: the episode's tasks as one file.
 pub async fn task_link(
     State(st): State<Shared>,
@@ -922,19 +966,89 @@ pub async fn task_link(
         )
             .into_response();
     }
-    match rest
+    // Only the number as written: `01` or `+1` would be a second address of the same page.
+    let n = rest
         .parse::<usize>()
         .ok()
-        .and_then(|n| e.tasks.get(n.checked_sub(1)?).map(|t| (n, t)))
-        .filter(|(_, t)| t.kind == TaskKind::Lean)
-    {
-        Some((n, t)) => Redirect::to(&c.playground(e, n, t, &t.starter)).into_response(),
-        None => PageError::not_found(
-            format!("Episode {code} has no task {rest}"),
-            "Open the episode's page to see its tasks.",
+        .filter(|n| n.to_string() == rest && (1..=e.tasks.len()).contains(n));
+    match n {
+        Some(n) => task_page(&st, e, n),
+        None => PageError::not_found_near(
+            format!("Episode {} has no task {rest}", e.code),
+            format!(
+                "Episode {} has {}, numbered from 1.",
+                e.code,
+                util::plural(e.tasks.len() as i64, "task", "tasks")
+            ),
+            vec![(
+                format!("Episode {}: {}", e.code, e.title),
+                episode_href(&st, &e.code),
+            )],
         )
         .render(&st, &path),
     }
+}
+
+/// Task `n` (counted from 1) of an episode on its own page.
+fn task_page(st: &AppState, e: &Episode, n: usize) -> Response {
+    let c = &st.course;
+    let task = &e.tasks[n - 1];
+    let mut t = task_view(c, e, n - 1, task);
+    // Alone on its page, the field has room to be taller.
+    t.rows = t.rows.max(14);
+    let episode = episode_href(st, &e.code);
+    let then = if n < e.tasks.len() {
+        (
+            format!("Next: task {}", n + 1),
+            format!("{episode}/{}", n + 1),
+        )
+    } else if let Some(x) = c.next(&e.code).filter(|x| x.open()) {
+        ("Next episode".to_string(), episode_href(st, &x.code))
+    } else {
+        ("Back to the course".to_string(), base(st))
+    };
+    let title = format!("Task {n} of {}: {}", e.code, task.title);
+    let description = format!(
+        "Task {n} of episode {} of {}, {}: {}. Write it here and QED checks it.",
+        e.code, c.title, e.title, task.title
+    );
+    let mut meta = Meta::new(st, &t.href, &format!("{title} · {}", c.title), &description);
+    meta.og_image = st.cfg.url(&format!("/og/learn/{}.png", util::seg(&e.code)));
+    meta.og_image_alt = format!("Lean 4 from Scratch, episode {}: {}", e.code, e.title);
+    // Indexed exactly when the episode page is: once its video is out.
+    let meta = match e.youtube {
+        Some(_) => meta.ld(json!({
+            "@type": "LearningResource",
+            "name": title,
+            "description": description,
+            "learningResourceType": "exercise",
+            "url": st.cfg.url(&t.href),
+            "isPartOf": {"@type": "Course", "name": c.title, "url": st.cfg.url(&base(st))},
+        })),
+        None => meta.noindex(),
+    };
+    let robots = meta.robots;
+    let page = TaskPage {
+        meta,
+        chrome: Chrome::new(st, "learn"),
+        slug: c.slug.clone(),
+        base: base(st),
+        code: e.code.clone(),
+        episode_title: e.title.clone(),
+        at: t
+            .at
+            .as_ref()
+            .map(|(m, secs)| (m.clone(), format!("{episode}#t={secs}"))),
+        episode,
+        total: e.tasks.len(),
+        then,
+        kernels: kernel_names(),
+        statements_episode: statements_episode(st, e),
+        lean: util::lean_version(&c.toolchain),
+        learn_js: st.assets.url("learn.js"),
+        t,
+    };
+    html(&page, robots)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1429,6 +1543,17 @@ fn kernels_text(marks: &[KernelMark]) -> String {
     format!("Kernels: {}", sentences.join(" "))
 }
 
+/// The count under a solved check's strip: "6 of 6 accepted", counted kernels only, as the
+/// listing rule counts them. Advisory kernels are in the strip and its text alternative.
+fn accepted_text(c: &Check) -> String {
+    let counted = c.kernels.iter().filter(|k| k.counts);
+    let accepted = counted
+        .clone()
+        .filter(|k| k.verdict == qed_core::read::kernels::Verdict::Accepted)
+        .count();
+    format!("{accepted} of {} accepted", counted.count())
+}
+
 /// The axioms line of a solved check: "Axioms: none", or the list, with Lean's standard ones
 /// named as such.
 fn axioms_text(axioms: &[String]) -> String {
@@ -1464,6 +1589,7 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
         "kernels": c.kernels,
         "marks": marks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "class": k.class, "advisory": k.advisory})).collect::<Vec<_>>(),
         "kernels_text": (!marks.is_empty()).then(|| kernels_text(&marks)),
+        "accepted": (!marks.is_empty()).then(|| accepted_text(c)),
         "theorems": c.theorems,
         "axioms": c.axioms,
         "axioms_text": c.settled_at.is_some().then(|| axioms_text(&c.axioms)),
@@ -1499,7 +1625,11 @@ pub struct CheckPage {
     pub theorems: Vec<String>,
     pub marks: Vec<KernelMark>,
     pub kernels_text: String,
+    /// "6 of 6 accepted" ([`accepted_text`]).
+    pub accepted: String,
     pub axioms_text: String,
+    /// The episode that shows how to read a statement.
+    pub statements_episode: Option<String>,
     pub outputs: Vec<String>,
     pub error: Option<crate::lean_messages::Explained>,
     /// The learner's lines around the error: number, text, whether it is the error's line.
@@ -1601,9 +1731,13 @@ pub async fn check(
     if wants_json(&headers) {
         return with_guest(&st, axum::Json(check_json(&st, &c)).into_response(), &l);
     }
-    let (episode, title) = match st.course.task(&c.task) {
-        Some((e, _, t)) => (e.code.clone(), t.title.clone()),
-        None => (String::new(), c.task.clone()),
+    let (back, title, statements) = match st.course.task(&c.task) {
+        Some((e, n, t)) => (
+            task_href(&st, e, n).0,
+            t.title.clone(),
+            statements_episode(&st, e),
+        ),
+        None => (base(&st), c.task.clone(), None),
     };
     let marks = kernel_marks(&c);
     let stopped = q.refresh.as_deref() == Some("0");
@@ -1616,11 +1750,7 @@ pub async fn check(
         chrome: Chrome::new(&st, "learn"),
         task: c.task.clone(),
         title,
-        back: format!(
-            "{}#task-{}",
-            episode_href(&st, &episode),
-            c.task.rsplit('.').next().unwrap_or("1")
-        ),
+        back,
         state: c.state.clone(),
         outcome: c.outcome.clone().unwrap_or_default(),
         detail: c.detail.clone().unwrap_or_default(),
@@ -1645,8 +1775,10 @@ pub async fn check(
         } else {
             kernels_text(&marks)
         },
+        accepted: accepted_text(&c),
         marks,
         axioms_text: axioms_text(&c.axioms),
+        statements_episode: statements,
         outputs: c.outputs.clone(),
         excerpt: excerpt(&c.region, error.as_ref()),
         goal_in_message: error
@@ -1782,11 +1914,11 @@ fn values(fields: &Fields, name: &str, separators: &[char]) -> Vec<String> {
         .collect()
 }
 
-/// The episode page's place for task `n`.
+/// Task `n`'s own page, and its name for a link back to it.
 fn task_href(st: &AppState, e: &Episode, n: usize) -> (String, String) {
     (
-        format!("{}#task-{n}", episode_href(st, &e.code)),
-        format!("episode {}", e.code),
+        format!("{}/{n}", episode_href(st, &e.code)),
+        format!("task {n} of {}", e.code),
     )
 }
 
@@ -2569,7 +2701,7 @@ async fn recheck(st: &AppState, l: &Learner) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SAMPLE_ID, done_line};
+    use super::SAMPLE_ID;
 
     /// The sample certificate's ID can never be issued, so its address never resolves: IDs are
     /// eight characters from an alphabet without L.
@@ -2578,23 +2710,5 @@ mod tests {
         let raw: String = SAMPLE_ID.chars().filter(|c| *c != '-').collect();
         assert_ne!(raw.len(), 8);
         assert!(raw.contains('L'));
-    }
-
-    /// Only Lean tasks are proofs QED checked; answers, traces and pull requests are done, and
-    /// the line claims no check of them.
-    #[test]
-    fn the_end_of_an_episode_names_only_the_proofs_qed_checked() {
-        assert_eq!(
-            done_line(5, 2),
-            "All 5 tasks done. QED checked the 2 proofs."
-        );
-        assert_eq!(
-            done_line(3, 3),
-            "All 3 tasks done. QED checked all 3 proofs."
-        );
-        assert_eq!(done_line(2, 1), "All 2 tasks done. QED checked the proof.");
-        assert_eq!(done_line(1, 1), "The task is done. QED checked the proof.");
-        assert_eq!(done_line(4, 0), "All 4 tasks done.");
-        assert_eq!(done_line(1, 0), "The task is done.");
     }
 }

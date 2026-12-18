@@ -302,9 +302,43 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
     let about_csp = home.headers["content-security-policy"].to_str()?;
     assert!(!about_csp.contains("frame-src"));
 
-    let task = site.get(&format!("{COURSE}/1.1/1")).await;
-    let to = task.headers[header::LOCATION].to_str()?;
-    assert!(to.starts_with("https://live.lean-lang.org/#code="), "{to}");
+    // Each task has its own page, numbered from 1; any other number names the count.
+    let n = qed_web::course::Course::builtin()
+        .episode("1.1")
+        .map(|e| e.tasks.len())
+        .unwrap_or(0);
+    assert!(n > 0);
+    for i in 1..=n {
+        let task = site.get(&format!("{COURSE}/1.1/{i}")).await;
+        assert_eq!(task.status, StatusCode::OK, "task {i}");
+        assert!(task.body.contains(&format!("Task {i} of {n}")));
+        assert!(
+            task.body.contains(&format!(
+                "<link rel=\"canonical\" href=\"https://qedsquare.com{COURSE}/1.1/{i}\">"
+            )),
+            "canonical of task {i}"
+        );
+        assert!(
+            task.body.contains("live.lean-lang.org/#code="),
+            "the playground link"
+        );
+        // Like its episode, a task without a video is not indexed.
+        assert!(task.headers["x-robots-tag"].to_str()?.contains("noindex"));
+    }
+    for bad in [
+        "0".to_string(),
+        (n + 1).to_string(),
+        "01".into(),
+        "x".into(),
+    ] {
+        let r = site.get(&format!("{COURSE}/1.1/{bad}")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}");
+        assert!(
+            r.body.contains(&format!("Episode 1.1 has {n} tasks")),
+            "{bad}"
+        );
+        assert!(r.body.contains(&format!("href=\"{COURSE}/1.1\"")), "{bad}");
+    }
     let file = site.get(&format!("{COURSE}/1.1/assignment.lean")).await;
     assert!(file.body.contains("theorem ex5"));
     assert!(
@@ -1895,7 +1929,7 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("kernels"), "{}", page.body);
     assert!(
-        page.body.contains("/learn/lean-4-from-scratch/0.1#task-2"),
+        page.body.contains("/learn/lean-4-from-scratch/0.1/2"),
         "{}",
         page.body
     );
@@ -2048,14 +2082,9 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
     let session = sign_in(&site, &db.pool, "kai").await?;
     link_github(&db.pool, "kai", "octo").await?;
 
-    // The episode's end counts the tasks and names only the proofs as checked.
+    // The episode page ends with the next episode, not a summary of what was done.
     let ep = site.get(&format!("{COURSE}/0.1")).await;
-    assert!(
-        ep.body
-            .contains("Episode 0.1 done. All 5 tasks done. QED checked the 2 proofs."),
-        "{}",
-        ep.body
-    );
+    assert!(!ep.body.contains("Episode 0.1 done."), "{}", ep.body);
     assert!(!ep.body.contains("tasks checked by QED"), "{}", ep.body);
 
     let r = post(
@@ -2497,7 +2526,12 @@ async fn every_task_shape_has_its_form_and_says_what_counts() -> anyhow::Result<
     // A proof: the fixed parts are labelled in words, the requirements come first, and the
     // hints open one after another.
     let b = page("1.3").await;
+    let tags = b
+        .find("<ul class=\"lr-tags\" aria-hidden=\"true\">")
+        .expect("the tags");
     let req = b.find("To solve it").expect("requirements");
+    assert!(tags < req);
+    assert!(b.contains("<li>No sorry</li><li>No warnings</li><li>Without <code>Nat.add_comm</code></li><li>Standard axioms only</li>"));
     let field = b.find("<textarea id=\"lr-p1\"").expect("the region");
     assert!(req < field, "requirements before the first attempt");
     for line in [
@@ -2509,15 +2543,21 @@ async fn every_task_shape_has_its_form_and_says_what_counts() -> anyhow::Result<
     ] {
         assert!(b.contains(&format!("<li>{line}</li>")), "{line}");
     }
-    assert!(b.contains("<p class=\"lr-fixed\" id=\"lr-g1\">QED adds this before your code</p>"));
+    assert!(b.contains("<p class=\"sr-only\" id=\"lr-g1\">QED adds this before your code</p>"));
     assert!(b.contains("aria-labelledby=\"lr-g1\">theorem add_comm&#39;"));
-    assert!(b.contains("<label class=\"lr-fixed lr-yours\" for=\"lr-p1\">Your proof</label>"));
+    assert!(b.contains("<label class=\"sr-only\" for=\"lr-p1\">Your proof</label>"));
     assert!(b.contains("wrap=\"off\""), "code scrolls, never wraps");
-    assert!(b.contains("Shown in the video at 5:40"));
+    assert!(
+        !b.contains("Shown in the video at"),
+        "the task page says it"
+    );
     let ladder = ["Hint 1 of 3", "Hint 2 of 3", "Hint 3 of 3"].map(|h| b.find(h).expect(h));
     assert!(ladder[0] < ladder[1] && ladder[1] < ladder[2]);
     assert!(b.contains("<summary>The video's answer</summary>"));
-    assert!(b.contains("<p class=\"lr-meta\" data-progress hidden></p>"));
+    let alone = site.get(&format!("{COURSE}/1.3/1")).await.body;
+    assert!(alone.contains(&format!(
+        "<a href=\"{COURSE}/1.3#t=340\">Shown in the video at 5:40</a>"
+    )));
 
     // Fixed Lean after the region, and an error to keep.
     let b = page("P.1").await;
@@ -2557,10 +2597,10 @@ async fn every_task_shape_has_its_form_and_says_what_counts() -> anyhow::Result<
     // A task QED cannot check yet has no button.
     let b = page("5.2").await;
     assert!(b.contains(
-        "QED checks this task once it has Mathlib for Lean 4.36.0. Use the Lean playground meanwhile."
+        "QED checks this task once it has Mathlib for Lean 4.36.0. Try it in the Lean playground meanwhile."
     ));
     assert!(!b.contains(">Check with QED</button>"));
-    assert!(b.contains("Open in the Lean playground"));
+    assert!(b.contains(">Lean playground</a>"));
     db.drop().await;
     Ok(())
 }
@@ -2658,18 +2698,19 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
     assert_eq!(advisory, ["con-leche"], "{o}");
     let r = html(guest.clone(), id).await;
     assert!(!r.body.contains("http-equiv=\"refresh\""));
+    // What QED checked, without praise: the build, the strip and its count, the axioms, the log.
+    assert!(r.body.contains("<p class=\"lr-lead lr-ok\">Solved.</p>"));
+    assert!(r.body.contains("Lean 4.36.0 built <code>e</code>."));
+    let accepted = o["accepted"].as_str().unwrap_or("");
     assert!(
-        r.body
-            .contains("Solved. Lean 4.36.0 accepted <code>e</code>.")
+        accepted.ends_with(" accepted") && accepted.contains(" of "),
+        "{o}"
     );
     assert!(r.body.contains(&format!(
-        "<span class=\"strip lg\" role=\"img\" aria-label=\"{}\">",
+        "<span class=\"strip\" role=\"img\" aria-label=\"{}\">",
         text.replace('\'', "&#39;")
     )));
-    assert!(r.body.contains(&format!(
-        "<span aria-hidden=\"true\">{}</span>",
-        text.replace('\'', "&#39;")
-    )));
+    assert!(r.body.contains(&format!("</span> {accepted}.</p>")));
     assert!(r.body.contains("<i class=\"k acc adv\"></i>"));
     assert!(
         !r.body.replace("did not run", "").contains("not run"),
@@ -2783,6 +2824,135 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
     let r = html(guest.clone(), id).await;
     assert!(!r.body.contains("The end of your code"));
     assert!(!r.body.contains("Your proof ends"));
+    db.drop().await;
+    Ok(())
+}
+
+/// The episode page for a guest (spec 2026-12-18-episode-and-certificate-design.md, section 1):
+/// one task open, the first; short requirement tags; one primary button in it; no rail, no
+/// outcome line, no Tasks heading; the next episode at the end.
+#[tokio::test]
+async fn an_episode_opens_one_task_and_ends_with_the_next() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course pages");
+        return Ok(());
+    };
+    let site = app_with(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(ALL_SHAPES).expect("the fixture"));
+    })
+    .await;
+    let r = site.get(&format!("{COURSE}/1.2")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let b = &r.body;
+    let rows = b.matches("<details class=\"lr-fold\"").count();
+    assert_eq!(rows, 3, "one row per task");
+    assert_eq!(b.matches("<details class=\"lr-fold\" open>").count(), 1);
+    let open = b
+        .split("<details class=\"lr-fold\" open>")
+        .nth(1)
+        .and_then(|x| x.split("<details class=\"lr-fold\"").next())
+        .unwrap_or("");
+    assert!(open.contains("Task 1. "), "the first task is open");
+    assert_eq!(
+        open.matches("xp-btn solid").count(),
+        1,
+        "one primary button"
+    );
+    assert!(open.contains("<ul class=\"lr-tags\" aria-hidden=\"true\"><li>No sorry</li>"));
+    assert_eq!(b.matches("Open on its own").count(), 3);
+    assert!(b.contains(&format!("<a class=\"lr-own\" href=\"{COURSE}/1.2/2\">")));
+    assert!(
+        b.contains("<p class=\"lr-meta\"><span class=\"lr-code\">1.2</span> · 9 min · 3 tasks</p>")
+    );
+    for gone in [
+        "lr-rail",
+        "lr-crumbs",
+        "By the end of this episode",
+        ">Tasks</h2>",
+        "data-guest",
+    ] {
+        assert!(!b.contains(gone), "{gone}");
+    }
+    assert!(b.contains("<summary>Chapters</summary>"));
+    assert!(b.contains(">Mark as watched</button>"));
+    assert!(b.contains("<nav class=\"lr-next\" aria-label=\"Next episode\">"));
+    assert!(b.contains(&format!(
+        "<a class=\"xp-btn\" href=\"{COURSE}/1.3\">Go to 1.3</a>"
+    )));
+    let b3 = site.get(&format!("{COURSE}/1.3")).await.body;
+    assert!(b3.contains(&format!("<a href=\"{COURSE}/1.2\" rel=\"prev\">")));
+    assert!(!b.contains("style="));
+
+    // An episode with questions keeps their form inside the same row.
+    let b = site.get(&format!("{COURSE}/0.2")).await.body;
+    let row = b.split("id=\"task-3\"").nth(1).unwrap_or("");
+    assert!(
+        row.contains("<details class=\"lr-fold\">"),
+        "a later task is folded"
+    );
+    assert!(row.contains(">Check answers</button>"));
+    assert!(row.contains("<li>Every answer right</li>"));
+
+    // The last episode leads to the course page; the script swaps in the certificate.
+    let b = site.get(&format!("{COURSE}/P.6")).await.body;
+    assert!(b.contains("<nav class=\"lr-next\" aria-label=\"The course\" data-last>"));
+    assert!(b.contains(&format!(
+        "<a class=\"xp-btn\" href=\"{COURSE}\" data-last-go>Go to the course</a>"
+    )));
+    db.drop().await;
+    Ok(())
+}
+
+/// A task on its own page (section 3): 200 for every number, 404 for 0 and one past the end,
+/// its own canonical address, the body without a script, and what comes after a solve.
+#[tokio::test]
+async fn every_task_has_its_own_page() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course pages");
+        return Ok(());
+    };
+    let site = app_with(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(ALL_SHAPES).expect("the fixture"));
+    })
+    .await;
+    for i in 1..=3 {
+        let r = site.get(&format!("{COURSE}/1.2/{i}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{i}");
+        let b = &r.body;
+        assert!(b.contains(&format!("<span>Task {i} of 3</span>")));
+        assert!(b.contains(&format!(
+            "<link rel=\"canonical\" href=\"https://qedsquare.com{COURSE}/1.2/{i}\">"
+        )));
+        assert!(b.contains(&format!(
+            "<a href=\"{COURSE}/1.2\"><span aria-hidden=\"true\">←&nbsp;</span>1.2 "
+        )));
+        // The form posts without a script, and the field is taller than in the list.
+        assert!(b.contains(&format!("action=\"{COURSE}/checks\"")));
+        assert!(b.contains("rows=\"14\""));
+        assert_eq!(b.matches("xp-btn solid").count(), 1);
+        // The episode has a video: the task page is indexed like it, with structured data.
+        assert!(
+            !r.headers
+                .get("x-robots-tag")
+                .is_some_and(|v| v.to_str().unwrap_or("").contains("noindex"))
+        );
+        assert!(b.contains("\"LearningResource\""));
+        assert!(!b.contains("style="));
+    }
+    let b = site.get(&format!("{COURSE}/1.2/1")).await.body;
+    assert!(b.contains(&format!("<p class=\"lr-cta\" hidden data-then><a class=\"xp-btn\" href=\"{COURSE}/1.2/2\">Next: task 2</a></p>")));
+    let b = site.get(&format!("{COURSE}/1.2/3")).await.body;
+    assert!(b.contains(&format!("href=\"{COURSE}/1.3\">Next episode</a>")));
+    // Question, registry and pull-request tasks have pages too.
+    for path in ["0.2/3", "4.5/1", "M.7/1"] {
+        let r = site.get(&format!("{COURSE}/{path}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+    }
+    for bad in ["0", "4"] {
+        let r = site.get(&format!("{COURSE}/1.2/{bad}")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}");
+        assert!(r.body.contains("Episode 1.2 has 3 tasks"), "{bad}");
+    }
     db.drop().await;
     Ok(())
 }

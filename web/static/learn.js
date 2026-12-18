@@ -82,32 +82,24 @@
       if (!label) { label = node("span", "sr-only lr-state"); (row ? $(".lr-t", a) : a).appendChild(label); }
       label.textContent = st === "done" ? ", done" : st === "part" ? ", started" : "";
     });
+    // A task's row: the square filled and Solved in place of the stars.
     all("[data-task]").forEach(function (t) {
-      var done = progress.done.indexOf(t.getAttribute("data-task")) >= 0;
-      var mark = $("[data-mark]", t), note = $("[data-solved]", t);
+      var done = solved(t);
+      var mark = $("[data-mark]", t), note = $("[data-solved]", t), stars = $("[data-stars]", t), then = $("[data-then]", t);
       if (mark) mark.className = "lr-sq" + (done ? " done" : "");
       if (note) note.hidden = !done;
-    });
-    all("[data-index]").forEach(function (a) {
-      var done = progress.done.indexOf(a.getAttribute("data-index")) >= 0;
-      $(".lr-sq", a).className = "lr-sq" + (done ? " done" : "");
-      $("[data-index-state]", a).textContent = done ? ", solved" : "";
+      if (stars) stars.hidden = done;
+      if (then) then.hidden = !done;
     });
     all("[data-github]").forEach(function (g) { g.hidden = !!progress.github; });
-    var doneBlock = $("[data-done]");
-    if (doneBlock) doneBlock.hidden = state(episode) !== "done" || Number(root.getAttribute("data-tasks")) === 0;
-    // Under the title: how far this module and the certificate are. Nothing before any progress.
-    var line = $("[data-progress]");
-    if (line) {
-      var mod = $('.lr-rail ol[data-module="' + root.getAttribute("data-module") + '"]');
-      var eps = mod ? all("li", mod).length : 0;
-      var epsDone = mod ? all("[data-ep]", mod).filter(function (a) { return state(a.getAttribute("data-ep")) === "done"; }).length : 0;
-      var pid = root.getAttribute("data-part"), part = progress.parts.filter(function (x) { return x.id === pid; })[0];
-      var bits = [];
-      if (eps) bits.push(root.getAttribute("data-module-label") + ": " + epsDone + " of " + eps + " episodes done");
-      if (part) bits.push((pid === "course" ? "Certificate: " : "Badge: ") + part.solved + " of " + part.tasks + " tasks");
-      line.textContent = bits.join(" · ");
-      line.hidden = progress.done.length + progress.watched.length === 0 || !bits.length;
+    // The last episode leads to the certificate once the course is done.
+    var last = $("[data-last]"), course0 = progress.parts.filter(function (x) { return x.id === "course"; })[0];
+    if (last && progress.certificate_open && course0 && course0.tasks > 0 &&
+        course0.solved === course0.tasks && course0.passed === course0.quizzes) {
+      $("[data-last-text]", last).textContent = "You finished the course";
+      var claim = $("[data-last-go]", last);
+      claim.textContent = "Claim your certificate";
+      claim.setAttribute("href", base + "/certificate");
     }
     var watched = $("[data-watched]");
     if (watched) {
@@ -116,8 +108,6 @@
       b.setAttribute("aria-pressed", on ? "true" : "false");
       b.textContent = on ? "Watched" : "Mark as watched";
     }
-    // After the first solved task, a guest learns where it is kept.
-    all("[data-guest]").forEach(function (g) { g.hidden = progress.signed_in || !progress.done.length; });
     if (some && $("[data-cert]")) courseHero();
     if (progress.merged) {
       var claimed = $("[data-claimed]");
@@ -168,11 +158,35 @@
       holder.textContent + ", " + $("#lr-title").textContent + (part ? ", " + solved + " solved" : "") +
       (mods.length ? ", " + done + " of " + mods.length + " modules done" : ""));
   }
+  function solved(t) { return progress.done.indexOf(t.getAttribute("data-task")) >= 0; }
+
+  // The episode's tasks fold to their rows: one open at a time when the page loads, the first
+  // unsolved one, unless the address names a task or the learner already opened one.
+  var rows = all(".lr-tasks details.lr-fold"), touched = false;
+  rows.forEach(function (d) { d.addEventListener("click", function (ev) { if (ev.target.closest("summary")) touched = true; }); });
+  function target() {
+    var m = /^#task-(\d+)/.exec(location.hash), t = m && document.getElementById("task-" + m[1]);
+    return t && $("details.lr-fold", t);
+  }
+  function openOnly(d) { rows.forEach(function (r) { r.open = r === d; }); }
+  function arrange() {
+    if (!rows.length || touched) return;
+    var named = target();
+    if (named) { openOnly(named); return; }
+    var first = rows.filter(function (d) { return !solved(d.parentNode); })[0] || null;
+    openOnly(first);
+  }
+  window.addEventListener("hashchange", function () {
+    var d = target();
+    if (d) { d.open = true; touched = true; d.parentNode.scrollIntoView({ block: "start" }); }
+  });
+  arrange();
+
   function load() {
     // Only the course page shows the holder's name and certificate, so only it asks for them.
     return fetch(base + "/progress" + ($("[data-cert]") ? "?hero=1" : ""), { credentials: "same-origin", headers: json })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (p) { if (p) { p.done = p.done || p.solved || []; progress = p; paint(); } return p; })
+      .then(function (p) { if (p) { p.done = p.done || p.solved || []; progress = p; paint(); arrange(); } return p; })
       .catch(function () {});
   }
   load().then(function (p) {
@@ -285,9 +299,21 @@
     var live = $("[data-live]", t);
     if (live && live.textContent !== text) live.textContent = text;
   }
-  function markDone(id) {
+  // After a guest's first solved task in this browser, once, under its result: where it is kept.
+  var NOTE = "qed-learn:" + course + ":signin-note";
+  function markDone(id, t, after) {
     if (progress.done.indexOf(id) < 0) progress.done.push(id);
     paint();
+    if (!t || !after || progress.signed_in || stored(NOTE)) return;
+    store(NOTE, "1");
+    var a = node("a", "", "Sign in");
+    a.href = "/auth?next=" + location.pathname;
+    after.parentNode.insertBefore(para("lr-p lr-keep", ["Saved in this browser. ", a, " to keep it on every device."]), after.nextSibling);
+  }
+  // On the episode page a solved task opens the next one not solved yet.
+  function openNext(t) {
+    var later = rows.filter(function (d) { return !solved(d.parentNode) && (t.compareDocumentPosition(d) & 4); })[0];
+    if (later) later.open = true;
   }
 
   // The steps of a run as the learner reads them, in order, each with its state in words.
@@ -303,24 +329,37 @@
     });
   }
 
+  // What QED checked, without praise: the Lean version and what it built, the kernels, the
+  // axioms and the log entry.
   function solvedNodes(t, c) {
     var names = c.theorems || [], shown = names.slice(0, 6);
-    var head = para("lr-lead lr-ok", ["Solved. " + c.lean + " accepted "]);
-    if (!shown.length) head.appendChild(document.createTextNode("your code"));
-    shown.forEach(function (n, i) { if (i) head.appendChild(document.createTextNode(", ")); head.appendChild(code(n)); });
-    if (names.length > shown.length) head.appendChild(document.createTextNode(" and " + (names.length - shown.length) + " more"));
-    head.appendChild(document.createTextNode("."));
-    var out = [head];
+    var built = para("lr-p", [c.lean + " built "]);
+    if (!shown.length) built.appendChild(document.createTextNode("your code"));
+    shown.forEach(function (n, i) { if (i) built.appendChild(document.createTextNode(", ")); built.appendChild(code(n)); });
+    if (names.length > shown.length) built.appendChild(document.createTextNode(" and " + (names.length - shown.length) + " more"));
+    built.appendChild(document.createTextNode("."));
+    var box = node("div", "lr-solved");
+    box.appendChild(node("p", "lr-lead lr-ok", "Solved."));
+    box.appendChild(built);
     if (c.marks && c.marks.length) {
-      var strip = node("span", "strip lg");
+      var strip = node("span", "strip");
       strip.setAttribute("role", "img");
       strip.setAttribute("aria-label", c.kernels_text);
       c.marks.forEach(function (k) { strip.appendChild(node("i", "k " + k.class + (k.advisory ? " adv" : ""))); });
-      var words = node("span", "", c.kernels_text);
-      words.setAttribute("aria-hidden", "true");
-      out.push(para("lr-ev", [strip, " ", words]));
+      box.appendChild(para("lr-ev", ["Kernels ", strip, " " + c.accepted + "."]));
     }
-    if (c.axioms_text) out.push(node("p", "lr-p", c.axioms_text));
+    if (c.axioms_text) box.appendChild(node("p", "lr-p", c.axioms_text));
+    if (c.log) {
+      var a = node("a", "", "Log entry " + c.log.seq);
+      a.href = c.log.url;
+      box.appendChild(para("lr-p", [a]));
+    }
+    // QED checked the statement as written; what it means is the learner's to read.
+    var href = root.getAttribute("data-statements"), words = ["QED checked the Lean statement as written. Whether it says what you meant is for you to read"];
+    if (href) { var ep = node("a", "", "episode 4.1"); ep.href = href; words.push(" (", ep, ")"); }
+    words.push(".");
+    box.appendChild(para("lr-small", words));
+    var out = [box];
     if (c.outputs && c.outputs.length) out = out.concat(labelled("What #eval printed", c.outputs.join("\n")));
     return out;
   }
@@ -429,26 +468,31 @@
         return;
       }
       busy(false);
-      var nodes = c.outcome === "solved" ? solvedNodes(t, c) : failedNodes(t, c, sent && sent.text);
-      var foot = para("lr-small", ["Checked the version you sent at " + clock(c.created_at) + "."]);
-      if (c.log) {
-        var a = node("a", "", "QED log entry " + c.log.seq);
-        a.href = c.log.url;
-        foot.appendChild(document.createTextNode(" "));
-        foot.appendChild(a);
+      var ok = c.outcome === "solved";
+      var nodes = ok ? solvedNodes(t, c) : failedNodes(t, c, sent && sent.text);
+      if (!ok) {
+        var foot = para("lr-small", ["Checked the version you sent at " + clock(c.created_at) + "."]);
+        if (c.log) {
+          var a = node("a", "", "QED log entry " + c.log.seq);
+          a.href = c.log.url;
+          foot.appendChild(document.createTextNode(" "));
+          foot.appendChild(a);
+        }
+        nodes.push(foot);
       }
-      nodes.push(foot, stale);
+      nodes.push(stale);
       var next = t.nextElementSibling;
-      if (c.outcome === "solved" && next && next.matches("[data-task]")) {
-        var go = node("a", "", "Next: Task " + next.id.replace("task-", ""));
+      if (ok && next && next.matches("[data-task]")) {
+        var go = node("a", "", "Next: task " + next.id.replace("task-", ""));
         go.href = "#" + next.id;
         nodes.push(para("lr-p", [go]));
       }
       show(out, nodes);
       sync();
-      if (last !== "done") say(t, "Task " + n + ": " + (c.outcome === "solved" ? "solved." : nodes[0].textContent));
+      var first = last !== "done";
+      if (first) say(t, "Task " + n + ": " + (ok ? "solved." : nodes[0].textContent));
       last = "done";
-      if (c.outcome === "solved") markDone(id);
+      if (ok) { markDone(id, t, first && out); if (first) openNext(t); }
     }
     // Polls until the check is done. A server error or a lost connection is tried again, more
     // slowly each time; a check the server no longer knows, or one that never ends, is let go
@@ -568,7 +612,7 @@
         show(summary, [s]);
         summary.hidden = false;
         summary.focus();
-        if (j.right) markDone(id);
+        if (j.right) { markDone(id, t, summary); openNext(t); }
       });
     });
   }
@@ -610,7 +654,7 @@
           else p = node("p", "lr-bad", "Not right yet. " + (j.detail || ""));
           show(out, [p]);
           say(t, "Task " + n + ": " + p.textContent);
-          if (j.state === "solved") markDone(id);
+          if (j.state === "solved") { markDone(id, t, out); openNext(t); }
         }, function () {
           button.setAttribute("aria-disabled", "false");
           show(out, [node("p", "lr-bad", "QED could not be reached. Check your connection and try again.")]);
@@ -618,7 +662,19 @@
     });
   }
 
-  all("[data-task]").forEach(function (t) { lean(t); questions(t); finding(t); });
+  // Hints open in order; the rungs a learner opened stay open on the episode and the task page.
+  function hints(t) {
+    var key = "qed-learn:" + course + ":" + t.getAttribute("data-task") + ":hints";
+    var rungs = all("details[data-hint]", t), opened = Number(stored(key)) || 0;
+    rungs.forEach(function (d) {
+      if (Number(d.getAttribute("data-hint")) <= opened) d.open = true;
+      d.addEventListener("toggle", function () {
+        var deepest = rungs.filter(function (r) { return r.open; }).length;
+        store(key, deepest ? String(deepest) : null);
+      });
+    });
+  }
+  all("[data-task]").forEach(function (t) { lean(t); questions(t); finding(t); hints(t); });
   // A note on a prompt stays in this browser; QED never reads it.
   all("[data-note]").forEach(function (a) {
     var key = "qed-learn:" + course + ":note:" + a.id;
@@ -673,7 +729,10 @@
     frame.focus();
   }
   if (box) {
-    $("a", box).addEventListener("click", function (ev) { ev.preventDefault(); play(0); });
+    // From a task's page, "Shown in the video at m:ss": the player starts there.
+    var at = /^#t=(\d{1,5})$/.exec(location.hash), start = at ? Number(at[1]) : 0;
+    if (at) box.scrollIntoView({ block: "center" });
+    $("a", box).addEventListener("click", function (ev) { ev.preventDefault(); play(start); });
     all("[data-t]").forEach(function (a) {
       a.addEventListener("click", function (ev) { ev.preventDefault(); play(Number(a.getAttribute("data-t"))); box.scrollIntoView({ block: "nearest" }); });
     });
