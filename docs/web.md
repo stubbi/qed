@@ -25,7 +25,7 @@ with About, Press and GitHub.
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
 | `/settings` | Signed in: the account's name, passkeys, sessions and access tokens for the CLI and MCP | no |
 | `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
-| `/@{handle}/{name}/{release}` | A published proof, and its theorems' proof connections | yes |
+| `/r/{id}` | A published proof, and its theorems' proof connections | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
 | `/about`, `/press` | What QED checks and what it does not; press material | yes |
 | `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |

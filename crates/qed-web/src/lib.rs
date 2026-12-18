@@ -331,7 +331,7 @@ async fn root_file(
         // `/@name` was the address of every profile. A name of a QED page keeps it.
         let name = handle.strip_suffix(".md").unwrap_or(handle);
         if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
-            return pages::profile::get(st, handle, q, &headers).await;
+            return pages::profile::get(st, handle, false, q, &headers).await;
         }
         let mut to = qed_core::read::owners::page(name);
         if name.len() != handle.len() {
@@ -344,7 +344,7 @@ async fn root_file(
     }
     let handle = page.strip_suffix(".md").unwrap_or(&page);
     if qed_core::read::owners::valid_login(handle) && !qed_core::names::is_reserved(handle) {
-        return pages::profile::get(st, &page, q, &headers).await;
+        return pages::profile::get(st, &page, true, q, &headers).await;
     }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;

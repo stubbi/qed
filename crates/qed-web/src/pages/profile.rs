@@ -88,27 +88,59 @@ async fn claim_on_sight(st: &AppState, login: &str) {
     }
 }
 
-pub async fn get(st: Shared, handle: &str, q: ProfileQuery, headers: &HeaderMap) -> Response {
+/// `root` is whether the request came to `/{name}` rather than `/@{name}`. An unknown name at the
+/// root is usually a mistyped page of the site, so it gets the site's own 404.
+pub async fn get(
+    st: Shared,
+    handle: &str,
+    root: bool,
+    q: ProfileQuery,
+    headers: &HeaderMap,
+) -> Response {
     let path = format!("/{}", util::seg(handle));
-    match inner(&st, handle, &q, headers).await {
+    match inner(&st, handle, root, &q, headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, &path),
     }
 }
 
-async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap) -> PageResult {
+async fn inner(
+    st: &Shared,
+    handle: &str,
+    root: bool,
+    q: &ProfileQuery,
+    headers: &HeaderMap,
+) -> PageResult {
     let (handle, md_path) = match handle.strip_suffix(".md") {
         Some(h) => (h, true),
         None => (handle, false),
     };
     let as_md = md_path || wants_markdown(headers);
     let missing = || {
+        if root {
+            return PageError::not_found(
+                "There is no page at this address",
+                "Check the address for a typing mistake, or start from search.",
+            );
+        }
         PageError::not_found(
             format!("QED has no owner called @{handle}"),
             "An owner's page appears once QED has verified a theorem from one of its GitHub repositories.",
         )
     };
     if !owners::valid_login(handle) {
+        return Err(missing());
+    }
+    // A probe such as `/wp-admin` ends here, before the claim check and the page's queries.
+    if root
+        && qed_core::db::signin::profile(&st.db, handle)
+            .await?
+            .is_none()
+        && !owners::projects(&st.db, handle)
+            .await?
+            .iter()
+            .any(|p| p.theorems > 0)
+    {
         return Err(missing());
     }
     claim_on_sight(st, handle).await;

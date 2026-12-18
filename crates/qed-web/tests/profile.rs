@@ -115,7 +115,19 @@ async fn profiles_live_at_the_root() {
     let md = a.get("/lefttosolve2.md").await;
     assert_eq!(md.status, StatusCode::OK);
     assert!(md.body.starts_with("# @lefttosolve2"));
-    assert_eq!(a.get("/no-such-owner").await.status, StatusCode::NOT_FOUND);
+    for typo in ["/no-such-owner", "/expore", "/wp-admin"] {
+        let r = a.get(typo).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{typo}");
+        assert!(
+            r.body.contains("There is no page at this address"),
+            "{typo}"
+        );
+        assert!(!r.body.contains("no owner called"), "{typo}");
+    }
+    let at = a.get("/@no-such-owner").await;
+    assert_eq!(at.status, StatusCode::PERMANENT_REDIRECT);
+    let owner = a.get("/@a--b").await;
+    assert!(owner.body.contains("QED has no owner called @a--b"));
     db.drop().await;
 }
 
