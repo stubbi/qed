@@ -638,19 +638,23 @@ impl Course {
         // An example of a region that is not a proof, numbered after the fixed ones, when the
         // video's solution declares it: the reference is built from the solution, so its type
         // is fixed there, and the learner cannot change it (`2 + 2 = 4`, not `1 = 1`).
+        // The starter must declare it at the same place, or the learner would start from a
+        // file whose example has another number than the reference's.
         let (solved, _) = name_examples(&t.solution, k);
+        let (started, _) = name_examples(&t.starter, k);
         let region: Vec<&str> = if t.is_proof() {
             Vec::new()
         } else {
             declared(&solved)
                 .filter(|n| n.starts_with("qed_example_"))
+                .filter(|n| declared(&started).any(|s| s == *n))
                 .collect()
         };
         for x in &t.expect {
             if !fixed.contains(&x.as_str()) && !region.contains(&x.as_str()) {
                 return bad(format!(
                     "{at}: {x} must be declared at a line start of the fixed Lean, or be an \
-                     example of the solution"
+                     example of both the solution and the starter"
                 ));
             }
             // The assignment file declares every task's names, so two tasks may not share one.
@@ -1501,6 +1505,12 @@ mod tests {
                 .contains("theorem qed_example_1 : 2 + 2 = 4")
         );
         assert!(fix("theorem four : 2 + 2 = 4 := by decide").is_err());
+        // The starter declares the expected example too, at the same index.
+        let unstarted = course_with(
+            r#"[{"stars": 1, "title": "F", "hints": ["h"], "starter": "theorem t : True := trivial",
+                "solution": "example : 2 + 2 = 4 := by\n  decide", "expect": ["qed_example_1"]}]"#,
+        );
+        assert!(unstarted.is_err());
         assert!(fix("").is_err());
         // Two tasks may not expect the same named theorem.
         let twice = r#"[{"stars": 1, "title": "A", "hints": ["h"], "given": "theorem a : True := by",

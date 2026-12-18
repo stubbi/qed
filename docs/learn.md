@@ -75,7 +75,7 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   are unique within an episode, since the assignment file declares every task's names; an
   example is the exception, as it declares no name there. A region that is not a proof may
   also have its own examples expected, numbered after the fixed ones, when the task's
-  `solution` declares them: the reference is built from the solution, so it fixes their
+  `solution` and its `starter` both declare them: the reference is built from the solution, so it fixes their
   statements (episode 0.2: `2 + 2 = 4`, where `1 = 1` would also build). A Lean task needs expected names, an `error`, an
   `equivalent`, a `plan_of` or `min_theorems`: otherwise any verified file would count.
   `varies` lists constants of the task's Lean that the learner defines, such as the body of a
