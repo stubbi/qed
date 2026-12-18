@@ -193,8 +193,40 @@ pub async fn save(pool: &PgPool, identity: Uuid, f: &Fields) -> sqlx::Result<()>
     Ok(())
 }
 
+const ELIGIBLE_SQL: &str = "select t.id from theorems t join projects p on p.id = t.project_id
+         where t.id = any($2)
+           and (p.owner_id = $1
+                or (p.repo_key like 'github.com/%'
+                    and split_part(p.repo_key, '/', 2) in
+                        (select login from owner_claims where identity_id = $1)))
+           and t.status in ('verified', 'conditional') and t.visibility = 'public'";
+
+/// The ids among `ids` the account may pin now, in the order given. A result that became private,
+/// changed status or lost its owner claim since it was pinned is not among them.
+pub async fn eligible_among(
+    pool: &PgPool,
+    identity: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    let ok: Vec<Uuid> = sqlx::query_scalar(ELIGIBLE_SQL)
+        .bind(identity)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(ids.iter().copied().filter(|i| ok.contains(i)).collect())
+}
+
+/// The account's pins that are still eligible, in order. Readers of pins use this, not the
+/// stored array.
+pub async fn eligible_pins(pool: &PgPool, identity: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    let stored = fields(pool, identity).await?.pinned;
+    eligible_among(pool, identity, &stored).await
+}
+
 /// Pin results, in order. Each must be listed and public, and belong to the account: its project's repository is owned by a
-/// GitHub login the account claimed, or the project is the account's own.
+/// GitHub login the account claimed, or the project is the account's own. A result pinned before
+/// that is no longer eligible is dropped without an error; a new one that is not eligible is refused.
+/// The check and the update run in one transaction on the locked row.
 pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(), FieldError> {
     let mut unique: Vec<Uuid> = Vec::with_capacity(ids.len());
     for id in ids {
@@ -205,29 +237,34 @@ pub async fn set_pins(pool: &PgPool, identity: Uuid, ids: &[Uuid]) -> Result<(),
     if unique.len() > MAX_PINS {
         return Err(FieldError::Pin);
     }
-    let owned: i64 = sqlx::query_scalar(
-        "select count(*) from theorems t join projects p on p.id = t.project_id
-         where t.id = any($2)
-           and (p.owner_id = $1
-                or (p.repo_key like 'github.com/%'
-                    and split_part(p.repo_key, '/', 2) in
-                        (select login from owner_claims where identity_id = $1)))
-           and t.status in ('verified', 'conditional') and t.visibility = 'public'",
-    )
-    .bind(identity)
-    .bind(&unique)
-    .fetch_one(pool)
-    .await
-    .map_err(store_error)?;
-    if owned != unique.len() as i64 {
-        return Err(FieldError::Pin);
+    let mut tx = pool.begin().await.map_err(store_error)?;
+    let previous: Vec<Uuid> =
+        sqlx::query_scalar("select pinned from identities where id = $1 for update")
+            .bind(identity)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(store_error)?;
+    let ok: Vec<Uuid> = sqlx::query_scalar(ELIGIBLE_SQL)
+        .bind(identity)
+        .bind(&unique)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_error)?;
+    let mut keep = Vec::with_capacity(unique.len());
+    for id in unique {
+        if ok.contains(&id) {
+            keep.push(id);
+        } else if !previous.contains(&id) {
+            return Err(FieldError::Pin);
+        }
     }
     sqlx::query("update identities set pinned = $2 where id = $1")
         .bind(identity)
-        .bind(&unique)
-        .execute(pool)
+        .bind(&keep)
+        .execute(&mut *tx)
         .await
         .map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
     Ok(())
 }
 
@@ -426,7 +463,8 @@ mod tests {
             fields(&pool, me).await.unwrap().pinned,
             vec![mine[2], mine[0]]
         );
-        // A result that is not listed or not public is refused.
+        // A result that is not listed or not public is refused when it is new.
+        set_pins(&pool, me, &[mine[2]]).await.unwrap();
         sqlx::query("update theorems set status = 'pending' where id = $1")
             .bind(mine[0])
             .execute(&pool)
@@ -446,6 +484,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        set_pins(&pool, me, &[mine[2], mine[0]]).await.unwrap();
         let seven = vec![mine[0]; 1]
             .into_iter()
             .chain((0..6).map(|_| Uuid::new_v4()))
@@ -456,5 +495,36 @@ mod tests {
         let saved = fields(&pool, me).await.unwrap();
         assert_eq!(saved.biography, "Hello");
         assert_eq!(saved.pinned, vec![mine[2], mine[0]]);
+
+        // A pin that stopped being eligible does not lock the editor.
+        sqlx::query("update theorems set visibility = 'private' where id = $1")
+            .bind(mine[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(eligible_pins(&pool, me).await.unwrap(), vec![mine[2]]);
+        assert_eq!(
+            eligible_among(&pool, me, &[mine[0], mine[2]])
+                .await
+                .unwrap(),
+            vec![mine[2]]
+        );
+        // A re-save of what the page showed, with the private one still in the list.
+        set_pins(&pool, me, &[mine[2], mine[0]]).await.unwrap();
+        assert_eq!(fields(&pool, me).await.unwrap().pinned, vec![mine[2]]);
+        // A change, with the private one stored again and then left out.
+        sqlx::query("update identities set pinned = $2 where id = $1")
+            .bind(me)
+            .bind(vec![mine[0], mine[2]])
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_pins(&pool, me, &[mine[2]]).await.unwrap();
+        assert_eq!(fields(&pool, me).await.unwrap().pinned, vec![mine[2]]);
+        // It is still refused as a new pin.
+        assert_eq!(
+            set_pins(&pool, me, &[mine[2], mine[0]]).await,
+            Err(FieldError::Pin)
+        );
     }
 }
