@@ -3,7 +3,7 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
-## 0430_certificate_record.sql (site, 18 Dec 2026)
+## 0433_certificate_record.sql (site, 18 Dec 2026)
 
 New nullable column `certificates.record` (jsonb): how the work happened, computed from the
 learner's rows when the certificate is issued (`worked_from`, `worked_to`, `checks`,
@@ -12,7 +12,7 @@ learner's rows when the certificate is issued (`worked_from`, `worked_to`, `chec
 (`certificates_record_check`, a JSON object or null) is added `not valid`, so the migration does
 not scan the table. Writer: the site, as before. No verdict or attestation changes.
 
-## 0429_learn_project_fingerprint.sql (site, 18 Dec 2026)
+## 0432_learn_project_fingerprint.sql (site, 18 Dec 2026)
 
 `learner_checks.outcome` may also be `same_project`: the course's final submission sent by
 another learner earlier with the same project, and solved. New columns on `learner_solved`:
@@ -24,7 +24,7 @@ either table under its lock. New partial index `learner_solved_project` on `(cou
 project_sha256)` for the lookup, built before `learner_checks` is locked. Writer: the site, as
 before. No verdict or attestation changes.
 
-## 0428_course_module_graphs.sql (engine, 18 Dec 2026)
+## 0431_course_module_graphs.sql (engine, 18 Dec 2026)
 
 New column `declarations.closure_sha256`: the Merkle hash of a constant and everything it refers
 to, transitively. New table `module_graphs`: one row per verification of a course draft, with each
@@ -36,7 +36,7 @@ for other runs and older rows. Writer: the worker, in the transaction that recor
 migration does not scan `declarations` under its lock; every existing row is null. No verdict or
 attestation changes.
 
-## 0427_learn_outcomes.sql (site, 18 Dec 2026)
+## 0430_learn_outcomes.sql (site, 18 Dec 2026)
 
 `learner_checks.outcome` may also be `warnings`, `forbidden`, `other_error`, `not_minimal`,
 `not_equivalent` and `plan_changed`, the outcomes of `qed_core::learn_rules::evaluate`. New
@@ -45,7 +45,7 @@ placed inside or outside it; null on older rows, whose region runs to the end of
 Both checks are added `not valid`, so the migration does not scan the table under its lock.
 Writer: the site, as before. No verdict or attestation changes.
 
-## 0426_learn_requirements.sql (site, 18 Dec 2026)
+## 0429_learn_requirements.sql (site, 18 Dec 2026)
 
 Course tasks of four kinds. `learner_checks.reference_id` may be null: a task with requirements is
 judged on the learner's own file. New columns on `learner_checks`: `expect` (the declarations the

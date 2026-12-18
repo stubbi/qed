@@ -1481,7 +1481,7 @@ const CERT_SELECT: &str = "select c.id, c.account_id, substr(i.handle, 5) as han
      c.part, c.holder, c.solved, c.total, c.tasks, c.ai_use, c.shown, c.toolchain, c.issued_at,
      c.revoked_at, c.record from certificates c join identities i on i.id = c.account_id";
 
-/// A certificate's record of how the work happened (`migrations/0430_certificate_record.sql`):
+/// A certificate's record of how the work happened (`migrations/0433_certificate_record.sql`):
 /// facts from the learner's own rows at issue, stored so that the page never changes.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct Record {
@@ -1844,7 +1844,7 @@ mod tests {
 
     #[test]
     fn every_outcome_is_allowed_by_the_schema() {
-        let migration = include_str!("../../../../migrations/0429_learn_project_fingerprint.sql");
+        let migration = include_str!("../../../../migrations/0432_learn_project_fingerprint.sql");
         for code in learn_rules::CODES {
             assert!(migration.contains(&format!("'{code}'")), "{code}");
         }
@@ -1855,11 +1855,11 @@ mod tests {
     #[test]
     fn the_course_migrations_add_checks_without_a_scan() {
         let migrations = [
-            include_str!("../../../../migrations/0426_learn_requirements.sql"),
-            include_str!("../../../../migrations/0427_learn_outcomes.sql"),
-            include_str!("../../../../migrations/0428_course_module_graphs.sql"),
-            include_str!("../../../../migrations/0429_learn_project_fingerprint.sql"),
-            include_str!("../../../../migrations/0430_certificate_record.sql"),
+            include_str!("../../../../migrations/0429_learn_requirements.sql"),
+            include_str!("../../../../migrations/0430_learn_outcomes.sql"),
+            include_str!("../../../../migrations/0431_course_module_graphs.sql"),
+            include_str!("../../../../migrations/0432_learn_project_fingerprint.sql"),
+            include_str!("../../../../migrations/0433_certificate_record.sql"),
         ];
         for sql in migrations {
             let code: String = sql
