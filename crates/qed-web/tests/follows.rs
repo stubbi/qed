@@ -107,6 +107,24 @@ async fn following_fills_home_and_the_mark_leads_there() {
         home.body
             .contains("href=\"/explore?field=mathematics\">Mathematics</a>")
     );
+    // A stored picture shows at 96 pixels in suggestions and feed rows; others keep initials.
+    let sha = "a".repeat(64);
+    sqlx::query(
+        "insert into avatars (github_id, source, large, small, sha256)
+         values ('leanprover-community', 'github', '\\x00', '\\x00', $1)",
+    )
+    .bind(&sha)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let pictured = get(&a, "/", &me).await;
+    let src = format!("<img class=\"hm-av\" src=\"/leanprover-community/avatar/{sha}-96.png\"");
+    assert!(
+        pictured.body.matches(&src).count() >= 2,
+        "{}",
+        pictured.body
+    );
+    assert!(pictured.body.contains("class=\"hm-av pf-initials"));
     // Signed out, `/` is the registry.
     let landing = get(&a, "/", "").await;
     assert_eq!(landing.status, StatusCode::OK);

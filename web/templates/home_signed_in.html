@@ -50,7 +50,7 @@
       <ol class="hm-events">
         {%- for i in items %}
         <li>
-          <div class="hm-evh"><span class="hm-av pf-initials pf-h{{ i.avatar.hue }}" aria-hidden="true">{{ i.avatar.initials }}</span><p>{{ i.view.html|safe }} <time datetime="{{ i.view.iso }}">{{ i.view.day }}</time></p></div>
+          <div class="hm-evh">{% if let Some(src) = i.avatar.src %}<img class="hm-av" src="{{ src }}" alt="" width="32" height="32" loading="lazy">{% else %}<span class="hm-av pf-initials pf-h{{ i.avatar.hue }}" aria-hidden="true">{{ i.avatar.initials }}</span>{% endif %}<p>{{ i.view.html|safe }} <time datetime="{{ i.view.iso }}">{{ i.view.day }}</time></p></div>
           {%- if !i.cards.is_empty() %}
           <ol class="xp-list">
             {%- for c in i.cards %}
@@ -75,7 +75,7 @@
       <h2>People to follow</h2>
       <ul class="hm-list">
         {%- for s in suggestions %}
-        <li class="hm-sug"><span class="hm-av pf-initials pf-h{{ s.avatar.hue }}" aria-hidden="true">{{ s.avatar.initials }}</span><a href="{{ s.page }}"><b>@{{ s.handle }}</b><span class="hm-sub">{{ s.about }}</span></a><form method="post" action="/follows" class="pf-follow"><input type="hidden" name="handle" value="{{ s.handle }}"><input type="hidden" name="follow" value="1"><input type="hidden" name="back" value="/"><button type="submit" aria-label="{% if s.back %}Follow back{% else %}Follow{% endif %} {{ s.handle }}">{% if s.back %}Follow back{% else %}Follow{% endif %}</button></form></li>
+        <li class="hm-sug">{% if let Some(src) = s.avatar.src %}<img class="hm-av" src="{{ src }}" alt="" width="32" height="32" loading="lazy">{% else %}<span class="hm-av pf-initials pf-h{{ s.avatar.hue }}" aria-hidden="true">{{ s.avatar.initials }}</span>{% endif %}<a href="{{ s.page }}"><b>@{{ s.handle }}</b><span class="hm-sub">{{ s.about }}</span></a><form method="post" action="/follows" class="pf-follow"><input type="hidden" name="handle" value="{{ s.handle }}"><input type="hidden" name="follow" value="1"><input type="hidden" name="back" value="/"><button type="submit" aria-label="{% if s.back %}Follow back{% else %}Follow{% endif %} {{ s.handle }}">{% if s.back %}Follow back{% else %}Follow{% endif %}</button></form></li>
         {%- endfor %}
       </ul>
       {%- endif %}

@@ -151,6 +151,29 @@ pub async fn address(pool: &PgPool, owner: &AvatarOwner) -> sqlx::Result<Option<
     }
 }
 
+/// The pictures of the pages `owners::page(name)` for each of `names` (accounts' handles and
+/// owners' logins, in lower case), as `(name, sha256)`, in one read. A name that is both an
+/// account and a GitHub owner gets the account's picture when the account claimed that owner,
+/// else the owner's, as the page at that address shows. Names without a picture are left out.
+pub async fn by_names(pool: &PgPool, names: &[String]) -> sqlx::Result<Vec<(String, String)>> {
+    let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    sqlx::query_as(
+        "select n.name, coalesce(
+                    case when exists (select 1 from owner_claims c
+                                      where c.identity_id = i.id and c.login = n.name)
+                         then ai.sha256 end,
+                    ag.sha256, ai.sha256) as sha256
+         from (select distinct name from unnest($1::text[]) u(name)) n
+         left join identities i on i.handle = 'qed:' || n.name
+         left join avatars ai on ai.identity_id = i.id
+         left join avatars ag on ag.github_id = n.name
+         where coalesce(ai.sha256, ag.sha256) is not null",
+    )
+    .bind(names)
+    .fetch_all(pool)
+    .await
+}
+
 /// The picture whose page name is `name` and whose SHA-256 is `sha256`: an account's handle, or
 /// the login of an owner nobody claimed. `None` when `sha256` is not the current picture.
 pub async fn by_name(
