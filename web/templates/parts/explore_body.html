@@ -1,4 +1,4 @@
-<p class="xp-count" id="xp-count" aria-live="polite"><b>{{ count_num }}</b> {{ count_text }}{% if let Some(c) = counted %}<span class="xp-counted"> · counted <time datetime="{{ c.1 }}">{{ c.0 }}</time></span>{% endif %}</p>
+<p class="xp-count" id="xp-count" aria-live="polite"><b>{{ count_num }}</b> {{ count_text }}</p>
 <div class="xp-hint">
   <p class="xp-try">{% if !examples.is_empty() %}<span>{{ examples_label }}</span>{% for e in examples %}<a href="{{ e.1 }}">{{ e.0 }}</a>{% endfor %}{% endif %}</p>
   <a class="xp-statement" href="/search?mode=statement">Search by Lean statement</a>

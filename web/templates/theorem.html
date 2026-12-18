@@ -6,7 +6,7 @@
       <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}{% if let Some(u) = repo.1 %}<a href="{{ u }}">{{ repo.0 }}</a>{% else %}{{ repo.0 }}{% endif %}{% if let Some(f) = module_field %}<span aria-hidden="true"> · </span><a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}</p>
       <h1 id="h-name" class="rc-name">{{ name_html|safe }}</h1>
       {%- if let Some(t) = title %}
-      <p class="rc-title">{{ t }} <span class="rc-by">author's docstring</span></p>
+      <p class="rc-title" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ t }}</p>
       {%- endif %}
       <p class="rc-ev">{{ strip_lg|safe }}<span class="rc-status{% if conditional %} cond{% endif %}">{% if disproof %}Disproof verified{% else if conditional %}Conditional{% else %}Verified{% endif %}</span><span>{% if let Some(r) = run_href %}<a href="{{ r }}"><time datetime="{{ verified_iso }}">{{ verified_on }}</time></a>{% else %}<time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% endif %}</span><span class="rc-muted">{{ kernels_sentence }}{% if declined > 0 %}, {{ declined }} declined an axiom{% endif %}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}</p>
       {%- if disproof %}<p class="rc-note">The statement below is the negation of {{ name }}'s statement.</p>{% endif %}
@@ -19,7 +19,7 @@
         <pre class="rc-code rc-lean" id="stmt" tabindex="0">{{ statement_html|safe }}</pre>
         <p class="rc-caption">QED checked this Lean statement, not what any informal text says it means.</p>
         {%- if let Some(d) = doc_html %}
-        <div class="rc-doc">{{ d|safe }}<p class="rc-by">author's docstring</p></div>
+        <div class="rc-doc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ d|safe }}</div>
         {%- endif %}
       </section>
 

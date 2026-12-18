@@ -63,6 +63,14 @@ fn assert_home(r: &Resp) {
     );
     assert!(r.body.contains("<meta name=\"robots\" content=\"noindex"));
     assert!(r.bytes < 49_152, "home HTML: {} bytes", r.bytes);
+    assert!(
+        !r.body.contains("counted <time"),
+        "no timestamp on the count"
+    );
+    assert!(
+        !r.body.contains("class=\"strip"),
+        "no kernel strip in the rows"
+    );
 }
 
 fn current_tab(body: &str) -> &str {
@@ -308,10 +316,6 @@ async fn home_shows_your_projects_and_their_runs() {
         "{}",
         home.body
     );
-    assert!(
-        home.body.contains("class=\"k rej\""),
-        "the strip shows the rejection"
-    );
     assert!(home.body.contains("Passed"));
     assert!(home.body.contains(" · checked <time"));
     assert!(home.body.contains("<span class=\"hm-wait\">Queued</span>"));
@@ -372,7 +376,7 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let quiet = "<li>QED development examples<span class=\"hm-sub\"><span class=\"strip\"";
+    let quiet = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-ok\"><i class=\"xp-mark\" aria-hidden=\"true\"></i>Passed</span> · ";
     assert!(get(&a, "/", &me).await.body.contains(quiet));
     // The owner's projects are checked 75 times after the examples' latest run: Mathlib and two
     // more repositories, five new builds each, five runs per build.
@@ -426,6 +430,22 @@ async fn a_busy_project_does_not_hide_another_ones_latest_run() {
     let home = get(&a, "/", &me).await;
     assert_home(&home);
     assert!(home.body.contains(quiet), "{}", home.body);
+    // A failed newest run is named in words too, not left to look like an idle project.
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at,
+             finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select v.build_id, v.environment_id, v.verifier_version, now(),
+                now() + interval '1 day', 'fail', v.kernels, v.attestation, md5('failed'),
+                'qed', v.kind
+         from verifications v join builds b on b.id = v.build_id
+         join projects p on p.id = b.project_id where p.slug = 'qed-dev-examples' limit 1",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let failed = "<li>QED development examples<span class=\"hm-sub\"><span class=\"hm-bad\">Did not pass</span> · ";
+    let home = get(&a, "/", &me).await;
+    assert!(home.body.contains(failed), "{}", home.body);
     db.drop().await;
 }
 

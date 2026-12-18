@@ -52,7 +52,20 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(home.body.contains(">GitHub</a>"));
     assert!(home.body.contains("action=\"/explore\" method=\"get\""));
     assert!(home.body.contains("name=\"q\" type=\"search\""));
-    assert!(home.body.contains("Search verified Lean results"));
+    assert!(home.body.contains(">Search theorems</label>"));
+    // The hero's field has the suggestions of every other search field, from the one script.
+    assert_eq!(home.body.matches(" data-suggest").count(), 1);
+    assert!(
+        home.body
+            .contains("id=\"qs-registry-input\" name=\"q\" type=\"search\"")
+    );
+    let script = attr(&home.body, "<script src=\"").expect("the site script");
+    assert!(script.starts_with("/static/site."), "{script}");
+    assert_eq!(home.body.matches(script).count(), 1);
+    assert!(
+        home.body
+            .contains(&format!("<script src=\"{script}\" defer></script>"))
+    );
     assert!(home.body.contains("aria-label=\"Pause animations\""));
     assert!(home.body.contains("aria-label=\"Pause animations\" hidden"));
     let counts = qed_core::read::registry::counts(&db.pool)
@@ -85,6 +98,10 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     // with its final project and record. Served 99,477 bytes after it (the file 90,065 bytes
     // before and 99,422 after; 17,486 to 19,570 bytes with gzip -9). No rule was left unused.
     assert!(css.bytes < 99_977, "stylesheet: {} bytes", css.bytes);
+    // The site script loads, deferred, since the hero field has the suggestions of every other
+    // search field. Served 33,765 bytes then, most of it for other pages.
+    let site = a.get(script).await;
+    assert!(site.bytes < 34_000, "site script: {} bytes", site.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(
