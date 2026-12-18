@@ -214,11 +214,14 @@ pub async fn theorems(
 }
 
 /// A recent run of one of an account's projects: a sealed verification, or a candidate that waits
-/// for a run (`result` `queued`) or is in one (`running`; `id` is then the run's).
+/// for a run (`result` `queued`) or is in one (`running`).
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct RecentRun {
-    /// The verification, the running run, or for `queued` the candidate.
+    /// The verification, the running run, or else the candidate.
     pub id: Uuid,
+    /// The address `/v/{run}` can show: the verification or the running run. None for a candidate
+    /// that has no run.
+    pub run: Option<Uuid>,
     /// `pass`, `fail`, `fault`, `queued` or `running`.
     pub result: String,
     pub reason: Option<String>,
@@ -240,10 +243,14 @@ pub struct RecentRun {
 /// Runs read per project and per build or candidate before the newest are kept.
 const PER_PROJECT: i64 = 5;
 
-fn recent_for_sql() -> String {
-    let owned = crate::read::owners::OWNED;
+/// The runs of the projects `ps(id)`, defined by `projects`, then `tail`. Each project reads its
+/// newest builds and candidates (`web_builds_project_recent`, `web_candidates_project_recent`,
+/// `web_candidates_project_waiting`) and the newest public QED runs of each
+/// (`web_verifications_build_recent`, `verifications_candidate`), never its whole history.
+fn runs_sql(projects: &str, tail: &str) -> String {
+    let qed = "v.visibility = 'public' and v.runner = 'qed'";
     format!(
-        "with ps as materialized ({owned}),
+        "with ps as materialized ({projects}),
          built as (
              select v.id from ps
              cross join lateral (
@@ -251,7 +258,7 @@ fn recent_for_sql() -> String {
                  where b.project_id = ps.id and b.visibility = 'public'
                  order by b.created_at desc limit {PER_PROJECT}) b
              cross join lateral (
-                 select v.id from verifications v where v.build_id = b.id
+                 select v.id from verifications v where v.build_id = b.id and {qed}
                  order by v.finished_at desc limit {PER_PROJECT}) v),
          cands as (
              select c.id from ps
@@ -262,10 +269,10 @@ fn recent_for_sql() -> String {
          by_candidate as (
              select v.id from cands
              cross join lateral (
-                 select v.id from verifications v where v.candidate_id = cands.id
+                 select v.id from verifications v where v.candidate_id = cands.id and {qed}
                  order by v.finished_at desc limit {PER_PROJECT}) v),
          sealed as (
-             select v.id, v.result, v.reason, v.finished_at, v.started_at,
+             select v.id, v.id as run, v.result, v.reason, v.finished_at, v.started_at,
                     p.id as project_id, p.slug as project_slug, p.name as project_name,
                     p.repo_url as project_repo_url,
                     coalesce(b.commit, c.payload->>'commit', c.external_id) as label,
@@ -277,11 +284,11 @@ fn recent_for_sql() -> String {
              left join builds b on b.id = v.build_id
              left join candidates c on c.id = v.candidate_id
              join projects p on p.id = coalesce(b.project_id, c.project_id)
-             left join log_entries le on le.verification_id = v.id
-             where v.visibility = 'public' and v.runner = 'qed'),
+             left join log_entries le on le.verification_id = v.id),
          waiting as (
-             select coalesce(r.id, c.id) as id, c.state as result, null::text as reason,
-                    c.updated_at as finished_at, coalesce(r.started_at, c.updated_at) as started_at,
+             select coalesce(r.id, c.id) as id, r.id as run, c.state as result,
+                    null::text as reason, c.updated_at as finished_at,
+                    coalesce(r.started_at, c.updated_at) as started_at,
                     p.id as project_id, p.slug as project_slug, p.name as project_name,
                     p.repo_url as project_repo_url,
                     coalesce(c.payload->>'commit', c.external_id) as label,
@@ -296,20 +303,30 @@ fn recent_for_sql() -> String {
              left join lateral (
                  select r.id, r.started_at from runs r
                  where r.candidate_id = c.id and r.state = 'running' and r.visibility = 'public'
-                 order by r.started_at desc limit 1) r on c.state = 'running')
-         select * from sealed
-         union all
-         select * from waiting
-         order by finished_at desc, id desc limit $3"
+                 order by r.started_at desc limit 1) r on c.state = 'running'),
+         every as (select * from sealed union all select * from waiting)
+         {tail}"
+    )
+}
+
+fn recent_for_sql() -> String {
+    runs_sql(
+        crate::read::owners::OWNED,
+        "select * from every order by finished_at desc, id desc limit $3",
+    )
+}
+
+fn latest_sql() -> String {
+    runs_sql(
+        "select p.id from projects p where p.id = any($1) and p.visibility = 'public'",
+        "select distinct on (project_id) * from every
+         order by project_id, finished_at desc, id desc",
     )
 }
 
 /// The newest `limit` runs of the public projects of the GitHub owners `logins` and of the projects
 /// the account `native_owner` published: sealed QED runs, and candidates waiting for or in a run.
-/// Read per project from its newest builds and candidates (`web_builds_project_recent`,
-/// `web_candidates_project_recent`, `web_candidates_project_waiting`) and the newest runs of each
-/// (`web_verifications_build_recent`, `verifications_candidate`), so the cost grows with the
-/// number of projects, never with their history.
+/// See [`runs_sql`] for what is read.
 pub async fn recent_for(
     pool: &PgPool,
     logins: &[String],
@@ -324,21 +341,38 @@ pub async fn recent_for(
         .await
 }
 
-/// The plan of [`recent_for`] for the owner `login` and the account `owner`, as JSON text, for
-/// the performance tests.
+/// The latest run of each of the public projects `ids`, read for each project on its own, so a
+/// busy project never hides another's. Projects without a run are left out.
+pub async fn latest_of(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<RecentRun>, sqlx::Error> {
+    sqlx::query_as(&latest_sql())
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// The plans of [`recent_for`] for the owner `login` and the account `owner`, and of
+/// [`latest_of`] for six projects, as JSON text, for the performance tests.
 pub async fn plan_recent_for(
     conn: &mut sqlx::PgConnection,
     login: &str,
     owner: Uuid,
-) -> Result<String, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, serde_json::Value>(&format!(
+) -> Result<(String, String), sqlx::Error> {
+    let recent = sqlx::query_scalar::<_, serde_json::Value>(&format!(
         "explain (format json) {}",
         recent_for_sql()
     ))
     .bind(vec![login.to_ascii_lowercase()])
     .bind(Some(owner))
     .bind(30_i64)
-    .fetch_one(conn)
-    .await?
-    .to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+    let latest = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {}",
+        latest_sql()
+    ))
+    .bind(ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((recent.to_string(), latest.to_string()))
 }

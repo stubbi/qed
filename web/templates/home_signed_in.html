@@ -10,7 +10,7 @@
     </form>
     <aside class="hm-work" aria-label="Your work">
       <a class="hm-me" href="{{ page }}">{% if let Some(src) = me.src %}<img class="hm-av" src="{{ src }}" alt="" width="40" height="40">{% else %}<span class="hm-av pf-initials pf-h{{ me.hue }}" aria-hidden="true">{{ me.initials }}</span>{% endif %}<span><b>{{ name }}</b><span class="hm-sub">@{{ handle }} · {{ verified }} verified</span></span></a>
-      <div class="hm-row" role="region" aria-label="Your projects and runs" tabindex="0">
+      <div class="hm-row">
         <h2>Your projects</h2>
         {%- if projects.is_empty() %}
         <p class="pf-caption">No projects yet.</p>

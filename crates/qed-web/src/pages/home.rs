@@ -2,7 +2,7 @@
 //! account's home instead (`feed.rs`).
 
 use askama::Template;
-use axum::extract::{Query, State};
+use axum::extract::{RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use qed_core::read::{registry, theorems};
@@ -99,15 +99,12 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     posters
 }
 
-pub async fn get(
-    State(st): State<Shared>,
-    Query(q): Query<super::feed::HomeQuery>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn get(State(st): State<Shared>, RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
     // Signed in, `/` is the account's home. Only a request with a session cookie asks the database.
     if crate::workspace::cookie_digest(&st, &headers).is_some()
         && let Some(account) = crate::auth::current(&st, &headers).await
     {
+        let q = super::feed::HomeQuery::parse(q.as_deref());
         return super::feed::page(&st, &account, &q).await;
     }
     match inner(&st, &headers).await {

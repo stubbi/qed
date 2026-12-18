@@ -320,7 +320,8 @@ pub(crate) const OWN_LOGINS: &str = "
 pub struct Suggestion {
     /// An account's handle, or a GitHub owner's login.
     pub handle: String,
-    /// Verified results of the GitHub owners it is or claimed, and of its own QED projects.
+    /// Verified results of the GitHub owners it claimed and of its own QED projects, each project
+    /// once.
     pub verified: i64,
     /// It follows the account.
     pub follows_you: bool,
@@ -350,13 +351,17 @@ fn suggestions_sql() -> String {
                  select 1 from follows m where m.follower_id = $1 and m.identity_id = i.id)),
          back as (
              select a.handle, true as follows_you,
-                    coalesce((select sum(o.verified) from owner_claims c
-                              join web_owner_stats o on o.login = c.login
-                              where c.identity_id = a.id), 0)::int8
-                    + coalesce((select sum(s.verified) from projects p
-                                join web_project_stats s on s.project_id = p.id
-                                where p.owner_id = a.id and p.visibility = 'public'), 0)::int8
-                      as verified,
+                    -- Over the union of its projects, as a profile counts them, so a project
+                    -- both claimed and published is counted once.
+                    (select coalesce(sum(s.verified), 0)::int8 from web_project_stats s
+                     where s.project_id in (
+                         select p.id from owner_claims c
+                         join projects p on p.repo_key like 'github.com/%'
+                              and split_part(p.repo_key, '/', 2) = c.login
+                         where c.identity_id = a.id and p.visibility = 'public'
+                         union
+                         select p.id from projects p
+                         where p.owner_id = a.id and p.visibility = 'public')) as verified,
                     (select o.field from owner_claims c join web_owner_stats o on o.login = c.login
                      where c.identity_id = a.id order by o.verified desc limit 1) as field
              from fans a),

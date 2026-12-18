@@ -51,6 +51,8 @@ pub enum Kind {
 pub enum Event {
     /// `count` results of `project` were first verified on `run_day`; `first` holds the newest two.
     /// When `more_than` is set there were more than [`MAX_COUNT`] and `count` is `MAX_COUNT`.
+    /// `owner`, here and below, is the project's GitHub owner, or the handle of the account that
+    /// published it on QED, or empty.
     Verified {
         owner: String,
         project: String,
@@ -291,9 +293,11 @@ fn scope_ctes(scope: Scope) -> String {
     }
 }
 
-/// The GitHub owner of the project `p`, or empty text for a project elsewhere.
-const OWNER: &str =
-    "case when p.repo_key like 'github.com/%' then split_part(p.repo_key, '/', 2) else '' end";
+/// Whose the project `p` is: its GitHub owner, else the handle of the account that published it
+/// on QED (one probe of `identities_pkey`), else empty text.
+const OWNER: &str = "case when p.repo_key like 'github.com/%' then split_part(p.repo_key, '/', 2)
+     else coalesce((select substr(i.handle, 5) from identities i
+                    where i.id = p.owner_id and i.handle like 'qed:%'), '') end";
 
 /// A recursive CTE `name(pid, slug, day, at, depth)`: for each project of `from(pid, slug)`, its
 /// days with first verified results, newest first, from the day of the cursor, at most `depth`

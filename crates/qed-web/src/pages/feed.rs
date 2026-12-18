@@ -29,7 +29,8 @@ mod return_path;
 /// Events on one page of the feed. Each may carry two result cards, and the page stays under
 /// its 48 KB budget.
 const EVENTS: i64 = 10;
-/// Runs read for the left column: the latest of each project shown, and the newest overall.
+/// Runs read to find projects that have runs and no listed result yet, such as one waiting for
+/// its first run.
 const RUNS: i64 = 30;
 /// Runs listed under Recent runs.
 const RECENT: usize = 5;
@@ -40,12 +41,28 @@ const SUGGESTIONS: i64 = 3;
 /// Results with the most new uses.
 const RISING: i64 = 3;
 
-#[derive(Deserialize, Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct HomeQuery {
     /// `following`, `all` or `you`.
     pub feed: Option<String>,
     /// Where the page starts: the cursor of the previous page's last event.
     pub before: Option<String>,
+}
+
+impl HomeQuery {
+    /// Read `/`'s query leniently: the first `feed` and `before`, anything else ignored, so that
+    /// no address of the home page is an error.
+    pub fn parse(raw: Option<&str>) -> HomeQuery {
+        let mut q = HomeQuery::default();
+        for (k, v) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+            match k.as_ref() {
+                "feed" if q.feed.is_none() => q.feed = Some(v.into_owned()),
+                "before" if q.before.is_none() => q.before = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        q
+    }
 }
 
 /// A small picture: the stored one, else initials on a colour chosen by the name.
@@ -177,7 +194,7 @@ fn outcome(run: &RecentRun) -> Outcome {
             let ms = marks(&run.kernels);
             let rejected = ms.iter().filter(|m| m.counts && m.class == "rej").count();
             let text = match rejected {
-                0 if ms.iter().all(|m| m.class == "nr") => "Failed to build".to_string(),
+                0 if failed_to_build(run.reason.as_deref()) => "Failed to build".to_string(),
                 0 => "Did not pass".to_string(),
                 1 => "Rejected by one kernel".to_string(),
                 n => format!("Rejected by {n} kernels"),
@@ -186,6 +203,17 @@ fn outcome(run: &RecentRun) -> Outcome {
         }
     };
     Outcome { text, tone }
+}
+
+/// Whether a failed run's reason is about the build. The verifier writes the first failing step
+/// that counts, `{step}: {why}`, and the build steps are `build` and `build:{what}`. Other
+/// reasons, such as a repository or commit that was not found, read "Did not pass".
+fn failed_to_build(reason: Option<&str>) -> bool {
+    let Some(r) = reason else {
+        return false;
+    };
+    let step = r.split(": ").next().unwrap_or_default();
+    step == "build" || step.starts_with("build:") || r.starts_with("the build failed")
 }
 
 fn waiting(run: &RecentRun) -> bool {
@@ -347,10 +375,12 @@ async fn left(
     mine.truncate(PROJECTS);
     let ids: Vec<Uuid> = mine.iter().map(|m| m.id).collect();
     let checked = owners::checked(&st.db, &ids).await?;
+    // Each project's latest run, read for that project, so a busy project never hides another's.
+    let latest = verifications::latest_of(&st.db, &ids).await?;
     let projects = mine
         .into_iter()
         .map(|m| {
-            let latest = runs.iter().find(|r| r.project_id == m.id);
+            let latest = latest.iter().find(|r| r.project_id == m.id);
             let mut counts = format!("{} verified", util::n(m.verified));
             if m.conditional > 0 {
                 counts.push_str(&format!(" · {} conditional", util::n(m.conditional)));
@@ -376,7 +406,7 @@ async fn left(
         .iter()
         .take(RECENT)
         .map(|r| RunView {
-            href: (r.result != "queued").then(|| format!("/v/{}", r.id)),
+            href: r.run.map(|id| format!("/v/{id}")),
             label: run_label(r),
             strip: strip(r),
             outcome: outcome(r),
@@ -574,6 +604,7 @@ mod tests {
     fn run(result: &str, kernels: serde_json::Value) -> RecentRun {
         RecentRun {
             id: Uuid::nil(),
+            run: Some(Uuid::nil()),
             result: result.into(),
             reason: None,
             finished_at: chrono::Utc::now(),
@@ -609,10 +640,29 @@ mod tests {
             words(&run("fail", k(&["rejected", "rejected", "accepted"]))),
             "Rejected by 2 kernels"
         );
+        let failed = |reason: &str| {
+            let mut r = run("fail", serde_json::json!([]));
+            r.reason = Some(reason.into());
+            words(&r)
+        };
         assert_eq!(
-            words(&run("fail", serde_json::json!([]))),
+            failed("build:project: lake build exited with 1"),
             "Failed to build"
         );
+        assert_eq!(failed("build: Lean reported an error"), "Failed to build");
+        assert_eq!(
+            failed("the build failed: Lean reported an error"),
+            "Failed to build"
+        );
+        for other in [
+            "fetch:source: repository_not_found",
+            "fetch:source: commit_not_found",
+            "check:modules: file_differs",
+            "axioms: uses sorryAx",
+        ] {
+            assert_eq!(failed(other), "Did not pass", "{other}");
+        }
+        assert_eq!(words(&run("fail", serde_json::json!([]))), "Did not pass");
         assert_eq!(words(&run("fault", k(&["accepted"; 3]))), "QED fault");
         assert_eq!(words(&run("queued", serde_json::json!([]))), "Queued");
         assert_eq!(words(&run("running", serde_json::json!([]))), "Running");
@@ -620,6 +670,15 @@ mod tests {
             run_label(&run("pass", serde_json::json!([]))),
             "qed-examples @ 9f3c2a1"
         );
+    }
+
+    #[test]
+    fn any_query_reads_as_a_home_query() {
+        assert_eq!(HomeQuery::parse(None), HomeQuery::default());
+        let q = HomeQuery::parse(Some("feed=you&feed=all&utm_source=x&before=abc%3D&%zz"));
+        assert_eq!(q.feed.as_deref(), Some("you"));
+        assert_eq!(q.before.as_deref(), Some("abc="));
+        assert_eq!(HomeQuery::parse(Some("feed")).feed.as_deref(), Some(""));
     }
 
     #[test]

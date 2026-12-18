@@ -382,8 +382,9 @@ body.home-page { background:#000; }
 .hm-search{order:-1}
 .hm-row{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px}
 #qed-profile .hm-row h2{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-.hm-row .hm-list{display:contents}
+.hm-row .hm-list{display:flex;flex:none;gap:8px;padding:0;border:0;background:none}
 .hm-row li{flex:0 0 220px;padding:8px 10px;border:1px solid var(--qa-rule);border-radius:3px;background:var(--qa-surface)}
+.hm-row li:first-child{border-top:1px solid var(--qa-rule)}
 .hm-feed{margin-top:8px}
 .hm-events .xp-list,.hm-more{margin-left:0}
 }

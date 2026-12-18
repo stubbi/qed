@@ -650,4 +650,21 @@
     form.addEventListener("change", update);
     update();
   }
+  // Home: below 768 px your projects and runs scroll sideways. Only while the row scrolls is it a
+  // named region that takes focus, so that the keyboard can scroll it; wider, it is plain lists.
+  Array.prototype.forEach.call(document.querySelectorAll(".hm-row"), function (row) {
+    var mark = function () {
+      if (row.scrollWidth > row.clientWidth + 1) {
+        row.tabIndex = 0;
+        row.setAttribute("role", "region");
+        row.setAttribute("aria-label", "Your projects and runs");
+      } else {
+        row.removeAttribute("tabindex");
+        row.removeAttribute("role");
+        row.removeAttribute("aria-label");
+      }
+    };
+    mark();
+    window.addEventListener("resize", mark);
+  });
 })();

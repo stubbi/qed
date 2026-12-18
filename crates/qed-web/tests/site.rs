@@ -695,27 +695,39 @@ async fn the_site_the_api_and_mcp() {
         sqlx::query(sql).execute(&mut *conn).await.expect(sql);
     }
     // The left column of Home: each project's newest builds and candidates, never its history.
-    let plan =
+    // Recent runs reads the account's projects; the latest run of each shown project reads it
+    // by id.
+    let (recent, latest) =
         qed_core::read::verifications::plan_recent_for(&mut conn, "leanprover-community", someone)
             .await
             .expect("runs plan");
-    let scans = index_scans(&plan);
-    for index in [
-        "web_projects_repo_owner",
-        "web_projects_owner",
-        "web_builds_project_recent",
-        "web_candidates_project_recent",
-        "web_candidates_project_waiting",
-        "web_verifications_build_recent",
-        "verifications_candidate",
+    for (what, plan, first) in [
+        (
+            "recent runs",
+            recent,
+            vec!["web_projects_repo_owner", "web_projects_owner"],
+        ),
+        ("latest runs", latest, vec!["projects_pkey"]),
     ] {
+        let scans = index_scans(&plan);
+        for index in first.into_iter().chain([
+            "web_builds_project_recent",
+            "web_candidates_project_recent",
+            "web_candidates_project_waiting",
+            "web_verifications_build_recent",
+            "verifications_candidate",
+        ]) {
+            assert!(
+                scans.iter().any(|(i, _)| i == index),
+                "Home's {what} do not use {index}: {scans:#?}"
+            );
+        }
+        let scanned = seq_scans(&plan);
         assert!(
-            scans.iter().any(|(i, _)| i == index),
-            "Home's runs do not use {index}: {scans:#?}"
+            scanned.is_empty(),
+            "Home's {what} scan {scanned:?}:\n{plan}"
         );
     }
-    let scanned = seq_scans(&plan);
-    assert!(scanned.is_empty(), "Home's runs scan {scanned:?}:\n{plan}");
     use qed_core::db::follows::{Read as People, plan as people_plan};
     let people_plans = [
         (
