@@ -13,17 +13,17 @@ with About, Press and GitHub.
 
 | Address | Page | Indexed |
 | --- | --- | --- |
-| `/` | The proof registry: search, the verified-only count, the copper Milky Way | yes |
+| `/` | Signed out, the proof registry: search, the verified-only count, the copper Milky Way. Signed in, the account's home: its projects and recent runs, the feed in three tabs (Following, New across QED, Your activity, `?feed=` and `?before=`), people to follow and the registry. `POST /follows` follows and unfollows. `/` varies by cookie and is never served from a cache | signed out only |
 | `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches, suggestions while typing. `?proofs=all` lists every published proof that matches the query | the page without a query or filter |
 | `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives Markdown. `{project}` is the internal key of the repository the theorem came from | listed theorems only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's output, the attestation, server-sent events while a run is in progress | no |
 | `/search?mode=statement` | Asks whether a Lean statement has been proved already. `/search?q=` and the old filters lead to Explore | the empty form only |
-| `/{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to, with its newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
+| `/{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: who it is, its numbers, pinned results, activity and recent events. Tabs at `/{handle}/results`, `/projects`, `/certificates`, `/followers` and `/following`; the citation at `cite.bib` and `cite.json`; the newest results at `feed.xml`; `.md` for agents. An owner is unclaimed until the person who signs in as it claims it. A handle that names a page of QED is at `/@{handle}` | the first page of the overview and of the results, projects and certificates tabs, when the profile has verified results |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
-| `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
+| `/home` | Leads to `/`, the home's address | no |
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
-| `/settings` | Signed in: the account's name, passkeys, sessions and access tokens for the CLI and MCP | no |
+| `/settings` | Signed in: the account's profile (name, biography, affiliation, location, website, ORCID iD), picture, pinned results and handle; passkeys, sessions and access tokens for the CLI and MCP | no |
 | `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
 | `/r/{id}` | A published proof, and its theorems' proof connections | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
