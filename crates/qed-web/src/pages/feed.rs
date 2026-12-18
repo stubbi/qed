@@ -338,6 +338,21 @@ struct Mine {
     repo_url: Option<String>,
     verified: i64,
     conditional: i64,
+    /// It has listed results, so the Projects tab of the profile lists it.
+    listed: bool,
+}
+
+/// The projects Your projects shows, and the link to the rest. A project whose newest run is
+/// queued or running comes first, so a new one shows however many others there are. The link
+/// counts what the Projects tab lists: the projects with listed results.
+fn arrange(mut mine: Vec<Mine>, waiting: &[Uuid]) -> (Vec<Mine>, Option<String>) {
+    // A stable sort: otherwise largest first, as the profile lists them.
+    mine.sort_by_key(|m| !waiting.contains(&m.id));
+    let listed = mine.iter().filter(|m| m.listed).count();
+    mine.truncate(PROJECTS);
+    let shown = mine.iter().filter(|m| m.listed).count();
+    let all = (listed > shown).then(|| format!("All {} projects", util::n(listed as i64)));
+    (mine, all)
 }
 
 async fn left(
@@ -357,6 +372,7 @@ async fn left(
             conditional: p.conditional,
             name: p.name,
             repo_url: p.repo_url,
+            listed: true,
         })
         .collect();
     // A project with runs and no listed result yet, such as one waiting for its first run.
@@ -368,11 +384,22 @@ async fn left(
                 repo_url: r.project_repo_url.clone(),
                 verified: 0,
                 conditional: 0,
+                listed: false,
             });
         }
     }
-    let all = (mine.len() > PROJECTS).then(|| format!("All {} projects", mine.len()));
-    mine.truncate(PROJECTS);
+    // Runs come newest first: a project's first run here is its newest.
+    let mut seen = Vec::new();
+    let mut waiting_ids = Vec::new();
+    for r in &runs {
+        if !seen.contains(&r.project_id) {
+            seen.push(r.project_id);
+            if waiting(r) {
+                waiting_ids.push(r.project_id);
+            }
+        }
+    }
+    let (mine, all) = arrange(mine, &waiting_ids);
     let ids: Vec<Uuid> = mine.iter().map(|m| m.id).collect();
     let checked = owners::checked(&st.db, &ids).await?;
     // Each project's latest run, read for that project, so a busy project never hides another's.
@@ -670,6 +697,35 @@ mod tests {
             run_label(&run("pass", serde_json::json!([]))),
             "qed-examples @ 9f3c2a1"
         );
+    }
+
+    #[test]
+    fn a_waiting_project_shows_and_the_link_counts_the_projects_tab() {
+        let mine = |n: u128, listed: bool| Mine {
+            id: Uuid::from_u128(n),
+            name: format!("p{n}"),
+            repo_url: None,
+            verified: 0,
+            conditional: 0,
+            listed,
+        };
+        // Seven listed projects and a new one waiting for its first run.
+        let mut all: Vec<Mine> = (1..=7).map(|n| mine(n, true)).collect();
+        all.push(mine(8, false));
+        let (shown, link) = arrange(all, &[Uuid::from_u128(8)]);
+        assert_eq!(shown.len(), PROJECTS);
+        assert_eq!(shown[0].id, Uuid::from_u128(8), "the waiting project first");
+        assert_eq!(shown[1].id, Uuid::from_u128(1), "then largest first");
+        assert_eq!(link.as_deref(), Some("All 7 projects"));
+        // Six listed and one waiting: every listed one is not shown, so the link stays.
+        let mut all: Vec<Mine> = (1..=6).map(|n| mine(n, true)).collect();
+        all.push(mine(8, false));
+        let (_, link) = arrange(all, &[Uuid::from_u128(8)]);
+        assert_eq!(link.as_deref(), Some("All 6 projects"));
+        // Nothing hidden, no link; a project without listed results is not counted.
+        let (shown, link) = arrange(vec![mine(1, true), mine(8, false)], &[]);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(link, None);
     }
 
     #[test]
