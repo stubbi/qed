@@ -86,14 +86,14 @@ pub async fn listed(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
 /// The public projects of a profile, as a query of one column `id`: those whose GitHub
 /// repositories belong to one of the lower-case logins `$1`, and those the account `$2` published
 /// itself. Each half reads its own index (`web_projects_repo_owner`, `web_projects_owner`).
-const OWNED: &str = "
+pub(crate) const OWNED: &str = "
     select p.id from projects p
     where p.repo_key like 'github.com/%' and split_part(p.repo_key, '/', 2) = any($1)
       and p.visibility = 'public'
     union
     select p.id from projects p where p.owner_id = $2 and p.visibility = 'public'";
 
-fn lower(logins: &[String]) -> Vec<String> {
+pub(crate) fn lower(logins: &[String]) -> Vec<String> {
     logins.iter().map(|l| l.to_ascii_lowercase()).collect()
 }
 
@@ -284,6 +284,15 @@ pub async fn projects_of(
         .await
 }
 
+/// When QED last checked each of the projects `ids` (`web_project_checks`): a public QED run of it
+/// finished with a verdict, passed or failed. Projects never checked are left out.
+pub async fn checked(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(Uuid, DateTime<Utc>)>> {
+    sqlx::query_as(CHECKED_SQL).bind(ids).fetch_all(pool).await
+}
+
+const CHECKED_SQL: &str =
+    "select project_id, checked_at from web_project_checks where project_id = any($1)";
+
 /// The queries of a profile, for [`plan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
@@ -297,6 +306,8 @@ pub enum Read {
     Uses,
     /// The projects tab.
     Projects,
+    /// When each project was last checked.
+    Checked,
 }
 
 /// The plan of `read` for the owner `login` and the account `owner`, as JSON text, for the
@@ -315,8 +326,9 @@ pub async fn plan(
         Read::Results => results_sql(),
         Read::Uses => USES_SQL.to_owned(),
         Read::Projects => projects_sql(),
+        Read::Checked => CHECKED_SQL.to_owned(),
     };
-    if matches!(read, Read::Results | Read::Uses) {
+    if matches!(read, Read::Results | Read::Uses | Read::Checked) {
         // Six ids, as a profile pins at most six results.
         let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
         return Ok(sqlx::query_scalar::<_, serde_json::Value>(&format!(

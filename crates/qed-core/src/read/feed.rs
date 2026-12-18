@@ -33,7 +33,8 @@ pub enum Scope {
     Following(Uuid),
     /// Results verified in every public project.
     All,
-    /// About the account's own projects, and who followed it.
+    /// About the account's own projects (of the GitHub owners it is, and those it published on
+    /// QED), and who followed it.
     You(Uuid),
 }
 
@@ -50,6 +51,8 @@ pub enum Kind {
 pub enum Event {
     /// `count` results of `project` were first verified on `run_day`; `first` holds the newest two.
     /// When `more_than` is set there were more than [`MAX_COUNT`] and `count` is `MAX_COUNT`.
+    /// `owner`, here and below, is the project's GitHub owner, or the handle of the account that
+    /// published it on QED, or empty.
     Verified {
         owner: String,
         project: String,
@@ -260,9 +263,11 @@ fn older(at: &str, key: &str) -> String {
     format!("({at} < $2 or {at} = $2 and ({key}) collate \"C\" < $3)")
 }
 
-/// The CTEs that name the projects in `scope` as `ps(pid, slug)`, ending with a comma.
+/// The CTEs that name the projects in `scope` as `ps(pid, slug)`, ending with a comma. Your own
+/// projects are those of the GitHub owners you are, and those you published on QED yourself
+/// (`web_projects_owner`), as a profile counts them.
 fn scope_ctes(scope: Scope) -> String {
-    let owned = |logins: &str| {
+    let owned = |logins: &str, native: &str| {
         format!(
             "logins as materialized ({logins}),
              ps(pid, slug) as (
@@ -271,20 +276,28 @@ fn scope_ctes(scope: Scope) -> String {
                      select p.id, p.slug from projects p
                      where p.repo_key like 'github.com/%'
                        and split_part(p.repo_key, '/', 2) = l.login
-                       and p.visibility = 'public') p),"
+                       and p.visibility = 'public') p{native}),"
         )
     };
     match scope {
-        Scope::Following(_) => owned(FOLLOWED_LOGINS),
-        Scope::You(_) => owned(OWN_LOGINS),
+        Scope::Following(_) => owned(FOLLOWED_LOGINS, ""),
+        Scope::You(_) => owned(
+            OWN_LOGINS,
+            "
+                 union
+                 select p.id, p.slug from projects p
+                 where p.owner_id = $1 and p.visibility = 'public'",
+        ),
         // New across QED walks every listed result instead (`all_groups`).
         Scope::All => String::new(),
     }
 }
 
-/// The GitHub owner of the project `p`, or empty text for a project elsewhere.
-const OWNER: &str =
-    "case when p.repo_key like 'github.com/%' then split_part(p.repo_key, '/', 2) else '' end";
+/// Whose the project `p` is: its GitHub owner, else the handle of the account that published it
+/// on QED (one probe of `identities_pkey`), else empty text.
+const OWNER: &str = "case when p.repo_key like 'github.com/%' then split_part(p.repo_key, '/', 2)
+     else coalesce((select substr(i.handle, 5) from identities i
+                    where i.id = p.owner_id and i.handle like 'qed:%'), '') end";
 
 /// A recursive CTE `name(pid, slug, day, at, depth)`: for each project of `from(pid, slug)`, its
 /// days with first verified results, newest first, from the day of the cursor, at most `depth`

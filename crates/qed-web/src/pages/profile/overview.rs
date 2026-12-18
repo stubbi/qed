@@ -45,7 +45,7 @@ pub struct Grid {
     pub label: String,
 }
 
-/// One line of Recent activity, its HTML escaped where it is built.
+/// One line of Recent activity, or of the feed on Home, its HTML escaped where it is built.
 pub struct EventView {
     pub html: String,
     pub day: String,
@@ -103,7 +103,7 @@ pub(super) async fn page(st: &Shared, who: &Who, headers: &HeaderMap) -> PageRes
             .await?
             .0
             .iter()
-            .map(|e| event(e, &side.name))
+            .map(|e| event(e, &side.name, false))
             .collect(),
         None => Vec::new(),
     };
@@ -232,15 +232,24 @@ fn grid(days: &[(NaiveDate, i64)], today: NaiveDate) -> Option<Grid> {
     })
 }
 
-/// A feed event as one sentence about the profile.
-fn event(e: &Event, name: &str) -> EventView {
+/// A feed event as one sentence. `name` is who was followed: the profile's name, or "you" on Home.
+/// `with_owner` names a project as `owner/project`, for a feed of many owners.
+pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
     let at = e.at();
+    let owned = |owner: &str, p: &str| {
+        if with_owner && !owner.is_empty() {
+            format!("{owner}/{p}")
+        } else {
+            p.to_string()
+        }
+    };
     let project = |project: &str, href: Option<&str>| match href {
         Some(h) => format!("<a href=\"{}\">{}</a>", util::esc(h), util::esc(project)),
         None => util::esc(project),
     };
     let html = match e {
         Event::Verified {
+            owner,
             project: p,
             repo_url,
             count,
@@ -252,9 +261,13 @@ fn event(e: &Event, name: &str) -> EventView {
             } else {
                 util::plural(*count, "new result", "new results")
             };
-            format!("{n} verified in {}.", project(p, repo_url.as_deref()))
+            format!(
+                "{n} verified in {}.",
+                project(&owned(owner, p), repo_url.as_deref())
+            )
         }
         Event::CheckedAgain {
+            owner,
             project: p,
             run_id,
             passed,
@@ -267,7 +280,7 @@ fn event(e: &Event, name: &str) -> EventView {
                 .unwrap_or_default();
             format!(
                 "QED checked {} again{with}. {}",
-                project(p, Some(&format!("/v/{run_id}"))),
+                project(&owned(owner, p), Some(&format!("/v/{run_id}"))),
                 if *passed {
                     "It passed."
                 } else {
@@ -381,7 +394,7 @@ mod tests {
             at,
         };
         assert_eq!(
-            event(&e, "Ada <L>").html,
+            event(&e, "Ada <L>", false).html,
             "<a href=\"/noor\">noor</a> followed Ada &lt;L&gt;."
         );
         let run = uuid::Uuid::nil();
@@ -394,10 +407,16 @@ mod tests {
             at,
         };
         assert_eq!(
-            event(&e, "Ada").html,
+            event(&e, "Ada", false).html,
             format!(
                 "QED checked <a href=\"/v/{run}\">qed-examples</a> again with Lean 4.36.0. It did not pass."
             )
+        );
+        // On Home, where events come from many owners, the project is named with its owner.
+        assert!(
+            event(&e, "you", true)
+                .html
+                .contains(">ada/qed-examples</a> again")
         );
         let e = Event::Verified {
             owner: "ada".into(),
@@ -410,9 +429,9 @@ mod tests {
             at,
         };
         assert_eq!(
-            event(&e, "Ada").html,
+            event(&e, "Ada", false).html,
             "More than 10,000 new results verified in qed-examples."
         );
-        assert_eq!(event(&e, "Ada").day, "15 Dec 2026");
+        assert_eq!(event(&e, "Ada", false).day, "15 Dec 2026");
     }
 }

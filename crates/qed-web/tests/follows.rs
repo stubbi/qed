@@ -28,6 +28,47 @@ async fn get(a: &App, path: &str, cookie: &str) -> Resp {
     .await
 }
 
+/// An account with a session, and the cookie that carries it.
+async fn signed_in(db: &Db, handle: &str, token: &str) -> (uuid::Uuid, String) {
+    let id = account(db, handle).await;
+    let secret = qed_core::sha256_hex(token.as_bytes());
+    qed_core::db::signin::start_session(
+        &db.pool,
+        id,
+        &qed_core::sha256_hex(token.as_bytes()),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .unwrap();
+    (id, format!("__Host-qed-workspace={secret}"))
+}
+
+/// The three columns of the signed-in home, and its size.
+fn assert_home(r: &Resp) {
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    // The sideways row is a tab stop only where it scrolls, which the script decides; as sent it
+    // is plain lists, so a wide screen has no stop on a block that does not scroll.
+    assert!(r.body.contains("<div class=\"hm-row\">"));
+    assert!(
+        r.body
+            .contains("<aside class=\"hm-work\" aria-label=\"Your work\">")
+    );
+    assert!(r.body.contains("<main id=\"main\""));
+    assert!(
+        r.body
+            .contains("<aside class=\"hm-reg\" aria-label=\"Registry\">")
+    );
+    assert!(r.body.contains("<meta name=\"robots\" content=\"noindex"));
+    assert!(r.bytes < 49_152, "home HTML: {} bytes", r.bytes);
+}
+
+fn current_tab(body: &str) -> &str {
+    let i = body.find("aria-current=\"page\">").expect("a current tab") + 20;
+    &body[i..i + body[i..].find('<').expect("label end")]
+}
+
 #[tokio::test]
 async fn following_fills_home_and_the_mark_leads_there() {
     let Some(db) = fresh_db().await else {
@@ -35,40 +76,64 @@ async fn following_fills_home_and_the_mark_leads_there() {
         return;
     };
     let a = app(&db.pool).await;
-    let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into identities (kind, handle, display_name) values ('person', 'qed:reader', 'Reader') returning id",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    let secret = "ab".repeat(32);
-    qed_core::db::signin::start_session(
-        &db.pool,
-        id,
-        &qed_core::sha256_hex(b"token"),
-        &qed_core::sha256_hex(secret.as_bytes()),
-        None,
-    )
-    .await
-    .unwrap();
-    let me = format!("__Host-qed-workspace={secret}");
+    let (id, me) = signed_in(&db, "reader", "token").await;
 
-    assert_eq!(
-        get(&a, "/home", "").await.headers[header::LOCATION],
-        "/auth"
-    );
-    let home = get(&a, "/home", &me).await;
-    assert_eq!(home.status, StatusCode::OK);
-    assert_eq!(home.headers[header::CACHE_CONTROL], "private, no-store");
-    assert!(home.body.contains("You follow nobody yet"));
+    // Home moved to `/`.
+    for cookie in ["", me.as_str()] {
+        let old = get(&a, "/home", cookie).await;
+        assert_eq!(old.status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(old.headers[header::LOCATION], "/");
+    }
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    // Someone new follows nobody: New across QED opens, and it has results.
+    assert_eq!(current_tab(&home.body), "New across QED");
+    assert!(home.body.contains("class=\"xp-card\""));
+    assert!(home.body.contains("No projects yet."));
     assert!(
-        home.body.contains("href=\"/leanprover-community\""),
+        home.body
+            .contains("href=\"/workspace\">Verify a repository</a>")
+    );
+    // People to follow are there while the feed has events.
+    assert!(home.body.contains("People to follow"));
+    assert!(
+        home.body
+            .contains("name=\"handle\" value=\"leanprover-community\"><input type=\"hidden\" name=\"follow\" value=\"1\"><input type=\"hidden\" name=\"back\" value=\"/\">"),
         "owners are suggested"
     );
-
-    // The mark leads Home when signed in, and to the registry otherwise.
-    assert_eq!(get(&a, "/", &me).await.headers[header::LOCATION], "/home");
-    assert_eq!(get(&a, "/", "").await.status, StatusCode::OK);
+    assert!(home.body.contains("verified Lean results"));
+    assert!(
+        home.body
+            .contains("href=\"/explore?field=mathematics\">Mathematics</a>")
+    );
+    // Signed out, `/` is the registry.
+    let landing = get(&a, "/", "").await;
+    assert_eq!(landing.status, StatusCode::OK);
+    assert!(landing.body.contains("<h1>The proof registry</h1>"));
+    assert!(!landing.body.contains("hm-work"));
+    // No address of the home page is an error: repeated, unknown or broken parameters fall back.
+    for odd in [
+        "/?feed=you&feed=all",
+        "/?feed=nonsense",
+        "/?before=not-a-cursor",
+        "/?%zz&feed",
+        "/?utm_source=x&utm_source=y",
+    ] {
+        let out = get(&a, odd, "").await;
+        assert_eq!(out.status, StatusCode::OK, "{odd} signed out");
+        assert!(out.body.contains("<h1>The proof registry</h1>"), "{odd}");
+        let r = get(&a, odd, &me).await;
+        assert_home(&r);
+    }
+    assert_eq!(
+        current_tab(&get(&a, "/?feed=you&feed=all", &me).await.body),
+        "Your activity",
+        "the first value counts"
+    );
+    assert_eq!(
+        current_tab(&get(&a, "/?feed=nonsense", &me).await.body),
+        "New across QED"
+    );
 
     // An account cannot follow itself, by its handle or by an owner it claimed.
     sqlx::query(
@@ -91,20 +156,29 @@ async fn following_fills_home_and_the_mark_leads_there() {
     let followed = post(
         &a,
         "/follows",
-        "handle=leanprover-community&follow=1&back=%2Fhome",
+        "handle=leanprover-community&follow=1&back=%2F",
         &me,
     )
     .await;
     assert_eq!(followed.status, StatusCode::SEE_OTHER);
-    assert_eq!(followed.headers[header::LOCATION], "/home");
-    let home = get(&a, "/home", &me).await;
-    assert!(
-        home.body.contains("class=\"fd-head\""),
-        "a group for Mathlib"
-    );
-    assert!(home.body.contains("new results"));
+    assert_eq!(followed.headers[header::LOCATION], "/");
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    assert_eq!(current_tab(&home.body), "Following");
+    assert!(home.body.contains("new results verified in"));
+    assert!(home.body.contains("leanprover-community/mathlib4"));
     assert!(home.body.contains("class=\"xp-card\""));
-    assert!(home.body.contains("All from @leanprover-community"));
+    assert!(
+        !home
+            .body
+            .contains("name=\"handle\" value=\"leanprover-community\""),
+        "an owner you follow is not suggested"
+    );
+    for (tab, label) in [("all", "New across QED"), ("you", "Your activity")] {
+        let r = get(&a, &format!("/?feed={tab}"), &me).await;
+        assert_home(&r);
+        assert_eq!(current_tab(&r.body), label);
+    }
 
     let who = get(&a, "/auth/me", &me).await;
     assert!(
@@ -155,18 +229,187 @@ async fn following_fills_home_and_the_mark_leads_there() {
         local.headers[header::LOCATION],
         "/explore?q=Lean%20proof#results"
     );
-    assert!(
-        get(&a, "/home", &me)
-            .await
-            .body
-            .contains("You follow nobody yet")
-    );
+    assert_eq!(current_tab(&get(&a, "/", &me).await.body), "New across QED");
 
     // Without a session, following asks to sign in.
     assert_eq!(
         post(&a, "/follows", "handle=x&follow=1", "").await.headers[header::LOCATION],
         "/auth"
     );
+    db.drop().await;
+}
+
+/// The left column: the projects of the owners an account claimed and of its own, their runs in
+/// words with their kernel strips; and Your activity for a project published on QED.
+#[tokio::test]
+async fn home_shows_your_projects_and_their_runs() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let (id, me) = signed_in(&db, "maintainer", "token-m").await;
+    sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ('leanprover-community', $1, '88')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A later run of Mathlib that one kernel rejected.
+    sqlx::query(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+             started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select candidate_id, build_id, environment_id, verifier_version,
+                now() - interval '1 hour', now(), 'fail',
+                (select jsonb_agg(case when k->>'name' = 'nanoda'
+                                       then jsonb_set(k, '{verdict}', '\"rejected\"') else k end)
+                 from jsonb_array_elements(kernels) k),
+                attestation, md5(random()::text), 'qed', kind
+         from verifications v
+         where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
+                             where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
+         limit 1",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A project waiting for its first run.
+    sqlx::query(
+        "insert into candidates (source_id, external_id, kind, project_id, state)
+         select source_id, 'waiting-1', 'build', id, 'queued' from projects where slug = 'mathlib'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    assert!(!home.body.contains("No projects yet."));
+    assert!(home.body.contains("leanprover-community/mathlib4"));
+    assert!(home.body.contains("Recent runs"));
+    assert!(
+        home.body.contains("Rejected by one kernel"),
+        "{}",
+        home.body
+    );
+    assert!(
+        home.body.contains("class=\"k rej\""),
+        "the strip shows the rejection"
+    );
+    assert!(home.body.contains("Passed"));
+    assert!(home.body.contains(" · checked <time"));
+    assert!(home.body.contains("<span class=\"hm-wait\">Queued</span>"));
+
+    // A candidate in a run QED has no run record of is shown, never linked as a run.
+    let stray: uuid::Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, project_id, state)
+         select source_id, 'running-1', 'build', id, 'running' from projects where slug = 'mathlib'
+         returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let home = get(&a, "/", &me).await;
+    assert!(home.body.contains("<span class=\"hm-wait\">Running</span>"));
+    assert!(!home.body.contains(&format!("/v/{stray}")));
+
+    // An account whose own QED project has a passing run sees it in Your activity.
+    let (author, cookie) = signed_in(&db, "author", "token-a").await;
+    sqlx::query("update projects set owner_id = $1 where slug = 'qed-dev-examples'")
+        .bind(author)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let you = get(&a, "/?feed=you", &cookie).await;
+    assert_home(&you);
+    assert_eq!(current_tab(&you.body), "Your activity");
+    assert!(you.body.contains("new results verified in"), "{}", you.body);
+    assert!(you.body.contains("qed-dev-examples"));
+    // Its results beyond the two cards are on the account's results page.
+    assert!(
+        you.body
+            .contains("<a href=\"/author/results\">All results of author"),
+        "{}",
+        you.body
+    );
+    db.drop().await;
+}
+
+/// Each of your projects shows its own latest run, however busy your other projects are.
+#[tokio::test]
+async fn a_busy_project_does_not_hide_another_ones_latest_run() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let (id, me) = signed_in(&db, "busy", "token-b").await;
+    sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ('leanprover-community', $1, '89')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("update projects set owner_id = $1 where slug = 'qed-dev-examples'")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let quiet = "<li>QED development examples<span class=\"hm-sub\"><span class=\"strip\"";
+    assert!(get(&a, "/", &me).await.body.contains(quiet));
+    // The owner's projects are checked 75 times after the examples' latest run: Mathlib and two
+    // more repositories, five new builds each, five runs per build.
+    sqlx::query(
+        "insert into projects (source_id, slug, name, repo_url, repo_key)
+         select source_id, 'busy-' || n, 'busy-' || n,
+                'https://github.com/leanprover-community/busy-' || n,
+                'github.com/leanprover-community/busy-' || n
+         from projects, generate_series(1, 2) n where slug = 'mathlib'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into builds (project_id, commit, environment_id, toolchain, created_at)
+         select p.id, md5(p.slug || n) || substr(md5(p.slug || n), 1, 8), b.environment_id,
+                b.toolchain, now() + make_interval(mins => n)
+         from projects p
+         cross join generate_series(1, 5) n
+         cross join lateral (select b.* from builds b join projects m on m.id = b.project_id
+                             where m.slug = 'mathlib' limit 1) b
+         where p.slug in ('mathlib', 'busy-1', 'busy-2')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at,
+             finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select nb.id, v.environment_id, v.verifier_version, now(),
+                now() + make_interval(mins => k), 'pass', v.kernels, v.attestation,
+                md5(nb.id::text || k), 'qed', v.kind
+         from builds nb
+         cross join generate_series(1, 5) k
+         cross join lateral (
+             select v.* from verifications v join builds b on b.id = v.build_id
+             join projects p on p.id = b.project_id where p.slug = 'mathlib' limit 1) v
+         where nb.created_at > now()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "select count(*) from verifications v join builds b on b.id = v.build_id
+         where b.created_at > now()",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 75);
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    assert!(home.body.contains(quiet), "{}", home.body);
     db.drop().await;
 }
 
@@ -499,5 +742,88 @@ async fn feed_events_by_scope_and_page() {
         }
         other => panic!("{other:#?}"),
     }
+    db.drop().await;
+}
+
+/// Your activity covers the projects an account published on QED itself, as its profile counts
+/// them, and not only those of the GitHub owners it is.
+#[tokio::test]
+async fn your_activity_includes_native_projects() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let author = account(&db, "author").await;
+    let (you, _) = events(pool, Scope::You(author), None, 50).await.unwrap();
+    assert!(you.is_empty(), "{you:#?}");
+    // A project the account published: no GitHub repository, owned by the account, with results
+    // of a passing run.
+    sqlx::query(
+        "update projects set owner_id = $1, repo_url = null, repo_key = null
+         where slug = 'qed-dev-examples'",
+    )
+    .bind(author)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (you, _) = events(pool, Scope::You(author), None, 50).await.unwrap();
+    assert!(
+        you.iter().any(|e| matches!(
+            e,
+            Event::Verified { project, count, .. } if project == "qed-dev-examples" && *count > 0
+        )),
+        "{you:#?}"
+    );
+    db.drop().await;
+}
+
+/// A follower suggested back counts each of its projects once, even one it both claimed and
+/// published.
+#[tokio::test]
+async fn a_suggested_follower_counts_each_project_once() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let reader = account(&db, "reader").await;
+    let fan = account(&db, "fan").await;
+    sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ('lefttosolve2', $1, '90')",
+    )
+    .bind(fan)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("update projects set owner_id = $1 where slug = 'open-math-agents'")
+        .bind(fan)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        qed_core::db::follows::follow(pool, fan, "reader")
+            .await
+            .unwrap()
+    );
+    let expected: i64 = sqlx::query_scalar(
+        "select s.verified from web_project_stats s join projects p on p.id = s.project_id
+         where p.slug = 'open-math-agents'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let got = qed_core::db::follows::suggestions(pool, reader, 3)
+        .await
+        .unwrap();
+    let first = &got[0];
+    assert_eq!(
+        (first.handle.as_str(), first.follows_you, first.verified),
+        ("fan", true, expected),
+        "{got:#?}"
+    );
     db.drop().await;
 }

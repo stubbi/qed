@@ -213,37 +213,166 @@ pub async fn theorems(
     .await
 }
 
-/// Recent verifications for the status page and the feed of runs.
+/// A recent run of one of an account's projects: a sealed verification, or a candidate that waits
+/// for a run (`result` `queued`) or is in one (`running`).
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct RecentRun {
+    /// The verification, the running run, or else the candidate.
     pub id: Uuid,
+    /// The address `/v/{run}` can show: the verification or the running run. None for a candidate
+    /// that has no run.
+    pub run: Option<Uuid>,
+    /// `pass`, `fail`, `fault`, `queued` or `running`.
     pub result: String,
     pub reason: Option<String>,
+    /// When it finished; for a waiting candidate, when it last changed.
     pub finished_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
-    pub project_slug: Option<String>,
-    pub project_name: Option<String>,
+    pub project_id: Uuid,
+    pub project_slug: String,
+    pub project_name: String,
+    pub project_repo_url: Option<String>,
+    /// The commit, or the candidate's own id at its source.
     pub label: Option<String>,
+    /// The kernels record (`[]` for a waiting candidate), for `pages::marks`.
+    pub kernels: serde_json::Value,
     pub fixture: bool,
     pub log_seq: Option<i64>,
 }
 
-/// The latest verifications of any result.
-pub async fn recent(pool: &PgPool, limit: i64) -> Result<Vec<RecentRun>, sqlx::Error> {
-    sqlx::query_as(
-        "select v.id, v.result, v.reason, v.finished_at, v.started_at, p.slug as project_slug, p.name as project_name,
-                coalesce(b.commit, c.external_id) as label,
-                (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
-                le.seq as log_seq
-         from verifications v
-         left join builds b on b.id = v.build_id
-         left join candidates c on c.id = v.candidate_id
-         left join projects p on p.id = coalesce(b.project_id, c.project_id)
-         left join log_entries le on le.verification_id = v.id
-         where v.visibility = 'public'
-         order by v.finished_at desc limit $1",
+/// Runs read per project and per build or candidate before the newest are kept.
+const PER_PROJECT: i64 = 5;
+
+/// The runs of the projects `ps(id)`, defined by `projects`, then `tail`. Each project reads its
+/// newest builds and candidates (`web_builds_project_recent`, `web_candidates_project_recent`,
+/// `web_candidates_project_waiting`) and the newest public QED runs of each
+/// (`web_verifications_build_recent`, `verifications_candidate`), never its whole history.
+fn runs_sql(projects: &str, tail: &str) -> String {
+    let qed = "v.visibility = 'public' and v.runner = 'qed'";
+    format!(
+        "with ps as materialized ({projects}),
+         built as (
+             select v.id from ps
+             cross join lateral (
+                 select b.id from builds b
+                 where b.project_id = ps.id and b.visibility = 'public'
+                 order by b.created_at desc limit {PER_PROJECT}) b
+             cross join lateral (
+                 select v.id from verifications v where v.build_id = b.id and {qed}
+                 order by v.finished_at desc limit {PER_PROJECT}) v),
+         cands as (
+             select c.id from ps
+             cross join lateral (
+                 select c.id from candidates c
+                 where c.project_id = ps.id and c.visibility = 'public'
+                 order by c.updated_at desc limit {PER_PROJECT}) c),
+         by_candidate as (
+             select v.id from cands
+             cross join lateral (
+                 select v.id from verifications v where v.candidate_id = cands.id and {qed}
+                 order by v.finished_at desc limit {PER_PROJECT}) v),
+         sealed as (
+             select v.id, v.id as run, v.result, v.reason, v.finished_at, v.started_at,
+                    p.id as project_id, p.slug as project_slug, p.name as project_name,
+                    p.repo_url as project_repo_url,
+                    coalesce(b.commit, c.payload->>'commit', c.external_id) as label,
+                    v.kernels,
+                    (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
+                    le.seq as log_seq
+             from (select id from built union select id from by_candidate) ids
+             join verifications v on v.id = ids.id
+             left join builds b on b.id = v.build_id
+             left join candidates c on c.id = v.candidate_id
+             join projects p on p.id = coalesce(b.project_id, c.project_id)
+             left join log_entries le on le.verification_id = v.id),
+         waiting as (
+             select coalesce(r.id, c.id) as id, r.id as run, c.state as result,
+                    null::text as reason, c.updated_at as finished_at,
+                    coalesce(r.started_at, c.updated_at) as started_at,
+                    p.id as project_id, p.slug as project_slug, p.name as project_name,
+                    p.repo_url as project_repo_url,
+                    coalesce(c.payload->>'commit', c.external_id) as label,
+                    '[]'::jsonb as kernels, false as fixture, null::bigint as log_seq
+             from ps
+             cross join lateral (
+                 select c.id, c.state, c.updated_at, c.payload, c.external_id from candidates c
+                 where c.project_id = ps.id and c.state in ('queued', 'running')
+                   and c.visibility = 'public'
+                 order by c.updated_at desc limit {PER_PROJECT}) c
+             join projects p on p.id = ps.id
+             left join lateral (
+                 select r.id, r.started_at from runs r
+                 where r.candidate_id = c.id and r.state = 'running' and r.visibility = 'public'
+                 order by r.started_at desc limit 1) r on c.state = 'running'),
+         every as (select * from sealed union all select * from waiting)
+         {tail}"
     )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+}
+
+fn recent_for_sql() -> String {
+    runs_sql(
+        crate::read::owners::OWNED,
+        "select * from every order by finished_at desc, id desc limit $3",
+    )
+}
+
+fn latest_sql() -> String {
+    runs_sql(
+        "select p.id from projects p where p.id = any($1) and p.visibility = 'public'",
+        "select distinct on (project_id) * from every
+         order by project_id, finished_at desc, id desc",
+    )
+}
+
+/// The newest `limit` runs of the public projects of the GitHub owners `logins` and of the projects
+/// the account `native_owner` published: sealed QED runs, and candidates waiting for or in a run.
+/// See [`runs_sql`] for what is read.
+pub async fn recent_for(
+    pool: &PgPool,
+    logins: &[String],
+    native_owner: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<RecentRun>, sqlx::Error> {
+    sqlx::query_as(&recent_for_sql())
+        .bind(crate::read::owners::lower(logins))
+        .bind(native_owner)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// The latest run of each of the public projects `ids`, read for each project on its own, so a
+/// busy project never hides another's. Projects without a run are left out.
+pub async fn latest_of(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<RecentRun>, sqlx::Error> {
+    sqlx::query_as(&latest_sql())
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// The plans of [`recent_for`] for the owner `login` and the account `owner`, and of
+/// [`latest_of`] for six projects, as JSON text, for the performance tests.
+pub async fn plan_recent_for(
+    conn: &mut sqlx::PgConnection,
+    login: &str,
+    owner: Uuid,
+) -> Result<(String, String), sqlx::Error> {
+    let recent = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {}",
+        recent_for_sql()
+    ))
+    .bind(vec![login.to_ascii_lowercase()])
+    .bind(Some(owner))
+    .bind(30_i64)
+    .fetch_one(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+    let latest = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {}",
+        latest_sql()
+    ))
+    .bind(ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((recent.to_string(), latest.to_string()))
 }
