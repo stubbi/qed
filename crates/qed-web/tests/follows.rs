@@ -263,3 +263,202 @@ async fn a_follow_follows_the_person() {
     assert_eq!(stored, Some(alice));
     db.drop().await;
 }
+
+/// What the feed shows: results verified per project and day, runs that checked a project again,
+/// and follows, newest first and paged by an opaque cursor.
+#[tokio::test]
+async fn feed_events_by_scope_and_page() {
+    use qed_core::read::feed::{Cursor, Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let reader = account(&db, "reader").await;
+    let b = account(&db, "b").await;
+    for owner in ["leanprover-community", "lefttosolve2"] {
+        assert!(
+            qed_core::db::follows::follow(pool, reader, owner)
+                .await
+                .unwrap()
+        );
+    }
+
+    // A sweep checks Mathlib again: a new run of its build records the same declarations, and
+    // one result no longer passes.
+    let sweep: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+             started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select candidate_id, build_id, environment_id, verifier_version,
+                now() - interval '1 hour', now(), 'pass', kernels, attestation, md5(random()::text), 'qed', kind
+         from verifications v
+         where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
+                             where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
+         returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into declarations (verification_id, name, kind, module, type_text, type_sha256, axioms)
+         select $1, d.name, d.kind, d.module, d.type_text, d.type_sha256, d.axioms
+         from theorems t join declarations d on d.id = t.latest_declaration_id
+         join projects p on p.id = t.project_id where p.slug = 'mathlib'",
+    )
+    .bind(sweep)
+    .execute(pool)
+    .await
+    .unwrap();
+    let changed: uuid::Uuid = sqlx::query_scalar(
+        "update theorems set status = 'failed', latest_verification_id = $1
+         where id = (select t.id from theorems t join projects p on p.id = t.project_id
+                     where p.slug = 'mathlib' order by t.name limit 1)
+         returning id",
+    )
+    .bind(sweep)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mathlib_listed: i64 = sqlx::query_scalar(
+        "select count(*) from theorems t join projects p on p.id = t.project_id
+         where p.slug = 'mathlib' and t.status in ('verified', 'conditional')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let (all, next) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(next.is_none(), "one page holds everything");
+    assert!(
+        all.windows(2).all(|w| w[0].at() >= w[1].at()),
+        "newest first: {all:#?}"
+    );
+    let mut owners = std::collections::BTreeSet::new();
+    for e in &all {
+        if let Event::Verified {
+            owner,
+            project,
+            run_day,
+            count,
+            first,
+            ..
+        } = e
+        {
+            owners.insert(owner.clone());
+            let n: i64 = sqlx::query_scalar(
+                "select count(*) from theorems t join projects p on p.id = t.project_id
+                 where p.slug = $1 and t.status in ('verified', 'conditional')
+                   and t.visibility = 'public'
+                   and (t.first_verified_at at time zone 'UTC')::date = $2",
+            )
+            .bind(project)
+            .bind(run_day)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(*count, n, "{project} on {run_day}");
+            assert!(!first.is_empty() && first.len() <= 2);
+            for t in first {
+                assert_eq!(&t.project_slug, project);
+                assert_eq!(t.first_verified_at.unwrap().date_naive(), *run_day);
+            }
+        }
+    }
+    assert_eq!(
+        owners.into_iter().collect::<Vec<_>>(),
+        ["leanprover-community", "lefttosolve2"]
+    );
+    let checked: Vec<_> = all
+        .iter()
+        .filter_map(|e| match e {
+            Event::CheckedAgain {
+                project,
+                toolchain,
+                still,
+                changed,
+                ..
+            } => Some((project.as_str(), toolchain.clone(), *still, changed)),
+            _ => None,
+        })
+        .collect();
+    let (project, toolchain, still, changes) =
+        checked.first().expect("the sweep is an event of its own");
+    assert_eq!(*project, "mathlib");
+    assert_eq!(toolchain.as_deref(), Some("leanprover/lean4:v4.36.0"));
+    assert_eq!(*still, mathlib_listed, "results still verified");
+    assert_eq!(changes.iter().map(|t| t.id).collect::<Vec<_>>(), [changed]);
+    assert!(
+        !all.iter().any(|e| matches!(e, Event::Followed { .. })),
+        "nobody followed the reader"
+    );
+
+    // B follows the reader: the reader's own activity says so; the Following tab only once the
+    // reader follows B.
+    assert!(
+        qed_core::db::follows::follow(pool, b, "reader")
+            .await
+            .unwrap()
+    );
+    let followed = |es: &[Event]| {
+        es.iter()
+            .filter_map(|e| match e {
+                Event::Followed { by, .. } => Some(by.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (you, _) = events(pool, Scope::You(reader), None, 50).await.unwrap();
+    assert_eq!(followed(&you), ["b"]);
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert!(followed(&theirs).is_empty());
+    qed_core::db::follows::follow(pool, reader, "b")
+        .await
+        .unwrap();
+    let (theirs, _) = events(pool, Scope::Following(reader), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(followed(&theirs), ["b"]);
+
+    // New across QED shows verified results only, from every project.
+    let (across, _) = events(pool, Scope::All, None, 50).await.unwrap();
+    assert!(across.iter().all(|e| matches!(e, Event::Verified { .. })));
+    assert!(
+        across.len()
+            > all
+                .iter()
+                .filter(|e| matches!(e, Event::Verified { .. }))
+                .count()
+    );
+
+    // Pages of two are disjoint, and together they are the whole list.
+    for scope in [Scope::Following(reader), Scope::All, Scope::You(reader)] {
+        let (whole, _) = events(pool, scope, None, 50).await.unwrap();
+        let mut paged = Vec::new();
+        let mut after: Option<Cursor> = None;
+        loop {
+            let (page, next) = events(pool, scope, after.as_ref(), 2).await.unwrap();
+            assert!(page.len() <= 2);
+            paged.extend(page.iter().map(Event::cursor));
+            match next {
+                Some(c) => {
+                    let text = c.to_string();
+                    assert_eq!(Cursor::parse(&text), Some(c.clone()));
+                    after = Some(c);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            paged,
+            whole.iter().map(Event::cursor).collect::<Vec<_>>(),
+            "{scope:?}"
+        );
+    }
+    assert_eq!(Cursor::parse("not a cursor"), None);
+    db.drop().await;
+}

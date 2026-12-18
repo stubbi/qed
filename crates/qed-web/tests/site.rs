@@ -528,9 +528,86 @@ async fn the_site_the_api_and_mcp() {
             "{index} is not used by: {sql}\n{plan}"
         );
     }
+    // The feed's three kinds of event, each read through the index made for it.
+    use qed_core::read::feed::{Kind, Scope, plan as feed_plan};
+    let someone = uuid::Uuid::new_v4();
+    let feed_plans = [
+        (
+            Kind::Verified,
+            Scope::Following(someone),
+            &["web_projects_repo_owner", "web_theorems_project_new"][..],
+        ),
+        (
+            Kind::Verified,
+            Scope::You(someone),
+            &["web_projects_repo_owner", "web_theorems_project_new"],
+        ),
+        (Kind::Verified, Scope::All, &["web_theorems_project_new"]),
+        (
+            Kind::CheckedAgain,
+            Scope::Following(someone),
+            &[
+                "web_projects_repo_owner",
+                "web_verifications_build",
+                "web_candidates_project",
+                "web_theorems_unlisted_verification",
+                "declarations_verification_id_name_key",
+            ],
+        ),
+        (
+            Kind::Followed,
+            Scope::You(someone),
+            &["web_follows_identity_recent"],
+        ),
+        (
+            Kind::Followed,
+            Scope::Following(someone),
+            &["web_follows_identity_recent", "follows_pkey"],
+        ),
+    ];
+    for (kind, scope, indexes) in feed_plans {
+        let plan = feed_plan(&mut conn, kind, scope).await.expect("feed plan");
+        for index in indexes {
+            assert!(
+                plan.contains(&format!("\"{index}\"")),
+                "{kind:?} for {scope:?} does not use {index}:\n{plan}"
+            );
+        }
+        // New across QED starts from every public project, a table of thousands of rows; every
+        // other table is read through an index.
+        for scanned in seq_scans(&plan) {
+            assert!(
+                scope == Scope::All && scanned == "projects",
+                "{kind:?} for {scope:?} scans {scanned}:\n{plan}"
+            );
+        }
+    }
     drop(conn);
 
     db.drop().await;
+}
+
+/// The tables a JSON query plan (one or more, concatenated) reads by a sequential scan.
+fn seq_scans(plans: &str) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("Node Type").and_then(|t| t.as_str()) == Some("Seq Scan") {
+                    let table = m.get("Relation Name").and_then(|r| r.as_str());
+                    out.push(table.unwrap_or("?").to_string());
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(plans).into_iter::<serde_json::Value>();
+    for v in stream.flatten() {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// UX3-3: an axiom is explained as `native_decide`'s only when the compiler made it. A source can

@@ -3,6 +3,21 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0426_feed_events.sql (site, 18 Dec 2026)
+
+Indexes for the feed on Home and profiles (`qed_core::read::feed`); no table or column changes.
+Sizes on the seeded development database: 16 kB, 16 kB, 16 kB and 8 kB. `tests/site.rs` checks
+that each feed query uses them.
+
+- `web_projects_repo_owner` on `projects (split_part(repo_key, '/', 2))` where the key is a GitHub
+  one: the projects of the owners an account follows or is, without reading every project.
+- `web_candidates_project` on `candidates (project_id)`: the pairs of a project, for the runs that
+  checked them again.
+- `web_theorems_unlisted_verification` on `theorems (latest_verification_id)` where the status is
+  not listed: the results a run took off the list. Only unlisted rows are in it.
+- `web_follows_identity_recent` on `follows (identity_id, created_at desc)`: who
+  followed an account, newest first, one page at a time.
+
 ## 0425_profile_settings.sql (site, 18 Dec 2026)
 
 - New column `identities.avatar_removed_at`: set when an account removes its picture, cleared when

@@ -139,6 +139,27 @@ pub async fn followers_of(
     }
 }
 
+/// The GitHub owners the account `$1` follows, as a query of one column `login`: owners it follows
+/// directly, and the owners claimed by accounts it follows; never the account's own.
+pub(crate) const FOLLOWED_LOGINS: &str = "
+    select f.handle as login from follows f
+    where f.follower_id = $1 and f.identity_id is null
+    union
+    select c.login from follows f
+    join owner_claims c on c.identity_id = f.identity_id
+    where f.follower_id = $1
+    except
+    select login from owner_claims where identity_id = $1
+    except
+    select lower(login) from account_logins where identity_id = $1";
+
+/// The GitHub owners that are the account `$1`, as a query of one column `login`: the owners it
+/// claimed and the login it signs in with.
+pub(crate) const OWN_LOGINS: &str = "
+    select login from owner_claims where identity_id = $1
+    union
+    select lower(login) from account_logins where identity_id = $1";
+
 /// Results first verified in the past `days` days in repositories of what `follower` follows:
 /// GitHub owners directly, accounts through the owners they claimed. Newest first.
 pub async fn feed(
@@ -148,18 +169,7 @@ pub async fn feed(
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     let sql = format!(
-        "with logins as (
-             select f.handle as login from follows f
-             where f.follower_id = $1 and f.identity_id is null
-             union
-             select c.login from follows f
-             join owner_claims c on c.identity_id = f.identity_id
-             where f.follower_id = $1
-             except
-             select login from owner_claims where identity_id = $1
-             except
-             select lower(login) from account_logins where identity_id = $1
-         )
+        "with logins as ({FOLLOWED_LOGINS})
          {ROW_SELECT}
          where t.status in {LISTED_SQL} and t.visibility = 'public'
            and t.first_verified_at > now() - make_interval(days => $2)
