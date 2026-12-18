@@ -2058,7 +2058,7 @@
       "min_theorems": 1
      },
      "hints": [
-      "Start from a result you can prove on paper, sized to a few weeks.",
+      "First list the results you will prove, and the definitions each one needs.",
       "@video",
       "Above each statement, a comment in plain words. Then the statement, with sorry for its proof. Leave proofs as sorry, never definitions: give every def its real body, because the next episodes compare your statements with this plan. The video's plan: pay and seven."
      ]

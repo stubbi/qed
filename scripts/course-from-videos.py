@@ -181,10 +181,24 @@ def proof(name, given_of="statement", before=()):
     }
 
 
-def sentence(hint):
-    """The video's hint as a sentence: a capital first letter and a full stop."""
+def declared_names(ep):
+    """The names the episode's Lean declares at a line start, such as `halve` of `def halve`."""
+    names = set()
+    for text in (ep.get("exercise") or {}).values():
+        for line in str(text).split("\n"):
+            words = line.split()
+            if len(words) > 1 and words[0] in ("def", "theorem", "lemma", "abbrev", "inductive", "structure"):
+                names.add(words[1].split("(")[0].split(":")[0])
+    return names
+
+
+def sentence(hint, names=()):
+    """The video's hint as a sentence: a capital first letter and a full stop. A hint that starts
+    with a name of the episode's Lean keeps the name as Lean spells it."""
     hint = hint.strip()
-    hint = hint[:1].upper() + hint[1:]
+    first = hint.split(maxsplit=1)[0].rstrip(",;:.") if hint else ""
+    if first not in names:
+        hint = hint[:1].upper() + hint[1:]
     return hint if hint.endswith((".", "?")) else hint + "."
 
 
@@ -227,7 +241,7 @@ def task(ep, timeline, t):
         if h == "@video":
             if not hint:
                 raise SourceError(f"episode {ep['code']} has no exercise_hint")
-            h = sentence(hint)
+            h = sentence(hint, declared_names(ep))
         hints.append(h)
     t["hints"] = hints
     unknown = set(t) - set(TASK_FIELDS)

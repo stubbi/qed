@@ -3423,7 +3423,7 @@
       "min_theorems": 1
      },
      "hints": [
-      "Start from a result you can prove on paper, sized to a few weeks.",
+      "First list the results you will prove, and the definitions each one needs.",
       "Start from a proof you can write on paper; each statement in the plan should be about the size of an assignment.",
       "Above each statement, a comment in plain words. Then the statement, with sorry for its proof. Leave proofs as sorry, never definitions: give every def its real body, because the next episodes compare your statements with this plan. The video's plan: pay and seven."
      ],
@@ -4682,7 +4682,7 @@
      },
      "hints": [
       "Read Lean's message for each definition: what can't it show?",
-      "Halve needs a stop at zero; logb needs termination_by n and decreasing_by exact Nat.div_lt_self (by omega) (by omega).",
+      "halve needs a stop at zero; logb needs termination_by n and decreasing_by exact Nat.div_lt_self (by omega) (by omega).",
       "halve: if n = 0 then [] else n :: halve (n / 2). logb: add termination_by n, then decreasing_by exact Nat.div_lt_self (by omega) (by omega)."
      ],
      "solution": "def halve (n : Nat) : List Nat :=\n  if n = 0 then []\n  else n :: halve (n / 2)\n\ndef logb (b n : Nat) : Nat :=\n  if n < b ∨ b < 2 then 0\n  else 1 + logb b (n / b)\ntermination_by n\ndecreasing_by exact Nat.div_lt_self (by omega) (by omega)"

@@ -123,6 +123,12 @@ class CourseFromVideos(unittest.TestCase):
         self.assertEqual(ex2["at"], "2:53")
         self.assertEqual(ex1["hints"], ["Compute both sides.", "Read the goal after every line."])
 
+    def test_a_video_hint_keeps_a_lean_name_as_lean_spells_it(self):
+        self.episode["exercise_hint"] = "ex2 needs h first"
+        self.write_sources()
+        ex1 = self.course()["episodes"][0]["tasks"][0]
+        self.assertEqual(ex1["hints"][1], "ex2 needs h first.")
+
     def test_a_whole_file_task_keeps_the_videos_text(self):
         whole = self.course()["episodes"][0]["tasks"][2]
         self.assertEqual(whole["starter"], STATEMENT)
