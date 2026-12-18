@@ -13,6 +13,24 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     let a = app(&db.pool).await;
     let home = a.get("/").await;
     check_head("/", &home, true);
+    // `/` is the home of whoever is signed in: no cache may answer it from another visit.
+    assert_eq!(home.headers[header::CACHE_CONTROL], "no-cache");
+    assert!(
+        home.headers[header::VARY]
+            .to_str()
+            .expect("vary")
+            .contains("Cookie")
+    );
+    let md = a
+        .req("GET", "/", &[("accept", "text/markdown")], None)
+        .await;
+    assert_eq!(md.headers[header::CACHE_CONTROL], "no-cache");
+    assert!(
+        md.headers[header::VARY]
+            .to_str()
+            .expect("vary")
+            .contains("Cookie")
+    );
     assert!(
         home.body
             .contains("<title>The proof registry · QED</title>")

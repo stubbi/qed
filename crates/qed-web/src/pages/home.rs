@@ -3,7 +3,7 @@
 
 use askama::Template;
 use axum::extract::{RawQuery, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use qed_core::read::{registry, theorems};
 
@@ -105,12 +105,28 @@ pub async fn get(State(st): State<Shared>, RawQuery(q): RawQuery, headers: Heade
         && let Some(account) = crate::auth::current(&st, &headers).await
     {
         let q = super::feed::HomeQuery::parse(q.as_deref());
-        return super::feed::page(&st, &account, &q).await;
+        return per_session(super::feed::page(&st, &account, &q).await, false);
     }
-    match inner(&st, &headers).await {
+    let r = match inner(&st, &headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, "/"),
+    };
+    per_session(r, true)
+}
+
+/// `/` answers differently once someone signs in, so no cache may give one visit's page to
+/// another: the answer varies by cookie, and a signed-out page is checked again before each use.
+/// The signed-in home keeps its own `private, no-store`.
+fn per_session(mut r: Response, signed_out: bool) -> Response {
+    let h = r.headers_mut();
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Accept-Encoding, Cookie"),
+    );
+    if signed_out {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
+    r
 }
 
 async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {

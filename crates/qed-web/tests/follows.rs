@@ -48,6 +48,7 @@ async fn signed_in(db: &Db, handle: &str, token: &str) -> (uuid::Uuid, String) {
 fn assert_home(r: &Resp) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(r.headers[header::VARY].to_str().unwrap().contains("Cookie"));
     // The sideways row is a tab stop only where it scrolls, which the script decides; as sent it
     // is plain lists, so a wide screen has no stop on a block that does not scroll.
     assert!(r.body.contains("<div class=\"hm-row\">"));
