@@ -686,6 +686,12 @@ def check_episode(browser):
     opened = page.evaluate("[...document.querySelectorAll('details.lr-fold')].map(d => d.open)")
     if opened[:1] != [True] or any(opened[1:]):
         failures.append(f"episode: only the first task opens, got {opened}")
+    # Each row has one visible "Open on its own", so it is one tab stop, whether open or folded.
+    own = page.evaluate("""() => [...document.querySelectorAll('.lr-task')].map(t =>
+      [...t.querySelectorAll('.lr-own')].filter(a => a.getClientRects().length && a.tabIndex >= 0 &&
+        getComputedStyle(a).visibility === 'visible' && !a.closest('details:not([open]) > .lr-body')).length)""")
+    if not own or any(n != 1 for n in own):
+        failures.append(f"episode: each row should have one visible Open on its own, got {own}")
     # A draft and an opened hint show on the task's own page.
     page.fill("#lr-p1", "  induction n")
     page.wait_for_timeout(400)

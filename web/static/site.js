@@ -26,6 +26,19 @@
     });
   };
 
+  // Signing out forgets which course tasks this browser last saw solved (learn.js), so the next
+  // learner's rows do not fold by the last one's.
+  all('form[action="/auth/sign-out"]').forEach(function (f) {
+    f.addEventListener("submit", function () {
+      try {
+        for (var i = localStorage.length - 1; i >= 0; i--) {
+          var k = localStorage.key(i);
+          if (/^qed-learn:[^:]+:done$/.test(k)) localStorage.removeItem(k);
+        }
+      } catch (e) {}
+    });
+  });
+
   // Find in a log: highlights matching lines and jumps to the first.
   var initFind = function (root) {
     all("input[data-find]", root).forEach(function (inp) {
