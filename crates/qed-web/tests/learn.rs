@@ -696,3 +696,400 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     db.drop().await;
     Ok(())
 }
+
+/// A course whose tasks state requirements (`qed_core::learn_rules`).
+const RULES: &str = r##"{
+  "slug": "lean-4-from-scratch", "title": "Lean 4 from Scratch", "season": "Season 1",
+  "toolchain": "leanprover/lean4:v4.36.0", "summary": "A short test course.",
+  "certificate": {"open": false},
+  "modules": [{"id": "0", "name": "Getting started", "kind": "core"}],
+  "episodes": [{"code": "0.1", "module": "0", "title": "Rules", "outcome": "Meet each rule",
+    "assignment": "", "stars": 1,
+    "tasks": [
+      {"stars": 1, "title": "Plan", "hint": "h",
+       "starter": "theorem step : True := sorry\ntheorem main : True := sorry",
+       "require": {"sorry": true, "min_theorems": 1}},
+      {"stars": 2, "title": "Project", "hint": "h", "starter": "-",
+       "require": {"plan_of": "0.1.1"}},
+      {"stars": 1, "title": "Error", "hint": "h", "starter": "#check foo",
+       "require": {"error": "unknown identifier 'foo'", "max_declarations": 1}},
+      {"stars": 1, "title": "Double", "hint": "h", "given": "def double (n : Nat) : Nat :=",
+       "starter": "  sorry", "after": "theorem double_two : double 2 = 4 := by\n  rfl",
+       "expect": ["double_two"], "require": {"forbid": ["Nat.add"]}}
+    ]}]
+}"##;
+
+/// A declaration as the worker records it: name, kind, exported type, axioms, uses, line.
+type D<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str], i32);
+
+/// What the worker writes when a draft's verification ends: `pass` with two counting kernels
+/// and the declarations, or `fail` with the build step's log.
+async fn record(
+    pool: &sqlx::PgPool,
+    candidate: Uuid,
+    result: &str,
+    declarations: &[D<'_>],
+    build_log: &str,
+) -> anyhow::Result<()> {
+    let step = |idx: u32, name: &str, kind: &str, verdict: &str, own: bool| {
+        json!({
+            "idx": idx, "name": name, "kind": kind, "command": [name],
+            "image": "local:abc", "sandbox": "bwrap", "started_at": "2026-12-06T10:00:00Z",
+            "finished_at": "2026-12-06T10:00:01Z", "wall_ms": 1000, "cpu_ms": 900,
+            "peak_memory_bytes": 1048576, "exit_code": 0, "signal": null, "verdict": verdict,
+            "counts": true, "reason": "", "log": null,
+            "outputs": {"family": name, "own": own}
+        })
+    };
+    let steps = if result == "pass" {
+        json!([
+            step(0, "kernel:lean4", "kernel", "ok", true),
+            step(1, "kernel:nanoda", "kernel", "ok", false)
+        ])
+    } else {
+        let mut build = step(0, "build:project", "build", "rejected", false);
+        build["log"] = json!(build_log);
+        json!([build])
+    };
+    let digest = qed_core::sha256_hex(candidate.as_bytes());
+    let attestation = json!({
+        "schema": qed_core::attestation::SCHEMA,
+        "subject": {"kind": "source", "revision_sha256": digest, "toolchain": common::TOOLCHAIN,
+            "input": {"role": "source", "module": "Main", "path": "Main.lean", "sha256": digest, "bytes": 1},
+            "lakefile_sha256": "", "manifest_sha256": ""},
+        "environment": {"id": "v4.36.0", "toolchain": common::TOOLCHAIN, "lean_githash": "611c117",
+            "packages": {}, "images": {}, "tools": [], "verifier": "qed-verify", "verifier_sha256": "00",
+            "kernel_profile": "lean-4.36"},
+        "steps": steps,
+        "evidence": {"exports": [], "declarations": {"count": declarations.len(), "sha256": ""},
+            "reference_constants": 0, "reference_sha256": ""},
+        "claim": {"result": result, "reason": "", "axioms": [], "conditional": false,
+            "kernels": {}, "comparisons": []},
+        "run": {"runner": "qed", "operated_by": "qed", "run_id": "r", "started_at": "2026-12-06T10:00:00Z",
+            "finished_at": "2026-12-06T10:00:02Z", "host": "local", "limits": {}},
+        "attestation_sha256": ""
+    });
+    let verification: Uuid = sqlx::query_scalar(
+        "insert into verifications
+            (candidate_id, verifier_version, started_at, finished_at, result,
+             attestation, attestation_sha256, visibility, kind, subject_sha256)
+         values ($1, 'test', now(), now(), $2, $3, $4, 'private', 'project', $4)
+         returning id",
+    )
+    .bind(candidate)
+    .bind(result)
+    .bind(&attestation)
+    .bind(&digest)
+    .fetch_one(pool)
+    .await?;
+    for (name, kind, ty, axioms, uses, line) in declarations {
+        let strings = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        sqlx::query(
+            "insert into declarations
+                (verification_id, name, kind, type_text, type_sha256, axioms, uses, line)
+             values ($1, $2, $3, '', $4, $5, $6, $7)",
+        )
+        .bind(verification)
+        .bind(name)
+        .bind(kind)
+        .bind(ty)
+        .bind(strings(axioms))
+        .bind(strings(uses))
+        .bind(line)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query("update candidates set state = $2 where id = $1")
+        .bind(candidate)
+        .bind(if result == "pass" {
+            "verified"
+        } else {
+            "failed"
+        })
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A check's drafts and the first line of the learner's region.
+async fn drafts(pool: &sqlx::PgPool, check: Uuid) -> anyhow::Result<(Uuid, Option<Uuid>, i32)> {
+    Ok(sqlx::query_as(
+        "select candidate_id, reference_id, proof_line from learner_checks where id = $1",
+    )
+    .bind(check)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn rules_site(pool: &sqlx::PgPool) -> App {
+    app_with(pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(RULES).expect("the rules course"));
+    })
+    .await
+}
+
+/// Send a region for a task and return the check's ID and the cookie it runs under.
+async fn send(
+    site: &App,
+    cookies: &str,
+    task: &str,
+    region: &str,
+) -> anyhow::Result<(Uuid, String)> {
+    let r = post(
+        site,
+        &format!("{COURSE}/checks"),
+        cookies,
+        &[("task", task), ("proof", region)],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let cookie = cookie(&r, "__Host-qed-learner").unwrap_or_else(|| cookies.to_string());
+    Ok((id_of(&r)?, cookie))
+}
+
+async fn outcome(site: &App, cookies: &str, check: Uuid) -> Value {
+    get_json(site, &format!("{COURSE}/checks/{check}"), cookies)
+        .await
+        .1
+}
+
+#[tokio::test]
+async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = rules_site(&db.pool).await;
+    let (id, guest) = send(&site, "", "0.1.4", "  2 * n").await?;
+    let (candidate, reference, line) = drafts(&db.pool, id).await?;
+    let reference = reference.expect("a task with expected names has a reference");
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            ("double", "def", "F", &[], &["Nat.mul"], line - 1),
+            (
+                "double_two",
+                "theorem",
+                "T",
+                &["propext"],
+                &["double"],
+                line + 2,
+            ),
+        ],
+        "",
+    )
+    .await?;
+    let waiting = outcome(&site, &guest, id).await;
+    assert_ne!(waiting["state"], "done", "{waiting}");
+    record(
+        &db.pool,
+        reference,
+        "pass",
+        &[
+            ("double", "def", "F", &["sorryAx"], &["sorryAx"], line - 1),
+            (
+                "double_two",
+                "theorem",
+                "T",
+                &["sorryAx"],
+                &["double"],
+                line + 2,
+            ),
+        ],
+        "",
+    )
+    .await?;
+    let done = outcome(&site, &guest, id).await;
+    assert_eq!(done["outcome"], "solved", "{done}");
+    let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &guest).await;
+    assert_eq!(p["solved"], json!(["0.1.4"]));
+
+    // The forbidden constant reached through the learner's own definition.
+    let (id, _) = send(&site, &guest, "0.1.4", "  n + n").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            (
+                "double",
+                "def",
+                "F",
+                &[],
+                &["Nat.add", "HAdd.hAdd"],
+                line - 1,
+            ),
+            (
+                "double_two",
+                "theorem",
+                "T",
+                &["propext"],
+                &["double"],
+                line + 2,
+            ),
+        ],
+        "",
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "forbidden", "{o}");
+    let detail = o["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("Nat.add") && detail.contains("double"),
+        "{detail}"
+    );
+
+    // A failed build reports Lean's first error by the line of the learner's code.
+    let (id, _) = send(&site, &guest, "0.1.4", "  n +").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    let log = format!(
+        "✖ [2/3] Building Main\nerror: ./././Main.lean:{line}:5: unexpected token\nerror: Lean exited with code 1"
+    );
+    record(&db.pool, candidate, "fail", &[], &log).await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "failed", "{o}");
+    assert_eq!(o["detail"], "Line 1 of your code: unexpected token");
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_check_compares_with_the_learners_own_plan() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = rules_site(&db.pool).await;
+    let project = "theorem step : True := trivial\ntheorem main : True := step";
+
+    // No plan yet.
+    let (id, guest) = send(&site, "", "0.1.2", project).await?;
+    let (candidate, reference, line) = drafts(&db.pool, id).await?;
+    assert!(
+        reference.is_none(),
+        "a task without expected names has no reference"
+    );
+    let solved_project: &[D<'_>] = &[
+        ("step", "theorem", "A", &[], &[], line),
+        ("main", "theorem", "M", &[], &["step"], line + 1),
+    ];
+    record(&db.pool, candidate, "pass", solved_project, "").await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "plan_changed", "{o}");
+    assert!(o["detail"].as_str().unwrap_or("").contains("0.1.1"), "{o}");
+
+    // The plan, with sorry allowed.
+    let (id, _) = send(
+        &site,
+        &guest,
+        "0.1.1",
+        "theorem step : True := sorry\ntheorem main : True := sorry",
+    )
+    .await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            ("step", "theorem", "A", &["sorryAx"], &["sorryAx"], line),
+            ("main", "theorem", "M", &["sorryAx"], &["sorryAx"], line + 1),
+        ],
+        "",
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+
+    // The project keeps every theorem of that plan with its statement. (The first file stays
+    // settled; the same text again would share its verification.)
+    let finished = "theorem step : True := trivial\n\ntheorem main : True := step";
+    let (id, _) = send(&site, &guest, "0.1.2", finished).await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            ("step", "theorem", "A", &[], &[], line),
+            ("main", "theorem", "M", &[], &["step"], line + 2),
+        ],
+        "",
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+    let (id, _) = send(&site, &guest, "0.1.2", "theorem main : 1 = 1 := rfl").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[("main", "theorem", "M2", &[], &[], line)],
+        "",
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "plan_changed", "{o}");
+
+    // Someone else's plan is not this learner's: the same file, verified once, is judged
+    // against each learner's own plan.
+    let (id, other) = send(&site, "", "0.1.2", finished).await?;
+    let o = outcome(&site, &other, id).await;
+    assert_eq!(o["outcome"], "plan_changed", "{o}");
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expected_error_counts_only_when_minimal() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = rules_site(&db.pool).await;
+    let fail_with = |line: i32, extra: &str| {
+        format!(
+            "✖ [2/3] Building Main\n{extra}error: ./././Main.lean:{line}:7: unknown identifier 'foo'\n\
+             error: Lean exited with code 1\nSome required builds logged failures:"
+        )
+    };
+
+    let (id, guest) = send(&site, "", "0.1.3", "#check foo").await?;
+    let (candidate, reference, line) = drafts(&db.pool, id).await?;
+    assert!(reference.is_none());
+    record(&db.pool, candidate, "fail", &[], &fail_with(line, "")).await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+
+    // The same error after more declarations than the task allows.
+    let (id, _) = send(&site, &guest, "0.1.3", "def a := 1\ndef b := 2\n#check foo").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(&db.pool, candidate, "fail", &[], &fail_with(line + 2, "")).await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "not_minimal", "{o}");
+
+    // Another error, a file that builds, and an error a learner printed before a real one.
+    let (id, _) = send(&site, &guest, "0.1.3", "#check bar").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    let log = format!("error: ./././Main.lean:{line}:7: unknown identifier 'bar'");
+    record(&db.pool, candidate, "fail", &[], &log).await?;
+    assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
+
+    let (id, _) = send(&site, &guest, "0.1.3", "#check 1").await?;
+    let (candidate, ..) = drafts(&db.pool, id).await?;
+    record(&db.pool, candidate, "pass", &[], "").await?;
+    assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
+
+    let printed = "#eval IO.println \"x\"\n#check bar";
+    let (id, _) = send(&site, &guest, "0.1.3", printed).await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    let log = fail_with(line, &format!("info: ./././Main.lean:{line}:0: x\n"));
+    record(&db.pool, candidate, "fail", &[], &log).await?;
+    assert_eq!(outcome(&site, &guest, id).await["outcome"], "other_error");
+    db.drop().await;
+    Ok(())
+}

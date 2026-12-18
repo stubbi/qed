@@ -172,7 +172,7 @@ pub fn judge_declaration(
 
 /// Whether the accepting kernels meet the listing rule: the toolchain's own checker and one of
 /// another family.
-fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
+pub fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
     let accepted: Vec<&CountedKernel> = kernels
         .iter()
         .filter(|k| checks.get(&k.name) == Some(&KernelCheck::Accepted))

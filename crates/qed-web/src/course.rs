@@ -12,6 +12,7 @@
 //! [`Requirements`]. The others are questions, a trace of a registry entry, and a pull request.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use qed_core::learn_rules::Requirements;
 use serde::{Deserialize, Serialize};
@@ -519,6 +520,12 @@ impl Course {
         if t.given.trim().is_empty() && t.starter.trim().is_empty() && t.after.trim().is_empty() {
             return bad(format!("{at}: a Lean task needs Lean"));
         }
+        // Without expected names or a requirement, any verified file would count.
+        if t.expect.is_empty() && t.require.is_empty() {
+            return bad(format!(
+                "{at}: a Lean task needs expected names or a requirement"
+            ));
+        }
         if t.starter.len() > t.max_region() {
             return bad(format!(
                 "{at}: the starter is longer than a learner may send"
@@ -786,6 +793,18 @@ impl Course {
             .lines()
             .count() as i32
             + 1
+    }
+
+    /// The lines of [`Course::file`] that hold the learner's `region`, end exclusive, and the
+    /// SHA-256 of the region as the file has it.
+    pub fn region(&self, e: &Episode, n: usize, task: &Task, region: &str) -> (Range<i32>, String) {
+        let text = region_text(task, region);
+        let start = self.region_line(e, n, task);
+        let lines = text.lines().count().max(1) as i32;
+        (
+            start..start + lines,
+            crate::util::sha256_hex(text.as_bytes()),
+        )
     }
 
     /// The assignment file of an episode: every Lean task with its starter.
@@ -1093,7 +1112,8 @@ mod tests {
                 "given": "def double (n : Nat) : Nat :=", "starter": "  sorry",
                 "after": "theorem double_two : double 2 = 4 := by\n  rfl",
                 "expect": ["double_two"]},
-               {"stars": 1, "title": "Free", "hint": "h", "starter": "def x := 1"}]"#,
+               {"stars": 1, "title": "Free", "hint": "h", "starter": "def x := 1",
+                "require": {"min_theorems": 1}}]"#,
         )
         .unwrap();
         let (e, n, t) = c.task("1.1.1").unwrap();
@@ -1105,6 +1125,13 @@ mod tests {
         );
         let line = c.region_line(e, n, t) as usize;
         assert_eq!(file.lines().nth(line - 1), Some("  2 * n"));
+        // The learner's lines end where `after` begins.
+        let two = c.file(e, n, t, "  let m := n\n  2 * m\n\n");
+        let (lines, sha) = c.region(e, n, t, "  let m := n\n  2 * m\n\n");
+        assert_eq!(lines, line as i32..line as i32 + 2);
+        let mine: Vec<&str> = two.lines().skip(line - 1).take(lines.len()).collect();
+        assert_eq!(mine, ["  let m := n", "  2 * m"]);
+        assert_eq!(sha, c.region(e, n, t, "  let m := n\r\n  2 * m").1);
         assert_eq!(c.reference(e, n, t), Some(c.file(e, n, t, "  sorry")));
         let (e, n, t) = c.task("1.1.2").unwrap();
         assert_eq!(
@@ -1122,7 +1149,8 @@ mod tests {
     fn examples_are_named_only_in_the_checked_file() {
         let c = course_with(
             r#"[{"stars": 1, "title": "Ex", "hint": "h",
-                "given": "example : 2 + 2 = 4 := by", "starter": "  sorry"},
+                "given": "example : 2 + 2 = 4 := by", "starter": "  sorry",
+                "require": {"clean": true}},
                {"stars": 1, "title": "Yours", "hint": "h", "starter": "example : True := trivial",
                 "after": "example : 1 = 1 := rfl\nexamples_are_not_examples : True := trivial",
                 "expect": ["qed_example_1"]}]"#,
@@ -1187,6 +1215,8 @@ mod tests {
                      "starter": "  sorry", "expect": ["a"]}"#;
         assert!(course_with(&format!("[{ok}]")).is_ok());
         let broken = [
+            // A Lean task with nothing to check: any verified file would count.
+            r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial"}"#,
             // An expected name the fixed parts do not declare.
             r#"{"stars": 1, "title": "B", "hint": "h", "starter": "theorem b : True := trivial",
                 "expect": ["b"]}"#,

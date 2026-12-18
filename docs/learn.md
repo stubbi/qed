@@ -56,7 +56,8 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
   `given` ends with `:= by`, the region is that theorem's proof and is indented under it.
   `expect` lists names declared at a line start of `given` or `after` whose exported type must
   equal the one in the task's reference file, so a learner cannot change them. Expected names
-  are unique within an episode.
+  are unique within an episode. A Lean task needs expected names or a requirement: with
+  neither, any verified file would count.
 - The page shows the video's Lean as it is. In the checked file only, each `example` at a line
   start becomes `theorem qed_example_{k}`, counted from 1: the fixed parts first, then the
   region, so a learner's examples never rename a fixed one.
@@ -79,18 +80,39 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 ## What counts as solved
 
 QED checks the file as a private native draft (docs/native-projects.md) owned by
-`agent:qed-learn`, and once per task the reference file: the region as the task starts, or
-`sorry` when the region is a proof. A task
-is solved when the theorem is `verified` and has the reference theorem's exported type: the file
-built, every kernel QED counts for the toolchain accepted it, it uses only `propext`,
-`Classical.choice` and `Quot.sound`, and its statement is the task's. The type is compared
-because text under the statement can end the proof and declare anything after it. A solution
-counts for the version of the task it solved: editing any field that decides the outcome, or the
-course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A certificate records the toolchain its tasks were checked
-with. Course checks run at a lower priority than the registry's own work. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
-with line numbers counted from the learner's first line. Faults are retried by the worker and the
-check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
-Learners' proofs are never published.
+`agent:qed-learn`. A task with expected names also has a reference file, checked once per task:
+the region as the task starts, or `sorry` when the region is a proof. A check waits for both.
+`qed_core::learn_rules::evaluate` then decides, in this order:
+
+- an expected `error`: the build failed, the first message from the learner's first line onward
+  is that error and lies in the learner's lines, and those lines hold at most
+  `max_declarations` declarations (`other_error`, `not_minimal`);
+- otherwise a failed build is `failed`, with Lean's first error in the learner's lines;
+- every expected name exists under exactly that name with the reference's exported type
+  (`missing`, `changed`);
+- `forbid`: no declaration of the file uses a forbidden constant, directly or through other
+  declarations of the file. A private helper, or one whose name starts with `_`, is not among the
+  declarations QED records, so a check that reaches one fails (`forbidden`);
+- `clean`: the whole build log has no warning, and the region has no `set_option` or
+  `#guard_msgs` (`warnings`);
+- `equivalent`: `qed_same` exists under that name, rests on the standard axioms only, and has
+  the exported type `Iff qed_statement T` for `T` the exported type of the learner's theorem
+  (`not_equivalent`);
+- `plan_of`: every theorem of the learner's own solved plan is present with its type
+  (`plan_changed`); `contains`: the region still has each line (`changed`); `min_theorems`: the
+  learner's lines declare at least that many theorems (`missing`);
+- every declaration of the file: `sorry` unless the task allows it, then any axiom beyond
+  `propext`, `Classical.choice` and `Quot.sound` (`axioms`), then the kernels: the toolchain's
+  own checker and one of another family must have accepted the run (`fault` otherwise).
+
+Only `solved` counts. ADR 0014 explains why nothing the learner writes can make a fixed check
+pass. A solution counts for the version of the task it solved: editing any field that decides the
+outcome, or the course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A
+certificate records the toolchain its tasks were checked with. Course checks run at a lower
+priority than the registry's own work. Messages are shown with line numbers counted from the
+learner's first line. Faults are retried by the worker and the check waits meanwhile; a draft
+whose every attempt faulted is queued again when someone sends it. Learners' proofs are never
+published.
 
 ## Limits
 

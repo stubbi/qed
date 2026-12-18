@@ -883,12 +883,10 @@ pub async fn submit(
             "Use the Lean playground meanwhile.",
         );
     }
-    // The judging so far compares one expected theorem and states no other requirement.
-    let (Some(reference_file), [theorem], true) = (
-        c.reference(e, n, task),
-        task.expect.as_slice(),
-        task.require.is_empty(),
-    ) else {
+    // QED judges a Lean task by its expected names, compared with the task's reference file,
+    // and by its requirements. Course validation makes every Lean task state one of them.
+    let reference_file = c.reference(e, n, task);
+    if reference_file.is_none() && task.require.is_empty() {
         return fail(
             &st,
             &headers,
@@ -897,7 +895,13 @@ pub async fn submit(
             "QED cannot check this task yet.",
             "Use the Lean playground meanwhile.",
         );
-    };
+    }
+    let theorem = task
+        .expect
+        .first()
+        .map(String::as_str)
+        .or_else(|| task.require.equivalent.as_ref().map(|q| q.theorem.trim()))
+        .unwrap_or("");
     let proof = task
         .proof_theorem()
         .filter(|name| f.proof.contains(&format!("theorem {name} ")))
@@ -944,7 +948,10 @@ pub async fn submit(
             );
         }
     };
-    let reference = match qed_source::Revision::new(c.toolchain.clone(), reference_file, None) {
+    let reference = match reference_file
+        .map(|file| qed_source::Revision::new(c.toolchain.clone(), file, None))
+        .transpose()
+    {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, task = %f.task, "learn: the task's own file is not a revision");
@@ -968,14 +975,18 @@ pub async fn submit(
             "Open the episode's page and pick a task there.",
         );
     };
+    let (region, region_sha256) = c.region(e, n, task, &proof);
     let submission = learn::Submission {
         course: &c.slug,
         task: &f.task,
         theorem,
         statement_sha256: statement,
         revision: &revision,
-        reference: &reference,
-        proof_line: c.region_line(e, n, task),
+        reference: reference.as_ref(),
+        expect: &task.expect,
+        requirements: &task.require,
+        region,
+        region_sha256: &region_sha256,
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,

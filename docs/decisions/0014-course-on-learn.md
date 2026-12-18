@@ -54,3 +54,52 @@ holder's statement about AI tools is stored and shown as theirs.
 - If the worker is down, checks wait in the queue and the page says so; nothing is marked solved.
 - The stylesheet budget rises from 80,000 to 88,000 bytes for the course's styles (2.3 kB
   gzipped), recorded in `tests/landing.rs`.
+
+## Amendment, 18 Dec 2026: tasks judged by their requirements
+
+A Lean task now has fixed Lean before and after the region the learner edits, names whose types
+the task fixes (`expect`) and requirements (`clean`, `forbid`, an expected `error`, `equivalent`,
+`sorry`, `contains`, `plan_of`, `min_theorems`). The site builds one file from them and QED
+verifies it as before. `qed_core::learn_rules::evaluate` decides the outcome from what the
+verification recorded: the declarations of the export with their exported types, axioms and the
+constants they use, the kernels that accepted the run, and Lean's build log. The site writes the
+outcome of a check. It writes no verdict.
+
+**Why the region cannot make a fixed check pass.** The learner's text comes before the course's
+lines that follow it, so it can change what Lean makes of them. QED therefore never trusts the
+place of a declaration in the file. It trusts the kernel-checked export.
+
+- Each expected name must be in the export under exactly that name, with the exported type the
+  same name has in the task's reference file. QED builds the reference from the fixed parts and
+  the starter, so the learner's text is not in it.
+- A namespace opened in the region renames every later declaration. The expected name is then
+  missing, and the check is unsolved.
+- Notation or a macro from the region changes how the fixed lines elaborate. Their exported type
+  then differs from the reference's, and the check is unsolved.
+- A region that declares a fixed name again, `qed_statement` included, stops the build. `#exit`
+  or an unclosed section keeps the fixed lines out of the export, so their names are missing.
+- Axioms come from the export for each declaration. `sorry` or an axiom beyond `propext`,
+  `Classical.choice` and `Quot.sound` in any declaration of the file leaves the check unsolved.
+  A macro that turns a fixed tactic into `sorry` shows up as `sorryAx`.
+- For an equivalence, the course's proposition is `def qed_statement : Prop := (…)`, placed
+  before the region where the learner cannot reach it. The file ends with
+  `theorem qed_same : qed_statement ↔ type_of% @T`, and `type_of%` takes the type of the
+  learner's theorem `T` itself. The verifier hashes an expression from the hashes of its parts,
+  so QED computes the only exported type `qed_same` may have from the recorded type of `T`, and
+  compares. A test in `qed-verify` holds this computation to the verifier's. Another constant in
+  place of `qed_statement`, another theorem in place of `T`, or `qed_same` inside a namespace
+  fails the comparison. `qed_same` must also rest on the standard axioms only.
+- `forbid` follows the constants each declaration uses through the file's own declarations, so a
+  helper lemma does not hide a forbidden constant. Lean's private names, names that start with
+  `_` and abstracted proofs are not among the declarations QED lists, so QED cannot see what they
+  use. When a check reaches one, it fails.
+
+The build log only ever decides against a learner, with one exception: a task that asks for an
+error. A learner can print text that looks like one of Lean's messages, but it always sits inside
+a message the learner caused, and that message comes first. So only the first message from the
+learner's first line onward counts, and it must be the expected error inside the learner's
+lines. `clean` needs the whole log, and refuses `set_option` and `#guard_msgs` in the region,
+which could silence a warning.
+
+A check without expected names must state a requirement; the course refuses a Lean task with
+neither, and `learn::submit` refuses such a check.

@@ -388,3 +388,11 @@ question task answered right. New table `learner_findings` (`kind` registry or p
 `subject`, `answers`, `state` pending, solved, wrong or waiting, `detail`, `verification_id`,
 `created_at`, `settled_at`): what a learner sent for a registry or pull request task. Writer: the
 site, which has insert and update on both. No verdict or attestation changes.
+
+## 0427_learn_outcomes.sql
+
+`learner_checks.outcome` may also be `warnings`, `forbidden`, `other_error`, `not_minimal`,
+`not_equivalent` and `plan_changed`, the outcomes of `qed_core::learn_rules::evaluate`. New
+column `region_end`: the first line after the learner's region, so messages and declarations are
+placed inside or outside it; null on older rows, whose region runs to the end of the file.
+Writer: the site, as before. No verdict or attestation changes.
