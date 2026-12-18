@@ -72,7 +72,10 @@ trusts the kernel-checked export, and it refuses text it cannot judge.
 
 *Fixed declarations are pinned by value.* Each expected name must be in the export under exactly
 that name, with the exported type it has in the task's reference file. QED builds the reference
-from the fixed parts and the starter, without the learner's text. A type hash names the
+from the fixed parts and, in the learner's place, `sorry` when the region is a proof, otherwise
+the task's hidden `solution` (the starter when a task has none), never from the learner's text
+(corrected 18 Dec 2026: an earlier wording said the reference used the starter; docs/learn.md
+and `Task::reference_region` build it from the solution). A type hash names the
 constants it mentions and does not follow them. A region could declare a fixed definition first
 with another value, prove the fixed theorem about it, and then end with `#exit` or open a
 namespace so that the course's own copies never count. So QED also compares what the expected
