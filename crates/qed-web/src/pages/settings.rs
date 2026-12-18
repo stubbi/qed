@@ -588,7 +588,7 @@ pub async fn avatar(
         Ok(b) => b,
         Err(e) => return again(&st, &headers, &account, "avatar", e.to_string(), None, None).await,
     };
-    let pic = match crate::avatar::decode(&st, bytes, Some(DECODE_WAIT)).await {
+    let pic = match crate::avatar::decode(&st, bytes, DECODE_WAIT).await {
         Ok(p) => p,
         Err(e @ DecodeError::Busy) => {
             let mut r = again(&st, &headers, &account, "avatar", e.to_string(), None, None).await;
