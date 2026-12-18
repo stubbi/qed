@@ -277,6 +277,13 @@ async fn an_account_profile_shows_who_it_is_and_what_qed_verified() {
     check_head("/ada-l", &p, true);
     let b = &p.body;
     assert!(b.contains("<h1 class=\"pf-name\">Ada Lovelace</h1>"), "{b}");
+    // The side column shows the entry `cite.bib` serves, note and all.
+    let bib = a.get("/ada-l/cite.bib").await.body;
+    assert!(bib.contains("note = {Accessed "), "{bib}");
+    assert!(
+        b.contains(&format!("<pre>{}</pre>", bib.replace('&', "&amp;"))),
+        "{bib}\n{b}"
+    );
     assert!(b.contains("<p class=\"pf-handle\">ada-l</p>"));
     assert!(b.contains("<p class=\"pf-bio\">Writes Lean proofs about lists &"));
     for fact in [

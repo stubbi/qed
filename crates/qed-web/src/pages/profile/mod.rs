@@ -364,6 +364,8 @@ pub struct Side {
     pub key: String,
     /// The page is rendered for its owner.
     pub own: bool,
+    /// The `@misc` entry of `cite.bib`.
+    pub bibtex: String,
 }
 
 /// A tab of the main column.
@@ -491,6 +493,7 @@ async fn side(st: &AppState, who: &Who, own: bool) -> Result<Side, PageError> {
         facts,
         key: who.login.to_ascii_lowercase(),
         own,
+        bibtex: cite::entry(st, who),
     })
 }
 
