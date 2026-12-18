@@ -376,3 +376,15 @@ receipts, byte checks and immutable selection rows. Each selection binds one sco
 to an independently checked allocation and exact version. The worker role appends evidence
 and advances expired leases. The site and signer have no access. The verifier, API and current
 artifact store do not use these tables.
+
+## 0426_learn_requirements.sql
+
+Course tasks of four kinds. `learner_checks.reference_id` may be null: a task with requirements is
+judged on the learner's own file. New columns on `learner_checks`: `expect` (the declarations the
+task asks for), `requirements` (the snapshot judged, default `{}`) and `region_sha256` (the part
+of the file the learner wrote). Existing rows are proof checks with a reference and are unchanged.
+New table `learner_answers` (`learner_id`, `course`, `task`, `task_sha256`, `answered_at`): a
+question task answered right. New table `learner_findings` (`kind` registry or pull_request,
+`subject`, `answers`, `state` pending, solved, wrong or waiting, `detail`, `verification_id`,
+`created_at`, `settled_at`): what a learner sent for a registry or pull request task. Writer: the
+site, which has insert and update on both. No verdict or attestation changes.
