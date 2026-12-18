@@ -738,43 +738,159 @@
   // ------------------------------------------------------------------------------------------
   // Video: YouTube loads on the first press of play, not before.
 
-  var box = $("[data-yt]"), frame = null, marked = false;
+  var YT = "https://www.youtube-nocookie.com";
+  var box = $("[data-yt]"), frame = null, marked = false, page = $(".lr-page");
+  var wide = window.matchMedia("(min-width:1200px)");
   function command(func, args) {
-    if (frame) frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: func, args: args || [] }), "https://www.youtube-nocookie.com");
+    if (frame) frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: func, args: args || [] }), YT);
   }
   function play(start) {
     if (frame) { command("seekTo", [start, true]); command("playVideo"); return; }
     var id = box.getAttribute("data-yt");
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return;
     frame = document.createElement("iframe");
-    frame.src = "https://www.youtube-nocookie.com/embed/" + id + "?autoplay=1&rel=0&enablejsapi=1&origin=" +
+    frame.src = YT + "/embed/" + id + "?autoplay=1&rel=0&enablejsapi=1&origin=" +
       encodeURIComponent(location.origin) + (start ? "&start=" + start : "");
     frame.title = box.getAttribute("data-title");
     frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
     frame.allowFullscreen = true;
     frame.addEventListener("load", function () {
-      frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "https://www.youtube-nocookie.com");
+      frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), YT);
     });
     box.textContent = "";
     box.appendChild(frame);
     frame.focus();
   }
+
+  // Side by side, on wide screens: the video stays beside the tasks. The choice holds for every
+  // episode. Without a script, or below 1200 px, the page is stacked.
+  var LAYOUT = "qed-learn:layout";
+  function sideBySide() { return !!page && page.classList.contains("lr-sbs") && wide.matches; }
+  if (page && $(".lr-tasks")) {
+    var group = node("span", "lr-lay"), choices = [["stacked", "Stacked"], ["side", "Side by side"]];
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Layout");
+    var lay = function (v) {
+      page.classList.toggle("lr-sbs", v === "side");
+      all("button", group).forEach(function (b) { b.setAttribute("aria-pressed", String(b.value === v)); });
+      place();
+    };
+    choices.forEach(function (c) {
+      var b = node("button", "", c[1]);
+      b.type = "button"; b.value = c[0];
+      b.addEventListener("click", function () { store(LAYOUT, c[0]); lay(c[0]); });
+      group.appendChild(b);
+    });
+    $(".lr-pn").appendChild(group);
+    lay(stored(LAYOUT) === "side" ? "side" : "stacked");
+  }
+
+  // The corner player. While the video plays and its place has scrolled out of view, the same
+  // player is fixed in the lower right corner: the iframe never moves in the document, which
+  // would reload it. Its place keeps the height. "Playing" is the player's own state, which the
+  // embed reports through the iframe API's messages. Stacked layout only.
+  var spot = null, bar = null, playing = false, away = false, held = false, floating = false, before = null;
+  function mmss(t) { t = Math.floor(t || 0); return Math.floor(t / 60) + ":" + ("0" + t % 60).slice(-2); }
+  function lift() {
+    if (floating) return;
+    spot.style.height = spot.offsetHeight + "px";
+    box.classList.add("lr-float");
+    bar.hidden = false;
+    floating = true;
+  }
+  function drop() {
+    if (!floating) return;
+    box.classList.remove("lr-float");
+    spot.style.height = "";
+    bar.hidden = true;
+    floating = false;
+  }
+  // Above the safe area (in CSS), above an open on-screen keyboard, and never over the Check
+  // button of the task the learner is in: it moves up, or back into its place if it cannot.
+  function raise(up) { root.style.setProperty("--lr-up", up + "px"); }
+  function avoid() {
+    var vv = window.visualViewport, keys = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+    raise(keys);
+    var a = document.activeElement, t = a && a.closest && a.closest("[data-task]"), b = t && $("[data-send]", t);
+    if (!b || !b.getClientRects().length) return true;
+    var r = b.getBoundingClientRect(), v = box.getBoundingClientRect(), c = bar.getBoundingClientRect();
+    if (r.right <= v.left || r.left >= v.right || r.bottom <= v.top || r.top >= c.bottom) return true;
+    raise(keys + c.bottom - r.top + 8);
+    return box.getBoundingClientRect().top >= (vv ? vv.offsetTop : 0) + 8;
+  }
+  function place() {
+    if (!spot) return;
+    if (frame && playing && away && !held && !sideBySide()) {
+      lift();
+      if (!avoid()) drop();
+    } else drop();
+  }
+  function close(focus) {
+    command("pauseVideo");
+    playing = false;
+    held = true;
+    drop();
+    if (focus) (before && document.contains(before) ? before : frame).focus({ preventScroll: true });
+  }
   if (box) {
+    spot = node("div", "lr-spot");
+    box.parentNode.insertBefore(spot, box);
+    spot.appendChild(box);
+    bar = node("div", "lr-pip");
+    bar.hidden = true;
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Video player");
+    var when = node("span", "lr-pt", episode);
+    var back = node("button", "lr-link", "Back to video"), shut = node("button", "lr-x");
+    back.type = shut.type = "button";
+    shut.setAttribute("aria-label", "Close player");
+    shut.innerHTML = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M1 1l10 10M11 1L1 11" stroke="currentColor" stroke-width="1.6"/></svg>';
+    bar.appendChild(when); bar.appendChild(back); bar.appendChild(shut);
+    $("main").appendChild(bar);
+    back.addEventListener("click", function () {
+      held = true;
+      drop();
+      spot.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" });
+      frame.focus({ preventScroll: true });
+    });
+    shut.addEventListener("click", function () { close(true); });
+    document.addEventListener("keydown", function (ev) { if (floating && ev.key === "Escape") close(bar.contains(document.activeElement)); });
+    document.addEventListener("focusin", function (ev) { if (!bar.contains(ev.target)) before = ev.target; place(); });
+    new IntersectionObserver(function (es) {
+      away = !es[es.length - 1].isIntersecting;
+      if (!away) held = false;
+      place();
+    }).observe(spot);
+    var later = false;
+    var soon = function () { if (!later) { later = true; requestAnimationFrame(function () { later = false; place(); }); } };
+    window.addEventListener("scroll", soon, { passive: true });
+    window.addEventListener("resize", soon);
+    document.addEventListener("input", soon);
+    document.addEventListener("toggle", soon, true);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", soon);
+    if (wide.addEventListener) wide.addEventListener("change", soon);
+
     // From a task's page, "Shown in the video at m:ss": the player starts there.
     var at = /^#t=(\d{1,5})$/.exec(location.hash), start = at ? Number(at[1]) : 0;
-    if (at) box.scrollIntoView({ block: "center" });
+    if (at) spot.scrollIntoView({ block: "center" });
     $("a", box).addEventListener("click", function (ev) { ev.preventDefault(); play(start); });
     all("[data-t]").forEach(function (a) {
-      a.addEventListener("click", function (ev) { ev.preventDefault(); play(Number(a.getAttribute("data-t"))); box.scrollIntoView({ block: "nearest" }); });
+      a.addEventListener("click", function (ev) { ev.preventDefault(); play(Number(a.getAttribute("data-t"))); spot.scrollIntoView({ block: "nearest" }); });
     });
-    // The player reports its time; most of the way through counts as watched.
+    // The player reports its state and time; most of the way through counts as watched.
     window.addEventListener("message", function (ev) {
-      if (ev.origin !== "https://www.youtube-nocookie.com" || marked || typeof ev.data !== "string") return;
+      if (ev.origin !== YT || !frame || ev.source !== frame.contentWindow || typeof ev.data !== "string") return;
       var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      var info = m && m.info;
-      if (!info) return;
+      var info = m && m.info, s = m && m.event === "onStateChange" ? info : info && info.playerState;
+      if (typeof s === "number") {
+        // 1 is playing and 3 buffering; paused (2), ended (0) and cued do not float.
+        playing = s === 1 || s === 3;
+        place();
+      }
+      if (!info || typeof info !== "object") return;
+      if (typeof info.currentTime === "number") when.textContent = episode + " at " + mmss(info.currentTime);
       var ended = info.playerState === 0, near = info.duration > 0 && info.currentTime / info.duration > 0.9;
-      if ((ended || near) && progress.watched.indexOf(episode) < 0) { marked = true; markWatched(true); }
+      if (!marked && (ended || near) && progress.watched.indexOf(episode) < 0) { marked = true; markWatched(true); }
     });
   }
 })();

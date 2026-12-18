@@ -749,6 +749,263 @@ def check_episode(browser):
         if page.evaluate("localStorage.getItem('qed-learn:lean-4-from-scratch:signin-note')"):
             failures.append(f"task page, {who}: the guest's one note is used up")
         ctx.close()
+    check_layout(browser)
+    check_corner(browser)
+
+
+# A stand-in for the YouTube embed: it answers the iframe API's messages as the real player does,
+# with no request leaving the machine. play() and pause() drive it from the test.
+STUB_PLAYER = """<!doctype html><body style="margin:0;background:#334"><script>
+var state = -1, at = 0; window.cmds = [];
+function send(info) { parent.postMessage(JSON.stringify({event: "infoDelivery", info: info}), "*"); }
+function set(s) { state = s; send({playerState: s, currentTime: at, duration: 600}); }
+window.play = function () { set(1); }; window.pause = function () { set(2); };
+setInterval(function () { if (state === 1) { at += 0.25; send({currentTime: at, duration: 600}); } }, 250);
+addEventListener("message", function (e) {
+  var m = JSON.parse(e.data);
+  if (m.event === "listening") set(1);
+  if (m.event === "command") { cmds.push(m.func); if (m.func === "pauseVideo") set(2); if (m.func === "playVideo") set(1); }
+});
+</script>"""
+YOUTUBE = re.compile(r"^https?://([^/]*\.)?(youtube(-nocookie)?\.com|ytimg\.com|googlevideo\.com)/")
+
+
+def stub_player(ctx):
+    """Every request to YouTube, counted; the embed gets the stand-in."""
+    hits = []
+    def answer(r):
+        hits.append(r.request.url)
+        r.fulfill(status=200, content_type="text/html", body=STUB_PLAYER)
+    ctx.route(YOUTUBE, answer)
+    return hits
+
+
+def player_frame(page):
+    return next(f for f in page.frames if "/embed/" in f.url)
+
+
+RECTS = """() => {
+  const r = (s) => { const e = document.querySelector(s); return e && e.getBoundingClientRect().toJSON(); };
+  return {video: r('.lr-video'), task: r('.lr-task'), title: r('.lr-task .lr-tt'), h1: r('.lr-page h1'),
+          meta: r('.lr-page > .lr-meta'), tasks: r('.lr-tasks'), work: r('.lr-work')};
+}"""
+
+
+def check_layout(browser):
+    """Side by side (spec section 2): a switch at 1200 px and wider, the title and facts across
+    the full width, the first task row level with the video, and the choice kept."""
+    ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, bypass_csp=True)
+    hits = stub_player(ctx)
+    page = ctx.new_page()
+    page.route("**/progress*", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(
+        {"watched": [], "done": [], "open": [], "quizzes": [], "parts": [], "signed_in": False})))
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    page.evaluate("localStorage.clear()")
+    page.reload(wait_until="networkidle")
+    switch = page.locator(".lr-top [role=group][aria-label=Layout]")
+    if not switch.is_visible():
+        failures.append("layout: no switch at 1280 px")
+        ctx.close()
+        return
+    if page.get_attribute(".lr-lay button[value=stacked]", "aria-pressed") != "true":
+        failures.append("layout: Stacked is not the first choice")
+    page.click("text=Side by side")
+    page.wait_for_timeout(200)
+    for width in (1280, 1440):
+        page.set_viewport_size({"width": width, "height": 900})
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(200)
+        r = page.evaluate(RECTS)
+        if abs(r["task"]["top"] - r["video"]["top"]) > 1 or abs(r["title"]["top"] - r["video"]["top"]) > 4:
+            failures.append(f"layout {width}: the first task row is not level with the video: {r['task']['top']}, {r['title']['top']} against {r['video']['top']}")
+        if not (r["tasks"]["left"] > r["video"]["right"] and r["video"]["width"] / r["work"]["width"] > 0.5):
+            failures.append(f"layout {width}: the video and the tasks are not side by side: {r}")
+        if (r["meta"]["bottom"] > r["video"]["top"] or r["h1"]["right"] <= r["tasks"]["left"]
+                or abs(r["meta"]["width"] - r["work"]["width"]) > 1):
+            failures.append(f"layout {width}: the title and facts do not run across both columns: {r}")
+        page.evaluate("window.scrollTo(0, 700)")
+        page.wait_for_timeout(200)
+        top = page.evaluate("document.querySelector('.lr-video').getBoundingClientRect().top")
+        if not 0 <= top <= 40:
+            failures.append(f"layout {width}: the video does not stay at the top while the tasks scroll: {top}")
+        if page.evaluate("document.documentElement.scrollWidth - innerWidth") > 0:
+            failures.append(f"layout {width}: the page scrolls sideways")
+    if page.evaluate("localStorage.getItem('qed-learn:layout')") != "side":
+        failures.append("layout: the choice is not stored")
+    # A playing video does not float beside the tasks: it is already in view.
+    page.evaluate("window.scrollTo(0, 0)")
+    page.click(".lr-video a")
+    page.wait_for_selector(".lr-video iframe")
+    page.wait_for_timeout(500)
+    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    page.wait_for_timeout(400)
+    if page.locator(".lr-float").count():
+        failures.append("layout: the corner player appears beside the tasks")
+    # Every episode with tasks opens side by side: without a video, and with questions, a registry
+    # trace or a pull request. One without tasks has no switch and stays stacked.
+    for code in ["1.3", "0.3", "0.2", "4.5", "M.7"]:
+        page.goto(base + COURSE + "/" + code, wait_until="networkidle")
+        if not page.locator(".lr-page.lr-sbs").count():
+            failures.append(f"layout {code}: the stored choice does not apply")
+        if page.evaluate("document.documentElement.scrollWidth - innerWidth") > 0:
+            failures.append(f"layout {code}: the page scrolls sideways side by side")
+        r = page.evaluate(RECTS)
+        if r["tasks"] and abs(r["task"]["top"] - r["video"]["top"]) > 1:
+            failures.append(f"layout {code}: the first task row is not level with the video")
+    page.goto(base + COURSE + "/1.1", wait_until="networkidle")
+    if page.locator(".lr-lay").count() or page.locator(".lr-sbs").count():
+        failures.append("layout 1.1: an episode without tasks offers the switch")
+    # Below 1200 px the switch is hidden and the page is stacked.
+    page.set_viewport_size({"width": 1100, "height": 900})
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    if switch.is_visible() or page.evaluate("getComputedStyle(document.querySelector('.lr-work')).display") == "grid":
+        failures.append("layout: below 1200 px the switch shows or the page is not stacked")
+    ctx.close()
+    # Without a script there is no switch, and the page is stacked.
+    ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, java_script_enabled=False)
+    page = ctx.new_page()
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    if page.locator(".lr-lay").count() or page.evaluate("getComputedStyle(document.querySelector('.lr-work')).display") == "grid":
+        failures.append("layout: without a script there is a switch or two columns")
+    ctx.close()
+    if any(not YOUTUBE.match(h) or "/embed/" not in h for h in hits):
+        failures.append(f"layout: a request to YouTube other than the embed: {hits}")
+
+
+FLOAT = """() => {
+  const v = document.querySelector('.lr-video'), bar = document.querySelector('.lr-pip');
+  const on = v.classList.contains('lr-float') && !bar.hidden;
+  const a = v.getBoundingClientRect(), b = bar.getBoundingClientRect();
+  return {on, top: a.top, left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: b.bottom,
+          width: a.width, mark: !!v.querySelector('iframe[data-mark]'), anim: getComputedStyle(v).animationName,
+          spot: document.querySelector('.lr-spot').getBoundingClientRect().height, focus: document.activeElement.tagName};
+}"""
+AWAY = "() => { const s = document.querySelector('.lr-spot'); window.scrollTo(0, s.getBoundingClientRect().bottom + scrollY + 40); }"
+
+
+def check_corner(browser):
+    """The corner player (spec section 4), with a stand-in for YouTube: nothing loads before
+    play; the same iframe floats while it plays and its place is out of view, and comes back."""
+    for width, height in [(1280, 900), (390, 844)]:
+        for motion in ["no-preference", "reduce"]:
+            where = f"corner player {width} {motion}"
+            ctx = new_browser_context(browser, viewport={"width": width, "height": height}, bypass_csp=True,
+                                      reduced_motion=motion)
+            hits = stub_player(ctx)
+            page = ctx.new_page()
+            page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+            page.evaluate("localStorage.clear()")
+            if hits:
+                failures.append(f"{where}: YouTube is asked before play: {hits}")
+            page.click(".lr-video a")
+            page.wait_for_selector(".lr-video iframe")
+            page.wait_for_timeout(600)
+            page.evaluate("document.querySelector('.lr-video iframe').dataset.mark = '1'")
+            spot = page.evaluate("document.querySelector('.lr-spot').getBoundingClientRect().height")
+            if page.evaluate(FLOAT)["on"]:
+                failures.append(f"{where}: the player floats while its place is in view")
+            page.evaluate(AWAY)
+            page.wait_for_timeout(400)
+            f = page.evaluate(FLOAT)
+            want = 300 if width > 600 else 200
+            if not f["on"] or not f["mark"] or abs(f["width"] - want) > 1 or abs(f["spot"] - spot) > 1:
+                failures.append(f"{where}: the same player does not float at {want} px, holding its place: {f}")
+            if f["right"] > width - 15 or f["bottom"] > height - 15:
+                failures.append(f"{where}: the player is not inside the corner: {f}")
+            if motion == "reduce":
+                page.screenshot(path=f"{out}/corner-{width}.png")
+            if (f["anim"] == "none") != (motion == "reduce"):
+                failures.append(f"{where}: the player's motion is {f['anim']}")
+            # The corner controls follow the page content in focus order.
+            page.focus(".lr-next a")
+            page.keyboard.press("Tab")
+            if page.evaluate("document.activeElement.textContent") != "Back to video":
+                failures.append(f"{where}: Back to video does not follow the page in focus order")
+            page.keyboard.press("Tab")
+            if page.evaluate("document.activeElement.getAttribute('aria-label')") != "Close player":
+                failures.append(f"{where}: the close button is not next, named Close player")
+            # Escape closes it: paused and back in its place.
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+            f = page.evaluate(FLOAT)
+            if f["on"] or not f["mark"] or "pauseVideo" not in player_frame(page).evaluate("cmds"):
+                failures.append(f"{where}: Escape does not pause and return the player: {f}")
+            if f["focus"] == "BODY":
+                failures.append(f"{where}: focus is lost after Escape")
+            # A paused video does not float.
+            page.evaluate("window.scrollTo(0, 0)")
+            page.wait_for_timeout(300)
+            page.evaluate(AWAY)
+            page.wait_for_timeout(400)
+            if page.evaluate(FLOAT)["on"]:
+                failures.append(f"{where}: a paused video floats")
+            # Played again: Back to video scrolls up, and the player is in its place with focus.
+            page.evaluate("window.scrollTo(0, 0)")
+            page.wait_for_timeout(300)
+            player_frame(page).evaluate("play()")
+            page.evaluate(AWAY)
+            page.wait_for_timeout(400)
+            if not page.evaluate(FLOAT)["on"]:
+                failures.append(f"{where}: the player does not float again when played")
+            page.click(".lr-pip >> text=Back to video")
+            page.wait_for_timeout(900)
+            f = page.evaluate(FLOAT)
+            if f["on"] or f["top"] < 0 or f["top"] > height or f["focus"] != "IFRAME":
+                failures.append(f"{where}: Back to video does not bring the player back into view: {f}")
+            # The close button pauses it and puts it back.
+            page.evaluate(AWAY)
+            page.wait_for_timeout(400)
+            page.get_by_role("button", name="Close player").click()
+            page.wait_for_timeout(300)
+            f = page.evaluate(FLOAT)
+            if f["on"] or player_frame(page).evaluate("cmds").count("pauseVideo") < 2 or not f["mark"]:
+                failures.append(f"{where}: Close player does not pause and return the player: {f}")
+            if len(hits) != 1:
+                failures.append(f"{where}: the player loaded {len(hits)} times, expected once")
+            ctx.close()
+    check_corner_keyboard(browser)
+
+
+def check_corner_keyboard(browser):
+    """On a phone with the keyboard open, the corner player stays above the keyboard and never
+    covers the Check button of the task being written. The keyboard is a smaller visual viewport."""
+    ctx = new_browser_context(browser, viewport={"width": 390, "height": 844}, bypass_csp=True,
+                              has_touch=True, is_mobile=True, reduced_motion="reduce")
+    stub_player(ctx)
+    ctx.add_init_script("""(() => {
+      const keys = 330, listeners = [];
+      const vv = {get height() { return innerHeight - keys; }, offsetTop: 0, width: innerWidth, scale: 1,
+                  addEventListener: (t, f) => listeners.push(f), removeEventListener() {}};
+      Object.defineProperty(window, 'visualViewport', {get: () => vv});
+    })()""")
+    page = ctx.new_page()
+    page.goto(base + COURSE + "/1.2", wait_until="networkidle")
+    page.click(".lr-video a")
+    page.wait_for_selector(".lr-video iframe")
+    page.wait_for_timeout(500)
+    page.focus("#lr-p1")
+    visible = page.evaluate("innerHeight") - 330
+    covered, floated = [], 0
+    send = page.evaluate("document.querySelector('#task-1 [data-send]').getBoundingClientRect().top + scrollY")
+    # Scroll the button through the visible part, from below the keyboard's edge to the top.
+    for y in range(int(send - visible), int(send) + 1, 24):
+        page.evaluate(f"window.scrollTo(0, {y})")
+        page.wait_for_timeout(120)
+        f = page.evaluate(FLOAT)
+        b = page.evaluate("document.querySelector('#task-1 [data-send]').getBoundingClientRect().toJSON()")
+        if not f["on"]:
+            continue
+        floated += 1
+        if f["bottom"] > visible - 15:
+            covered.append(f"behind the keyboard at {y}: {f['bottom']}")
+        if b["bottom"] > 0 and b["top"] < visible and not (
+                f["bottom"] <= b["top"] or f["top"] >= b["bottom"] or f["right"] <= b["left"] or f["left"] >= b["right"]):
+            covered.append(f"over Check at {y}: player {f['top']}-{f['bottom']}, button {b['top']}-{b['bottom']}")
+    if covered:
+        failures.append("corner player, phone keyboard: " + "; ".join(covered[:3]))
+    if not floated:
+        failures.append("corner player, phone keyboard: the player never floated while the task was in view")
+    ctx.close()
 
 
 def new_browser_context(browser, **options):
