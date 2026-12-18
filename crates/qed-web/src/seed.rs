@@ -238,18 +238,21 @@ impl Writer {
 
     async fn environments(&mut self) -> anyhow::Result<()> {
         let k436 = json!([
-            {"name": "Lean default", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
-            {"name": "Lean paranoid", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
+            {"name": "lean-default", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
+            {"name": "lean-paranoid", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
             {"name": "nanoda", "version": "0.4.17", "family": "nanoda", "counts": true, "own": false},
             {"name": "lean4lean", "version": "4.36.0", "family": "lean4lean", "counts": true, "own": false},
             {"name": "con-leche", "version": "4.36.0", "family": "con", "counts": true, "own": false},
             {"name": "con-ron", "version": "4.36.0", "family": "con", "counts": true, "own": false}
         ]);
         let k4331 = json!([
-            {"name": "Lean default", "version": "4.33.1", "family": "lean", "counts": true, "own": true},
-            {"name": "Lean paranoid", "version": "4.33.1", "family": "lean", "counts": true, "own": true},
-            {"name": "nanoda", "version": "0.4.15", "family": "nanoda", "counts": false, "own": false},
-            {"name": "lean4lean", "version": "4.33.1", "family": "lean4lean", "counts": true, "own": false}
+            {"name": "lean-4.33.1", "version": "4.33.1", "family": "lean", "counts": true, "own": true},
+            {"name": "lean4lean-4.33.1", "version": "61ff34d", "family": "lean4lean", "counts": true, "own": false},
+            {"name": "lean-default-4.36", "version": "4.36.0", "family": "lean", "counts": false, "own": false},
+            {"name": "lean-paranoid-4.36", "version": "4.36.0", "family": "lean", "counts": false, "own": false},
+            {"name": "nanoda-4.36", "version": "0.4.17", "family": "nanoda", "counts": false, "own": false},
+            {"name": "con-leche-4.36", "version": "4.36.0", "family": "con", "counts": false, "own": false},
+            {"name": "con-ron-4.36", "version": "4.36.0", "family": "con", "counts": false, "own": false}
         ]);
         let envs = [
             (
