@@ -454,13 +454,18 @@ GitHub login. An owner's page says **Claimed** by @handle once its person signs 
 
 ## Following and Home
 
-Every `/@handle` page has **Follow**, with the number of followers beside it; the script turns it
-into **Following** for someone who follows the page already. `/home` is **New from what you
-follow**: the results first verified in the past 30 days in the repositories of the followed
-accounts and owners, one group per project and day. A group's heading is `owner / project` with
-**{n} new results · {date}**, then three of Explore's cards and **All of {project}**. With nothing
-to show, Home lists the owners with the most verified results, each with **Follow**. When signed
-in, the mark leads to Home.
+Every profile has **Follow**, with the number of followers beside it; the script turns it into
+**Following** for someone who follows the page already. Signed in, `/` is Home, and `/home`
+redirects there. Home has three columns, in the document shell. On the left, **Your work**: the
+account, **Your projects** with the kernel strip of each one's latest run, its counts and the date
+QED last checked it, then **Recent runs** with their outcome in words (Passed, Rejected by one
+kernel, Failed to build, QED fault, Queued, Running), and **Verify a repository**. In the middle,
+the feed in three tabs with their own addresses: **Following** (`/`), **New across QED**
+(`/?feed=all`) and **Your activity** (`/?feed=you`), paged by **Show older**. An account that
+follows nobody opens on New across QED. On the right, the registry: the verified count, **People
+to follow** with **Follow** or **Follow back**, **Most used in 30 days** and **Fields**. Below 768
+px the columns stack: search, your projects and runs in a row that scrolls sideways, the feed, the
+registry. When signed in, the mark leads to Home.
 
 ## Discussions and forks
 
@@ -573,7 +578,7 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | Resource | Maximum, enforced by the landing test |
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
-| Shared stylesheet | 80,000 bytes uncompressed |
+| Shared stylesheet | 91,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |
 | Desktop still at 1× | 260,000 bytes |

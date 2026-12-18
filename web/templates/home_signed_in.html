@@ -1,0 +1,100 @@
+{% extends "layout.html" %}
+{% block root %}qed-profile{% endblock %}
+{% block content %}
+  <div class="hm qa-gutter">
+    <h1 class="sr-only">Home</h1>
+    <form class="hm-search" role="search" action="/explore" method="get">
+      <label class="sr-only" for="hm-q">Search verified Lean results</label>
+      <input id="hm-q" name="q" type="search" placeholder="Theorem name or keywords" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
+      <button type="submit">Search</button>
+    </form>
+    <aside class="hm-work" aria-label="Your work">
+      <a class="hm-me" href="{{ page }}">{% if let Some(src) = me.src %}<img class="hm-av" src="{{ src }}" alt="" width="40" height="40">{% else %}<span class="hm-av pf-initials pf-h{{ me.hue }}" aria-hidden="true">{{ me.initials }}</span>{% endif %}<span><b>{{ name }}</b><span class="hm-sub">@{{ handle }} · {{ verified }} verified</span></span></a>
+      <div class="hm-row" role="region" aria-label="Your projects and runs" tabindex="0">
+        <h2>Your projects</h2>
+        {%- if projects.is_empty() %}
+        <p class="pf-caption">No projects yet.</p>
+        {%- else %}
+        <ul class="hm-list">
+          {%- for p in projects %}
+          <li>{% if let Some(h) = p.href %}<a href="{{ h }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}<span class="hm-sub">{% if let Some(s) = p.strip %}{{ s|safe }}{% endif %}{% if let Some(w) = p.waiting %}<span class="hm-{{ w.tone }}">{{ w.text }}</span> · {% endif %}{{ p.counts }}{% if let Some(c) = p.checked %} · checked <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></li>
+          {%- endfor %}
+          {%- if let Some(a) = all_projects %}
+          <li><a href="{{ page }}/projects">{{ a }}</a></li>
+          {%- endif %}
+        </ul>
+        {%- endif %}
+        {%- if !runs.is_empty() %}
+        <h2>Recent runs</h2>
+        <ul class="hm-list">
+          {%- for r in runs %}
+          <li>{% if let Some(h) = r.href %}<a href="{{ h }}">{{ r.label }}</a>{% else %}{{ r.label }}{% endif %}<span class="hm-sub">{% if let Some(s) = r.strip %}{{ s|safe }}{% endif %}<span class="hm-{{ r.outcome.tone }}">{{ r.outcome.text }}</span> · <time datetime="{{ r.iso }}">{{ r.day }}</time></span></li>
+          {%- endfor %}
+        </ul>
+        {%- endif %}
+      </div>
+      <a class="hm-btn" href="/workspace">Verify a repository</a>
+    </aside>
+    <main id="main" tabindex="-1" class="hm-feed">
+      <nav class="pf-tabs" aria-label="Feed">
+        {%- for t in tabs %}
+        <a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}</a>
+        {%- endfor %}
+      </nav>
+      {%- for t in tabs %}{% if t.current %}
+      <h2 class="sr-only">{{ t.label }}</h2>
+      {%- endif %}{% endfor %}
+      {%- if items.is_empty() %}
+      <p class="pf-caption hm-empty">{{ empty }}</p>
+      {%- else %}
+      <ol class="hm-events">
+        {%- for i in items %}
+        <li>
+          <div class="hm-evh"><span class="hm-av pf-initials pf-h{{ i.avatar.hue }}" aria-hidden="true">{{ i.avatar.initials }}</span><p>{{ i.view.html|safe }} <time datetime="{{ i.view.iso }}">{{ i.view.day }}</time></p></div>
+          {%- if !i.cards.is_empty() %}
+          <ol class="xp-list">
+            {%- for c in i.cards %}
+            {% include "parts/explore_card.html" %}
+            {%- endfor %}
+          </ol>
+          {%- endif %}
+          {%- if let Some(m) = i.more %}
+          <p class="hm-more"><a href="{{ m.1 }}">{{ m.0 }} <span aria-hidden="true">→</span></a></p>
+          {%- endif %}
+        </li>
+        {%- endfor %}
+      </ol>
+      {%- endif %}
+      {%- if let Some(href) = older %}
+      <p class="pf-next"><a href="{{ href }}" rel="next">Show older <span aria-hidden="true">→</span></a></p>
+      {%- endif %}
+    </main>
+    <aside class="hm-reg" aria-label="Registry">
+      <p class="hm-list hm-count"><b>{{ registry_count }}</b><span class="hm-sub">{{ registry_label }}{% if let Some(c) = counted %} · counted <time datetime="{{ c.1 }}">{{ c.0 }}</time>{% endif %}</span></p>
+      {%- if !suggestions.is_empty() %}
+      <h2>People to follow</h2>
+      <ul class="hm-list">
+        {%- for s in suggestions %}
+        <li class="hm-sug"><span class="hm-av pf-initials pf-h{{ s.avatar.hue }}" aria-hidden="true">{{ s.avatar.initials }}</span><a href="{{ s.page }}"><b>@{{ s.handle }}</b><span class="hm-sub">{{ s.about }}</span></a><form method="post" action="/follows" class="pf-follow"><input type="hidden" name="handle" value="{{ s.handle }}"><input type="hidden" name="follow" value="1"><input type="hidden" name="back" value="/"><button type="submit" aria-label="{% if s.back %}Follow back{% else %}Follow{% endif %} {{ s.handle }}">{% if s.back %}Follow back{% else %}Follow{% endif %}</button></form></li>
+        {%- endfor %}
+      </ul>
+      {%- endif %}
+      {%- if !rising.is_empty() %}
+      <h2>Most used in 30 days</h2>
+      <ol class="hm-list">
+        {%- for r in rising %}
+        <li><a href="{{ r.href }}">{{ r.name_html|safe }}</a><span class="hm-sub">{{ r.about }}</span></li>
+        {%- endfor %}
+      </ol>
+      {%- endif %}
+      {%- if !fields.is_empty() %}
+      <h2>Fields</h2>
+      <ul class="hm-list hm-fields">
+        {%- for f in fields %}
+        <li><a href="{{ f.1 }}">{{ f.0 }}</a><span class="hm-sub">{{ f.2 }}</span></li>
+        {%- endfor %}
+      </ul>
+      {%- endif %}
+    </aside>
+  </div>
+{% endblock %}

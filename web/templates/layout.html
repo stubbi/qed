@@ -53,9 +53,11 @@
   <p class="qd-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
   {%- endif %}
   {% include "parts/document_header.html" %}
+  {%- block content %}
   <main id="main" tabindex="-1"{% block main_class %}{% endblock %}>
 {% block main %}{% endblock %}
   </main>
+  {%- endblock %}
   {% include "parts/document_footer.html" %}
 </div>
 <script src="{{ chrome.js }}" defer></script>

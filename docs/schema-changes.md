@@ -3,6 +3,23 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0428_signed_in_home.sql (site, 18 Dec 2026)
+
+What the signed-in home at `/` reads (`crates/qed-web/src/pages/feed.rs`), each inside one project
+or along one index, so that a request does not grow with the size of QED.
+
+- `web_owner_stats`, a materialized view: per GitHub owner, `verified` (summed over its public
+  projects from `web_project_stats`) and `field` (the top-level field of its largest project).
+  Refreshed after `web_project_stats` with the summary views (`stats::VIEWS`); the site gets
+  MAINTAIN on it, the worker only reads it. People to follow walk `web_owner_stats_verified`,
+  largest first, until three are found that the account does not follow.
+- `web_builds_project_recent` on `builds (project_id, created_at desc)` and
+  `web_verifications_build_recent` on `verifications (build_id, finished_at desc)`: a project's
+  newest builds and each build's newest runs, for Recent runs.
+- `web_candidates_project_recent` on `candidates (project_id, updated_at desc)` where a project is
+  set, and `web_candidates_project_waiting` on the same columns where the candidate is queued or
+  running: runs recorded against a candidate, and projects waiting for a run.
+
 ## 0427_profile_summary.sql (site, 18 Dec 2026)
 
 What a profile reads for its numbers and its most used results (`qed_core::read::owners`), per

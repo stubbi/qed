@@ -28,6 +28,44 @@ async fn get(a: &App, path: &str, cookie: &str) -> Resp {
     .await
 }
 
+/// An account with a session, and the cookie that carries it.
+async fn signed_in(db: &Db, handle: &str, token: &str) -> (uuid::Uuid, String) {
+    let id = account(db, handle).await;
+    let secret = qed_core::sha256_hex(token.as_bytes());
+    qed_core::db::signin::start_session(
+        &db.pool,
+        id,
+        &qed_core::sha256_hex(token.as_bytes()),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .unwrap();
+    (id, format!("__Host-qed-workspace={secret}"))
+}
+
+/// The three columns of the signed-in home, and its size.
+fn assert_home(r: &Resp) {
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(
+        r.body
+            .contains("<aside class=\"hm-work\" aria-label=\"Your work\">")
+    );
+    assert!(r.body.contains("<main id=\"main\""));
+    assert!(
+        r.body
+            .contains("<aside class=\"hm-reg\" aria-label=\"Registry\">")
+    );
+    assert!(r.body.contains("<meta name=\"robots\" content=\"noindex"));
+    assert!(r.bytes < 49_152, "home HTML: {} bytes", r.bytes);
+}
+
+fn current_tab(body: &str) -> &str {
+    let i = body.find("aria-current=\"page\">").expect("a current tab") + 20;
+    &body[i..i + body[i..].find('<').expect("label end")]
+}
+
 #[tokio::test]
 async fn following_fills_home_and_the_mark_leads_there() {
     let Some(db) = fresh_db().await else {
@@ -35,40 +73,41 @@ async fn following_fills_home_and_the_mark_leads_there() {
         return;
     };
     let a = app(&db.pool).await;
-    let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into identities (kind, handle, display_name) values ('person', 'qed:reader', 'Reader') returning id",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    let secret = "ab".repeat(32);
-    qed_core::db::signin::start_session(
-        &db.pool,
-        id,
-        &qed_core::sha256_hex(b"token"),
-        &qed_core::sha256_hex(secret.as_bytes()),
-        None,
-    )
-    .await
-    .unwrap();
-    let me = format!("__Host-qed-workspace={secret}");
+    let (id, me) = signed_in(&db, "reader", "token").await;
 
-    assert_eq!(
-        get(&a, "/home", "").await.headers[header::LOCATION],
-        "/auth"
-    );
-    let home = get(&a, "/home", &me).await;
-    assert_eq!(home.status, StatusCode::OK);
-    assert_eq!(home.headers[header::CACHE_CONTROL], "private, no-store");
-    assert!(home.body.contains("You follow nobody yet"));
+    // Home moved to `/`.
+    for cookie in ["", me.as_str()] {
+        let old = get(&a, "/home", cookie).await;
+        assert_eq!(old.status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(old.headers[header::LOCATION], "/");
+    }
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    // Someone new follows nobody: New across QED opens, and it has results.
+    assert_eq!(current_tab(&home.body), "New across QED");
+    assert!(home.body.contains("class=\"xp-card\""));
+    assert!(home.body.contains("No projects yet."));
     assert!(
-        home.body.contains("href=\"/leanprover-community\""),
+        home.body
+            .contains("href=\"/workspace\">Verify a repository</a>")
+    );
+    // People to follow are there while the feed has events.
+    assert!(home.body.contains("People to follow"));
+    assert!(
+        home.body
+            .contains("name=\"handle\" value=\"leanprover-community\"><input type=\"hidden\" name=\"follow\" value=\"1\"><input type=\"hidden\" name=\"back\" value=\"/\">"),
         "owners are suggested"
     );
-
-    // The mark leads Home when signed in, and to the registry otherwise.
-    assert_eq!(get(&a, "/", &me).await.headers[header::LOCATION], "/home");
-    assert_eq!(get(&a, "/", "").await.status, StatusCode::OK);
+    assert!(home.body.contains("verified Lean results"));
+    assert!(
+        home.body
+            .contains("href=\"/explore?field=mathematics\">Mathematics</a>")
+    );
+    // Signed out, `/` is the registry.
+    let landing = get(&a, "/", "").await;
+    assert_eq!(landing.status, StatusCode::OK);
+    assert!(landing.body.contains("<h1>The proof registry</h1>"));
+    assert!(!landing.body.contains("hm-work"));
 
     // An account cannot follow itself, by its handle or by an owner it claimed.
     sqlx::query(
@@ -91,20 +130,29 @@ async fn following_fills_home_and_the_mark_leads_there() {
     let followed = post(
         &a,
         "/follows",
-        "handle=leanprover-community&follow=1&back=%2Fhome",
+        "handle=leanprover-community&follow=1&back=%2F",
         &me,
     )
     .await;
     assert_eq!(followed.status, StatusCode::SEE_OTHER);
-    assert_eq!(followed.headers[header::LOCATION], "/home");
-    let home = get(&a, "/home", &me).await;
-    assert!(
-        home.body.contains("class=\"fd-head\""),
-        "a group for Mathlib"
-    );
-    assert!(home.body.contains("new results"));
+    assert_eq!(followed.headers[header::LOCATION], "/");
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    assert_eq!(current_tab(&home.body), "Following");
+    assert!(home.body.contains("new results verified in"));
+    assert!(home.body.contains("leanprover-community/mathlib4"));
     assert!(home.body.contains("class=\"xp-card\""));
-    assert!(home.body.contains("All from @leanprover-community"));
+    assert!(
+        !home
+            .body
+            .contains("name=\"handle\" value=\"leanprover-community\""),
+        "an owner you follow is not suggested"
+    );
+    for (tab, label) in [("all", "New across QED"), ("you", "Your activity")] {
+        let r = get(&a, &format!("/?feed={tab}"), &me).await;
+        assert_home(&r);
+        assert_eq!(current_tab(&r.body), label);
+    }
 
     let who = get(&a, "/auth/me", &me).await;
     assert!(
@@ -155,18 +203,89 @@ async fn following_fills_home_and_the_mark_leads_there() {
         local.headers[header::LOCATION],
         "/explore?q=Lean%20proof#results"
     );
-    assert!(
-        get(&a, "/home", &me)
-            .await
-            .body
-            .contains("You follow nobody yet")
-    );
+    assert_eq!(current_tab(&get(&a, "/", &me).await.body), "New across QED");
 
     // Without a session, following asks to sign in.
     assert_eq!(
         post(&a, "/follows", "handle=x&follow=1", "").await.headers[header::LOCATION],
         "/auth"
     );
+    db.drop().await;
+}
+
+/// The left column: the projects of the owners an account claimed and of its own, their runs in
+/// words with their kernel strips; and Your activity for a project published on QED.
+#[tokio::test]
+async fn home_shows_your_projects_and_their_runs() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let (id, me) = signed_in(&db, "maintainer", "token-m").await;
+    sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ('leanprover-community', $1, '88')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A later run of Mathlib that one kernel rejected.
+    sqlx::query(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+             started_at, finished_at, result, kernels, attestation, attestation_sha256, runner, kind)
+         select candidate_id, build_id, environment_id, verifier_version,
+                now() - interval '1 hour', now(), 'fail',
+                (select jsonb_agg(case when k->>'name' = 'nanoda'
+                                       then jsonb_set(k, '{verdict}', '\"rejected\"') else k end)
+                 from jsonb_array_elements(kernels) k),
+                attestation, md5(random()::text), 'qed', kind
+         from verifications v
+         where v.build_id = (select b.id from builds b join projects p on p.id = b.project_id
+                             where p.slug = 'mathlib' and b.toolchain = 'leanprover/lean4:v4.36.0')
+         limit 1",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A project waiting for its first run.
+    sqlx::query(
+        "insert into candidates (source_id, external_id, kind, project_id, state)
+         select source_id, 'waiting-1', 'build', id, 'queued' from projects where slug = 'mathlib'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let home = get(&a, "/", &me).await;
+    assert_home(&home);
+    assert!(!home.body.contains("No projects yet."));
+    assert!(home.body.contains("leanprover-community/mathlib4"));
+    assert!(home.body.contains("Recent runs"));
+    assert!(
+        home.body.contains("Rejected by one kernel"),
+        "{}",
+        home.body
+    );
+    assert!(
+        home.body.contains("class=\"k rej\""),
+        "the strip shows the rejection"
+    );
+    assert!(home.body.contains("Passed"));
+    assert!(home.body.contains(" · checked <time"));
+    assert!(home.body.contains("<span class=\"hm-wait\">Queued</span>"));
+
+    // An account whose own QED project has a passing run sees it in Your activity.
+    let (author, cookie) = signed_in(&db, "author", "token-a").await;
+    sqlx::query("update projects set owner_id = $1 where slug = 'qed-dev-examples'")
+        .bind(author)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let you = get(&a, "/?feed=you", &cookie).await;
+    assert_home(&you);
+    assert_eq!(current_tab(&you.body), "Your activity");
+    assert!(you.body.contains("new results verified in"), "{}", you.body);
+    assert!(you.body.contains("qed-dev-examples"));
     db.drop().await;
 }
 

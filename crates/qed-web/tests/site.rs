@@ -659,6 +659,7 @@ async fn the_site_the_api_and_mcp() {
             Read::Projects,
             vec!["web_projects_repo_owner", "web_projects_owner"],
         ),
+        (Read::Checked, vec!["web_project_checks_key"]),
     ];
     for (read, indexes) in profile_plans {
         let plan = profile_plan(&mut conn, read, "leanprover-community", someone)
@@ -693,6 +694,28 @@ async fn the_site_the_api_and_mcp() {
     ] {
         sqlx::query(sql).execute(&mut *conn).await.expect(sql);
     }
+    // The left column of Home: each project's newest builds and candidates, never its history.
+    let plan =
+        qed_core::read::verifications::plan_recent_for(&mut conn, "leanprover-community", someone)
+            .await
+            .expect("runs plan");
+    let scans = index_scans(&plan);
+    for index in [
+        "web_projects_repo_owner",
+        "web_projects_owner",
+        "web_builds_project_recent",
+        "web_candidates_project_recent",
+        "web_candidates_project_waiting",
+        "web_verifications_build_recent",
+        "verifications_candidate",
+    ] {
+        assert!(
+            scans.iter().any(|(i, _)| i == index),
+            "Home's runs do not use {index}: {scans:#?}"
+        );
+    }
+    let scanned = seq_scans(&plan);
+    assert!(scanned.is_empty(), "Home's runs scan {scanned:?}:\n{plan}");
     use qed_core::db::follows::{Read as People, plan as people_plan};
     let people_plans = [
         (
@@ -706,6 +729,7 @@ async fn the_site_the_api_and_mcp() {
             "handle =",
         ),
         (People::Following, "follows_pkey", "follower_id ="),
+        (People::Suggestions, "web_owner_stats_verified", ""),
     ];
     for (read, index, cond) in people_plans {
         let plan = people_plan(&mut conn, read, someone, "leanprover-community", "plan-7")
@@ -718,7 +742,15 @@ async fn the_site_the_api_and_mcp() {
         );
         let scanned = seq_scans(&plan);
         assert!(scanned.is_empty(), "{read:?} scans {scanned:?}:\n{plan}");
-        if !matches!(read, People::Following) {
+        if matches!(read, People::Suggestions) {
+            assert!(
+                scans
+                    .iter()
+                    .any(|(i, c)| i == "web_follows_identity_recent" && c.contains("identity_id =")),
+                "suggestions read who follows the account through its index: {scans:#?}"
+            );
+        }
+        if !matches!(read, People::Following | People::Suggestions) {
             assert!(
                 !plan.contains("\"Node Type\":\"Sort\""),
                 "{read:?} sorts before the limit:\n{plan}"

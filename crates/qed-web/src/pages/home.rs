@@ -1,7 +1,8 @@
-//! The registry home: native search and the verified-only database count.
+//! The registry home: native search and the verified-only database count. Signed in, `/` is the
+//! account's home instead (`feed.rs`).
 
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use qed_core::read::{registry, theorems};
@@ -98,18 +99,16 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     posters
 }
 
-pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    // Signed in, the mark leads Home. Only a request with a session cookie asks the database.
+pub async fn get(
+    State(st): State<Shared>,
+    Query(q): Query<super::feed::HomeQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // Signed in, `/` is the account's home. Only a request with a session cookie asks the database.
     if crate::workspace::cookie_digest(&st, &headers).is_some()
-        && crate::auth::current(&st, &headers).await.is_some()
+        && let Some(account) = crate::auth::current(&st, &headers).await
     {
-        let mut r =
-            axum::response::IntoResponse::into_response(axum::response::Redirect::to("/home"));
-        r.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("private, no-store"),
-        );
-        return r;
+        return super::feed::page(&st, &account, &q).await;
     }
     match inner(&st, &headers).await {
         Ok(r) => r,

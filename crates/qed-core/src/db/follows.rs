@@ -1,11 +1,10 @@
-//! Following pages at `/@handle`, and the results Home shows for them
+//! Following pages at `/{handle}`, and the people Home suggests following
 //! (`migrations/0311_native_follows.sql`).
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::read::theorems::{ROW_SELECT, TheoremRow};
-use crate::read::{LISTED_SQL, owners};
+use crate::read::owners;
 
 /// Most handles one account follows.
 pub const MAX_FOLLOWS: i64 = 1000;
@@ -255,6 +254,8 @@ pub enum Read {
     OwnerFollowers,
     /// The people an account follows.
     Following,
+    /// People an account might follow.
+    Suggestions,
 }
 
 /// The plan of `read` for the account `identity` or the login `handle`, as JSON text, for the
@@ -270,12 +271,21 @@ pub async fn plan(
         Read::Followers => followers_sql(true),
         Read::OwnerFollowers => followers_sql(false),
         Read::Following => FOLLOWING_SQL.to_owned(),
+        Read::Suggestions => suggestions_sql(),
     };
     let explain = format!("explain (format json) {sql}");
     let q = sqlx::query_scalar::<_, serde_json::Value>(&explain);
     let q = match read {
         Read::Followers | Read::OwnerFollowers => q.bind(Some(identity)).bind(handle),
         Read::Following => q.bind(identity),
+        Read::Suggestions => {
+            return Ok(q
+                .bind(identity)
+                .bind(3_i64)
+                .fetch_one(conn)
+                .await?
+                .to_string());
+        }
     };
     Ok(q.bind(after)
         .bind(PAGE + 1)
@@ -305,26 +315,77 @@ pub(crate) const OWN_LOGINS: &str = "
     union
     select lower(login) from account_logins where identity_id = $1";
 
-/// Results first verified in the past `days` days in repositories of what `follower` follows:
-/// GitHub owners directly, accounts through the owners they claimed. Newest first.
-pub async fn feed(
+/// Someone the account might follow.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Suggestion {
+    /// An account's handle, or a GitHub owner's login.
+    pub handle: String,
+    /// Verified results of the GitHub owners it is or claimed, and of its own QED projects.
+    pub verified: i64,
+    /// It follows the account.
+    pub follows_you: bool,
+    /// The top-level field of its largest project, such as `mathematics`.
+    pub field: Option<String>,
+}
+
+/// Accounts that follow the reader and are read for suggestions, newest first.
+const FANS: i64 = 50;
+
+fn suggestions_sql() -> String {
+    format!(
+        "with followed as materialized (
+             {FOLLOWED_LOGINS}
+             union select handle from follows where follower_id = $1
+             union select substr(i.handle, 5) from follows f
+                   join identities i on i.id = f.identity_id where f.follower_id = $1),
+         mine as materialized ({OWN_LOGINS}),
+         fans as materialized (
+             select i.id, substr(i.handle, 5) as handle from (
+                 select distinct f.follower_id from (
+                     select follower_id from follows
+                     where identity_id = $1 and follower_id <> $1
+                     order by created_at desc limit {FANS}) f) n
+             join identities i on i.id = n.follower_id and i.handle like 'qed:%'
+             where not exists (
+                 select 1 from follows m where m.follower_id = $1 and m.identity_id = i.id)),
+         back as (
+             select a.handle, true as follows_you,
+                    coalesce((select sum(o.verified) from owner_claims c
+                              join web_owner_stats o on o.login = c.login
+                              where c.identity_id = a.id), 0)::int8
+                    + coalesce((select sum(s.verified) from projects p
+                                join web_project_stats s on s.project_id = p.id
+                                where p.owner_id = a.id and p.visibility = 'public'), 0)::int8
+                      as verified,
+                    (select o.field from owner_claims c join web_owner_stats o on o.login = c.login
+                     where c.identity_id = a.id order by o.verified desc limit 1) as field
+             from fans a),
+         top as (
+             select o.login as handle, false as follows_you, o.verified, o.field
+             from web_owner_stats o
+             where o.verified > 0
+               and o.login not in (select login from followed where login is not null)
+               and o.login not in (select login from mine where login is not null)
+               and not exists (select 1 from owner_claims c join fans a on a.id = c.identity_id
+                               where c.login = o.login)
+             order by o.verified desc, o.login limit $2)
+         select handle, verified, follows_you, field from (
+             select * from back union all select * from top) x
+         order by follows_you desc, verified desc, handle limit $2"
+    )
+}
+
+/// Up to `limit` people `account` might follow, never one it follows or is: accounts that follow
+/// it first, then the GitHub owners with the most verified results. Read from the summaries
+/// `web_owner_stats` and `web_project_stats`, at most [`FANS`] followers, and the owners walked
+/// largest first through `web_owner_stats_verified` until `limit` are found.
+pub async fn suggestions(
     pool: &PgPool,
-    follower: Uuid,
-    days: i32,
+    account: Uuid,
     limit: i64,
-) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let sql = format!(
-        "with logins as ({FOLLOWED_LOGINS})
-         {ROW_SELECT}
-         where t.status in {LISTED_SQL} and t.visibility = 'public'
-           and t.first_verified_at > now() - make_interval(days => $2)
-           and p.repo_key like 'github.com/%'
-           and split_part(p.repo_key, '/', 2) in (select login from logins)
-         order by t.first_verified_at desc, t.id desc limit $3"
-    );
-    sqlx::query_as(&sql)
-        .bind(follower)
-        .bind(days)
+) -> Result<Vec<Suggestion>, sqlx::Error> {
+    sqlx::query_as(&suggestions_sql())
+        .bind(account)
         .bind(limit)
         .fetch_all(pool)
         .await

@@ -5,7 +5,7 @@
 //! citation and its newest results.
 
 mod cite;
-mod overview;
+pub(crate) mod overview;
 mod tabs;
 
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -371,7 +371,7 @@ pub struct TabLink {
 }
 
 /// Initials for a picture: the first letters of the first two words of `name`, else of `login`.
-fn initials(name: &str, login: &str) -> String {
+pub(crate) fn initials(name: &str, login: &str) -> String {
     let words: Vec<&str> = name
         .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
         .filter(|w| !w.is_empty())
@@ -388,7 +388,7 @@ fn initials(name: &str, login: &str) -> String {
 const HUES: u32 = 5;
 
 /// The colour of `login`'s initials: the same for a login every time.
-fn hue(login: &str) -> u8 {
+pub(crate) fn hue(login: &str) -> u8 {
     // FNV-1a: stable across builds and platforms, unlike the standard library's hasher.
     let mut h: u32 = 0x811c_9dc5;
     for b in login.to_ascii_lowercase().bytes() {
