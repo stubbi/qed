@@ -180,7 +180,7 @@ ORCID's sign-in. Confirming it is later work.
 
 QED serves every avatar itself. No page loads an image from another host.
 
-- Avatars are stored in Postgres as `bytea`, two sizes per account, each at most about 100 KB.
+- Avatars are stored in Postgres as `bytea`, two sizes per account: the 460 px image at most 512 KB, the 96 px image at most 128 KB. Pages use the 96 px image wherever a picture is shown small.
   This needs no new infrastructure. A move to object storage is a later measurement's decision.
 - Dimensions and memory are checked before decoding, so a hostile file cannot exhaust the process.
   Decoding runs in the web process behind the upload size limit.
