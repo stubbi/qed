@@ -127,9 +127,10 @@ Every list is built so that its cost does not grow with the registry.
   lets one replica do it. Pages say when they were counted, and `/metrics` exports
   `qed_summary_age_seconds`.
 - Pictures of GitHub owners are fetched in the background when a page shows an owner without
-  one. The process fetches at most 300 an hour, 30 at once after a quiet spell and 4 at a time
-  (`crates/qed-web/src/avatar/budget.rs`); a fetch over a limit is skipped, tried again by a later
-  page read, and counted in `qed_avatar_fetches_skipped_total`.
+  one. Each process fetches at most 300 an hour and runs at most 4 at a time; after a quiet spell,
+  up to 30 may start in quick succession (`crates/qed-web/src/avatar/budget.rs`). A fetch over a
+  limit is skipped and counted in `qed_avatar_fetches_skipped_total`; a later page read tries
+  again.
 - Search finds at most 2,000 matches through the GIN index on `theorems.search` and the byte-order
   index on names (`web_theorems_name_c`), ranks only those, and says so when more match.
 - `/explore` reads those ranked matches once and counts, filters and orders them in memory. While
