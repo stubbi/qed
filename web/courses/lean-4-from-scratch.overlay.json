@@ -2048,8 +2048,10 @@
      "stars": 2,
      "title": "Write your plan",
      "at": "planfile",
-     "from": {
-      "file": true
+     "starter": "-- Your plan. For each result you will prove:\n-- a comment in plain words, then its statement with sorry for the proof.\n-- Give every definition its real body.\n-- What it says, in plain words:\n-- theorem my_result : True := by\n--   sorry",
+     "solution": {
+      "of": "solution",
+      "text": true
      },
      "require": {
       "sorry": true,

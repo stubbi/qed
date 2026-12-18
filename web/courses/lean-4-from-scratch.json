@@ -3417,7 +3417,7 @@
      "stars": 2,
      "title": "Write your plan",
      "at": "4:23",
-     "starter": "-- What it says, in plain words:\n-- ...\ntheorem my_result : True := by\n  sorry",
+     "starter": "-- Your plan. For each result you will prove:\n-- a comment in plain words, then its statement with sorry for the proof.\n-- Give every definition its real body.\n-- What it says, in plain words:\n-- theorem my_result : True := by\n--   sorry",
      "require": {
       "sorry": true,
       "min_theorems": 1
