@@ -700,8 +700,22 @@ pub(crate) async fn record_run(
         record_intent,
     )
     .await?;
-    if let Some(g) = &out.module_graph {
-        record::insert_module_graph(&mut tx, recorded.verification_id, g).await?;
+    // A course draft's run always gets a graph row: the site takes a passing run without one for
+    // a run from before graphs and queues it again. A run that made no graph (its analysis did not
+    // finish) gets an empty one marked cut, which the course's rules read as a fault.
+    let course = job.payload["course"].as_bool() == Some(true);
+    match (&out.module_graph, course) {
+        (Some(g), _) => {
+            record::insert_module_graph(&mut tx, recorded.verification_id, g).await?;
+        }
+        (None, true) => {
+            let none = qed_core::learn_rules::ModuleGraph {
+                refs: Default::default(),
+                cut: true,
+            };
+            record::insert_module_graph(&mut tx, recorded.verification_id, &none).await?;
+        }
+        (None, false) => {}
     }
     // A durable marker commits with the ordinary proof. A savepoint isolates
     // any capture bookkeeping error from the proof verdict itself.

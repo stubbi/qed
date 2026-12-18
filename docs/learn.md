@@ -138,20 +138,24 @@ the page without the script keeps the learner's choices. An option's own explana
 
 A registry trace names an entry by the address of its page, its slug or its Lean name. QED
 compares the fields the task asks for with the entry's current public record, as its page shows
-it: the set of axioms, the status word, and the set of kernels the strip draws as accepted. The
-finding keeps the ID of that verification, so a later run of the entry does not change it.
+it: the set of axioms, the status word, and the set of kernels the strip draws as accepted. A form
+that sends `verification`, the run its page showed, is compared with that run when it is one of the
+entry's public runs: its axioms, its kernels as the list of runs draws them, and the status the
+listing rule gave it. The finding keeps the ID of the verification it was compared with, so a later
+run of the entry does not change it.
 
 A pull request needs an account that signed in with GitHub. It counts when GitHub lists that
 login as its author or as a reviewer, as the task's `roles` allow, and the pull request is in the
 task's `repository`. QED asks GitHub's REST API with a 10-second timeout and three retries. When
-GitHub does not answer, the finding waits and nothing counts as wrong; the next progress read asks
-again, at most once a minute per finding.
+GitHub does not answer within 25 seconds, the finding waits and nothing counts as wrong. The next
+progress read asks again, at most once a minute per finding and for 5 seconds in all.
 
 A check's JSON also lists each kernel's verdict on the run (`kernels`, as a theorem page's strip
 reads them) and what `#eval` printed in the learner's lines (`outputs`).
 
 A task verified before QED recorded closure hashes has a reference without a module graph. The
-next check of the task queues that reference again, and the check waits for it.
+next check of the task queues that reference again, once, and the check waits for it. The worker
+writes a graph row for every course run, an empty one marked cut when the run made none.
 
 ## Limits
 

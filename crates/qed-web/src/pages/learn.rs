@@ -1386,6 +1386,16 @@ pub async fn answers(
         .map(|i| i + 1)
         .collect();
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    if !st.limiter.hit(CHECKS, &format!("learn:{ip}")).allowed {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "That's 60 checks from here in the past hour.",
+            "Try again later.",
+        );
+    }
     let l = match learner(&st, &headers, all.then_some(ip.as_str())).await {
         Ok(None) if all => return too_many_guests(&st, &headers),
         Ok(l) => l,
@@ -1659,6 +1669,46 @@ fn status_word(s: &str) -> String {
     }
 }
 
+/// One run's record of an entry, as the trace is compared with it.
+struct Record {
+    verification_id: Option<Uuid>,
+    axioms: Vec<String>,
+    status: String,
+    /// The kernels as the theorem queries return them (`kernels::from_json`).
+    kernels: serde_json::Value,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// An earlier public run of the entry `t`, from the list its page shows, or `None` when `v` is
+/// not one of them.
+async fn earlier_record(
+    st: &AppState,
+    t: &qed_core::read::theorems::TheoremDetail,
+    v: Uuid,
+) -> Result<Option<Record>, sqlx::Error> {
+    use qed_core::read::theorems;
+    let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
+    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
+    let Some(run) = runs.into_iter().find(|r| r.verification_id == v) else {
+        return Ok(None);
+    };
+    let name = t.declaration_name.as_deref().unwrap_or(&t.name);
+    let Some(r) = theorems::run_record(&st.db, v, name).await? else {
+        return Ok(None);
+    };
+    let Some(status) = r.status else {
+        tracing::warn!(verification = %v, "learn: a run's attestation does not read");
+        return Ok(None);
+    };
+    Ok(Some(Record {
+        verification_id: Some(v),
+        axioms: r.axioms,
+        status,
+        kernels: run.kernels,
+        finished_at: Some(run.finished_at),
+    }))
+}
+
 async fn registry_finding(
     st: &AppState,
     headers: &HeaderMap,
@@ -1690,16 +1740,55 @@ async fn registry_finding(
             "Paste the address of the entry's page, such as /t/mathlib/Nat.Prime.two_le, or its exact Lean name.",
         );
     };
-    // The record as the entry's page shows it: the latest public verification's axioms and
-    // status, and the kernels its strip draws as accepted.
-    let record_axioms: std::collections::BTreeSet<String> =
-        t.axioms.clone().unwrap_or_default().into_iter().collect();
-    let record_kernels: std::collections::BTreeSet<String> =
-        kernels::from_json(t.kernels.as_ref().unwrap_or(&serde_json::Value::Null))
-            .iter()
-            .filter(|k| k.verdict == kernels::Verdict::Accepted)
-            .map(|k| kernels::normalise(&k.name))
-            .collect();
+    // The record the learner read: by default the latest public verification's axioms and
+    // status, and the kernels its strip draws as accepted, as the entry's page shows them. A
+    // form that names the run it showed (`verification`) is compared with that run, as the
+    // entry's list of runs shows it, so a later run cannot change the answer under the learner.
+    let shown = match field(fields, "verification").map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<Uuid>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return fail(
+                    st,
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "bad_verification",
+                    "The run named with the trace is not a verification ID.",
+                    "Send the trace again from the entry's page.",
+                );
+            }
+        },
+    };
+    let record = match shown.filter(|v| Some(*v) != t.verification_id) {
+        None => Some(Record {
+            verification_id: t.verification_id,
+            axioms: t.axioms.clone().unwrap_or_default(),
+            status: t.status.clone(),
+            kernels: t.kernels.clone().unwrap_or(serde_json::Value::Null),
+            finished_at: t.finished_at,
+        }),
+        Some(v) => match earlier_record(st, &t, v).await {
+            Ok(r) => r,
+            Err(err) => return db_error(st, headers, err),
+        },
+    };
+    let Some(record) = record else {
+        return fail(
+            st,
+            headers,
+            StatusCode::NOT_FOUND,
+            "no_run",
+            &format!("{} has no public run with this ID.", t.name),
+            "Send the trace without a run to compare it with the entry's current record.",
+        );
+    };
+    let record_axioms: std::collections::BTreeSet<String> = record.axioms.iter().cloned().collect();
+    let record_kernels: std::collections::BTreeSet<String> = kernels::from_json(&record.kernels)
+        .iter()
+        .filter(|k| k.verdict == kernels::Verdict::Accepted)
+        .map(|k| kernels::normalise(&k.name))
+        .collect();
     let axioms: std::collections::BTreeSet<String> =
         values(fields, "axioms", &[',', ' ', '\n', '\r', '\t'])
             .into_iter()
@@ -1712,7 +1801,7 @@ async fn registry_finding(
     for asked in &ask.fields {
         let same = match asked {
             RegistryField::Axioms => axioms == record_axioms,
-            RegistryField::Status => status == t.status,
+            RegistryField::Status => status == record.status,
             RegistryField::Kernels => chosen == record_kernels,
         };
         if !same {
@@ -1723,7 +1812,11 @@ async fn registry_finding(
             });
         }
     }
-    let when = t.finished_at.as_ref().map(util::day).unwrap_or_default();
+    let when = record
+        .finished_at
+        .as_ref()
+        .map(util::day)
+        .unwrap_or_default();
     let (state, detail) = if differs.is_empty() {
         (
             "solved",
@@ -1760,7 +1853,7 @@ async fn registry_finding(
         answers: &answers,
         state,
         detail: Some(&detail),
-        verification_id: t.verification_id,
+        verification_id: record.verification_id,
     };
     match learn::add_finding(&st.db, l.id, &new).await {
         Ok(row) => finding_reply(st, headers, &l, f.episode, &row, &differs),
@@ -1768,10 +1861,11 @@ async fn registry_finding(
     }
 }
 
-/// How long one look at GitHub may take, its retries included.
-const GITHUB_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
-/// A shorter wait when a progress read looks again, so that the page is not held up.
-const GITHUB_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the first look at GitHub may take, its retries included. A slower answer leaves the
+/// finding waiting.
+const GITHUB_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// How long a progress read may spend asking GitHub again, for all its waiting findings together.
+const GITHUB_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What GitHub's answer means for a pull-request task: `waiting` while GitHub cannot be asked,
 /// then `solved` when `login` opened or reviewed it, as the task allows, and `wrong` otherwise.
@@ -1900,11 +1994,21 @@ async fn pull_request_finding(
 }
 
 /// Ask GitHub again about a learner's pull requests that wait: a few at a time, each at most
-/// once a minute, so that an outage does not hold up every page. Errors leave them waiting.
+/// once a minute, and for [`GITHUB_RECHECK`] in all, so that an outage does not hold up the page.
+/// Errors and a slow GitHub leave them waiting.
 async fn recheck_pull_requests(st: &AppState, l: &Learner) {
     if l.account.is_none() {
         return;
     }
+    if tokio::time::timeout(GITHUB_RECHECK, recheck(st, l))
+        .await
+        .is_err()
+    {
+        tracing::info!("learn: GitHub did not answer in time; findings keep waiting");
+    }
+}
+
+async fn recheck(st: &AppState, l: &Learner) {
     let waiting =
         match learn::waiting_findings(&st.db, l.id, &st.course.slug, "pull_request", 3).await {
             Ok(w) => w,
@@ -1926,10 +2030,7 @@ async fn recheck_pull_requests(st: &AppState, l: &Learner) {
         ) else {
             continue;
         };
-        let answer =
-            tokio::time::timeout(GITHUB_RECHECK, st.pulls.pull_request(&owner, &repo, number))
-                .await
-                .ok();
+        let answer = Some(st.pulls.pull_request(&owner, &repo, number).await);
         let (state, detail) = judge_pull_request(answer, login, &task.pull_request.roles);
         if state != "waiting"
             && let Err(err) = learn::settle_finding(&st.db, f.id, state, &detail).await

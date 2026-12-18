@@ -119,10 +119,14 @@ pub async fn merge(
             .fetch_one(&mut *tx)
             .await?;
     let answered: i64 = sqlx::query_scalar(
-        "select (select count(*) from learner_answers where learner_id = $1)
+        "select (select count(*) from learner_answers g where g.learner_id = $1
+                 and not exists (select 1 from learner_answers a
+                                 where a.learner_id = $2 and a.course = g.course
+                                   and a.task = g.task and a.task_sha256 = g.task_sha256))
               + (select count(*) from learner_findings where learner_id = $1 and state = 'solved')",
     )
     .bind(guest)
+    .bind(to)
     .fetch_one(&mut *tx)
     .await?;
     let checks = sqlx::query("update learner_checks set learner_id = $2 where learner_id = $1")
@@ -356,7 +360,9 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
 /// Queue a task's reference draft again when its verification passed before QED recorded what
 /// the course's rules compare: closure hashes and the module graph (ADR 0014). Without them every
 /// check of the task would fault. A course draft's verification always has a module graph since,
-/// so a missing one marks an older run. The job asks for the graph this time.
+/// so a missing one marks an older run. The job asks for the graph this time, and is marked
+/// `refreshed` so that a draft is queued again once at most: should the new run lack the graph
+/// too, its checks fault instead of queueing the draft forever.
 async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let stale: bool = sqlx::query_scalar(
@@ -378,8 +384,10 @@ async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::E
     let requeued = sqlx::query(
         "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
                          locked_by = null, lease_expires_at = null, updated_at = now(),
-                         priority = 300, payload = payload || '{\"course\": true}'
-         where idempotency_key = $1 and state in ('done', 'failed')",
+                         priority = 300,
+                         payload = payload || '{\"course\": true, \"refreshed\": true}'
+         where idempotency_key = $1 and state in ('done', 'failed')
+           and not (payload ? 'refreshed')",
     )
     .bind(job_key(candidate))
     .execute(&mut *tx)
@@ -1126,8 +1134,11 @@ pub struct Progress {
     /// Questions task ID to when every answer was right.
     pub answered: BTreeMap<String, DateTime<Utc>>,
     /// The learner's findings about entries and pull requests, newest first, for the current
-    /// versions of their tasks.
+    /// versions of their tasks (at most [`FINDINGS`]).
     pub findings: Vec<Finding>,
+    /// Task ID to when a finding about it was first solved, read apart from `findings` so that
+    /// no solved task is missed however many findings there are.
+    pub found: BTreeMap<String, DateTime<Utc>>,
     /// Checks still running, with their task.
     pub open: Vec<(Uuid, String)>,
 }
@@ -1138,10 +1149,7 @@ impl Progress {
     pub fn done(&self, task: &str) -> bool {
         self.solved.contains_key(task)
             || self.answered.contains_key(task)
-            || self
-                .findings
-                .iter()
-                .any(|f| f.task == task && f.state == "solved")
+            || self.found.contains_key(task)
     }
 }
 
@@ -1217,6 +1225,17 @@ pub async fn progress(
     .bind(FINDINGS)
     .fetch_all(pool)
     .await?;
+    // The first solved finding of each task and version.
+    let found: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "select distinct on (task, task_sha256) task, task_sha256, coalesce(settled_at, created_at)
+         from learner_findings
+         where learner_id = $1 and course = $2 and state = 'solved'
+         order by task, task_sha256, settled_at",
+    )
+    .bind(learner)
+    .bind(course)
+    .fetch_all(pool)
+    .await?;
     let current = |task: &str, sha: &str| statements.get(task).is_some_and(|s| s == sha);
     Ok(Progress {
         quizzes,
@@ -1234,6 +1253,11 @@ pub async fn progress(
         findings: findings
             .into_iter()
             .filter(|f| current(&f.task, &f.task_sha256))
+            .collect(),
+        found: found
+            .into_iter()
+            .filter(|(task, sha, _)| current(task, sha))
+            .map(|(task, _, at)| (task, at))
             .collect(),
         open,
     })

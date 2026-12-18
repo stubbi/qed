@@ -94,8 +94,11 @@ impl AppState {
             Arc::new(crate::identity::Resend::new(key, cfg.mail_from.clone()))
                 as Arc<dyn crate::identity::Mailer>
         });
-        let pulls = Arc::new(crate::pulls::GitHubPulls::new(cfg.github_app.clone()))
-            as Arc<dyn crate::pulls::PullRequests>;
+        // Start-up: a site that cannot build an HTTP client with a timeout must not start.
+        let pulls = Arc::new(
+            crate::pulls::GitHubPulls::new(cfg.github_app.clone())
+                .expect("an HTTP client for GitHub with a timeout"),
+        ) as Arc<dyn crate::pulls::PullRequests>;
         AppState {
             github,
             pulls,

@@ -493,6 +493,48 @@ pub async fn runs(
     .await
 }
 
+/// What one run recorded of a declaration: its axioms, and the status the listing rule gave it
+/// when the run was recorded (`crate::listing::judge`, as `db::record` judges).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    pub axioms: Vec<String>,
+    /// `None` when the run's attestation does not read, so its status cannot be told.
+    pub status: Option<String>,
+}
+
+/// The record of declaration `name` in run `verification`, or `None` when the run did not
+/// declare it. A run that did not pass lists nothing: its status is `failed`.
+pub async fn run_record(
+    pool: &PgPool,
+    verification: Uuid,
+    name: &str,
+) -> Result<Option<RunRecord>, sqlx::Error> {
+    let row: Option<(Vec<String>, String, serde_json::Value)> = sqlx::query_as(
+        "select d.axioms, v.result, v.attestation from declarations d
+         join verifications v on v.id = d.verification_id
+         where d.verification_id = $1 and d.name = $2 limit 1",
+    )
+    .bind(verification)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    let Some((axioms, result, attestation)) = row else {
+        return Ok(None);
+    };
+    let status = if result != "pass" {
+        Some("failed".to_string())
+    } else {
+        serde_json::from_value::<crate::attestation::Attestation>(attestation)
+            .ok()
+            .map(|a| {
+                crate::listing::judge(&axioms, &crate::listing::counted_kernels(&a))
+                    .status
+                    .to_string()
+            })
+    };
+    Ok(Some(RunRecord { axioms, status }))
+}
+
 /// A theorem another page links to.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct TheoremLink {

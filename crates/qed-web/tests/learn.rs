@@ -1239,6 +1239,8 @@ const SHAPES: &str = r##"{
 struct FakePulls {
     down: std::sync::atomic::AtomicBool,
     calls: std::sync::atomic::AtomicUsize,
+    /// How long GitHub takes to answer, in milliseconds.
+    delay: std::sync::atomic::AtomicU64,
 }
 
 #[async_trait::async_trait]
@@ -1250,6 +1252,8 @@ impl qed_web::pulls::PullRequests for FakePulls {
         number: u64,
     ) -> Result<Option<qed_web::pulls::PullRequest>, qed_web::identity::ServiceError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let delay = self.delay.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(qed_web::identity::ServiceError::Unavailable("GitHub"));
         }
@@ -1480,6 +1484,56 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
     assert_eq!(v["state"], "wrong", "{v}");
     assert_eq!(v["differs"], json!(["kernels"]), "{v}");
     assert_eq!(v["verification_id"], json!(again), "{v}");
+    // A form that names the run its page showed is compared with that run, even after a
+    // later one.
+    // (The seeded run's attestation is a fixture note; give it a real one to judge from.)
+    let digest = qed_core::sha256_hex(shown.as_bytes());
+    let kernel = |idx: u32, name: &str, own: bool| {
+        json!({
+            "idx": idx, "name": format!("kernel:{name}"), "kind": "kernel", "command": [name],
+            "image": "local:abc", "sandbox": "bwrap", "started_at": "2026-12-06T10:00:00Z",
+            "finished_at": "2026-12-06T10:00:01Z", "wall_ms": 1000, "cpu_ms": 900,
+            "peak_memory_bytes": 1048576, "exit_code": 0, "signal": null, "verdict": "ok",
+            "counts": true, "reason": "", "log": null, "outputs": {"family": name, "own": own}
+        })
+    };
+    sqlx::query("update verifications set attestation = $2 where id = $1")
+        .bind(shown)
+        .bind(json!({
+            "schema": qed_core::attestation::SCHEMA,
+            "subject": {"kind": "source", "revision_sha256": digest, "toolchain": common::TOOLCHAIN,
+                "input": {"role": "source", "module": "Main", "path": "Main.lean", "sha256": digest, "bytes": 1},
+                "lakefile_sha256": "", "manifest_sha256": ""},
+            "environment": {"id": "v4.36.0", "toolchain": common::TOOLCHAIN, "lean_githash": "611c117",
+                "packages": {}, "images": {}, "tools": [], "verifier": "qed-verify", "verifier_sha256": "00",
+                "kernel_profile": "lean-4.36"},
+            "steps": [kernel(0, "lean4", true), kernel(1, "nanoda", false)],
+            "evidence": {"exports": [], "declarations": {"count": 1, "sha256": ""},
+                "reference_constants": 0, "reference_sha256": ""},
+            "claim": {"result": "pass", "reason": "", "axioms": [], "conditional": false,
+                "kernels": {}, "comparisons": []},
+            "run": {"runner": "qed", "operated_by": "qed", "run_id": "r", "started_at": "2026-12-06T10:00:00Z",
+                "finished_at": "2026-12-06T10:00:02Z", "host": "local", "limits": {}},
+            "attestation_sha256": ""
+        }))
+        .execute(&db.pool)
+        .await?;
+    let mut with_run = trace("/t/mathlib/Nat.Prime.two_le", "propext");
+    let shown_id = shown.to_string();
+    with_run.push(("verification", shown_id.as_str()));
+    let r = post(&site, &findings, &guest, &with_run).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["state"], "solved", "{v}");
+    assert_eq!(v["verification_id"], json!(shown), "{v}");
+    let mut stranger = trace("/t/mathlib/Nat.Prime.two_le", "propext");
+    let other = Uuid::new_v4().to_string();
+    stranger.push(("verification", other.as_str()));
+    let r = post(&site, &findings, &guest, &stranger).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body)?;
+    assert_eq!(v["error"], "no_run", "{v}");
+
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &guest).await;
     let kept = p["findings"]
         .as_array()
@@ -1647,6 +1701,46 @@ async fn github_unreachable_leaves_the_finding_waiting() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_slow_github_does_not_hold_up_progress() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course findings");
+        return Ok(());
+    };
+    let pulls = Arc::new(FakePulls::default());
+    pulls.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let site = shapes_site(&db.pool, pulls.clone()).await;
+    let session = sign_in(&site, &db.pool, "kay").await?;
+    link_github(&db.pool, "kay", "octo").await?;
+    for n in 1..=3 {
+        let url = format!("https://github.com/leanprover-community/mathlib4/pull/{n}");
+        let r = post(
+            &site,
+            &format!("{COURSE}/findings"),
+            &session,
+            &[("task", "0.1.3"), ("subject", &url)],
+        )
+        .await;
+        let v: Value = serde_json::from_str(&r.body)?;
+        assert_eq!(v["state"], "waiting", "{v}");
+    }
+    // GitHub answers, but takes four seconds for each pull request.
+    pulls.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    pulls.delay.store(4000, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let (r, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
+    let took = started.elapsed();
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(took < std::time::Duration::from_secs(7), "{took:?}");
+    let states: Vec<&str> = p["findings"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f["state"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(states.contains(&"waiting"), "{p}");
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_mathlib_task_is_not_queued() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is required for the course checks");
@@ -1746,6 +1840,19 @@ async fn a_check_shows_its_kernels_and_outputs() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Give a draft's earlier verifications unique attestation hashes, so that the test helpers,
+/// which hash the draft's ID, can record another one.
+async fn rehash(pool: &sqlx::PgPool, candidate: Uuid) -> anyhow::Result<()> {
+    sqlx::query(
+        "update verifications set attestation_sha256 = encode(sha256(convert_to(id::text, 'UTF8')), 'hex')
+         where candidate_id = $1",
+    )
+    .bind(candidate)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_reference_verified_without_closure_hashes_is_verified_again() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {
@@ -1781,13 +1888,22 @@ async fn a_reference_verified_without_closure_hashes_is_verified_again() -> anyh
     let o = outcome(&site, &guest, again).await;
     assert_ne!(o["state"], "done", "{o}");
 
+    // Should the new run lack the graph too, the reference is not queued a second time.
+    rehash(&db.pool, reference).await?;
+    verify(&db.pool, reference, "double_two", &["sorryAx"], "T").await?;
+    sqlx::query("update jobs set state = 'done' where payload->>'candidate' = $1::text")
+        .bind(reference)
+        .execute(&db.pool)
+        .await?;
+    send(&site, &guest, "0.1.4", "  n * 2 + 0").await?;
+    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(reference)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "verified", "queued once at most");
+
     // Once verified with a module graph, the reference is left alone.
-    sqlx::query(
-        "update verifications set attestation_sha256 = repeat('a', 64) where candidate_id = $1",
-    )
-    .bind(reference)
-    .execute(&db.pool)
-    .await?;
+    rehash(&db.pool, reference).await?;
     record(&db.pool, reference, "pass", &[], "").await?;
     sqlx::query("update jobs set state = 'done' where payload->>'candidate' = $1::text")
         .bind(reference)

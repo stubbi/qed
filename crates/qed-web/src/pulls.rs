@@ -46,15 +46,16 @@ pub struct GitHubPulls {
 }
 
 impl GitHubPulls {
-    pub fn new(credentials: Option<(String, String)>) -> GitHubPulls {
-        GitHubPulls {
+    /// The adapter, with a client that times out. Fails only when no HTTP client can be built
+    /// (no TLS backend), which the site checks at start-up.
+    pub fn new(credentials: Option<(String, String)>) -> Result<GitHubPulls, reqwest::Error> {
+        Ok(GitHubPulls {
             credentials,
             http: reqwest::Client::builder()
                 .timeout(TIMEOUT)
                 .user_agent(USER_AGENT)
-                .build()
-                .unwrap_or_default(),
-        }
+                .build()?,
+        })
     }
 
     /// `GET url` as JSON, `None` on 404, retried while GitHub does not answer or fails.
