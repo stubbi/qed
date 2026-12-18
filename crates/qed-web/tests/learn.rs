@@ -709,6 +709,24 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
     assert_eq!(p["modules"], json!([{"id": "0", "done": true}]));
     assert_eq!(p["parts"][0]["solved"], 1);
+    // Before the claim, the form says what the public certificate shows beyond the tasks.
+    let form = site
+        .req(
+            "GET",
+            &format!("{COURSE}/certificate"),
+            &[("cookie", &session)],
+            None,
+        )
+        .await;
+    assert!(
+        form.body.contains(
+            "Anyone with the link to the certificate sees your final project's statements in \
+             Lean, when you worked, how many checks you ran and how many Lean tasks passed on \
+             the first check."
+        ),
+        "{}",
+        form.body
+    );
 
     let no_statement = post(
         &site,

@@ -32,6 +32,7 @@
           <p class="lr-small">The certificate shows your answer as your own statement. QED checks the proofs, not how you wrote them.</p>
         </fieldset>
         <label class="lr-check"><input type="checkbox" name="shown" value="1" checked> Show the badge on my QED profile</label>
+        <p class="lr-small">Anyone with the link to the certificate sees {% if p.id == "course" %}your final project's statements in Lean, {% endif %}when you worked, how many checks you ran and how many Lean tasks passed on the first check.</p>
         <button class="xp-btn solid" type="submit">Claim the certificate</button>
       </form>
       {%- else if !p.missing.is_empty() %}
