@@ -802,6 +802,37 @@ fn index_scans(plans: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The scans below a Sort that no Limit stops: a sort of everything before the limit.
+fn unlimited_sorts(plans: &str) -> Vec<String> {
+    fn walk(v: &serde_json::Value, sorted: bool, limited: bool, out: &mut Vec<String>) {
+        let kind = v.get("Node Type").and_then(|t| t.as_str()).unwrap_or("");
+        let (sorted, limited) = match kind {
+            "Sort" => (true, false),
+            "Limit" => (sorted, true),
+            _ => (sorted, limited),
+        };
+        if kind.ends_with("Scan") && kind != "Subquery Scan" && sorted && !limited {
+            let rel = v.get("Relation Name").and_then(|r| r.as_str());
+            out.push(format!("{kind} on {}", rel.unwrap_or("?")));
+        }
+        if let Some(children) = v.get("Plans").and_then(|p| p.as_array()) {
+            for c in children {
+                walk(c, sorted, limited, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for v in serde_json::Deserializer::from_str(plans)
+        .into_iter::<serde_json::Value>()
+        .flatten()
+    {
+        for entry in v.as_array().into_iter().flatten() {
+            walk(&entry["Plan"], false, false, &mut out);
+        }
+    }
+    out
+}
+
 /// The tables a JSON query plan (one or more, concatenated) reads by a sequential scan.
 fn seq_scans(plans: &str) -> Vec<String> {
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
@@ -1073,7 +1104,7 @@ async fn profiles_in_the_sitemap_and_within_budget() {
         joined.extend(
             qed_core::read::owners::indexed_handles(
                 &db.pool,
-                from,
+                if i == 0 { "" } else { from },
                 bounds.get(i + 1).map(String::as_str),
                 1000,
             )
@@ -1091,19 +1122,19 @@ async fn profiles_in_the_sitemap_and_within_budget() {
         .execute(&mut *conn)
         .await
         .expect("analyze");
-    sqlx::query("set enable_seqscan = off")
-        .execute(&mut *conn)
-        .await
-        .expect("setting");
+    // Sorting off: the query must get its order from the indexes, or the plan is not the one a
+    // large site would run.
+    for setting in ["set enable_seqscan = off", "set enable_sort = off"] {
+        sqlx::query(setting)
+            .execute(&mut *conn)
+            .await
+            .expect("setting");
+    }
     let plan = qed_core::read::owners::indexed_handles_plan(&mut conn, 45_000)
         .await
         .expect("plan");
     let scans = index_scans(&plan);
-    for index in [
-        "web_owner_stats_key",
-        "web_projects_owner",
-        "identities_pkey",
-    ] {
+    for index in ["web_owner_stats_key", "identities_handle_key"] {
         assert!(
             scans.iter().any(|(i, _)| i == index),
             "no scan of {index}: {scans:#?}"
@@ -1119,6 +1150,11 @@ async fn profiles_in_the_sitemap_and_within_budget() {
         "the query and each branch stop at the limit:\n{plan}"
     );
     drop(conn);
+    assert_eq!(
+        unlimited_sorts(&plan),
+        Vec::<String>::new(),
+        "the sitemap query sorts a full set before a limit:\n{plan}"
+    );
 
     // Budgets: HTML under 48 KB, and a server time within the page budget.
     for path in [

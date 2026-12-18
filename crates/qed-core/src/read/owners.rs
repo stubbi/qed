@@ -70,27 +70,29 @@ pub async fn projects(pool: &PgPool, login: &str) -> Result<Vec<Project>, sqlx::
 /// (`$3` null for no upper bound) and the row limit `$2`. A profile is indexed when the summary
 /// views show a verified result in the projects it owns (`OWNED`): a GitHub owner of one, an
 /// account that claimed such an owner, or an account that published one itself. Each branch starts
-/// from an indexed source (`web_owner_stats_key`, `owner_claims`, `web_projects_owner`), joins
-/// `identities` by primary key and stops at the limit, so no query reads every account.
+/// from an index in handle order (`web_owner_stats_key`, `identities_handle_key`), tests the claims
+/// and projects of each account with a semi-join, and stops at the limit. Nothing is sorted
+/// before a limit, so a page costs in proportion to its size.
 const INDEXED_HANDLES: &str = "
     (select o.login as handle from web_owner_stats o
      where o.verified > 0 and o.login >= $1 and (o.login < $3 or $3 is null)
      order by o.login limit $2)
     union
-    (select distinct substr(i.handle, 5) as handle
-     from owner_claims c
-     join web_owner_stats o on o.login = lower(c.login) and o.verified > 0
-     join identities i on i.id = c.identity_id and i.handle like 'qed:%'
-     where substr(i.handle, 5) >= $1 and (substr(i.handle, 5) < $3 or $3 is null)
-     order by 1 limit $2)
+    (select substr(i.handle, 5) as handle from identities i
+     where i.handle like 'qed:%'
+       and i.handle >= 'qed:' || $1 and (i.handle < 'qed:' || $3 or $3 is null)
+       and exists (select 1 from owner_claims c
+                   join web_owner_stats o on o.login = lower(c.login) and o.verified > 0
+                   where c.identity_id = i.id)
+     order by i.handle limit $2)
     union
-    (select distinct substr(i.handle, 5) as handle
-     from projects p
-     join web_project_stats s on s.project_id = p.id and s.verified > 0
-     join identities i on i.id = p.owner_id and i.handle like 'qed:%'
-     where p.owner_id is not null and p.visibility = 'public'
-       and substr(i.handle, 5) >= $1 and (substr(i.handle, 5) < $3 or $3 is null)
-     order by 1 limit $2)";
+    (select substr(i.handle, 5) as handle from identities i
+     where i.handle like 'qed:%'
+       and i.handle >= 'qed:' || $1 and (i.handle < 'qed:' || $3 or $3 is null)
+       and exists (select 1 from projects p
+                   join web_project_stats s on s.project_id = p.id and s.verified > 0
+                   where p.owner_id = i.id and p.visibility = 'public')
+     order by i.handle limit $2)";
 
 fn indexed_handles_sql() -> String {
     format!("select handle from ({INDEXED_HANDLES}) h order by handle limit $2")

@@ -209,21 +209,21 @@ async fn sitemap_profiles(st: Shared, file: &str) -> Response {
         return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
     }
     let i = n - 1;
-    let handles = match bounds.get(i) {
-        Some(from) => match qed_core::read::owners::indexed_handles(
-            &st.db,
-            from,
-            bounds.get(i + 1).map(String::as_str),
-            SITEMAP_MAX,
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(_) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
-            }
-        },
-        None => vec![],
+    // The first shard is open at its start, so a handle that sorts before the cached first
+    // bound is still listed.
+    let from = if i == 0 { "" } else { bounds[i].as_str() };
+    let handles = match qed_core::read::owners::indexed_handles(
+        &st.db,
+        from,
+        bounds.get(i + 1).map(String::as_str),
+        SITEMAP_MAX,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
     };
     let mut s = String::with_capacity(handles.len() * 80 + 200);
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
