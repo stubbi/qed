@@ -1290,18 +1290,21 @@ that use it. Names are built from their parts the way the export parser builds t
 non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches and links as the export
 writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
 
-**What a declaration reaches in its own file.** For a native source revision, `analyze` also
-records each listed declaration's `module_uses` (`declarations.module_uses`). The verifier starts
-from the constants the declaration's type and value refer to. It follows every constant the run's
-own modules add, auxiliary and unlisted ones included, and stops at constants of other modules.
-The list holds every constant it met, by name. The run's own constants are those of the describe
-lines of its modules: the export step describes every constant a module adds, private and
-auxiliary ones included. A name such as `instance Foo.mk` is auxiliary and not listed, yet its
-uses reach every theorem that uses it. A list stops at 4096 names and then ends with `*`, which no
-constant can be named, since the verifier quotes such a part as `«*»`. Other runs record null, and
-so do runs from before the column. The course on `/learn` reads it for its `forbid` rule and its
-self-reference rule (ADR 0014). It is not part of the attestation's `declarations_sha256`, the
-same as `uses`.
+**What a course draft records besides.** The job of a course draft on `/learn` (owner
+`agent:qed-learn`) asks for two more things, and `analyze` records them from the export:
+
+- each listed declaration's `closure_sha256`, the closure hash above;
+- the module graph (`module_graphs`): every constant the run's own modules add, auxiliary and
+  unlisted ones included, with the constants its type and value refer to directly. Its size is
+  linear in the file's: a 64 kB region of chained definitions gives 17,599 names. Past 200,000
+  names the graph is recorded empty and marked cut, and the course's rules fail closed.
+
+The run's own constants are those of the describe file. The export step writes it, in its
+sandbox, and runs no code the modules registered, so no learner code runs there. It writes a line
+for every constant an own module adds, private and auxiliary ones included. Neither record is part
+of the attestation's `declarations_sha256`, the same as `uses`. Other runs record neither. A
+follow-up hardening, not yet done: fault on any constant of the export that does not come from the
+toolchain and is not described in the run's modules or packages.
 
 **Disproofs.** A pair whose solution proves `Not` of the challenge's target is listed under the
 challenge's name as a disproof. Every surface says so: the page, title, preview card, badge

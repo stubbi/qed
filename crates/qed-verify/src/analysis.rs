@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::Reference;
 use crate::export::{Export, Kind, STANDARD_AXIOMS, hx, plain_name};
+use qed_core::learn_rules::{MAX_GRAPH_NAMES, ModuleGraph};
 use qed_core::witness::DeclarationHashes;
 
 /// A finding that decides the analysis step.
@@ -620,40 +621,42 @@ pub struct Listed {
     /// Its own proof mentions `sorryAx`.
     #[serde(default)]
     pub sorry_in_proof: bool,
-    /// For a native run: every constant it reaches through its type and value, following the
-    /// constants the run's own modules add (auxiliary and unlisted ones included) and stopping at
-    /// constants from other modules, which are included by name. At most [`MAX_MODULE_USES`]
-    /// names; a longer list is cut and ends with [`qed_core::listing::MODULE_USES_CUT`].
+    /// For a course draft: the constant's closure hash ([`Export::closure_hash`]), which
+    /// follows every constant it refers to, the run's unlisted ones included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub module_uses: Option<Vec<String>>,
+    pub closure_sha256: Option<String>,
 }
 
-/// The most names `module_uses` holds for one declaration.
-pub const MAX_MODULE_USES: usize = 4096;
-
-/// What declaration `i` reaches through the constants `own` holds (see [`Listed::module_uses`]).
-fn module_uses_of(
-    export: &Export,
-    i: usize,
-    own: &std::collections::HashSet<usize>,
-) -> Vec<String> {
-    let mut seen = std::collections::HashSet::from([i]);
-    let mut out: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    let mut stack = vec![i];
-    while let Some(j) = stack.pop() {
-        for r in export.refs(j) {
-            if out.len() >= MAX_MODULE_USES {
-                let mut cut: Vec<String> = out.into_iter().map(str::to_string).collect();
-                cut.push(qed_core::listing::MODULE_USES_CUT.to_string());
-                return cut;
-            }
-            out.insert(export.consts[r].name.as_str());
-            if own.contains(&r) && seen.insert(r) {
-                stack.push(r);
-            }
+/// What the constants of the run's own `modules` refer to: each with the constants its type and
+/// value name directly, sorted. The run's own constants are those of the describe lines, which
+/// the export step writes for every constant a module adds, auxiliary and private ones included.
+/// Past [`MAX_GRAPH_NAMES`] names in all, the graph is cut: empty, and marked so.
+pub fn module_graph(export: &Export, described: &[Described], modules: &[String]) -> ModuleGraph {
+    let mut refs = std::collections::BTreeMap::new();
+    let mut names = 0usize;
+    for d in described {
+        if !modules.contains(&d.module.replace(['«', '»'], "")) {
+            continue;
         }
+        let Some(i) = d.name().and_then(|n| export.index_of(&n)) else {
+            continue;
+        };
+        let mut to: Vec<String> = export
+            .refs(i)
+            .map(|r| export.consts[r].name.clone())
+            .collect();
+        to.sort();
+        to.dedup();
+        names += 1 + to.len();
+        if names > MAX_GRAPH_NAMES {
+            return ModuleGraph {
+                refs: Default::default(),
+                cut: true,
+            };
+        }
+        refs.insert(export.consts[i].name.clone(), to);
     }
-    out.into_iter().map(str::to_string).collect()
+    ModuleGraph { refs, cut: false }
 }
 
 /// Names Lean generates for its own bookkeeping, which are checked but not listed
@@ -670,29 +673,17 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
 /// come from one process, which describes only those modules. Declarations of `packages` (the
 /// modules of the packages the run fetched and built) are not listed; with the own ones they are
 /// the constants the run declared, which the statement text never hides behind notation.
-/// With `module_uses`, each listed declaration also records [`Listed::module_uses`], over the
-/// constants the run's own `modules` add.
+/// With `course`, each listed declaration also records [`Listed::closure_sha256`].
 pub fn list(
     export: &Export,
     described: &[Described],
     modules: &[String],
     packages: &[String],
-    module_uses: bool,
+    course: bool,
 ) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let run = run_names(described);
-    // The constants the run's own modules add, auxiliary and private ones included: the export
-    // step describes every one of them with its module.
-    let own: std::collections::HashSet<usize> = if module_uses {
-        described
-            .iter()
-            .filter(|d| modules.contains(&d.module.replace(['«', '»'], "")))
-            .filter_map(|d| d.name().and_then(|n| export.index_of(&n)))
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
     for d in described {
         let Some(name) = d.name() else {
             return Err("the declaration list names a declaration without a name".into());
@@ -736,7 +727,7 @@ pub fn list(
             uses: export.uses(i),
             sorry_in_statement: export.statement_rests_on_sorry(i),
             sorry_in_proof: export.proof_mentions_sorry(i),
-            module_uses: module_uses.then(|| module_uses_of(export, i, &own)),
+            closure_sha256: course.then(|| hx(&export.closure_hash(i))),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
@@ -1354,29 +1345,134 @@ mod tests {
 {"thm":{"name":5,"levelParams":[],"type":1,"value":3,"all":[5]}}
 "#;
 
-    #[test]
-    fn module_uses_follow_unlisted_constants_of_the_run() {
-        let export =
-            Export::parse(HIDDEN_HELPER.as_bytes(), crate::export::Limits::default()).unwrap();
-        let described: Vec<Described> = [vec!["Foo", "mk"], vec!["t"]]
-            .into_iter()
+    fn described_in(module: &str, names: &[&[&str]]) -> Vec<Described> {
+        names
+            .iter()
             .map(|parts| Described {
-                parts: parts.into_iter().map(|p| serde_json::json!(p)).collect(),
-                module: "Main".into(),
+                parts: parts.iter().map(|p| serde_json::json!(p)).collect(),
+                module: module.into(),
                 ..Default::default()
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_module_graph_follows_unlisted_constants_of_the_run() {
+        let export =
+            Export::parse(HIDDEN_HELPER.as_bytes(), crate::export::Limits::default()).unwrap();
+        let described = described_in("Main", &[&["Foo", "mk"], &["t"]]);
         let listed = list(&export, &described, &["Main".into()], &[], true).unwrap();
         let names: Vec<_> = listed.iter().map(|d| d.hashes.name.as_str()).collect();
         assert_eq!(names, ["t"], "Foo.mk is not listed");
         assert_eq!(listed[0].uses, ["Foo.mk", "P"]);
+        let t = export.index_of("t").unwrap();
         assert_eq!(
-            listed[0].module_uses.as_deref(),
-            Some(&["Foo.mk".to_string(), "Nat.add_comm".into(), "P".into()][..])
+            listed[0].closure_sha256.as_deref(),
+            Some(hx(&export.closure_hash(t)).as_str())
         );
-        // Other runs record none.
+        let graph = module_graph(&export, &described, &["Main".into()]);
+        assert!(!graph.cut);
+        assert_eq!(graph.refs.keys().collect::<Vec<_>>(), ["Foo.mk", "t"]);
+        assert_eq!(graph.refs["Foo.mk"], ["Nat.add_comm", "P"]);
+        let reached: Vec<_> = graph.reach("t").unwrap().into_iter().collect();
+        assert_eq!(reached, ["Foo.mk", "Nat.add_comm", "P"]);
+        // Constants of other modules are not in it, and other runs record no closure hash.
+        assert!(
+            module_graph(&export, &described, &["Other".into()])
+                .refs
+                .is_empty()
+        );
         let listed = list(&export, &described, &["Main".into()], &[], false).unwrap();
-        assert_eq!(listed[0].module_uses, None);
+        assert_eq!(listed[0].closure_sha256, None);
+    }
+
+    /// An export of `n` chained definitions `a{k} : Nat := a{k-1} + 1`, each naming seven
+    /// constants as Lean's elaboration of `+ 1` does.
+    fn chain(n: usize) -> (String, Vec<Described>) {
+        let base = [
+            "Nat",
+            "HAdd.hAdd",
+            "instHAdd",
+            "instAddNat",
+            "OfNat.ofNat",
+            "instOfNatNat",
+        ];
+        let mut out = String::from(
+            r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}"#,
+        );
+        out.push('\n');
+        out.push_str("{\"ie\":0,\"sort\":0}\n");
+        let (mut name, mut expr) = (0usize, 0usize);
+        fn constant(
+            out: &mut String,
+            name: &mut usize,
+            expr: &mut usize,
+            text: &str,
+        ) -> (usize, usize) {
+            *name += 1;
+            out.push_str(&format!(
+                "{{\"in\":{name},\"str\":{{\"pre\":0,\"str\":\"{text}\"}}}}\n"
+            ));
+            *expr += 1;
+            out.push_str(&format!(
+                "{{\"ie\":{expr},\"const\":{{\"name\":{name},\"us\":[]}}}}\n"
+            ));
+            (*name, *expr)
+        }
+        let mut base_exprs = Vec::new();
+        for b in base {
+            let (nm, e) = constant(&mut out, &mut name, &mut expr, b);
+            out.push_str(&format!(
+                "{{\"axiom\":{{\"name\":{nm},\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
+            ));
+            base_exprs.push(e);
+        }
+        let mut previous = base_exprs[0];
+        let mut described = Vec::new();
+        for k in 0..n {
+            let mut value = base_exprs[1];
+            for arg in base_exprs[2..]
+                .iter()
+                .copied()
+                .chain([previous, base_exprs[0]])
+            {
+                expr += 1;
+                out.push_str(&format!(
+                    "{{\"ie\":{expr},\"app\":{{\"fn\":{value},\"arg\":{arg}}}}}\n"
+                ));
+                value = expr;
+            }
+            let text = format!("a{k}");
+            let (nm, e) = constant(&mut out, &mut name, &mut expr, &text);
+            out.push_str(&format!(
+                "{{\"def\":{{\"name\":{nm},\"levelParams\":[],\"type\":{},\"value\":{value},\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[{nm}]}}}}\n",
+                base_exprs[0]
+            ));
+            previous = e;
+            described.push(Described {
+                parts: vec![serde_json::json!(text)],
+                module: "Main".into(),
+                ..Default::default()
+            });
+        }
+        (out, described)
+    }
+
+    // A 64 kB region holds about 2,200 lines `def a1234 : Nat := a1233 + 1`. The graph stays
+    // linear in them, where a closure per declaration would hold some 2.4 million names.
+    #[test]
+    fn the_module_graph_of_a_long_chain_is_linear() {
+        let n = 2_200;
+        let (text, described) = chain(n);
+        let export = Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap();
+        let graph = module_graph(&export, &described, &["Main".into()]);
+        assert!(!graph.cut);
+        let names: usize = graph.refs.values().map(|r| 1 + r.len()).sum();
+        let bytes = serde_json::to_vec(&graph).unwrap().len();
+        eprintln!("{n} chained definitions: {names} names, {bytes} bytes of JSON");
+        assert_eq!(names, n * 8 - 1);
+        assert!(bytes < 400_000, "{bytes}");
+        assert!(graph.reach(&format!("a{}", n - 1)).unwrap().contains("a0"));
     }
 
     #[test]

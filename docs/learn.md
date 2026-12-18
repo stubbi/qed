@@ -88,21 +88,22 @@ the region as the task starts, or `sorry` when the region is a proof. A check wa
 
 - the region's text: with `clean`, `error`, `equivalent` or `forbid`, no metaprogramming outside
   comments and strings (`set_option`, `#guard_msgs`, macros, syntax, notation, elaborators,
-  `run_cmd`, `run_tac`, `#eval`, `attribute`, Mathlib's `simproc` and the like) (`forbidden`);
+  `run_cmd`, `run_tac`, `#eval`, `attribute`, Mathlib's `simproc` and the like), and with
+  `clean` or `error` also `native_decide`, `implemented_by`, `extern` and `unsafe` (`forbidden`);
 - an expected `error`: the site takes only the starter with lines deleted; then the build failed, the first message from the learner's first line onward
   is that error and lies in the learner's lines, and those lines hold at most
   `max_declarations` declarations (`other_error`, `not_minimal`);
 - otherwise a failed build is `failed`, with Lean's first error in the learner's lines;
 - every expected name exists under exactly that name with the reference's exported type, and
   what it depends on is the task's: the same `statement_sha256` as in the reference, the same
-  value hash for a definition, and, when the task lists constants the learner defines
-  (`varies`), the same hashes for every other constant of the reference it reaches, values of
-  definitions and constructors of inductive types included (`missing`, `changed`);
+  `closure_sha256` for anything but a theorem, and, when the task lists constants the learner
+  defines (`varies`), the same hashes for every other constant of the reference it reaches. A
+  closure hash follows a definition's value and an inductive type's constructors, the file's
+  unlisted helpers included (`missing`, `changed`);
 - `forbid`: no declaration of the file reaches a forbidden constant, directly or through any
   constant of the file, unlisted helpers such as `instance Foo.mk` included. QED reads this from
-  the declaration's `module_uses` (docs/verification.md). A verification without it is followed
-  through the listed declarations, and a check that reaches a constant of the file QED does not
-  list fails (`forbidden`);
+  the module graph of the course draft (docs/verification.md). Without a graph, or with one cut
+  at its budget, the check is a `fault` (`forbidden`);
 - `clean`: the whole build log has no warning (`warnings`);
 - `equivalent`: `qed_same` exists under that name, rests on the standard axioms only, and has
   the exported type `Iff qed_statement T` for `T` the exported type of the learner's theorem,

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::blob::BlobStore;
 use crate::db::native::{self, Account};
-use crate::learn_rules::{self, Built, Decl, Recorded, Requirements};
+use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
 
 /// The handle of the identity that owns the course's drafts.
 const COURSE_IDENTITY: &str = "agent:qed-learn";
@@ -246,11 +246,14 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
     if let Some(r) = s.reference {
         drafts.push(native::enqueue(pool, &account, s.course, r).await?);
     }
-    // Course checks wait behind the registry's own work (lower priority values run first).
+    // Course checks wait behind the registry's own work (lower priority values run first). The
+    // job asks the verifier for what the course's rules follow: the graph of the file's
+    // constants and their closure hashes (ADR 0014).
     for &(c, created) in &drafts {
         if created {
             sqlx::query(
-                "update jobs set priority = 300 where idempotency_key = $1 and state = 'queued'",
+                "update jobs set priority = 300, payload = payload || '{\"course\": true}'
+                 where idempotency_key = $1 and state = 'queued'",
             )
             .bind(job_key(c))
             .execute(pool)
@@ -682,6 +685,18 @@ async fn judge(
     } else {
         (Vec::new(), false)
     };
+    // What the file's constants refer to, for the rules that follow them. A graph that does not
+    // read is treated as missing: those rules then fail closed.
+    let graph = if built == Built::Pass && (!req.forbid.is_empty() || req.equivalent.is_some()) {
+        let g: Option<serde_json::Value> =
+            sqlx::query_scalar("select graph from module_graphs where verification_id = $1")
+                .bind(verification)
+                .fetch_optional(pool)
+                .await?;
+        g.and_then(|g| serde_json::from_value::<ModuleGraph>(g).ok())
+    } else {
+        None
+    };
     let rec = Recorded {
         result: built,
         declarations,
@@ -690,6 +705,7 @@ async fn judge(
         log_complete,
         region_lines: lines,
         region,
+        graph,
     };
     let plan = match &req.plan_of {
         Some(task) => plan(pool, row.learner_id, &row.course, task).await?,
@@ -716,7 +732,7 @@ struct DeclRow {
     statement_sha256: String,
     axioms: Vec<String>,
     uses: Vec<String>,
-    module_uses: Option<Vec<String>>,
+    closure_sha256: Option<String>,
     line: Option<i32>,
 }
 
@@ -724,7 +740,7 @@ struct DeclRow {
 async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sqlx::Error> {
     let rows: Vec<DeclRow> = sqlx::query_as(
         "select name, kind, type_sha256, value_sha256,
-                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, module_uses, line
+                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, closure_sha256, line
          from declarations where verification_id = $1 order by name",
     )
     .bind(verification)
@@ -740,7 +756,7 @@ async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sq
             statement_sha256: r.statement_sha256,
             axioms: r.axioms,
             uses: r.uses,
-            module_uses: r.module_uses,
+            closure_sha256: r.closure_sha256,
             line: r.line.and_then(|l| u32::try_from(l).ok()),
         })
         .collect())

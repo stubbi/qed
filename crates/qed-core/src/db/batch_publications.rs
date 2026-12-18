@@ -1206,7 +1206,7 @@ async fn private_declarations(
             uses: d.uses,
             sorry_in_statement: false,
             sorry_in_proof: false,
-            module_uses: None,
+            closure_sha256: None,
         })
         .collect())
 }

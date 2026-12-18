@@ -107,7 +107,7 @@ async fn run(
         library_replay: None,
         modules: None,
     };
-    pipeline::run_source(&context, spec).await
+    pipeline::run_source(&context, spec, false).await
 }
 
 #[tokio::test]

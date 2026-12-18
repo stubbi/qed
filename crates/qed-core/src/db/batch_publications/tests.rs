@@ -117,7 +117,7 @@ fn declaration(axioms: &[&str]) -> crate::db::record::DeclarationRow {
         uses: vec![],
         sorry_in_statement: false,
         sorry_in_proof: false,
-        module_uses: None,
+        closure_sha256: None,
     }
 }
 

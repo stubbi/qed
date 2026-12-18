@@ -267,6 +267,9 @@ pub struct RunOutput {
     /// listed them in the fetch step. Recording moves a theorem from one commit's run to another's
     /// only when the first commit is among the second's ancestors (COR3-03). Empty when unknown.
     pub ancestry: Vec<String>,
+    /// For a course draft: what the constants of its own module refer to
+    /// ([`analysis::module_graph`]).
+    pub module_graph: Option<qed_core::learn_rules::ModuleGraph>,
 }
 
 /// Ancestors of a project's commit the fetch step lists: far more than a library's history.
@@ -3281,7 +3284,7 @@ async fn run_pair_inner(
                 // A pair is a proof of a statement it was given: never an open statement.
                 sorry_in_statement: false,
                 sorry_in_proof: false,
-                module_uses: None,
+                closure_sha256: None,
             }]
         }
         None => vec![],
@@ -3355,6 +3358,7 @@ async fn run_pair_inner(
         declarations,
         pair,
         ancestry: vec![],
+        module_graph: None,
     })
 }
 
@@ -3490,7 +3494,9 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
 
 enum ProjectInput<'a> {
     Repository(&'a ProjectSpec),
-    Standalone(&'a Revision),
+    /// A native source revision; `true` for a course draft, which also records what the
+    /// module's constants refer to and their closure hashes.
+    Standalone(&'a Revision, bool),
 }
 
 /// Verify a project at a commit.
@@ -3499,10 +3505,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
 }
 
 /// Verify a standalone file from an immutable QED revision.
-pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
+pub async fn run_source(
+    ctx: &Context<'_>,
+    spec: &SourceSpec,
+    course: bool,
+) -> anyhow::Result<RunOutput> {
     Box::pin(run_project_input(
         ctx,
-        ProjectInput::Standalone(&spec.revision),
+        ProjectInput::Standalone(&spec.revision, course),
         None,
     ))
     .await
@@ -3807,6 +3817,7 @@ async fn run_project_input(
     registry: Option<registry_project::RegistryProducerRequest<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
+    let course = matches!(input, ProjectInput::Standalone(_, true));
     let mut rec = Recorder::new(ctx);
     let w = &ctx.work;
     for d in ["exports", "scratch"] {
@@ -3824,7 +3835,7 @@ async fn run_project_input(
         ProjectInput::Repository(spec) => {
             fetch_repository(ctx, &mut rec, &wtmp, &fetched, spec).await?
         }
-        ProjectInput::Standalone(revision) => PreparedProject {
+        ProjectInput::Standalone(revision, _) => PreparedProject {
             subject: prepare_source(ctx, &mut rec, revision, &fetched).await,
             ancestry: Vec::new(),
             project_dir: fetched.clone(),
@@ -4312,6 +4323,7 @@ async fn run_project_input(
     }
     // 4. Analysis.
     let mut listed: Vec<Listed> = Vec::new();
+    let mut module_graph = None;
     let mut declared_axioms: Vec<String> = Vec::new();
     let mut exports = Vec::new();
     let mut reference_constants = 0;
@@ -4333,6 +4345,7 @@ async fn run_project_input(
         let described = analysis::read_described(&describe);
         let reference = ctx.reference;
         let mut l2 = Vec::new();
+        let mut g2 = None;
         let mut ex = Vec::new();
         let mut rc = 0;
         let mut ax = Vec::new();
@@ -4349,7 +4362,13 @@ async fn run_project_input(
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages, native));
+            let listed = described.and_then(|d| {
+                let l = analysis::list(&pe, &d, &modules, &packages, course)?;
+                if course {
+                    g2 = Some(analysis::module_graph(&pe, &d, &modules));
+                }
+                Ok(l)
+            });
             l2 = match listed {
                 Ok(l) => l,
                 Err(e) => return (StepVerdict::Fault, e, out),
@@ -4365,6 +4384,7 @@ async fn run_project_input(
         })
         .await;
         listed = l2;
+        module_graph = g2;
         exports = ex;
         reference_constants = rc;
         declared_axioms = ax;
@@ -4569,6 +4589,7 @@ async fn run_project_input(
         declarations: listed,
         pair: None,
         ancestry,
+        module_graph,
     })
 }
 

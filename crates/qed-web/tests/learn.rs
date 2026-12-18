@@ -784,13 +784,17 @@ async fn record(
     .bind(&digest)
     .fetch_one(pool)
     .await?;
+    // As for a course draft: closure hashes, and the graph of the file's constants.
+    let mut graph = serde_json::Map::new();
     for (name, kind, ty, axioms, uses, line) in declarations {
         let strings = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        graph.insert(name.to_string(), json!(strings(uses)));
         sqlx::query(
             "insert into declarations
                 (verification_id, name, kind, type_text, type_sha256, statement_sha256, axioms,
-                 uses, line)
-             values ($1, $2, $3, '', $4, 's:' || $4, $5, $6, $7)",
+                 uses, line, closure_sha256)
+             values ($1, $2, $3, '', $4, 's:' || $4, $5, $6, $7,
+                     encode(sha256(convert_to('c:' || $4, 'UTF8')), 'hex'))",
         )
         .bind(verification)
         .bind(name)
@@ -801,6 +805,13 @@ async fn record(
         .bind(line)
         .execute(pool)
         .await?;
+    }
+    if result == "pass" {
+        sqlx::query("insert into module_graphs (verification_id, graph) values ($1, $2)")
+            .bind(verification)
+            .bind(json!({"refs": graph, "cut": false}))
+            .execute(pool)
+            .await?;
     }
     sqlx::query("update candidates set state = $2 where id = $1")
         .bind(candidate)
@@ -946,7 +957,7 @@ async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
     );
 
     // Through a helper QED does not list (`instance (priority := low) Foo.mk`), which only
-    // `module_uses` follows.
+    // the module graph follows.
     let (id, _) = send(&site, &guest, "0.1.4", "  (Foo.mk).default n").await?;
     let (candidate, _, line) = drafts(&db.pool, id).await?;
     record(
@@ -968,9 +979,7 @@ async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
     )
     .await?;
     sqlx::query(
-        "update declarations set module_uses = case name
-             when 'double' then array['Foo.mk', 'Inhabited.default', 'Nat.add']
-             else array['Foo.mk', 'Inhabited.default', 'Nat.add', 'double'] end
+        "update module_graphs set graph = jsonb_set(graph, '{refs,Foo.mk}', '[\"Nat.add\"]')
          where verification_id = (select id from verifications where candidate_id = $1)",
     )
     .bind(candidate)
@@ -980,9 +989,50 @@ async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
     assert_eq!(o["outcome"], "forbidden", "{o}");
     assert_eq!(
         o["detail"],
-        "double uses Nat.add through other declarations of the file. The task asks you to do \
-         without Nat.add."
+        "double uses Nat.add through Foo.mk. The task asks you to do without Nat.add."
     );
+
+    // Without the graph, QED cannot follow the file and fails closed.
+    let (id, _) = send(&site, &guest, "0.1.4", "  n * 2").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    let course: Option<bool> = sqlx::query_scalar(
+        "select (payload->>'course')::boolean from jobs where payload->>'candidate' = $1::text",
+    )
+    .bind(candidate)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        course,
+        Some(true),
+        "a course draft's job asks for the graph"
+    );
+    record(
+        &db.pool,
+        candidate,
+        "pass",
+        &[
+            ("double", "def", "F", &[], &["Nat.mul"], line - 1),
+            (
+                "double_two",
+                "theorem",
+                "T",
+                &["propext"],
+                &["double"],
+                line + 2,
+            ),
+        ],
+        "",
+    )
+    .await?;
+    sqlx::query(
+        "delete from module_graphs
+         where verification_id = (select id from verifications where candidate_id = $1)",
+    )
+    .bind(candidate)
+    .execute(&db.pool)
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(o["outcome"], "fault", "{o}");
 
     // A failed build reports Lean's first error by the line of the learner's code.
     let (id, _) = send(&site, &guest, "0.1.4", "  n +").await?;

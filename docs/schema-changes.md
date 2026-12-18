@@ -397,10 +397,12 @@ column `region_end`: the first line after the learner's region, so messages and 
 placed inside or outside it; null on older rows, whose region runs to the end of the file.
 Writer: the site, as before. No verdict or attestation changes.
 
-## 0428_declarations_module_uses.sql
+## 0428_course_module_graphs.sql
 
-New column `declarations.module_uses text[]`. For a native source revision, it holds every constant a
-declaration reaches through the constants of the run's own modules, auxiliary and unlisted ones
-included, ending at constants of other modules (docs/verification.md, Listing). Null for other
-runs and for older rows. Writer: the worker, from the verifier's output, where it records
-declarations. No verdict or attestation changes.
+New column `declarations.closure_sha256`: the Merkle hash of a constant and everything it refers
+to, transitively. New table `module_graphs`: one row per verification of a course draft, with each
+constant its own module adds, auxiliary and unlisted ones included, and the constants it refers to
+directly. Both are written for course drafts only (docs/verification.md, Listing); null or absent
+for other runs and older rows. Writer: the worker, in the transaction that records the run.
+`module_graphs` is evidence: the worker appends and never changes a row. No verdict or attestation
+changes.
