@@ -1288,10 +1288,7 @@ async fn a_final_project_counts_for_one_learner_only() -> anyhow::Result<()> {
         eprintln!("DATABASE_URL is required for the course checks");
         return Ok(());
     };
-    let site = app_with(&db.pool, |st| {
-        st.course = Arc::new(qed_web::course::Course::parse(PROJECT).expect("the project course"));
-    })
-    .await;
+    let site = project_site(&db.pool).await;
     let pool = &db.pool;
     let plan = "theorem step : True := sorry\ntheorem main : True := sorry";
     let both = [("step", "A", 0), ("main", "M", 1)];
@@ -1303,7 +1300,7 @@ async fn a_final_project_counts_for_one_learner_only() -> anyhow::Result<()> {
     let (o, _) = check_with(&site, pool, &first, "C.3.1", project, &both).await?;
     assert_eq!(o["outcome"], "solved", "{o}");
     let when: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("select solved_at from learner_solved where task = 'C.3.1'")
+        sqlx::query_scalar("select project_submitted_at from learner_solved where task = 'C.3.1'")
             .fetch_one(pool)
             .await?;
 
@@ -1331,6 +1328,18 @@ async fn a_final_project_counts_for_one_learner_only() -> anyhow::Result<()> {
             .fetch_one(pool)
             .await?;
     assert_eq!(solved, 1, "a copied project is not recorded as solved");
+
+    // As the message says, one more statement makes it another project. The plan stays.
+    let (o, _) = check_with(
+        &site,
+        pool,
+        &second,
+        "C.3.1",
+        "theorem step : True := trivial\ntheorem main : True := step\ntheorem more : 2 = 2 := rfl",
+        &[("step", "A", 0), ("main", "M", 1), ("more", "B", 2)],
+    )
+    .await?;
+    assert_eq!(o["outcome"], "solved", "{o}");
 
     // The first learner may submit their own project again.
     let again = "theorem step : True := trivial\n\ntheorem main : True := step";
@@ -1390,6 +1399,71 @@ async fn a_final_project_counts_for_one_learner_only() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(o["outcome"], "same_project", "{o}");
+    db.drop().await;
+    Ok(())
+}
+
+async fn project_site(pool: &sqlx::PgPool) -> App {
+    app_with(pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(PROJECT).expect("the project course"));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_earlier_submission_of_a_project_counts() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the course checks");
+        return Ok(());
+    };
+    let site = project_site(&db.pool).await;
+    let pool = &db.pool;
+    let plan = "theorem step : True := sorry\ntheorem main : True := sorry";
+    let both = [("step", "A", 0), ("main", "M", 1)];
+    let project = "theorem step : True := trivial\ntheorem main : True := step";
+    let (_, first) = check_with(&site, pool, "", "C.1.1", plan, &both).await?;
+    let (_, second) = check_with(&site, pool, "", "C.1.1", plan, &both).await?;
+
+    // The first learner sends the project and does not look; the second sends it later and
+    // looks at once. Both files share one verification.
+    let (sent_first, _) = send(&site, &first, "C.3.1", project).await?;
+    let (sent_second, _) = send(&site, &second, "C.3.1", project).await?;
+    let (candidate, _, line) = drafts(pool, sent_first).await?;
+    record(
+        pool,
+        candidate,
+        "pass",
+        &[
+            ("step", "theorem", "A", &[], &[], line),
+            ("main", "theorem", "M", &[], &["step"], line + 1),
+        ],
+        "",
+    )
+    .await?;
+    let o = outcome(&site, &second, sent_second).await;
+    assert_eq!(
+        o["outcome"], "solved",
+        "nobody sent it earlier and solved: {o}"
+    );
+    // The first learner sent it earlier, so the later check settling first does not lock them
+    // out. Both stand.
+    let o = outcome(&site, &first, sent_first).await;
+    assert_eq!(o["outcome"], "solved", "{o}");
+
+    // A third learner who sends it now is told the date the first learner sent it.
+    let (_, third) = check_with(&site, pool, "", "C.1.1", plan, &both).await?;
+    let (o, _) = check_with(&site, pool, &third, "C.3.1", project, &both).await?;
+    assert_eq!(o["outcome"], "same_project", "{o}");
+    let when: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select created_at from learner_checks where id = $1")
+            .bind(sent_first)
+            .fetch_one(pool)
+            .await?;
+    let date = when.format("%-d %B %Y").to_string();
+    assert!(
+        o["detail"].as_str().is_some_and(|d| d.contains(&date)),
+        "{o}"
+    );
     db.drop().await;
     Ok(())
 }

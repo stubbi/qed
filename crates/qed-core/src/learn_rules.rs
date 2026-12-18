@@ -232,15 +232,25 @@ pub const CODES: &[&str] = &[
     "fault",
 ];
 
-/// A final project's fingerprint: SHA-256 of the canonical JSON array of its plan's statement
-/// hashes, sorted and without repeats, so that neither the order nor the names of the theorems,
-/// nor a statement made twice, make another project. `None` for a plan without statements.
-pub fn project_sha256(plan: &[Decl]) -> Option<String> {
-    let statements: BTreeSet<&str> = plan
+/// A final project's fingerprint: SHA-256 of the canonical JSON array of the statement hashes of
+/// the theorems in the learner's lines, without the names QED gives (`qed_…`), sorted and without
+/// repeats. Neither the order nor the names of the theorems, nor a statement made twice, make
+/// another project; changing or adding a statement does. `None` when there is no theorem, or
+/// when one has no recorded statement hash: a partial fingerprint would match projects that
+/// differ.
+pub fn project_sha256(rec: &Recorded) -> Option<String> {
+    let mut statements = BTreeSet::new();
+    for d in rec
+        .declarations
         .iter()
-        .map(|d| d.statement_sha256.as_str())
-        .filter(|s| !s.is_empty())
-        .collect();
+        .filter(|d| d.kind == "theorem" && !d.name.starts_with("qed_"))
+        .filter(|d| d.line.is_some_and(|l| rec.region_lines.contains(&l)))
+    {
+        if d.statement_sha256.is_empty() {
+            return None;
+        }
+        statements.insert(d.statement_sha256.as_str());
+    }
     if statements.is_empty() {
         return None;
     }
@@ -1215,22 +1225,45 @@ mod tests {
 
     #[test]
     fn a_projects_fingerprint_is_its_set_of_statements() {
-        let plan = [decl("step", "A", 1), decl("main", "M", 2)];
-        let fp = project_sha256(&plan).expect("a plan with statements");
-        assert_eq!(fp.len(), 64);
-        // Order and names do not matter, and a statement stated twice is the same project.
-        let swapped = [decl("other", "M", 1), decl("step", "A", 2)];
-        assert_eq!(project_sha256(&swapped), Some(fp.clone()));
-        let twice = [
-            decl("step", "A", 1),
-            decl("main", "M", 2),
-            decl("again", "A", 3),
-        ];
-        assert_eq!(project_sha256(&twice), Some(fp.clone()));
-        // Another statement is another project.
-        let other = [decl("step", "A", 1), decl("main", "N", 2)];
-        assert_ne!(project_sha256(&other), Some(fp));
-        assert_eq!(project_sha256(&[]), None);
+        let fp = |ds: Vec<Decl>| project_sha256(&passed(ds));
+        let project = fp(vec![decl("step", "A", 5), decl("main", "M", 6)]).expect("theorems");
+        assert_eq!(project.len(), 64);
+        // Order and names do not matter, and a statement made twice is the same project.
+        let swapped = fp(vec![decl("other", "M", 5), decl("step", "A", 6)]);
+        assert_eq!(swapped.as_ref(), Some(&project));
+        let twice = fp(vec![
+            decl("step", "A", 5),
+            decl("main", "M", 6),
+            decl("again", "A", 7),
+        ]);
+        assert_eq!(twice.as_ref(), Some(&project));
+        // Only the learner's own theorems count: not QED's, not the fixed lines'.
+        let around = fp(vec![
+            decl("step", "A", 5),
+            decl("main", "M", 6),
+            decl("qed_same", "Q", 7),
+            decl("given", "G", 2),
+        ]);
+        assert_eq!(around.as_ref(), Some(&project));
+        // Another statement, or one more, is another project.
+        assert_ne!(
+            fp(vec![decl("step", "A", 5), decl("main", "N", 6)]).as_ref(),
+            Some(&project)
+        );
+        assert_ne!(
+            fp(vec![
+                decl("step", "A", 5),
+                decl("main", "M", 6),
+                decl("more", "B", 7)
+            ])
+            .as_ref(),
+            Some(&project)
+        );
+        // No theorem, or one without a statement hash, gives no fingerprint.
+        assert_eq!(fp(vec![]), None);
+        let mut blank = decl("main", "M", 6);
+        blank.statement_sha256.clear();
+        assert_eq!(fp(vec![decl("step", "A", 5), blank]), None);
     }
 
     fn decl(name: &str, ty: &str, line: u32) -> Decl {

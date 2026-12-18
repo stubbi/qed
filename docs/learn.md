@@ -164,10 +164,14 @@ A final project counts for one learner. The final submission is the last Lean ta
 `plan_of` on the last episode of the path, when that episode is the project's (C.3.1); QED marks
 it `own_project` when it loads the course, and a course file cannot set the flag. When a check of
 it would be solved, QED takes the project's fingerprint: SHA-256 of the canonical JSON array of
-the statement hashes of the plan's theorems, sorted and without repeats. If another learner
-solved the final submission first with the same fingerprint, the check ends `same_project` and
-says on which date, never by whom. The learner's own earlier submissions do not count against
-them. The fingerprint is stored with the solve (`learner_solved.project_sha256`).
+the statement hashes of the theorems in the learner's lines (not `qed_…`), sorted and without
+repeats. Changing or adding a statement makes another project. If another learner sent a
+project with the same fingerprint earlier, by the time each check was sent, and it solved, the
+check ends `same_project` and says on which date, never by whom. Should the later submission
+settle first, both stand. The learner's own submissions do not count against them. The solve
+stores the fingerprint and the time its check was sent (`learner_solved.project_sha256`,
+`project_submitted_at`). Solves of C.3.1 from before the rule have neither: the rule changed the
+task's hash, so they count for the earlier version only.
 
 Only `solved` counts. ADR 0014 explains why nothing the learner writes can make a fixed check
 pass. A solution counts for the version of the task it solved: editing any field that decides the

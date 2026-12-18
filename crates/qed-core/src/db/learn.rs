@@ -147,8 +147,10 @@ pub async fn merge(
     .await?;
     sqlx::query(
         "insert into learner_solved
-            (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256)
-         select $2, course, task, statement_sha256, check_id, solved_at, project_sha256
+            (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256,
+             project_submitted_at)
+         select $2, course, task, statement_sha256, check_id, solved_at, project_sha256,
+                project_submitted_at
          from learner_solved where learner_id = $1
          on conflict (learner_id, course, task, statement_sha256) do update
             set check_id = case when excluded.solved_at < learner_solved.solved_at
@@ -156,6 +158,9 @@ pub async fn merge(
                 project_sha256 = case when excluded.solved_at < learner_solved.solved_at
                                       then excluded.project_sha256
                                       else learner_solved.project_sha256 end,
+                project_submitted_at = case when excluded.solved_at < learner_solved.solved_at
+                                            then excluded.project_submitted_at
+                                            else learner_solved.project_submitted_at end,
                 solved_at = least(learner_solved.solved_at, excluded.solved_at)",
     )
     .bind(guest)
@@ -825,8 +830,10 @@ async fn settle_one(
     {
         sqlx::query(
             "insert into learner_solved
-                (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256)
-             values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing",
+                (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256,
+                 project_submitted_at)
+             values ($1, $2, $3, $4, $5, $6, $7, case when $7 is not null then $8 end)
+             on conflict do nothing",
         )
         .bind(row.learner_id)
         .bind(&row.course)
@@ -835,6 +842,7 @@ async fn settle_one(
         .bind(row.id)
         .bind(at)
         .bind(&project)
+        .bind(row.created_at)
         .execute(&mut *tx)
         .await?;
     }
@@ -846,10 +854,14 @@ async fn settle_one(
     Ok(())
 }
 
-/// When another learner first solved the final submission with the project whose fingerprint
-/// is `project`. The learner's own earlier submissions do not count: they may submit their
-/// project again. A lock on the fingerprint, held to the end of the transaction that records the
-/// solve, keeps two learners who settle the same project at once from both counting.
+/// When another learner first submitted the project whose fingerprint is `project`, if they did
+/// so before this check was sent and their submission solved the final task. Submission time
+/// decides, not the moment a check settled (a check settles when its page asks), so a copy that
+/// happens to settle first does not lock out the learner who sent the project earlier. Should the
+/// later submission settle first, both stand. The learner's own submissions do not count: they
+/// may submit their project again. A lock on the fingerprint, held to the end of the transaction
+/// that records the solve, keeps two learners who settle the same project at once from both
+/// counting.
 async fn earlier_project(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     row: &CheckRow,
@@ -863,13 +875,15 @@ async fn earlier_project(
         .execute(&mut **tx)
         .await?;
     sqlx::query_scalar(
-        "select min(solved_at) from learner_solved
-         where course = $1 and task = $2 and project_sha256 = $3 and learner_id <> $4",
+        "select min(project_submitted_at) from learner_solved
+         where course = $1 and task = $2 and project_sha256 = $3 and learner_id <> $4
+           and project_submitted_at < $5",
     )
     .bind(&row.course)
     .bind(&row.task)
     .bind(project)
     .bind(row.learner_id)
+    .bind(row.created_at)
     .fetch_one(&mut **tx)
     .await
 }
@@ -966,10 +980,12 @@ async fn judge(
         None => None,
     };
     let o = learn_rules::evaluate(&req, &names, &fixed, &rec, plan.as_deref());
-    // The final submission's project is compared with other learners' when it settles.
-    let project = match (o.code, req.own_project, plan.as_deref()) {
-        ("solved", true, Some(p)) => learn_rules::project_sha256(p),
-        _ => None,
+    // The final submission's project, the theorems of this file, is compared with other
+    // learners' when it settles. Changing or adding a statement makes another project.
+    let project = if o.code == "solved" && req.own_project {
+        learn_rules::project_sha256(&rec)
+    } else {
+        None
     };
     Ok(Some((o.code, o.detail, project)))
 }
