@@ -542,7 +542,11 @@ async fn the_site_the_api_and_mcp() {
         (
             Kind::Verified,
             Scope::You(someone),
-            vec![("web_projects_repo_owner", ""), PER_PROJECT],
+            vec![
+                ("web_projects_repo_owner", ""),
+                ("web_projects_owner", ""),
+                PER_PROJECT,
+            ],
         ),
         (
             Kind::Verified,
@@ -570,6 +574,7 @@ async fn the_site_the_api_and_mcp() {
             Kind::CheckedAgain,
             Scope::You(someone),
             vec![
+                ("web_projects_owner", ""),
                 ("web_verifications_finished", "finished_at <="),
                 (
                     "web_theorems_project_listed_new",

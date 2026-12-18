@@ -33,7 +33,8 @@ pub enum Scope {
     Following(Uuid),
     /// Results verified in every public project.
     All,
-    /// About the account's own projects, and who followed it.
+    /// About the account's own projects (of the GitHub owners it is, and those it published on
+    /// QED), and who followed it.
     You(Uuid),
 }
 
@@ -260,9 +261,11 @@ fn older(at: &str, key: &str) -> String {
     format!("({at} < $2 or {at} = $2 and ({key}) collate \"C\" < $3)")
 }
 
-/// The CTEs that name the projects in `scope` as `ps(pid, slug)`, ending with a comma.
+/// The CTEs that name the projects in `scope` as `ps(pid, slug)`, ending with a comma. Your own
+/// projects are those of the GitHub owners you are, and those you published on QED yourself
+/// (`web_projects_owner`), as a profile counts them.
 fn scope_ctes(scope: Scope) -> String {
-    let owned = |logins: &str| {
+    let owned = |logins: &str, native: &str| {
         format!(
             "logins as materialized ({logins}),
              ps(pid, slug) as (
@@ -271,12 +274,18 @@ fn scope_ctes(scope: Scope) -> String {
                      select p.id, p.slug from projects p
                      where p.repo_key like 'github.com/%'
                        and split_part(p.repo_key, '/', 2) = l.login
-                       and p.visibility = 'public') p),"
+                       and p.visibility = 'public') p{native}),"
         )
     };
     match scope {
-        Scope::Following(_) => owned(FOLLOWED_LOGINS),
-        Scope::You(_) => owned(OWN_LOGINS),
+        Scope::Following(_) => owned(FOLLOWED_LOGINS, ""),
+        Scope::You(_) => owned(
+            OWN_LOGINS,
+            "
+                 union
+                 select p.id, p.slug from projects p
+                 where p.owner_id = $1 and p.visibility = 'public'",
+        ),
         // New across QED walks every listed result instead (`all_groups`).
         Scope::All => String::new(),
     }

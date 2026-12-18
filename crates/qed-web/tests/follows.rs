@@ -501,3 +501,38 @@ async fn feed_events_by_scope_and_page() {
     }
     db.drop().await;
 }
+
+/// Your activity covers the projects an account published on QED itself, as its profile counts
+/// them, and not only those of the GitHub owners it is.
+#[tokio::test]
+async fn your_activity_includes_native_projects() {
+    use qed_core::read::feed::{Event, Scope, events};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = &db.pool;
+    let author = account(&db, "author").await;
+    let (you, _) = events(pool, Scope::You(author), None, 50).await.unwrap();
+    assert!(you.is_empty(), "{you:#?}");
+    // A project the account published: no GitHub repository, owned by the account, with results
+    // of a passing run.
+    sqlx::query(
+        "update projects set owner_id = $1, repo_url = null, repo_key = null
+         where slug = 'qed-dev-examples'",
+    )
+    .bind(author)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (you, _) = events(pool, Scope::You(author), None, 50).await.unwrap();
+    assert!(
+        you.iter().any(|e| matches!(
+            e,
+            Event::Verified { project, count, .. } if project == "qed-dev-examples" && *count > 0
+        )),
+        "{you:#?}"
+    );
+    db.drop().await;
+}
