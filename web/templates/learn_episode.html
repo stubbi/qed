@@ -69,6 +69,7 @@
               <pre class="lr-code" tabindex="0" aria-labelledby="lr-g{{ t.n }}">{{ t.given }}</pre>
               {%- endif %}
               <label class="lr-fixed lr-yours" for="lr-p{{ t.n }}">{% if t.proof %}Your proof{% else %}Your code{% endif %}</label>
+              <p class="lr-small lr-howto" id="lr-n{{ t.n }}">{% if t.proof %}Write the lines after <code>:= by</code>. You can also paste a whole file or a playground link.{% else %}You can also paste a whole file or a playground link.{% endif %}</p>
               <textarea id="lr-p{{ t.n }}" name="proof" rows="{{ t.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-describedby="lr-n{{ t.n }}" data-header="{{ t.header }}">{{ t.starter }}</textarea>
               {%- if !t.after.is_empty() %}
               <p class="lr-fixed" id="lr-a{{ t.n }}">QED adds this after your code</p>
@@ -81,7 +82,6 @@
                 <button class="xp-btn solid" type="submit" data-send>Check with QED</button>
                 <a class="xp-btn" href="{{ t.playground }}" target="_blank" rel="noopener" data-playground>Open in the Lean playground</a>
               </div>
-              <p class="lr-small" id="lr-n{{ t.n }}">{% if t.proof %}Write the lines after <code>:= by</code>. You can also paste a whole file or a playground link.{% else %}You can also paste a whole file or a playground link.{% endif %}</p>
               <div class="lr-result" data-result></div>
               <p class="sr-only" role="status" data-live></p>
             </form>

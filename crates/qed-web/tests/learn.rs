@@ -1230,7 +1230,10 @@ const SHAPES: &str = r##"{
        "given": "theorem m : True := by", "starter": "  trivial", "expect": ["m"]},
       {"stars": 1, "title": "Eval", "hints": ["h"],
        "starter": "#eval 2 ^ 10\ntheorem e : True := trivial",
-       "require": {"contains": ["#eval 2 ^ 10"], "min_theorems": 1}}
+       "require": {"contains": ["#eval 2 ^ 10"], "min_theorems": 1}},
+      {"stars": 1, "title": "Proof", "hints": ["h"],
+       "given": "theorem early (m n : Nat) : m + n = n + m := by", "starter": "  sorry",
+       "require": {"min_theorems": 1}}
     ]}]
 }"##;
 
@@ -1363,7 +1366,7 @@ async fn answers_to_a_changed_task_do_not_count() -> anyhow::Result<()> {
     assert_eq!(p["answered"], json!(["0.1.1"]), "{p}");
     assert_eq!(p["parts"][0]["solved"], 1, "{p}");
     // The task that needs Mathlib counts toward no part.
-    assert_eq!(p["parts"][0]["tasks"], 4, "{p}");
+    assert_eq!(p["parts"][0]["tasks"], 5, "{p}");
 
     // Not a questions task.
     let r = post(&site, &answers, &guest, &[("task", "0.1.2"), ("q0", "0")]).await;
@@ -1829,11 +1832,11 @@ async fn a_check_shows_its_kernels_and_outputs() -> anyhow::Result<()> {
     assert_eq!(o["outputs"], json!(["1024"]), "{o}");
     let kernels = o["kernels"].as_array().cloned().unwrap_or_default();
     assert!(
-        kernels.contains(&json!({"name": "Lean default", "verdict": "accepted"})),
+        kernels.contains(&json!({"name": "Lean default", "verdict": "accepted", "counts": true})),
         "{o}"
     );
     assert!(
-        kernels.contains(&json!({"name": "lean4lean", "verdict": "not_run"})),
+        kernels.contains(&json!({"name": "lean4lean", "verdict": "not_run", "counts": true})),
         "{o}"
     );
     db.drop().await;
@@ -2045,9 +2048,21 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
     let r = html(guest.clone(), id).await;
     assert!(
         r.body
-            .contains("<meta http-equiv=\"refresh\" content=\"5\">")
+            .contains("<meta http-equiv=\"refresh\" content=\"15\">")
     );
-    assert!(r.body.contains("This page reloads every 5 seconds."));
+    assert!(r.body.contains("This page reloads every 15 seconds."));
+    let stop = format!("{COURSE}/checks/{id}?refresh=0");
+    assert!(
+        r.body
+            .contains(&format!("<a href=\"{stop}\">Stop refreshing</a>"))
+    );
+    // Stopped, it stays stopped when the learner looks again.
+    let r = site
+        .req("GET", &stop, &[("cookie", guest.as_str())], None)
+        .await;
+    assert!(!r.body.contains("http-equiv=\"refresh\""));
+    assert!(r.body.contains("This page does not reload by itself."));
+    assert!(r.body.contains(&format!("href=\"{stop}\">Look again</a>")));
 
     // Solved: the theorem, the strip with its text, the axioms and the version judged.
     let (candidate, _, line) = drafts(&db.pool, id).await?;
@@ -2063,7 +2078,8 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
         .bind(candidate)
         .bind(json!([
             {"name": "kernel:lean-default-4.36", "verdict": "accepted", "counts": true},
-            {"name": "kernel:nanoda-4.36", "verdict": "accepted", "counts": true}
+            {"name": "kernel:nanoda-4.36", "verdict": "accepted", "counts": true},
+            {"name": "kernel:con-leche-4.36", "verdict": "accepted", "counts": false}
         ]))
         .execute(&db.pool)
         .await?;
@@ -2074,12 +2090,24 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
         o["axioms_text"],
         "Axioms: Lean's standard axioms only (propext)."
     );
+    // The strip's name and its visible words are one text, in the site's words for a verdict;
+    // an advisory kernel is named as such and drawn short.
     let text = o["kernels_text"].as_str().unwrap_or("");
-    assert!(
-        text.starts_with("Kernels: Lean default and nanoda accepted. ")
-            && text.contains("did not run."),
-        "{text}"
+    assert_eq!(
+        text,
+        "Kernels: Lean default and nanoda accepted. Lean paranoid, lean4lean and con-ron did not \
+         run. Advisory, not deciding: con-leche accepted."
     );
+    let advisory: Vec<&str> = o["marks"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter(|k| k["advisory"] == true)
+                .filter_map(|k| k["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(advisory, ["con-leche"], "{o}");
     let r = html(guest.clone(), id).await;
     assert!(!r.body.contains("http-equiv=\"refresh\""));
     assert!(
@@ -2090,6 +2118,15 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
         "<span class=\"strip lg\" role=\"img\" aria-label=\"{}\">",
         text.replace('\'', "&#39;")
     )));
+    assert!(r.body.contains(&format!(
+        "<span aria-hidden=\"true\">{}</span>",
+        text.replace('\'', "&#39;")
+    )));
+    assert!(r.body.contains("<i class=\"k acc adv\"></i>"));
+    assert!(
+        !r.body.replace("did not run", "").contains("not run"),
+        "the page says \"did not run\" only"
+    );
     assert!(r.body.contains("Checked the version you sent at "));
 
     // Failed: the learner's line, one plain sentence, and Lean's message in full.
@@ -2119,18 +2156,57 @@ async fn a_check_says_what_it_checked_and_where_it_failed() -> anyhow::Result<()
         o["error"]["plain"],
         "Line 3 of your code: Lean does not know the name `ih`."
     );
-    let r = html(guest, id).await;
+    let r = html(guest.clone(), id).await;
     assert!(
         r.body
             .contains("Not solved. Line 3 of your code: Lean does not know the name `ih`.")
     );
     assert!(
-        r.body
-            .contains("<mark><span class=\"lr-ln\">line 3</span>  exact ih</mark>"),
+        r.body.contains(
+            "<mark><span class=\"lr-ln\"><span class=\"sr-only\">Error on line </span>3</span>  exact ih</mark>"
+        ),
         "{}",
         r.body
     );
+    assert!(r.body.contains("<span class=\"lr-ln\">2</span>theorem e"));
     assert!(r.body.contains("unknown identifier &#39;ih&#39;</pre>"));
+
+    // A proof that stops early: Lean reports it at the `by` on the line before the region. It is
+    // the learner's, with the goal and the end of their code.
+    let (id, guest) = send(&site, &guest, "0.1.6", "  intro h\n  simp\n\n").await?;
+    let (candidate, _, line) = drafts(&db.pool, id).await?;
+    record(
+        &db.pool,
+        candidate,
+        "fail",
+        &[],
+        &format!(
+            "error: ./././Main.lean:{}:50: unsolved goals\nm n : Nat\n⊢ m + n = n + m",
+            line - 1
+        ),
+    )
+    .await?;
+    let o = outcome(&site, &guest, id).await;
+    assert_eq!(
+        o["error"]["plain"], "Your proof ends before the goal is proved.",
+        "{o}"
+    );
+    assert_eq!(o["error"]["at_end"], true);
+    let r = html(guest, id).await;
+    assert!(
+        r.body
+            .contains("Not solved. Your proof ends before the goal is proved.")
+    );
+    assert!(r.body.contains(">The end of your code</p>"), "{}", r.body);
+    assert!(
+        r.body.contains(
+            "<span class=\"lr-ln\">1</span>  intro h\n<span class=\"lr-ln\">2</span>  simp\n</pre>"
+        ),
+        "trailing blank lines are not shown: {}",
+        r.body
+    );
+    assert!(r.body.contains("⊢ m + n = n + m</pre>"));
+    assert!(!r.body.contains("outside your code"));
     db.drop().await;
     Ok(())
 }

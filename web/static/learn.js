@@ -220,7 +220,13 @@
   }
 
   function node(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
-  function show(el, nodes) { el.textContent = ""; nodes.forEach(function (n) { if (n) el.appendChild(n); }); }
+  function show(el, nodes) { el.textContent = ""; nodes.forEach(function (n) { if (n) el.appendChild(n); }); edges(el); }
+  // Lean that runs past the right edge fades there until it is scrolled to its end.
+  function edge(p) { p.classList.toggle("lr-more", p.scrollWidth - p.scrollLeft - p.clientWidth > 2); }
+  function edges(el) { all("pre", el).forEach(edge); }
+  edges(root);
+  window.addEventListener("resize", function () { edges(root); });
+  document.addEventListener("scroll", function (ev) { if (ev.target.tagName === "PRE") edge(ev.target); }, true);
   function para(cls, parts) {
     var p = node("p", cls);
     parts.forEach(function (x) { p.appendChild(typeof x === "string" ? document.createTextNode(x) : x); });
@@ -273,7 +279,7 @@
       var strip = node("span", "strip lg");
       strip.setAttribute("role", "img");
       strip.setAttribute("aria-label", c.kernels_text);
-      c.marks.forEach(function (k) { strip.appendChild(node("i", "k " + k.class)); });
+      c.marks.forEach(function (k) { strip.appendChild(node("i", "k " + k.class + (k.advisory ? " adv" : ""))); });
       var words = node("span", "", c.kernels_text);
       words.setAttribute("aria-hidden", "true");
       out.push(para("lr-ev", [strip, " ", words]));
@@ -291,14 +297,23 @@
     }
     if (!e) return [node("p", "lr-lead lr-bad", "Not solved. " + (c.detail || ""))];
     out = [node("p", "lr-lead lr-bad", "Not solved. " + e.plain)];
-    var lines = (c.region || sent || "").replace(/\n$/, "").split("\n");
-    if (e.line && lines.length >= e.line) {
+    // The learner's lines without blank ones at the end: around the error's line, or the last
+    // three when the error is next to the end of their code.
+    var lines = (c.region || sent || "").replace(/\s+$/, "").split("\n");
+    var from = 0, to = -1;
+    if (e.at_end && lines[0] !== "") { from = Math.max(1, lines.length - 2); to = lines.length; }
+    else if (e.line && lines.length >= e.line) { from = Math.max(1, e.line - 2); to = Math.min(lines.length, e.line + 2); }
+    if (to >= from && from > 0) {
       var id = "lr-x" + Math.random().toString(36).slice(2, 9);
-      var l = node("p", "lr-fixed", "Your code"); l.id = id;
+      var l = node("p", "lr-fixed", e.at_end ? "The end of your code" : "Your code"); l.id = id;
       var pre = node("pre", "lr-code lr-lines"); pre.tabIndex = 0; pre.setAttribute("aria-labelledby", id);
-      for (var n = Math.max(1, e.line - 2); n <= Math.min(lines.length, e.line + 2); n++) {
-        var row = n === e.line ? node("mark") : document.createDocumentFragment();
-        row.appendChild(node("span", "lr-ln", n === e.line ? "line " + n : String(n)));
+      for (var n = from; n <= to; n++) {
+        var hit = !e.at_end && n === e.line;
+        var row = hit ? node("mark") : document.createDocumentFragment();
+        var ln = node("span", "lr-ln");
+        if (hit) ln.appendChild(node("span", "sr-only", "Error on line "));
+        ln.appendChild(document.createTextNode(String(n)));
+        row.appendChild(ln);
         row.appendChild(document.createTextNode(lines[n - 1]));
         pre.appendChild(row);
         pre.appendChild(document.createTextNode("\n"));
@@ -331,7 +346,15 @@
       stale.textContent = sent && out.childNodes.length && fromPlayground(area.value) !== sent.text
         ? "You changed the code since then. Check again to test the new version." : "";
     }
+    // The field grows with the code, up to 40 lines; it never shrinks below the rows it started with.
+    function grow() {
+      var lines = area.value.split("\n").length + 2;
+      area.rows = Math.max(min, Math.min(lines, 40));
+    }
+    var min = area.rows || 8;
+    grow();
     area.addEventListener("input", function () {
+      grow();
       clearTimeout(timer);
       timer = setTimeout(function () { store(key, area.value === starter ? null : area.value); sync(); }, 300);
     });
@@ -389,18 +412,34 @@
       last = "done";
       if (c.outcome === "solved") markDone(id);
     }
+    // Polls until the check is done. A server error or a lost connection is tried again, more
+    // slowly each time; a check the server no longer knows, or one that never ends, is let go
+    // with a message, and the button works again.
+    function lost() {
+      busy(false);
+      var p = node("p", "lr-bad", "QED lost track of this check. Your code is still in the field. Check again.");
+      show(out, [p]);
+      last = "";
+      say(t, "Task " + n + ": " + p.textContent);
+    }
     function follow(url) {
       var wait = 1200, tries = 0;
       busy(true);
+      var again = function (slow) {
+        if (tries++ >= 400) { lost(); return; }
+        setTimeout(poll, wait = Math.min(wait * (slow ? 2 : 1.3), slow ? 30000 : 5000));
+      };
       var poll = function () {
         fetch(url, { credentials: "same-origin", headers: json })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (c) {
-            if (!c) { busy(false); return; }
-            render(c);
-            if (c.state !== "done" && tries++ < 400) setTimeout(poll, wait = Math.min(wait * 1.3, 5000));
+          .then(function (r) {
+            if (r.ok) return r.json();
+            throw r.status >= 500 || r.status === 429 ? "retry" : "gone";
           })
-          .catch(function () { setTimeout(poll, 5000); });
+          .then(function (c) {
+            render(c);
+            if (c.state !== "done") again(false);
+          })
+          .catch(function (why) { if (why === "gone") lost(); else again(true); });
       };
       poll();
     }
@@ -443,7 +482,7 @@
         var f = ev.target.files[0];
         if (!f) return;
         var r = new FileReader();
-        r.onload = function () { area.value = String(r.result); store(key, area.value); sync(); area.focus(); };
+        r.onload = function () { area.value = String(r.result); store(key, area.value); grow(); sync(); area.focus(); };
         r.readAsText(f);
       });
     }

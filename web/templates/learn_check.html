@@ -1,6 +1,6 @@
 {% extends "layout.html" %}
 {% block root %}qed-learn{% endblock %}
-{% block extra_head %}{% if state != "done" %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
+{% block extra_head %}{% if refresh %}<meta http-equiv="refresh" content="15">{% endif %}{% endblock %}
 {% block main_class %} class="qa-gutter lr-narrow"{% endblock %}
 {% block main %}
     <p class="lr-label">Task {{ task }}</p>
@@ -10,12 +10,16 @@
     {%- if !steps.is_empty() %}
     <ol class="lr-steps">{% for s in steps %}<li><span>{{ s.0 }}</span> <span class="lr-code">{{ s.1 }}</span></li>{% endfor %}</ol>
     {%- endif %}
-    <p class="lr-small">This page reloads every 5 seconds. Sent at {{ sent }} UTC.</p>
+    {%- if refresh %}
+    <p class="lr-small">This page reloads every 15 seconds. Sent at {{ sent }} UTC. <a href="{{ stop }}">Stop refreshing</a></p>
+    {%- else %}
+    <p class="lr-small">This page does not reload by itself. Sent at {{ sent }} UTC.</p>
+    {%- endif %}
     <p class="lr-cta"><a class="xp-btn solid" href="{{ again }}">Look again</a></p>
     {%- else if outcome == "solved" %}
     <p class="lr-lead lr-ok">Solved. {{ lean }} accepted {% if theorems.is_empty() %}your code{% else %}{% for n in theorems %}{% if loop.index > 1 %}, {% endif %}<code>{{ n }}</code>{% endfor %}{% endif %}.</p>
     {%- if !marks.is_empty() %}
-    <p class="lr-ev"><span class="strip lg" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}"></i>{% endfor %}</span> <span aria-hidden="true">{{ kernels_text }}</span></p>
+    <p class="lr-ev"><span class="strip lg" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> <span aria-hidden="true">{{ kernels_text }}</span></p>
     {%- endif %}
     <p class="lr-p">{{ axioms_text }}</p>
     {%- if !outputs.is_empty() %}
@@ -29,8 +33,8 @@
     {%- if let Some(e) = error %}
     <p class="lr-lead lr-bad">Not solved. {{ e.plain }}</p>
     {%- if !excerpt.is_empty() %}
-    <p class="lr-fixed" id="lr-mine">Your code</p>
-    <pre class="lr-code lr-lines" tabindex="0" aria-labelledby="lr-mine">{% for l in excerpt %}{% if l.2 %}<mark><span class="lr-ln">line {{ l.0 }}</span>{{ l.1 }}</mark>{% else %}<span class="lr-ln">{{ l.0 }}</span>{{ l.1 }}{% endif %}
+    <p class="lr-fixed" id="lr-mine">{% if e.at_end %}The end of your code{% else %}Your code{% endif %}</p>
+    <pre class="lr-code lr-lines" tabindex="0" aria-labelledby="lr-mine">{% for l in excerpt %}{% if l.2 %}<mark><span class="lr-ln"><span class="sr-only">Error on line </span>{{ l.0 }}</span>{{ l.1 }}</mark>{% else %}<span class="lr-ln">{{ l.0 }}</span>{{ l.1 }}{% endif %}
 {% endfor %}</pre>
     {%- endif %}
     <p class="lr-fixed" id="lr-msg">Lean's message{% if goal_in_message %}, with the goal still to prove{% endif %}</p>

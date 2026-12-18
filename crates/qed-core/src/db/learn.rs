@@ -442,6 +442,8 @@ pub struct Check {
 pub struct KernelVerdict {
     pub name: String,
     pub verdict: crate::read::kernels::Verdict,
+    /// False for an advisory kernel: its verdict is shown and did not decide the run.
+    pub counts: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -613,6 +615,7 @@ async fn evidence(
         .map(|k| KernelVerdict {
             name: k.name,
             verdict: k.verdict,
+            counts: k.counts,
         })
         .collect();
     let (lines, region) = learner_lines(pool, row).await?;

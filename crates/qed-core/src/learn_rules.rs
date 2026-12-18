@@ -247,13 +247,21 @@ pub fn evaluate(
     if rec.result == Built::Fail {
         let first = rec.messages.iter().find(|m| m.severity == Severity::Error);
         // The fixed proof of the equivalence comes after everything the learner wrote.
-        if req.equivalent.is_some() && first.is_some_and(|m| m.line >= rec.region_lines.end) {
+        let region = &rec.region_lines;
+        let left_open = |m: &Message| m.line <= region.end.saturating_add(1) && unreadable(&m.text);
+        if req.equivalent.is_some() && first.is_some_and(|m| m.line >= region.end && !left_open(m))
+        {
             return not_equivalent();
         }
-        let mine = rec
-            .messages
-            .iter()
-            .find(|m| m.severity == Severity::Error && rec.region_lines.contains(&m.line));
+        let errors = || {
+            rec.messages
+                .iter()
+                .filter(|m| m.severity == Severity::Error)
+        };
+        // The learner's own lines first, then the `by` that opens their proof.
+        let mine = errors()
+            .find(|m| region.contains(&m.line))
+            .or_else(|| errors().find(|m| m.line + 1 == region.start));
         return match mine.or(first) {
             Some(m) => outcome("failed", quote(m, &rec.region_lines)),
             None => outcome(
@@ -668,14 +676,37 @@ fn word<'a>(text: &'a str, w: &str) -> Option<&'a str> {
 }
 
 /// A message with its place: lines of the learner's code counted from their first.
+///
+/// Two places outside the region still belong to the learner. Lean reports a proof that stops
+/// early ("unsolved goals") at the `by` that opens it, on the line before the region. And code
+/// the learner left open (a bracket, a `match`) makes Lean fail to read the first line after it.
 fn quote(m: &Message, region: &Range<u32>) -> String {
+    let after = region.end != u32::MAX
+        && (m.line == region.end || m.line == region.end + 1)
+        && unreadable(&m.text);
     let place = if region.contains(&m.line) {
         format!("Line {} of your code", m.line - region.start + 1)
+    } else if m.line + 1 == region.start {
+        BEFORE_REGION.to_string()
+    } else if after {
+        AFTER_REGION.to_string()
     } else {
         format!("Line {}, column {}, of the file", m.line, m.column + 1)
     };
     let text: Vec<&str> = m.text.lines().take(15).collect();
     format!("{place}: {}", text.join("\n").trim_end())
+}
+
+/// The place [`quote`] gives a message on the line before the learner's code: the `by` that
+/// opens their proof.
+pub const BEFORE_REGION: &str = "The line before your code";
+/// The place [`quote`] gives a message Lean could not read just after the learner's code.
+pub const AFTER_REGION: &str = "The line after your code";
+
+/// Whether Lean's message says it could not read the code: a parse error.
+fn unreadable(text: &str) -> bool {
+    let t = text.trim_start().to_lowercase();
+    t.starts_with("unexpected ") || t.starts_with("expected ")
 }
 
 /// The first forbidden constant a declaration of the file reaches, directly or through any
@@ -1299,6 +1330,36 @@ mod tests {
         assert_eq!(
             o.detail.as_deref(),
             Some("Line 11, column 3, of the file: unsolved goals")
+        );
+        // A proof that stops early: Lean names the `by` on the line before the region.
+        let rec = failed(
+            vec![msg(Severity::Error, 4, "unsolved goals\nn : Nat\n⊢ n = n")],
+            "x",
+        );
+        let o = eval(&Requirements::default(), &[], &rec, None);
+        assert_eq!(
+            o.detail.as_deref(),
+            Some("The line before your code: unsolved goals\nn : Nat\n⊢ n = n")
+        );
+        // Code left open breaks the first line after the region; other messages there do not.
+        let rec = failed(
+            vec![msg(
+                Severity::Error,
+                9,
+                "unexpected token 'theorem'; expected ')'",
+            )],
+            "x",
+        );
+        let o = eval(&Requirements::default(), &[], &rec, None);
+        assert_eq!(
+            o.detail.as_deref(),
+            Some("The line after your code: unexpected token 'theorem'; expected ')'")
+        );
+        let rec = failed(vec![msg(Severity::Error, 9, "type mismatch")], "x");
+        let o = eval(&Requirements::default(), &[], &rec, None);
+        assert_eq!(
+            o.detail.as_deref(),
+            Some("Line 9, column 3, of the file: type mismatch")
         );
         let rec = failed(vec![], "x");
         assert!(

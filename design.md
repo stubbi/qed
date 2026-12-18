@@ -522,9 +522,12 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   the result under the button, the hints, and the prompt.
   - *Lean*: the fixed Lean before the region labelled **QED adds this before your code**, the
     region as a native textarea labelled **Your proof** or **Your code** (16 px, no wrapping,
-    Tab leaves it), the fixed Lean after it labelled **QED adds this after your code**,
-    **Check with QED** and **Open in the Lean playground**. A project task's field is 24 rows
-    with **Download the file** and **Load a file**. A task that needs Mathlib shows its Lean, one
+    Tab leaves it), with how to fill it between the label and the field, the fixed Lean after
+    it labelled **QED adds this after your code**, **Check with QED** and **Open in the Lean
+    playground**. The fixed Lean is in the body colour at 15 px, as prominent as the field; a
+    line that runs past the right edge fades there until it is scrolled to its end. The field
+    starts at the starter's lines and four more, at least eight, and grows with the code up to
+    40 lines. A project task adds **Download the file** and **Load a file**. A task that needs Mathlib shows its Lean, one
     sentence that QED checks it once it has Mathlib, and the playground link, without a button.
   - *Questions*: a fieldset per question, **Check answers**; feedback under each question and a
     summary above that links to the questions to look at again and takes focus.
@@ -535,18 +538,26 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   the shape of the next goal, then the video's proof. Changed on 2026-12-18 from one folded hint:
   a first hint that gave the whole proof taught copying, and graded hints on demand are what the
   research supports (docs/research/learn-ux.md).
-- **Results.** In place with the script, on the check page without it (which reloads every five
-  seconds while the check runs). While checking: named steps and the seconds so far; the learner
-  can keep editing. Solved: the theorems and the Lean version, the kernel strip with its text
-  alternative, the axioms, the log entry, and the time of the version judged. Not solved: the
-  learner's line marked with the word "line" and its number, one plain sentence from a fixed
-  table of Lean's messages, Lean's first message in full, and the goal left. No praise, no
+- **Results.** In place with the script, on the check page without it (which reloads every 15
+  seconds while the check runs, with **Stop refreshing**, a link that works without a script).
+  While checking: named steps and the seconds so far; the learner can keep editing. A check the
+  server lost, or one still running after 400 polls, ends with "QED lost track of this check.
+  Your code is still in the field. Check again." and the button works again; server errors are
+  tried again, more slowly each time. Solved: the theorems and the Lean version, the kernel strip
+  with its text alternative (the same words under it, an advisory kernel's mark short), the
+  axioms, the log entry, and the time of the version judged. Not solved: the learner's lines
+  with bare numbers in a right-aligned gutter, the error's line marked and named "Error on line
+  N" for screen readers, one plain sentence from a fixed table of Lean's messages, Lean's first
+  message in full, and the goal left. A proof that stops early is reported by Lean at the `by`
+  before the learner's code; the page says "Your proof ends before the goal is proved." and shows
+  the end of their code, as it does for code left open that breaks the first line after it. No praise, no
   points, no streaks. One status message per task and change of state, never per poll.
 - **Code.** Blocks and fields scroll inside themselves and never wrap; no ligatures.
 - **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
   an HttpOnly cookie; a quiet line says the progress is in this browser only, with **Sign in**.
   Signing in from a course page returns to it, and the progress moves to the account.
-- **Video.** The page shows QED's own preview card with a play button; YouTube loads from
+- **Video.** The page shows QED's own poster: the card's text in the left 60 % and the play
+  button in the empty right part, so that it covers no text at any width. YouTube loads from
   `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
 - **Certificate.** A4 on its side (297 by 210 mm), light paper: the mark and the ID, a rule, the holder's name in
   STIX, the course with the square, its scope, then tasks solved, Lean version, date and where to

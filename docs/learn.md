@@ -19,7 +19,8 @@ reasons for how checks, videos and guests work.
 | `POST /learn/lean-4-from-scratch/answers` | A questions task's answers (`task`, `q0`, `q1`, …) |
 | `POST /learn/lean-4-from-scratch/findings` | A registry trace (`task`, `subject`, `axioms`, `status`, `kernels`) or a pull request (`task`, `subject`) |
 | `/certificates/{ID}` | A certificate; `/certificates/{ID}.png` is its image |
-| `/og/learn/{episode}.png` | An episode's preview image, also the poster before the video loads |
+| `/og/learn/{episode}.png` | An episode's preview image |
+| `/og/learn/{episode}-poster.png` | The poster before the video loads: the text kept clear of the play button |
 
 Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; the task links
 `qedsquare.com/learn/lean-4-from-scratch/1.2/1` open a task in the playground directly.

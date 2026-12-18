@@ -6,6 +6,7 @@
 //! the table does not know gets "Lean reported an error on line 3." and nothing more: the page
 //! never guesses a cause. Lean's own text is always shown under it.
 
+use qed_core::learn_rules::{AFTER_REGION, BEFORE_REGION};
 use serde::Serialize;
 
 /// The first error of a failed check, ready for the page.
@@ -13,6 +14,9 @@ use serde::Serialize;
 pub struct Explained {
     /// The line of the learner's code, counted from 1, when the error is in it.
     pub line: Option<u32>,
+    /// The error is next to the learner's code and caused by its end: the page shows the last
+    /// lines of their code.
+    pub at_end: bool,
     /// One sentence: where, and what the table says about the message.
     pub plain: String,
     /// Lean's message, as Lean wrote it.
@@ -95,18 +99,48 @@ pub fn explain(outcome: &str, detail: &str) -> Option<Explained> {
     if !matches!(outcome, "failed" | "other_error") {
         return None;
     }
-    // `learn_rules::quote` writes "Line 3 of your code: …" or "Line 40, column 2, of the file:
-    // …"; an expected error puts it after a sentence of its own.
-    let start = detail
-        .match_indices("Line ")
-        .map(|(i, _)| i)
-        .find(|&i| i == 0 || detail[..i].ends_with('\n'))?;
+    // `learn_rules::quote` writes "Line 3 of your code: …", "Line 40, column 2, of the file: …"
+    // or one of the two places next to the learner's code; an expected error puts it after a
+    // sentence of its own.
+    let starts = |p: &str| {
+        detail
+            .match_indices(p)
+            .map(|(i, _)| i)
+            .find(|&i| i == 0 || detail[..i].ends_with('\n'))
+    };
+    let start = [Some("Line "), Some(BEFORE_REGION), Some(AFTER_REGION)]
+        .into_iter()
+        .flatten()
+        .filter_map(starts)
+        .min()?;
     let (place, message) = detail[start..].split_once(": ")?;
+    let message = message.trim().to_string();
+    let first = message.lines().next().unwrap_or("");
+    let goal = goal(&message);
+    if place == BEFORE_REGION || place == AFTER_REGION {
+        let plain = if place == BEFORE_REGION && first.to_lowercase().starts_with("unsolved goals")
+        {
+            "Your proof ends before the goal is proved.".to_string()
+        } else if place == BEFORE_REGION {
+            match sentence(first) {
+                Some(s) => format!("At the end of your proof: {s}"),
+                None => "Lean reported an error at the end of your proof.".into(),
+            }
+        } else {
+            // Only messages saying Lean could not read the code get this place.
+            "Lean could not read the line after your code. Look at the end of your code.".into()
+        };
+        return Some(Explained {
+            line: None,
+            at_end: true,
+            plain,
+            goal,
+            message,
+        });
+    }
     let words: Vec<&str> = place.split_whitespace().collect();
     let number: u32 = words.get(1)?.trim_end_matches(',').parse().ok()?;
     let mine = place.ends_with("of your code");
-    let message = message.trim().to_string();
-    let first = message.lines().next().unwrap_or("");
     let at = if mine {
         format!("Line {number} of your code")
     } else {
@@ -119,8 +153,9 @@ pub fn explain(outcome: &str, detail: &str) -> Option<Explained> {
     };
     Some(Explained {
         line: mine.then_some(number),
+        at_end: false,
         plain,
-        goal: goal(&message),
+        goal,
         message,
     })
 }
@@ -236,6 +271,27 @@ mod tests {
         assert_eq!(
             e.plain,
             "Lean reported an error on line 40 of the file, outside your code."
+        );
+    }
+
+    #[test]
+    fn a_proof_that_stops_early_is_the_learners() {
+        // Lean names the `by` on the last line of the fixed part, before the learner's code.
+        let detail = "The line before your code: unsolved goals\nn : Nat\n⊢ 0 + n = n";
+        let e = explain("failed", detail).unwrap();
+        assert_eq!(e.plain, "Your proof ends before the goal is proved.");
+        assert_eq!(e.line, None);
+        assert!(e.at_end);
+        assert_eq!(e.goal.as_deref(), Some("n : Nat\n⊢ 0 + n = n"));
+        let e = explain(
+            "failed",
+            "The line after your code: unexpected token 'theorem'; expected ')'",
+        )
+        .unwrap();
+        assert!(e.at_end);
+        assert_eq!(
+            e.plain,
+            "Lean could not read the line after your code. Look at the end of your code."
         );
     }
 

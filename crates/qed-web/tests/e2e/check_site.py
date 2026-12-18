@@ -474,6 +474,14 @@ SOLVED = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "solved", "cr
           "axioms_text": "Axioms: none.", "log": {"seq": 7, "url": "/api/v1/log/entries/7"}}
 
 
+EARLY = {"id": "c1", "task": "1.3.1", "state": "done", "outcome": "failed", "created_at": "2026-12-18T10:00:00Z",
+         "lean": "Lean 4.36.0", "steps": [], "outputs": [], "log": None,
+         "detail": "The line before your code: unsolved goals\nm n : Nat\n⊢ m + n = n + m",
+         "region": "  intro h\n  simp\n\n",
+         "error": {"line": None, "at_end": True, "plain": "Your proof ends before the goal is proved.",
+                   "message": "unsolved goals\nm n : Nat\n⊢ m + n = n + m", "goal": "m n : Nat\n⊢ m + n = n + m"}}
+
+
 def check_course(browser):
     """The course's tasks with the keyboard alone, with a screen reader's names, and without
     JavaScript. Checks are answered by a stand-in for the server: no worker runs here."""
@@ -521,6 +529,52 @@ def check_course(browser):
     live = page.inner_text("#task-1 [data-live]")
     if live != "Task 1: solved.":
         failures.append(f"course: the live region says {live!r}")
+    # A proof that stops early is the learner's: the end of their code, never "outside your code".
+    page.unroute("**/checks/c1")
+    page.route("**/checks/c1", lambda r: r.fulfill(status=200, content_type="application/json",
+               body=json.dumps(EARLY)))
+    page.click("#task-1 [data-send]")
+    page.wait_for_selector("#task-1 .lr-lines")
+    result = page.inner_text("#task-1 [data-result]")
+    if "Your proof ends before the goal is proved." not in result or "The end of your code" not in result:
+        failures.append(f"course: a proof that stops early reads {result[:200]!r}")
+    rows = page.evaluate("[...document.querySelectorAll('#task-1 .lr-lines .lr-ln')].map(e => e.textContent)")
+    if rows != ["1", "2"]:
+        failures.append(f"course: the excerpt's gutter reads {rows}")
+    # A check the server lost, and a server error while polling: the button works again.
+    page.unroute("**/checks/c1")
+    page.route("**/checks/c1", lambda r: r.fulfill(status=404, content_type="application/json", body="{}"))
+    page.click("#task-1 [data-send]")
+    page.wait_for_function("document.querySelector('#task-1 [data-send]').textContent === 'Check with QED'", timeout=5000)
+    live = page.inner_text("#task-1 [data-live]")
+    if "QED lost track of this check." not in live:
+        failures.append(f"course: a lost check is announced as {live!r}")
+    calls = []
+    def flaky(r):
+        calls.append(1)
+        if len(calls) == 1:
+            r.fulfill(status=503, body="")
+        else:
+            r.fulfill(status=200, content_type="application/json", body=json.dumps(SOLVED))
+    page.unroute("**/checks/c1")
+    page.route("**/checks/c1", flaky)
+    page.click("#task-1 [data-send]")
+    try:
+        page.wait_for_selector("#task-1 .strip[role=img]", timeout=10000)
+    except BrowserError:
+        failures.append("course: a server error while polling is not tried again")
+    # A registry trace sends the run the learner read.
+    page.goto(base + COURSE + "/4.5", wait_until="networkidle")
+    sent = []
+    page.route("**/findings", lambda r: (sent.append(r.request.post_data or ""),
+               r.fulfill(status=200, content_type="application/json", body=json.dumps({"state": "waiting", "detail": "x"}))))
+    form = page.locator("[data-kind=registry] [data-finding]").first
+    form.locator("input[name=subject]").fill("Nat.add_comm")
+    form.locator("input[name=verification]").fill("/v/0f82b3b8-6b23-4c05-aca6-ba3b11757534")
+    form.locator("[data-send]").click()
+    page.wait_for_timeout(500)
+    if not sent or "verification=%2Fv%2F0f82b3b8" not in sent[0]:
+        failures.append(f"course: the registry form's script sends {sent[:1]}")
     ctx.close()
     # Without JavaScript the forms post and the server answers with a page.
     ctx = new_browser_context(browser, viewport={"width": 1280, "height": 900}, java_script_enabled=False)

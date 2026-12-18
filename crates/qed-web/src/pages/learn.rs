@@ -8,7 +8,7 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use qed_core::db::learn::{self, Check, Progress};
@@ -448,6 +448,8 @@ pub struct TaskView {
     pub starter: String,
     /// Lean after the learner's region.
     pub after: String,
+    /// The field's height in lines: the starter and four more, at least eight. The script grows
+    /// it as the learner writes.
     pub rows: usize,
     pub theorem: String,
     pub playground: String,
@@ -597,11 +599,7 @@ fn task_view(c: &course::Course, e: &Episode, i: usize, t: &course::Task) -> Tas
         given: t.given.trim_end().to_string(),
         starter: t.starter.clone(),
         after: t.after.trim().to_string(),
-        rows: if project {
-            24
-        } else {
-            (t.starter.lines().count() + 2).clamp(3, 16)
-        },
+        rows: (t.starter.lines().count() + 4).max(8),
         theorem: t.proof_theorem().unwrap_or_default().to_string(),
         playground: if lean {
             c.playground(e, i + 1, t, &t.starter)
@@ -807,7 +805,7 @@ pub async fn episode(
         module_name: m.name.clone(),
         youtube: e.youtube.clone(),
         minutes: e.minutes,
-        poster: format!("/og/learn/{}.png", util::seg(&e.code)),
+        poster: format!("/og/learn/{}-poster.png", util::seg(&e.code)),
         chapters: e
             .chapters
             .iter()
@@ -1279,6 +1277,8 @@ pub struct KernelMark {
     pub name: String,
     pub verdict: &'static str,
     pub class: &'static str,
+    /// The kernel is advisory: its mark is drawn short, at full colour.
+    pub advisory: bool,
 }
 
 fn kernel_marks(c: &Check) -> Vec<KernelMark> {
@@ -1286,28 +1286,30 @@ fn kernel_marks(c: &Check) -> Vec<KernelMark> {
         .iter()
         .map(|k| KernelMark {
             name: k.name.clone(),
-            verdict: k.verdict.label(),
+            // The strip's words: "did not run", as the sentence under it says.
+            verdict: match k.verdict {
+                qed_core::read::kernels::Verdict::NotRun => "did not run",
+                v => v.label(),
+            },
             class: k.verdict.class(),
+            advisory: !k.counts,
         })
         .collect()
 }
 
-/// The strip's text alternative: every kernel and its verdict, grouped by verdict in the strip's
-/// order: "Kernels: Lean default and nanoda accepted. lean4lean did not run."
+/// The strip's text alternative and its visible words: every kernel and its verdict, counted
+/// kernels grouped by verdict in the strip's order, then the advisory ones: "Kernels: Lean default
+/// and nanoda accepted. lean4lean did not run. Advisory, not deciding: con-leche accepted."
 fn kernels_text(marks: &[KernelMark]) -> String {
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
-    for k in marks {
-        let verdict = if k.class == "nr" {
-            "did not run"
-        } else {
-            k.verdict
-        };
+    for k in marks.iter().filter(|k| !k.advisory) {
+        let verdict = k.verdict;
         match groups.iter_mut().find(|(v, _)| *v == verdict) {
             Some((_, names)) => names.push(&k.name),
             None => groups.push((verdict, vec![&k.name])),
         }
     }
-    let sentences: Vec<String> = groups
+    let mut sentences: Vec<String> = groups
         .iter()
         .map(|(verdict, names)| {
             let list = match names.split_last() {
@@ -1318,6 +1320,14 @@ fn kernels_text(marks: &[KernelMark]) -> String {
             format!("{list} {verdict}.")
         })
         .collect();
+    let advisory: Vec<String> = marks
+        .iter()
+        .filter(|k| k.advisory)
+        .map(|k| format!("{} {}", k.name, k.verdict))
+        .collect();
+    if !advisory.is_empty() {
+        sentences.push(format!("Advisory, not deciding: {}.", advisory.join(", ")));
+    }
     format!("Kernels: {}", sentences.join(" "))
 }
 
@@ -1354,7 +1364,7 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
         "checked": c.settled_at.as_ref().map(util::day),
         "lean": util::lean_version(&st.course.toolchain),
         "kernels": c.kernels,
-        "marks": marks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "class": k.class})).collect::<Vec<_>>(),
+        "marks": marks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "class": k.class, "advisory": k.advisory})).collect::<Vec<_>>(),
         "kernels_text": (!marks.is_empty()).then(|| kernels_text(&marks)),
         "theorems": c.theorems,
         "axioms": c.axioms,
@@ -1377,8 +1387,12 @@ pub struct CheckPage {
     pub outcome: String,
     pub detail: String,
     pub log: Option<i64>,
-    /// This page, to look again while the check runs.
+    /// This page, to look again while the check runs; it keeps a stopped refresh stopped.
     pub again: String,
+    /// The page reloads itself: the check runs and the learner did not stop it.
+    pub refresh: bool,
+    /// This page without the reload.
+    pub stop: String,
     /// When the check was sent, as `HH:MM` UTC.
     pub sent: String,
     /// The steps of the run, named, with their state in words.
@@ -1396,18 +1410,34 @@ pub struct CheckPage {
     pub goal_in_message: bool,
 }
 
-/// Up to two lines either side of `line` of the learner's `region`, counted from 1.
-fn excerpt(region: &str, line: Option<u32>) -> Vec<(u32, String, bool)> {
-    let Some(line) = line else {
-        return Vec::new();
-    };
-    region
-        .lines()
+/// The learner's lines to show with an error, counted from 1, each with whether it is the
+/// error's line: up to two either side of the error's line, or the last three when the error is
+/// next to the end of their code. Blank lines at the end are not shown.
+fn excerpt(region: &str, e: Option<&crate::lean_messages::Explained>) -> Vec<(u32, String, bool)> {
+    let mut lines: Vec<&str> = region.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let numbered = lines
+        .iter()
         .enumerate()
-        .map(|(i, l)| (i as u32 + 1, l.to_string()))
-        .filter(|(n, _)| n + 2 >= line && *n <= line + 2)
-        .map(|(n, l)| (n, l, n == line))
-        .collect()
+        .map(|(i, l)| (i as u32 + 1, l.to_string()));
+    match e {
+        Some(e) if e.at_end => {
+            let from = (lines.len() as u32).saturating_sub(2);
+            numbered
+                .filter(|(n, _)| *n >= from)
+                .map(|(n, l)| (n, l, false))
+                .collect()
+        }
+        Some(crate::lean_messages::Explained {
+            line: Some(line), ..
+        }) => numbered
+            .filter(|(n, _)| n + 2 >= *line && *n <= line + 2)
+            .map(|(n, l)| (n, l, n == *line))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A run's step in the learner's words.
@@ -1427,11 +1457,19 @@ fn step_name(name: &str) -> String {
     name.replace('_', " ")
 }
 
+/// The check page's query: `refresh=0` stops the page reloading itself.
+#[derive(Deserialize)]
+pub struct CheckQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
 /// `GET /learn/{course}/checks/{id}`: a check, as JSON for the script or as a page that reloads
 /// itself until the check is done.
 pub async fn check(
     State(st): State<Shared>,
     Path((slug, id)): Path<(String, Uuid)>,
+    Query(q): Query<CheckQuery>,
     headers: HeaderMap,
 ) -> Response {
     let l = match learner(&st, &headers, None).await {
@@ -1470,6 +1508,7 @@ pub async fn check(
         None => (String::new(), c.task.clone()),
     };
     let marks = kernel_marks(&c);
+    let stopped = q.refresh.as_deref() == Some("0");
     let error = crate::lean_messages::explain(
         c.outcome.as_deref().unwrap_or(""),
         c.detail.as_deref().unwrap_or(""),
@@ -1488,7 +1527,13 @@ pub async fn check(
         outcome: c.outcome.clone().unwrap_or_default(),
         detail: c.detail.clone().unwrap_or_default(),
         log: c.log_seq,
-        again: format!("{}/checks/{id}", base(&st)),
+        again: format!(
+            "{}/checks/{id}{}",
+            base(&st),
+            if stopped { "?refresh=0" } else { "" }
+        ),
+        refresh: c.state != "done" && !stopped,
+        stop: format!("{}/checks/{id}?refresh=0", base(&st)),
         sent: c.created_at.format("%H:%M").to_string(),
         steps: c
             .steps
@@ -1505,7 +1550,7 @@ pub async fn check(
         marks,
         axioms_text: axioms_text(&c.axioms),
         outputs: c.outputs.clone(),
-        excerpt: excerpt(&c.region, error.as_ref().and_then(|e| e.line)),
+        excerpt: excerpt(&c.region, error.as_ref()),
         goal_in_message: error
             .as_ref()
             .and_then(|e| {

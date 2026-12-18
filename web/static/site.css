@@ -953,6 +953,13 @@ body.home-page { background:#000; }
 .lr-two { display:flex; flex-wrap:wrap; gap:24px 56px; align-items:center; }
 .lr-two > * { flex:1 1 380px; min-width:0; max-width:580px; }
 #qed-learn pre { margin:10px 0 0; padding:12px 14px; border-radius:2px; background:var(--code-bg); font:400 14px/1.65 var(--mono); white-space:pre; overflow-x:auto; overflow-wrap:normal; }
+/* Lean that scrolls sideways fades at the right edge until its end is in view: the first layer
+   scrolls with the text and covers the shade at the end. No script needed. */
+#qed-learn pre { background:linear-gradient(to right, transparent, var(--code-bg) 14px) right / 32px 100% no-repeat local, linear-gradient(to left, #000c, transparent) right / 32px 100% no-repeat scroll, var(--code-bg); }
+/* With the script, the text itself fades (learn.js); a focused block keeps its whole outline. */
+#qed-learn pre.lr-more:not(:focus-visible) { -webkit-mask-image:linear-gradient(to left, transparent, #000 48px); mask-image:linear-gradient(to left, transparent, #000 48px); }
+/* The fixed Lean of a task reads as the statement it is, at the size of the field below it. */
+#qed-learn pre.lr-code { color:var(--qa-body); font-size:15px; }
 .lr-card { border:1px solid #2a2a27; border-radius:3px; background:#151514; padding:20px 22px; }
 .lr-continue { display:flex; flex-wrap:wrap; gap:16px 40px; align-items:center; margin-top:32px; max-width:980px; }
 .lr-continue > div { flex:1 1 260px; }
@@ -989,7 +996,9 @@ body.home-page { background:#000; }
 #qed-learn .lr-rail a:hover, #qed-learn .lr-rail [aria-current] { text-decoration:underline; }
 .lr-video { position:relative; display:block; aspect-ratio:16/9; overflow:hidden; border:1px solid #2a2a27; border-radius:3px; background:#1b1b19; }
 .lr-video > a, .lr-video img, .lr-video iframe { display:block; width:100%; height:100%; border:0; object-fit:cover; }
-.lr-play { position:absolute; left:50%; top:50%; display:flex; align-items:center; justify-content:center; width:76px; height:54px; margin:-27px 0 0 -38px; border-radius:3px; background:#1d1d1b; }
+/* The poster keeps its text in the left 60 %; the button sits in the empty right part. */
+.lr-play { position:absolute; right:8%; top:50%; display:flex; align-items:center; justify-content:center; width:76px; height:54px; margin-top:-27px; border-radius:3px; background:#1d1d1b; box-shadow:0 0 0 1px #8f8d85; }
+@media (max-width:520px) { .lr-play { width:60px; height:44px; margin-top:-22px; } }
 .lr-video > a:hover .lr-play { background:#000; }
 .lr-soon { display:flex; flex-direction:column; justify-content:center; padding:6% 8%; color:var(--qa-body); }
 .lr-soontitle { margin:8px 0 10px; color:var(--qa-ink); font:600 clamp(20px,3vw,30px)/1.2 var(--body); }
@@ -1018,6 +1027,8 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-reqh, .lr-fixed { margin:18px 0 0; color:var(--qa-muted); font-size:13px; font-weight:600; }
 #qed-learn .lr-fixed + :is(pre,textarea,input) { margin-top:6px; }
 #qed-learn .lr-yours { display:block; margin-top:22px; color:var(--qa-ink); }
+#qed-learn .lr-howto { margin:4px 0 0; }
+#qed-learn .lr-howto + textarea { margin-top:8px; }
 #qed-learn .lr-file .xp-btn { height:44px; margin:0; font-size:14px; }
 .lr-reqs { margin:6px 0 0; padding-left:20px; color:var(--qa-body); }
 .lr-reqs li + li { margin-top:2px; }
@@ -1033,8 +1044,10 @@ pre.lr-err, #qed-learn pre.lr-bad { color:var(--qa-ink); border-left:3px solid v
 .lr-steps .now { color:var(--qa-ink); }
 .lr-ev { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin:12px 0 0; color:var(--qa-body); font-size:14px; }
 #qed-learn :is(pre,textarea) { font-variant-ligatures:none; }
-.lr-ln { display:inline-block; min-width:8ch; color:var(--qa-muted); user-select:none; }
-#qed-learn pre mark { display:inline-block; min-width:100%; background:#3a3222; color:var(--qa-ink); box-shadow:inset 3px 0 var(--qa-focus); }
+/* Line numbers right-aligned in one gutter, so the learner's indentation lines up on every row. The
+   error's row reaches into the padding, so its bar stays clear of the number. */
+.lr-ln { display:inline-block; min-width:3ch; margin-right:2ch; color:var(--qa-muted); text-align:right; user-select:none; }
+#qed-learn pre mark { display:inline-block; box-sizing:border-box; min-width:calc(100% + 28px); margin:0 -14px; padding:0 14px; background:#3a3222; color:var(--qa-ink); box-shadow:inset 3px 0 var(--qa-focus); }
 #qed-learn mark .lr-ln { color:var(--qa-focus); }
 .lr-result { margin-top:14px; }
 .lr-result .lr-lead { margin-top:0; font-size:17px; }
