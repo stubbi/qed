@@ -39,7 +39,9 @@ pub fn page_title(thing: &str, context: Option<&str>) -> String {
     }
     let fits = |c: &str| format!("{thing} · {c} · QED").chars().count() <= TITLE_MAX;
     let context = context.filter(|c| !c.is_empty() && *c != "QED");
+    // Only a path such as `owner/repo` is shortened; a free-text name such as "Analysis I/II" is not.
     let short = context
+        .filter(|c| !c.contains(char::is_whitespace))
         .and_then(|c| c.rsplit('/').next())
         .filter(|c| !c.is_empty());
     match (context, short) {
@@ -529,6 +531,19 @@ mod title_tests {
         assert_eq!(
             page_title("Nat.add_comm", Some("leanprover-community/batteries")),
             "Nat.add_comm · leanprover-community/batteries · QED"
+        );
+        let long = "BitVec.toNat_ofFnLEAux_of_something_long";
+        assert_eq!(
+            page_title(long, Some("an-owner-with-a-long-name/")),
+            format!("{long} · QED")
+        );
+        assert_eq!(
+            page_title(long, Some("Analysis I/II of a long course")),
+            format!("{long} · QED")
+        );
+        assert_eq!(
+            page_title(long, Some("owner/a-repository-name-that-is-long")),
+            format!("{long} · QED")
         );
     }
 }
