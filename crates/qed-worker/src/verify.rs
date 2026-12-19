@@ -26,10 +26,11 @@ pub struct DbObserver {
     pool: PgPool,
     run: Uuid,
     seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
-    /// The fence of the run's job's lease (ADR 0053, decision 10). Once it no longer holds,
-    /// another worker may have taken the run up and cleared its live record, which it writes
-    /// again from its own steps; this worker then writes nothing more of it.
-    fence: crate::kube::Fence,
+    /// Whether the fence of the run's job's lease holds (ADR 0053, decision 10). Once it no
+    /// longer does, another worker may have taken the run up and cleared its live record, which
+    /// it writes again from its own steps; this worker then writes nothing more of it. Each write
+    /// asks it before it starts and again right before its commit (`runs::Holds`).
+    fence: runs::Holds,
 }
 
 impl DbObserver {
@@ -39,13 +40,13 @@ impl DbObserver {
             pool,
             run,
             seq: Default::default(),
-            fence,
+            fence: Arc::new(move || fence.holds()),
         }
     }
 
     /// Whether the live record may still be written.
     fn holds(&self) -> bool {
-        if self.fence.holds() {
+        if (self.fence)() {
             return true;
         }
         tracing::debug!(run = %self.run, "the run's lease may have run out; its live record is left as it is");
@@ -59,7 +60,9 @@ impl Observer for DbObserver {
         if !self.holds() {
             return;
         }
-        if let Err(e) = runs::step_started(&self.pool, self.run, idx, name, kind, command).await {
+        let started =
+            runs::step_started_while(&self.pool, self.run, idx, name, kind, command, &self.fence);
+        if let Err(e) = started.await {
             tracing::warn!(run = %self.run, step = name, error = %e, "could not record a step start");
         }
     }
@@ -76,7 +79,7 @@ impl Observer for DbObserver {
             *seq += 1;
             *seq
         };
-        let store = runs::append_log(&self.pool, self.run, idx, seq, chunk);
+        let store = runs::append_log_while(&self.pool, self.run, idx, seq, chunk, &self.fence);
         match tokio::time::timeout(Duration::from_secs(2), store).await {
             Ok(Ok(true)) => return,
             Ok(Ok(false)) => {}
@@ -95,7 +98,7 @@ impl Observer for DbObserver {
         if !self.holds() {
             return;
         }
-        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        let mark = runs::mark_live_log_truncated_while(&self.pool, self.run, idx, &self.fence);
         let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
     }
 
@@ -104,7 +107,7 @@ impl Observer for DbObserver {
         if !self.holds() {
             return;
         }
-        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+        if let Err(e) = runs::step_finished_while(&self.pool, self.run, step, &self.fence).await {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
@@ -113,7 +116,7 @@ impl Observer for DbObserver {
         if !self.holds() {
             return;
         }
-        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+        if let Err(e) = runs::step_finished_while(&self.pool, self.run, step, &self.fence).await {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
@@ -1283,21 +1286,19 @@ mod tests {
         observer.step_finished(&finished_step(idx, "first")).await;
     }
 
-    /// Run `run`'s live record: its steps (index, state, reason) and its live log chunks.
-    async fn live_record(pool: &PgPool, run: Uuid) -> (Vec<(i32, String, String)>, i64) {
-        let steps = sqlx::query_as(
-            "select idx, state, coalesce(reason, '') from run_steps where run_id = $1 order by idx",
+    /// Run `run`'s live record: each step's index, state, reason, whether its live log was cut
+    /// short, and how many live log chunks it has.
+    async fn live_record(pool: &PgPool, run: Uuid) -> Vec<(i32, String, String, bool, i64)> {
+        sqlx::query_as(
+            "select s.idx, s.state, coalesce(s.reason, ''), coalesce(s.log_truncated, false),
+                    (select count(*) from run_log_chunks c
+                     where c.run_id = s.run_id and c.step_idx = s.idx)
+             from run_steps s where s.run_id = $1 order by s.idx",
         )
         .bind(run)
         .fetch_all(pool)
         .await
-        .unwrap();
-        let chunks = sqlx::query_scalar("select count(*) from run_log_chunks where run_id = $1")
-            .bind(run)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        (steps, chunks)
+        .unwrap()
     }
 
     /// A run's live record is written while its lease's fence holds, and not at all once the fence
@@ -1321,16 +1322,25 @@ mod tests {
         let fence = crate::kube::Fence::new(60);
         let observer = DbObserver::new(pool.clone(), run, fence.clone());
         observe_step(&observer, 0).await;
+        observer
+            .step_started(1, "build:1", StepKind::Build, &[])
+            .await;
         let written = live_record(&pool, run).await;
         assert_eq!(
-            written.0,
-            vec![(0, "done".to_string(), "first".to_string())]
+            written,
+            vec![
+                (0, "done".to_string(), "first".to_string(), false, 1),
+                (1, "running".to_string(), String::new(), false, 0),
+            ]
         );
-        assert_eq!(written.1, 1, "the step's live log");
-        // The worker's lease is lost, or it put the job back.
+        // The worker's lease is lost, or it put the job back, while step 1 runs: its log, the
+        // cut of its log and its end are not written, nor anything after.
         fence.revoke();
-        observe_step(&observer, 1).await;
+        observer.step_log(1, b"line\n").await;
+        observer.step_log_truncated(1).await;
+        observer.step_finished(&finished_step(1, "first")).await;
         observer.step_amended(&finished_step(0, "amended")).await;
+        observe_step(&observer, 2).await;
         assert_eq!(live_record(&pool, run).await, written);
         // A lease that may have run out by the worker's own clock, without a revocation.
         let late = Uuid::new_v4();
@@ -1340,7 +1350,7 @@ mod tests {
         let asked = std::time::Instant::now() - Duration::from_secs(60);
         let observer = DbObserver::new(pool.clone(), late, crate::kube::Fence::since(60, asked));
         observe_step(&observer, 0).await;
-        assert_eq!(live_record(&pool, late).await, (vec![], 0));
+        assert_eq!(live_record(&pool, late).await, vec![]);
     }
 
     /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's

@@ -644,6 +644,7 @@ pub async fn record_with_intent(
             .bind(trial_owner)
             .execute(&mut **tx)
             .await?;
+        super::runs::settle_steps(tx, run_id, &a.steps).await?;
     }
     if let Some(c) = candidate_id.filter(|_| update_projection) {
         let state = match a.claim.result {
@@ -895,6 +896,71 @@ mod tests {
             .await
             .unwrap();
         tx
+    }
+
+    /// Recording a run makes its live record agree with what it records: a step whose end was
+    /// never written (its worker's fence lapsed while its claim still held, ADR 0053, decision 10)
+    /// is written as recorded, and a step still `running` that the record does not have goes,
+    /// with its live log. The site shows `run_steps` before the attestation.
+    #[tokio::test]
+    async fn recording_a_run_settles_its_live_record() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let mut att = crate::attestation::tests::sample();
+        sqlx::query("insert into environments (id, toolchain) values ($1, $2)")
+            .bind(&att.environment.id)
+            .bind(&att.environment.toolchain)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let run = Uuid::new_v4();
+        att.run.run_id = run.to_string();
+        let att = att.seal().unwrap();
+        crate::db::runs::create_run(&pool, run, None, None, "pair", "qed", &att.environment.id)
+            .await
+            .unwrap();
+        let step = &att.steps[0];
+        crate::db::runs::step_started(&pool, run, step.idx, &step.name, step.kind, &[])
+            .await
+            .unwrap();
+        crate::db::runs::step_started(&pool, run, 7, "build:stray", step.kind, &[])
+            .await
+            .unwrap();
+        assert!(
+            crate::db::runs::append_log(&pool, run, 7, 1, b"stray")
+                .await
+                .unwrap()
+        );
+        let mut tx = worker_tx(&pool).await;
+        record(&mut tx, run, None, None, &att, &[], &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let steps: Vec<(i32, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "select idx, state, verdict, reason from run_steps where run_id = $1 order by idx",
+        )
+        .bind(run)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![(
+                step.idx as i32,
+                "done".to_string(),
+                Some(step.verdict.as_str().to_string()),
+                Some(step.reason.clone())
+            )]
+        );
+        let chunks: i64 =
+            sqlx::query_scalar("select count(*) from run_log_chunks where run_id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(chunks, 0, "the stray step's live log goes with it");
     }
 
     #[tokio::test]
