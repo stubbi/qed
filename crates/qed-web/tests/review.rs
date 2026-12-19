@@ -524,12 +524,13 @@ async fn what_the_first_review_found() {
             .contains("QED lists a theorem only when every kernel accepted it.")
     );
     assert!(
-        c.body
-            .contains("<span class=\"rc-status cond\">Conditional</span>")
+        c.body.contains(
+            "<span class=\"th-pill cond\"><i aria-hidden=\"true\"></i>Conditional</span>"
+        )
     );
     assert!(
         c.body
-            .contains("Verified by QED on 2 Dec 2026, conditional on "),
+            .contains("Verified by QED on 2026-12-02, conditional on "),
         "citation"
     );
     assert!(
@@ -575,7 +576,10 @@ async fn what_the_first_review_found() {
     let t = a
         .get("/leanprover-community/mathlib4/Nat.Prime.two_le")
         .await;
-    assert!(t.body.contains("<dt>Module</dt>"), "module");
+    assert!(
+        t.body.contains("<p class=\"th-sub\"><span>Mathlib."),
+        "module"
+    );
 
     db.drop().await;
 }

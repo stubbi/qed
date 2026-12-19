@@ -508,7 +508,9 @@ async fn resolved(
             project_id,
             address,
             name,
-        } => pages::theorem::at_address(&st, project_id, &address, &name, headers).await,
+        } => {
+            pages::theorem::at_address(&st, project_id, &address, &name, headers, uri.query()).await
+        }
         Resolved::Project { id, address } => {
             let q = Query::<pages::project::PageQuery>::try_from_uri(uri)
                 .map(|q| q.0)
