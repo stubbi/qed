@@ -1397,7 +1397,7 @@ mod tests {
 
     /// A worker with the elastic claim of production on a quota of `runs` volumes whose steps never
     /// finish, `held` runs held for checks, `batch` queued batch pairs (class M) and `classes`.
-    /// Waits until batch work fills what the room leaves it.
+    /// Waits until batch work runs `fills` runs.
     async fn lane_fixture(
         pool: &sqlx::PgPool,
         root: &Path,
@@ -1405,6 +1405,7 @@ mod tests {
         held: u32,
         batch: usize,
         classes: &str,
+        fills: i64,
     ) -> (
         Arc<App>,
         JoinSet<()>,
@@ -1433,9 +1434,8 @@ mod tests {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let loops = take_jobs(&app, stopped, cancelled);
-        let batch_room = (runs - i64::from(held)).min(batch as i64);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while running_in(pool, "priority >= 0").await < batch_room {
+            while running_in(pool, "priority >= 0").await < fills {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1520,7 +1520,7 @@ mod tests {
             .unwrap();
         // Batch work's class reservation of 4 leaves 6 of the 10 runs free.
         let (app, loops, stop, cancel) =
-            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6").await;
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
         let (waits, median) = checks_claimed(&pool, 6).await;
         eprintln!("no room held, free runs: checks claimed after {waits:?} (median {median:?})");
         assert!(median < Duration::from_millis(300), "{waits:?}");
@@ -1547,7 +1547,8 @@ mod tests {
             .prefix("qed-lane-")
             .tempdir_in("/var/tmp")
             .unwrap();
-        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2").await;
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2", 5).await;
         let waited = claimed_after(&pool, "check:unheld", Duration::from_secs(3)).await;
         eprintln!("no room held, batch work fills the room: check claimed after {waited:?}");
         assert_eq!(waited, None, "no batch run ended");
@@ -1558,7 +1559,8 @@ mod tests {
             .tempdir_in("/var/tmp")
             .unwrap();
         let pool = crate::testing::pool().await.unwrap();
-        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2").await;
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2", 3).await;
         let (waits, median) = checks_claimed(&pool, 2).await;
         eprintln!("2 of 5 runs held: checks claimed after {waits:?} (median {median:?})");
         assert!(median < Duration::from_millis(300), "{waits:?}");

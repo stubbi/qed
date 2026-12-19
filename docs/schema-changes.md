@@ -5,13 +5,13 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 ## 0441_interactive_lane.sql (engine, 19 Dec 2026)
 
-- New partial index `jobs_interactive_ready` on `jobs (priority, run_after, id)` for queued
-  interactive verify jobs (priority below 0): the interactive lane's claim
-  (`jobs::claim_interactive`) reads them in claim order and no batch row. Built in the migration's
-  transaction, as `jobs_verify_ended`, before the triggers. A test fails when the claim reads 100 or
-  more blocks beside 100,000 queued batch jobs.
+- New partial index `jobs_interactive_ready` on `jobs (priority, cost_class, run_after)` for queued
+  interactive verify jobs (priority below 0): while room is held for checks and the rest of the
+  room is full, a claim takes a check alone (`jobs::CLAIM_INTERACTIVE`) and reads them in claim
+  order and no batch row. Built in the migration's transaction, as `jobs_verify_ended`, before the
+  triggers. A test fails when that claim reads 100 or more blocks beside 100,000 queued batch jobs.
 - New trigger `jobs_notify_interactive`: a write that makes an interactive verify job queued
-  notifies `qed_interactive_job` with the job's id. The worker's one listener wakes the lane.
+  notifies `qed_interactive_job` with the job's id. The worker's one listener wakes its job loops.
 - New triggers `candidates_notify_check`, `jobs_notify_check` and `run_steps_notify_check`: a change
   of state of a private candidate, of its interactive verify job, or of a step of its private run
   notifies `qed_check` with the candidate's id. The site's one listener wakes the event streams of
