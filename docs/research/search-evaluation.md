@@ -78,14 +78,85 @@ loaded by an earlier run.
 
 ## Results
 
-Numbers from the workflow, on the test split and on every query. Before is `main` at `ad7fe07e`.
+Full text is the search of `main` at `ad7fe07e` (run 50475899845, commit `24c12e44`, which only
+adds the benchmark). Constants is the structural lane at weight 4 (run 50480527776, commit
+`5320c3c0`). R@10 and MRR; the queries of MathlibQR counted are those whose answer QED lists.
 
-(Filled in from the first run.)
+| Set | Queries | Full text R@10 | MRR | Constants R@10 | MRR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MathlibQR, a listed theorem | 388 | 0.124 | 0.091 | 0.332 | 0.243 |
+| MathlibQR, a listed theorem, test split | 166 | 0.133 | 0.113 | 0.337 | 0.235 |
+| MathlibQR, every query | 946 | 0.051 | 0.037 | 0.136 | 0.100 |
+| Statements through search | 1000 | 0.069 | 0.059 | 0.862 | 0.691 |
+| Statements through search, test split | 493 | 0.063 | 0.053 | 0.860 | 0.687 |
+| Statements through `find_statement` | 1000 | 0.422 | 0.409 | 0.812 | 0.790 |
+| Statements through `find_statement`, test split | 493 | 0.426 | 0.407 | 0.817 | 0.792 |
+
+The 95% margin of R@10 is about ±0.05 on MathlibQR's 388 queries and ±0.03 on the statements.
+Every gain is many times that.
+
+By style, MathlibQR, a listed theorem, R@10:
+
+| Style | Queries | Full text | Constants |
+| --- | ---: | ---: | ---: |
+| `q1a_lean`, a Lean statement | 86 | 0.221 | 0.628 |
+| `q1b_latex`, LaTeX | 86 | 0.047 | 0.267 |
+| `q1c_natural`, an informal statement | 85 | 0.059 | 0.235 |
+| `q2_slogan` | 84 | 0.143 | 0.250 |
+| `q3_nickname` | 26 | 0.308 | 0.346 |
+| `q4_special_case` | 21 | 0.000 | 0.095 |
+
+Prose gains too: its words resolve to the constants whose names end in them (`continuous`,
+`compact` for `IsCompact`, `prime`).
+
+### The weight
+
+`search::STRUCTURAL_WEIGHT` was chosen on the dev split (run 50476903832, commit `e7d19276`,
+`--structural 0,1,2,4,8`):
+
+| Weight | MathlibQR R@10 | MRR | Statements R@10 | MRR |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.113 | 0.074 | 0.073 | 0.062 |
+| 1 | 0.315 | 0.229 | 0.759 | 0.526 |
+| 2 | 0.324 | 0.242 | 0.826 | 0.624 |
+| 4 | 0.329 | 0.248 | 0.868 | 0.690 |
+| 8 | 0.324 | 0.238 | 0.880 | 0.716 |
+
+4 is best on MathlibQR. 8 finds a few more statements, but informal statements fall at it
+(`q1c_natural` MRR 0.163 at 4, 0.127 at 8).
+
+### Time
+
+Median and p95 milliseconds on the workflow's runner, against a Postgres on the same machine
+(run 50480527776):
+
+| Call | Full text | Constants |
+| --- | ---: | ---: |
+| search, MathlibQR queries | 80 / 148 | 133 / 254 |
+| search, statements | 239 / 558 | 444 / 830 |
+| `find_statement` | 791 / 1017 | 908 / 1222 |
+
+A first version that unnested the query's constants for every row took 185 / 397 ms on MathlibQR;
+one array overlap per mention brought it to the times above.
+
+### What limits full text
+
+271 of the 388 MathlibQR queries with a listed answer match no theorem with every word, and more
+than 2,000 with some. The partial stage then ranks the first 2,000 matches the index returns, in
+no order (`search::MATCH_CAP`), so the answer is often not among those ranked. The lane does not
+change that stage; it adds the theorems that name the query's rare constants beside it. The full
+text rows of two runs of the same code differ by up to 0.012 R@10 for the same reason: which
+2,000 the index returns depends on the database.
 
 ## Reading the numbers against other systems
 
-A public search index for Lean measured its lexical lane at R@10 0.434 on MathlibQR and its
-lexical lane fused with dense vectors at 0.666, on 922 scored queries over every declaration
-kind. Its lexical lane also indexes descriptions a language model wrote for each declaration, so
-0.434 is lexical search over more text than QED has. QED's *every query* row is the closer
-comparison, and QED cannot answer the queries about definitions and structures at all.
+The public search index of `aqora-io/pisa` measured, on the same corpus and benchmark, its
+lexical lane at R@10 0.434 and its lexical lane fused with dense vectors at 0.666, on 922 queries
+with an answer over every declaration kind (`search/eval/v4.36.0-54500a67-qdrant.md` in that
+repository), and 0.752 fused after its descriptions were written again with Claude Haiku 5.5. Its
+lexical lane also indexes descriptions a language model wrote for each declaration, so 0.434 is
+lexical search over more text than QED has. Its structural lane, over the conclusion's constants,
+scored 0 on MathlibQR as a lane of its own; QED's lane is a ranking feature over every constant
+of the statement and the query's words. QED's *every query* row (0.136) counts as misses the 558
+queries about declarations QED does not list (classes, definitions, instances, structures,
+inductive types) or the corpus lacks; on the 388 it can answer it reaches 0.332. ADR 0054 proposes the dense lane.

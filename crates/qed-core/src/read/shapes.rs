@@ -5,7 +5,7 @@
 //! a theorem the worker just recorded is found by its shape at once.
 //!
 //! Each row also holds the constants the statement names (`super::constants::of_statement`,
-//! `migrations/0437_web_statement_constants.sql`), for the structural lane of search.
+//! `migrations/0439_web_statement_constants.sql`), for the structural lane of search.
 //!
 //! The rows are derived from `declarations.type_text` and `uses` and hold no verdict.
 
