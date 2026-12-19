@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Measures the registry's search on MathlibQR and on a statement set
-# (docs/research/search-evaluation.md). Fetches the pinned corpus and benchmark, checks their
-# SHA-256, loads the corpus into the empty database DATABASE_URL names and writes report.md and
-# records.jsonl to OUT_DIR.
+# Measures the registry's search on MathlibQR, on a statement set and on premise retrieval
+# (docs/research/search-evaluation.md, docs/research/premise-retrieval.md). Fetches the pinned
+# corpus and benchmark, checks their SHA-256, loads the corpus into the empty database
+# DATABASE_URL names and writes report.md, records.jsonl and premises.jsonl to OUT_DIR.
 #
 #   DATABASE_URL=postgres://qed:qed@localhost:5432/qed scripts/search-eval.sh OUT_DIR [ARGS...]
 #
@@ -47,5 +47,6 @@ zstd --decompress --stdout --quiet "$data/corpus/decls.ndjson.zst" |
     --mathlib-qr "$data/MathlibQR.json" \
     --report "$out/report.md" \
     --records "$out/records.jsonl" \
+    --premise-records "$out/premises.jsonl" \
     --commit "$(git rev-parse HEAD)" \
     "$@"

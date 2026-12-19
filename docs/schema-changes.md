@@ -39,8 +39,8 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
 - `runs.kind` and `verifications.kind` also allow `export`; the checks are added `not valid`, so
   no table is scanned.
 
-No verdict, run, candidate or attestation changes. The previous binary reads none of the new
-tables and never claims a check job.
+No existing verdict, run, candidate or attestation changes. The previous binary reads none of
+the new tables and never claims a check job.
 
 ## 0450_registry_entries.sql (engine, 19 Dec 2026)
 
