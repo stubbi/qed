@@ -156,15 +156,20 @@ impl Changes {
     }
 }
 
-/// Listen on `jobs::CHECK_CHANNEL` for as long as the process runs, with one connection of `db`,
-/// and announce each candidate to the streams. A failure to connect is retried after 1 s,
+/// The channel a check of a submitted export announces its changes on, with its id
+/// (`migrations/0452_export_checks.sql`).
+pub const EXPORT_CHECK_CHANNEL: &str = "qed_export_check";
+
+/// Listen on `jobs::CHECK_CHANNEL` and [`EXPORT_CHECK_CHANNEL`] for as long as the process runs,
+/// with one connection of `db`, and announce each candidate or check to the streams. A failure to connect is retried after 1 s,
 /// doubling to 30 s; meanwhile the streams read on their own every few seconds.
 pub async fn listen(db: PgPool, changes: std::sync::Arc<Changes>) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let connect = async {
             let mut l = PgListener::connect_with(&db).await?;
-            l.listen(jobs::CHECK_CHANNEL).await?;
+            l.listen_all([jobs::CHECK_CHANNEL, EXPORT_CHECK_CHANNEL])
+                .await?;
             anyhow::Ok(l)
         };
         let mut listener = match connect.await {

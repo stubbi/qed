@@ -229,7 +229,7 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("QED returned no {field}"))
 }
 
-fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
+pub(crate) fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
     let mut url = Url::parse(server).context("read the QED server URL")?;
     ensure!(
         url.scheme() == "https"
@@ -257,7 +257,7 @@ fn token(path: Option<&Path>) -> Result<String> {
     token_with_prefix(path, "qed_")
 }
 
-fn token_with_prefix(path: Option<&Path>, prefix: &str) -> Result<String> {
+pub(crate) fn token_with_prefix(path: Option<&Path>, prefix: &str) -> Result<String> {
     let token = match path {
         Some(path) => {
             let file =

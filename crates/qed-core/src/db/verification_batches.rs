@@ -32,12 +32,9 @@ pub enum Error {
     /// An item has no publication to withdraw.
     #[error("item {0} has not been requested for publication")]
     NotPublished(String),
-    /// A check item was refused at intake (ADR 0056, decision 1): its key, then why.
-    #[error("item {key}: {}", reason.message)]
-    Refused {
-        key: String,
-        reason: crate::checks::Reason,
-    },
+    /// A check item names an export its client did not upload (ADR 0056, Work 7).
+    #[error("item {0} names an export this client did not upload")]
+    ExportNotUploaded(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -129,7 +126,9 @@ fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Er
             )
         }
         Input::Export(_) => {
-            return Err(anyhow::anyhow!("a check item is recorded as a check, not a candidate").into());
+            return Err(
+                anyhow::anyhow!("a check item is recorded as a check, not a candidate").into(),
+            );
         }
         Input::Project {
             repository,
@@ -188,7 +187,7 @@ pub struct BatchStatus {
     /// The items that are checks of submitted exports (`kind: "export"`, ADR 0056), in item
     /// order. Present only when the batch has some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checks: Vec<super::checks::Check>,
+    pub checks: Vec<super::checks::BatchCheck>,
 }
 
 /// Serialize admission and operator changes per client across replicas without
@@ -260,7 +259,8 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         .bind(client.owner_id).fetch_one(&mut *tx).await?;
     // Checks of earlier batches that have not ended count as items in flight too (ADR 0056).
     let active: i64 = sqlx::query_scalar("select (select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running'))
-        + (select count(*) from checks where owner_id = $1 and path = 'batch' and state <> 'ended')")
+        + (select count(*) from export_checks where owner_id = $1 and via = 'batch' and state <> 'ended')
+        + (select count(*) from verification_batch_checks c join verification_batches b on b.id = c.batch_id where b.owner_id = $1 and c.settled_at is null)")
         .bind(client.owner_id).fetch_one(&mut *tx).await?;
     let count = batch.items.len() as i64;
     if recent + count > i64::from(client.items_per_hour)
@@ -320,10 +320,11 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     let mut checks = Vec::new();
     for (ordinal, item) in batch.items.iter().enumerate() {
         if let Input::Export(spec) = &item.input {
-            checks.push(super::checks::BatchCheck {
+            checks.push(super::checks::BatchItem {
                 ordinal: ordinal as i32,
                 key: &item.key,
-                request: spec.request(&item.environment),
+                environment: &item.environment,
+                spec,
             });
             continue;
         }
@@ -365,25 +366,8 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into verification_batch_items(batch_id,ordinal,client_key,candidate_id,job_id,origin,contributors) values ($1,$2,$3,$4,$5,$6,$7)")
             .bind(id).bind(ordinal as i32).bind(&item.key).bind(candidate).bind(job).bind(origin).bind(serde_json::to_value(&item.contributors).map_err(anyhow::Error::from)?).execute(&mut *tx).await?;
     }
-    if let Err(e) = super::checks::submit_batch(&mut tx, client.owner_id, id, &checks).await {
-        return Err(match e {
-            super::checks::Error::UnknownExport(sha) => {
-                let key = checks
-                    .iter()
-                    .find(|c| c.request.export_sha256 == sha)
-                    .map(|c| c.key.to_string())
-                    .unwrap_or_default();
-                Error::Refused {
-                    key,
-                    reason: crate::checks::Reason::new(
-                        "export_not_uploaded",
-                        format!("This client uploaded no export with SHA-256 {sha}."),
-                        format!("Upload it first with PUT /api/v1/exports/{sha}, then send the batch again."),
-                    ),
-                }
-            }
-            super::checks::Error::Database(e) => Error::Database(e),
-        });
+    if let Some(key) = super::checks::record_batch(&mut tx, client.owner_id, id, &checks).await? {
+        return Err(Error::ExportNotUploaded(key));
     }
     tx.commit().await?;
     Ok((id, true))

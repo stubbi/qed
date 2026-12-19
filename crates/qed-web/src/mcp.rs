@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{self, ApiError};
+use crate::checks;
 use crate::native;
 use crate::net::client_ip;
 use crate::openapi;
@@ -197,6 +198,23 @@ struct NativeDraftArgs {
 #[serde(deny_unknown_fields)]
 struct NativeIdArgs {
     id: Uuid,
+}
+
+/// A check of a delta export (ADR 0056): QED's kernels check what the client compiled; QED
+/// compiles nothing.
+#[derive(Deserialize, JsonSchema)]
+struct CheckExportArgs {
+    /// The QED environment, such as v4.33.1-fc-9097e2f9.
+    environment: String,
+    /// The delta export as text, as `lake env qed-export --delta Module` wrote it, at most 1 MiB.
+    /// Give this or export_sha256.
+    #[serde(default)]
+    export: Option<String>,
+    /// The SHA-256 of an export this account uploaded with PUT /api/v1/exports/{sha256}.
+    #[serde(default)]
+    export_sha256: Option<String>,
+    #[serde(flatten)]
+    fields: qed_source::check::CheckFields,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -400,6 +418,22 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a private draft")
         .with_raw_output_schema(output::<native::DraftReply>())
         .with_annotations(read_only("Read a private draft")),
+        Tool::new(
+            "check_export",
+            "Check Lean declarations you compiled yourself: send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_verification with its verification_id.",
+            input::<CheckExportArgs>(),
+        )
+        .with_title("Check a compiled export")
+        .with_raw_output_schema(output::<checks::CheckReply>())
+        .with_annotations(writes("Check a compiled export")),
+        Tool::new(
+            "get_check",
+            "Read a check of a submitted export owned by the account in the HTTP Authorization header: queued, started, or ended with its outcome and verification_id.",
+            input::<NativeIdArgs>(),
+        )
+        .with_title("Read a check")
+        .with_raw_output_schema(output::<checks::CheckReply>())
+        .with_annotations(read_only("Read a check")),
         Tool::new(
             "get_native_run",
             "Read the steps and verdict of an exact verification run for a draft you own. Requires a QED access token in the HTTP Authorization header.",
@@ -703,6 +737,44 @@ impl QedMcp {
                 let owner = native::authenticate(st, headers, ip).await?;
                 let args: NativeIdArgs = read_args(name, args)?;
                 done(native::draft_reply(st, owner.id, args.id).await?)
+            }
+            "check_export" => {
+                let owner = checks::authenticate(st, headers, ip).await?;
+                let a: CheckExportArgs = read_args(name, args)?;
+                let export_sha256 = match (a.export, a.export_sha256) {
+                    (Some(text), sha) => {
+                        let summary =
+                            checks::upload_inline(st, &owner, &a.environment, &text).await?;
+                        if sha.as_ref().is_some_and(|s| *s != summary.sha256) {
+                            return Err(ApiError::bad_request(
+                                format!(
+                                    "The export hashes to {}, not to export_sha256.",
+                                    summary.sha256
+                                ),
+                                "Send the export unchanged, or leave export_sha256 out.",
+                            ));
+                        }
+                        summary.sha256
+                    }
+                    (None, Some(sha)) => sha,
+                    (None, None) => {
+                        return Err(ApiError::bad_request(
+                            "check_export needs the export: export (its text) or export_sha256 (an upload).",
+                            "Send export with the text qed-export --delta wrote.",
+                        ));
+                    }
+                };
+                let request = qed_source::check::CheckRequest {
+                    environment: a.environment,
+                    export_sha256,
+                    fields: a.fields,
+                };
+                done(checks::submit(st, &owner, &request, qed_core::export_check::Via::Mcp).await?)
+            }
+            "get_check" => {
+                let owner = checks::authenticate(st, headers, ip).await?;
+                let a: NativeIdArgs = read_args(name, args)?;
+                done(checks::check_reply(st, &owner, a.id).await?)
             }
             "get_native_run" => {
                 let owner = native::authenticate(st, headers, ip).await?;

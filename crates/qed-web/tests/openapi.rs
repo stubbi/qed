@@ -402,6 +402,14 @@ async fn answers_match_the_generated_schemas() {
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",
         ),
+        // Checks of submitted exports need a token and QED_EXPORT_CHECKS: tests/check_intake.rs
+        // calls each and compares its answers with these schemas.
+        ("put", "/api/v1/exports/{sha256}"),
+        ("get", "/api/v1/exports/{sha256}"),
+        ("post", "/api/v1/checks"),
+        ("get", "/api/v1/checks"),
+        ("get", "/api/v1/checks/{id}"),
+        ("get", "/api/v1/checks/{id}/events"),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
         ("get", "/api/v1/native/drafts/{id}/events"),

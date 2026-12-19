@@ -127,9 +127,11 @@ pub fn app(st: Shared) -> Router {
         )
         .route(
             "/checks",
-            get(checks::list).post(checks::post).layer(
-                axum::extract::DefaultBodyLimit::max(checks::MAX_REQUEST_BYTES),
-            ),
+            get(checks::list)
+                .post(checks::post)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    checks::MAX_REQUEST_BYTES,
+                )),
         )
         .route("/checks/{id}", get(checks::get))
         .route("/checks/{id}/events", get(checks::events))

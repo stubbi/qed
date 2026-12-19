@@ -84,11 +84,12 @@ fn api_error_at(origin: &str, error: db::Error) -> ApiError {
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
         ),
-        Refused { key, reason } => {
-            let mut e = crate::checks::reason(&reason);
-            e.message = format!("Item {key}: {}", e.message);
-            e
-        }
+        ExportNotUploaded(key) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "export_not_uploaded",
+            format!("Item {key} names an export this client did not upload."),
+            "Upload each item's export with PUT /api/v1/exports/{sha256} first, then send the batch again.",
+        ),
         Database(e) => e.into(),
     }
 }
@@ -175,9 +176,18 @@ pub(crate) async fn post(
             return Err(body_error(rejection));
         }
     };
+    // Checks of submitted exports (ADR 0056): every limit is checked before the batch is recorded,
+    // and while the kind is off in an item's environment the batch is refused whole.
+    let checks = batch.items.iter().any(|i| i.input.is_export());
+    if checks {
+        crate::checks::admissible_batch(&state, admission.owner, &batch).await?;
+    }
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
         .map_err(|e| api_error_at(&state.cfg.origin, e))?;
+    if checks {
+        crate::checks::make_batch_checks(&state, admission.owner, id).await?;
+    }
     let status = db::status(&state.db, token, id).await.map_err(api_error)?;
     Ok(no_store(
         if created {

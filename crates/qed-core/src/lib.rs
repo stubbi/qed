@@ -6,7 +6,6 @@
 pub mod attestation;
 pub mod blob;
 pub mod canonical;
-pub mod checks;
 #[cfg(feature = "db")]
 pub mod db;
 pub mod export_check;

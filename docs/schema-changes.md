@@ -3,6 +3,18 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0456_check_intake.sql (engine, 19 Dec 2026)
+
+Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
+compiled"). Two new tables: `check_exports`, one row per export an account uploaded, as the intake
+scan found it (the bytes are in the blob store), and `verification_batch_checks`, the check items of
+a verification batch with the check made for each, or the refusal that made none. Writer: site
+(insert on both, update on `verification_batch_checks`). Readers: the site's check endpoints and the
+batch status. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+No verdict, run, candidate or attestation changes. The previous binary reads neither table.
+
 ## 0452_export_checks.sql (engine, 19 Dec 2026)
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted

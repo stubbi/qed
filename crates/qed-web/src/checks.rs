@@ -5,32 +5,38 @@
 //!   (`qed_source::check::Scanner`) refuses it at the first limit of decision 1 it passes, while
 //!   it streams, so no export is held whole. An account uploads the same bytes once.
 //! - `POST /api/v1/checks` asks for a check of an uploaded export, and `GET /api/v1/checks/…`
-//!   reads checks. A check over its account's cap waits as `queued` for 60 s at most.
-//! - Batch items of `kind: "export"` on `POST /api/v1/verification-batches` (see
-//!   `verification_batches`) wait their turn on the batch path, without a cap.
+//!   reads checks. Intake checks every limit of decision 1, the registry closure's included,
+//!   stores the source, and hands the request to `db::export_checks::create` (Work 6), which
+//!   applies the account's cap and the `queued` state with its 60 s deadline.
+//! - Batch items of `kind: "export"` on `POST /api/v1/verification-batches` run on the batch path
+//!   ([`admissible_batch`], [`make_batch_checks`]).
 //!
 //! Everything is off unless `QED_EXPORT_CHECKS` names the environment: requests then end with
 //! `export_checks_off` and nothing is recorded.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State, rejection::JsonRejection};
+use axum::extract::{
+    ConnectInfo, FromRequestParts, Path, Request, State, rejection::JsonRejection,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
 use axum::response::Response;
 use futures::StreamExt;
 use qed_core::blob::BlobStore;
-use qed_core::checks::{CheckRuns, Registry, Unavailable};
 use qed_core::db::checks as db;
+use qed_core::db::export_checks::{self as runs, CreateError};
+use qed_core::db::registry_entries as registry;
+use qed_core::export_check::{self as kind, Serving, Stored, Via};
+use qed_core::registry_entries::{Limits, Scope, Sizes};
 use qed_source::check::{
     self as rules, CheckRequest, ExportSummary, MAX_EXPORT_BYTES, Refusal, Scanner,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::api::{ApiError, ApiQuery};
@@ -44,10 +50,10 @@ use crate::state::{AppState, Shared};
 pub const UPLOADS: usize = 2;
 /// How long an upload may send nothing before QED stops reading it.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(30);
-/// How often each process looks for checks to start or end.
-pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// The body of `POST /api/v1/checks`: the source (256 KiB) as JSON escapes it, and the rest.
 pub const MAX_REQUEST_BYTES: usize = 2 << 20;
+/// Sources of one batch stored at once.
+const SOURCE_PUTS: usize = 8;
 
 /// Check requests per account (`POST /api/v1/checks`, the MCP tool).
 const CHECKS: Limit = Limit {
@@ -62,20 +68,15 @@ const EXPORTS: Limit = Limit {
     window: 60,
 };
 
-/// What the site needs for checks: where they are on, the run kind and registry it calls, and
-/// where exports go.
+/// What the site needs for checks: where they are on, and where exports and sources go.
 pub struct Checks {
-    /// The environments QED takes checks in (`QED_EXPORT_CHECKS`). Empty: off.
-    pub environments: BTreeSet<String>,
-    pub runs: Arc<dyn CheckRuns>,
-    pub registry: Arc<dyn Registry>,
-    /// Where uploaded exports go, by SHA-256. Checks stay off without it.
+    /// The environments QED takes checks in (`QED_EXPORT_CHECKS`). None: off.
+    pub serving: Serving,
+    /// Where uploaded exports and sources go, by SHA-256. Checks stay off without it.
     pub store: Option<Arc<dyn BlobStore>>,
     /// Where an upload is written while it streams, before it goes to the store.
     pub staging: PathBuf,
     pub uploads: Arc<Semaphore>,
-    /// Wakes the sweep early: after a batch with checks, or a check that ended a wait.
-    pub wake: Arc<Notify>,
 }
 
 impl Default for Checks {
@@ -85,30 +86,20 @@ impl Default for Checks {
 }
 
 impl Checks {
-    /// Off: no environment, nothing to call.
+    /// Off: no environment.
     pub fn off() -> Checks {
         Checks {
-            environments: BTreeSet::new(),
-            runs: Arc::new(Unavailable),
-            registry: Arc::new(Unavailable),
+            serving: Serving::default(),
             store: None,
             staging: std::env::temp_dir(),
             uploads: Arc::new(Semaphore::new(UPLOADS)),
-            wake: Arc::new(Notify::new()),
         }
     }
 
-    /// On in `environments`, with these adapters.
-    pub fn on(
-        environments: impl IntoIterator<Item = String>,
-        runs: Arc<dyn CheckRuns>,
-        registry: Arc<dyn Registry>,
-        store: Arc<dyn BlobStore>,
-    ) -> Checks {
+    /// On in what `serving` names, storing in `store`.
+    pub fn on(serving: Serving, store: Arc<dyn BlobStore>) -> Checks {
         Checks {
-            environments: environments.into_iter().collect(),
-            runs,
-            registry,
+            serving,
             store: Some(store),
             ..Checks::off()
         }
@@ -116,25 +107,23 @@ impl Checks {
 
     /// Whether QED takes checks in `environment`.
     pub fn enabled(&self, environment: &str) -> bool {
-        self.store.is_some() && self.environments.contains(environment)
+        self.store.is_some() && self.serving.serves(environment)
     }
 
     /// Whether QED takes checks in any environment.
     pub fn any(&self) -> bool {
-        self.store.is_some() && !self.environments.is_empty()
+        self.store.is_some() && !self.serving.is_off()
     }
 }
 
 /// The answer for a check kind that is off.
 pub fn off(environment: Option<&str>) -> ApiError {
+    let refusal = kind::Refusal::off(environment.unwrap_or("any environment"));
     ApiError::new(
         StatusCode::FORBIDDEN,
         "export_checks_off",
-        match environment {
-            Some(e) => format!("QED does not take checks of submitted exports in {e}."),
-            None => "QED does not take checks of submitted exports yet.".into(),
-        },
-        "Send the Lean source to be compiled and checked instead: POST /api/v1/native/projects/{project}/drafts, or a verification batch item of kind source or pair.",
+        refusal.message,
+        refusal.next_step,
     )
     .mcp("Call push_native_draft with the Lean source instead.")
 }
@@ -151,27 +140,39 @@ pub fn refused(r: Refusal) -> ApiError {
     ApiError::new(status, r.code, r.message, r.next)
 }
 
-/// A refusal whose code came from the database or the run kind, as an API error.
-pub fn reason(r: &qed_core::checks::Reason) -> ApiError {
-    const CODES: &[&str] = &[
-        "export_not_uploaded",
-        "registry_module_unknown",
-        "closure_too_large",
-        "export_checks_off",
-        "environment_defect",
-        "entry_not_counted",
-    ];
-    let code = CODES
-        .iter()
-        .find(|c| **c == r.code)
-        .copied()
-        .unwrap_or("check_refused");
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        code,
-        r.message.clone(),
-        r.next.clone(),
-    )
+/// Why the run kind made no check, as an API error.
+fn not_created(e: CreateError) -> ApiError {
+    match e {
+        CreateError::Refused(r) => {
+            let status = match r.code {
+                kind::Code::ExportChecksOff => StatusCode::FORBIDDEN,
+                kind::Code::EnvironmentDefect => StatusCode::SERVICE_UNAVAILABLE,
+                kind::Code::KernelBudget => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            ApiError::new(status, r.code.as_str(), r.message, r.next_step)
+        }
+        CreateError::Invalid(message) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_check",
+            message,
+            "Check the request's fields against POST /api/v1/checks in /api/openapi.json.",
+        ),
+        CreateError::Database(e) => e.into(),
+    }
+}
+
+/// Why the registry refused a check's imports, as an API error.
+fn registry_refused(e: registry::IntakeError) -> ApiError {
+    match e {
+        registry::IntakeError::Database(e) => e.into(),
+        e => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            e.code(),
+            e.to_string(),
+            e.next_step(),
+        ),
+    }
 }
 
 fn not_uploaded(sha256: &str) -> ApiError {
@@ -272,7 +273,10 @@ fn per_account(state: &AppState, limit: Limit, owner: Uuid, what: &str) -> Resul
         Ok(())
     } else {
         let mut e = ApiError::limited(&d, what);
-        e.message = format!("This account has used its {} {what} for this window.", d.limit);
+        e.message = format!(
+            "This account has used its {} {what} for this window.",
+            d.limit
+        );
         Err(e)
     }
 }
@@ -396,6 +400,59 @@ pub async fn put_export(
     ))
 }
 
+/// The most bytes of an export the MCP tool takes inline; larger ones are uploaded with
+/// `PUT /api/v1/exports/{sha256}`. JSON escaping keeps it within MCP's 2 MiB request.
+pub const MCP_EXPORT_BYTES: usize = 1 << 20;
+
+/// Take an export sent inline (the MCP tool): the same scan, store and record as an upload.
+pub async fn upload_inline(
+    st: &AppState,
+    owner: &Owner,
+    environment: &str,
+    export: &str,
+) -> Result<ExportSummary, ApiError> {
+    gate(st, owner, environment)?;
+    per_account(st, EXPORTS, owner.id, "export uploads")?;
+    if export.len() > MCP_EXPORT_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "export_too_large",
+            format!(
+                "The export is {} bytes; this tool takes at most {MCP_EXPORT_BYTES} inline.",
+                export.len()
+            ),
+            "Upload it with PUT /api/v1/exports/{sha256} (qed push --check does), then call check_export with export_sha256.",
+        ));
+    }
+    let mut scanner = Scanner::new();
+    scanner.feed(export.as_bytes()).map_err(refused)?;
+    let summary = scanner.finish().map_err(refused)?;
+    if db::export(&st.db, owner.id, &summary.sha256)
+        .await?
+        .is_some()
+    {
+        return Ok(summary);
+    }
+    let Some(store) = st.checks.store.as_ref() else {
+        return Err(off(None));
+    };
+    store.put(export.as_bytes().to_vec()).await.map_err(|e| {
+        tracing::error!(error = %e, "storing an inline export failed");
+        ApiError::unavailable(
+            "QED could not store the export.",
+            "Send it again in a minute.",
+        )
+    })?;
+    db::record_export(&st.db, owner.id, &summary).await?;
+    Ok(summary)
+}
+
+/// The account's check `id`, with where to read it.
+pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<CheckReply, ApiError> {
+    let check = db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
+    Ok(reply(check))
+}
+
 /// Read an upload into a staging file through the scanner, which refuses it at the first limit.
 async fn receive(
     staging: &std::path::Path,
@@ -422,10 +479,7 @@ async fn receive(
                 ApiError::new(
                     StatusCode::REQUEST_TIMEOUT,
                     "upload_timeout",
-                    format!(
-                        "The upload sent nothing for {} s.",
-                        UPLOAD_IDLE.as_secs()
-                    ),
+                    format!("The upload sent nothing for {} s.", UPLOAD_IDLE.as_secs()),
                     "Send the export again in one request.",
                 )
             })?;
@@ -521,7 +575,8 @@ fn gate(st: &AppState, owner: &Owner, environment: &str) -> Result<(), ApiError>
 }
 
 /// The request's registry imports are imports of the export, the account may see each, and the
-/// closure they bring stays within decision 1's limits.
+/// export with their closure stays within decision 1's limits, from the sizes each module
+/// recorded (`db::registry_entries::closure`, Work 5).
 async fn within_closure(
     st: &AppState,
     owner: Uuid,
@@ -540,55 +595,123 @@ async fn within_closure(
             next: "Name only the export's own imports that are registry modules.".into(),
         }));
     }
-    let modules: Vec<String> = request.fields.imports.values().cloned().collect();
-    let closure = if modules.is_empty() {
-        rules::Closure::default()
-    } else {
-        let resolved = st
-            .checks
-            .registry
-            .closure(owner, &request.environment, &modules)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "the registry could not resolve a check's imports");
-                ApiError::unavailable(
-                    "QED could not read the registry modules this check imports.",
-                    "Send the request again in a minute.",
-                )
-            })?;
-        if let Some(hash) = resolved.unknown.first() {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "registry_module_unknown",
-                format!("QED has no registry module {hash} that this account may import."),
-                "Import a registry module of this account or a public one, by the hash its check returned.",
-            ));
-        }
-        resolved.closure
+    rules::check_closure(export, rules::Closure::default()).map_err(refused)?;
+    if request.fields.imports.is_empty() {
+        return Ok(());
+    }
+    let hashes: Vec<String> = request.fields.imports.values().cloned().collect();
+    let sizes = Sizes {
+        bytes: export.bytes,
+        lines: export.lines,
+        declarations: export.declarations,
+        modules: 0,
     };
-    rules::check_closure(export, closure).map_err(refused)
+    let scope = Scope::of(request.fields.visibility.as_str(), owner);
+    registry::closure(&st.db, scope, &hashes, sizes, &Limits::INITIAL)
+        .await
+        .map_err(registry_refused)?;
+    Ok(())
 }
 
-/// Record a lane check and start it if its account has room. Returns the check and whether it is
-/// new.
+/// Store a check's source, for display. No step compiles or reads it.
+async fn store_source(st: &AppState, source: &str) -> Result<Stored, ApiError> {
+    let Some(store) = st.checks.store.as_ref() else {
+        return Err(off(None));
+    };
+    let sha256 = store.put(source.as_bytes().to_vec()).await.map_err(|e| {
+        tracing::error!(error = %e, "storing a check's source failed");
+        ApiError::unavailable(
+            "QED could not store the source.",
+            "Send the request again in a minute.",
+        )
+    })?;
+    Ok(Stored {
+        sha256,
+        bytes: source.len() as u64,
+    })
+}
+
+/// Check everything intake checks, store the source and make the check. Returns the check.
 pub async fn submit(
     st: &AppState,
     owner: &Owner,
     request: &CheckRequest,
-) -> Result<(CheckReply, bool), ApiError> {
+    via: Via,
+) -> Result<CheckReply, ApiError> {
     per_account(st, CHECKS, owner.id, "check requests")?;
-    admissible(st, owner, request).await?;
-    let (id, created) = db::submit(&st.db, owner.id, request)
+    let export = admissible(st, owner, request).await?;
+    let source = store_source(st, &request.fields.source).await?;
+    let made = db::request(owner.id, request, &export, source, via);
+    let created = runs::create(&st.db, &st.checks.serving, &made)
         .await
-        .map_err(|e| match e {
-            db::Error::UnknownExport(sha) => not_uploaded(&sha),
-            db::Error::Database(e) => e.into(),
-        })?;
-    db::admit(&st.db, st.checks.runs.as_ref(), owner.id, true).await?;
-    let check = db::get(&st.db, owner.id, id)
+        .map_err(not_created)?;
+    let check = db::get(&st.db, owner.id, created.id())
         .await?
         .ok_or_else(missing)?;
-    Ok((reply(check), created))
+    Ok(reply(check))
+}
+
+/// Make the checks of a batch's pending check items, after the batch was recorded or sent again.
+/// Sources are stored a few at a time; checks are made one at a time, on one connection. A
+/// refusal of the run kind (`environment_defect`, `kernel_budget`) is the item's answer.
+pub async fn make_batch_checks(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
+    let pending = db::pending(&st.db, owner, batch).await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let sources: Vec<(db::Pending, Result<Stored, ApiError>)> =
+        futures::stream::iter(pending.into_iter().map(|p| async move {
+            let stored = store_source(st, &p.request.fields.source).await;
+            (p, stored)
+        }))
+        .buffered(SOURCE_PUTS)
+        .collect()
+        .await;
+    for (item, source) in sources {
+        let source = source?;
+        let Some(export) = db::export(&st.db, owner, &item.request.export_sha256).await? else {
+            db::settle(
+                &st.db,
+                batch,
+                item.ordinal,
+                Err((
+                    "export_not_uploaded",
+                    "This client uploaded no export with this SHA-256.",
+                    "Upload it with PUT /api/v1/exports/{sha256}, then send a new batch.",
+                )),
+            )
+            .await?;
+            continue;
+        };
+        let made = db::request(owner, &item.request, &export, source, Via::Batch);
+        match runs::create(&st.db, &st.checks.serving, &made).await {
+            Ok(created) => db::settle(&st.db, batch, item.ordinal, Ok(created.id())).await?,
+            Err(CreateError::Refused(r)) => {
+                db::settle(
+                    &st.db,
+                    batch,
+                    item.ordinal,
+                    Err((r.code.as_str(), &r.message, &r.next_step)),
+                )
+                .await?
+            }
+            Err(CreateError::Invalid(m)) => {
+                db::settle(
+                    &st.db,
+                    batch,
+                    item.ordinal,
+                    Err((
+                        "invalid_check",
+                        &m,
+                        "Fix the item and send it in a new batch.",
+                    )),
+                )
+                .await?
+            }
+            Err(CreateError::Database(e)) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn missing() -> ApiError {
@@ -602,19 +725,22 @@ fn missing() -> ApiError {
 pub async fn post(
     State(st): State<Shared>,
     owner: Owner,
+    headers: HeaderMap,
     body: Result<Json<CheckRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = body.map_err(body_error)?;
-    let (reply, created) = submit(&st, &owner, &request).await?;
+    let via = if headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("qed-cli/"))
+    {
+        Via::Cli
+    } else {
+        Via::Rest
+    };
+    let reply = submit(&st, &owner, &request, via).await?;
     let location = HeaderValue::from_str(&reply.status_url).ok();
-    let mut response = no_store(
-        if created {
-            StatusCode::ACCEPTED
-        } else {
-            StatusCode::OK
-        },
-        reply,
-    );
+    let mut response = no_store(StatusCode::ACCEPTED, reply);
     if let Some(location) = location {
         response.headers_mut().insert(header::LOCATION, location);
     }
@@ -627,10 +753,10 @@ pub async fn get(
     owner: Owner,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let check = db::get(&st.db, owner.id, id)
-        .await?
-        .ok_or_else(missing)?;
-    Ok(no_store(StatusCode::OK, reply(check)))
+    Ok(no_store(
+        StatusCode::OK,
+        check_reply(&st, &owner, id).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,11 +780,11 @@ pub async fn list(
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> Result<Response, ApiError> {
     if let Some(state) = &q.state
-        && !matches!(state.as_str(), "queued" | "running" | "ended")
+        && !matches!(state.as_str(), "queued" | "started" | "ended")
     {
         return Err(ApiError::bad_request(
             format!("state {state} is not a check's state."),
-            "Use queued, running or ended, or leave it out.",
+            "Use queued, started or ended, or leave it out.",
         ));
     }
     let limit = q.limit.unwrap_or(50);
@@ -742,26 +868,4 @@ pub async fn events(
     };
     let events = crate::live::follow(&st.changes, slot, vec![id], "check", read, allowed);
     Ok(crate::live::respond(events))
-}
-
-/// One pass of admission over every account (`qed_core::db::checks::sweep`).
-pub async fn sweep_once(st: &AppState) -> Result<db::Moved, sqlx::Error> {
-    db::sweep(&st.db, st.checks.runs.as_ref()).await
-}
-
-/// Sweep every [`SWEEP_EVERY`], or when woken, for as long as the process runs.
-pub async fn sweep_forever(st: Shared) {
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(SWEEP_EVERY) => {}
-            _ = st.checks.wake.notified() => {}
-        }
-        match sweep_once(&st).await {
-            Ok(m) if m != db::Moved::default() => {
-                tracing::info!(started = m.started, refused = m.refused, ended = m.ended, expired = m.expired, "checks moved");
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "the check sweep failed"),
-        }
-    }
 }

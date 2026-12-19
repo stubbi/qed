@@ -56,6 +56,38 @@ It takes one fact from git without a hash: whether the commit is on a branch or 
 repository. Neither that nor anything else of the step decides a verdict. A published item's
 verdict is its private run's, whose sealed attestation the public verification carries.
 
+### Exports a client compiled
+
+A check of a submitted export (ADR 0056) moves the build to the client: the client compiles its
+module and runs `qed-export --delta`, and QED compiles nothing. The trust boundary moves with it.
+The export is untrusted bytes in every case, as an export from a sandboxed build step is; the
+exporter on the client is untrusted, as the client is. Nothing the client says decides a verdict:
+not its export's header, not the types its `extern` lines give, not its source.
+
+What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-web/src/checks.rs`):
+
+- it reads the body as it arrives, through `qed_source::check::Scanner`, and holds at most one line
+  (1 MiB) and four bytes per expression; it stops at the first limit of decision 1 the bytes pass
+  (16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports, expressions nested deeper than
+  16,384 levels, JSON nested deeper than 32 levels), before it reads further;
+- it refuses a body that starts like a compiled module (`olean`), and a request with any field it
+  does not know, so no compiled file reaches QED by this path;
+- it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
+  in the blob store under that hash;
+- it parses each line as JSON only to count and bound it. It resolves no name and trusts no type.
+
+A check (`POST /api/v1/checks`, a batch item of `kind: "export"`, the MCP tool `check_export`)
+names an export its own account uploaded, and every limit of decision 1 is applied before any work:
+the export with the registry closure of its imports, summed from the sizes each registry module
+recorded (`db::registry_entries::closure`). The source is stored for display and never compiled or
+read by any step. The worker then reads the stored export again with QED's reader, resolves every
+name against the library's name table and the registry, and has the counted kernels check the
+declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
+submitted and say that QED checked the export, never that it compiled the source.
+
+Everything here is off unless `QED_EXPORT_CHECKS` names the environment; while it names none, every
+request of this kind answers `export_checks_off` and nothing is recorded.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -1612,6 +1644,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Submitted export (ADR 0056) | at intake, while it streams: 16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports; with its registry closure, 16 MiB, 20,000 declarations and 256 registry modules; the source 256 KiB; 2 uploads at once per site process | same |
 
 ## Re-verification
 

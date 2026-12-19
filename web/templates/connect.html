@@ -68,6 +68,8 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }}</code></pre>
           <pre class="cn-cmd" tabindex="0"><code>qed push --project my-proof Proof.lean --token-file qed-token
 qed status &lt;draft-id&gt; --token-file qed-token
 qed publish &lt;draft-id&gt; --verification &lt;verification-id&gt; --token-file qed-token</code></pre>
+          <p class="cn-caption">If you compiled it yourself, check the export instead. QED's kernels check what you compiled, and QED compiles nothing. Run it in your Lake project; it answers <code>export_checks_off</code> where QED does not take checks yet.</p>
+          <pre class="cn-cmd" tabindex="0"><code>qed push --check Proof.lean --environment &lt;environment&gt; --namespace &lt;you&gt;/proof-1 --token-file qed-token</code></pre>
         </section>
 
         <section class="qa-section" aria-labelledby="data">

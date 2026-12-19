@@ -93,10 +93,9 @@ pub struct CheckFields {
     /// For a challenge: the theorems proved by `sorry` that become statement entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<String>,
-    /// Where the submission's names bind, such as `lefttosolve/pr-1234`. Omit for the account's
-    /// own namespace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<String>,
+    /// Where the submission's names bind (decision 6): the account's name, then one or more parts
+    /// separated by `/`, such as `lefttosolve/pr-1234`. A client uses one per unit of work.
+    pub namespace: String,
     #[serde(default)]
     pub visibility: Visibility,
     /// `check` (the default): each counted kernel gets 30 s of CPU. `batch`: up to the step
@@ -134,6 +133,15 @@ pub enum Style {
     SameName,
 }
 
+impl Style {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Statement => "statement",
+            Self::SameName => "same_name",
+        }
+    }
+}
+
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +149,15 @@ pub enum Visibility {
     #[default]
     Private,
     Public,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
 }
 
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -217,14 +234,28 @@ pub fn environment_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// The registry's rule for a namespace (`registry_entries::namespace_account`): an account's
+/// name (2 to 39 lowercase letters, digits or single hyphens), then one or more parts of letters,
+/// digits, `_`, `.` or `-`, separated by `/`, at most 255 bytes in all.
 fn namespace(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 200
-        && s.split('/').all(|p| {
+    let mut parts = s.split('/');
+    let account = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    s.len() <= 255
+        && (2..=39).contains(&account.len())
+        && !account.starts_with('-')
+        && !account.ends_with('-')
+        && !account.contains("--")
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !rest.is_empty()
+        && rest.iter().all(|p| {
             !p.is_empty()
-                && p.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
-                })
+                && *p != "."
+                && *p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         })
 }
 
@@ -280,7 +311,9 @@ impl CheckSpec {
             ));
         }
         if !lean_name(&f.module) {
-            return Err(invalid("module must be a Lean module name such as OMA.P123"));
+            return Err(invalid(
+                "module must be a Lean module name such as OMA.P123",
+            ));
         }
         if f.imports.len() > MAX_IMPORTS {
             return Err(refuse(
@@ -368,11 +401,9 @@ impl CheckSpec {
                 )));
             }
         }
-        if let Some(ns) = &f.namespace
-            && !namespace(ns)
-        {
+        if !namespace(&f.namespace) {
             return Err(invalid(
-                "namespace is lowercase parts separated by slashes, such as lefttosolve/pr-1234",
+                "namespace is an account's name and one or more parts separated by /, such as lefttosolve/pr-1234",
             ));
         }
         Ok(())
@@ -559,8 +590,8 @@ impl Scanner {
                 "Write the export with qed-export --delta; its lines nest a few levels at most.",
             ));
         }
-        let value: Value = serde_json::from_slice(raw)
-            .map_err(|e| malformed(n, format!("not JSON: {e}")))?;
+        let value: Value =
+            serde_json::from_slice(raw).map_err(|e| malformed(n, format!("not JSON: {e}")))?;
         let Value::Object(obj) = value else {
             return Err(malformed(n, "not a JSON object"));
         };
@@ -607,16 +638,15 @@ impl Scanner {
         };
         let format = meta["format"]["version"].as_str().unwrap_or_default();
         if !format.starts_with("3.") {
-            return Err(malformed(
-                1,
-                format!("export format {format:?} is not 3.x"),
-            ));
+            return Err(malformed(1, format!("export format {format:?} is not 3.x")));
         }
         let qed = &meta["qed"];
         if qed["delta"].as_str() != Some(DELTA_FORMAT) {
             return Err(malformed(
                 1,
-                format!("the header names no {DELTA_FORMAT} (meta.qed.delta); write the export with qed-export --delta"),
+                format!(
+                    "the header names no {DELTA_FORMAT} (meta.qed.delta); write the export with qed-export --delta"
+                ),
             ));
         }
         let module = spell(&qed["module"])
@@ -644,7 +674,12 @@ impl Scanner {
                 }
                 names
             }
-            Some(_) => return Err(malformed(1, "meta.qed.imports is not an array of module names")),
+            Some(_) => {
+                return Err(malformed(
+                    1,
+                    "meta.qed.imports is not an array of module names",
+                ));
+            }
         };
         self.header = Some(Header {
             format: format.to_string(),
@@ -762,9 +797,10 @@ fn spell(v: &Value) -> Option<String> {
 
 /// `plain_name` of QED's reader (`crates/qed-verify/src/export.rs`).
 fn plain(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && s
-            .chars()
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
@@ -865,7 +901,11 @@ mod tests {
         assert_eq!(whole.lean_githash, "abc");
         assert_eq!(whole.sha256, hex::encode(Sha256::digest(bytes.as_bytes())));
         for chunk in [1, 2, 7, 64] {
-            assert_eq!(scan(bytes.as_bytes(), chunk).unwrap(), whole, "chunk {chunk}");
+            assert_eq!(
+                scan(bytes.as_bytes(), chunk).unwrap(),
+                whole,
+                "chunk {chunk}"
+            );
         }
     }
 
@@ -873,7 +913,10 @@ mod tests {
     fn an_export_one_byte_over_the_limit_is_refused_before_its_end() {
         let mut s = Scanner::new();
         s.feed(format!("{HEADER}\n").as_bytes()).unwrap();
-        let line = format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{}\"}}}}\n", "x".repeat(1000));
+        let line = format!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{}\"}}}}\n",
+            "x".repeat(1000)
+        );
         while s.bytes() + line.len() as u64 <= MAX_EXPORT_BYTES {
             s.feed(line.as_bytes()).unwrap();
         }
@@ -948,25 +991,42 @@ mod tests {
 
     #[test]
     fn deep_lines_and_deep_expressions_are_refused() {
-        let nested = format!("{}{}\n", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let nested = format!(
+            "{}{}\n",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
         assert_eq!(
             scan(export(&nested).as_bytes(), 64).unwrap_err().code,
             "export_too_deep"
         );
-        let at = format!("{}{}\n", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+        let at = format!(
+            "{}{}\n",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
         // At the limit the line is read as JSON, and an array is not an object.
         assert_eq!(
             scan(export(&at).as_bytes(), 64).unwrap_err().code,
             "export_malformed"
         );
         // Brackets inside strings do not count.
-        assert_eq!(json_depth(br#"{"a":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#), 1);
-        assert_eq!(json_depth(br#"{"a":"\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#), 1);
+        assert_eq!(
+            json_depth(br#"{"a":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#),
+            1
+        );
+        assert_eq!(
+            json_depth(br#"{"a":"\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#),
+            1
+        );
 
         let chain = |n: u32| {
             let mut s = String::from("{\"ie\":0,\"sort\":0}\n");
             for i in 1..n {
-                s.push_str(&format!("{{\"ie\":{i},\"app\":{{\"fn\":0,\"arg\":{}}}}}\n", i - 1));
+                s.push_str(&format!(
+                    "{{\"ie\":{i},\"app\":{{\"fn\":0,\"arg\":{}}}}}\n",
+                    i - 1
+                ));
             }
             export(&s)
         };
@@ -990,8 +1050,14 @@ mod tests {
             (b"".to_vec(), "export_malformed"),
             (b"olean\x01\x02".to_vec(), "compiled_file_refused"),
             (b"{\"x\":1}\n".to_vec(), "export_malformed"),
-            (export("{\"ie\":1,\"sort\":0}\n").into_bytes(), "export_malformed"),
-            (export("{\"ie\":0,\"app\":{\"fn\":0,\"arg\":0}}\n").into_bytes(), "export_malformed"),
+            (
+                export("{\"ie\":1,\"sort\":0}\n").into_bytes(),
+                "export_malformed",
+            ),
+            (
+                export("{\"ie\":0,\"app\":{\"fn\":0,\"arg\":0}}\n").into_bytes(),
+                "export_malformed",
+            ),
             (export("\n").into_bytes(), "export_malformed"),
             (export("not json\n").into_bytes(), "export_malformed"),
             (
@@ -1000,7 +1066,8 @@ mod tests {
             ),
             // lean4export's own header, without the delta's module and imports.
             (
-                b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"a\"}}}\n".to_vec(),
+                b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"a\"}}}\n"
+                    .to_vec(),
                 "export_malformed",
             ),
             (
@@ -1048,7 +1115,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(again.digest(), r.digest());
         let mut other = r.clone();
-        other.fields.namespace = Some("lefttosolve/pr-2".into());
+        other.fields.namespace = "lefttosolve/pr-2".into();
         assert_ne!(other.digest(), r.digest());
         assert_eq!(r.spec().request(&r.environment), r);
     }
@@ -1060,7 +1127,11 @@ mod tests {
         let read: CheckRequest = serde_json::from_value(v).unwrap();
         let e = read.validate().unwrap_err();
         assert_eq!(e.code, "invalid_check");
-        assert!(e.message.starts_with("olean is not a field"), "{}", e.message);
+        assert!(
+            e.message.starts_with("olean is not a field"),
+            "{}",
+            e.message
+        );
         let mut v = serde_json::to_value(request().spec()).unwrap();
         v["namespcae"] = serde_json::json!("x");
         let read: CheckSpec = serde_json::from_value(v).unwrap();
@@ -1073,21 +1144,37 @@ mod tests {
 
     #[test]
     fn invalid_requests_say_which_field() {
-        let cases: Vec<(Box<dyn Fn(&mut CheckRequest)>, &str)> = vec![
+        type Change = Box<dyn Fn(&mut CheckRequest)>;
+        let cases: Vec<(Change, &str)> = vec![
             (Box::new(|r| r.environment = "a/b".into()), "invalid_check"),
-            (Box::new(|r| r.export_sha256 = "A".repeat(64)), "invalid_check"),
-            (Box::new(|r| r.fields.module = "A..B".into()), "invalid_check"),
-            (Box::new(|r| r.fields.source = String::new()), "invalid_check"),
+            (
+                Box::new(|r| r.export_sha256 = "A".repeat(64)),
+                "invalid_check",
+            ),
+            (
+                Box::new(|r| r.fields.module = "A..B".into()),
+                "invalid_check",
+            ),
+            (
+                Box::new(|r| r.fields.source = String::new()),
+                "invalid_check",
+            ),
             (
                 Box::new(|r| r.fields.source = "x".repeat(MAX_SOURCE_BYTES + 1)),
                 "source_too_large",
             ),
-            (Box::new(|r| r.fields.expected_names.clear()), "invalid_check"),
+            (
+                Box::new(|r| r.fields.expected_names.clear()),
+                "invalid_check",
+            ),
             (
                 Box::new(|r| r.fields.expected_names = vec!["A".into(), "A".into()]),
                 "invalid_check",
             ),
-            (Box::new(|r| r.fields.statements = vec!["S".into()]), "invalid_check"),
+            (
+                Box::new(|r| r.fields.statements = vec!["S".into()]),
+                "invalid_check",
+            ),
             (
                 Box::new(|r| {
                     r.fields.imports = (0..=MAX_IMPORTS)
@@ -1097,7 +1184,7 @@ mod tests {
                 "too_many_imports",
             ),
             (
-                Box::new(|r| r.fields.namespace = Some("Left/To".into())),
+                Box::new(|r| r.fields.namespace = "Left/To".into()),
                 "invalid_check",
             ),
             (
@@ -1140,7 +1227,10 @@ mod tests {
                 ..fits
             },
         ] {
-            assert_eq!(check_closure(&e, over).unwrap_err().code, "closure_too_large");
+            assert_eq!(
+                check_closure(&e, over).unwrap_err().code,
+                "closure_too_large"
+            );
         }
     }
 }

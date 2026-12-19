@@ -499,7 +499,8 @@ impl Input {
                 Ok(bytes)
             }
             Self::Export(spec) => {
-                spec.validate().map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
+                spec.validate()
+                    .map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
                 Ok(spec.fields.source.len())
             }
             Self::Project {
@@ -551,6 +552,27 @@ impl Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_item_is_a_check_and_its_limits_hold_in_a_batch() {
+        let item = |source: String| {
+            serde_json::json!({"schema": SCHEMA, "request_id": "2e5b7247-030f-435a-8b56-3641e59461b0",
+                "items": [{"key":"k", "environment":"v4.33.1-fc-9097e2f9", "input": {"kind":"export",
+                    "export_sha256":"a".repeat(64), "module":"Submission", "source": source,
+                    "namespace":"alice/pr-1"}}]})
+        };
+        let batch: Batch =
+            serde_json::from_value(item("theorem t : True := trivial".into())).unwrap();
+        assert!(batch.items[0].input.is_export());
+        batch.validate().unwrap();
+        let big: Batch =
+            serde_json::from_value(item("x".repeat(crate::check::MAX_SOURCE_BYTES + 1))).unwrap();
+        assert!(format!("{:#}", big.validate().unwrap_err()).contains("source_too_large"));
+        let mut olean = item("s".into());
+        olean["items"][0]["input"]["olean"] = serde_json::json!("AAAA");
+        let olean: Batch = serde_json::from_value(olean).unwrap();
+        assert!(format!("{:#}", olean.validate().unwrap_err()).contains("invalid_check"));
+    }
 
     fn valid() -> Batch {
         serde_json::from_value(serde_json::json!({
