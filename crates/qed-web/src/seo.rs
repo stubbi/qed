@@ -533,7 +533,7 @@ pub async fn send_changed_round(st: &Shared) -> Result<(usize, usize), RoundFail
     let urls: Vec<String> = claimed
         .iter()
         .filter(|c| c.public)
-        .map(|c| st.cfg.url(&util::slug_path(&c.slug)))
+        .map(|c| st.cfg.url(&c.path))
         .collect();
     if !urls.is_empty() {
         submit(st, &urls).await.map_err(RoundFailed::Refused)?;
