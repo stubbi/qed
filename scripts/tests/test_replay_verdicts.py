@@ -113,6 +113,8 @@ REFUSES_EVERY_REDECLARED = checker(hook='[ "$m" = QedDupI ] && bad=yes')
 ACCEPTS_ANOTHER_PROOF = checker(hook='[ "$m" = QedDupT ] && bad=no')
 # Refuses a redeclared theorem, but exits 0.
 REFUSES_WITH_EXIT_ZERO = checker(exit='case "$m" in QedDup*) ;; *) exit 1 ;; esac')
+# Refuses a redeclared theorem without naming it.
+REFUSES_WITHOUT_A_NAME = checker(hook='case "$m" in QedDupT | QedDupS) echo "refused $m" >&2; exit 1 ;; esac')
 # Keeps the same theorem, but replays only the first of several modules.
 KEEPS_FIRST_ONLY = checker(hook='[ "$m" = QedDupI ] && [ "$several" = yes ] && break')
 
@@ -254,6 +256,11 @@ class SameVerdicts(unittest.TestCase):
         run = compare(AGREEING, REFUSES_WITH_EXIT_ZERO)
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("QedDupT (QedTwice.same): ours did not refuse it", run.stderr)
+
+    def test_refusing_a_redeclared_theorem_without_naming_it_does_not_pass(self):
+        run = compare(AGREEING, REFUSES_WITHOUT_A_NAME)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupT (QedTwice.same): ours did not name QedTwice.same", run.stderr)
 
     def test_refusing_the_same_theorem_does_not_pass(self):
         run = compare(AGREEING, REFUSES_EVERY_REDECLARED)
