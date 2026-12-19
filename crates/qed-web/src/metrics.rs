@@ -134,10 +134,12 @@ mod tests {
     #[test]
     fn renders_counters_and_buckets() {
         let m = super::Metrics::default();
-        m.observe("GET", "/t/{project}/{*name}", 200, 0.02);
-        m.observe("GET", "/t/{project}/{*name}", 404, 0.004);
+        m.observe("GET", "/explore", 200, 0.02);
+        m.observe("GET", "/explore", 404, 0.004);
         let text = m.render();
-        assert!(text.contains("qed_http_requests_total{method=\"GET\",route=\"/t/{project}/{*name}\",status=\"200\"} 1"));
+        assert!(text.contains(
+            "qed_http_requests_total{method=\"GET\",route=\"/explore\",status=\"200\"} 1"
+        ));
         assert!(text.contains("le=\"0.005\"} 1"));
         assert!(text.contains("le=\"+Inf\"} 2"));
     }

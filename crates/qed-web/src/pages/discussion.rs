@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use qed_core::db::discussions;
+use qed_core::read::theorems;
 use serde::Deserialize;
 
 use super::{Chrome, Meta, PageError, PageResult, html};
@@ -84,13 +85,13 @@ pub async fn get(
         let id: i64 = id.parse().map_err(|_| missing())?;
         let t = discussions::thread(&st.db, id).await?.ok_or_else(missing)?;
         let theorem: Option<(String, String)> = sqlx::query_as(
-            "select t.name, t.slug from theorems t join projects p on p.id = t.project_id
+            "select t.name, p.address from theorems t join projects p on p.id = t.project_id
              where t.id = $1 and t.visibility = 'public' and p.visibility = 'public'",
         )
         .bind(t.theorem_id)
         .fetch_optional(&st.db)
         .await?;
-        let (name, slug) = theorem.ok_or_else(missing)?;
+        let (name, address) = theorem.ok_or_else(missing)?;
         let window = match (p.after, p.before, p.last.is_some()) {
             (Some(a), _, _) => discussions::Window::After(a),
             (None, Some(b), _) => discussions::Window::Before(b),
@@ -131,7 +132,10 @@ pub async fn get(
             chrome: Chrome::new(&st, "discussion"),
             id,
             title: t.title,
-            theorem: (name, util::slug_path(&slug)),
+            theorem: (
+                name.clone(),
+                qed_core::address::theorem_path(&address, &name),
+            ),
             comments,
             earlier,
             later,
@@ -190,7 +194,16 @@ pub async fn start(State(st): State<Shared>, headers: HeaderMap, Form(f): Form<S
         Err(r) => return r,
     };
     let (Some(title), Some(body)) = (clean(&f.title, 140), clean(&f.body, 10_000)) else {
-        return private(Redirect::to(&util::slug_path(&f.theorem)).into_response());
+        // Back to the result's page, to write the title and the text.
+        let back = match theorems::address_of_slug(&st.db, &f.theorem).await {
+            Ok(Some((address, name))) => qed_core::address::theorem_path(&address, &name),
+            Ok(None) => "/explore".to_string(),
+            Err(e) => {
+                tracing::error!(error = %e, theorem = %f.theorem, "a discussion's result could not be read");
+                "/explore".to_string()
+            }
+        };
+        return private(Redirect::to(&back).into_response());
     };
     let theorem: Result<Option<uuid::Uuid>, sqlx::Error> = sqlx::query_scalar(
         "select t.id from theorems t join projects p on p.id = t.project_id

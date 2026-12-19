@@ -3,7 +3,7 @@
 {% block main %}
     <article class="rc" aria-labelledby="h-name">
     <header class="rc-head qa-gutter">
-      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}{% if let Some(u) = repo.1 %}<a href="{{ u }}">{{ repo.0 }}</a>{% else %}{{ repo.0 }}{% endif %}{% if let Some(f) = module_field %}<span aria-hidden="true"> · </span><a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}</p>
+      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}<a href="{{ repo.1 }}">{{ repo.0 }}</a>{% if let Some(f) = module_field %}<span aria-hidden="true"> · </span><a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}</p>
       <h1 id="h-name" class="rc-name">{{ name_html|safe }}</h1>
       {%- if let Some(t) = title %}
       <p class="rc-title" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ t }}</p>
@@ -147,7 +147,7 @@
         <dt>First verified</dt><dd>{{ first_verified }}</dd>
         <dt>Last run</dt><dd>{% if let Some(r) = run_href %}<a href="{{ r }}">{{ verified_on }}</a>{% else %}{{ verified_on }}{% endif %}</dd>
         {%- if let Some(d) = doi %}<dt>DOI</dt><dd><a href="https://doi.org/{{ d }}">{{ d }}</a></dd>{% endif %}
-        <dt>Source</dt><dd>{% if !pair_files.is_empty() %}{% for f in pair_files %}{% if let Some(h) = f.2 %}<a href="{{ h }}">{{ f.0 }}</a>{% else %}{{ f.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% else if let Some(fl) = file_line %}{% if let Some(l) = source_link %}<a href="{{ l }}">{{ fl }}</a>{% else %}{{ fl }}{% endif %}{% else %}Not recorded{% endif %}</dd>
+        <dt>Source</dt><dd>{% if !pair_files.is_empty() %}{% for f in pair_files %}{% if let Some(h) = f.2 %}<a href="{{ h }}" data-source>{{ f.0 }}</a>{% else %}{{ f.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% else if let Some(fl) = file_line %}{% if let Some(l) = source_link %}<a href="{{ l }}" data-source>{{ fl }}</a>{% else %}{{ fl }}{% endif %}{% else %}Not recorded{% endif %}</dd>
         {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
         {%- if let Some(m) = module %}<dt>Module</dt><dd><code>{{ m }}</code></dd>{% endif %}
         {%- for r in reused %}
