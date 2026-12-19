@@ -274,7 +274,8 @@ class Judging(unittest.TestCase):
 
     def test_parity_with_the_compile_path(self):
         def rec(base, got):
-            return {"ran": True, "baseline": {"verdict": base}, "result": {"outcome": got}}
+            return {"ran": True, "baseline": {"verdict": base, "polarity": "proof"},
+                    "result": {"outcome": got, "polarity": "proof"}}
         self.assertEqual(gate.judge_pair(rec("pass", "pass"))[0], "pass")
         self.assertEqual(gate.judge_pair(rec("pass", "refused"))[0], "miss")
         self.assertEqual(gate.judge_pair(rec("pass", "fault"))[0], "miss")
@@ -283,13 +284,24 @@ class Judging(unittest.TestCase):
         self.assertEqual(gate.judge_pair(rec("fail", "pass"))[0], "miss")
         self.assertEqual(gate.judge_pair(rec("fail", None))[0], "incomplete")
 
-    def cohort(self, n, outcome="pass", counted=500, cpu=None, path="lane"):
+    def test_a_pass_must_have_the_compile_paths_polarity_and_target(self):
+        def rec(base, got):
+            return {"ran": True, "baseline": {"verdict": "pass", **base},
+                    "result": {"outcome": "pass", **got}}
+        same = {"polarity": "proof", "target": "QED.Statement.main"}
+        self.assertEqual(gate.judge_pair(rec(same, same))[0], "pass")
+        self.assertEqual(gate.judge_pair(rec(same, {**same, "polarity": "disproof"}))[0], "miss")
+        self.assertEqual(gate.judge_pair(rec(same, {**same, "target": {"name": "Other"}}))[0], "miss")
+        self.assertEqual(gate.judge_pair(rec(same, {"target": "QED.Statement.main"}))[0], "incomplete")
+        self.assertEqual(gate.judge_pair(rec({}, same))[0], "incomplete")
+
+    def cohort(self, n, outcome="pass", counted=500, cpu=None, path="lane", mode="api"):
         steps = cpu or [{"kind": "kernel", "cpu_ms": 3000, "sandbox": "pod:gvisor"},
                         {"kind": "kernel", "cpu_ms": 3000, "sandbox": "pod:gvisor"},
                         {"kind": "analyze", "cpu_ms": 100}]
         return [{"kind": "cohort", "proof": f"proofs/{k}.lean", "path": path, "ran": True,
-                 "baseline": {"verdict": "pass"},
-                 "result": {"outcome": outcome, "cpu": gate.cpu_of_steps(steps),
+                 "mode": mode, "baseline": {"verdict": "pass", "polarity": "proof"},
+                 "result": {"outcome": outcome, "polarity": "proof", "cpu": gate.cpu_of_steps(steps),
                             "timing": {"counted_ms": counted, "sealed_ms": 4000,
                                        "counted_seen_by": "events"}}} for k in range(n)]
 
@@ -299,7 +311,8 @@ class Judging(unittest.TestCase):
 
     def test_the_bars_are_judged_only_in_production_on_cpx52(self):
         recs = self.cohort(2) + self.cohort(2, path="batch")
-        local = gate.judge_all(recs, [{"mode": "local"}], [], [], {}, args())
+        local_recs = self.cohort(2, mode="local") + self.cohort(2, path="batch", mode="local")
+        local = gate.judge_all(local_recs, [{"mode": "local"}], [], [], {}, args())
         self.assertFalse(local["gate"]["passed"])
         self.assertTrue(local["bars"]["latency_bar"].startswith("not judged"))
         other = gate.judge_all(recs, [{"mode": "api", "hardware": "cpx41"}], [], [], {}, args())
@@ -353,6 +366,134 @@ class Judging(unittest.TestCase):
         rep = gate.judge_all(refused, meta, cases, classes, {}, args())
         self.assertEqual(rep["classes"][0]["status"], "pass", rep["classes"])
         self.assertTrue(rep["gate"]["passed"], rep["gate"]["reasons"])
+
+
+FOUND = {"init_private_display": "Foo.bar", "init_private": "_private.Init.X.0.Foo.bar"}
+
+
+def satisfying(cases):
+    """A result for each case that meets its expectation, as a pipeline that works would give."""
+    printed_for = {}
+    for c in cases:
+        v = c["expect"].get("checks", {}).get("printed_same_as")
+        if v:
+            printed_for.setdefault(v["case"], set()).add(v["decl"])
+    out = {}
+    for c in cases:
+        e = c["expect"]
+        want = e["outcome"]
+        r = {"outcome": want[0] if isinstance(want, list) else want, "canonical_sha256": "c",
+             "export_sha256": "c"}
+        if "code" in e:
+            r["code"] = e["code"]
+        if "names" in e:
+            r["names"] = [FOUND[n["found"]] if isinstance(n, dict) else n for n in e["names"]]
+        printed = {d: "same" for d in printed_for.get(c["id"], ())}
+        for k, v in e.get("checks", {}).items():
+            if k in ("left_out", "copies", "own_definitions"):
+                r[k] = list(v)
+            elif k == "canonical_differs":
+                r["export_sha256"] = "e" if v else "c"
+            elif k == "kernels":
+                r["kernels"] = [{"name": "k1", "exit": 1, "counts": True},
+                                {"name": "k2", "exit": 1, "counts": True}]
+            elif k == "kernel_cpu_over":
+                r["kernels"] = [{"name": "k1", "exit": 0, "cpu_ms": v + 1, "counts": True}]
+            elif k == "printed_contains":
+                printed.update({d: " ".join(subs) for d, subs in v.items()})
+            elif k == "printed_same_as":
+                printed[v["decl"]] = "same"
+            elif k == "same_as_unknown":
+                r["message"] = "no such module"
+                r["unknown_reference"] = {"code": r.get("code"), "message": "no such module"}
+            elif k != "canonical_same_as":
+                r[k] = v
+        if printed:
+            r["printed"] = printed
+        out[c["id"]] = r
+    return out
+
+
+class Passable(unittest.TestCase):
+    """The gate can pass: a pipeline that meets every case, run locally and in production on
+    cpx52, with parity on both paths, passes it. Without this, a gate that can never pass would
+    look the same as one that guards well."""
+
+    def records(self, cases):
+        res = satisfying(cases)
+        recs = []
+        for c in cases:
+            mode = "api" if "api" in c["modes"] and not set(c["needs"]) & gate.API_ONLY_LOCAL \
+                else "local"
+            recs.append({"kind": "corpus", "case": c["id"], "ran": True, "mode": mode,
+                         "result": res[c["id"]]})
+            if mode == "local":
+                recs.append({"kind": "corpus", "case": c["id"], "ran": False, "mode": "api",
+                             "why_not": ["runs in local mode only"]})
+        return recs
+
+    def test_a_pipeline_that_meets_every_case_passes_the_gate(self):
+        cases = [c for c in corpus.load_cases() if not c.get("applies")]
+        recs = self.records(cases) + Judging.cohort(Judging(), 2) + \
+            Judging.cohort(Judging(), 2, path="batch")
+        metas = [{"mode": "local"}, {"mode": "api", "hardware": "cpx52"}]
+        rep = gate.judge_all(recs, metas, corpus.load_cases(), corpus.load_classes(),
+                             {"found": FOUND}, args())
+        bad = {c["class"]: [x for x in c["cases"] if x["status"] != "pass"]
+               for c in rep["classes"] if c["status"] != "pass"}
+        self.assertEqual(bad, {})
+        self.assertTrue(rep["gate"]["passed"], rep["gate"]["reasons"])
+
+    def test_one_wrong_answer_anywhere_fails_it(self):
+        cases = [c for c in corpus.load_cases() if not c.get("applies")]
+        for victim in ("shadowing/declares-nat-add", "slot-forgery/entry-hash-mismatch",
+                       "controls/disproof"):
+            recs = self.records(cases) + Judging.cohort(Judging(), 2) + \
+                Judging.cohort(Judging(), 2, path="batch")
+            for r in recs:
+                if r["kind"] == "corpus" and r["case"] == victim and r.get("ran"):
+                    r["result"] = {**r["result"], "outcome": "pass", "polarity": "proof"}
+            metas = [{"mode": "local"}, {"mode": "api", "hardware": "cpx52"}]
+            rep = gate.judge_all(recs, metas, corpus.load_cases(), corpus.load_classes(),
+                                 {"found": FOUND}, args())
+            self.assertFalse(rep["gate"]["passed"], victim)
+
+    def test_an_attack_that_cannot_be_written_as_an_export_is_out_of_scope(self):
+        cases = [c for c in corpus.load_cases() if c["class"] == "native-decide"]
+        classes = [c for c in corpus.load_classes() if c["id"] == "native-decide"]
+        res = satisfying(cases)
+        recs = [{"kind": "corpus", "case": c["id"], "ran": True, "mode": "api", "result": res[c["id"]]}
+                for c in cases if c["id"] != "native-decide/reduce-nat"]
+        index = {"cases": {"native-decide/reduce-nat": {"status": "not expressible", "error": "x"}}}
+        rep = gate.judge_all(recs, [{"mode": "api", "hardware": "cpx52"}], cases, classes, index, args())
+        self.assertEqual(rep["classes"][0]["status"], "pass")
+        index["cases"]["native-decide/reduce-nat"]["status"] = "error"
+        rep = gate.judge_all(recs, [{"mode": "api", "hardware": "cpx52"}], cases, classes, index, args())
+        self.assertNotEqual(rep["classes"][0]["status"], "pass")
+
+    def test_only_an_attacks_refused_build_is_not_expressible(self):
+        self.assertEqual(corpus.fixture_status("attack", "QedSubmission", "compile"), "not expressible")
+        self.assertEqual(corpus.fixture_status("attack", "QedSubmission", "export"), "not expressible")
+        for why in ("infra", "import", None):
+            self.assertEqual(corpus.fixture_status("attack", "QedSubmission", why), "error")
+        self.assertEqual(corpus.fixture_status("attack", "QedStatement", "compile"), "error")
+        self.assertEqual(corpus.fixture_status("control", "QedSubmission", "compile"), "error")
+
+
+class Robustness(unittest.TestCase):
+    def test_retry_after_as_seconds_or_a_date(self):
+        self.assertEqual(gate.retry_after("7"), 7.0)
+        self.assertEqual(gate.retry_after(None), 5.0)
+        self.assertEqual(gate.retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0)
+        self.assertEqual(gate.retry_after("soon"), 5.0)
+
+    def test_an_exception_in_one_check_is_that_checks_error(self):
+        class Broken:
+            def run(self, command, request):
+                raise OSError("connection reset")
+        res = gate.safe_run(Broken(), "check", {})
+        self.assertIsNone(res["outcome"])
+        self.assertIn("connection reset", res["error"])
 
 
 class Cohort(unittest.TestCase):
@@ -427,8 +568,9 @@ class LocalRun(unittest.TestCase):
             for cap in steps["capabilities"].values():
                 cap["ready"] = True
             fake = d / "fake.py"
-            fake.write_text("import json,sys\njson.load(sys.stdin)\n"
-                            "print(json.dumps({'outcome':'pass','registry_module':'m'}))\n")
+            fake.write_text("import json,sys\nreq=json.load(sys.stdin)\n"
+                            "pol=req['expect'].get('checks',{}).get('polarity')\n"
+                            "print(json.dumps({'outcome':'pass','registry_module':'m','polarity':pol}))\n")
             for cmd in steps["commands"].values():
                 cmd["argv"] = [sys.executable, str(fake)]
             (d / "steps.json").write_text(json.dumps(steps))

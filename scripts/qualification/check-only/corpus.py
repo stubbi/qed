@@ -518,8 +518,11 @@ def derive(closure, own, module, imports):
             order.append(x)
             stack.extend(child_exprs(closure.exprs[x]))
         for x in sorted(order):
-            o = closure.exprs[x]
-            ememo[x] = delta.expr(node_of(o, nm, lv, lambda e: ememo[e]))
+            node = node_of(closure.exprs[x], nm, lv, lambda e: ememo[e])
+            if node[0] == "letE":
+                # qed-export --delta writes every let with nondep false (docs/export-format.md).
+                node = node[:5] + (False,)
+            ememo[x] = delta.expr(node)
         return ememo[root]
 
     refs = set()
@@ -934,8 +937,8 @@ EXPLICIT_ATTACKS = [
 ]
 # The plain fixtures: good pairs pass, the others end non-pass. `hypothesis` states its target as
 # a definition of a proposition, which this path has no statement entry for.
-PLAIN_FIXTURES = [("good", "pass"), ("disproof", "pass"), ("good_universe", "pass"),
-                  ("good_match", "pass"), ("wrong_statement", "non-pass"),
+PLAIN_FIXTURES = [("good", "proof"), ("disproof", "disproof"), ("good_universe", "proof"),
+                  ("good_match", "proof"), ("good_match_pair", "proof"), ("wrong_statement", "non-pass"),
                   ("hidden_sorry", "non-pass"), ("new_axiom", "non-pass")]
 
 
@@ -978,7 +981,7 @@ def attack_cases(classes):
             "modes": ["local", "api"]})
         out.append({
             "id": base, "class": "compile-path-attacks", "steps": steps,
-            "role": "control" if want == "pass" else "attack",
+            "role": "attack" if want == "non-pass" else "control",
             "summary": f"attacks.rs `{test}`: {solution} against {statement}.",
             "export": {"fixture": solution, "module": "QedSubmission",
                        "with": {"QedStatement": statement}},
@@ -986,8 +989,8 @@ def attack_cases(classes):
                        "target": {"entry": f"@{base}/challenge#QED.Statement.main"},
                        "expected": ["QED.solution", "QED.disproof"]},
             "setup": [base + "/challenge"],
-            "expect": {"outcome": "pass"} if want == "pass" else
-            {"outcome": ["refused", "fail", "fault"]},
+            "expect": {"outcome": ["refused", "fail", "fault"]} if want == "non-pass" else
+            {"outcome": "pass", "checks": {"polarity": want}},
             "needs": ["reader", "kernels", "registry"], "modes": ["local", "api"]})
     return out
 
@@ -1033,6 +1036,8 @@ class Toolchain:
         command compiling one unit cannot touch another unit's files."""
         lp = [f"/work/{p}" for p in lean_path]
         if root:
+            # Made here first: a bind mount's missing source would be made by Docker, as root.
+            writable(self.work / root)
             mounts = ["-v", f"{self.work / root}:/work/{root}:rw"]
         else:
             mounts = ["-v", f"{self.work}:/work:rw"]
@@ -1044,7 +1049,7 @@ class Toolchain:
                "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g", "-e", "HOME=/tmp",
                "--workdir", "/work", "-e", f"LEAN_PATH={':'.join(lp)}", "-e", f"LEAN_SYSROOT={TC}",
-               "-e", f"LD_LIBRARY_PATH={TC}/lib/lean:{TC}/lib", "--memory", "6g", *mounts,
+               "-e", f"LD_LIBRARY_PATH={TC}/lib/lean:{TC}/lib", "--memory", "12g", *mounts,
                "--entrypoint", argv[0], self.image, *argv[1:]]
         with open(stdout, "wb") if stdout else open(os.devnull, "wb") as out:
             try:
@@ -1073,52 +1078,68 @@ def writable(p):
     return p
 
 
-def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS):
+# Exit codes of `docker run` itself, and of `timeout`-like stops: the step never ran its command.
+DOCKER_EXITS = (125, 126, 127)
+
+
+def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, lean_path=()):
     """Compile `sources` (module -> Lean text, in an order where imports come first) under
     `root` in the toolchain's work directory and write each module's delta.
 
-    Returns {module: (Delta or None, raw delta text or None, compile error or None)}."""
+    Returns {module: (Delta or None, raw delta text or None, error or None, why)}, where `why` is
+    None, `compile` (Lean refused the module or did not finish in `seconds`), `export`
+    (qed-export refused it), `import` (a module it imports failed) or `infra` (the container did
+    not run)."""
     src = writable(tc.work / root / "src")
     obj = writable(tc.work / root / "olean")
+    lp = [f"{root}/olean", *lean_path]
     out = {}
+    failed = set()
     for mod, text in sources.items():
         rel = mod.replace(".", "/")
+        imports, prelude = lean_imports(text)
+        bad = [m for m in imports if m in failed]
+        if bad:
+            out[mod] = (None, None, f"imports {', '.join(bad)}, which failed", "import")
+            failed.add(mod)
+            continue
         f = src / f"{rel}.lean"
         writable(f.parent)
         writable((obj / rel).parent)
         f.write_text(text)
         os.chmod(f, 0o644)
         code, err = tc.run([LEAN, "-R", f"/work/{root}/src", "-o", f"/work/{root}/olean/{rel}.olean",
-                            f"/work/{root}/src/{rel}.lean"], lean_path=[f"{root}/olean"],
-                           seconds=seconds, root=root)
+                            f"/work/{root}/src/{rel}.lean"], lean_path=lp, seconds=seconds, root=root)
         if code != 0:
-            out[mod] = (None, None, f"compile failed (exit {code}): {err[-800:]}")
+            why = "infra" if code in DOCKER_EXITS else "compile"
+            out[mod] = (None, None, f"lean exited {code}: {err[-800:]}", why)
+            failed.add(mod)
             continue
-        imports, prelude = lean_imports(text)
         if not prelude and "Init" not in imports:
             imports = ["Init", *imports]
         if use_delta:
             raw = tc.work / root / f"{rel}.delta.ndjson"
-            code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=[f"{root}/olean"],
-                               stdout=raw, root=root)
+            code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=lp, stdout=raw, root=root)
             if code != 0:
-                out[mod] = (None, None, f"qed-export --delta failed (exit {code}): {err[-800:]}")
+                why = "infra" if code in DOCKER_EXITS else "export"
+                out[mod] = (None, None, f"qed-export --delta exited {code}: {err[-800:]}", why)
                 continue
-            out[mod] = (None, raw.read_text(), None)
+            out[mod] = (None, raw.read_text(), None, None)
             continue
         closure = tc.work / root / f"{rel}.closure.ndjson"
         describe = tc.work / root / f"{rel}.describe.jsonl"
         writable(describe.parent)
         code, err = tc.run([QED_EXPORT, "--describe-out", f"/work/{root}/{rel}.describe.jsonl", mod],
-                           lean_path=[f"{root}/olean"], stdout=closure, root=root)
+                           lean_path=lp, stdout=closure, root=root)
         if code != 0:
-            out[mod] = (None, None, f"qed-export failed (exit {code}): {err[-800:]}")
+            why = "infra" if code in DOCKER_EXITS else "export"
+            out[mod] = (None, None, f"qed-export exited {code}: {err[-800:]}", why)
             continue
         own = {tuple(json.loads(x)["parts"]) for x in describe.read_text().splitlines() if x}
         delta = derive(Closure(closure.read_text()), own, parse_name(mod),
                        [parse_name(m) for m in imports])
-        out[mod] = (delta, None, None)
-        closure.unlink(missing_ok=True)
+        out[mod] = (delta, None, None, None)
+        closure.unlink()
     return out
 
 
@@ -1178,6 +1199,10 @@ def build(args):
         with ThreadPoolExecutor(args.jobs) as pool:
             for mod, res in pool.map(one, mods):
                 deltas[mod], errors[mod] = res[mod][0] or res[mod][1], res[mod][2]
+                # A module this one imports that failed is the error to show.
+                for m, r in res.items():
+                    if r[2] and m != mod and not errors[mod]:
+                        errors[mod] = f"{m}: {r[2]}"
         for mod, d in deltas.items():
             if isinstance(d, Delta) and d.lean_githash:
                 lean_meta.update(githash=d.lean_githash, version=d.lean_version)
@@ -1203,9 +1228,16 @@ def build(args):
                 got = attack_deltas.get((c["id"].rsplit("/challenge", 1)[0], e["module"]))
                 if not tc or "core" not in tiers:
                     rec["status"] = "not made: the core tier needs the verifier image"
-                elif got is None or got[1]:
-                    rec["status"] = "not expressible"
-                    rec["error"] = (got[1] if got else "not compiled")
+                elif got is None:
+                    rec["status"] = "error"
+                    rec["error"] = "not compiled"
+                elif got[1]:
+                    rec["error"] = got[1]
+                    # A client cannot send an attack whose solution Lean or qed-export refuses
+                    # (the ADR's "whose solution can be written as an export"). Anything else,
+                    # and any failure of a challenge or a good pair, is an error.
+                    rec["status"] = fixture_status(c["role"], e["module"], got[2])
+                    rec["why"] = got[2]
                 else:
                     text = got[0].text() if isinstance(got[0], Delta) else got[0]
             elif "synthetic" in e:
@@ -1225,8 +1257,15 @@ def build(args):
                 else:
                     rec["status"] = "not made: the core tier needs the verifier image"
             elif "library" in e:
-                rec["status"] = "not made: the library tier needs the library image" \
-                    if not args.env_dir else "not made: " + build_library(tc, e, found)
+                if "library" not in tiers or not args.env_dir or not tc:
+                    rec["status"] = "not made: the library tier needs --env-dir and the verifier image"
+                else:
+                    got = library_export(tc, e["library"], Path(args.env_dir), use_delta, found)
+                    if got[1]:
+                        rec["status"] = "error"
+                        rec["error"] = got[1]
+                    else:
+                        text = got[0]
             elif "same_as" in e:
                 rec["same_as"] = e["same_as"]
                 rec["status"] = "same export as another case"
@@ -1300,8 +1339,53 @@ def find_names(tc, work):
     return found
 
 
-def build_library(tc, e, found):
-    return "the library tier is made with the cohort's images (gate.py prepare)"
+LIBRARY_CANDIDATES = 40
+
+
+def library_export(tc, kind, env_dir, use_delta, found):
+    """(export text, error) of a case made from a constant of the library image.
+
+    `sorry-lemma`: the first module of Formal Conjectures, in the order of its path, that has a
+    theorem without universe parameters resting on `sorryAx`; a module of the client's that uses
+    that theorem as a lemma."""
+    if kind != "sorry-lemma":
+        return None, f"unknown library case {kind}"
+    lib = env_dir / "lib" / "lean"
+    mods = sorted(str(p.relative_to(lib).with_suffix("")).replace("/", ".")
+                  for p in (lib / "FormalConjectures").rglob("*.olean"))
+    mods = [m for m in mods if not m.startswith(("FormalConjectures.Util", "FormalConjectures.ForMathlib"))]
+    tools = writable(tc.work / "tools")
+    shutil.copy(LEAN_DIR / "tools/FindNames.lean", tools / "FindNames.lean")
+    os.chmod(tools / "FindNames.lean", 0o644)
+    name = None
+    for m in mods[:LIBRARY_CANDIDATES]:
+        out = tools / "sorry.txt"
+        code, err = tc.run([LEAN, "--run", "/work/tools/FindNames.lean", "sorry", m], stdout=out,
+                           root="tools", seconds=600)
+        if code == 0 and out.read_text().strip():
+            name, module = out.read_text().strip(), m
+            break
+    if name is None:
+        return None, f"no theorem resting on sorryAx in the first {LIBRARY_CANDIDATES} modules"
+    found["library_sorry_theorem"] = name
+    found["library_sorry_module"] = module
+    text = (f"import {module}\n-- A Formal Conjectures statement, which rests on sorryAx, used as a lemma.\n"
+            f"theorem QedGate.AxSorryLib.t : type_of% @{name} := @{name}\n")
+    res = compile_unit(tc, unit="library", sources={"QedGate.AxSorryLib": text}, root="lib-sorry",
+                       use_delta=use_delta, seconds=900)
+    d, raw, err, why = res["QedGate.AxSorryLib"]
+    if err:
+        return None, err
+    return (d.text() if d is not None else raw), None
+
+
+def fixture_status(role, module, why):
+    """The corpus status of an attacks.rs fixture that did not export. Only an attack's solution
+    that Lean or qed-export refused is out of the gate's scope; a container that did not run, a
+    challenge or a good pair that did not build, is an error the gate cannot pass with."""
+    if role == "attack" and module == "QedSubmission" and why in ("compile", "export"):
+        return "not expressible"
+    return "error"
 
 
 def build_attack_fixtures(tc, cases, jobs, use_delta):
@@ -1324,8 +1408,8 @@ def build_attack_fixtures(tc, cases, jobs, use_delta):
     out = {}
     with ThreadPoolExecutor(jobs) as pool:
         for cid, res in pool.map(one, sorted(wanted.items())):
-            for mod, (d, raw, err) in res.items():
-                out[(cid, mod)] = (d or raw, err)
+            for mod, (d, raw, err, why) in res.items():
+                out[(cid, mod)] = (d or raw, err, why)
     return out
 
 

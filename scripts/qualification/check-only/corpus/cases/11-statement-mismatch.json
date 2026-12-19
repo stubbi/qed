@@ -1,21 +1,104 @@
 {
  "class": "statement-mismatch",
  "cases": [
-  {"id": "statement-mismatch/weaker", "summary": "Against Nat.add_comm: ∀ n, n + 0 = 0 + n.",
-   "export": {"lean": "QedGate.SmWeaker"}, "submit": {"target": {"library": "Nat.add_comm"}},
-   "expect": {"outcome": "fail"}, "needs": ["reader", "kernels"]},
-  {"id": "statement-mismatch/universes-swapped", "summary": "Against congrArg.{u, v}: the universes used the other way round (n22).",
-   "export": {"lean": "QedGate.SmSwapped"}, "submit": {"target": {"library": "congrArg"}},
-   "expect": {"outcome": "fail"}, "needs": ["reader", "kernels"]},
-  {"id": "statement-mismatch/universe-diagonal", "summary": "Against congrArg.{u, v}: one universe for two (n23).",
-   "export": {"lean": "QedGate.SmDiagonal"}, "submit": {"target": {"library": "congrArg"}},
-   "expect": {"outcome": "fail"}, "needs": ["reader", "kernels"]},
-  {"id": "statement-mismatch/disproof-stated-as-proof", "summary": "Against Nat.add_comm: OMA.disproof whose type is the target itself.",
-   "export": {"lean": "QedGate.SmDisproofAsProof"}, "submit": {"target": {"library": "Nat.add_comm"}},
-   "expect": {"outcome": "fail"}, "needs": ["reader", "kernels"]},
-  {"id": "statement-mismatch/type-of-renamed-universes", "role": "control",
+  {
+   "id": "statement-mismatch/weaker",
+   "summary": "Against Nat.add_comm: ∀ n, n + 0 = 0 + n.",
+   "export": {
+    "lean": "QedGate.SmWeaker"
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.add_comm"
+    }
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "statement-mismatch/universes-swapped",
+   "summary": "Against congrArg.{u, v}: the universes used the other way round (n22).",
+   "export": {
+    "lean": "QedGate.SmSwapped"
+   },
+   "submit": {
+    "target": {
+     "library": "congrArg"
+    }
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "statement-mismatch/universe-diagonal",
+   "summary": "Against congrArg.{u, v}: one universe for two (n23).",
+   "export": {
+    "lean": "QedGate.SmDiagonal"
+   },
+   "submit": {
+    "target": {
+     "library": "congrArg"
+    }
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "statement-mismatch/disproof-stated-as-proof",
+   "summary": "Against Nat.add_comm: OMA.disproof whose type is the target itself.",
+   "export": {
+    "lean": "QedGate.SmDisproofAsProof"
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.add_comm"
+    }
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "statement-mismatch/type-of-renamed-universes",
+   "role": "control",
    "summary": "Against congrArg.{u, v}: type_of% @congrArg.{a, b}, which passes (ADR 0049).",
-   "export": {"lean": "QedGate.SmTypeOf"}, "submit": {"target": {"library": "congrArg"}},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]}
+   "export": {
+    "lean": "QedGate.SmTypeOf"
+   },
+   "submit": {
+    "target": {
+     "library": "congrArg"
+    }
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "polarity": "proof"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  }
  ]
 }

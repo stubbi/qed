@@ -54,7 +54,6 @@ env:
   # The commit of the 66,260-pair Left to Solve batch (ADR 0045).
   OMA_COMMIT: 44812125158ab5f428fa97e5b8f7c693a711495a
   OMA_URL: https://github.com/lefttosolve2/open-math-agents
-  MODE: ${{ inputs.mode || 'local' }}
 
 jobs:
   # The corpus: its cases checked, then its exports made with the pinned toolchain.
@@ -72,11 +71,29 @@ jobs:
         run: python3 -m unittest test_check_only_gate -v
       - name: Pull the verifier image
         run: docker pull -q "$VERIFY"
+      # Production qualification also makes the case that needs the library image.
+      - name: Pull the library
+        if: ${{ inputs.mode == 'api' }}
+        run: |
+          scripts/free-runner-disk.sh
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$ENVIMG"
+          e="$(docker create "$ENVIMG" true)"
+          mkdir -p /mnt/b/env
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e" > /dev/null
+          docker rmi "$ENVIMG" > /dev/null
       - name: Make the corpus's exports
         timeout-minutes: 45
         run: |
-          python3 scripts/qualification/check-only/corpus.py build --image "$VERIFY" \
-            --tiers synthetic,core --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/corpus" --jobs 4
+          tiers=synthetic,core
+          library=()
+          if [[ -d "/mnt/b/env/$ENVID" ]]; then
+            tiers=synthetic,core,library
+            library=(--env-dir "/mnt/b/env/$ENVID")
+          fi
+          python3 scripts/qualification/check-only/corpus.py build --image "$VERIFY" "${library[@]}" \
+            --tiers "$tiers" --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/corpus" --jobs 4
       - name: Which classes can run
         if: ${{ !cancelled() }}
         run: |
@@ -95,10 +112,10 @@ jobs:
           path: ${{ runner.temp }}/corpus
           retention-days: 30
 
-  # The corpus through the local pipeline, one-shot step commands.
+  # The corpus through the local pipeline, one-shot step commands. In API mode too: the cases
+  # that need the test harness run only here, and the API job's report takes these results in.
   local:
     needs: corpus
-    if: ${{ (inputs.mode || 'local') == 'local' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -233,7 +250,7 @@ jobs:
 
   # The corpus and the pairs through the deployment's public API.
   api:
-    needs: [corpus, cohort, prepare]
+    needs: [corpus, local, cohort, prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     environment: check-only-gate
@@ -251,6 +268,10 @@ jobs:
         with:
           name: check-only-cohort
           path: ${{ runner.temp }}/cohort
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: check-only-gate-local
+          path: ${{ runner.temp }}/local
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: check-only-prepared-*
@@ -276,8 +297,8 @@ jobs:
         run: |
           status=0
           python3 scripts/qualification/check-only/gate.py report --strict --pairs "$PAIRS" \
-            --corpus "$RUNNER_TEMP/corpus" --results "$RUNNER_TEMP/results" \
-            --out "$RUNNER_TEMP/results" > /dev/null || status=$?
+            --corpus "$RUNNER_TEMP/corpus" --results "$RUNNER_TEMP/local" \
+            --results "$RUNNER_TEMP/results" --out "$RUNNER_TEMP/results" > /dev/null || status=$?
           cat "$RUNNER_TEMP/results/report.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

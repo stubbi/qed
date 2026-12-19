@@ -3,7 +3,8 @@ Finds library constants the corpus needs, in the toolchain and library the corpu
 
   lean --run FindNames.lean private MODULE  a private constant of MODULE's closure whose display
                                             name no constant has, as `<name>\t<display name>`
-  lean --run FindNames.lean sorry MODULE    a theorem of MODULE itself whose proof uses `sorryAx`
+  lean --run FindNames.lean sorry MODULE    a theorem of MODULE itself, without universe
+                                            parameters, whose proof uses `sorryAx`
 
 Each prints the first match in the order of the names' strings, so that the corpus is the same
 every time it is made from the same images.
@@ -38,7 +39,7 @@ def main (args : List String) : IO UInt32 := do
     for (n, ci) in env.constants.map₁.toList do
       if env.getModuleIdxFor? n == some idx && !n.isInternal then
         if let .thmInfo v := ci then
-          if v.value.getUsedConstants.contains ``sorryAx then
+          if v.levelParams.isEmpty && v.value.getUsedConstants.contains ``sorryAx then
             found := found.push n
     match firstBy found with
     | some n =>

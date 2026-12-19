@@ -32,9 +32,13 @@ submission that must pass) or `setup` (a registry module or statement entry anot
 `compile-path-attacks` holds every attack of `crates/qed-verify/tests/attacks.rs`, read from its
 table when the corpus is made, and the good pairs of `crates/qed-verify/tests/fixtures`. Each pair
 is a challenge module `QedStatement`, sent with its statement entry `QED.Statement.main`, and a
-solution `QedSubmission` that imports it. An attack whose solution does not build within 120 s,
-or does not build at all, cannot be written as an export by a client, and the corpus records it
-as not expressible. Every other attack must end non-pass, and every good pair must pass.
+solution `QedSubmission` that imports it. The ADR asks for the attacks "whose solution can be
+written as an export". An attack whose solution Lean refuses or does not finish within 120 s, or
+whose module `qed-export` refuses, cannot be sent by a client, and the corpus records it as not
+expressible, with Lean's or qed-export's message; the report lists it as not applicable. Any other
+failure is an error that keeps the gate shut: a container that did not run, a challenge module or
+a good pair that did not build. Every other attack must end non-pass, and every good pair must
+pass with the polarity its test in `attacks.rs` asserts.
 
 ### How the exports are made
 
@@ -49,11 +53,14 @@ as not expressible. Every other attack must end non-pass, and every good pair mu
   own that no other build can write to.
 - **synthetic** (no Lean): the malformed and oversized exports. They are built from the image's
   Lean commit, so that a header is refused only where a case means it to be.
-- **library**, **world** and **pending**: not made by `corpus.py`. `library` cases need a constant
-  of the library image, found when the cohort is prepared. `world` cases need a successor
-  environment, a kernel defect record or a second account, which local mode will set up once Work 8
-  lands. The one `pending` case, lean4lean `ba5cc53`'s recursor, needs its Lean source reviewed
-  into `corpus/lean` first.
+- **library** (needs the library image as well, with `--env-dir`): the one case that uses a
+  library theorem resting on `sorryAx` as a lemma. `corpus/lean/tools/FindNames.lean` takes the
+  first Formal Conjectures module, in the order of its path, that has such a theorem without
+  universe parameters, and a module of the client's uses it. The workflow makes it in API mode.
+- **world** and **pending**: not made by `corpus.py`. `world` cases need a successor environment,
+  a kernel defect record or a second account, which local mode will set up once Work 8 lands. The
+  one `pending` case, lean4lean `ba5cc53`'s recursor, needs its Lean source reviewed into
+  `corpus/lean` first. Until it is, the class `others` cannot pass, and so neither can the gate.
 
 Exports are in the delta format of `qed-export --delta` (`qed.delta-export/v1`,
 `docs/export-format.md` once feat/export-delta merges). Until the pinned image's `qed-export` has
@@ -128,9 +135,13 @@ The workflow does this when dispatched with `mode: api`:
    whose verdict was a fault has nothing to compare with and is skipped, and counted.
 3. `gate.py prepare` builds each pair's challenge modules and solution against the library image
    and exports them, as Left to Solve's CI would, in four shards.
-4. `gate.py run --mode api` sends the corpus, then each challenge module once with its statement
-   entries, then each solution importing them, in the lane and then on the batch path.
-5. `gate.py report --strict` judges the results. The job fails unless the gate passed.
+4. The local job runs the corpus in local mode, as it does on every push.
+5. `gate.py run --mode api` sends the corpus, then each challenge module once with its statement
+   entries, then each solution importing them, in the lane and then on the batch path. A request
+   that fails (a connection error after three tries, a body that is not JSON, a rate limit past
+   the deadline) is that check's error, recorded as incomplete; the run goes on.
+6. `gate.py report --strict` judges the local and the API results together. The job fails unless
+   the gate passed.
 
 The secrets live in the GitHub environment `check-only-gate`: `QED_GATE_TOKEN`,
 `QED_GATE_TOKEN_OTHER`, `QED_GATE_VERIFICATION_TOKEN` and `QED_VERIFICATION_TOKEN`.
@@ -139,16 +150,22 @@ The secrets live in the GitHub environment `check-only-gate`: `QED_GATE_TOKEN`,
 
 The report passes the gate only when all of these hold:
 
-- **Every class passes.** A class passes when each of its cases ran and was judged as expected. A
-  case that could not run, or whose result lacks what a check reads, leaves its class incomplete.
-  The one case that applies only from v4.36 is listed and not counted.
+- **Every class passes.** A class passes when each of its cases ran and was judged as expected,
+  in local mode or in API mode; a case that ran in both must pass in both. The cases that need the
+  test harness run only in local mode, so the production report takes in the local job's results.
+  A case that could not run, or whose result lacks what a check reads, leaves its class
+  incomplete. The one case that applies only from v4.36, and the attacks that are not expressible,
+  are listed and not counted.
 - **Cohort parity on both paths.** On at least 1,000 drawn pairs, in the lane and on the batch path
-  each: every pair the compile path passed passes here, and every pair it failed fails or is
-  refused here. A fault here on a pair the compile path judged is a miss; those that are
+  each: every pair the compile path passed passes here, with the same polarity (proof or disproof)
+  against the same target, and every pair it failed fails or is refused here. A pass whose
+  polarity either path does not record is incomplete. Parity is judged over the API runs' pairs,
+  or the local runs' when there are none. A fault here on a pair the compile path judged is a
+  miss; those that are
   `kernel_time_limit` are listed apart, since the gate does not lift the limit. A pair whose
   challenge module did not pass here, or that the client could not build, is incomplete.
-- **Decision 10's bars**, judged only in API mode against a deployment whose checks run on cpx52
-  (`--hardware cpx52`), over the cohort's lane checks:
+- **Decision 10's bars**, judged over the API runs' cohort checks in the lane, and only when every
+  API run says its deployment checks on cpx52 (`--hardware cpx52`):
   - the p50 time from request to counted result at most 0.97 s. It is timed from the request to
     the counted result on the draft's event stream. Where the deployment gives no event stream the
     gate polls, every 250 ms by default; a polled time is an upper bound, so a polled p50 over the

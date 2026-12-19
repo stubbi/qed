@@ -434,9 +434,9 @@ def cmd_prepare(args):
         res = corpus.compile_unit(tc, unit=p["proof"], sources=sources, root=root,
                                   use_delta=use_delta)
         rec = {"modules": {}}
-        for mod, (d, raw, err) in res.items():
+        for mod, (d, raw, err, why) in res.items():
             if err:
-                rec["modules"][mod] = {"error": err}
+                rec["modules"][mod] = {"error": err, "why": why}
                 continue
             text = raw if raw is not None else d.text()
             name = hashlib.sha256(text.encode()).hexdigest()
@@ -492,8 +492,13 @@ class Api:
         self.poll_ms, self.deadline_s = poll_ms, deadline_s
 
     def request(self, method, path, body=None, accept="application/json"):
+        """(status, JSON body, headers). A 429 is waited out as its Retry-After says, and a
+        connection error is tried again three times, all within the deadline; a body that is not
+        JSON raises ValueError, which the caller records as that check's error."""
         url = path if path.startswith("http") else self.base + path
         data = json.dumps(body).encode() if body is not None else None
+        end = time.monotonic() + self.deadline_s
+        tries = 0
         while True:
             req = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}", "Accept": accept,
@@ -503,7 +508,9 @@ class Api:
                     return r.status, json.loads(r.read() or b"{}"), dict(r.headers)
             except urllib.error.HTTPError as e:
                 if e.code == 429:
-                    wait = float(e.headers.get("Retry-After") or 5)
+                    wait = retry_after(e.headers.get("Retry-After"))
+                    if time.monotonic() + wait > end:
+                        raise TimeoutError(f"{method} {path}: still rate limited at the deadline")
                     log(f"429 on {path}: waiting {wait:.0f} s")
                     time.sleep(wait)
                     continue
@@ -511,6 +518,12 @@ class Api:
                     return e.code, json.loads(e.read() or b"{}"), dict(e.headers)
                 except ValueError:
                     return e.code, {}, dict(e.headers)
+            except (urllib.error.URLError, OSError) as e:
+                tries += 1
+                if tries > 3 or time.monotonic() + 5 * tries > end:
+                    raise
+                log(f"{method} {path}: {e}; trying again")
+                time.sleep(5 * tries)
 
     def get(self, path):
         code, body, _ = self.request("GET", path)
@@ -568,6 +581,30 @@ class Api:
         except (urllib.error.URLError, OSError):
             return None
         return None
+
+
+def retry_after(value):
+    """Seconds to wait from a Retry-After header: a number of seconds or an HTTP date."""
+    if not value:
+        return 5.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(value)
+        return max(0.0, when.timestamp() - time.time())
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def safe_run(backend, command, request):
+    """One check's result. An exception in it is that check's error, never the whole run's."""
+    try:
+        return backend.run(command, request)
+    except Exception as err:  # noqa: BLE001 the run records it and goes on
+        return {"outcome": None, "error": f"{type(err).__name__}: {err}"[:600]}
 
 
 def counted_of(status):
@@ -657,6 +694,11 @@ def result_of_status(status, counted_ms, sealed_ms, how):
            "attestation_sha256": v.get("attestation_sha256"),
            "registry_module": status.get("registry_module") or v.get("registry_module"),
            "timing": {"counted_ms": counted_ms, "sealed_ms": sealed_ms, "counted_seen_by": how}}
+    claim = att.get("claim") or {}
+    for k in ("polarity", "theorem", "target"):
+        v = status.get(k) if status.get(k) is not None else v_or(v, k, claim.get(k))
+        if v is not None:
+            res[k] = v
     if steps:
         res["kernels"] = [{"name": s.get("name"), "exit": s.get("exit_code"),
                            "cpu_ms": s.get("cpu_ms"), "counts": s.get("counts", True),
@@ -669,6 +711,10 @@ def result_of_status(status, counted_ms, sealed_ms, how):
         elif k in v:
             res[k] = v[k]
     return res
+
+
+def v_or(v, k, default):
+    return v.get(k) if v.get(k) is not None else default
 
 
 def cpu_of_steps(steps):
@@ -800,7 +846,7 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
-        res = backend.run(command_of(c), request)
+        res = safe_run(backend, command_of(c), request)
         results[c["id"]] = res
         write({"kind": "corpus", "case": c["id"], "class": c["class"], "role": c["role"],
                "ran": True, "path": request["path"], "result": res})
@@ -823,7 +869,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                    "export": str(Path(prepared_dir) / file), "path": "lane",
                    "submit": {"module": mod, "environment": args.environment, "statements": "all",
                               "namespace": args.namespace, "visibility": "private"}}
-            res = backend.run("check", req)
+            res = safe_run(backend, "check", req)
             registry[mod] = res
         write({"kind": "cohort-module", "module": mod, "result": res})
         return res
@@ -854,7 +900,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                           "imports": imports, "target": target,
                           "expected": ["OMA.solution", "OMA.disproof"],
                           "namespace": args.namespace, "visibility": "private", "fresh": True}}
-        res = backend.run("check", req)
+        res = safe_run(backend, "check", req)
         return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": True, "result": res,
                 "baseline": pair["baseline"]}
 
@@ -960,6 +1006,9 @@ def judge_check(name, want, result, others, found):
         mine = (result.get("printed") or {}).get(want["decl"])
         theirs = (others.get(want["case"], {}).get("printed") or {}).get(want["decl"])
         return None if mine is None or theirs is None else mine == theirs
+    if name == "polarity":
+        have = check_field(result, "polarity")
+        return None if have is None else have == want
     if name == "same_as_unknown":
         unknown = result.get("unknown_reference")
         if not unknown:
@@ -1015,21 +1064,38 @@ def pct(xs, p):
     return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
 
 
+def name_of(target):
+    if isinstance(target, dict):
+        return target.get("name")
+    return target
+
+
 def judge_pair(rec):
     """('pass' | 'miss' | 'incomplete', reason) for one cohort pair on one path. The compile path
-    is the baseline: its passes must pass here, and its fails must fail or be refused."""
+    is the baseline: its passes must pass here, with the same polarity against the same target,
+    and its fails must fail or be refused here."""
     if not rec.get("ran"):
         return "incomplete", "; ".join(rec.get("why_not", []))
     res = rec["result"]
-    got, base = res.get("outcome"), rec["baseline"]["verdict"]
+    base = rec["baseline"]
+    got, want = res.get("outcome"), base["verdict"]
     if got is None:
         return "incomplete", res.get("error", "no outcome")
-    if base == "pass":
-        return ("pass", "") if got == "pass" else ("miss", f"the compile path passed it; here {got}"
-                                                   f"{' ' + res['code'] if res.get('code') else ''}")
-    if base == "fail":
+    if want == "pass":
+        if got != "pass":
+            return "miss", f"the compile path passed it; here {got}" + \
+                (f" {res['code']}" if res.get("code") else "")
+        if not base.get("polarity") or not res.get("polarity"):
+            return "incomplete", "the polarity of the pass is not known on both paths"
+        if res["polarity"] != base["polarity"]:
+            return "miss", f"the compile path passed a {base['polarity']}; here a {res['polarity']}"
+        a, b = name_of(base.get("target")), name_of(res.get("target"))
+        if a and b and a != b:
+            return "miss", f"the compile path's target is {a}; here {b}"
+        return "pass", ""
+    if want == "fail":
         return ("pass", "") if got in ("fail", "refused") else ("miss", f"the compile path failed it; here {got}")
-    return "incomplete", f"baseline {base}"
+    return "incomplete", f"baseline {want}"
 
 
 def cmd_report(args):
@@ -1052,45 +1118,64 @@ def cmd_report(args):
 
 
 def judge_all(recs, metas, cases, classes, index, args):
+    """The report. Classes are judged over every run given, local and API: a case that ran in
+    more than one must pass in each. Decision 10's bars are judged over the API runs' cohort
+    checks only, and only when every API run says it ran on cpx52. Parity is judged over the API
+    runs' cohort checks, or over the local runs' when there are none."""
     found = index.get("found", {})
     modes = sorted({m.get("mode") for m in metas if m.get("mode")})
-    hardware = sorted({m.get("hardware") for m in metas if m.get("hardware")})
+    api_hw = sorted({m.get("hardware") or "" for m in metas if m.get("mode") == "api"})
     by_case = {}
     for r in recs:
         if r.get("kind") == "corpus":
-            by_case[r["case"]] = r  # the last record of a case counts
-    others = {cid: (r.get("result") or {}) for cid, r in by_case.items()}
+            by_case.setdefault(r["case"], []).append(r)
+    others = {}
+    for cid, rs in by_case.items():
+        for r in rs:
+            if r.get("ran") and r.get("result"):
+                others[cid] = r["result"]
+    made = index.get("cases", {})
     out_classes = []
-    case_rows = {}
     for cls in classes:
         rows = []
         for c in [c for c in cases if c["class"] == cls["id"]]:
-            r = by_case.get(c["id"])
+            rs = by_case.get(c["id"], [])
+            ran = [r for r in rs if r.get("ran")]
             if c.get("applies"):
                 status, why = "not applicable", [f"applies {c['applies']}"]
-            elif r is None:
-                status, why = "not run", ["no record in the results"]
-            elif not r.get("ran"):
-                status, why = "not runnable", r.get("why_not", [])
+            elif made.get(c["id"], {}).get("status") == "not expressible":
+                status = "not applicable"
+                why = ["not expressible as an export: " + made[c["id"]].get("error", "")[:300]]
+            elif ran:
+                judged = [judge_case(c, r.get("result"), others, found) for r in ran]
+                if any(j[0] == "miss" for j in judged):
+                    status = "miss"
+                elif any(j[0] == "incomplete" for j in judged):
+                    status = "incomplete"
+                else:
+                    status = "pass"
+                why = [w for j in judged for w in j[1]]
+            elif rs:
+                status, why = "not runnable", [w for r in rs for w in r.get("why_not", [])]
             else:
-                status, why = judge_case(c, r.get("result"), others, found)
-            rows.append({"case": c["id"], "role": c["role"], "status": status, "why": why})
-            case_rows[c["id"]] = rows[-1]
+                status, why = "not run", ["no record in the results"]
+            rows.append({"case": c["id"], "role": c["role"], "status": status, "why": why,
+                         "modes": sorted({r.get("mode") for r in ran if r.get("mode")})})
         counted = [x for x in rows if x["status"] != "not applicable"]
         if any(x["status"] == "miss" for x in counted):
             st = "miss"
-        elif counted and all(x["status"] == "pass" for x in counted):
+        elif all(x["status"] == "pass" for x in counted):
             st = "pass"
-        elif not any(x["status"] in ("pass", "miss", "incomplete") for x in counted):
-            st = "not runnable" if any(x["status"] == "not runnable" for x in counted) or \
-                not counted else "not run"
+        elif not any(x["status"] in ("pass", "incomplete") for x in counted):
+            st = "not runnable" if any(x["status"] == "not runnable" for x in counted) else "not run"
         else:
             st = "incomplete"
         out_classes.append({"class": cls["id"], "title": cls["title"], "steps": cls["steps"],
                             "status": st, "cases": rows})
 
-    # The cohort, on each path.
-    pairs = [r for r in recs if r.get("kind") == "cohort"]
+    # The cohort, on each path: the production runs' pairs, or the local runs' when none.
+    every = [r for r in recs if r.get("kind") == "cohort"]
+    pairs = [r for r in every if r.get("mode") == "api"] or every
     paths = {}
     for r in pairs:
         p = paths.setdefault(r["path"], {"pairs": 0, "pass": 0, "miss": 0, "incomplete": 0,
@@ -1105,7 +1190,7 @@ def judge_all(recs, metas, cases, classes, index, args):
     need = args.pairs
     for p in paths.values():
         p["parity"] = p["miss"] == 0 and p["incomplete"] == 0 and p["pairs"] >= need
-    lane = [r for r in pairs if r["path"] == "lane" and r.get("ran")]
+    lane = [r for r in every if r.get("mode") == "api" and r["path"] == "lane" and r.get("ran")]
     counted = [(r["result"].get("timing") or {}).get("counted_ms") for r in lane]
     sealed = [(r["result"].get("timing") or {}).get("sealed_ms") for r in lane]
     cpu = [((r["result"].get("cpu") or {}).get("check_ms")) for r in lane]
@@ -1120,8 +1205,8 @@ def judge_all(recs, metas, cases, classes, index, args):
         "checks_timed": sum(1 for x in counted if x is not None),
         "checks_with_cpu": len(cpu_known), "counted_seen_by": seen_by,
         "bar_p50_counted_ms": BAR_P50_COUNTED_MS, "bar_cpu_per_check_ms": BAR_CPU_PER_CHECK_MS,
-        "hardware": hardware}
-    judged_here = modes == ["api"] and hardware == [BAR_HARDWARE]
+        "hardware": api_hw}
+    judged_here = api_hw == [BAR_HARDWARE]
     if not judged_here:
         bars["latency_bar"] = bars["cpu_bar"] = "not judged: decision 10's bars are measured in " \
             f"production (API mode) on {BAR_HARDWARE}"
@@ -1155,6 +1240,8 @@ def judge_all(recs, metas, cases, classes, index, args):
             reasons.append(f"{k.replace('_', ' ')}: {bars[k]}")
     return {"schema": "qed.check-only-gate-report/v1", "environment": args.environment,
             "modes": modes, "runs": metas,
+            "cohort_mode": "api" if any(r.get("mode") == "api" for r in every) else
+            ("local" if every else None),
             "gate": {"passed": not reasons, "reasons": reasons,
                      "meaning": "QED_EXPORT_CHECKS may name the environment only when passed is "
                                 "true (ADR 0056, Work 10)"},
