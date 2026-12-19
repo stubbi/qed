@@ -1351,6 +1351,10 @@ async fn a_check_waits_for_its_reference() -> anyhow::Result<()> {
     // An environment sweep verifies the failed draft again: its job at 200, and the draft
     // `queued`, as `sweep::enqueue_verify` leaves them. The draft has its verdict, so the same file
     // sent again gets it at once, and the sweep's job stays batch work. It asks for the graph.
+    sqlx::query("update jobs set state = 'done', finished_at = now() where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:native"))
+        .execute(&db.pool)
+        .await?;
     let sweep = format!("verify:{candidate}:sweep-env:generation-0");
     sqlx::query(
         "insert into jobs (kind, payload, priority, idempotency_key, cost_class)
