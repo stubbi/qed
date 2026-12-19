@@ -81,6 +81,8 @@ pages whose status, statement or visibility changed (`seo::send_changed_pages`, 
   with a newer time, and the round leaves it.
 - A re-check that changes only the date queues nothing. Pages listed before the migration were not
   queued; the sitemaps carry them.
+- Migration 0449 queued every listed public theorem once, when theorem pages moved to readable
+  addresses (#359), so that IndexNow learns each new canonical address.
 - `/metrics` shows `qed_indexnow_queued` (counted up to 100,000) and `qed_indexnow_oldest_seconds`.
   A lasting refusal other than 429 (a key file IndexNow cannot read, a host it does not accept)
   holds the oldest rows and everything behind them, so an alert on `qed_indexnow_oldest_seconds`
