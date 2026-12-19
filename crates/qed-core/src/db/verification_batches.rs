@@ -29,6 +29,12 @@ pub enum Error {
     /// An item has no publication to withdraw.
     #[error("item {0} has not been requested for publication")]
     NotPublished(String),
+    /// A check item was refused at intake (ADR 0056, decision 1): its key, then why.
+    #[error("item {key}: {}", reason.message)]
+    Refused {
+        key: String,
+        reason: crate::checks::Reason,
+    },
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -72,6 +78,12 @@ pub async fn owner(pool: &PgPool, token: &str) -> Result<Uuid, Error> {
         .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
 }
 
+/// The client a current credential belongs to, and the environments its grant names.
+pub async fn client(pool: &PgPool, token: &str) -> Result<(Uuid, Vec<String>), Error> {
+    sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
+        .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
+}
+
 /// Map the public contract to the verifier's existing input protocol. No
 /// observer assertion of an external contributor goes into the attestation.
 fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Error> {
@@ -112,6 +124,9 @@ fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Er
                 "pair",
                 "M",
             )
+        }
+        Input::Export(_) => {
+            return Err(anyhow::anyhow!("a check item is recorded as a check, not a candidate").into());
         }
         Input::Project {
             repository,
@@ -165,7 +180,12 @@ pub struct ItemStatus {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct BatchStatus {
     pub id: Uuid,
+    /// The items QED builds and checks: sources, pairs and projects.
     pub items: Vec<ItemStatus>,
+    /// The items that are checks of submitted exports (`kind: "export"`, ADR 0056), in item
+    /// order. Present only when the batch has some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<super::checks::Check>,
 }
 
 /// Serialize admission and operator changes per client across replicas without
@@ -235,7 +255,9 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     }
     let (recent, recent_bytes): (i64, i64) = sqlx::query_as("select coalesce(sum(item_count),0)::bigint, coalesce(sum(body_bytes),0)::bigint from verification_batches where owner_id = $1 and created_at >= now() - interval '1 hour'")
         .bind(client.owner_id).fetch_one(&mut *tx).await?;
-    let active: i64 = sqlx::query_scalar("select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running')")
+    // Checks of earlier batches that have not ended count as items in flight too (ADR 0056).
+    let active: i64 = sqlx::query_scalar("select (select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running'))
+        + (select count(*) from checks where owner_id = $1 and path = 'batch' and state <> 'ended')")
         .bind(client.owner_id).fetch_one(&mut *tx).await?;
     let count = batch.items.len() as i64;
     if recent + count > i64::from(client.items_per_hour)
@@ -268,7 +290,16 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         .bind(client.owner_id).bind(request_id).bind(digest).bind(count as i32).bind(bytes.len() as i64).fetch_one(&mut *tx).await?;
     sqlx::query("insert into sources(id,name,kind) values ('verification-requests','Private verification requests','submissions') on conflict (id) do nothing")
         .execute(&mut *tx).await?;
+    let mut checks = Vec::new();
     for (ordinal, item) in batch.items.iter().enumerate() {
+        if let Input::Export(spec) = &item.input {
+            checks.push(super::checks::BatchCheck {
+                ordinal: ordinal as i32,
+                key: &item.key,
+                request: spec.request(&item.environment),
+            });
+            continue;
+        }
         let candidate = Uuid::new_v4();
         let (spec, kind, class) = spec(item, candidate)?;
         let expected = match &item.input {
@@ -307,6 +338,26 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into verification_batch_items(batch_id,ordinal,client_key,candidate_id,job_id,origin,contributors) values ($1,$2,$3,$4,$5,$6,$7)")
             .bind(id).bind(ordinal as i32).bind(&item.key).bind(candidate).bind(job).bind(origin).bind(serde_json::to_value(&item.contributors).map_err(anyhow::Error::from)?).execute(&mut *tx).await?;
     }
+    if let Err(e) = super::checks::submit_batch(&mut tx, client.owner_id, id, &checks).await {
+        return Err(match e {
+            super::checks::Error::UnknownExport(sha) => {
+                let key = checks
+                    .iter()
+                    .find(|c| c.request.export_sha256 == sha)
+                    .map(|c| c.key.to_string())
+                    .unwrap_or_default();
+                Error::Refused {
+                    key,
+                    reason: crate::checks::Reason::new(
+                        "export_not_uploaded",
+                        format!("This client uploaded no export with SHA-256 {sha}."),
+                        format!("Upload it first with PUT /api/v1/exports/{sha}, then send the batch again."),
+                    ),
+                }
+            }
+            super::checks::Error::Database(e) => Error::Database(e),
+        });
+    }
     tx.commit().await?;
     Ok((id, true))
 }
@@ -335,7 +386,8 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
         where b.id = $1 and b.owner_id = $2 order by i.ordinal"))
         .bind(id).bind(owner).fetch_all(pool).await?;
-    if items.is_empty() {
+    let checks = super::checks::of_batch(pool, owner, id).await?;
+    if items.is_empty() && checks.is_empty() {
         return Err(Error::Missing);
     }
     let mut items = items;
@@ -343,7 +395,7 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
     for item in &mut items {
         item.publication = shown.remove(&item.key);
     }
-    Ok(BatchStatus { id, items })
+    Ok(BatchStatus { id, items, checks })
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]

@@ -66,6 +66,9 @@ pub struct Config {
     pub resend_key: Option<String>,
     /// The sender of sign-in codes (`QED_MAIL_FROM`).
     pub mail_from: String,
+    /// The environments QED takes checks of submitted exports in (`QED_EXPORT_CHECKS`, names
+    /// separated by commas; ADR 0056). Empty, the default: off. It names no environment by itself.
+    pub export_checks: Vec<String>,
 }
 
 /// The blob store the worker writes logs, exports and attestations to.
@@ -198,6 +201,15 @@ impl Config {
                 }),
                 None => var("QED_BLOB_DIR").map(|d| Blobs::Local(d.into())),
             },
+            export_checks: var("QED_EXPORT_CHECKS")
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -228,6 +240,7 @@ impl Config {
             github_app: None,
             resend_key: None,
             mail_from: "QED <sign-in@mail.qedsquare.com>".into(),
+            export_checks: Vec::new(),
         }
     }
 

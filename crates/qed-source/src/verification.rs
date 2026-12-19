@@ -58,6 +58,17 @@ pub enum Input {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         comparators: Vec<String>,
     },
+    /// A delta export to check (ADR 0056). QED compiles nothing: it reads the export the client
+    /// uploaded with `PUT /api/v1/exports/{sha256}` and runs its counted kernels on it. Off
+    /// unless QED takes checks in the item's environment.
+    Export(crate::check::CheckSpec),
+}
+
+impl Input {
+    /// Whether this input is a check of a submitted export.
+    pub fn is_export(&self) -> bool {
+        matches!(self, Input::Export(_))
+    }
 }
 
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -394,7 +405,7 @@ impl Batch {
                     Input::Pair { solution, .. } => {
                         ensure!(&solution.path == path, "origin must name the solution path")
                     }
-                    Input::Source { .. } => {}
+                    Input::Source { .. } | Input::Export(_) => {}
                     Input::Project { .. } => {
                         anyhow::bail!("PR file attribution requires a proof or standalone source")
                     }
@@ -486,6 +497,10 @@ impl Input {
                     }
                 }
                 Ok(bytes)
+            }
+            Self::Export(spec) => {
+                spec.validate().map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
+                Ok(spec.fields.source.len())
             }
             Self::Project {
                 repository: repo,

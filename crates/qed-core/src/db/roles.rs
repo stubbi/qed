@@ -64,12 +64,14 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 35] = [
+const WEB_WRITES: [(&str, &[&str]); 37] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("avatars", &["insert", "update", "delete"]),
     ("candidates", &["insert", "update"]),
     ("certificates", &["insert", "update"]),
+    ("check_exports", &["insert"]),
+    ("checks", &["insert", "update"]),
     ("discussion_comments", &["insert"]),
     ("discussions", &["insert", "update"]),
     ("follows", &["insert", "delete"]),

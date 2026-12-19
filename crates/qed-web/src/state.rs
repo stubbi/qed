@@ -65,6 +65,9 @@ pub struct AppState {
     pub avatar_budget: crate::avatar::budget::FetchBudget,
     /// When QED last asked GitHub again about a course finding that waits, by finding.
     finding_retries: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Checks of submitted exports (ADR 0056): off unless `QED_EXPORT_CHECKS` names an
+    /// environment and the run kind is there.
+    pub checks: crate::checks::Checks,
 }
 
 /// Pictures QED decodes at the same time.
@@ -132,6 +135,7 @@ impl AppState {
             avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
             avatar_budget: crate::avatar::budget::FetchBudget::default(),
             finding_retries: Mutex::new(HashMap::new()),
+            checks: crate::checks::Checks::off(),
         }
     }
 

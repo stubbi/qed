@@ -73,6 +73,11 @@ fn api_error(error: db::Error) -> ApiError {
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
         ),
+        Refused { key, reason } => {
+            let mut e = crate::checks::reason(&reason);
+            e.message = format!("Item {key}: {}", e.message);
+            e
+        }
         Database(e) => e.into(),
     }
 }
@@ -90,6 +95,7 @@ fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
 // Authenticate and bound admission before the JSON extractor allocates the body.
 pub(crate) struct Admission {
     token: String,
+    owner: Uuid,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl FromRequestParts<Shared> for Admission {
@@ -112,7 +118,7 @@ impl FromRequestParts<Shared> for Admission {
             return Err(ApiError::limited(&decision, "batch submissions a minute"));
         }
         let token = token(&parts.headers)?.to_owned();
-        db::owner(&state.db, &token).await.map_err(api_error)?;
+        let owner = db::owner(&state.db, &token).await.map_err(api_error)?;
         let permit = SLOTS
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
             .clone()
@@ -129,6 +135,7 @@ impl FromRequestParts<Shared> for Admission {
             })?;
         Ok(Self {
             token,
+            owner,
             _permit: permit,
         })
     }
@@ -141,9 +148,16 @@ pub(crate) async fn post(
 ) -> Result<Response, ApiError> {
     let token = &admission.token;
     let Json(batch) = body.map_err(body_error)?;
+    let checks = batch.items.iter().any(|i| i.input.is_export());
+    if checks {
+        crate::checks::admissible_batch(&state, admission.owner, &batch).await?;
+    }
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
         .map_err(api_error)?;
+    if checks && created {
+        state.checks.wake.notify_one();
+    }
     let status = db::status(&state.db, token, id).await.map_err(api_error)?;
     Ok(no_store(
         if created {

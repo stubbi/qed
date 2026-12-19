@@ -79,8 +79,17 @@ async fn main() -> anyhow::Result<()> {
     let registry_packages = qed_web::packages::RegistryServing::from_values(db.clone(), &|name| {
         std::env::var(name).ok()
     })?;
+    let export_checks = cfg.export_checks.clone();
     let mut state = AppState::new(db, cfg);
     state.registry_packages = registry_packages;
+    if !export_checks.is_empty() {
+        // Checks of submitted exports (ADR 0056) need the run kind of Work 6 and the registry
+        // modules of Work 5. This build has neither, so it keeps them off and says why.
+        tracing::warn!(
+            environments = ?export_checks,
+            "QED_EXPORT_CHECKS names environments, but this build has no run kind for checks of submitted exports; they stay off"
+        );
+    }
     if let Some(b) = blobs {
         state = state.with_blobs(b);
     }
@@ -93,6 +102,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
     tokio::spawn(qed_web::seo::send_changed_pages(st.clone()));
+    if st.checks.any() {
+        tokio::spawn(qed_web::checks::sweep_forever(st.clone()));
+    }
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
