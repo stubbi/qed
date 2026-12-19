@@ -191,7 +191,7 @@ call a review a check or a verification.
 
 - When `get_theorem` returns a `doi` (with `doi_url`), cite the DOI. It resolves through
   `https://qedsquare.com/doi/{doi}` to the theorem page.
-- Otherwise cite the theorem page, `https://qedsquare.com/t/{project}/{name}`, with the verification id
+- Otherwise cite the theorem page, `https://qedsquare.com/{owner}/{repo}/{name}`, with the verification id
   and the date. The page and its markdown (the MCP resource at the same address) carry BibTeX
   under "Cite".
 
