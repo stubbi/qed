@@ -78,7 +78,7 @@ pub struct Decl {
     pub statement: String,
     #[serde(rename = "type")]
     pub ty: String,
-    /// A theorem's value hash; absent for every other kind.
+    /// The value's hash, for a definition, theorem or opaque; absent for every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }
@@ -267,11 +267,7 @@ impl Builder {
                 module: index,
                 statement: hx(&e.statement_hash(i)),
                 ty: hx(&e.type_hash(c)),
-                value: if c.kind == Kind::Thm {
-                    e.value_hash(c).map(|v| hx(&v))
-                } else {
-                    None
-                },
+                value: e.value_hash(c).map(|v| hx(&v)),
             };
             self.consts.entry(c.name.clone()).or_default().push(decl);
         }
@@ -872,9 +868,12 @@ mod tests {
         assert_eq!(t2.decls[0].axioms, vec!["ax".to_string()]);
         assert!(t2.decls[0].value.is_some());
         let t = table.lookup("T").unwrap().unwrap();
+        assert_eq!(t.decls[0].kind, "def");
+        assert!(t.decls[0].value.is_some());
+        let ax = table.lookup("ax").unwrap().unwrap();
         assert_eq!(
-            (t.decls[0].kind.as_str(), t.decls[0].value.as_ref()),
-            ("def", None)
+            (ax.decls[0].kind.as_str(), ax.decls[0].value.as_ref()),
+            ("axiom", None)
         );
         let id = table.lookup("id'").unwrap().unwrap();
         assert_eq!(

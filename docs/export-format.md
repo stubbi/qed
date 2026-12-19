@@ -134,7 +134,7 @@ declared by more than one module where Lean realizes the same theorem again in a
 | `type` | `type_sha256`: the type's structure, binder names and kinds left out |
 | `closure` | `closure_sha256` (`docs/verification.md`, "Hashes") |
 | `statement` | `statement_sha256` |
-| `value` | for a theorem only: the hash of its value, as `type` hashes a type. It decides whether a new theorem is the same as a library theorem of its name (ADR 0056, decision 2) |
+| `value` | for a definition, theorem or opaque: the hash of its value, as `type` hashes a type. It decides whether a new theorem is the same as a library theorem of its name, and whether a new private constant is the same as the library constants whose display name it has (ADR 0056, decision 2) |
 | `binders` | the binder kinds of the type's leading `∀`s, one digit each: `0` default, `1` implicit, `2` strict implicit, `3` instance implicit. The printer hides arguments by these (decision 3) |
 | `axioms` | the axioms the constant rests on, sorted |
 
