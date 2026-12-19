@@ -421,7 +421,7 @@ MUTATIONS = [
     ("the qualification names no environment for the lean4lean of v4.35.0", "scripts/qualify-environments.sh",
      "LEAN4LEAN_V4_35_0_COMMIT v4.35.0-core\n", "", "test_qualify_environments"),
     ("the qualification ignores a failed attack", "scripts/qualify-environments.sh",
-     '>>"$work/logs/$env.tests.log" 2>&1 || return 1', '>>"$work/logs/$env.tests.log" 2>&1 || true',
+     '"${unsandboxed[@]/#/--skip=}" 2>&1 | live "$env" || return 1', '"${unsandboxed[@]/#/--skip=}" 2>&1 | live "$env" || true',
      "test_qualify_environments"),
     ("the qualification ignores an environment that failed", "scripts/qualify-environments.sh",
      'wait "${pids[$i]}" || failed+=("${all[$i]}")', 'wait "${pids[$i]}" || true', "test_qualify_environments"),

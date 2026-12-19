@@ -86,6 +86,7 @@ env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/
 [[ -n "$env" && "$*" == *'--test-threads=1'* && "$*" == *'--workdir /src/crates/qed-verify'* ]] || exit 64
 if [[ "$*" == *' --exact step_identity --nocapture'* ]]; then
   echo "running 1 test"
+  printf 'test step_identity ... '
   echo "identity of the corpus: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000, CapBnd: 0000000000000000, NoNewPrivs: 1"
   if [[ "$sandbox" == 1 && "${RENAMED_IDENTITY:-}" != 1 ]]; then
     echo "identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000, CapBnd: 0000000000000000, NoNewPrivs: 1"
@@ -211,6 +212,9 @@ class QualifyEnvironments(unittest.TestCase):
                          next(c for c in calls.splitlines() if c.endswith("--exact n10_dependency_adds_false")))
         self.assertIn("identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, "
                       "Gid: 65534 65534 65534 65534, CapEff: 0000000000000000,", result.stdout)
+        self.assertIn("identity of the corpus: Uid: 65534", result.stdout)
+        # The corpora stream their lines as they run, each named by its environment.
+        self.assertIn("v4.35.0-core: test result: ok. 60 passed; 0 failed", result.stdout)
         edited = self.commit({"4.36.0": environment("4.36.0", ("lean-default", "nanoda", "con-ron"))})
         result = self.qualify(head, edited)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

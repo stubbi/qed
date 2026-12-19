@@ -173,7 +173,7 @@ in_sandbox --entrypoint /bin/sh "$ref" -c '/usr/bin/bwrap "$@"' bwrap --unshare-
 in_sandbox --env "QED_TEST_ENV=/opt/qed/environments/env-${envs[0]:-${corpus_only[0]}}.json" --workdir /src/crates/qed-verify \
   --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact step_identity --nocapture \
   >"$work/identity.log" 2>&1 || { cat "$work/identity.log"; fail "the identity of a corpus step could not be read"; }
-grep '^identity of' "$work/identity.log"
+grep -o 'identity of .*' "$work/identity.log"
 grep -q '^identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000,' \
   "$work/identity.log" || fail "a corpus step does not run as user 65534 without capabilities"
 
@@ -216,13 +216,19 @@ replay() {
 }
 
 # Runs the attack corpus and the statement corpus of <env>, and writes their log to $work/logs.
+# Copies a corpus's output to the log of <env> and, line by line, to the step's log, so that a
+# corpus that runs out of time shows the test it was in.
+live() {
+  tee -a "$work/logs/$1.tests.log" | sed -u "s/^/$1: /"
+}
+
 corpora() {
   local env="$1" status=0
   # Cargo runs a test binary in its crate's directory, and Lean names a module by its path from
   # there.
   local corpus=(--env "QED_TEST_ENV=/opt/qed/environments/env-$env.json" --workdir /src/crates/qed-verify)
   in_sandbox "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
-    "${unsandboxed[@]/#/--skip=}" >>"$work/logs/$env.tests.log" 2>&1 || return 1
+    "${unsandboxed[@]/#/--skip=}" 2>&1 | live "$env" || return 1
   as_step "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact \
     "${unsandboxed[@]}" >"$work/logs/$env.unsandboxed.log" 2>&1 || status=1
   cat "$work/logs/$env.unsandboxed.log" >>"$work/logs/$env.tests.log"
@@ -230,7 +236,7 @@ corpora() {
   grep -q "^test result: ok. ${#unsandboxed[@]} passed;" "$work/logs/$env.unsandboxed.log" || return 1
   ((status == 0)) || return 1
   in_sandbox "${corpus[@]}" --entrypoint "/target/$statements" "$ref" --test-threads=1 \
-    >>"$work/logs/$env.tests.log" 2>&1 || return 1
+    2>&1 | live "$env" || return 1
 }
 
 failed=()
