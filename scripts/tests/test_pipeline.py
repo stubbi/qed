@@ -848,33 +848,65 @@ class MergeTrain(unittest.TestCase):
         self.assertTrue(only_on_main(job["if"]))
         checkout = steps(job)[0]
         self.assertEqual(checkout["with"]["ref"], "main")
+
+    def test_no_workflow_listens_to_pull_request_target(self):
+        # GitHub blocks it in public repositories unless an Actions event policy allows it: every
+        # run of the train it started ended in startup_failure, and a `ship` label started nothing.
         for file, workflow in WORKFLOWS.items():
-            if "pull_request_target" in on(workflow):
-                self.assertNotIn("github.event.pull_request.head", (WORKFLOW_DIR / file).read_text(), file)
+            self.assertNotIn("pull_request_target", on(workflow), file)
 
     # Every change that can let the train merge a pull request, take one off, or show a conflict,
-    # and the event that starts the train for it. The schedule used to find these every ten
+    # the workflow whose event sees it, and the event. The schedule used to find these every ten
     # minutes; now it only catches up after an event GitHub dropped.
     STARTS = {
-        "a pull request is labelled ship": ("pull_request_target", "labeled"),
-        "a ship pull request is marked ready (the train skips drafts)": ("pull_request_target", "ready_for_review"),
-        "a ship pull request gets a new head": ("pull_request_target", "synchronize"),
-        "CI finishes on a head, green or not": ("workflow_run", "completed"),
-        "main moves: a merge, or a conflict appears or goes": ("push", "main"),
+        "a pull request is labelled ship": ("ship-label.yaml", "pull_request", "labeled"),
+        "a ship pull request is marked ready (the train skips drafts)":
+            ("ship-label.yaml", "pull_request", "ready_for_review"),
+        "a ship pull request gets a new head": ("ci.yaml", "pull_request", "synchronize"),
+        "CI finishes on a head, green or not": ("merge-train.yaml", "workflow_run", "completed"),
+        "main moves: a merge, or a conflict appears or goes": ("merge-train.yaml", "push", "main"),
     }
 
     def test_every_change_of_state_starts_the_train(self):
-        triggers = on(self.workflow)
-        for change, (event, kind) in self.STARTS.items():
+        wakes = set(on(self.workflow)["workflow_run"]["workflows"])
+        for change, (file, event, kind) in self.STARTS.items():
+            workflow = WORKFLOWS[file]
+            triggers = on(workflow)
             self.assertIn(event, triggers, change)
             spec = triggers[event] or {}
             if event == "push":
                 self.assertIn(kind, spec["branches"], change)
             else:
                 self.assertIn(kind, spec["types"], change)
-        condition = self.workflow["jobs"]["train"]["if"]
+            if file != "merge-train.yaml":
+                self.assertIn(workflow["name"], wakes, change)
+
+    def test_the_ship_label_relay_only_wakes_the_train(self):
+        # It runs the pull request's copy of its workflow: no token, no secret, no code.
+        relay = WORKFLOWS["ship-label.yaml"]
+        self.assertEqual(set(on(relay)), {"pull_request"})
+        self.assertEqual(relay["permissions"], {})
+        ((name, job),) = relay["jobs"].items()
+        self.assertEqual(job["permissions"], {})
+        self.assertNotIn("environment", job)
+        self.assertIsNone(SECRET.search(json.dumps(relay)))
+        for step in steps(job):
+            self.assertNotIn("uses", step, f"ship-label.yaml {name}")
+            self.assertNotIn("${{", step.get("run", ""), f"ship-label.yaml {name}")
+        # It succeeds only for `ship`, and the train runs after a Ship label run only when it did.
+        condition = expression(job["if"])
         self.assertIn("github.event.label.name == 'ship'", condition)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ship')", condition)
+        train = expression(self.workflow["jobs"]["train"]["if"])
+        self.assertIn(f"github.event.workflow_run.name != '{relay['name']}' || "
+                      "github.event.workflow_run.conclusion == 'success'", train)
+
+    def test_a_skipped_run_cannot_cancel_a_waiting_step(self):
+        # GitHub cancels the waiting member of a group for a newer one. On the workflow, a run whose
+        # job is then skipped would drop a step that was waiting.
+        self.assertNotIn("concurrency", self.workflow)
+        self.assertEqual(self.workflow["jobs"]["train"]["concurrency"],
+                         {"group": "merge-train", "cancel-in-progress": False})
 
     def test_every_check_on_a_pull_request_wakes_the_train(self):
         # A workflow that checks a pull request must wake the train when it finishes.

@@ -51,6 +51,22 @@ class Ship(unittest.TestCase):
         self.assertIn("gh pr ready 5", result.stderr)
         self.assertEqual(self.labelled(), [])
 
+    def test_refuses_a_pull_request_that_conflicts_before_labelling_it(self):
+        # GitHub runs no pull_request workflow on it, so the label would wake nothing.
+        self.pr["mergeable"] = False
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("#5 conflicts with main", result.stderr)
+        self.assertIn("Merge main into feature", result.stderr)
+        self.assertEqual(self.labelled(), [])
+
+    def test_labels_when_github_has_not_said_whether_it_conflicts(self):
+        self.pr["mergeable"] = None
+        result = self.s.run("ship.sh", "feature", env={"SHIP_MERGEABLE_WAIT": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.labelled(), ["ship"])
+        self.assertIn("has not said yet", result.stderr)
+
     def test_opens_a_pull_request_when_there_is_none(self):
         self.s.state["prs"] = []
         result = self.ship("--no-wait")
