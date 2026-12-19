@@ -608,6 +608,70 @@ pub struct FieldList {
     pub items: Vec<Field>,
 }
 
+/// Where a Lean release stands, as `qed_core::read::toolchains::State` serializes it.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolchainState {
+    /// An environment serves it and it ran or was asked for in the window.
+    Serving,
+    /// Not served and wanted: enough accounts asked for it. QED adds wanted releases in the order
+    /// they were asked for.
+    Onboarding,
+    /// Not served; at least one account old enough asked, and fewer than make it wanted.
+    Requested,
+    /// Served, with no run and no ask in the window.
+    Dormant,
+    /// Asked for, and not a release QED would serve.
+    Unsupported,
+}
+
+/// A kernel of a toolchain's profile.
+#[derive(Serialize, JsonSchema)]
+pub struct KernelItem {
+    pub name: String,
+    pub version: String,
+    /// `lean`, `nanoda`, `lean4lean` or `con`.
+    pub family: Option<String>,
+    /// Whether this kernel's verdict decides a run. A kernel that does not count is recorded and
+    /// shown.
+    pub counts: bool,
+    /// Whether it is the toolchain's own kernel.
+    pub own: bool,
+}
+
+/// A Lean release QED serves or was asked for.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolchainItem {
+    /// `leanprover/lean4:v4.36.0`
+    pub toolchain: String,
+    /// `v4.36.0`
+    pub version: String,
+    pub state: ToolchainState,
+    /// Why QED does not serve it, for state unsupported.
+    pub reason: Option<String>,
+    pub kernel_profile: Option<String>,
+    pub kernels: Vec<KernelItem>,
+    /// Distinct accounts that asked within the window. An account counts when it is old enough.
+    pub accounts_asking: i64,
+    /// For state requested: how many more accounts make it wanted.
+    pub accounts_needed: i64,
+    /// Verified and conditional public theorems checked in this release.
+    pub listed: i64,
+    /// Date of the newest finished QED verification in this release (RFC 3339).
+    pub last_run: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ToolchainList {
+    pub toolchains: Vec<ToolchainItem>,
+    /// Distinct accounts that make a release wanted.
+    pub wanted_at_accounts: i64,
+    /// Days back that a run or an ask counts.
+    pub window_days: i64,
+    /// An account counts when its identity is at least this many days old.
+    pub min_account_age_days: i64,
+}
+
 /// A witness run QED stored and compared.
 #[derive(Serialize, JsonSchema)]
 pub struct WitnessPosted {
@@ -779,6 +843,20 @@ pub struct Status {
     /// A run in a library environment is listed only once a set of passing roots covers every
     /// module of its image. Empty when no library image was replayed.
     pub library_replays: Vec<LibraryReplay>,
+    pub indexnow: IndexNow,
+}
+
+/// Theorem pages waiting to be sent to IndexNow. A page IndexNow refuses stays queued, so a small
+/// `oldest_queued_seconds` while `enabled` means pages are being taken. Both counts are 0 while
+/// `enabled` is false.
+#[derive(Serialize, JsonSchema)]
+pub struct IndexNow {
+    /// Whether this site sends changed pages to IndexNow.
+    pub enabled: bool,
+    /// Theorems waiting, public or not, counted up to 100,000.
+    pub queued: i64,
+    /// How long the oldest has waited, in whole seconds; 0 when none waits.
+    pub oldest_queued_seconds: i64,
 }
 
 /// The replay of one library image. A replay is keyed by the image and the kernels that replay

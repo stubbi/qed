@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! DATABASE_URL=postgres://qed:qed@localhost:5432/qed qed-search-eval \
-//!     --corpus decls.ndjson --mathlib-qr MathlibQR.json --report report.md --records records.jsonl
+//!     --corpus decls.ndjson --mathlib-qr MathlibQR.json --report report.md --records records.jsonl \
+//!     --premise-records premises.jsonl
 //! ```
 
 use std::io::{BufReader, Write};
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use qed_core::read::search::Lanes;
 use qed_search_eval::run::{self, Config, Engine};
-use qed_search_eval::{corpus, load, sets};
+use qed_search_eval::{corpus, load, premises, sets};
 
 #[derive(Parser)]
 #[command(about = "Measure QED's registry search on a Lean corpus")]
@@ -40,6 +41,16 @@ struct Args {
     /// Search a database this tool loaded before, without loading it again.
     #[arg(long)]
     loaded: bool,
+    /// How many Mathlib theorems the premise set asks about; with `--closing 0`, 0 measures no
+    /// premise retrieval.
+    #[arg(long, default_value_t = 1000)]
+    premises: usize,
+    /// How many theorems whose proof cites one theorem the closing set asks about.
+    #[arg(long, default_value_t = 300)]
+    closing: usize,
+    /// Where to write each premise query's outcome, one JSON object a line.
+    #[arg(long)]
+    premise_records: Option<PathBuf>,
     /// The weights of the structural lane to measure, 0 for full text alone.
     #[arg(long, value_delimiter = ',', default_values_t = [0.0, qed_core::read::search::STRUCTURAL_WEIGHT])]
     structural: Vec<f64>,
@@ -59,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
             sets::MATHLIB_QR_SHA256
         );
     }
-    let read = if args.corpus.as_os_str() == "-" {
+    let mut read = if args.corpus.as_os_str() == "-" {
         corpus::read(std::io::stdin().lock())?
     } else {
         let file = std::fs::File::open(&args.corpus)
@@ -71,6 +82,12 @@ async fn main() -> anyhow::Result<()> {
         read.declarations,
         read.theorems.len()
     );
+    let premise_sets = (args.premises + args.closing > 0)
+        .then(|| premises::sets(&read, args.premises, args.closing, premises::STOP));
+    if let Some(s) = &premise_sets {
+        eprintln!("premise sets: {} theorems asked about", s.goals.len());
+        premises::withhold(&mut read.theorems, s);
+    }
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&url)
@@ -117,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    let premise_outcomes = match &premise_sets {
+        Some(s) => Some(premises::run(&pool, &read.theorems, s).await?),
+        None => None,
+    };
     items.extend(statements);
     items.extend(long);
     let ctx = run::Context {
@@ -127,7 +148,19 @@ async fn main() -> anyhow::Result<()> {
         unrewritten: read.unrewritten,
         load_seconds: loaded.seconds,
     };
-    std::fs::write(&args.report, run::report(&ctx, &items, &records))?;
+    let mut report = run::report(&ctx, &items, &records);
+    if let (Some(s), Some((outcomes, coverage))) = (&premise_sets, &premise_outcomes) {
+        report.push_str(&premises::report(s, outcomes, *coverage));
+        if let Some(path) = &args.premise_records {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+            for o in outcomes {
+                serde_json::to_writer(&mut out, o)?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+        }
+    }
+    std::fs::write(&args.report, report)?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args.records)?);
     for r in &records {
         serde_json::to_writer(&mut out, r)?;

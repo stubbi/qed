@@ -43,6 +43,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `resolve_package` | Resolve a checked Lean package | true | Exact public repository key, commit, subdirectory and toolchain manifest SHA-256, optional exact build profile SHA-256; each result gives its build profile, signed evidence, exact manifest and transport and stock Lake endpoint prefixes. Ambiguity requires a choice |
 | `get_module` | Get a module record | true | The same record by its `key` |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `list_toolchains` | List Lean versions | true | The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_profile` | Get a profile | true | A QED account or a GitHub owner by `handle`: the fields the owner wrote about themselves (their words, not a verdict), counts of verified and conditional results and of uses, the date of the last run, pinned results with the status and run dates of each, and the canonical address |
@@ -91,6 +92,7 @@ resolve_package	true	Resolve a checked Lean package
 get_module	true	Get a module record
 get_theorem	true	Get a theorem
 list_fields	true	List fields
+list_toolchains	true	List Lean versions
 get_verification	true	Get a verification run
 get_profile	true	Get a profile
 get_feed	true	Get the feed

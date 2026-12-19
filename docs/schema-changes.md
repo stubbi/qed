@@ -27,8 +27,23 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
 - `runs.kind` and `verifications.kind` also allow `export`; the checks are added `not valid`, so
   no table is scanned.
 
-No verdict, run, candidate or attestation changes. The previous binary reads none of the new
-tables and never claims a check job.
+No existing verdict, run, candidate or attestation changes. The previous binary reads none of
+the new tables and never claims a check job.
+
+## 0446_toolchain_stats.sql (site, 19 Dec 2026)
+
+New materialized view `web_toolchain_stats`: per Lean toolchain, the public verified and
+conditional theorems (`listed`) and the newest finished QED run (`last_run`). A verification
+belongs to the environment it names, else its build's. It reads no attestation. The site refreshes
+it with the other summaries (`read::stats::VIEWS`); `/toolchains`, `GET /api/v1/toolchains` and
+`list_toolchains` read it. No verdict changes.
+
+## 0445_toolchain_demand.sql (site, 19 Dec 2026)
+
+New table `toolchain_demand`: one row per toolchain string, account and entry point (`native`,
+`batch`, `learn`) for a request QED refused because no environment serves the toolchain (ADR 0052).
+Asking again moves `at`. Writer: site. Reader: `read::toolchains`. No verdict, run or candidate
+changes; nothing reads it into a verdict.
 
 ## 0441_interactive_lane.sql (engine, 19 Dec 2026)
 

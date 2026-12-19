@@ -245,6 +245,12 @@ async fn answers_match_the_generated_schemas() {
     library_replays(&db.pool).await;
     let status: Value =
         serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert!(status["indexnow"]["queued"].is_i64(), "{status}");
+    assert!(status["indexnow"]["enabled"].is_boolean(), "{status}");
+    assert!(
+        status["indexnow"]["oldest_queued_seconds"].is_i64(),
+        "{status}"
+    );
     assert_eq!(
         status["library_replays"].as_array().map(Vec::len),
         Some(2),
@@ -292,6 +298,7 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/log/entries/1"),
         get("/api/v1/log/entries/999999"),
         get("/api/v1/fields"),
+        get("/api/v1/toolchains"),
         get("/api/v1/suggest?q=quadratic%20re"),
         get("/api/v1/suggest?q=Nat.Prime.tw"),
         get("/api/v1/suggest?q=theorem+t+:+1+%2B+1+%3D+2"),
@@ -669,6 +676,7 @@ async fn answers_match_the_generated_schemas() {
             json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source, "imports": []}),
         ),
         ("list_fields", json!({})),
+        ("list_toolchains", json!({})),
         ("get_profile", json!({"handle": "leanprover-community"})),
         ("get_profile", json!({"handle": "alice"})),
         ("get_feed", json!({})),
@@ -794,6 +802,11 @@ async fn answers_match_the_generated_schemas() {
         ("get_profile", json!({}), "handle is required."),
         (
             "list_fields",
+            json!({"x": 1}),
+            "x is not an argument of this tool.",
+        ),
+        (
+            "list_toolchains",
             json!({"x": 1}),
             "x is not an argument of this tool.",
         ),

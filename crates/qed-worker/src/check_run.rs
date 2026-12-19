@@ -305,7 +305,7 @@ impl Checker {
             Some(k) => Some(k.fence(dir.path(), lease.fence())?),
             None => None,
         };
-        let observer = crate::verify::DbObserver::new(self.pool.clone(), run);
+        let observer = crate::verify::DbObserver::new(self.pool.clone(), run, lease.fence());
         read.step.idx = 0;
         observer
             .step_started(0, &read.step.name, StepKind::Analyze, &[])
