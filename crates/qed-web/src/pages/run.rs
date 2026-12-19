@@ -356,7 +356,7 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     let library = match v.attestation_sha256.is_empty() {
         true => None,
         false => crate::library::rail(
-            &crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id)).await?,
+            &crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
         ),
     };
     let reproduce = reproduce(st, v);

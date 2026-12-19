@@ -228,7 +228,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
         let library_without_basis = t.status == "unchecked"
-            && crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id).await?
+            && crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id, true).await?
                 == qed_core::read::verifications::RunLibrary::WithoutBasis;
         return Ok(unlisted(st, &t, library_without_basis));
     }
@@ -312,7 +312,8 @@ fn link_view(l: &TheoremLink) -> LinkView {
 
 /// Build the page's view model. Shared with the markdown form.
 pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageError> {
-    let library = crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id).await?;
+    let library =
+        crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id, false).await?;
     let library_note =
         crate::library::listed_note(t.environment_id.as_deref().unwrap_or_default(), &library);
     let (reported_credit, published_from) = match t.candidate_id {

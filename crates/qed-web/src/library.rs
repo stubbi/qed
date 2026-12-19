@@ -15,18 +15,20 @@ pub const UNCHECKED_API: &str = "This theorem's run replayed only its own module
 /// The same, as the theorem's page says it.
 pub const UNCHECKED_PAGE: &str = "Its run checked only its own modules, on top of its library's compiled modules. Its record names neither a replay of that library nor QED's decision to take the library as given, so QED does not list it.";
 
-/// What the library under run `verification` rests on, when the environment `packages` has a
-/// library. Reads the run's attestation only then.
+/// What the library under run `verification` rests on. A listed record's run is read only when
+/// its environment's `packages` hold a library; an `unchecked` one's is always read, since its
+/// note says why its kernels count for nothing, as the attestation alone decides.
 pub async fn of_run(
     db: &PgPool,
     packages: Option<&serde_json::Value>,
     verification: Option<Uuid>,
+    unchecked: bool,
 ) -> Result<RunLibrary, sqlx::Error> {
     let has_library = packages
         .and_then(|p| p.as_object())
         .is_some_and(|p| !p.is_empty());
     match verification {
-        Some(v) if has_library => run_library(db, v).await,
+        Some(v) if has_library || unchecked => run_library(db, v).await,
         _ => Ok(RunLibrary::None),
     }
 }

@@ -865,7 +865,13 @@ pub async fn theorem_json(
         ),
         _ => (None, vec![]),
     };
-    let library = crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id).await?;
+    let library = crate::library::of_run(
+        &st.db,
+        t.packages.as_ref(),
+        t.verification_id,
+        t.status == "unchecked",
+    )
+    .await?;
     let environment_id = t.environment_id.as_deref().unwrap_or_default();
     // What QED took as given under a listed theorem's run, said where the verdict is.
     let library_note = crate::library::listed_note(environment_id, &library)
@@ -1139,7 +1145,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
             record_sha256,
         });
     let library = match sealed {
-        true => crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id)).await?,
+        true => crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
         false => read::verifications::RunLibrary::None,
     };
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
