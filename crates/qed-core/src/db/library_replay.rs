@@ -37,9 +37,9 @@ pub const MAX_ATTEMPTS: i32 = 3;
 /// million runs of it, and root 18, about 50 minutes with its 16 GiB retry, 1 time in 83. At one
 /// restart every 16 minutes root 18 would reach it 1 time in 7. So the replay rests on fixing the
 /// restarts and on short roots (`shared` mode), not on this cap. Each extra interruption a root
-/// itself causes costs a worker restart, and each restart abandons the worker's other runs, at
-/// most two while the replay holds a run's room; each abandoned verify job uses one of its five
-/// attempts.
+/// itself causes costs a worker restart, and each restart abandons the worker's other runs: the
+/// other roots it runs, each an interruption of its own, and its verify jobs, whose lost lease
+/// uses no attempt for a job's first 20 interruptions (`jobs::MAX_INTERRUPTIONS`, stubbi/qed#310).
 pub const MAX_INTERRUPTIONS: i32 = 40;
 
 /// The record of a root no worker finished: its last attempt's worker stopped renewing the lease.

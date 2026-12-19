@@ -195,8 +195,10 @@ Three facts follow.
    uses an attempt, and a root whose worker stops on its last attempt ends as a fault. A stop the
    worker was told of, or saw under other kernels, never uses an attempt, and still counts. A root
    that itself stops the worker therefore ends in a recorded fault after 43 runs. Each of those
-   runs ends in a worker restart, and each restart abandons the worker's other runs, at most two
-   while the replay holds a run's room; each abandoned verify job uses one of its five attempts.
+   runs ends in a worker restart, and each restart abandons the worker's other runs: the other
+   roots it runs, each an interruption of its own, and its verify jobs. From stubbi/qed#310 on, a
+   verify job's lost lease is an interruption too and uses no attempt for the job's first 20
+   (`db::jobs::MAX_INTERRUPTIONS`), and letting a held job go never uses one.
 
    The cap is a backstop for worker restarts, whose cause is not known yet. Restarts did not end
    the replays of 13 to 15 Dec 2026. Under `RULES` 1 and 2 every kernel step of a root faulted
@@ -283,9 +285,10 @@ Three facts follow.
    (no row yet, waiting for room, or a fault past its backoff), up to that many; none while every
    root left waits out a fault's backoff, and none once a set is sealed or a root failed. At one
    root at a time the replay of the pinned image takes 16 to 38 hours; with `k` roots at once it
-   takes about `1/k` of that, while `k` runs' room is held back from the queue. Production can
-   raise the namespace's ResourceQuota with `k`: the cluster autoscaler adds up to 16 cpx52
-   nodes. On stop the loop claims nothing more and waits for its roots, which a cancel puts back.
+   takes about `1/k` of that, while `k` runs' room is held back from the queue. A `k` at or above
+   the runs the namespace's ResourceQuota admits leaves verify jobs of other environments no room
+   until the set is sealed, and roots past the quota wait for room. Production raises the quota
+   with `k`: the cluster autoscaler adds up to 16 cpx52 nodes. On stop the loop claims nothing more and waits for its roots, which a cancel puts back.
 10. **The status says where the replay stands** (19 Dec 2026). The worker writes its plan for the
     image on each pass of its loop (`library_replay_plans`): the state (`pending`, `stalled`,
     `stuck`, `failed`, `sealed`), the roots after splits, how many were split and are left, the
