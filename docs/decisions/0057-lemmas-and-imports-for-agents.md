@@ -131,19 +131,23 @@ until measurement shows that text loses recall (Work 8).
   conclusion in preorder, one key for each constant with its number of explicit arguments, a
   wildcard for each bound variable, and literals as themselves, with instance and implicit
   arguments left out (Lean keeps implicit arguments that are types; printed text does not show
-  them). For an `=` or an `↔`, also the key path of each side;
+  them). `≥`, `>` and `≠` are read as Lean's reducible unfolding reads them, on both sides of a
+  match: `a ≥ b` as `b ≤ a`, `a > b` as `b < a`, `a ≠ b` as `¬(a = b)`. For an `=` or an
+  `↔`, also the key path of each side;
 - the set of the conclusion's constants, under a GIN index;
 - the number of explicit hypotheses, which `apply` leaves as new goals;
 - the axioms its closure rests on;
-- how many proofs in the environment use it, from `uses`.
+- how many public proofs in the environment use it, from `uses`: the library's and public
+  entries'. Private entries never add to the count.
 
 The sources are the sealed library of each environment ADR 0056 serves (ADR 0048), from a closure
 export of the library in a step sandbox that the trusted side reads and prints as it reads any
 export (Work 4); and the listed theorems and ADR 0056 registry entries of that environment, as they
 are recorded. Keys for listed theorems sit beside the constants in `statement_shapes`, computed
 with them. Entries get theirs when ADR 0056's Work 5 records them, and library declarations get a
-table of the same shape. All are derived, hold no verdict and can be rebuilt. The one-database rule holds: the index lives in Postgres, and a trie in
-qed-web's memory is added only if Work 2's times miss the target below.
+table of the same shape. All are derived, hold no verdict and can be rebuilt. The one-database
+rule holds: the index lives in Postgres, and a trie in qed-web's memory is added only if Work 2's
+times miss the target below.
 
 Left out of the index:
 
@@ -158,21 +162,23 @@ Left out of the index:
 Deprecated aliases rank last and name their replacement once the indexer of Work 6 reads Lean's
 `deprecated` attribute. The export does not carry attributes.
 
-**Matching.** The candidates are the declarations of the requested environment whose conclusion
-has the target's head symbol and whose conclusion constants all occur in the target. A theorem can
-match a goal up to instantiation only then, since instantiation replaces variables and keeps
-constants. QED then matches each candidate's key path against the target's: a wildcard of the
-theorem matches any subterm, a wildcard of the goal matches anything, and a constant matches the
-same constant with the same number of arguments. For `rewrites`, each side of an `=` or `↔` is
-matched against each subterm of the target, up to 64 subterms. A match is needed for Lean to accept
-the step and does not make Lean accept it: the keys leave out instances, implicit arguments and
-whether a variable occurs twice. Lean decides at the agent's compile.
+**Matching.** Two candidate queries run in the requested environment. For `closes` and
+`advances`, the candidates are the declarations whose conclusion has the target's head symbol and
+whose conclusion constants all occur in the target. For `rewrites`, they are the declarations whose
+conclusion is an `=` or an `↔` with a side that has the head symbol of a subterm of the target and
+whose constants all occur in that subterm, for up to 64 subterms. A theorem, or one side of it, can
+match a term up to instantiation only then, since instantiation replaces variables and keeps
+constants. QED then matches each candidate's key path, or its side's, against the target's or the
+subterm's: a wildcard of the theorem matches any subterm, a wildcard of the goal matches anything,
+and a constant matches the same constant with the same number of arguments. A match is needed for
+Lean to accept the step and does not make Lean accept it: the keys leave out instances, implicit
+arguments and whether a variable occurs twice. Lean decides at the agent's compile.
 
 **Fit and ranking.**
 
 | `fit` | Meaning | `step` |
 | --- | --- | --- |
-| `closes` | The conclusion matches the target, and each explicit hypothesis matches a hypothesis of the goal | `exact name h₁ …` |
+| `closes` | The conclusion matches the target, and each explicit hypothesis matches a hypothesis of the goal | `exact name _ h₁ …`, with the goal's hypothesis for each explicit hypothesis and `_` for each other explicit argument |
 | `advances` | The conclusion matches the target; `new_goals` hypotheses are left to prove | `apply name` |
 | `rewrites` | One side of its `=` or `↔` matches a subterm of the target | `rw [name]` or `rw [← name]` |
 | `mentions` | It names the target's rarest constants and does not match | none |
@@ -188,7 +194,8 @@ QED does not record (decision 7), so the first version gives a class and a rank.
 library, its public theorems and its public entries, and with a token also its owner's private
 entries. The lookup reads the public rows and the requester's rows only, through indexes that lead
 with the visibility scope, so another owner's private rows are never read. No result, count,
-ranking, `did_you_mean` or timing depends on them. QED does not store the goals it receives:
+ranking, `did_you_mean` or timing depends on them, and the use count is computed from public
+records only. QED does not store the goals it receives:
 metrics record a request's size, time and result counts, never its text.
 
 **Latency.** Target on production, server time, for one environment of Mathlib's size: p50 at most
@@ -197,18 +204,18 @@ times within one run.
 
 ### 3. Minimal imports
 
-`find_imports` takes the names a proof cites, the tactics it uses and `base`, the modules the file
-imports in any case (the module of the statement it proves, or a challenge's header). It returns
-the smallest import set from the environment's module graph:
+`find_imports` takes the names a proof cites, the tactics and notation it uses and `base`, the
+modules the file imports in any case (the module of the statement it proves, or a challenge's
+header). It returns the smallest import set from the environment's module graph:
 
 1. Each name resolves to the module that declares it, through ADR 0055's library name table (each
    name with every module that declares it and its `closure_sha256`, and the image's module graph),
    or to a registry entry and its registry module (ADR 0056 decision 6). A name that several
    modules declare resolves to the one with the smallest closure.
-2. Each tactic resolves to the module that declares its syntax. Lean's own tactics need no
-   import. For Mathlib's, the first version uses a fixed table of the tactics agents use most,
-   with a test that checks it against the library. The indexer of Work 6 reads Lean's parser
-   tables in its place.
+2. Each tactic and each notation token (`∑`, `∫`, `‖`) resolves to the module that declares its
+   syntax. Lean's own need no import. For Mathlib's, the first version uses a fixed table of the
+   tactics and notation agents use most, with a test that checks it against the library. The
+   indexer of Work 6 reads Lean's parser tables in its place.
 3. The set holds those modules and `base`, less every module that another member already imports,
    directly or through others. A file that names a constant must import its module or a module
    that imports it, so the closure of every valid header contains the closures of those modules.
@@ -248,12 +255,13 @@ and returns the steps that Lean's elaborator accepted there.
 - **Input.** `environment`; `imports`, library modules only, since a sandbox imports compiled
   modules and registry entries are exports; and the goal as one `example` whose hypotheses are its
   binders. Intake accepts that one `example` and writes its proof itself. It refuses any other
-  command, such as `macro`, `syntax`, `elab`, `initialize`, `#eval` or `set_option`. The
-  elaborator then runs library code on the agent's terms and no code the agent wrote. The goal is
-  still untrusted input to Lean's elaborator and runtime, which are not memory safe, so it runs as
-  a build runs: one sandbox per request, used once, under ADR 0055 decisions 2 and 3 as they stand,
-  with no network, outputs through the attach stream, the interactive lane's allowance and its
-  30 s CPU limit.
+  command, such as `macro`, `syntax`, `elab`, `initialize`, `#eval` or `set_option`, and a goal
+  that holds a `by` block, `run_tac` or `by_elab`. That filter does not keep the agent's code out:
+  a term can carry meta-code through such syntax, and the library may offer other ways in. So a
+  request runs as submitted code, as a build's source does: one sandbox per request, used once,
+  under ADR 0055 decisions 2 and 3 as they stand, with no network, outputs through the attach
+  stream, the interactive lane's allowance and its 30 s CPU limit. Lean's elaborator and runtime
+  are not memory safe either, which the same sandbox covers.
 - **Warm state.** The sandbox imports the request's import set before its lease when a pool holds
   that set, and after the lease otherwise. The index `exact?` builds on first use could be built
   before the lease too: it derives from the library alone. That adds to the warm state ADR 0055
@@ -309,8 +317,9 @@ in place of import Mathlib, and again with the error when Lean reports an unknow
 fails to synthesize an instance."
 
 - Input: `environment` (required); `names` (1 to 256 full Lean names); `tactics` (optional tactic
-  names); `base` (optional module names); `missing` (optional, one Lean error as printed:
-  `unknown identifier 'x'`, `unknown constant 'x'` or `failed to synthesize C T`).
+  names); `notation` (optional notation tokens); `base` (optional module names); `missing`
+  (optional, one Lean error as printed: `unknown identifier 'x'`, `unknown constant 'x'` or
+  `failed to synthesize C T`).
 - Output: `answer`; `imports` (module names); `header` (the import lines as text); `closure`
   (`modules` and `olean_bytes`) and `library` (the same for the whole library); `resolved` (each
   name with its module, or its entry and registry module); `registry_modules` (hashes for ADR
@@ -350,8 +359,9 @@ proving":
    `linarith`, `norm_num` and `positivity` are fine for arithmetic. Keep `exact?`, `apply?`,
    `aesop` and `simp` without a lemma list out of what you submit. Replace `simp` with the
    `simp only [...]` that `simp?` prints.
-5. Call `find_imports` with every name the proof cites, the tactics it uses, and the statement's
-   module as `base`. Put its `header` at the top of the file in place of `import Mathlib`.
+5. Call `find_imports` with every name the proof cites, the tactics and notation it uses, and the
+   statement's module as `base`. Put its `header` at the top of the file in place of
+   `import Mathlib`.
 6. Compile locally. If Lean reports an unknown identifier or fails to synthesize an instance, call
    `find_imports` again with the error as `missing`.
 7. Submit the compiled proof with `qed push --check`. The verdict comes from QED's kernels. What
@@ -370,7 +380,8 @@ loads, whose records list the constants each type and value use (`type_refs`, `v
 - its answers are the theorems the proof uses: `value_refs` less `type_refs`, kept when the corpus
   lists them, less a fixed stop list of the 50 theorems that proofs across the corpus use most
   (`congrArg`, `of_eq_true` and the like);
-- results leave out the theorem itself and the rest of its module;
+- results leave out the theorem itself and what its module declares after it, by line.
+  Declarations earlier in its module stay, since its proof can cite them;
 - a subset, `closing`: theorems whose proof, once its binders are stripped, applies one theorem to
   arguments. The answer is that theorem.
 
@@ -524,8 +535,8 @@ reviewer.
    `v4.33.1-fc-9097e2f9` first. Uses ADR 0055's name table where it has shipped.
 5. The agent benchmark: the harness, the dev and test slices, arms A and B, and the report.
 6. The Lean-side indexer, for the misses step 5 shows: Lean's own `DiscrTree` keys, instances with
-   their classes and priorities, the `simp` and `deprecated` attributes, tactic syntax and its
-   modules, and goal states traced from proofs.
+   their classes and priorities, the `simp` and `deprecated` attributes, tactic and notation
+   syntax and their modules, and goal states traced from proofs.
 7. `try_steps` (decision 4), with the second reviewer, if the owner says yes and step 5 shows the
    gain.
 8. `qed goal`, goals in Lean's term form from the client, if text goals lose recall in steps 1
