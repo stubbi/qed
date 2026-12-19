@@ -106,6 +106,7 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
                 pair_readers_prestage_canary: false,
                 library_replay: None,
                 modules: None,
+                analyzer: &qed_verify::pipeline::IN_PROCESS,
             };
             let started = Instant::now();
             let a = pipeline::run_source(&ctx, &spec, true)
