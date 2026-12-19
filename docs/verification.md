@@ -1054,7 +1054,11 @@ reach their age.
 
 **The worker's side.** It attaches through the API server (`pods/attach`), writes the request,
 bounds and hashes what it reads, and takes the exit code from a watch of the pod; the answer's
-result has to agree with it. Each slot serves one step, and the pod is deleted. On any fault (no
+result has to agree with it. Each slot serves one step, and the pod is deleted. The worker attaches to
+a slot at most once. `stdinOnce` closes standard input only when the first attach ends, so a
+second attach, concurrent or after one that timed out, would write into the same standard input. A
+slot whose attach failed or did not open within 20 s is deleted, never attached again. A pod's
+lease is unique, and the worker also refuses to attach to a pod it attached to before. On any fault (no
 attach, a frame that does not check out, an exit that disagrees, a lost claim) the lease is void,
 the pod deleted, and the step runs as a Job. A command that reaches the slot's CPU, wall or memory
 limit also runs again as a Job, with the step's own limits. Pools are keyed by role, environment,

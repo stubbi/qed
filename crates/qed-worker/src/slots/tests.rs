@@ -38,6 +38,8 @@ pub(crate) struct FakeSlots {
     pub no_attach: AtomicBool,
     /// Never schedule a pod: it stays Pending.
     pub unscheduled: AtomicBool,
+    /// Never open an attach once it is asked for.
+    pub attach_hangs: AtomicBool,
     /// Slot pods another worker process left, listed with the fake's own.
     pub left: Mutex<Vec<SlotPod>>,
 }
@@ -113,6 +115,9 @@ impl SlotCluster for FakeSlots {
             .unwrap()
             .entry(name.to_string())
             .or_default() += 1;
+        if self.attach_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let args = {
             let mut pods = self.pods.lock().unwrap();
             let pod = pods
@@ -918,4 +923,74 @@ async fn the_refill_deletes_pods_pending_past_the_bound() {
     assert_eq!(slots.settings.pending_secs, 120);
     slots.refill_once().await.unwrap();
     assert_eq!(cluster.deleted(), vec!["qed-slot-pending-long".to_string()]);
+}
+
+/// A slot is attached at most once (`stdinOnce` closes standard input only when the first attach
+/// ends). An attach that does not open in time leaves the slot deleted, never attached again, and
+/// the next step gets another slot. A slot that came back to a ready queue anyway is refused
+/// before any attach and deleted.
+#[tokio::test]
+async fn a_slot_is_attached_at_most_once() {
+    let cluster = Arc::new(FakeSlots::default());
+    cluster.attach_hangs.store(true, Ordering::SeqCst);
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = Arc::new(
+        Slots::new(
+            settings(),
+            pod_settings(),
+            cluster.clone(),
+            leases.clone(),
+            BTreeMap::new(),
+        )
+        .attach_within(Duration::from_millis(200)),
+    );
+    let p = plan("cat {input:a}");
+    let spec = slots.pool_of(&p);
+    warm(&slots, &p).await;
+    let first = cluster.made()[0].metadata.name.clone().unwrap();
+    let Err(Unserved::Fault(why)) = slots.run(&slot_claim(), &p).await else {
+        panic!("an attach that never opened served");
+    };
+    assert!(why.contains("did not open"), "{why}");
+    assert_eq!(cluster.attaches(&first), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        cluster.deleted().contains(&first),
+        "an uncertain attach deletes the slot"
+    );
+    assert_eq!(leases.rows.lock().unwrap()[0].0.state, State::Void);
+    // The next step gets a new slot, and the first is never attached again.
+    cluster.attach_hangs.store(false, Ordering::SeqCst);
+    warm(&slots, &p).await;
+    let served = slots.run(&slot_claim(), &p).await.unwrap();
+    assert_ne!(served.placement.pod, first);
+    assert_eq!(cluster.attaches(&first), 1);
+    // A used slot back in the ready queue, which no path does: its pod has had a lease, so it
+    // gets none, and no attach.
+    let second = served.placement.pod.clone();
+    slots.put_back(&spec, &second);
+    assert!(matches!(
+        slots.run(&slot_claim(), &p).await,
+        Err(Unserved::Fault(_))
+    ));
+    assert_eq!(cluster.attaches(&second), 1, "no second attach");
+    // And a slot this process attached to is refused before any attach, whatever its lease says.
+    warm(&slots, &p).await;
+    let third = cluster
+        .made()
+        .last()
+        .unwrap()
+        .metadata
+        .name
+        .clone()
+        .unwrap();
+    slots.attached.lock().unwrap().insert(third.clone());
+    let Err(Unserved::Fault(why)) = slots.run(&slot_claim(), &p).await else {
+        panic!("a slot was attached twice");
+    };
+    assert!(why.contains("attached before"), "{why}");
+    assert_eq!(cluster.attaches(&third), 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(cluster.deleted().contains(&third));
 }

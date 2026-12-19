@@ -66,6 +66,10 @@ pub const MAX_DEADLINE_SECS: u64 = 3600;
 /// What a slot pod's deadline allows beyond its age limit and one command.
 const DEADLINE_MARGIN_SECS: u64 = 120;
 
+/// How long an attach to a slot may take to open. One that does not is a fault, and the slot is
+/// deleted.
+const ATTACH_WITHIN: Duration = Duration::from_secs(20);
+
 /// How slots run, from the worker's environment (docs/operations.md, "Slots").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -499,6 +503,13 @@ pub struct Slots {
     kept_runs: Option<u32>,
     /// The last reading of the room for runs, for [`Slots::kept_runs`].
     run_room: Mutex<RunRoom>,
+    /// Every slot pod this process attached to, or tried to, until it deleted the pod. A slot is
+    /// attached at most once: `stdinOnce` closes standard input only when the first attach ends,
+    /// so a second attach, also after one that timed out, would write into the same standard
+    /// input. A slot whose attach failed or is uncertain is deleted, never attached again.
+    attached: Mutex<std::collections::HashSet<String>>,
+    /// How long an attach may take to open.
+    attach_within: Duration,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
 }
@@ -533,6 +544,8 @@ impl Slots {
             run_need,
             kept_runs: None,
             run_room: Mutex::new(RunRoom::Unread),
+            attached: Mutex::new(std::collections::HashSet::new()),
+            attach_within: ATTACH_WITHIN,
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
@@ -657,9 +670,7 @@ impl Slots {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = me.cluster.delete(&pod).await {
-                tracing::warn!(%pod, error = %e, "a used slot stays until the refill removes it");
-            }
+            me.delete(&pod).await;
             me.wake.notify_one();
         });
     }
@@ -771,15 +782,36 @@ impl Slots {
         let frames = frame::request_frames(&header, &key, &bodies)
             .map_err(|e| fault("request", format!("{e:#}")))?;
         let ready_ms = ready.ready_at.elapsed().as_millis() as u64;
+        // At most one attach per slot, ever, whatever happened to an earlier one (see
+        // `Slots::attached`). The caller deletes the slot on any fault.
+        let first = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ready.pod.clone());
+        if !first {
+            return Err(fault(
+                "attach",
+                format!("slot {} was attached before; it is deleted", ready.pod),
+            ));
+        }
         let attached_at = Instant::now();
         let Attached {
             mut stdin,
             stdout,
             stderr,
             hold,
-        } = tokio::time::timeout(Duration::from_secs(20), self.cluster.attach(&ready.pod))
+        } = tokio::time::timeout(self.attach_within, self.cluster.attach(&ready.pod))
             .await
-            .map_err(|_| fault("attach", "the attach did not open in 20 s".into()))?
+            .map_err(|_| {
+                fault(
+                    "attach",
+                    format!(
+                        "the attach did not open in {} s; the slot is deleted",
+                        self.attach_within.as_secs_f64()
+                    ),
+                )
+            })?
             .map_err(|e| fault("attach", format!("the attach failed: {e:#}")))?;
         let write = async move {
             for f in frames {
@@ -1013,9 +1045,7 @@ impl Slots {
             }
         }
         for pod in retire.into_iter().chain(gone) {
-            if let Err(e) = self.cluster.delete(&pod).await {
-                tracing::warn!(%pod, error = %e, "a slot could not be deleted");
-            }
+            self.delete(&pod).await;
         }
         if pressed {
             return Ok(());
@@ -1109,9 +1139,44 @@ impl Slots {
             if let Some(why) = failed {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
-                let _ = me.cluster.delete(&name).await;
+                me.delete(&name).await;
             }
         });
+    }
+
+    /// Delete slot pod `pod`. Once it is gone it can be attached to by no one, and this process
+    /// forgets that it attached to it.
+    async fn delete(&self, pod: &str) {
+        match self.cluster.delete(pod).await {
+            Ok(()) => {
+                self.attached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(pod);
+            }
+            Err(e) => {
+                tracing::warn!(%pod, error = %e, "a slot could not be deleted; the refill tries again")
+            }
+        }
+    }
+
+    /// How long an attach may take to open, for tests.
+    #[cfg(test)]
+    fn attach_within(mut self, within: Duration) -> Slots {
+        self.attach_within = within;
+        self
+    }
+
+    /// Put `pod` back in `spec`'s ready queue as if it were new: what no path of the allocator
+    /// does, for the test that a slot is never attached twice.
+    #[cfg(test)]
+    fn put_back(&self, spec: &PoolSpec, pod: &str) {
+        if let Some(pool) = self.pools().get_mut(&spec.id()) {
+            pool.ready.push_back(Ready {
+                pod: pod.to_string(),
+                ready_at: Instant::now(),
+            });
+        }
     }
 
     /// The ready slots of every pool, for tests and the metrics.
