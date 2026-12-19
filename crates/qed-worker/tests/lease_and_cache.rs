@@ -892,10 +892,18 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
     let job = h.claim().await;
     assert_eq!(job.payload["candidate"], public.to_string());
     qed_worker::verify::run(&h.app, &job).await.unwrap();
+    let runs: i64 =
+        sqlx::query_scalar("select count(*) from verifications where candidate_id = $1")
+            .bind(public)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(runs, 2, "the run before the change and the new one");
+    // A run's finished_at has whole seconds, and both runs of the candidate may end in one.
     let (kernels, basis): (serde_json::Value, serde_json::Value) = sqlx::query_as(
         "select d.kernels, v.attestation->'environment'->'library'->'basis' from declarations d
          join verifications v on v.id = d.verification_id
-         where v.candidate_id = $1 order by v.finished_at desc limit 1",
+         where v.candidate_id = $1 order by v.created_at desc limit 1",
     )
     .bind(public)
     .fetch_one(&h.pool)

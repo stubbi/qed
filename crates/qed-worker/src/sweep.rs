@@ -292,7 +292,7 @@ pub async fn library_given(
          join lateral (select v.environment_id, v.result, v.attestation from verifications v
                        where v.candidate_id = c.id and v.runner = 'qed'
                          and v.candidate_input_generation = c.input_generation
-                       order by v.finished_at desc limit 1) last on true
+                       order by v.finished_at desc, v.created_at desc limit 1) last on true
          where c.visibility = 'public' and c.source_id <> 'verification-requests'
            and c.state not in ('skipped', 'parked')
            and last.environment_id = $1 and last.result = 'pass'
