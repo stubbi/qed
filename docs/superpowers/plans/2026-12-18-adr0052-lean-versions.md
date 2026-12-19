@@ -28,7 +28,7 @@ issue #258, issue #298.
 - Page weight under 50 kB with brotli and server time under 1,500 ms (`tests/site.rs`).
 - WCAG 2.2 AA at 390 and 1280 px, light and dark, keyboard only (`tests/e2e/check_site.py`).
 - Writing rules of AGENTS.md: no em-dash asides, no banned words, plain declarative sentences.
-- Migrations are additive. Use numbers 0441 and up for this work (main has 0440; other branches use 0429 to 0430).
+- Migrations are additive. Use numbers 0442 and up for this work (main has 0441; other branches use 0429 to 0430).
 - No verdict or attestation is ever edited. Status changes go through `listing.rs` only.
 - Each phase is one or more pull requests through `scripts/ship.sh`, reviewed by a fresh agent
   (at most three rounds), and verified live on qedsquare.com before the next phase ships.
@@ -54,7 +54,7 @@ One pull request, branch `feat/toolchains-page`. No change to verdicts or the wo
 ### Task 1: Record toolchain demand
 
 **Files:**
-- Create: `migrations/0441_toolchain_demand.sql`
+- Create: `migrations/0442_toolchain_demand.sql` and `migrations/0443_toolchain_stats.sql`
 - Create: `crates/qed-core/src/db/toolchains.rs` (register in `crates/qed-core/src/db/mod.rs`)
 - Modify: `crates/qed-core/src/db/native.rs` (the `UnsupportedToolchain` branch of `enqueue`)
 - Modify: `crates/qed-core/src/db/verification_batches.rs` (the toolchain mismatch branch)
@@ -251,7 +251,7 @@ constants (lean4export `0c79a8b` omits them) before the core check relies on it.
 
 ## Phase 3: Hold requests until their Lean release is served
 
-Branch `feat/pending-toolchain`. Candidate state `pending_toolchain` (migration 0443 widens
+Branch `feat/pending-toolchain`. Candidate state `pending_toolchain` (migration 0444 widens
 `candidates_state_check` and adds `candidates.toolchain text` with a partial index on
 `state = 'pending_toolchain'`). `native::enqueue` stores a held candidate instead of returning
 `UnsupportedToolchain` for releases and candidates; nightlies and forks keep the 422 with the
@@ -264,7 +264,7 @@ held and counts as demand; not-wanted toolchains are held too.
 
 ## Phase 4: Defect records and relisting
 
-Branch `feat/defects`. Migration 0444: `run_kernels(verification_id, kernel_name, binary_sha256,
+Branch `feat/defects`. Migration 0445: `run_kernels(verification_id, kernel_name, binary_sha256,
 kernel_build, counts, family, own)` filled for new runs by the worker and backfilled from
 attestations; `defects` (append-only, columns of ADR 0052 decision 5, `supersedes`); `theorems`
 status `rechecking` in `theorems_status_check`; `relist` job kind. `relist` reuses
