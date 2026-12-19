@@ -420,7 +420,10 @@ worker started: the directories of runs that are no longer running, and staged a
 `.qed-staging`. A worker that was killed leaves them, and a volume that fills gets the pod
 evicted. The directories of runs still running stay until their runs end. A removal that takes
 more than a minute goes on in its thread, and the passes after it skip the work root until it
-has ended. At shutdown the worker removes the directories of the jobs it put back.
+has ended. Once such a removal has run for more than ten minutes, housekeeping logs a warning
+with its age in `seconds` every minute until it ends. At shutdown the worker removes the
+directories of the jobs it put back. While a removal that housekeeping started still runs, the
+shutdown skips this and logs a warning.
 
 ## Memory
 

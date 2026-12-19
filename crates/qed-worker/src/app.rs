@@ -848,9 +848,9 @@ pub(crate) async fn keep_house(
             if serve {
                 match keeper.bounded(clean_work_root(&app, started)).await {
                     Some(Ok(Some(left))) => left.log("an earlier worker"),
-                    Some(Ok(None)) => tracing::info!(
-                        "the last removal of what earlier workers left in the work root still runs"
-                    ),
+                    Some(Ok(None)) => {
+                        still_cleaning(&app.config.work_root);
+                    }
                     Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"),
                         "removing what earlier workers left in the work root failed"),
                     None => tracing::warn!(
@@ -1014,9 +1014,31 @@ pub async fn clean_work_root(
     ))
 }
 
-/// The work roots a removal runs in now.
-static CLEANING: std::sync::LazyLock<std::sync::Mutex<HashSet<std::path::PathBuf>>> =
-    std::sync::LazyLock::new(Default::default);
+/// How long a removal in the work root runs before housekeeping logs at warn that it still runs.
+/// Until it ends no other removal starts, and the volume fills.
+const CLEANING_TOO_LONG: Duration = Duration::from_secs(600);
+
+/// Housekeeping found the last removal in `root` still running: logged at info, and at warn with
+/// its age once it has run longer than [`CLEANING_TOO_LONG`]. Returns whether it warned.
+fn still_cleaning(root: &Path) -> bool {
+    let age = Cleaning::age(root).unwrap_or_default();
+    let too_long = age > CLEANING_TOO_LONG;
+    if too_long {
+        tracing::warn!(
+            seconds = age.as_secs(),
+            "the removal of what earlier workers left in the work root does not end; nothing \
+             else is removed there until it does"
+        );
+    } else {
+        tracing::info!("the last removal of what earlier workers left in the work root still runs");
+    }
+    too_long
+}
+
+/// The work roots a removal runs in now, with when it started.
+static CLEANING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A removal under way in a work root; it ends when dropped.
 struct Cleaning(std::path::PathBuf);
@@ -1025,9 +1047,17 @@ impl Cleaning {
     /// `None` while another removal runs in `root`.
     fn start(root: &Path) -> Option<Cleaning> {
         let mut roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
-        roots
-            .insert(root.to_path_buf())
-            .then(|| Cleaning(root.to_path_buf()))
+        if roots.contains_key(root) {
+            return None;
+        }
+        roots.insert(root.to_path_buf(), std::time::Instant::now());
+        Some(Cleaning(root.to_path_buf()))
+    }
+
+    /// How long the removal in `root` has run; `None` when none runs.
+    fn age(root: &Path) -> Option<Duration> {
+        let roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        roots.get(root).map(|started| started.elapsed())
     }
 }
 
@@ -2078,6 +2108,53 @@ mod tests {
         assert!(!work.join(format!("qed-run-{ended}")).exists());
     }
 
+    /// While a removal runs in the work root, as one housekeeping stopped waiting for does in its
+    /// thread, another removes nothing and returns `None`; the shutdown's clean then skips the
+    /// work root. Once the first ends, the next removes what is left.
+    #[tokio::test]
+    async fn cleaning_the_work_root_skips_while_a_removal_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        let ended: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'abandoned')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let work = &app.config.work_root;
+        std::fs::create_dir_all(work.join(format!("qed-run-{ended}/src"))).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+
+        let running = Cleaning::start(work).expect("no removal runs in a new work root");
+        assert!(Cleaning::start(work).is_none());
+        assert!(Cleaning::age(work).is_some());
+        assert_eq!(clean_work_root(&app, later).await.unwrap(), None);
+        assert!(work.join(format!("qed-run-{ended}/src")).exists());
+        // Housekeeping logs the removal at info, and at warn once it has run too long.
+        assert!(!still_cleaning(work));
+        if let Some(long_ago) =
+            std::time::Instant::now().checked_sub(CLEANING_TOO_LONG + Duration::from_secs(1))
+        {
+            CLEANING
+                .lock()
+                .unwrap()
+                .insert(work.to_path_buf(), long_ago);
+            assert!(still_cleaning(work));
+        }
+
+        drop(running);
+        assert_eq!(Cleaning::age(work), None);
+        let left = clean_work_root(&app, later).await.unwrap().unwrap();
+        assert_eq!(left.removed, 1);
+        assert!(!work.join(format!("qed-run-{ended}")).exists());
+        assert_eq!(Cleaning::age(work), None, "the removal ended");
+    }
+
     /// A job whose task panics goes back to the queue with what the panic said and uses its
     /// attempt, so that its lease ends now and its heartbeat stops; a job that always panics ends
     /// after its last attempt.
@@ -2350,13 +2427,6 @@ mod tests {
         assert!(health.check().healthy);
     }
 
-    static SIGNING_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
-        SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        futures::FutureExt::boxed(std::future::pending())
-    }
-
     fn signing_panics(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
         futures::FutureExt::boxed(async { panic!("the signing pass broke") })
     }
@@ -2365,6 +2435,14 @@ mod tests {
     /// pass starts beside it, though one is due on every pass.
     #[tokio::test]
     async fn a_hung_signing_pass_does_not_hold_housekeeping() {
+        // `Keeper::sign` is a function pointer, which captures nothing, so the count is a static
+        // that only this test sees.
+        static SIGNING_PASSES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+            SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(std::future::pending())
+        }
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
