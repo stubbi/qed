@@ -18,6 +18,9 @@ pub enum Error {
     Quota,
     #[error("environment is not available to this client")]
     UnsupportedEnvironment,
+    /// A source item pins a toolchain no environment serves; the toolchain, trimmed.
+    #[error("QED does not check {0}")]
+    UnservedToolchain(String),
     #[error("source repository is not supported")]
     UnsupportedRepository,
     /// An item cannot be published: its key, then why.
@@ -270,15 +273,20 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
             .fetch_one(&mut *tx)
             .await?;
             if !served {
-                let toolchain = revision.toolchain().to_string();
+                let toolchain = revision.toolchain().trim().to_string();
                 tx.rollback().await?;
-                crate::db::toolchains::record_demand(
+                // A lost ask must not turn the refusal into a server error.
+                if let Err(e) = crate::db::toolchains::record_demand(
                     pool,
                     &toolchain,
                     Some(client.owner_id),
                     "batch",
                 )
-                .await?;
+                .await
+                {
+                    tracing::warn!(error = %e, %toolchain, "recording toolchain demand failed");
+                }
+                return Err(Error::UnservedToolchain(toolchain));
             }
             return Err(Error::UnsupportedEnvironment);
         }
@@ -823,7 +831,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 submit(&pool, &token, &source("leanprover/lean4:v4.99.0")).await,
-                Err(Error::UnsupportedEnvironment)
+                Err(Error::UnservedToolchain(t)) if t == "leanprover/lean4:v4.99.0"
             ));
         }
         let rows: Vec<(String, Option<Uuid>, String)> =

@@ -16,6 +16,12 @@ use crate::{
 };
 
 fn api_error(error: db::Error) -> ApiError {
+    api_error_at("", error)
+}
+
+/// [`api_error`] where the site's origin is known, so an unserved toolchain links to the absolute
+/// `/toolchains` page.
+fn api_error_at(origin: &str, error: db::Error) -> ApiError {
     use db::Error::*;
     match error {
         Unauthorized => {
@@ -69,6 +75,11 @@ fn api_error(error: db::Error) -> ApiError {
             error.to_string(),
             "Withdraw only items requested for publication; the batch status shows each item's publication.",
         ),
+        // The same words as a native push of a release QED does not check.
+        UnservedToolchain(toolchain) => {
+            let (message, next) = crate::native::unsupported_toolchain_copy(&toolchain, origin);
+            ApiError::bad_request(message, next)
+        }
         UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
@@ -143,7 +154,7 @@ pub(crate) async fn post(
     let Json(batch) = body.map_err(body_error)?;
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
-        .map_err(api_error)?;
+        .map_err(|e| api_error_at(&state.cfg.origin, e))?;
     let status = db::status(&state.db, token, id).await.map_err(api_error)?;
     Ok(no_store(
         if created {
