@@ -732,17 +732,18 @@ pub struct RunCounts {
     pub abandoned: i64,
 }
 
-/// Worker processes that started, as far as the job queue shows. No table records a start, so a
-/// worker counts from its first claim that still names it: each process takes a new ID, and a job
-/// keeps the ID of the worker that completed it or runs it now. A claim that was put back or taken
-/// over loses the ID, so a worker whose every claim went that way is not counted: the counts are
-/// a lower bound.
+/// Worker processes that started, as far as the last day's claims show. No table records a start,
+/// so a worker counts from its first claim in the last day that still names it: each process takes
+/// a new ID, and a job keeps the ID of the worker that completed it or runs it now. Only the last
+/// day's claims are read, so a worker running since before the day counts in `last_day` too. A
+/// claim that was put back or taken over loses the ID, so a worker whose every claim went that way
+/// is not counted. Every release starts a new worker, so starts are not a fault by themselves.
 #[derive(Serialize, JsonSchema)]
 pub struct WorkerStarts {
     pub last_hour: i64,
     pub last_day: i64,
-    /// When each worker counted in `last_day` first claimed a job, in RFC 3339, newest first, at
-    /// most 100.
+    /// When each worker counted in `last_day` first claimed a job in the last day, in RFC 3339,
+    /// newest first, at most 100.
     pub first_seen: Vec<String>,
 }
 

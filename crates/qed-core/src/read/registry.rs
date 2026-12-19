@@ -185,16 +185,17 @@ pub struct Runs {
 /// The most worker start times the status lists.
 pub const WORKER_STARTS_SHOWN: usize = 100;
 
-/// Worker processes that started, as far as the job queue shows. No table records a start, so
-/// each worker ID counts from its first claim that still names it: every worker process takes a
-/// new ID, and a job keeps the ID of the worker that completed it or runs it now. A claim put back,
-/// taken over or held again loses the ID, so a worker whose every claim went that way is missed,
-/// and the counts are a lower bound.
+/// Worker processes that started, as far as the last day's claims show. No table records a start,
+/// so each worker ID counts from its first claim in the last day that still names it: every worker
+/// process takes a new ID, and a job keeps the ID of the worker that completed it or runs it now.
+/// Only the last day's claims are read, so a worker running since before the day counts in
+/// `last_day` too. A claim put back, taken over or held again loses the ID, so a worker whose every
+/// claim went that way is missed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WorkerStarts {
     pub last_hour: i64,
     pub last_day: i64,
-    /// The first claim of each worker counted in `last_day`, newest first, at most
+    /// The first claim in the last day of each worker counted in `last_day`, newest first, at most
     /// [`WORKER_STARTS_SHOWN`].
     pub first_seen: Vec<DateTime<Utc>>,
 }
@@ -253,21 +254,15 @@ struct RunRow {
     last_finished_at: Option<DateTime<Utc>>,
 }
 
-/// Each worker ID with a claim in the last day: its last claim, its first claim that still names
-/// it, and whether the first is within the last hour or day. The workers of the last day are found
-/// first, so the grouping holds only them, never every ID that ever claimed a job. `jobs` has no
-/// index on `locked_by` or `locked_at`, so this reads `jobs` twice, as the list of workers alone
-/// read it once before.
-const WORKERS_SQL: &str = "with seen as (
-         select locked_by, max(locked_at) as last_seen from jobs
-         where locked_by is not null and locked_at > now() - interval '1 day'
-         group by locked_by)
-     select s.locked_by, min(j.locked_at) as first_seen, s.last_seen,
-            min(j.locked_at) > now() - interval '1 hour' as started_last_hour,
-            min(j.locked_at) > now() - interval '1 day' as started_last_day
-     from seen s join jobs j on j.locked_by = s.locked_by and j.locked_at is not null
-     group by s.locked_by, s.last_seen
-     order by s.last_seen desc, s.locked_by";
+/// Each worker ID with a claim in the last day: its first and last claim in the day that still
+/// name it, and whether the first is within the last hour. One scan of `jobs` that keeps only the
+/// last day's claims, as the list of workers read it before, serves the workers and the starts.
+const WORKERS_SQL: &str =
+    "select locked_by, min(locked_at) as first_seen, max(locked_at) as last_seen,
+            min(locked_at) > now() - interval '1 hour' as started_last_hour
+     from jobs where locked_by is not null and locked_at > now() - interval '1 day'
+     group by locked_by
+     order by last_seen desc, locked_by";
 
 #[derive(FromRow)]
 struct SeenWorker {
@@ -275,7 +270,6 @@ struct SeenWorker {
     first_seen: DateTime<Utc>,
     last_seen: DateTime<Utc>,
     started_last_hour: bool,
-    started_last_day: bool,
 }
 
 /// The workers that held jobs in the last day, last claim first, at most 20, and the starts.
@@ -285,11 +279,7 @@ fn workers_and_starts(seen: &[SeenWorker]) -> (Vec<(String, DateTime<Utc>)>, Wor
         .take(20)
         .map(|w| (w.locked_by.clone(), w.last_seen))
         .collect();
-    let mut first_seen: Vec<DateTime<Utc>> = seen
-        .iter()
-        .filter(|w| w.started_last_day)
-        .map(|w| w.first_seen)
-        .collect();
+    let mut first_seen: Vec<DateTime<Utc>> = seen.iter().map(|w| w.first_seen).collect();
     first_seen.sort_unstable_by(|a, b| b.cmp(a));
     let starts = WorkerStarts {
         last_hour: seen.iter().filter(|w| w.started_last_hour).count() as i64,

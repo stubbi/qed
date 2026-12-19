@@ -4,13 +4,12 @@
 # whether production works through its queue, then whether it keeps up with main's latest release.
 #
 # From $SITE/api/v1/status it finds verify jobs that have been ready for over two hours while no
-# run of any visibility ended with a result in two hours, and 3 or more worker processes started
-# within two hours. A job held for a library replay is not ready, so a backlog released when a
-# replay ends has two hours to start ending runs. The status counts a worker from its first claim
-# that still names it, a lower bound. Jobs of the cost classes in PARKED_CLASSES (comma-separated;
-# XL when unset, the class QED_CLASSES parks in stubbi/cloud) never run, so they do not count as
-# ready. A release whose status lacks these fields is reported and not judged. Library replays are
-# not judged yet (docs/operations.md, "No run ends").
+# run of any visibility ended with a result in two hours. A job held for a library replay is not
+# ready, so a backlog released when a replay ends has two hours to start ending runs. Jobs of the
+# cost classes in PARKED_CLASSES (comma-separated; XL when unset, the class QED_CLASSES parks in
+# stubbi/cloud) never run, so they do not count as ready. A release whose status lacks these
+# fields is reported and not judged. Worker restarts and library replays are not judged here
+# (docs/operations.md, "No run ends").
 #
 # Then it compares production with main's latest release when a hand-off exists. It reads the
 # newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment
@@ -76,31 +75,25 @@ curl -fsS --max-time 10 --retry 2 "$SITE/healthz" >/dev/null 2>&1 || {
   found "$SITE/healthz does not answer successfully. Check the web service and database."
 }
 
-# One line for each way production has stopped working through its queue.
+# A line when production has stopped working through its queue.
 stalls() {
   jq -r --argjson now "$now" --arg site "$SITE" --arg parked_classes "$PARKED_CLASSES" '
   def at: if . == null then null else fromdateiso8601 end;
   ($parked_classes | split(",") | map(select(. != ""))) as $parked
-  | (
-      (select(.queue.verify != null and .runs != null)
-        | [.queue.verify.classes[] | select(.cost_class | IN($parked[]) | not)] as $classes
-        | ([$classes[].ready] | add // 0) as $ready
-        | ([$classes[] | select(.ready > 0 and .oldest_ready_since != null) | .oldest_ready_since]
-           | min_by(at)) as $oldest
-        | (.runs.last_finished_at | at) as $last
-        | select($ready > 0 and $oldest != null and $now - ($oldest | at) > 7200
-                 and ($last == null or $now - $last > 7200))
-        | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
-          + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
-          + (if .queue.verify.held > 0 then
-               " \(.queue.verify.held) verify jobs are held for a library replay, which keeps a run for its roots while it is pending: with room for one run, no other verify job runs until the replay ends."
-             else "" end)
-          + " Check the worker log, worker_starts and runs in \($site)/api/v1/status, and the Jobs in qed-verify."),
-      (select(.worker_starts != null)
-        | ([.worker_starts.first_seen[] | at | select(. > $now - 7200)] | length) as $starts
-        | select($starts >= 3)
-        | "\($starts) worker processes started in the last two hours (limit 2). Each start abandons the runs under way. Check the qed-worker pod for restarts and its last state (OOMKilled, a failed liveness probe) and its log.")
-    )
+  | select(.queue.verify != null and .runs != null)
+  | [.queue.verify.classes[] | select(.cost_class | IN($parked[]) | not)] as $classes
+  | ([$classes[].ready] | add // 0) as $ready
+  | ([$classes[] | select(.ready > 0 and .oldest_ready_since != null) | .oldest_ready_since]
+     | min_by(at)) as $oldest
+  | (.runs.last_finished_at | at) as $last
+  | select($ready > 0 and $oldest != null and $now - ($oldest | at) > 7200
+           and ($last == null or $now - $last > 7200))
+  | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
+    + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
+    + (if .queue.verify.held > 0 then
+         " \(.queue.verify.held) verify jobs are held for a library replay, which keeps a run for its roots while it is pending: with room for one run, no other verify job runs until the replay ends."
+       else "" end)
+    + " Check the worker log, worker_starts and runs in \($site)/api/v1/status, and the Jobs in qed-verify."
 '
 }
 

@@ -441,8 +441,6 @@ MUTATIONS = [
      "$oldest != null and $now - ($oldest | at) > 7200", "true", "test_check_production"),
     ("the production check counts jobs of a parked class as ready", PRODUCTION,
      "select(.cost_class | IN($parked[]) | not)", "select(true)", "test_check_production"),
-    ("the production check passes a worker that keeps restarting", PRODUCTION,
-     "select($starts >= 3)", "select($starts > 4)", "test_check_production"),
     ("the production check passes a status that does not answer", PRODUCTION,
      '  found "$SITE/api/v1/status does not answer.', '  true "$SITE/api/v1/status does not answer.',
      "test_check_production"),

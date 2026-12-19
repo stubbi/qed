@@ -445,11 +445,13 @@ It gives counts and times only and names no private run.
   each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
   been due.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
-  time of each in `first_seen`. No table records a start: a worker counts from its first claim
-  whose job still names it, so the counts are a lower bound.
+  time of each in `first_seen`. No table records a start: a worker counts from its first claim in
+  the last day whose job still names it. Only the last day's claims are read, so a worker running
+  since before the day counts in `last_day` too, and a worker whose claims were all put back or
+  taken over is missed. Every release starts a new worker.
 
-Ready jobs with no run ending for hours, many abandoned runs, or many worker starts mean that
-QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
+Ready jobs with no run ending for hours, or many abandoned runs with worker starts between
+releases, mean that QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
 these fields every two hours.
 
 ## Errors

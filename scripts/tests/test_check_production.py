@@ -267,40 +267,28 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1, PARKED_CLASSES=""), "2 verify jobs are ready")
         self.assertPasses(self.check(1, PARKED_CLASSES="L,XL"), "runs in the last hour")
 
-    def test_fails_when_workers_keep_starting(self):
-        def starts(*minutes_ago, last_hour=0):
-            return lambda body, now: body.update(
+    def test_worker_starts_are_data_and_not_judged(self):
+        # Every release starts a new worker; QedWorkerRestarting in stubbi/cloud reads restarts.
+        self.with_status(
+            lambda body, now: body.update(
                 worker_starts={
-                    "last_hour": last_hour,
-                    "last_day": len(minutes_ago),
-                    "first_seen": [iso(now - m * 60) for m in minutes_ago],
+                    "last_hour": 2,
+                    "last_day": 5,
+                    "first_seen": [iso(now - m * 60) for m in (10, 40, 70, 100, 110)],
                 }
             )
-
-        # A restart every 30 to 50 minutes, as on 18 Dec 2026.
-        self.with_status(starts(10, 40, 70, 100))
-        self.assertFails(self.check(1), "4 worker processes started in the last two hours (limit 2)")
-        self.with_status(starts(5, 55, 105))
-        self.assertFails(self.check(1), "3 worker processes started in the last two hours")
-        # Two in two hours, and older ones, are no burst.
-        self.with_status(starts(10, 100, 130, 140, 150))
+        )
         self.assertPasses(self.check(1), "5 worker starts in the last day")
 
     @staticmethod
     def stalled(body, now):
         body["runs"]["last_finished_at"] = iso(now - 5 * 3600)
         body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - 5 * 3600)
-        body["worker_starts"] = {
-            "last_hour": 2,
-            "last_day": 3,
-            "first_seen": [iso(now - m * 60) for m in (10, 40, 70)],
-        }
 
-    def test_reports_every_stall_at_once(self):
+    def test_reports_the_status_with_a_stall(self):
         self.with_status(self.stalled)
         result = self.check(1)
         self.assertFails(result, "3 verify jobs are ready")
-        self.assertIn("3 worker processes started", result.stdout)
         self.assertIn("status: runs in the last hour", result.stdout)
 
     def test_a_stall_does_not_hide_a_release_that_did_not_arrive(self):

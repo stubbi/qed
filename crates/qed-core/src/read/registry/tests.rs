@@ -210,8 +210,9 @@ async fn claimed(pool: &PgPool, worker: Option<&str>, state: &str, mins_ago: i32
     .unwrap();
 }
 
-/// A worker counts as started when its first claim that still names it falls in the window. One
-/// that has run since before the day began is a worker of the day, not a start in it.
+/// A worker counts as started at its first claim in the last day that still names it. Only the last
+/// day's claims are read, so one that has run since before the day counts from its first claim of
+/// the day: a start in the day, not in the hour.
 #[tokio::test]
 async fn worker_starts_count_from_each_worker_s_first_claim() {
     let Some(pool) = testdb::pool().await else {
@@ -222,10 +223,11 @@ async fn worker_starts_count_from_each_worker_s_first_claim() {
     assert!(none.workers.is_empty());
     assert_eq!(none.worker_starts, WorkerStarts::default());
 
-    // `old` runs since three days ago; `day` started ten hours ago; `hour` and `now` in the last
-    // hour; `gone` claimed nothing in the last day.
+    // `old` runs since three days ago and first claimed in the day 23 hours ago; `day` started ten
+    // hours ago; `hour` and `now` in the last hour; `gone` claimed nothing in the last day.
     for (worker, state, mins) in [
         ("old", "done", 3 * 24 * 60),
+        ("old", "done", 23 * 60),
         ("old", "running", 2),
         ("day", "done", 10 * 60),
         ("day", "done", 9 * 60),
@@ -241,14 +243,14 @@ async fn worker_starts_count_from_each_worker_s_first_claim() {
     let names: Vec<&str> = q.workers.iter().map(|(w, _)| w.as_str()).collect();
     assert_eq!(names, ["now", "old", "hour", "day"], "last claim first");
     assert_eq!(q.worker_starts.last_hour, 2);
-    assert_eq!(q.worker_starts.last_day, 3);
+    assert_eq!(q.worker_starts.last_day, 4);
     let ago: Vec<i64> = q
         .worker_starts
         .first_seen
         .iter()
         .map(|t| (Utc::now() - *t).num_minutes())
         .collect();
-    assert_eq!(ago.len(), 3);
+    assert_eq!(ago.len(), 4);
     assert!(
         ago.windows(2).all(|w| w[0] <= w[1]),
         "newest first: {ago:?}"
@@ -258,6 +260,7 @@ async fn worker_starts_count_from_each_worker_s_first_claim() {
         "{ago:?}"
     );
     assert!((599..=601).contains(&ago[2]), "{ago:?}");
+    assert!((23 * 60 - 1..=23 * 60 + 1).contains(&ago[3]), "{ago:?}");
 }
 
 /// The list of workers keeps its limit of 20, and the starts list stops at
