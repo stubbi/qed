@@ -1012,6 +1012,57 @@ against in-memory staging with one method per URL. `docs/integration.md` records
 policy checks in `stubbi/cloud`. ADR 0006 records the initial runsc measurements and links to the
 commands for repeating them with the current verifier image.
 
+### Slots
+
+A slot is a ready sandbox for one step, used once (ADR 0055, decisions 2 and 3, Work 4). The kernel
+roles come first: a counted or advisory export kernel of a run with one export may run in a slot
+instead of a Job. Slots are off unless `QED_SLOT_ENVIRONMENTS` names the run's environment and the
+run falls in `QED_SLOT_SHARE` (operations.md). With them off every step runs as a Job, exactly as
+before.
+
+**The slot.** A slot pod runs `qed-verify slot --role <role>`, the verifier's trusted entrypoint,
+under `gvisor-qed`, with no volume, no Secret, no service account token and no network. Before any
+lease it loads its role's trusted state: the kernel role reads and hashes its kernel's binary. It
+then waits on standard input for one request: a header (the lease, its generation, the command, its
+environment, its limits, and each input's name, size and SHA-256), a key for this lease alone, the
+inputs, and an end frame. A frame out of order, longer than its role allows (kernel: 256 MiB of
+inputs, 1 MiB of outputs, 16 MiB of log), cut short, or followed by more bytes is a fault, and so is
+an input whose bytes do not match its hash. The slot runs the command once, in a cleared
+environment, with no standard input, under `RLIMIT_CPU` and a wall limit, its inputs as sealed
+memory files it reads through `/proc/self/fd/<n>`. A kernel role runs only its own kernel's binary.
+The answer on standard output is sealed frame by frame with ChaCha20-Poly1305 under the lease's key;
+each frame's number is its nonce, and the lease and generation are bound into every frame. So what
+the node's pod logs could keep is ciphertext, and a frame of another lease, or one moved, does not
+open. Standard error is the step's log. The slot process is not dumpable, so the command cannot read
+the key from it.
+
+**Leases.** The worker leases a ready slot to a step in a transaction that holds the job
+(`jobs::lock_running`), as a row of `slot_leases` with a generation that only grows. A pod's name is
+unique there, so no pod serves two leases. Once the answer checks out and the exit agrees, the lease
+is ended, again under the job's claim. `record_run` records a run only if every lease its steps name
+is this claim's and ended, in the transaction that writes the record, and marks them recorded. A
+lease of an earlier claim, of another generation, or one that a fault voided records nothing. A
+stopped worker's leased slots are not taken up: the next worker deletes their pods once they end or
+reach their age.
+
+**The worker's side.** It attaches through the API server (`pods/attach`), writes the request,
+bounds and hashes what it reads, and takes the exit code from a watch of the pod; the answer's
+result has to agree with it. Each slot serves one step, and the pod is deleted. On any fault (no
+attach, a frame that does not check out, an exit that disagrees, a lost claim) the lease is void,
+the pod deleted, and the step runs as a Job. A command that reaches the slot's CPU, wall or memory
+limit also runs again as a Job, with the step's own limits. Pools are keyed by role, environment,
+kernel, binary, import closure, images, RuntimeClass and size; each keeps a few ready slots while it
+is used, within the room the quotas leave for runs.
+
+**The record.** A step a slot served has `sandbox: "slot:gvisor-qed"` and `outputs.slot` with the
+pool, the pod, the lease and its generation, and the times to ready, of the round trip and from exit
+to watch. A step a slot faulted on and a Job then ran has `outputs.slot_fault`. Both are in the
+attestation.
+
+**Tests.** `crates/qed-verify/src/slot/` tests the frames and the slot. `crates/qed-worker/src/slots/`
+runs the allocator against slots in the test process and against a slot pod under the pinned runsc
+in CI. `crates/qed-core/src/db/slot_leases.rs` tests the fences against Postgres.
+
 ### Pair groups
 
 ADR 0046 verifies compatible pairs in groups: private statement pairs of one account's
