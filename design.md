@@ -333,6 +333,8 @@ never the value. The hero keeps its own scoped `--qs-*` values. Older names in `
 `--paper` is `--qa-paper`, `--ink-3` and `--line` are `--qa-muted`, `--accent` is `--qa-focus`.
 New rules use the names below.
 The avatar discs and the activity grid are palettes of their own and may share a value with a token.
+The browser chrome takes the page colour `--qa-paper` on every page, the copper home included:
+`theme-color` and the web manifest's theme and background colours are all `#10100f`.
 
 | Token | Value | Use |
 | --- | --- | --- |
