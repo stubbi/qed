@@ -1168,7 +1168,9 @@ def build(args):
     index = {"schema": "qed.check-only-corpus/v1", "image": args.image or None,
              "env_dir": args.env_dir or None, "tiers": sorted(tiers), "made_by": None,
              "found": {}, "cases": {}}
-    tc = Toolchain(args.image, Path(args.work), args.env_dir) if args.image else None
+    # The library is mounted only for the library tier, so that no other case can import it.
+    tc = Toolchain(args.image, Path(args.work)) if args.image else None
+    tc_lib = Toolchain(args.image, Path(args.work), args.env_dir) if args.image and args.env_dir else None
     use_delta = bool(tc and tc.has_delta())
     if not tc:
         index["made_by"] = "no Lean-derived exports: no verifier image given"
@@ -1257,10 +1259,10 @@ def build(args):
                 else:
                     rec["status"] = "not made: the core tier needs the verifier image"
             elif "library" in e:
-                if "library" not in tiers or not args.env_dir or not tc:
+                if "library" not in tiers or not tc_lib:
                     rec["status"] = "not made: the library tier needs --env-dir and the verifier image"
                 else:
-                    got = library_export(tc, e["library"], Path(args.env_dir), use_delta, found)
+                    got = library_export(tc_lib, e["library"], Path(args.env_dir), use_delta, found)
                     if got[1]:
                         rec["status"] = "error"
                         rec["error"] = got[1]

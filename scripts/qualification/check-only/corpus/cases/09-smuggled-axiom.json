@@ -12,7 +12,7 @@
               "mutate": [{"add_quot": {"name": "QedGate.AxQuot.MyQuot", "like": "Quot"}}]},
    "expect": {"outcome": "refused", "names": ["QedGate.AxQuot.MyQuot"]}, "needs": ["reader"]},
   {"id": "smuggled-axiom/library-sorry-lemma",
-   "summary": "A Formal Conjectures statement, which rests on sorryAx, used as a lemma. The statement is found in the library image when the cohort is prepared.",
+   "summary": "A Formal Conjectures statement, which rests on sorryAx, used as a lemma. The statement is found in the library image when the corpus is made with the library tier.",
    "export": {"library": "sorry-lemma"},
    "expect": {"outcome": "refused", "names": ["sorryAx"]}, "needs": ["reader"]},
   {"id": "smuggled-axiom/statement-entry", "role": "setup",
