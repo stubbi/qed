@@ -30,12 +30,18 @@ pub struct Filters {
     pub status: Option<String>,
     /// First verified within this many days, one of [`AGES`].
     pub since: Option<i32>,
+    /// One project. A search and the open statements take it. A list without words ignores it:
+    /// a project's results without words are its own page.
+    pub project: Option<Uuid>,
 }
 
 impl Filters {
     /// How many filters are set.
     pub fn len(&self) -> usize {
-        self.fields.len() + usize::from(self.status.is_some()) + usize::from(self.since.is_some())
+        self.fields.len()
+            + usize::from(self.status.is_some())
+            + usize::from(self.since.is_some())
+            + usize::from(self.project.is_some())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -160,7 +166,7 @@ pub async fn page(
     } else {
         find(pool, q, filters, order, after, limit, correct).await?
     };
-    page.facets.open = open_count(pool, q, &filters.field_ids()).await?;
+    page.facets.open = open_count(pool, q, &filters.field_ids(), filters.project).await?;
     Ok(page)
 }
 
@@ -171,11 +177,19 @@ fn open_words(q: &str) -> Option<String> {
 }
 
 /// Push the conditions every open statement in a list meets.
-fn push_open(b: &mut QueryBuilder<'_, Postgres>, q: &str, field_ids: &[String]) {
+fn push_open(
+    b: &mut QueryBuilder<'_, Postgres>,
+    q: &str,
+    field_ids: &[String],
+    project: Option<Uuid>,
+) {
     b.push(
         " from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
           where t.status = 'open' and t.visibility = 'public'",
     );
+    if let Some(p) = project {
+        b.push(" and t.project_id = ").push_bind(p);
+    }
     if !field_ids.is_empty() {
         b.push(" and t.fields && ").push_bind(field_ids.to_vec());
     }
@@ -188,10 +202,15 @@ fn push_open(b: &mut QueryBuilder<'_, Postgres>, q: &str, field_ids: &[String]) 
     }
 }
 
-/// How many open statements match `q` and the fields.
-async fn open_count(pool: &PgPool, q: &str, field_ids: &[String]) -> Result<i64, sqlx::Error> {
+/// How many open statements match `q`, the fields and the project.
+async fn open_count(
+    pool: &PgPool,
+    q: &str,
+    field_ids: &[String],
+    project: Option<Uuid>,
+) -> Result<i64, sqlx::Error> {
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("select count(*)");
-    push_open(&mut b, q, field_ids);
+    push_open(&mut b, q, field_ids, project);
     b.build_query_scalar().fetch_one(pool).await
 }
 
@@ -204,11 +223,11 @@ async fn open_page(
     limit: i64,
 ) -> Result<Page, sqlx::Error> {
     let ids = filters.field_ids();
-    let total = open_count(pool, q, &ids).await?;
+    let total = open_count(pool, q, &ids, filters.project).await?;
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "select * from ({ROW_SELECT} where t.status = 'open' and t.visibility = 'public') x where x.id in (select t.id"
     ));
-    push_open(&mut b, q, &ids);
+    push_open(&mut b, q, &ids, filters.project);
     b.push(")");
     if let Some(k) = after.and_then(RecentKey::decode) {
         b.push(" and (x.last_verified_at, x.id) < (")
@@ -235,7 +254,7 @@ async fn open_page(
     };
     // Each field's count leaves the field filter out, as the other groups do.
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("select t.fields");
-    push_open(&mut b, q, &[]);
+    push_open(&mut b, q, &[], filters.project);
     let by_field: Vec<(Vec<String>,)> = b.build_query_as().fetch_all(pool).await?;
     for (fs,) in &by_field {
         for f in field_keys(fs) {
@@ -326,7 +345,11 @@ async fn find(
     let now = Utc::now();
     let parsed = Parsed::parse(q);
     let mut tsq = parsed.all();
-    let none = search::Filters::default();
+    // The project bounds every match; the other filters are counted.
+    let none = search::Filters {
+        project_id: filters.project,
+        ..Default::default()
+    };
     let mut all = hits(pool, q, &tsq, &none).await?;
     let mut searched = q.to_string();
     let mut corrected = None;
@@ -385,6 +408,7 @@ async fn find(
             field: (!ids.is_empty()).then(|| ids.clone()),
             status: filters.status.clone(),
             first_verified_after: filters.first_verified_after(now),
+            project_id: filters.project,
             ..Default::default()
         };
         hits(pool, q, &tsq, &within).await?
@@ -853,8 +877,9 @@ mod tests {
             fields: vec!["physics".into()],
             status: Some("verified".into()),
             since: Some(7),
+            project: Some(Uuid::nil()),
         };
-        assert_eq!(f.len(), 3);
+        assert_eq!(f.len(), 4);
         assert!(f.field_ids().contains(&"physics/relativity".to_string()));
         assert!(Filters::default().is_empty());
     }

@@ -195,7 +195,7 @@ pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
 }
 
 /// The toolchain a kernel step names: `kernel:lean-default-4.36` gives `4.36`.
-fn toolchain_of(step: &str) -> Option<String> {
+pub fn toolchain_of(step: &str) -> Option<String> {
     let name = step.strip_prefix("kernel:").unwrap_or(step);
     let i = name
         .split('-')

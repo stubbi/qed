@@ -2182,6 +2182,74 @@ mod tests {
         }
     }
 
+    /// Taking a run up waits for a write of its live record that is still open, and clears what
+    /// that write commits: a write whose worker's fence held when it was made, and whose commit
+    /// came late, leaves nothing in the run the next worker took up (ADR 0053, decision 10).
+    #[tokio::test]
+    async fn taking_a_run_up_waits_for_an_open_live_write() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let jobs = verify_jobs(&pool, &["stalls"]).await;
+        let (candidate, id) = jobs[0];
+        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+        let first = claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, id);
+        let run = Uuid::new_v4();
+        crate::db::runs::create_run(&pool, run, Some(candidate), Some(id), "pair", "qed", "e")
+            .await
+            .unwrap();
+        // The earlier worker's write: it holds the run's row, as every live write does, and has
+        // written a step the next worker never runs.
+        let mut late = pool.begin().await.unwrap();
+        sqlx::query("select 1 from runs where id = $1 for key share")
+            .bind(run)
+            .execute(&mut *late)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into run_steps (run_id, idx, name, kind, state, command, started_at)
+             values ($1, 7, 'build:late', 'build', 'running', '{}', now())",
+        )
+        .bind(run)
+        .execute(&mut *late)
+        .await
+        .unwrap();
+        assert_eq!(
+            release_held(&pool, "w", "the worker stopped", &[], true)
+                .await
+                .unwrap(),
+            1
+        );
+        let next = claim(&pool, "w2", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.resume_run, Some(run));
+        let taking = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                crate::db::runs::take_up(&pool, claimed(&next, "w2"), run, "e", 1800)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!taking.is_finished(), "taking up waits for the open write");
+        late.commit().await.unwrap();
+        assert_eq!(taking.await.unwrap(), TakeUp::Resumed(1));
+        let steps: i64 = sqlx::query_scalar("select count(*) from run_steps where run_id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(steps, 0, "the late write is cleared with the rest");
+    }
+
     /// An expiry that uses an attempt does not resume the job's run: the next attempt is a run of
     /// its own (ADR 0025, decision 4).
     #[tokio::test]

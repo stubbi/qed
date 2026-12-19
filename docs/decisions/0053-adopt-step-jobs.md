@@ -197,7 +197,18 @@ finished step's result and outputs were.
     refused or the worker puts its jobs back. The next worker takes a run up only after its lease
     ran out on the database's clock, so a worker that lost contact with the database stops before
     the next one lists the run's Jobs. Its run's end then leaves the volume and Jobs to whoever
-    has the run.
+    has the run. It writes nothing of the run's live record (`run_steps`, `run_log_chunks`) either
+    (`verify::DbObserver`): taking the run up clears that record, and the next worker writes it
+    again from its own steps. Each write is one transaction that holds the run's row (`for key
+    share`) and asks the fence again right before its commit (`runs::Holds`). Taking the run up
+    locks that row for update before it clears the record, so it waits for a write still open
+    and clears what that write commits; a write whose statements run after the run was taken up
+    finds its fence ended and rolls back. What is left rests on the fence's own premise, that the
+    worker's clock keeps the database's pace over one lease. A fence can also lapse while the
+    claim still holds, when a renewal comes late but the job was not claimed again meanwhile. The
+    writes skipped then are not made again, so recording the run makes its live record agree with
+    the steps it records (`runs::settle_steps`). The verdict and attestation do not depend on the
+    live record.
 
     A claim is told from a later claim of the same job by its mark (`jobs.locked_at`, set by
     each claim). A renewal, the lock a record takes, a completion (of a sweep and a publish job

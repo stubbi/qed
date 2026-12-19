@@ -1,7 +1,7 @@
 //! Runs while they happen: steps and their logs, written as they run.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::run::{StepKind, StepRecord};
@@ -71,6 +71,12 @@ pub async fn take_up(
     let job = claim.job;
     sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
         .bind(job)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    // Wait for every write of the run's live record still open: each holds the run's row
+    // ([`hold_run`]), and the deletes below then see and clear what it committed.
+    sqlx::query("select 1 from runs where id = $1 for update")
         .bind(run)
         .execute(&mut *tx)
         .await?;
@@ -278,6 +284,39 @@ fn kind_str(k: StepKind) -> &'static str {
     }
 }
 
+/// Whether a write of a run's live record may still commit: its worker's lease fence (ADR 0053,
+/// decision 10). A write asks it right before its commit, while it holds the run's row
+/// ([`hold_run`]).
+pub type Holds = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// [`Holds`] for a writer without a fence.
+fn always() -> Holds {
+    std::sync::Arc::new(|| true)
+}
+
+/// Hold run `run`'s row until the transaction ends. Taking the run up locks the row for update
+/// before it clears the live record ([`take_up`]), so it waits for the write and clears what it
+/// committed; a write that takes the row after the run was taken up finds its fence ended, since
+/// the run is taken up only once the lease ran out, and rolls back ([`commit_while`]).
+async fn hold_run(conn: &mut PgConnection, run: Uuid) -> anyhow::Result<()> {
+    sqlx::query("select 1 from runs where id = $1 for key share")
+        .bind(run)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Commit `tx` while `holds` does; roll it back otherwise. Whether it committed.
+async fn commit_while(tx: Transaction<'_, Postgres>, holds: &Holds) -> anyhow::Result<bool> {
+    if holds() {
+        tx.commit().await?;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
+    }
+}
+
 pub async fn step_started(
     pool: &PgPool,
     run: Uuid,
@@ -286,22 +325,48 @@ pub async fn step_started(
     kind: StepKind,
     command: &[String],
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "insert into run_steps (run_id, idx, name, kind, state, command, started_at) values ($1, $2, $3, $4, 'running', $5, now())
-         on conflict (run_id, idx) do update set state = 'running', command = excluded.command, started_at = now()",
-    )
-    .bind(run)
-    .bind(idx as i32)
-    .bind(name)
-    .bind(kind_str(kind))
-    .bind(command)
-    .execute(pool)
-    .await?;
-    sqlx::query("update runs set updated_at = now() where id = $1")
-        .bind(run)
-        .execute(pool)
-        .await?;
+    step_started_while(pool, run, idx, name, kind, command, &always()).await?;
     Ok(())
+}
+
+/// [`step_started`] while `holds` does: false, with nothing written, once it no longer does.
+pub async fn step_started_while(
+    pool: &PgPool,
+    run: Uuid,
+    idx: u32,
+    name: &str,
+    kind: StepKind,
+    command: &[String],
+    holds: &Holds,
+) -> anyhow::Result<bool> {
+    let (pool, name, command, holds) = (
+        pool.clone(),
+        name.to_string(),
+        command.to_vec(),
+        holds.clone(),
+    );
+    // A task of its own, as `append_log`'s: its transaction ends whatever becomes of its caller.
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        hold_run(&mut tx, run).await?;
+        sqlx::query(
+            "insert into run_steps (run_id, idx, name, kind, state, command, started_at) values ($1, $2, $3, $4, 'running', $5, now())
+             on conflict (run_id, idx) do update set state = 'running', command = excluded.command, started_at = now()",
+        )
+        .bind(run)
+        .bind(idx as i32)
+        .bind(&name)
+        .bind(kind_str(kind))
+        .bind(&command)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update runs set updated_at = now() where id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+        commit_while(tx, &holds).await
+    })
+    .await?
 }
 
 // Keep the live prefix in PostgreSQL only until the final capped blob is available. The
@@ -318,12 +383,24 @@ pub async fn append_log(
     seq: i32,
     data: &[u8],
 ) -> anyhow::Result<bool> {
+    append_log_while(pool, run, idx, seq, data, &always()).await
+}
+
+/// [`append_log`] while `holds` does: false, with nothing written, once it no longer does.
+pub async fn append_log_while(
+    pool: &PgPool,
+    run: Uuid,
+    idx: u32,
+    seq: i32,
+    data: &[u8],
+    holds: &Holds,
+) -> anyhow::Result<bool> {
     // The live writer is dropped when its step ends, and its caller times it out. A future dropped
     // while sqlx 0.8 waits for `BEGIN` hands its connection back to the pool inside the
     // transaction, where other callers' statements would then run and hold their locks. As a task
     // of its own, the write commits or rolls back whatever becomes of its caller.
-    let (pool, data) = (pool.clone(), data.to_vec());
-    tokio::spawn(async move { append_log_now(&pool, run, idx, seq, &data).await }).await?
+    let (pool, data, holds) = (pool.clone(), data.to_vec(), holds.clone());
+    tokio::spawn(async move { append_log_now(&pool, run, idx, seq, &data, &holds).await }).await?
 }
 
 async fn append_log_now(
@@ -332,8 +409,10 @@ async fn append_log_now(
     idx: u32,
     seq: i32,
     data: &[u8],
+    holds: &Holds,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    hold_run(&mut tx, run).await?;
     // Serialize the budget and duplicate check for this step. A retried sequence is
     // resolved against committed chunks after the row lock is acquired.
     let budget: Option<(i64, bool)> = sqlx::query_as(
@@ -380,21 +459,100 @@ async fn append_log_now(
         .bind(!fits)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(fits)
+    Ok(commit_while(tx, holds).await? && fits)
 }
 
 pub async fn mark_live_log_truncated(pool: &PgPool, run: Uuid, idx: u32) -> anyhow::Result<()> {
-    sqlx::query("update run_steps set log_truncated = true where run_id = $1 and idx = $2 and state = 'running'")
-        .bind(run)
-        .bind(idx as i32)
-        .execute(pool)
-        .await?;
+    mark_live_log_truncated_while(pool, run, idx, &always()).await?;
     Ok(())
+}
+
+/// [`mark_live_log_truncated`] while `holds` does: false, with nothing written, once it no longer
+/// does.
+pub async fn mark_live_log_truncated_while(
+    pool: &PgPool,
+    run: Uuid,
+    idx: u32,
+    holds: &Holds,
+) -> anyhow::Result<bool> {
+    let (pool, holds) = (pool.clone(), holds.clone());
+    // A task of its own, as `append_log`'s: its caller times it out.
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        hold_run(&mut tx, run).await?;
+        sqlx::query("update run_steps set log_truncated = true where run_id = $1 and idx = $2 and state = 'running'")
+            .bind(run)
+            .bind(idx as i32)
+            .execute(&mut *tx)
+            .await?;
+        commit_while(tx, &holds).await
+    })
+    .await?
 }
 
 /// Record a finished step. Once its log is in the blob store, its live chunks go.
 pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::Result<()> {
+    step_finished_while(pool, run, s, &always()).await?;
+    Ok(())
+}
+
+/// [`step_finished`] while `holds` does, in one transaction: false, with nothing written, once it
+/// no longer does.
+pub async fn step_finished_while(
+    pool: &PgPool,
+    run: Uuid,
+    s: &StepRecord,
+    holds: &Holds,
+) -> anyhow::Result<bool> {
+    let (pool, s, holds) = (pool.clone(), s.clone(), holds.clone());
+    // A task of its own, as `append_log`'s: its transaction ends whatever becomes of its caller.
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        hold_run(&mut tx, run).await?;
+        step_finished_in(&mut tx, run, &s).await?;
+        commit_while(tx, &holds).await
+    })
+    .await?
+}
+
+/// Make run `run`'s live record agree with its recorded `steps`, in the transaction that records
+/// the run: a recorded step whose row is missing or not done is written as recorded, and a row
+/// still `running` that the record does not have goes, with its live log. A worker whose lease
+/// fence lapsed while its claim still held skipped its live writes meanwhile (ADR 0053, decision
+/// 10), and the site shows `run_steps` before the attestation.
+pub(crate) async fn settle_steps(
+    conn: &mut PgConnection,
+    run: Uuid,
+    steps: &[StepRecord],
+) -> anyhow::Result<()> {
+    let done: Vec<i32> =
+        sqlx::query_scalar("select idx from run_steps where run_id = $1 and state = 'done'")
+            .bind(run)
+            .fetch_all(&mut *conn)
+            .await?;
+    for s in steps.iter().filter(|s| !done.contains(&(s.idx as i32))) {
+        step_finished_in(&mut *conn, run, s).await?;
+    }
+    let recorded: Vec<i32> = steps.iter().map(|s| s.idx as i32).collect();
+    sqlx::query(
+        "with gone as (delete from run_steps
+                       where run_id = $1 and state = 'running' and not (idx = any($2))
+                       returning idx)
+         delete from run_log_chunks where run_id = $1 and step_idx in (select idx from gone)",
+    )
+    .bind(run)
+    .bind(&recorded)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The writes of [`step_finished`], in the caller's transaction.
+async fn step_finished_in(
+    conn: &mut PgConnection,
+    run: Uuid,
+    s: &StepRecord,
+) -> anyhow::Result<()> {
     let log = s.log.as_ref();
     let incomplete = s.outputs.get("log_incomplete").and_then(|v| v.as_bool()) == Some(true);
     let truncated = incomplete
@@ -441,7 +599,7 @@ pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::
     .bind(truncated)
     .bind(stream_sha256)
     .bind(serde_json::to_value(&s.outputs)?)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     if let Some(l) = log {
         sqlx::query(
@@ -449,12 +607,12 @@ pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::
         )
         .bind(&l.sha256)
         .bind(l.stored_bytes as i64)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query("delete from run_log_chunks where run_id = $1 and step_idx = $2")
             .bind(run)
             .bind(s.idx as i32)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
     Ok(())
@@ -514,6 +672,84 @@ pub async fn live_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write of the live record whose writer's fence no longer holds when it would commit
+    /// leaves nothing: the fence is asked after the write's statements, right before its commit,
+    /// and a finished step's statements go together (ADR 0053, decision 10).
+    #[tokio::test]
+    async fn a_live_write_commits_only_while_its_fence_holds() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        sqlx::query("insert into environments (id, toolchain) values ('fence-test', 'test')")
+            .execute(&pool)
+            .await?;
+        let run = Uuid::new_v4();
+        create_run(&pool, run, None, None, "project", "qed", "fence-test").await?;
+        let (held, gone): (Holds, Holds) = (always(), std::sync::Arc::new(|| false));
+        let record = |pool: PgPool| async move {
+            let steps: Vec<(i32, String, bool)> = sqlx::query_as(
+                "select idx, state, coalesce(log_truncated, false) from run_steps
+                 where run_id = $1 order by idx",
+            )
+            .bind(run)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
+                "select data from run_log_chunks where run_id = $1 order by seq",
+            )
+            .bind(run)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            (steps, chunks)
+        };
+        assert!(
+            !step_started_while(&pool, run, 0, "build:test", StepKind::Build, &[], &gone).await?
+        );
+        assert_eq!(record(pool.clone()).await, (vec![], vec![]));
+        assert!(
+            step_started_while(&pool, run, 0, "build:test", StepKind::Build, &[], &held).await?
+        );
+        assert!(!append_log_while(&pool, run, 0, 1, b"gone", &gone).await?);
+        assert!(append_log_while(&pool, run, 0, 1, b"kept", &held).await?);
+        assert!(!mark_live_log_truncated_while(&pool, run, 0, &gone).await?);
+        let started = (
+            vec![(0, "running".to_string(), false)],
+            vec![b"kept".to_vec()],
+        );
+        assert_eq!(record(pool.clone()).await, started);
+        // A finished step with its log in the blob store: its row, the blob and the deletion of its
+        // live log commit together or not at all.
+        let mut step = crate::attestation::tests::sample().steps.remove(0);
+        let sha256 = crate::sha256_hex(b"log");
+        step.log = Some(crate::run::LogRef {
+            sha256: sha256.clone(),
+            bytes: 3,
+            stored_bytes: 3,
+            truncated: false,
+            stream_sha256: sha256.clone(),
+        });
+        let blob = |pool: PgPool, sha256: String| async move {
+            sqlx::query_scalar::<_, i64>("select count(*) from blobs where sha256 = $1")
+                .bind(sha256)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert!(!step_finished_while(&pool, run, &step, &gone).await?);
+        assert_eq!(record(pool.clone()).await, started);
+        assert_eq!(blob(pool.clone(), sha256.clone()).await, 0);
+        assert!(step_finished_while(&pool, run, &step, &held).await?);
+        assert_eq!(
+            record(pool.clone()).await,
+            (vec![(0, "done".to_string(), false)], vec![])
+        );
+        assert_eq!(blob(pool.clone(), sha256).await, 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn live_log_has_atomic_byte_and_chunk_limits() -> anyhow::Result<()> {

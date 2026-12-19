@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use resvg::{tiny_skia, usvg};
 
@@ -383,18 +383,34 @@ pub async fn site(State(st): State<Shared>) -> Response {
     }
 }
 
+/// `/og/t/{project}/{name}.png`, the old address of a theorem's picture.
 pub async fn theorem(
     State(st): State<Shared>,
     Path((project, file)): Path<(String, String)>,
 ) -> Response {
     let name = file.strip_suffix(".png").unwrap_or(&file).to_string();
-    let Ok(Some(t)) = qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await
-    else {
+    let found = qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await;
+    theorem_png(st, found.ok().flatten()).await
+}
+
+/// `/og/{address}/{name}.png`: the picture of the theorem at `/{address}/{name}`.
+pub async fn theorem_at(State(st): State<Shared>, uri: Uri) -> Response {
+    let path = uri.path().strip_prefix("/og").unwrap_or_default();
+    let Some(page) = path.strip_suffix(".png") else {
+        return (StatusCode::NOT_FOUND, "There is no such picture.").into_response();
+    };
+    let found = crate::pages::theorem::at_path(&st, page)
+        .await
+        .ok()
+        .flatten();
+    theorem_png(st, found).await
+}
+
+/// A listed theorem's picture; the site's for anything else.
+async fn theorem_png(st: Shared, t: Option<qed_core::read::theorems::TheoremDetail>) -> Response {
+    let Some(t) = t.filter(|t| qed_core::read::LISTED.contains(&t.status.as_str())) else {
         return site(State(st)).await;
     };
-    if !qed_core::read::LISTED.contains(&t.status.as_str()) {
-        return site(State(st)).await;
-    }
     let key = format!(
         "t:{}:{}",
         t.slug,
@@ -407,7 +423,7 @@ pub async fn theorem(
             .collect();
     let (owner, repo) = (
         qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        crate::pages::repository(&t.project_name, t.project_repo_url.as_deref()).0,
+        crate::pages::repository(&t.project_name, t.project_repo_url.as_deref()),
     );
     let place = match owner {
         Some((login, _)) => format!("{login} / {repo}"),

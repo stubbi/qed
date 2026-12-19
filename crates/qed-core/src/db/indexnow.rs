@@ -20,6 +20,8 @@ pub struct Claimed {
     queued_at: DateTime<Utc>,
     /// `project/Lean.Name`.
     pub slug: String,
+    /// The path of its page (`crate::address::theorem_path`).
+    pub path: String,
     /// Its page may be shown to search engines: the theorem and its project are public, and it was
     /// listed once. Only these are sent; a private theorem's name never leaves QED.
     pub public: bool,
@@ -27,7 +29,7 @@ pub struct Claimed {
 
 /// Claim at most `limit` queued theorems, oldest change first, for `lease_secs`.
 pub async fn claim(pool: &PgPool, limit: i64, lease_secs: i64) -> sqlx::Result<Vec<Claimed>> {
-    let rows: Vec<(Uuid, DateTime<Utc>, String, bool)> = sqlx::query_as(
+    let rows: Vec<(Uuid, DateTime<Utc>, String, String, String, bool)> = sqlx::query_as(
         "with c as (
              select q.theorem_id from indexnow_queue q
               where q.claimed_until is null or q.claimed_until < now()
@@ -39,7 +41,7 @@ pub async fn claim(pool: &PgPool, limit: i64, lease_secs: i64) -> sqlx::Result<V
             set claimed_until = now() + make_interval(secs => $2)
            from c, theorems t, projects p
           where q.theorem_id = c.theorem_id and t.id = q.theorem_id and p.id = t.project_id
-         returning q.theorem_id, q.queued_at, t.slug,
+         returning q.theorem_id, q.queued_at, t.slug, p.address, t.name,
                    t.visibility = 'public' and p.visibility = 'public'
                        and t.first_verified_at is not null",
     )
@@ -49,12 +51,15 @@ pub async fn claim(pool: &PgPool, limit: i64, lease_secs: i64) -> sqlx::Result<V
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(theorem_id, queued_at, slug, public)| Claimed {
-            theorem_id,
-            queued_at,
-            slug,
-            public,
-        })
+        .map(
+            |(theorem_id, queued_at, slug, address, name, public)| Claimed {
+                theorem_id,
+                queued_at,
+                slug,
+                path: crate::address::theorem_path(&address, &name),
+                public,
+            },
+        )
         .collect())
 }
 

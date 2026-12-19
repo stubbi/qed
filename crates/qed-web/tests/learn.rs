@@ -966,13 +966,13 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     let own = site.req("GET", &at, &[("cookie", &session)], None).await;
     assert!(own.body.contains("Only you see this"));
     assert_eq!(own.headers[header::CACHE_CONTROL], "private, no-store");
-    let profile = site.get("/noor/certificates").await;
+    let profile = site.get("/noor?tab=certificates").await;
     assert!(profile.body.contains("pf-badges"), "{}", profile.body);
     assert!(
         site.get("/noor")
             .await
             .body
-            .contains("href=\"/noor/certificates\"")
+            .contains("href=\"/noor?tab=certificates\"")
     );
     assert!(profile.body.contains(&format!("href=\"{at}\"")));
 
@@ -987,7 +987,7 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     assert!(hide.status.is_redirection());
     assert!(
         !site
-            .get("/noor/certificates")
+            .get("/noor?tab=certificates")
             .await
             .body
             .contains("pf-badges")
@@ -2075,7 +2075,7 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
         &findings,
         "",
         &trace(
-            "https://qedsquare.com/t/mathlib/Nat.Prime.two_le",
+            "https://qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
             "propext",
         ),
     )
@@ -2200,6 +2200,26 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     let v: Value = serde_json::from_str(&r.body)?;
     assert_eq!(v["error"], "no_entry", "{v}");
+
+    // A pasted address without its scheme names the entry on QED's own host only.
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace(
+            "qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+            "propext",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for elsewhere in [
+        "https://example.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+        "https://example.com/t/mathlib/Nat.Prime.two_le",
+    ] {
+        let r = post(&site, &findings, &guest, &trace(elsewhere, "propext")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{elsewhere}: {}", r.body);
+    }
 
     // Without the script, the result is a page.
     let page = post_form(&site, &findings, &guest, &trace(slug, "propext")).await;
@@ -2483,7 +2503,7 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
     assert!(b.contains("answered correctly on"), "{b}");
     assert!(
         b.contains(
-            r#"traced <a href="/t/mathlib/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
+            r#"traced <a href="/leanprover-community/mathlib4/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
         ),
         "{b}"
     );

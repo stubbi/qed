@@ -691,11 +691,12 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
     .unwrap();
     let a = app_seeded(&db.pool, |_| {}).await;
 
-    let page = a.get(&format!("/v/{vid}")).await;
+    let page = a.get(&format!("/runs/{vid}")).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
         page.body.contains(&format!(
-            "Reused from attestation <a href=\"/v/{earlier}\"><code>{from}</code></a>"
+            "Reused from attestation <a href=\"{}\"><code>{from}</code></a>",
+            qed_core::address::run_path(earlier)
         )),
         "{}",
         page.body
@@ -719,25 +720,23 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
     );
     assert_eq!(
         reused[0]["reused_from"]["url"],
-        format!("https://qedsquare.com/v/{earlier}")
+        format!(
+            "https://qedsquare.com{}",
+            qed_core::address::run_path(earlier)
+        )
     );
 
-    let page = a.get(&format!("/t/{slug}")).await;
+    // The theorem page leaves the reused module to its run's page, which it links.
+    let address = theorem_page(&db.pool, &slug).await;
+    let page = a.get(&address).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
         page.body
-            .contains("<dt>Reused</dt><dd><code>OMAStatements.S_1</code>")
-            && page.body.contains(&format!(
-                "<a href=\"/v/{earlier}\">attestation <code>ffffffffffff</code></a>"
-            )),
+            .contains(&format!("href=\"{}\"", qed_core::address::run_path(vid))),
         "{}",
         page.body
     );
-    assert!(
-        page.body
-            .contains("Later checks use the reused module if they run.")
-    );
-    let markdown = a.get(&format!("/t/{slug}.md")).await;
+    let markdown = a.get(&format!("{address}.md")).await;
     assert_eq!(markdown.status, StatusCode::OK);
     assert!(
         markdown
