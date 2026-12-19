@@ -72,4 +72,5 @@ class QualificationCI(unittest.TestCase):
         self.assertIn("!cancelled()", steps[upload]["if"])
         self.assertEqual(steps[bench]["env"]["SHA"], "${{ github.sha }}")
         self.assertEqual(steps[bench]["env"]["TAG"], "${{ steps.build.outputs.tag }}")
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        # packages: read only pulls the mirrored images and the pinned QED images from ghcr.io.
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "packages": "read"})

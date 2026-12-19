@@ -482,7 +482,7 @@
         head.firstChild.setAttribute("aria-hidden", "true");
         var secs = node("span", "", "");
         head.appendChild(secs);
-        head.appendChild(document.createTextNode(" A check takes a minute or two. You can keep editing."));
+        head.appendChild(document.createTextNode((c.state === "queued" && c.ahead_text ? " " + c.ahead_text : "") + " You can keep editing."));
         var list = node("ol", "lr-steps");
         phases(c).forEach(function (p) {
           var li = node("li", p[1] === "running" ? "now" : "");

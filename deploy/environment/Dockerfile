@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# syntax=ghcr.io/stubbi/qed-mirror/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The signed verifier supplies the exact Lean toolchain. The final image carries
 # only the built library; the worker and the fresh step pods mount its digest.
 ARG QED_VERIFY_IMAGE

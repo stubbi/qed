@@ -24,6 +24,13 @@
 # Each image's publish job runs it a second time inside its concurrency group, where an earlier
 # run may have published the tip already or main may have moved on.
 #
+# CI on the commit that failed only in GitHub's set-up of its jobs tested nothing: a runner, an
+# action or a service container image could not be had, and no step of a job's own failed. The
+# gate says so instead of blaming main (setup_failures). With RERUN_SETUP_FAILURES=true and on the
+# run's first attempt, it writes publish=false and rerun=<run id>, and the Images workflow reruns
+# the failed jobs once (scripts/rerun-ci.sh). Otherwise it fails and names the rerun command.
+# Either way the commit is published only after CI passed on it.
+#
 # A manual run (workflow_dispatch) or a re-run attempt is a request: it publishes even when nothing
 # changed or the last release failed, and it fails when it publishes nothing, so the request does
 # not vanish. The repository has no branch protection; this script is what keeps a commit that CI
@@ -169,6 +176,27 @@ required_jobs_passed() {
     '$required - [.[] | select(.conclusion == "success") | .name] | length == 0' <<<"$jobs" >/dev/null
 }
 
+# GitHub runs "Set up job" (a runner, the actions) and "Initialize containers" (the service
+# container images) before any step of the job's own. A job that failed in them, or that never got
+# a step, failed before the commit was tested. Prints each failed job and where it failed, and
+# succeeds, when every job of the run's latest attempt that did not pass failed that way. A job
+# with a failed step of its own, or one that was cancelled or timed out, is a failure of the
+# commit, and this fails.
+setup_failures() {
+  local jobs
+  jobs="$(gh api --paginate "repos/$REPO/actions/runs/$1/jobs?per_page=100" --jq '.jobs[]' | jq -s '.')" ||
+    return 1
+  jq -er '
+    def setup: IN("Set up job", "Initialize containers");
+    def failed_steps: [(.steps // [])[] | select(.conclusion == "failure") | .name];
+    def in_setup: .conclusion == "failure" and
+      (((.steps // []) | length) == 0 or (failed_steps | length > 0 and all(.[]; setup)));
+    [.[] | select(.conclusion | IN("success", "skipped", "neutral") | not)] as $failed
+    | if ($failed | length) > 0 and all($failed[]; in_setup) then
+        $failed | map("\(.name) (\(failed_steps | first // "before its first step"))") | join(", ")
+      else empty end' <<<"$jobs"
+}
+
 required_id="$(jq -r --arg w "$REQUIRED_WORKFLOW" '.[] | select(.name == $w) | .id' <<<"$runs")"
 required_jobs_passed "$required_id" ||
   fail "#$number merged without successful $REQUIRED_JOBS jobs in $REQUIRED_WORKFLOW."
@@ -211,9 +239,26 @@ if [[ "$conclusion" == cancelled &&
   "$(gh api "repos/$REPO/branches/$BASE" --jq .commit.sha)" != "$SHA" ]]; then
   skip "$REQUIRED_WORKFLOW on ${SHA:0:7} was cancelled for a newer commit on $BASE, which is published instead."
 fi
+id="$(jq -r .id <<<"$run")"
+if [[ "$conclusion" == failure ]] && where="$(setup_failures "$id")"; then
+  attempt="$(jq -r '.run_attempt // 1' <<<"$run")"
+  what="$REQUIRED_WORKFLOW on ${SHA:0:7} failed in GitHub's set-up of $where, before any step of its own ran: a runner, an action or a service container image could not be had. That is infrastructure. No test of ${SHA:0:7} ran, and none failed"
+  rerun="gh run rerun $id --failed -R $REPO"
+  # The rerun job of the Images workflow takes a manual run's request over: it starts Images
+  # again once the rerun passed.
+  if [[ "$attempt" == 1 && "${RERUN_SETUP_FAILURES:-}" == true ]]; then
+    [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "rerun=$id" >>"$GITHUB_OUTPUT"
+    echo "$what: $url"
+    summary "$what. Its failed jobs run once more ($url), and ${SHA:0:7} is published when they pass."
+    publish false
+  fi
+  [[ "$attempt" != 1 ]] ||
+    fail "$what: $url. Rerun its failed jobs: \`$rerun\`. Once they pass, CI's completion starts Images again."
+  fail "$what, again on attempt $attempt: $url. Rerun its failed jobs once the runner or the registry works again: \`$rerun\`. If they keep failing in set-up, check the job's service images and actions."
+fi
 [[ "$conclusion" == success ]] ||
   fail "$REQUIRED_WORKFLOW on ${SHA:0:7} ended with $conclusion: $url. Fix $BASE with a pull request; a revert is the fastest."
-required_jobs_passed "$(jq -r .id <<<"$run")" ||
+required_jobs_passed "$id" ||
   fail "$REQUIRED_WORKFLOW on ${SHA:0:7} has no successful $REQUIRED_JOBS jobs: $url."
 echo "ok: $REQUIRED_WORKFLOW passed on ${SHA:0:7}: $url"
 publish true

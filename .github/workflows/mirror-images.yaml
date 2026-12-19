@@ -1,0 +1,54 @@
+# Copies the third-party images that CI and Images pull to ghcr.io/stubbi/qed-mirror, byte for byte
+# and with the same digests (scripts/ci/mirrored-images.txt, scripts/mirror-images.sh). The jobs
+# then pull the copies with their own GITHUB_TOKEN, never anonymously from Docker Hub, ECR Public or
+# gcr.io, which refuse anonymous pulls past a limit.
+#
+# It runs on a pull request that moves a pin, so that the pull request's CI can pull the new copy.
+# The pull request's CI starts at the same time and may fail in set-up before the copy exists; rerun
+# its failed jobs once this run passed. A pull request from a fork gets no token that may push, and
+# main's run copies its pins after the merge. Any branch of this repository could run a workflow
+# with this permission anyway; the script copies only to ghcr.io/stubbi/qed-mirror and only pinned
+# digests, and every reference names the digest, so no run can change what a job pulls.
+name: Mirror images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/ci/mirrored-images.txt
+      - scripts/mirror-images.sh
+      - .github/workflows/mirror-images.yaml
+  pull_request:
+    paths:
+      - scripts/ci/mirrored-images.txt
+      - scripts/mirror-images.sh
+      - .github/workflows/mirror-images.yaml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mirror-images
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Copy the pinned images to ghcr.io
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # pushes ghcr.io/stubbi/qed-mirror/*
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      - name: Copy each image and check its digest
+        run: scripts/mirror-images.sh

@@ -7,13 +7,29 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,
 "Refusals"). New table `input_refusals`: one row per candidate's inputs (`candidate_id`,
-`input_generation`), policy and verifier, with the verification that was refused. The worker writes
-it in the transaction that records the run, and ends the job instead of trying it again. The fault
-sweep leaves out a candidate whose current inputs have a row under the input policy and its own
-verifier. On `registry_package_capture_retries`, the new state and outcome `refused`: a capture
-the capture policy refused, final for its row, which is never scheduled again. Writer: worker. No
-verdict, run, candidate or attestation changes. The previous binary reads neither and runs refused
-candidates again, as before.
+`input_generation`) and policy, with the verifier and the verification of the latest refusal. A
+refusal under a new verifier replaces the row, so the table holds at most one row per inputs and
+policy. The worker writes it in the transaction that records the run, and ends the job instead of
+trying it again. The fault sweep leaves out a candidate whose current inputs have a row under the
+input policy and its own verifier. On `registry_package_capture_retries`, the new state and outcome
+`refused`: a capture the capture policy refused, final for its row, which is never scheduled again.
+Writer: worker. No verdict, run, candidate or attestation changes. The previous binary reads
+neither and runs refused candidates again, as before.
+
+## 0438_interactive_jobs.sql (engine, 19 Dec 2026)
+
+- New partial index `jobs_verify_ended` on `jobs (finished_at) include (priority)` for verify jobs
+  that ended (`done` or `failed`): the claim reads whether the last one was interactive
+  (`jobs::BATCH_TURN`) in one backward step. Built first, in the migration's transaction, as
+  `jobs_running_group`: writes to `jobs` wait for the build, and the migration holds that lock
+  before the row locks of the update, so a draft sent meanwhile cannot deadlock with it. A test
+  fails when the read scans the ended jobs.
+- Queued verify jobs that a person waits for move to priority -100
+  (`jobs::INTERACTIVE_PRIORITY`): the jobs `native::enqueue` queued (`payload.via` `native`) and
+  course checks (`payload.course` true). Course checks were queued at 300 and drafts at 100.
+  Running and ended jobs, and a sweep's or a retry's job of a draft, keep their priority. A job
+  already below zero is left alone, so a second run changes nothing. Only queued verify jobs are
+  read, about 7,900 in production. No verdict, run or candidate changes. Writer: worker and site.
 
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 

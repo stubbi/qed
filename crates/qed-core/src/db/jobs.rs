@@ -65,11 +65,67 @@ pub struct Job {
     pub max_attempts: i32,
 }
 
+/// The priority of a verify job that a person waits for at the screen: a course check, or a draft
+/// sent from the workspace, the API or the MCP server (`native::enqueue`). A priority below zero
+/// marks a job interactive. Batch work is queued at zero or more, from 50 for an operator's
+/// `submit-project` to 300 for a sweep job; the registry's at 100. `prioritize-batch` takes 0 to
+/// 1000. Interactive jobs are claimed first, except for one turn of batch work ([`BATCH_TURN`]).
+pub const INTERACTIVE_PRIORITY: i32 = -100;
+
+/// The priority of a sender's interactive verify job past their share: after every job within
+/// its sender's share, and still before all batch work. A share is the jobs one sender may have
+/// queued or running at [`INTERACTIVE_PRIORITY`] at once: three for a draft's owner
+/// (`native::OWNER_SHARE`), two for a learner (`learn::LEARNER_SHARE`). So one sender cannot
+/// push every other person's checks back. Not batch priority: elastic claims order batch work
+/// across classes by ready time, so a job at 0 would wait behind the older registry backlog.
+pub const OVERFLOW_PRIORITY: i32 = -50;
+
+/// The priority of a sender's next interactive verify job, who has `active` of them queued or
+/// running at a priority below zero, with a share of `share` ([`OVERFLOW_PRIORITY`]).
+pub fn share_priority(active: i64, share: i64) -> i32 {
+    if active < share {
+        INTERACTIVE_PRIORITY
+    } else {
+        OVERFLOW_PRIORITY
+    }
+}
+
+/// The interactive verify jobs queued or running, with their payloads (SQL, a subquery): read
+/// along `jobs_ready` and `jobs_running_kind`, so its cost follows the interactive jobs and not
+/// the batch backlog. A sender's share counts its rows.
+macro_rules! interactive_active {
+    () => {
+        "(select payload from jobs where state = 'queued' and kind = 'verify' and priority < 0
+          union all
+          select payload from jobs where state = 'running' and kind = 'verify' and priority < 0)"
+    };
+}
+pub(crate) use interactive_active;
+
+/// Verify jobs of drafts that a site of the release before interactive checks queued as batch
+/// work: course checks at 300, drafts at 100. Migration 0438 moved those queued when it ran, but
+/// old site pods serve until the new ones are ready (docs/deployment.md, "Migrations"), so the
+/// worker runs this again for the first hour after it starts. Every job a site queues says `via:
+/// native` and is small; no job of this release says so at zero or more, so this never undoes a
+/// share. A sweep's job of a draft keeps its priority even when a resend marked it a course job.
+/// Idempotent; it reads the small jobs that are queued as batch work.
+pub const RAISE_EARLIER_DRAFTS: &str = "update jobs set priority = -100, updated_at = now()
+    where state = 'queued' and kind = 'verify' and cost_class = 'S' and priority >= 0
+      and payload->>'via' = 'native'";
+
+/// Run [`RAISE_EARLIER_DRAFTS`]; returns how many jobs moved.
+pub async fn raise_earlier_drafts(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(RAISE_EARLIER_DRAFTS)
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
 #[derive(Debug, Clone)]
 pub struct NewJob<'a> {
     pub kind: &'a str,
     pub payload: Value,
-    /// Lower runs first.
+    /// Lower runs first; below zero is [`INTERACTIVE_PRIORITY`]'s band.
     pub priority: i32,
     pub idempotency_key: Option<String>,
     pub run_after: Option<DateTime<Utc>>,
@@ -128,7 +184,7 @@ pub async fn enqueue_new(pool: &PgPool, job: NewJob<'_>) -> anyhow::Result<(Uuid
 
 /// Claim the next ready job of one of `kinds` and cost `classes` for `worker`, with a lease of
 /// `lease_secs`. Cheaper classes go first at equal priority, so one large project never holds up
-/// the small ones.
+/// the small ones. Interactive jobs go first ([`INTERACTIVE_PRIORITY`]).
 pub async fn claim(
     pool: &PgPool,
     worker: &str,
@@ -149,6 +205,23 @@ async fn lock_claim(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// Whether batch verify work goes before interactive work in this claim: no batch verify job
+/// runs, and the verify job that ended last was interactive (SQL, a boolean). Otherwise
+/// interactive jobs go first. A stream of interactive jobs then keeps batch work at no run for at
+/// most the one interactive job that ends next, and an interactive job waits for at most one
+/// batch job to end. Batch work that cannot be claimed leaves the slot to interactive work. The
+/// end is the job's, not its run's: a job can end without a run, and a fault retried is no end.
+/// The running verify jobs are few, and the last end is one backward read of `jobs_verify_ended`.
+pub const BATCH_TURN: &str = "select not exists (
+        select 1 from jobs where state = 'running' and kind = 'verify' and priority >= 0)
+    and coalesce((select priority < 0 from jobs
+                  where kind = 'verify' and state in ('done', 'failed') and finished_at is not null
+                  order by finished_at desc limit 1), false)";
+
+async fn batch_turn(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(BATCH_TURN).fetch_one(&mut **tx).await
 }
 
 // Choose the eligible queue before scanning it. When verify jobs cannot be claimed, the extra
@@ -174,10 +247,12 @@ macro_rules! claim_sql {
 
 const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
+const CLAIM_BATCH: &str = claim_sql!("and priority >= 0");
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
-/// run ([`claim_group`]). `None` sets no budget. Other kinds are claimed either way.
+/// run ([`claim_group`]). `None` sets no budget. Other kinds are claimed either way. On batch
+/// work's turn ([`BATCH_TURN`]) a batch job goes first, and an interactive one when there is none.
 pub async fn claim_within(
     pool: &PgPool,
     worker: &str,
@@ -189,30 +264,38 @@ pub async fn claim_within(
     let mut tx = pool.begin().await?;
     // An unbounded fixed-class claim also participates in the shared lock.
     lock_claim(&mut tx).await?;
-    let statement = if let Some(budget) = verify_budget {
+    let within = if let Some(budget) = verify_budget {
         // Read the count after the lock, so it sees every claim committed under it.
-        let within: bool = sqlx::query_scalar(
+        sqlx::query_scalar(
             "select count(distinct coalesce(run_group, id)) < $1 from jobs
              where state = 'running' and kind = 'verify'",
         )
         .bind(budget)
         .fetch_one(&mut *tx)
-        .await?;
-        if within {
-            CLAIM_ANY
-        } else {
-            CLAIM_WITHOUT_VERIFY
-        }
+        .await?
     } else {
-        CLAIM_ANY
+        true
     };
-    let row = sqlx::query(statement)
-        .bind(worker)
-        .bind(kinds)
-        .bind(lease_secs as f64)
-        .bind(classes)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let statements: &[&str] = if !within {
+        &[CLAIM_WITHOUT_VERIFY]
+    } else if kinds.iter().any(|k| k == "verify") && batch_turn(&mut tx).await? {
+        &[CLAIM_BATCH, CLAIM_ANY]
+    } else {
+        &[CLAIM_ANY]
+    };
+    let mut row = None;
+    for &statement in statements {
+        row = sqlx::query(statement)
+            .bind(worker)
+            .bind(kinds)
+            .bind(lease_secs as f64)
+            .bind(classes)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if row.is_some() {
+            break;
+        }
+    }
     tx.commit().await?;
     claimed_job(row)
 }
@@ -2192,3 +2275,6 @@ mod tests {
 
 #[cfg(test)]
 mod elastic_tests;
+
+#[cfg(test)]
+mod interactive_tests;
