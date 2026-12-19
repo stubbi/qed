@@ -285,6 +285,31 @@ headlines; "seamless", "robust", "leverage", "delve", "unlock", "empower", "elev
 "journey", "at its core", "it's worth noting", "whether you're … or …", "game-changer",
 "cutting-edge", "comprehensive", "powerful". Grep for them before a change is done.
 
+## Design consistency
+
+Every page looks and behaves as one site. [design.md](design.md#design-system) records the design
+system: colour tokens, radii, control sizes, page heads, sections, lists, tabs, notices and
+squares. The landing, the profile, the signed-in home and the record pages set the pattern for
+anything it does not settle.
+
+- Build from what exists. A new page uses the document shell and one of the page heads in
+  design.md. A new control, list or box reuses an existing class or pattern before it gets its own.
+- Colours come from the tokens. Rules use `var(--…)`, never a raw value that a token holds. A new
+  colour becomes a token, with its contrast checked, in the change that adds it.
+- Radii are 0 for the square, 2 px for controls, 3 px for containers and 50 % for avatars and the
+  activity grid. Nothing else, and no fully rounded pills.
+- Controls are 32, 36, 44 or 48 px tall, as design.md assigns them; the header search is 30 px. One primary action per view,
+  light; every other button outlined.
+- A change that adds or alters a visual pattern updates design.md in the same pull request. A
+  mockup is not a decision until design.md records it. When a mockup and design.md disagree,
+  design.md wins until the user decides otherwise.
+- Sessions or agents that work on pages at the same time say which templates and selectors they
+  own, and do not edit each other's until those merge.
+- `crates/qed-web/tests/design.rs` fails on a radius outside the set and on a token's value written
+  into a rule instead of its variable. Fix the rule, never the test. A new token joins its list.
+- Review every visual change against design.md at 390 and 1280 px, with the keyboard, beside one
+  reference page. Report differences from the reference as findings.
+
 ## Brand
 
 The mark is the word QED followed by a solid square, the end-of-proof sign (∎). The square is the one
