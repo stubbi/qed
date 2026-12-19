@@ -196,8 +196,8 @@ fn proof_markdown(state: &Shared, p: &ProofPage) -> String {
     }
     md.push_str("\n\nQED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.\n\n");
     md.push_str(&format!(
-        "## Statement\n\n```lean\n{}\n```\n\n",
-        p.statement
+        "## Statement\n\n{}\n\n",
+        crate::render::md_fence("lean", &p.statement)
     ));
     md.push_str(&format!(
         "## Axioms\n\n{}\n\n",
@@ -216,7 +216,7 @@ fn proof_markdown(state: &Shared, p: &ProofPage) -> String {
         for l in links {
             md.push_str(&format!(
                 "- [{}]({}): {}\n",
-                l.name,
+                crate::render::md_link_text(&l.name),
                 state.cfg.url(&crate::native::markdown_path(&l.href)),
                 l.status.to_lowercase()
             ));

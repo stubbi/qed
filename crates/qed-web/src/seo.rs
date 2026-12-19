@@ -312,10 +312,10 @@ async fn sitemap_releases(st: Shared, file: &str) -> Response {
     let i = n - 1;
     // The first shard is open at its start, as for profiles.
     let from = match bounds.get(i) {
-        Some((a, b)) if i > 0 => (a.as_str(), b.as_str()),
-        _ => ("", ""),
+        Some((a, o)) if i > 0 => (a.as_str(), *o),
+        _ => ("", 0),
     };
-    let to = bounds.get(i + 1).map(|(a, b)| (a.as_str(), b.as_str()));
+    let to = bounds.get(i + 1).map(|(a, o)| (a.as_str(), *o));
     let pages = match qed_core::db::native::sitemap_pages(&st.db, from, to, SITEMAP_MAX).await {
         Ok(p) => p,
         Err(_) => {

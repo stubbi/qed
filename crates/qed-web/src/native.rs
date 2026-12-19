@@ -595,7 +595,10 @@ fn release_markdown(state: &AppState, p: &ReleasePage) -> String {
         p.toolchain, p.digest
     ));
     if let Some(c) = &p.citation {
-        md.push_str(&format!("- Formalizes: {}\n", c.locator));
+        md.push_str(&format!(
+            "- Formalizes, as the author says: {}\n",
+            c.locator
+        ));
     }
     md.push_str(&format!(
         "- Source: {}\n- Evidence: {}\n\n## Theorems\n\n",
@@ -609,15 +612,15 @@ fn release_markdown(state: &AppState, p: &ReleasePage) -> String {
             (false, _) => "conditional".into(),
         };
         md.push_str(&format!(
-            "### [{}]({})\n\nStatus: {status}.{}\n\n```lean\n{}\n```\n\n",
-            t.name,
+            "### [{}]({})\n\nStatus: {status}.{}\n\n{}\n\n",
+            crate::render::md_link_text(&t.name),
             state.cfg.url(&markdown_path(&p.theorem_path(&t.name))),
             if t.axioms.is_empty() {
                 String::new()
             } else {
                 format!(" Axioms: {}.", t.axioms.join(", "))
             },
-            t.statement
+            crate::render::md_fence("lean", &t.statement)
         ));
     }
     md
@@ -757,6 +760,7 @@ pub(crate) async fn download(
 /// which must be the project's; without it, the latest. QED projects are private until a release
 /// is published, so `qed_core::read::resolve` does not find them. `None` when the path names no
 /// such page.
+///
 /// A last segment ending in `.md`, or `Accept: text/markdown`, asks for the page's Markdown copy,
 /// when the name without `.md` is the one that exists.
 pub(crate) async fn at_path(
@@ -794,15 +798,17 @@ pub(crate) async fn at_path(
         return Some(page(state, &address, id, as_markdown).await);
     }
     let mut name = rest.join("/");
-    if let Some(stem) = name.strip_suffix(".md") {
-        let names = match native::release(&state.db, id).await {
-            Ok(r) => r.map(|r| r.results.into_iter().map(|t| t.name).collect::<Vec<_>>()),
-            Err(_) => None,
-        }
-        .unwrap_or_default();
-        if !names.contains(&name) && names.iter().any(|n| n == stem) {
-            name = stem.to_string();
-            as_markdown = true;
+    if let Some(stem) = name.strip_suffix(".md").map(str::to_string) {
+        let listed = |n: String| async move { native::release_lists(&state.db, id, &n).await };
+        match (listed(name.clone()).await, listed(stem.clone()).await) {
+            (Ok(false), Ok(true)) => {
+                name = stem;
+                as_markdown = true;
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                return Some(crate::pages::PageError::Db(error).render(state, uri.path()));
+            }
+            _ => {}
         }
     }
     Some(crate::proof_graph::page(state, &address, id, &name, as_markdown).await)

@@ -16,9 +16,9 @@ use crate::metrics::Metrics;
 use crate::og::OgCache;
 use crate::ratelimit::RateLimiter;
 
-/// The first page of a sitemap shard of QED's own releases: a project address and a theorem name,
-/// empty for the release page.
-pub type ReleaseBound = (String, String);
+/// The first page of a sitemap shard of QED's own releases: a project address and an ordinal, 0
+/// for the release page.
+pub type ReleaseBound = (String, i64);
 
 /// Everything a handler needs.
 pub struct AppState {

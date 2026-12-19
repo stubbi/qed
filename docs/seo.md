@@ -39,7 +39,8 @@ Runs carry no type of their own: they are evidence for a theorem page.
 ## Sitemaps
 
 `/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, Explore, About, Press, Connect and the
-course), `/sitemaps/profiles-{n}.xml` and `/sitemaps/theorems-{n}.xml`. A profile is listed when QED
+course), `/sitemaps/profiles-{n}.xml`, `/sitemaps/theorems-{n}.xml`, `/sitemaps/projects-{n}.xml`
+and `/sitemaps/releases-{n}.xml`. A profile is listed when QED
 verified a result of its projects, the same rule as its `noindex`; each profile file is a range of
 handles that held 45,000 profiles when the files were cut. Each shard is a range of listed
 theorem ids that held 45,000 theorems when the shards were cut, so a theorem stays in the same file
@@ -49,9 +50,13 @@ minutes so that the index and its shards agree. Every theorem URL has a `lastmod
 `/sitemaps/projects-{n}.xml` lists the project pages QED indexes. `/sitemaps/releases-{n}.xml`
 lists QED's own projects: the latest release of each, the one its bare address shows, at the
 address pinned with `?release=` that its canonical names, then each theorem in it, with the
-release's date as `lastmod`. A withdrawn release leaves the file. Older releases keep their
-addresses but are not listed, so each theorem has one listed page. Both page kinds have Markdown
-copies at the path with `.md` before the query, or with `Accept: text/markdown`.
+release's date as `lastmod`. When the latest release is withdrawn, the project leaves the file,
+even if an older release was not withdrawn. Older releases keep their addresses but are not listed,
+so each theorem has one listed page. Rows are keyed by address and the theorem's place in the
+release, and a shard reads only the projects in its range. Release pages and the theorem pages in
+them have Markdown copies at the path with `.md` before the query, or with
+`Accept: text/markdown`. A name that itself ends in `.md` keeps its page; its copy then needs the
+`Accept` header.
 
 ## Feeds
 
