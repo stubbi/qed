@@ -1,20 +1,19 @@
 # 0056: Check submitted declarations against the registry
 
-Status: proposed, 19 Dec 2026, revised the same day after review rounds 1 to 3, for the owner's
-decision on library images and with his answer to question 1 (below). Touches verdict soundness and
-the trust boundary (decisions 1 to 8, 12 and 13): the owner (stubbi) reviews it, and so does a
-second reviewer: "A change that touches the boundary gets a second reviewer" (AGENTS.md:110).
+Status: accepted, 19 Dec 2026, by the owner (stubbi), with his answers to questions 1 to 7 of "For
+the owner". Revised the same day after review rounds 1 to 3 and for his decision on library images.
+Touches verdict soundness and the trust boundary (decisions 1 to 8, 12 and 13), so a second
+reviewer reviewed it in every round, as AGENTS.md ("Architecture") requires.
 
-**Preconditions.** AGENTS.md principle 1 makes an entry public only after "a sandboxed build, an
+**Preconditions.** AGENTS.md principle 1 made an entry public only after "a sandboxed build, an
 export of the compiled environment, a replay through every kernel QED runs, and an axiom check". On
-this path QED builds nothing: the submitter sends the export. Every entry this record would make
-public, and every lookup that finds one, needs principle 1 amended first. The owner decided that
-amendment on 19 Dec 2026: "yes, we must not rely on compilation but we still run checks. i
-understand that makes all the difference to have QED scalable". The wording is question 1 of "For
-the owner". It must become one wording with ADR 0058's sentence on the library before it lands in
-AGENTS.md, which this pull request does not edit. This record also rests on ADR 0058, which has no
-accepted text yet. Work 2 to 12 wait for the owner's acceptance of this record and of ADR 0058, and
-for AGENTS.md to carry the amended principle 1.
+this path QED builds nothing: the submitter sends the export. Every entry this record makes public,
+and every lookup that finds one, needs principle 1 amended. The owner decided that amendment on 19
+Dec 2026: "yes, we must not rely on compilation but we still run checks. i understand that makes
+all the difference to have QED scalable". AGENTS.md carries it with this record's acceptance, as
+one wording with ADR 0058's sentence on the library (question 1 of "For the owner"). This record
+also rests on ADR 0058, which has no accepted text yet. Work 2 to 12 wait for the owner's
+acceptance of ADR 0058.
 
 **The library is taken as given.** The owner decided on 19 Dec 2026 that Formal Conjectures and
 Mathlib can be trusted as given ("we can trust them. no need to re verify them"). ADR 0058 (pending,
@@ -68,7 +67,8 @@ Left to Solve's main one.
 
 **The direction.** The owner's words, 19 Dec 2026: "we don't need compilation but only verification
 and once verified can add it to our registry again and use the registry as lookup for future
-verifications as well".
+verifications as well". Answering question 2 the same day, he added: "QED is a verification
+service, not a compilation service and has always been so".
 
 **What a check costs today.** Measured on 19 Dec 2026:
 
@@ -331,7 +331,7 @@ shows:
   counted kernels. A definition of the same submission or of an entry is marked as such and
   shown with its value, since a statement about it says something about that definition only;
 - its axioms, the counted kernels that accepted it, the environment, the date of the run;
-- the source as decision 7 decides.
+- the source as submitted (decision 7).
 
 Nothing on the page says that the statement is a known problem's.
 
@@ -524,7 +524,8 @@ measured pair). A mode that loads a trusted closure without checking it is a cha
 under ADR 0052 decision 3's gate (Left open).
 
 **Advisory kernels and the comparator** run on a closure export that trusted code assembles in the
-same way, as in ADR 0055 decision 5 step 5. When they run is an owner question (decision 10).
+same way, as in ADR 0055 decision 5 step 5. They run before every listing (decision 10, owner
+question 4).
 
 ### 6. Registry entries
 
@@ -636,44 +637,27 @@ key, and ADR 0055 decision 7, under which reuse starts again at every release. H
 carry across verifier releases, since they are bound to kernel binaries and the trusted checks run
 again under the current verifier. Requests with `fresh: true` and sweeps take neither kind of reuse.
 
-Every check that passes on the compile path (decision 9) registers its checked declarations as
-entries too, but only in environments that `QED_EXPORT_CHECKS` names (Work 11). Its delta export
-goes through the export input of decision 5 in the same run, so every entry's lines are lines both
-counted kernels read under rules 1 to 4. When a counted kernel's export input exits non-zero there,
-the run makes no entries, an alert fires, and the run keeps the verdict its module replay gave.
+Only runs of this kind make entries, so every entry's lines are lines both counted kernels read
+under rules 1 to 4. The compile path is not extended to make them (decision 9).
 
 ### 7. Source and listings (owner question 2)
 
-The amendment of principle 1 (owner question 1, decided) is what lets entries of this path be public
-at all, under every option below. This decision says only how a listing shows the source. The
-verdict is about the term. A listing can treat the source in one of three ways:
+The amendment of principle 1 (owner question 1) is what lets entries of this path be public. The
+verdict is about the term, and the statement on the page is the one QED prints from the export
+(decision 3). The owner decided on 19 Dec 2026 that the page shows the source (owner question 2):
 
-- **A. QED compiles the source before listing.** A compile run follows the check in batch room. The
-  listing waits until its export gives the same entries. Each listed result then costs a compile, at
-  the compile path's cost and pace (ADR 0055: about 1.25 s of elaboration and 2.4 s of import under
-  gVisor for the measured pair, more in batch).
-- **B. The source is shown as the author's, with a mark of its own.** The page says that QED checked
-  the term the author's export holds and did not compile this text. The statement on the page is the
-  one QED prints from the export, as today.
-- **C. No source is shown.** The page shows the term only.
-
-Under every option a page says that QED compiled a source only for a compile run of QED's that
-built that exact source, by its SHA-256, in a sandbox, and whose delta export gives the same entries
-(`entry_sha256`). Entries that match the compile of another source never give that mark.
-
-B puts text the submitter wrote on an indexed page that says verified. That text can say anything:
-comments, a docstring, a prose statement that differs from the term.
-
-C has a cost for imports. A client that imports an entry compiles its own proof against the entry's
-source, under the Lean module name the registry module records (ADR 0057, proposed, "Entries").
-Under C, and under B outside the author's own view, no other account can import a public entry
-until a page shows its source. The submitter can, since it holds the source: Left to Solve's pull
-requests import the challenges it submitted itself.
-
-Recommendation: C on public pages. A compile of that exact source in spare room, at the lowest
-priority as ADR 0052 decision 8's strengthen pass runs, upgrades the page to A's mark and shows the
-source once its delta export gives the same entries. B only in the submitting account's own
-signed-in view, which is not indexed. The owner decides.
+- A public page shows the submitter's source as submitted. QED does not compile it: there is no
+  compile in spare room and no mark that a later compile adds.
+- As principle 1 says, the page says which of the two the export was, and says that QED compiled a
+  source only when QED built that exact source. An entry of this path comes from the submitter's
+  export, so its page never says that QED compiled its source.
+- Any account can import a public entry as soon as it is listed. An importer compiles its own proof
+  against the entry's source, under the Lean module name the registry module records (ADR 0057,
+  proposed, "Entries"), and the page and the API give that source. QED checks the importer against
+  the entry's stored lines, never against the source (decision 5). A source that does not give the
+  entry's declarations can cost an importer a refusal or a fail, never a wrong pass: a type that
+  differs is refused at intake as an environment mismatch (decision 2), and a proof that relied on
+  another value fails in the counted kernels.
 
 ### 8. Sandbox (owner question 3, with the second reviewer)
 
@@ -706,25 +690,27 @@ for the measured pair's modules, and `import Mathlib` 8.84 s against 3.55 s (ADR
 the runners). The check of the new declarations is 0.02 to 0.2 s either way. A slot imports before
 its lease, so runsc costs refill CPU, which is capacity, and adds little to the answer's time.
 
-Recommendation: (a) for the first release. (c) is rejected for checks of several accounts, since
-ADR 0046 accepted nested sandboxes only for one account's private items. Work 1 measures the refill
-CPU on a Lean node. If it binds (decision 10), (b) gets an ADR of its own with the second reviewer.
-The owner decides.
+Decided (owner question 3): (a), runsc (gVisor) as today. (c) is rejected for checks of several
+accounts, since ADR 0046 accepted nested sandboxes only for one account's private items. Work 1
+measures the refill CPU on a Lean node. If it binds (decision 10), (b) needs an ADR of its own with
+the second reviewer.
 
 ### 9. Where compiling stays
 
+QED is a verification service (Context). Its existing compile path stays only for what already uses
+it, and this record does not extend it:
+
 - **The /learn course.** People type source in the browser. ADR 0055's warm build sandboxes and its
   steps for a course file stay.
-- **Source-only backfills, once.** Left to Solve's 66,260 pairs exist as source. QED compiles each
-  once in batch, in ADR 0046's pair groups (one account's private items), exports the delta in the
-  sandbox, and checks it through the export input in the same compile run (decision 12, Work 11).
-  The cohort has 61,844 distinct challenge module keys (ADR 0046). Each becomes a registry module
-  once, with its statement entries, and the solutions' checked declarations become entries. These
-  are compile runs, so their pages may say that QED compiled the source (decision 7). After the
-  backfill, Left to Solve sends exports.
 - **Clients that send only source.** They keep the compile path, at its cost.
 - **Sources this path refuses** for axioms or unsafe declarations (decision 4) take the compile path
   and today's listing rules.
+
+**The backfill.** Left to Solve's 66,260 pairs and the cohort's 61,844 distinct challenge module
+keys (ADR 0046) come to this path as submissions of this kind (Work 11). Their exports may come from
+a compile outside QED's verification service. Each challenge module becomes a registry module once,
+with its statement entries, and the solutions' checked declarations become entries. Their pages
+show the source as submitted (decision 7).
 
 ### 10. Capacity
 
@@ -755,9 +741,9 @@ request brings is not measured (Work 1).
   that is 128,104 checks, about 42,700 an hour. At 8 s that is about 95 cores: 9 nodes at full use
   and 15 at 60%, within 16. These figures leave the advisory kernels out; under option (a) below
   they add about 37 s a check. In ten minutes the same checks need about 1,710 cores, about 152
-  cpx52 nodes, which is why the owner accepted 3 hours. The backfill of decision 9 compiles instead.
-  At the compile path's 16 s a pair (ADR 0055), its pairs alone need about 98 cores for 3 hours; the
-  compile cost of the challenge modules is not measured.
+  cpx52 nodes, which is why the owner accepted 3 hours. The backfill of decision 9 takes this path,
+  so these are its figures. They leave out the compile that makes its exports, which may run
+  outside QED's verification service.
 - **A challenge that imports all of Mathlib** costs 8.6 s of CPU per import on the runners (ADR
   0055), about 31 s per check on cpx52. 24,000 an hour then need about 207 cores, more than the 180
   allocatable on 16 nodes. Refill imports bind. What lifts them: a lighter sandbox (decision 8; the
@@ -790,7 +776,7 @@ request brings is not measured (Work 1).
 Left to Solve at 100x sends about 6.7 checks a second, and up to 12.9 with challenges. At the
 0.69 s target below that is 4.6 and 8.9 in flight on average, before any spread in time, against a
 cap of 4. So for this kind the cap is a setting per account, 4 by default, and the owner sets a
-client's cap.
+client's cap. The owner decided this on 19 Dec 2026.
 
 **Advisory kernels (owner question 4).** The five v4.36 export kernels cost about 21 s of CPU per
 pair on the runners (ADR 0055: 4.2 s each), about 37 s on cpx52. Today's 240 pull requests an hour
@@ -820,11 +806,11 @@ options:
   kernels. Their CPU per check would then be mostly their own load of the closure; how much is not
   measured. It changes each advisory kernel, each under ADR 0052 decision 3's gate.
 
-Recommendation: (a) now, since today's traffic needs 2.5 to 4.8 cores for them. ADR 0046 recorded
-that the owner did not approve counted kernels alone for the cohort, and (a) changes nothing there.
-When the oldest run with a counted result and no seal is more than an hour old, (d), kernel by
-kernel through the gate. (b) only with the further amendment of principle 1 and that same measured
-trigger.
+Decided (owner question 4): (a) now, since today's traffic needs 2.5 to 4.8 cores for them. ADR 0046
+recorded that the owner did not approve counted kernels alone for the cohort, and (a) changes
+nothing there. When the oldest run with a counted result and no seal is more than an hour old, QED
+switches to (d), each advisory kernel once its change has passed ADR 0052 decision 3's gate. (b)
+and (c) are not used.
 
 **Targets.** For a check in the lane with a ready slot, in times on the runners, provisional until
 Work 1 and the steps that measure them. On cpx52 the CPU-bound phases take about 1.7 times as long
@@ -903,11 +889,8 @@ A batch run of this kind has no build step and no export step. The attestation n
 batch run's verdict rule is the lane's (decision 5, Independence), and Qualification requires the
 same verdicts from both.
 
-The backfill (decision 9) is not a run of this kind. Its runs are compile runs: they build the
-source and export the delta in the sandbox, as the compile path does today, and their kernel steps
-then read that delta through the same export input in the same run (decision 6), with the compile
-path's step limit, in environments that `QED_EXPORT_CHECKS` names. Work 11 makes that change to the
-compile path.
+The backfill (decision 9) is made of runs of this kind, under decision 4's kernel time. The compile
+path is not changed for it.
 
 ### 13. A kernel change does not hold entries back
 
@@ -970,12 +953,13 @@ refuses it. There is no mixed case of an entry that counts only in E beside one 
 
 ## For the owner
 
-Question 1 is decided. Questions 2 to 7 are open; each states its costs and a recommended answer.
+The owner decided all seven questions on 19 Dec 2026 and accepted this record. Each question keeps
+the options and costs it stated, followed by his answer.
 
 1. **Amend AGENTS.md principle 1. Decided on 19 Dec 2026.** This is the precondition of the whole
-   record. Today it reads: "An entry is public only after a QED verification passed: a sandboxed
+   record. Before, it read: "An entry is public only after a QED verification passed: a sandboxed
    build, an export of the compiled environment, a replay through every kernel QED runs, and an
-   axiom check." Proposed:
+   axiom check." The decided wording:
 
    > 1. **Only what we verified.** An entry is public only after a QED verification passed: an
    >    export of its declarations, made by a sandboxed build of the source or sent by the
@@ -987,68 +971,77 @@ Question 1 is decided. Questions 2 to 7 are open; each states its costs and a re
 
    The owner's answer: "yes, we must not rely on compilation but we still run checks. i understand
    that makes all the difference to have QED scalable". The alternative was to leave principle 1 as
-   it is, so that this path answered private checks only. The wording above stays as proposed.
-   Before it lands in AGENTS.md it must become one wording with ADR 0058's sentence on the library:
-   "Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
-   build time; QED's counted kernels do not check them again (ADR 0058)."
-2. **Decision 7, how a listing shows the source.** A: QED compiles the source before listing. B: the
-   source as the author's, with a mark of its own. C: no source. Recommended: C on public pages,
-   upgraded to A's mark with the source shown once a compile in spare room of that exact source (by
-   SHA-256) gives the same entries; B only in the submitting account's own signed-in view. The cost:
-   under C, and under B outside the author's view, no other account can import a public entry until
-   its page shows the source, since an importer compiles against it (decision 7; ADR 0057,
-   "Entries"). The submitter can. A spare-room compile that never runs leaves the entry importable
-   by its submitter only.
-3. **Decision 8, the kernels' sandbox.** (a) runsc as today; (b) runc with a seccomp allowlist; (c)
-   nested process sandboxes in one runsc pod per node. Recommended: (a). Reject (c) for checks of
-   several accounts (ADR 0046). Consider (b) only after Work 1 measures refill CPU on a Lean node,
-   in an ADR of its own with the second reviewer. The cost of (a): a counted kernel's import takes
-   1.93 s under runsc against 0.77 s under runc for the measured pair, and 8.84 s against 3.55 s for
-   all of Mathlib (decision 8). A slot imports before its lease, so that is refill CPU, which is
-   capacity, and adds little to the answer's time. The cost of (b): code that took over a kernel
-   process would face the host kernel's system calls on the allowlist instead of gVisor.
-4. **Decision 10, when the advisory kernels run.** (a) before every seal and listing; (b) after the
-   seal, in spare room; (c) on a sample; (d) loading the library image's closure without checking it
-   and checking only entries and the submission. Recommended: (a) now, 2.5 to 4.8 cores at today's
-   traffic; (d) when the oldest run with a counted result and no seal is more than an hour old, each
-   kernel through ADR 0052 decision 3's gate. (b) needs principle 1 amended further and the same
-   measured trigger. The costs of (a): a library closure export per import set, about 34 MB and 4.9
-   s of CPU each for the measured pair's set (Work 12), and, until ADR 0053 covers tier runs, an
-   answer that waits for the seal and so for the advisory kernels, at least 4.2 s on the runners
-   against the 0.69 s target. Under (a), checks that import all of Mathlib are never listed: their
-   advisory kernels would check Mathlib's whole closure and reach 30 s. Under (a) the owner's 3
-   hours cover the counted results of the 66,260 pairs, not their listings: at about 37 s a check
-   on cpx52, the advisory kernels of the pairs and their 61,844 challenge modules need about 4.7
-   million core-seconds, about 7.3 hours of all 180 allocatable vCPU. Listing them within the 3
-   hours needs (b), with its further amendment, or (d).
-5. **Decision 13, a kernel change.** Either the entries of E count in its successor S at once,
-   as ADR 0052 decision 8 keeps listings, with S's re-checks as evidence in spare room; or each
-   entry counts in S only after S's re-check, and E keeps serving, with its own pools beside S's,
-   until every entry is re-checked. The cost of the second: about 36,000 core-hours of re-checks
-   per month of entries at 100x for one changed kernel, against about 130,000 core-hours a month
-   on 16 cpx52, so E could serve for months. The cost of the first: until S's kernel has re-checked
-   an entry, the entry rests on E's kernels alone, as a listing does under ADR 0052 decision 8.
-   In a link that changes the image, the first still makes an entry whose library constants
-   changed wait for S's re-check (decision 6). Under ADR 0058 (pending) there is no library replay
-   to wait for in either. Recommended: the first. A `may_accept` record takes the entries it
-   affects back at once in both, with everything whose closure held them.
-6. **Decisions 4 and 12, kernel time.** Every run of this kind gets 30 s of CPU per counted kernel,
-   in the lane and on the batch path (decision 12), batch items and retries after a fault included.
-   More than that comes either always, as ADR 0055's fallback to the step limit does, or only with
-   the request's opt-in, charged to a monthly kernel-CPU budget per account. Recommended: the
-   opt-in, with a budget of 0 hours by default that the owner raises per account. The cost: a proof
-   that needs more than 30 s of kernel CPU faults for an account without a budget. How many of the
-   cohort's proofs do is not measured (Work 1). The backfill is not affected, since its compile
-   runs keep the step limit (decision 12).
-7. **Decision 10, checks in flight per account.** Either 4 for every account, as ADR 0055 has it, or
-   a setting per account. Recommended: a setting per account for this kind, 4 by default. For a
-   client the owner names, the cap is the arrival rate Work 1 measures times the p95 time of a
-   check, doubled. At the 0.69 s target, Left to Solve at 100x needs more than 4 on average (4.6),
-   and more than 8 with challenges (8.9). A check over the cap waits as `queued` for at most 60 s
-   (decision 1). The cost of 4 for every account: Left to Solve, now this path's main client, would
-   queue at 100x, and checks that wait past 60 s would end with `in_flight_cap`. The cost of a
-   setting: a client with a cap of about 18 (8.9 doubled) holds about 36 slot pods at once, two per
-   check, which the quota must make room for (decision 10).
+   it is, so that this path answered private checks only. AGENTS.md carries this wording with ADR
+   0058's sentence on the library as its last sentence: "Library constants rest on QED's own build
+   of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not
+   check them again (ADR 0058)."
+2. **Decision 7, how a listing shows the source. Decided on 19 Dec 2026: show it.** The options were
+   A: QED compiles the source before listing; B: the source as the author's, with a mark of its
+   own; C: no source. The recommendation was C on public pages, upgraded to A's mark with the source
+   shown once a compile in spare room of that exact source (by SHA-256) gave the same entries, and B
+   only in the submitting account's own signed-in view. Its cost: under C no other account could
+   import a public entry until its page showed the source, since an importer compiles against it
+   (ADR 0057, "Entries"). The owner's answer: "show it. no need to assume different from here. we
+   must not assume anywhere that QED has to compile. we assumed we compile before because i didn't
+   know better. QED is a verification service, not a compilation service and has always been so".
+   So a public page shows the submitter's source as submitted, with no compile in spare room and no
+   upgrade mark, and never says that QED compiled it. Any account can import a public entry at
+   once (decision 7).
+3. **Decision 8, the kernels' sandbox. Decided on 19 Dec 2026: (a), runsc (gVisor) as today.** The
+   options were (a) runsc as today; (b) runc with a seccomp allowlist; (c) nested process sandboxes
+   in one runsc pod per node. (c) is rejected for checks of several accounts (ADR 0046). (b) is
+   considered only after Work 1 measures refill CPU on a Lean node, in an ADR of its own with the
+   second reviewer. The cost of (a): a counted kernel's import takes 1.93 s under runsc against
+   0.77 s under runc for the measured pair, and 8.84 s against 3.55 s for all of Mathlib (decision
+   8). A slot imports before its lease, so that is refill CPU, which is capacity, and adds little to
+   the answer's time. The cost of (b): code that took over a kernel process would face the host
+   kernel's system calls on the allowlist instead of gVisor.
+4. **Decision 10, when the advisory kernels run. Decided on 19 Dec 2026: (a) now, then (d).** The
+   options were (a) before every seal and listing; (b) after the seal, in spare room; (c) on a
+   sample; (d) loading the library image's closure without checking it and checking only entries
+   and the submission. The owner chose (a) now, 2.5 to 4.8 cores at today's traffic. QED switches
+   to (d) when the oldest run with a counted result and no seal is more than an hour old, each
+   advisory kernel through ADR 0052 decision 3's gate. (b) would have needed principle 1 amended
+   further. The costs of (a): a library closure export per import set, about 34 MB and 4.9 s of CPU
+   each for the measured pair's set (Work 12), and, until ADR 0053 covers tier runs, an answer that
+   waits for the seal and so for the advisory kernels, at least 4.2 s on the runners against the
+   0.69 s target. Under (a), checks that import all of Mathlib are never listed: their advisory
+   kernels would check Mathlib's whole closure and reach 30 s. Under (a) the owner's 3 hours cover
+   the counted results of the 66,260 pairs, not their listings: at about 37 s a check on cpx52, the
+   advisory kernels of the pairs and their 61,844 challenge modules need about 4.7 million
+   core-seconds, about 7.3 hours of all 180 allocatable vCPU. Listing them within the 3 hours needs
+   (d).
+5. **Decision 13, a kernel change. Decided on 19 Dec 2026: the first option.** Either the entries
+   of E count in its successor S at once, as ADR 0052 decision 8 keeps listings, with S's re-checks
+   as evidence in spare room; or each entry counts in S only after S's re-check, and E keeps
+   serving, with its own pools beside S's, until every entry is re-checked. The cost of the second:
+   about 36,000 core-hours of re-checks per month of entries at 100x for one changed kernel,
+   against about 130,000 core-hours a month on 16 cpx52, so E could serve for months. The cost of
+   the first: until S's kernel has re-checked an entry, the entry rests on E's kernels alone, as a
+   listing does under ADR 0052 decision 8. Under ADR 0058 (pending) there is no library replay to
+   wait for in either. The owner chose the first: E's entries count in S at once, with S's
+   re-checks as evidence. In a link that changes the image, an entry whose library constants
+   changed their `closure_sha256` still waits for S's re-check (decision 6). A `may_accept` record
+   takes the entries it affects back at once, with every entry and run whose closure held them.
+6. **Decisions 4 and 12, kernel time. Decided on 19 Dec 2026: the opt-in.** Every run of this kind
+   gets 30 s of CPU per counted kernel, in the lane and on the batch path (decision 12), batch items
+   and retries after a fault included. More than that comes either always, as ADR 0055's fallback
+   to the step limit does, or only with the request's opt-in, charged to a monthly kernel-CPU
+   budget per account. The owner chose the opt-in: past 30 s only on request, charged to the
+   account's monthly kernel-CPU budget, 0 hours by default, which the owner raises per account. The
+   cost: a proof that needs more than 30 s of kernel CPU faults for an account without a budget.
+   How many of the cohort's proofs do is not measured (Work 1). The backfill takes this path
+   (decision 9), so a cohort proof past 30 s needs a budget on the account that sends it.
+7. **Decision 10, checks in flight per account. Decided on 19 Dec 2026: a setting per account.**
+   Either 4 for every account, as ADR 0055 has it, or a setting per account. The owner chose a
+   setting per account for this kind, 4 by default. For a client the owner names, the cap is the
+   arrival rate Work 1 measures times the p95 time of a check, doubled. At the 0.69 s target, Left
+   to Solve at 100x needs more than 4 on average (4.6), and more than 8 with challenges (8.9). A
+   check over the cap waits as `queued` for at most 60 s (decision 1). The cost of 4 for every
+   account: Left to Solve, now this path's main client, would queue at 100x, and checks that wait
+   past 60 s would end with `in_flight_cap`. The cost of a setting: a client with a cap of about 18
+   (8.9 doubled) holds about 36 slot pods at once, two per check, which the quota must make room
+   for (decision 10).
 
 ## Qualification
 
@@ -1145,10 +1138,9 @@ the Work step that adds its cases with the code they attack; step 10 runs the wh
   batch items started at once against a budget that holds the reservation of one, of which only
   one starts; an importer of an entry made past 30 s whose kernels reach 30 s, which faults and
   names the entry; an advisory kernel past 30 s, a fault of that kernel only.
-- **The path off** (steps 6, 7 and 11): with `QED_EXPORT_CHECKS` not naming the environment, a
-  submission of this kind is refused with `export_checks_off`, no run or entry is made, and a
-  compile run makes no entries; where it names it, a compile run whose export input exits non-zero
-  makes no entries, fires an alert and keeps its module verdict.
+- **The path off** (steps 6 and 7): with `QED_EXPORT_CHECKS` not naming the environment, a
+  submission of this kind is refused with `export_checks_off`, and no run or entry is made. A
+  compile run makes no entries in any environment.
 - **A malformed or huge export** (steps 3 and 5): a forward reference; a name declared twice
   (`n19_name_twice` in text); a line over 1 MiB; a file over 16 MiB; 20,001 declarations; an
   expression nested past the reader's bounds; a term whose unshared size is exponential; an unknown
@@ -1194,7 +1186,7 @@ runs through this path and must end non-pass.
   environment serving until then.** This was round 1's answer. At 100x one changed kernel needs
   about 36,000 core-hours of re-checks per month of entries (decision 13), so the old environment
   and its pools could serve for months, and a submission that imports entries of both could have no
-  environment. Rejected for decision 13, as owner question 5 recommends.
+  environment. Rejected for decision 13: the owner chose the first option of question 5.
 - **Compile every check in warm sandboxes** (ADR 0055 as the main path). It runs submitted code in
   every check, needs a build pool per import set and an image per challenge, and costs about twice
   the CPU on the counted path (decision 10). It stays for /learn and source-only clients.
@@ -1207,7 +1199,8 @@ runs through this path and must end non-pass.
   trusted closure without checking it, each through ADR 0052 decision 3's gate.
 - Lifting refill CPU: a lighter sandbox (decision 8), a fork per check (ADR 0055's zygote), restore
   under runsc (ADR 0055, decision 4).
-- When the advisory kernels run, once traffic nears the pool's limit (decision 10).
+- The change to each advisory kernel that option (d) of decision 10 needs, each through ADR 0052
+  decision 3's gate. No step of Work makes it yet.
 - ADR 0046's pair groups on the batch path: several members' kernel steps in one batch pod, for one
   account's private items.
 - Storage of entries and of their exports, from Work 1's sizes.
@@ -1230,9 +1223,9 @@ runs through this path and must end non-pass.
 
 ## Work
 
-Each step is one pull request. Steps 2 to 12 wait for the owner's acceptance of this record and of
-ADR 0058, and for AGENTS.md to carry the amended principle 1 ("For the owner", 1, decided). Steps 2
-to 8 and 10 to 12 touch the trust boundary and need the second reviewer. Every step ships behind
+Each step is one pull request. Steps 2 to 12 wait for the owner's acceptance of ADR 0058. This
+record is accepted, and AGENTS.md carries the amended principle 1 ("For the owner", 1). Steps 2 to
+8, 10 and 12 touch the trust boundary and need the second reviewer. Every step ships behind
 `QED_EXPORT_CHECKS`, which names no environment until step 10 (decision 1). Each step measures what
 its own code makes measurable, and step 10 sets decision 1's limits and decision 10's figures from
 those measurements.
@@ -1276,17 +1269,16 @@ those measurements.
    whose closure held an entry that stops counting, the `closure_sha256` check and decision 2's
    rules where a link changes the image, with the re-check that follows, and the routing of
    decision 13.
-9. Listings as the owner answers decision 7.
+9. Listings as decision 7 decides: the source as submitted, a page that never says QED compiled
+   it, and public entries that any account can import at once.
 10. The Qualification gate on 1,000 cohort pairs and the whole attack corpus, and the bars of
     decision 10: p50 to the counted result at most 0.97 s and CPU per check at most 8 s, on cpx52.
     Only when the gate and both bars pass does `QED_EXPORT_CHECKS` name `v4.33.1-fc-9097e2f9`; a
-    miss keeps it off. If the owner chooses option (a) of decision 10, this step waits for step 12.
-11. Entries from compile runs, only in environments that `QED_EXPORT_CHECKS` names: every check
-    that passes on the compile path reads its delta export through the export input in the same
-    run and registers its entries (decision 6), with the change to the compile path that decision
-    12 names. A non-zero exit of the export input makes no entries, fires an alert and keeps the
-    module verdict. After step 10, the backfill of the 66,260 pairs (decision 9), within the
-    owner's 3 hours if decision 10's figures hold.
+    miss keeps it off. The owner chose option (a) of decision 10, so this step waits for step 12.
+11. After step 10, the backfill of decision 9: the 66,260 pairs and their challenge modules as
+    submissions of this kind, within the owner's 3 hours if decision 10's figures hold. Their
+    exports may come from a compile outside QED's verification service. The compile path is not
+    changed.
 12. Library closure exports per import set, for option (a) of decision 10: made once per import set
     in a sandboxed step, stored by SHA-256, and named in each attestation that used one. For the
     measured pair's set one is about 34 MB and 4.9 s of CPU on the runners (ADR 0055); step 1's
