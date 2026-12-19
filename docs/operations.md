@@ -513,6 +513,38 @@ limit, and starts with reason `killed`, mean the limit is too low.
   memory kill, and then ended with 128. runsc 20261012.0 reports a memory kill so under the systemd
   cgroup driver, and the runtime gives 128 to failures of its own too. The step's
   `kubernetes_timing` lists each attempt's limit and exit code.
+- **Refused inputs.** A fault whose step has the output `refusal_policy` is a refusal: QED's input
+  policy decided it from the inputs alone, and the same inputs under the same verifier are refused
+  again (docs/verification.md, "Refusals"). Its job ends at its first attempt, and the fault sweep
+  leaves its candidate out until the verifier changes, which every release with a new verify image
+  does. Projects that pin ProofWidgets are refused at `fetch:dependencies` for
+  `widget/package-lock.json.trace`. A refusal is no outage, and needs a change to the policy, to the
+  environments or to the project. The refusals under the input policy:
+
+  ```sql
+  select r.verifier, count(*), max(r.recorded_at) from input_refusals r
+  join candidates c on c.id = r.candidate_id and c.input_generation = r.input_generation
+  where c.state = 'fault' group by r.verifier;
+  ```
+
+  A change that only routes candidates to another environment (`Environments::choose`) is no new
+  verifier. To run the candidates it fixes before the next verify image, delete their rows from
+  `input_refusals`. The next fault sweep runs them once.
+
+  A capture the capture policy refused ends `refused` in `registry_package_capture_retries`, and
+  `qed_registry_capture_outcomes_total{outcome="refused"}` counts it. The proof's pass stands, and
+  no recapture follows. A release that changes the capture policy is a new build profile, but
+  nothing queues a run under it: the candidate passed, so the fault sweep leaves it alone, and only
+  the daily sample or an environment sweep would run it. To capture under the new profile now,
+  queue one verify job for the candidate. Its run captures as any run of a selected source does:
+
+  ```sql
+  insert into jobs (kind, payload, priority, idempotency_key, max_attempts, cost_class)
+  select 'verify', jsonb_build_object('candidate', id::text, 'input_generation', input_generation),
+         150, 'verify:' || id || ':recapture:' || to_char(now(), 'YYYYMMDDHH24MI'), 1,
+         case when cost_class in ('S', 'L', 'XL') then cost_class else 'M' end
+  from candidates where id = '<candidate>';
+  ```
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". The alert counts `cause="storage"` of

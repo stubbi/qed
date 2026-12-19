@@ -1347,6 +1347,7 @@ async fn durable_pending_capture_recovers_interrupted_marker_without_rebuild() -
             environment: "test-public",
             rule: &rule,
             materializing: true,
+            refused: false,
         },
     )
     .await?

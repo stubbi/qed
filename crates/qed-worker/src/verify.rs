@@ -122,8 +122,9 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 
 /// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
 /// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
-/// is tried again after a backoff until its attempts run out. A run the cluster had no room for is
-/// not recorded: its job waits for room without using an attempt.
+/// is tried again after a backoff until its attempts run out. A refusal, a fault QED's input policy
+/// decided from the inputs alone, completes the job (`qed_core::refusal`). A run the cluster had no
+/// room for is not recorded: its job waits for room without using an attempt.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     // Both futures are large; boxing keeps them off the caller's stack.
     if let Some(key) = crate::pair_group::lead(app, job).await {
@@ -640,7 +641,8 @@ pub(crate) async fn run_created(
 }
 
 /// Record a finished run in one transaction: its attestation, its verdict and its log entry, and
-/// the end of its job, done or queued again after a fault. A selected registry source also leaves
+/// the end of its job, done or queued again after a fault, and done with its refusal recorded
+/// after a refusal. A selected registry source also leaves
 /// its capture marker in the same transaction. Nothing is written when the job's lease was lost.
 pub(crate) async fn record_run(
     app: &App,
@@ -709,35 +711,47 @@ pub(crate) async fn record_run(
             } else {
                 StepVerdict::Fault
             };
-            if att
-                .steps
-                .iter()
-                .any(|s| s.name == "capture:registry-package" && !s.counts && s.verdict == expected)
-            {
-                crate::registry_retry::record_marker(
-                    &mut tx,
-                    runtime,
-                    package_capture_retry::CaptureAttempt {
-                        input,
-                        verification_id: recorded.verification_id,
-                        job_id: job.id,
-                        environment: &env.id,
-                        rule,
-                        materializing,
-                    },
-                )
-                .await
-            } else {
-                None
+            let capture = att.steps.iter().find(|s| {
+                s.name == "capture:registry-package" && !s.counts && s.verdict == expected
+            });
+            match capture {
+                Some(capture) => {
+                    crate::registry_retry::record_marker(
+                        &mut tx,
+                        runtime,
+                        package_capture_retry::CaptureAttempt {
+                            input,
+                            verification_id: recorded.verification_id,
+                            job_id: job.id,
+                            environment: &env.id,
+                            rule,
+                            materializing,
+                            refused: qed_core::refusal::of_step(capture).is_some(),
+                        },
+                    )
+                    .await
+                }
+                None => None,
             }
         }
         _ => None,
     };
-    let finished = if att.claim.result == RunResult::Fault {
-        jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
-    } else {
-        jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
-    };
+    // A refusal ends the job at once; any other fault is tried again while attempts remain. The
+    // refusal is recorded under the verifier this worker runs, for the fault sweep, only when the
+    // job let the candidate choose its environment as the sweep does. A job that names one, such
+    // as an environment sweep's, may have been refused where the candidate would not run.
+    let verifier = crate::refusal::verifier(app);
+    let chose = job.payload["environment"].as_str().is_none();
+    let finished = qed_core::db::refusals::finish_job(
+        &mut tx,
+        job.id,
+        &app.config.worker_id,
+        input,
+        recorded.verification_id,
+        att,
+        chose.then_some(verifier.as_str()),
+    )
+    .await?;
     if !finished {
         tx.rollback().await?;
         runs::abandon(&app.pool, run_id).await?;
