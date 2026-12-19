@@ -203,6 +203,50 @@ pub(crate) async fn status(
     ))
 }
 
+/// A draft that changes no more by itself: verified, failed, a fault, or skipped.
+fn settled(state: &str) -> bool {
+    matches!(state, "verified" | "failed" | "fault" | "skipped")
+}
+
+/// `GET /api/v1/native/drafts/{id}/events`: the draft's status as server-sent events (ADR 0055).
+/// Each `draft` event carries what `GET /api/v1/native/drafts/{id}` answers, once at first and
+/// again whenever that changes; the stream ends with the event of a settled draft. A draft
+/// another account owns, or none, is the same 404 as there.
+pub(crate) async fn events(
+    State(state): State<Shared>,
+    Owner(owner): Owner,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    draft_reply(&state, owner.id, id).await?;
+    let (reader, owner) = (state.clone(), owner.id);
+    let events = crate::live::follow(&state.changes, vec![id], "draft", move || {
+        let st = reader.clone();
+        async move {
+            match native::draft(&st.db, owner, id).await {
+                Ok(d) => {
+                    let (last, queued) = (settled(&d.state), d.state == "queued");
+                    Ok(Some(crate::live::Read {
+                        data: serde_json::to_value(reply(d)).unwrap_or_default(),
+                        last,
+                        every: if queued {
+                            crate::live::QUEUED_EVERY
+                        } else {
+                            crate::live::RUNNING_EVERY
+                        },
+                    }))
+                }
+                Err(native::Error::DraftMissing) => Ok(None),
+                Err(native::Error::Database(e)) => Err(e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading a followed draft failed");
+                    Ok(None)
+                }
+            }
+        }
+    });
+    Ok(crate::live::respond(events))
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct DraftRunReply {
     run: native::DraftRun,

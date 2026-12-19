@@ -1726,6 +1726,55 @@ fn step_name(name: &str) -> String {
     name.replace('_', " ")
 }
 
+/// `GET /learn/{course}/checks/{id}/events`: the check as server-sent events (ADR 0055). Each
+/// `check` event carries what the check's JSON carries, once at first and again whenever that
+/// changes; the stream ends with the event of a check that is done. It reads the check when the
+/// database announces a change of its candidates, and every 2 s while the check is queued, for
+/// where it stands. A browser or account without the check gets the JSON's 404.
+pub async fn check_events(
+    State(st): State<Shared>,
+    Path((slug, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    let not_found = |st: &AppState| {
+        fail(
+            st,
+            &headers,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "This browser has no such check.",
+            "Checks belong to the browser or account that sent them.",
+        )
+    };
+    let l = match learner(&st, &headers, None).await {
+        Ok(Some(l)) if slug == st.course.slug => l,
+        Ok(_) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let candidates = match learn::check_candidates(&st.db, l.id, id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let (reader, learner_id) = (st.clone(), l.id);
+    let events = crate::live::follow(&st.changes, candidates, "check", move || {
+        let st = reader.clone();
+        async move {
+            let c = learn::check(&st.db, st.blobs.as_deref(), learner_id, id).await?;
+            Ok(c.map(|c| crate::live::Read {
+                data: check_json(&st, &c),
+                last: c.state == "done",
+                every: if c.state == "queued" {
+                    crate::live::QUEUED_EVERY
+                } else {
+                    crate::live::RUNNING_EVERY
+                },
+            }))
+        }
+    });
+    with_guest(&st, crate::live::respond(events), &l)
+}
+
 /// The check page's query: `refresh=0` stops the page reloading itself.
 #[derive(Deserialize)]
 pub struct CheckQuery {
