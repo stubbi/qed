@@ -159,17 +159,17 @@ async fn lock_claim(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()
 }
 
 /// Whether batch verify work goes before interactive work in this claim: no batch verify job
-/// runs, and the run that ended last was an interactive job's (SQL, a boolean). Otherwise
+/// runs, and the verify job that ended last was interactive (SQL, a boolean). Otherwise
 /// interactive jobs go first. A stream of interactive jobs then keeps batch work at no run for at
-/// most the one interactive run that ends next, and an interactive job waits for at most one
-/// batch run to end. Batch work that cannot be claimed leaves the slot to interactive work.
-/// The running verify jobs are few, and the last run to end is one backward read of
-/// `runs_finished`.
+/// most the one interactive job that ends next, and an interactive job waits for at most one
+/// batch job to end. Batch work that cannot be claimed leaves the slot to interactive work. The
+/// end is the job's, not its run's: a job can end without a run, and a fault retried is no end.
+/// The running verify jobs are few, and the last end is one backward read of `jobs_verify_ended`.
 pub const BATCH_TURN: &str = "select not exists (
         select 1 from jobs where state = 'running' and kind = 'verify' and priority >= 0)
-    and coalesce((select j.priority < 0 from runs r join jobs j on j.id = r.job_id
-                  where r.finished_at is not null
-                  order by r.finished_at desc limit 1), false)";
+    and coalesce((select priority < 0 from jobs
+                  where kind = 'verify' and state in ('done', 'failed') and finished_at is not null
+                  order by finished_at desc limit 1), false)";
 
 async fn batch_turn(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(BATCH_TURN).fetch_one(&mut **tx).await

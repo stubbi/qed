@@ -44,16 +44,9 @@ async fn check(pool: &PgPool) -> Uuid {
     enqueue(pool, job).await.unwrap()
 }
 
-/// End a running job as the worker does: its run finishes, then the job is done.
+/// End a running job as the worker does. No run is recorded: what counts is that the job ended,
+/// and a job can end without a run.
 async fn end(pool: &PgPool, job: Uuid) {
-    sqlx::query(
-        "insert into runs (id, job_id, kind, state, finished_at)
-         values (gen_random_uuid(), $1, 'project', 'finished', clock_timestamp())",
-    )
-    .bind(job)
-    .execute(pool)
-    .await
-    .unwrap();
     assert!(complete(pool, job, "w").await.unwrap());
 }
 
@@ -189,67 +182,80 @@ async fn a_stream_of_checks_cannot_hold_batch_work_at_no_run() {
     }
 }
 
-/// The turn of batch work reads the running jobs and one end of `runs_finished`, and the count of
-/// checks ahead reads only the interactive jobs, however many runs ended before and however many
-/// batch jobs wait.
+/// The turn of batch work reads the running jobs and one end of `jobs_verify_ended`, and where a
+/// check stands reads only its draft's jobs and the interactive jobs, however many jobs ended
+/// before and however many batch jobs wait. A check that waits out a backoff or for room says so.
 #[tokio::test]
 async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
     let Some(pool) = crate::db::testdb::pool().await else {
         return Ok(());
     };
     sqlx::query(
-        "insert into jobs (kind, state, priority)
-         select 'verify', 'done', case when g % 20 = 0 then -100 else 100 end
+        "insert into jobs (kind, state, priority, finished_at)
+         select 'verify', 'done', case when g % 20 = 0 then -100 else 100 end,
+                now() - make_interval(secs => random() * 86400)
          from generate_series(1, 100000) g",
     )
     .execute(&pool)
     .await?;
-    sqlx::query(
-        "insert into runs (id, job_id, kind, state, finished_at)
-         select gen_random_uuid(), id, 'project', 'finished',
-                now() - make_interval(secs => random() * 86400)
-         from jobs",
-    )
-    .execute(&pool)
-    .await?;
     backlog(&pool, "M", 100000).await;
-    let mut keys = Vec::new();
-    for n in 0..3 {
-        let mut job = NewJob::new("verify", json!({}));
+    let mut drafts = Vec::new();
+    for n in 0..4 {
+        let draft = Uuid::from_u128(n + 1).to_string();
+        let mut job = NewJob::new("verify", json!({"candidate": draft}));
         job.priority = INTERACTIVE_PRIORITY;
         job.cost_class = "S";
-        job.idempotency_key = Some(format!("check:{n}"));
         enqueue(&pool, job).await?;
-        keys.push(format!("check:{n}"));
+        drafts.push(draft);
     }
-    sqlx::query("update jobs set idempotency_key = 'batch' where id = (select id from jobs where state = 'queued' and priority >= 0 limit 1)")
-        .execute(&pool)
-        .await?;
+    // The fourth waits out a backoff after a fault.
+    sqlx::query(
+        "update jobs set run_after = now() + interval '1 minute', attempts = 1
+         where payload->>'candidate' = $1",
+    )
+    .bind(&drafts[3])
+    .execute(&pool)
+    .await?;
+    let batch = Uuid::from_u128(9).to_string();
+    sqlx::query(
+        "update jobs set payload = jsonb_build_object('candidate', $1::text)
+         where id = (select id from jobs where state = 'queued' and priority >= 0 limit 1)",
+    )
+    .bind(&batch)
+    .execute(&pool)
+    .await?;
     sqlx::query("analyze jobs").execute(&pool).await?;
-    sqlx::query("analyze runs").execute(&pool).await?;
 
-    let ahead = |key: &str| {
-        let (pool, key) = (pool.clone(), key.to_string());
+    let ahead = |draft: &str| {
+        let (pool, draft) = (pool.clone(), draft.to_string());
         async move {
-            sqlx::query_scalar::<_, i64>(crate::db::learn::AHEAD_SQL)
-                .bind(key)
+            sqlx::query_as::<_, (i64, Option<String>)>(crate::db::learn::AHEAD_SQL)
+                .bind(draft)
                 .fetch_optional(&pool)
                 .await
                 .unwrap()
         }
     };
-    assert_eq!(ahead(&keys[0]).await, Some(0));
-    assert_eq!(ahead(&keys[2]).await, Some(2));
-    assert_eq!(ahead("batch").await, None, "batch work counts nothing");
+    assert_eq!(ahead(&drafts[0]).await, Some((0, None)));
+    assert_eq!(ahead(&drafts[2]).await, Some((2, None)));
+    assert_eq!(ahead(&drafts[3]).await.unwrap().1.as_deref(), Some("retry"));
+    assert_eq!(ahead(&batch).await, None, "batch work counts nothing");
+    sqlx::query(
+        "insert into room_readings (cost_class, full_since, why, qed_runs, read_at, fresh_until)
+         values ('S', now(), 'no room', true, now(), now() + interval '1 minute')",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(ahead(&drafts[0]).await, Some((0, Some("room".into()))));
 
-    for (sql, key) in [
+    for (sql, draft) in [
         (BATCH_TURN, None),
-        (crate::db::learn::AHEAD_SQL, Some(&keys[2])),
+        (crate::db::learn::AHEAD_SQL, Some(&drafts[2])),
     ] {
         let explain = format!("explain (analyze, buffers, format json) {sql}");
         let mut query = sqlx::query_scalar::<_, Value>(&explain);
-        if let Some(key) = key {
-            query = query.bind(key);
+        if let Some(draft) = draft {
+            query = query.bind(draft);
         }
         let plan = query.fetch_one(&pool).await?;
         let root = &plan[0]["Plan"];
@@ -261,14 +267,57 @@ async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checks and drafts queued before they became interactive move ahead once. Batch work, a sweep's
-/// or a retry's job of a draft, and running and ended jobs keep their priority, and a second run of
-/// the migration changes nothing.
+/// Checks and drafts queued before they became interactive move ahead once, and so does any job
+/// of a draft or reference that an open learner check waits for. Batch work, a sweep's or a
+/// retry's job of a draft nobody waits for, and running and ended jobs keep their priority, and a
+/// second run of the migration changes nothing.
 #[tokio::test]
 async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
     let Some(pool) = crate::db::testdb::pool().await else {
         return;
     };
+    sqlx::query(
+        "insert into sources (id, name, kind) values ('native', 'QED projects', 'submissions')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut drafts = Vec::new();
+    for n in 0..4 {
+        drafts.push(
+            sqlx::query_scalar::<_, Uuid>(
+                "insert into candidates (source_id, external_id, kind, visibility)
+                 values ('native', $1, 'build', 'private') returning id",
+            )
+            .bind(format!("d{n}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        );
+    }
+    let learner: Uuid = sqlx::query_scalar(
+        "insert into learners (guest_sha256) values (repeat('a', 64)) returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Open: drafts 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
+    for (draft, reference, settled) in [(0, Some(1), false), (2, None, true)] {
+        sqlx::query(
+            "insert into learner_checks (learner_id, course, task, theorem, statement_sha256,
+                 candidate_id, reference_id, proof_line, settled_at)
+             values ($1, 'c', '1.1.1', 't', repeat('b', 64), $2, $3, 1,
+                     case when $4 then now() end)",
+        )
+        .bind(learner)
+        .bind(drafts[draft])
+        .bind(reference.map(|r: usize| drafts[r]))
+        .bind(settled)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let swept = |d: usize| json!({"candidate": drafts[d], "input_generation": 0});
     let add = |kind: &'static str, state: &'static str, priority: i32, payload: Value| {
         let pool = pool.clone();
         async move {
@@ -344,10 +393,15 @@ async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
             add("sweep", "queued", 300, json!({"reason": "faults"})).await,
             300,
         ),
+        (add("verify", "queued", 150, swept(0)).await, -100),
+        (add("verify", "queued", 200, swept(1)).await, -100),
+        (add("verify", "queued", 150, swept(2)).await, 150),
+        (add("verify", "queued", 150, swept(3)).await, 150),
+        (add("verify", "running", 150, swept(0)).await, 150),
     ];
     let migration = include_str!("../../../../../migrations/0438_interactive_jobs.sql");
     let moved = sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-    assert_eq!(moved.rows_affected(), 3);
+    assert_eq!(moved.rows_affected(), 5);
     for (id, want) in cases {
         let priority: i32 = sqlx::query_scalar("select priority from jobs where id = $1")
             .bind(id)

@@ -526,6 +526,84 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         "a draft queued again is interactive"
     );
 
+    // It faults again, after a run. The fault sweep (`retry_faults`) queues it under its own key
+    // as batch work, since no check was open, and the draft is `queued`. The page says so, with
+    // no steps of the earlier run.
+    sqlx::query(
+        "insert into runs (id, candidate_id, kind, state, visibility, result, finished_at)
+         values (gen_random_uuid(), $1, 'project', 'finished', 'private', 'fault', now())",
+    )
+    .bind(candidate)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("update jobs set state = 'done', finished_at = now() where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:native"))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "insert into jobs (kind, payload, priority, idempotency_key, max_attempts, cost_class)
+         values ('verify', $1, 150, $2, 1, 'S')",
+    )
+    .bind(json!({"candidate": candidate, "input_generation": 0}))
+    .bind(format!("verify:{candidate}:sweep-test:0"))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("update candidates set state = 'queued' where id = $1")
+        .bind(candidate)
+        .execute(&db.pool)
+        .await?;
+    let swept = id_of(&again)?;
+    let (_, batch) = get_json(&site, &format!("{COURSE}/checks/{swept}"), &guest).await;
+    assert_eq!(batch["state"], "queued", "{batch}");
+    assert_eq!(batch["steps"], json!([]), "{batch}");
+    assert!(
+        batch["ahead"].is_null(),
+        "batch work counts nothing: {batch}"
+    );
+    // The learner sends it again: the sweep's job is interactive now, behind other checks only.
+    post(
+        &site,
+        &format!("{COURSE}/checks"),
+        &guest,
+        &[("task", "1.1.3"), ("proof", "  omega")],
+    )
+    .await;
+    let priority: i32 = sqlx::query_scalar("select priority from jobs where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:sweep-test:0"))
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(priority, qed_core::db::jobs::INTERACTIVE_PRIORITY);
+    // The drafts of this test's earlier checks are still queued, all before it.
+    let earlier: i64 = sqlx::query_scalar(
+        "select count(*) from jobs where kind = 'verify' and state = 'queued' and priority < 0
+           and idempotency_key <> $1",
+    )
+    .bind(format!("verify:{candidate}:sweep-test:0"))
+    .fetch_one(&db.pool)
+    .await?;
+    let (_, raised) = get_json(&site, &format!("{COURSE}/checks/{swept}"), &guest).await;
+    assert_eq!(raised["state"], "queued", "{raised}");
+    assert_eq!(raised["ahead"], earlier, "{raised}");
+    assert!(raised["waiting"].is_null(), "{raised}");
+    // While that job waits out a backoff, the page says so rather than that nothing is ahead.
+    sqlx::query(
+        "update jobs set run_after = now() + interval '1 minute', attempts = 1
+         where idempotency_key = $1",
+    )
+    .bind(format!("verify:{candidate}:sweep-test:0"))
+    .execute(&db.pool)
+    .await?;
+    let (_, backoff) = get_json(&site, &format!("{COURSE}/checks/{swept}"), &guest).await;
+    assert_eq!(backoff["waiting"], "retry", "{backoff}");
+    assert_eq!(
+        backoff["ahead_text"],
+        "QED's sandbox failed on the last attempt. QED tries again after a short wait."
+    );
+    sqlx::query("update jobs set state = 'done', finished_at = now() where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:sweep-test:0"))
+        .execute(&db.pool)
+        .await?;
+
     // One address makes at most 20 guests an hour, whatever cookie it sends.
     let mut limited = false;
     for i in 0..25 {

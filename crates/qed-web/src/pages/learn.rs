@@ -1589,13 +1589,23 @@ pub(crate) fn axioms_text(axioms: &[String]) -> String {
 }
 
 /// What a check that waits for a sandbox waits for: the interactive checks ahead of it, which
-/// run before QED's other work. Empty for a check whose draft is queued as batch work.
-fn ahead_text(ahead: Option<i64>) -> String {
-    match ahead {
-        None => String::new(),
-        Some(0) => "No check is ahead of yours. Checks run before QED's other work.".into(),
-        Some(1) => "1 check is ahead of yours. Checks run before QED's other work.".into(),
-        Some(n) => format!("{n} checks are ahead of yours. Checks run before QED's other work."),
+/// run before QED's other work, room in QED's cluster, or the backoff after a fault. Empty for a
+/// check whose draft is queued as batch work.
+fn ahead_text(c: &Check) -> String {
+    match (c.waiting.as_deref(), c.ahead) {
+        (Some("room"), _) => {
+            "QED's cluster has no room for another run right now. Checks run first once it has."
+                .into()
+        }
+        (Some(_), _) => {
+            "QED's sandbox failed on the last attempt. QED tries again after a short wait.".into()
+        }
+        (None, None) => String::new(),
+        (None, Some(0)) => "No check is ahead of yours. Checks run before QED's other work.".into(),
+        (None, Some(1)) => "1 check is ahead of yours. Checks run before QED's other work.".into(),
+        (None, Some(n)) => {
+            format!("{n} checks are ahead of yours. Checks run before QED's other work.")
+        }
     }
 }
 
@@ -1607,7 +1617,7 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
     );
     json!({
         "id": c.id, "task": c.task, "state": c.state, "outcome": c.outcome,
-        "ahead": c.ahead, "ahead_text": ahead_text(c.ahead),
+        "ahead": c.ahead, "waiting": c.waiting, "ahead_text": ahead_text(c),
         "detail": c.detail, "step": c.step, "steps": c.steps,
         "log": c.log_seq.map(|s| json!({"seq": s, "url": format!("/api/v1/log/entries/{s}")})),
         "created_at": util::rfc3339(&c.created_at),
@@ -1784,7 +1794,7 @@ pub async fn check(
         title,
         back,
         state: c.state.clone(),
-        ahead: ahead_text(c.ahead),
+        ahead: ahead_text(&c),
         outcome: c.outcome.clone().unwrap_or_default(),
         detail: c.detail.clone().unwrap_or_default(),
         log: c.log_seq,

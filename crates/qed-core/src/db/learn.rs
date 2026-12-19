@@ -19,7 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::blob::BlobStore;
-use crate::db::jobs::INTERACTIVE_PRIORITY;
+use crate::db::jobs::{INTERACTIVE_PRIORITY, room_reading};
 use crate::db::native::{self, Account};
 use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
 
@@ -425,8 +425,11 @@ pub struct Check {
     /// `queued`, `running` or `done`.
     pub state: String,
     /// While the check waits for a sandbox as interactive work: how many interactive verify jobs
-    /// are ready ahead of its draft's ([`AHEAD_SQL`]). `None` for a draft queued as batch work.
+    /// are ready ahead of the one it waits for ([`AHEAD_SQL`]). `None` for batch work.
     pub ahead: Option<i64>,
+    /// Why that job waits on beyond them: `room` while the cluster has no room for its run,
+    /// `retry` while it waits out the backoff after a fault.
+    pub waiting: Option<String>,
     pub outcome: Option<String>,
     pub detail: Option<String>,
     /// The step running now, or the step that failed, in the engine's words.
@@ -533,30 +536,85 @@ pub async fn settle(
     Ok(())
 }
 
-/// How many interactive verify jobs are ready ahead of the job `$1` in claim order
-/// (`jobs::claim_within`), while that job is queued as interactive work; no row otherwise. Only the
-/// few interactive jobs are read (`jobs_ready`).
-pub const AHEAD_SQL: &str = "select (
-        select count(*) from jobs a
-        where a.state = 'queued' and a.priority < 0 and a.kind = 'verify'
-          and a.run_after <= now()
-          and (a.priority, a.run_after, a.id) < (me.priority, me.run_after, me.id))
-    from jobs me
-    where me.idempotency_key = $1 and me.state = 'queued' and me.priority < 0";
+/// Where the queued interactive verify job of the draft `$1` (its ID as text) stands in claim order
+/// (`jobs::claim_within`): how many interactive verify jobs are ready ahead of it, and why it waits
+/// on beyond them, `room` while the cluster has no room for its run (`jobs::room_reading`) and
+/// `retry` while it waits out the backoff after a fault, else null. No row while the draft has no
+/// queued interactive job. The job is found along `jobs_registry_recapture_active_candidate`
+/// whatever its key, and only the few interactive jobs are counted (`jobs_ready`).
+pub const AHEAD_SQL: &str = concat!(
+    "select (select count(*) from jobs a
+             where a.state = 'queued' and a.priority < 0 and a.kind = 'verify'
+               and a.run_after <= now()
+               and (a.priority, a.run_after, a.id) < (j.priority, j.run_after, j.id)),
+            case when j.waiting_since is not null or rr.full_since is not null then 'room'
+                 when j.run_after > now() then 'retry' end
+     from jobs j ",
+    room_reading!(),
+    " where j.kind = 'verify' and j.state = 'queued' and j.priority < 0
+        and j.payload->>'candidate' = $1
+      order by j.priority, j.run_after, j.id limit 1"
+);
 
 async fn describe(
     pool: &PgPool,
     blobs: Option<&dyn BlobStore>,
     row: &CheckRow,
 ) -> Result<Check, sqlx::Error> {
-    let (state, run): (String, Option<Uuid>) = sqlx::query_as(
-        "select c.state, (select id from runs where candidate_id = c.id and visibility = 'private'
-                          order by started_at desc, id desc limit 1)
-         from candidates c where c.id = $1",
+    // The verify job the check waits for: its draft's own, else the task's reference's, a running
+    // one before a queued one. Found along `jobs_registry_recapture_active_candidate`.
+    let (candidate_state, job, job_state, claimed): (
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select c.state, j.candidate, j.state, j.locked_at
+         from candidates c
+         left join lateral (
+             select (j.payload->>'candidate')::uuid as candidate, j.state, j.locked_at
+             from jobs j
+             where j.kind = 'verify' and j.state in ('queued', 'running')
+               and j.payload->>'candidate' in ($2, $3)
+             order by j.payload->>'candidate' = $2 desc, j.state = 'running' desc,
+                      j.priority, j.run_after, j.id
+             limit 1) j on true
+         where c.id = $1",
     )
     .bind(row.candidate_id)
+    .bind(row.candidate_id.to_string())
+    .bind(row.reference_id.map(|r| r.to_string()))
     .fetch_one(pool)
     .await?;
+    // A draft queued again after an earlier run is queued, not running: the state is its job's.
+    let state = if row.settled_at.is_some() {
+        "done"
+    } else if job_state.as_deref() == Some("running")
+        || (job_state.is_none() && candidate_state == "running")
+    {
+        "running"
+    } else {
+        "queued"
+    };
+    // The steps of the run in progress, started since its job was claimed, or of the draft's last
+    // run once settled; none while queued, so no earlier run's steps show.
+    let run: Option<Uuid> = if state == "queued" {
+        None
+    } else {
+        let (candidate, since) = match (state, job, claimed) {
+            ("running", Some(job), since) => (job, since),
+            _ => (row.candidate_id, None),
+        };
+        sqlx::query_scalar(
+            "select id from runs where candidate_id = $1 and visibility = 'private'
+               and ($2::timestamptz is null or started_at >= $2)
+             order by started_at desc, id desc limit 1",
+        )
+        .bind(candidate)
+        .bind(since)
+        .fetch_optional(pool)
+        .await?
+    };
     let steps = match run {
         Some(run) => crate::read::runs::run_steps(pool, run)
             .await?
@@ -585,28 +643,22 @@ async fn describe(
         (Some(_), Some(v)) => evidence(pool, blobs, row, v).await?,
         _ => Evidence::default(),
     };
-    let state = if row.settled_at.is_some() {
-        "done"
-    } else if state == "running" || run.is_some() {
-        "running"
-    } else {
-        "queued"
-    };
-    // A check without a run waits for its own draft. The task's reference is shared and was
-    // usually verified long before.
-    let ahead = if state == "queued" {
-        sqlx::query_scalar(AHEAD_SQL)
-            .bind(job_key(row.candidate_id))
+    let (ahead, waiting) = match (state, job) {
+        ("queued", Some(job)) => sqlx::query_as(AHEAD_SQL)
+            .bind(job.to_string())
             .fetch_optional(pool)
             .await?
-    } else {
-        None
+            .map_or((None, None), |(n, why): (i64, Option<String>)| {
+                (Some(n), why)
+            }),
+        _ => (None, None),
     };
     Ok(Check {
         id: row.id,
         task: row.task.clone(),
         state: state.into(),
         ahead,
+        waiting,
         outcome: row.outcome.clone(),
         detail: row.detail.clone(),
         step,

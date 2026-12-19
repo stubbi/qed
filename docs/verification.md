@@ -1650,24 +1650,29 @@ waits without using an attempt ("Waiting for room").
 
 A person waits at the screen for some runs: a course check, and a draft sent from the
 workspace, the API or the MCP server. `native::enqueue` queues their verify jobs at
-`jobs::INTERACTIVE_PRIORITY` (-100), and again when the same draft is sent while its job is
-queued. A priority below zero marks a job interactive. Batch work is queued at zero or more, from
+`jobs::INTERACTIVE_PRIORITY` (-100). When the same draft is sent again, any queued verify job
+of it becomes interactive, its own or one a sweep queued. The fault sweep (`retry_faults`)
+queues a draft's next attempt as interactive work while an open learner check waits for it, and
+as batch work otherwise: a draft nobody waits for would put its retry ahead of new checks. A
+priority below zero marks a job interactive. Batch work is queued at zero or more, from
 50 for an operator's `submit-project` to 300 for a sweep job; the registry's at 100.
 `prioritize-batch` takes 0 to 1000. Course checks were queued at 300 until 19 Dec 2026, behind
 every ready registry job. With about three runs at once and 25 batch runs an hour, a learner
-waited 2,070 s and more. Migration 0438 moved the ones still queued to -100.
+waited 2,070 s and more. Migration 0438 moved the ones still queued to -100, with the queued
+jobs of drafts that open learner checks wait for.
 
 The elastic claim takes a ready interactive job before batch work of every class, and lends it an
 idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first
-within its own class. One rule keeps batch work going: when no batch verify job runs and the run
-that ended last was an interactive job's, batch work goes first for that claim
-(`jobs::BATCH_TURN`). A stream of checks therefore keeps batch work at no run for at most the one
-check that ends next, and a check waits for at most one batch run to end. With a room of one run,
-checks and batch work alternate. No slot is kept empty for checks: one idle slot of about three
-would cost the registry a third of its runs. The tests in
-`crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older batch jobs,
-give it the next free slot when every slot runs batch work, and run a stream of checks against a
-room of one and of three runs.
+within its own class. One rule keeps batch work going: when no batch verify job runs and the
+verify job that ended last was interactive, batch work goes first for that claim
+(`jobs::BATCH_TURN`, read along `jobs_verify_ended`). The job's end counts, not its run's: a job
+can end without a run, and a fault that is tried again is no end. A stream of checks therefore
+keeps batch work at no run for at most the one check that ends next, and a check waits for at most
+one batch job to end. With a room of one run, checks and batch work alternate. No slot is kept
+empty for checks: one idle slot of about three would cost the registry a third of its runs.
+The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
+batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
+against a room of one and of three runs.
 
 ### Elastic small jobs
 
