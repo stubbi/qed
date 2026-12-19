@@ -30,7 +30,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `PUT /api/v1/account/profile` | Edit your own profile. Needs a QED access token. Send all five text fields (`biography` up to 160 characters, `affiliation` 100, `location` 60, `website` one https address, `orcid` with a correct check digit); an empty string clears one. `422` names the field and saves nothing. Answers with the saved profile. Access tokens have no scopes: any `qed_` token that can push drafts can also write the profile of its account |
 | `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to five roots that have not passed with their attempts and reasons, and up to three earlier keys |
+| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
@@ -429,6 +429,30 @@ whitespace, so anyone can walk `GET /api/v1/log/entries` and recompute every lin
 The theorem connections response preserves the original theorem and link statuses.
 When `withdrawn` is true, a later check in the same environment withdrew the revision.
 The original graph and verification date remain available for reference.
+
+## Is QED working through its queue?
+
+`GET /api/v1/status` counts the work of every visibility, so a queue of private batches shows too.
+It gives counts and times only and names no private run.
+
+- `runs.last_hour` and `runs.last_day` count the runs that ended in that time: `ended` with a
+  result, `fault`, and `abandoned` for a run cut off without a result (its worker stopped, or lost
+  the job's lease), of every visibility; `public_pass` and `public_fail` count public runs only,
+  so the counts say nothing of how a private batch went. `runs.running` counts the runs under
+  way, and `runs.last_finished_at` is when the last run of any visibility ended with a result.
+- `queue.verify` counts the queued verify jobs: `ready` (due now), `held` (put back while the
+  library replay of their environment is pending) and `delayed` (in a backoff), in all and for
+  each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
+  been due.
+- `worker_starts` counts the worker processes that started in the last hour and day, with the
+  time of each in `first_seen`. No table records a start: a worker counts from its first claim in
+  the last day whose job still names it. Only the last day's claims are read, so a worker running
+  since before the day counts in `last_day` too, and a worker whose claims were all put back or
+  taken over is missed. Every release starts a new worker.
+
+Ready jobs with no run ending for hours, or many abandoned runs with worker starts between
+releases, mean that QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
+these fields every two hours.
 
 ## Errors
 

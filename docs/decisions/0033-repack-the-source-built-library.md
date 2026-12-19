@@ -72,4 +72,16 @@ separate gate. Review the size and the qualification logs first. The local fixtu
 changed files, names, timestamps, manifest and toolchain, missing hard links, linked-project
 build failures, post-build changes, unreadable compiler files in the smoke step and resumed
 candidate identity. The real registry repack completed, but the first offline qualification
-failed before signing. Full offline and production gVisor qualification remain outstanding.
+failed before signing. The resumed candidate `ab24a654` was then signed in
+[Library images run 47990341868](https://github.com/stubbi/qed/actions/runs/47990341868), which
+signs only after the offline linked-project check passes.
+
+Hosted gVisor qualification of `ab24a654` passed in #194 at `7db04329`
+([run 47997908506](https://github.com/stubbi/qed/actions/runs/47997908506), 8 Dec 2026). It ran
+the linked-project check with the signed image and the deployed verifier under runsc, with 2 CPU,
+10 GiB, no swap, no network, uid 65534 and the library read-only. All four Lake phases passed:
+`workspace-no-build`, `linked-dependencies`, `linked-build` and `linked-repeat-no-build`. The
+library workspace hash and the compiled linked module's hash were unchanged through the repeat
+no-build check. The trial took 59.4 s, with a cgroup peak of 1.78 GB (1,778,503,680 bytes). This
+covers the library extracted and bound read-only on a hosted runner. Mounting the image as a
+Kubernetes image volume, and the general registry delivery path, need their own qualification.

@@ -1014,6 +1014,7 @@ impl<'a> Context<'a> {
             stage: Stage::Replay,
             scratch: vec![],
             prestage: None,
+            prestage_source_export_dirs: false,
             memory: None,
             retry_memory: None,
             replay_memory_canary: false,
@@ -4134,6 +4135,10 @@ async fn run_project_input(
         if native {
             c.ro.push(project_dir.clone());
             c.rw.push(project_dir.join(".lake"));
+            // The exporter will create this same directory later. Preparing it early allows
+            // the Kubernetes executor to include its directory metadata in the build's copy.
+            // If preparation fails, the ordinary export step still creates its own directory.
+            c.prestage_source_export_dirs = std::fs::create_dir(w.join("exports/describe")).is_ok();
         } else {
             c.rw.push(project_dir.clone());
         }

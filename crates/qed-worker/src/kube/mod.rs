@@ -763,6 +763,7 @@ impl KubeExecutor {
                 &paths,
                 &fresh_dirs,
                 preparation == Prestage::PairExportReaders,
+                false,
                 seed,
                 warm_evidence,
                 measurement,
@@ -788,6 +789,7 @@ impl KubeExecutor {
         paths: &[String],
         fresh_dirs: &[String],
         reader_batch: bool,
+        source_export_prestage: bool,
         seed: Option<&early_reader_seed::Seed>,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
@@ -812,11 +814,20 @@ impl KubeExecutor {
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                let (send, removed) = if reader_batch {
+                let (mut send, removed) = if reader_batch {
                     prestage::reader_diff(&now, &vol.on_volume, paths)
                 } else {
                     transfer::diff(&now, &vol.on_volume, paths)
                 };
+                // Never start a separate copy for the optional directory metadata or consume
+                // the remaining archive entry allowance of the ordinary copy.
+                if source_export_prestage
+                    && (!send.is_empty() || !removed.is_empty())
+                    && (send.len() + removed.len() + 2) as u64 <= Limits::default().max_entries
+                    && let Some(dirs) = prestage::source_export_dirs(dir, &vol.on_volume)
+                {
+                    send.extend(dirs);
+                }
                 let additions = seed.and_then(|s| s.additions(dir, &vol.on_volume));
                 (send, removed, additions)
             };
@@ -1233,8 +1244,23 @@ impl KubeExecutor {
                 }
             }
         }
+        // Only the trusted standalone build can opportunistically prepare this separate
+        // output tree. The extra write claim covers copying and is not a sandbox mount;
+        // the normal step mounts and copy-back paths are unchanged.
+        let source_export_prestage = cmd.prestage_source_export_dirs
+            && cmd.stage == Stage::Build
+            && !cmd.network
+            && !cmd.strict_dependency_readback
+            && cmd.prestage.is_none()
+            && cmd.stdout_to.is_none()
+            && reads == [prestage::SOURCE_PROJECT]
+            && writes == [prestage::SOURCE_BUILD];
+        let mut claim_writes = writes.clone();
+        if source_export_prestage {
+            claim_writes.push(prestage::SOURCE_EXPORT_ROOT.into());
+        }
         let start = Instant::now();
-        let claimed = run.steps.claim(reads, writes.clone()).await;
+        let claimed = run.steps.claim(reads, claim_writes).await;
         timing.path_wait_ms = Some(elapsed_ms(start));
         let seq = {
             let mut vol = run.volume.lock().await;
@@ -1251,6 +1277,7 @@ impl KubeExecutor {
                 &rels,
                 &[],
                 false,
+                source_export_prestage,
                 None,
                 &mut timing.first_warm_placement,
                 &mut measurement,
@@ -1388,7 +1415,16 @@ impl KubeExecutor {
                 .run_counted_replay_canary(cmd, log, asked, most, timings, policy)
                 .await;
         }
-        let first = self.run_once(&cmd, log, asked, timings, policy).await?;
+        // More than the step memory needs a node with that much free. When no node has it, the
+        // refusal says how much the step asked for, so that a library replay root counts it as an
+        // interruption, bounded by its interruptions, and not as a wait for room without end (ADR
+        // 0048, decision 4). A quota's refusal stays a wait for room.
+        let step_memory = spec::memory_bytes(&self.settings.step_memory)?;
+        let first = match self.run_once(&cmd, log, asked, timings, policy).await {
+            Ok(first) => first,
+            Err(e) if asked > step_memory => return Err(asking(e, asked)),
+            Err(e) => return Err(e),
+        };
         if !first.may_be_out_of_memory() {
             return Ok(first);
         }
@@ -1409,7 +1445,7 @@ impl KubeExecutor {
             local::runtime_error_retry_notice(asked, most)
         };
         let _ = log.send(notice).await;
-        let above_step_memory = most > spec::memory_bytes(&self.settings.step_memory)?;
+        let above_step_memory = most > step_memory;
         let again = match self
             .run_once(
                 &Command {
@@ -1424,18 +1460,7 @@ impl KubeExecutor {
             .await
         {
             Ok(again) => again,
-            // More than a step asks for needs a node with that much free. A refusal says how much,
-            // so that a library replay root counts it (ADR 0048).
-            Err(e) if above_step_memory => {
-                return Err(match crate::room::no_room(&e) {
-                    Some(refusal) => crate::room::NoRoom {
-                        retry_memory: Some(most),
-                        ..refusal.clone()
-                    }
-                    .into(),
-                    None => e,
-                });
-            }
+            Err(e) if above_step_memory => return Err(asking(e, most)),
             Err(e) => return Err(e),
         };
         Ok(Outcome {
@@ -1783,6 +1808,19 @@ fn without_query_strings(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `e` with the memory a refused step asked for, when no node had room for it
+/// (`NoRoom::retry_memory`). A quota's refusal stays a wait for room: a run that ends frees it.
+fn asking(e: anyhow::Error, memory: u64) -> anyhow::Error {
+    match crate::room::no_room(&e) {
+        Some(refusal) if refusal.no_node => crate::room::NoRoom {
+            retry_memory: Some(memory),
+            ..refusal.clone()
+        }
+        .into(),
+        _ => e,
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@
 
 mod batch;
 mod library_root;
+mod project_export_prestage;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -120,6 +121,8 @@ impl Http for UrlHttp {
     }
 }
 
+type StepFixture = fn(&Path, &Value) -> (i32, String);
+
 struct FakeCluster {
     volumes: PathBuf,
     staging: Arc<MemoryStaging>,
@@ -127,6 +130,9 @@ struct FakeCluster {
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
+    /// When set, a step's Job runs this instead of a sandbox, as [`Self::simulate`] does, but it
+    /// also sees the pod: a fixture that checks the step's mounts or writes its standard output.
+    step_fixture: Option<StepFixture>,
     deleted: Mutex<Vec<String>>,
     /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
     /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
@@ -137,6 +143,9 @@ struct FakeCluster {
     /// Programs, each with a count of the step Jobs naming it in their command that end with
     /// [`ended_with_128`] and no reason after they ran.
     ends_128: Mutex<Vec<(String, usize)>>,
+    /// The most memory a step Job may have: one whose limit is above it is refused for room, as
+    /// when no node had that much free (`true`) or a quota had no room (`false`).
+    no_room_above: Mutex<Option<(u64, bool)>>,
 }
 
 impl FakeCluster {
@@ -181,6 +190,9 @@ impl FakeCluster {
     }
 
     fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
+        if let Some(fixture) = self.step_fixture {
+            return fixture(vol, pod);
+        }
         if let Some(runsc) = &self.runsc {
             return runsc.run(vol, pod);
         }
@@ -277,6 +289,29 @@ impl Cluster for FakeCluster {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
         let pod = &j["spec"]["template"]["spec"];
+        let free = *self.no_room_above.lock().unwrap();
+        if let Some((free, node)) = free
+            && j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect"
+            && spec::bytes(
+                pod["containers"][0]["resources"]["limits"]["memory"]
+                    .as_str()
+                    .unwrap_or("0"),
+            )? > free
+        {
+            let waited = Duration::from_secs(600);
+            return Err(if node {
+                crate::room::NoRoom::for_no_node(
+                    "no node had room for the step's pod for 10 minutes",
+                    waited,
+                )
+            } else {
+                crate::room::NoRoom::new(
+                    "the cluster refused the step's pod for 10 minutes: exceeded quota",
+                    waited,
+                )
+            }
+            .into());
+        }
         let claim = pod["volumes"]
             .as_array()
             .unwrap()
@@ -388,10 +423,12 @@ fn setup_with(
         jobs: Mutex::new(vec![]),
         read_only,
         runsc,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -435,10 +472,12 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -1814,6 +1853,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
         &paths,
         &[],
         false,
+        false,
         None,
         &mut warm,
         &mut measurement,
@@ -2924,10 +2964,12 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
@@ -3128,7 +3170,8 @@ fn a_reason_never_carries_a_signed_url() {
 }
 
 /// Runs nothing and lists what it is given. It refuses the run's volume, or each Job whose name
-/// ends with `refuse_jobs`, for lack of room, and records what it was asked to delete.
+/// ends with `refuse_jobs`, for lack of room (a quota's, or no node's with `no_node`), and records
+/// what it was asked to delete.
 #[derive(Default)]
 struct RoomCluster {
     listed: Vec<Labelled>,
@@ -3137,6 +3180,7 @@ struct RoomCluster {
     listings: std::sync::atomic::AtomicUsize,
     refuse_volume: bool,
     refuse_jobs: Option<&'static str>,
+    no_node: bool,
     oom_first_step: bool,
     successful_step_delay: Duration,
     jobs: Mutex<Vec<String>>,
@@ -3171,10 +3215,12 @@ impl Cluster for RoomCluster {
         if let Some(end) = self.refuse_jobs
             && name.ends_with(end)
         {
-            return Err(crate::room::NoRoom::new(
-                format!("the cluster refused {name}"),
-                Duration::ZERO,
-            )
+            let why = format!("the cluster refused {name}");
+            return Err(if self.no_node {
+                crate::room::NoRoom::for_no_node(why, Duration::ZERO)
+            } else {
+                crate::room::NoRoom::new(why, Duration::ZERO)
+            }
             .into());
         }
         if name.ends_with("-step") {
@@ -3400,18 +3446,20 @@ async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_e
     assert!(timings.attempts[1].job_elapsed_ms.is_some());
 }
 
-/// A retry with more than the step memory needs a node with that much free. Its refusal says how
-/// much, so that a library replay root counts it (ADR 0048); a retry within the step memory is
-/// refused as before.
+/// A retry with more than the step memory needs a node with that much free. When no node has it,
+/// its refusal says how much, so that a library replay root counts it (ADR 0048); a quota's
+/// refusal, and a retry within the step memory, are refused as before.
 #[tokio::test]
 async fn a_refused_retry_above_the_step_memory_says_how_much() {
-    for (retry_memory, memory, marked) in [
-        (Some(16 << 30), None, Some(16 << 30)),
-        (None, Some(2 << 30), None),
+    for (retry_memory, memory, no_node, marked) in [
+        (Some(16 << 30), None, true, Some(16 << 30)),
+        (Some(16 << 30), None, false, None),
+        (None, Some(2 << 30), true, None),
     ] {
         let (_root, _, _, exec, dir) = room_executor_with(
             RoomCluster {
                 refuse_jobs: Some("-0002-step"),
+                no_node,
                 oom_first_step: true,
                 ..Default::default()
             },
@@ -3428,7 +3476,8 @@ async fn a_refused_retry_above_the_step_memory_says_how_much() {
         };
         let error = watched.run(cmd, log).await.unwrap_err();
         let refusal = watched.refused().unwrap();
-        assert_eq!(refusal.retry_memory, marked);
+        assert_eq!(refusal.retry_memory, marked, "{no_node}");
+        assert_eq!(refusal.no_node, no_node);
         assert!(refusal.why.ends_with("-0002-step"), "{}", refusal.why);
         let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
         assert_eq!(timings.attempts.len(), 2);

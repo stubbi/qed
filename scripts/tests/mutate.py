@@ -495,6 +495,17 @@ MUTATIONS = [
      "test_check_production"),
     ("the production check waits forever", PRODUCTION, "if ((age < LAG_MINUTES)); then", "if true; then",
      "test_check_production"),
+    ("the production check passes ready jobs that no run takes", PRODUCTION,
+     "and ($last == null or $now - $last > 7200))", "and false)", "test_check_production"),
+    ("the production check fails a burst after an idle queue", PRODUCTION,
+     "$oldest != null and $now - ($oldest | at) > 7200", "true", "test_check_production"),
+    ("the production check counts jobs of a parked class as ready", PRODUCTION,
+     "select(.cost_class | IN($parked[]) | not)", "select(true)", "test_check_production"),
+    ("the production check passes a status that does not answer", PRODUCTION,
+     '  found "$SITE/api/v1/status does not answer.', '  true "$SITE/api/v1/status does not answer.',
+     "test_check_production"),
+    ("a stall hides a release that did not arrive", PRODUCTION,
+     '  problems+=("$*")', '  problem "$*"', "test_check_production"),
 ]
 
 

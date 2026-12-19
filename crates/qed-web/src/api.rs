@@ -1743,6 +1743,7 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
                 .collect(),
             oldest_queued: q.oldest_queued.as_ref().map(util::rfc3339),
             failed_last_day: q.failed_last_day,
+            verify: verify_queue_json(&q.verify),
         },
         workers: q
             .workers
@@ -1752,6 +1753,22 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
                 last_locked_at: util::rfc3339(t),
             })
             .collect(),
+        runs: r::Runs {
+            last_hour: run_counts_json(&q.runs.last_hour),
+            last_day: run_counts_json(&q.runs.last_day),
+            running: q.runs.running,
+            last_finished_at: q.runs.last_finished_at.as_ref().map(util::rfc3339),
+        },
+        worker_starts: r::WorkerStarts {
+            last_hour: q.worker_starts.last_hour,
+            last_day: q.worker_starts.last_day,
+            first_seen: q
+                .worker_starts
+                .first_seen
+                .iter()
+                .map(util::rfc3339)
+                .collect(),
+        },
         candidates: q
             .candidates
             .iter()
@@ -1772,6 +1789,35 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     Ok(resp)
 }
 
+fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
+    let sum = |f: fn(&registry::VerifyClass) -> i64| classes.iter().map(f).sum();
+    r::VerifyQueue {
+        ready: sum(|c| c.ready),
+        held: sum(|c| c.held),
+        delayed: sum(|c| c.delayed),
+        classes: classes
+            .iter()
+            .map(|c| r::VerifyClass {
+                cost_class: c.cost_class.clone(),
+                ready: c.ready,
+                held: c.held,
+                delayed: c.delayed,
+                oldest_ready_since: c.oldest_ready_since.as_ref().map(util::rfc3339),
+            })
+            .collect(),
+    }
+}
+
+fn run_counts_json(c: &registry::RunCounts) -> r::RunCounts {
+    r::RunCounts {
+        ended: c.ended,
+        public_pass: c.public_pass,
+        public_fail: c.public_fail,
+        fault: c.fault,
+        abandoned: c.abandoned,
+    }
+}
+
 fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
     roots
         .iter()
@@ -1780,6 +1826,44 @@ fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
             count: *count,
         })
         .collect()
+}
+
+fn replay_evidence(e: &qed_core::library_replay::RootEvidence) -> r::LibraryReplayEvidence {
+    r::LibraryReplayEvidence {
+        attempt: e.attempt,
+        mode: e.mode.clone(),
+        modules: e.modules,
+        targets: e.targets,
+        memory_bytes: e.memory_bytes,
+        refused_memory_bytes: e.refused_memory_bytes,
+        refused_steps: e.refused_steps.clone(),
+        steps: e
+            .steps
+            .iter()
+            .map(|s| r::LibraryReplayStep {
+                name: s.name.clone(),
+                verdict: s.verdict.clone(),
+                exit_code: s.exit_code,
+                signal: s.signal,
+                wall_ms: s.wall_ms,
+                peak_memory_bytes: s.peak_memory_bytes,
+                module_replay_mode: s.module_replay_mode.clone(),
+                resource: s.resource.map(|r| r.as_str().to_string()),
+                runs: s
+                    .runs
+                    .iter()
+                    .map(|r| r::LibraryReplayStepRun {
+                        memory_limit_bytes: r.memory_limit_bytes,
+                        exit_code: r.exit_code,
+                        signal: r.signal,
+                        out_of_memory: r.out_of_memory,
+                        timed_out: r.timed_out,
+                        container_wall_ms: r.container_wall_ms,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
@@ -1805,8 +1889,38 @@ fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
                     started_at: util::rfc3339(&n.started_at),
                     finished_at: n.finished_at.as_ref().map(util::rfc3339),
                     updated_at: util::rfc3339(&n.updated_at),
+                    modules: n.modules,
+                    room_waits: n.room_waits,
+                    run_after: util::rfc3339(&n.run_after),
+                    split: n.split,
+                    stuck: n.stuck.clone(),
+                    evidence: n.evidence.as_ref().map(replay_evidence),
                 })
                 .collect(),
+            plan: c.plan.as_ref().map(|p| r::LibraryReplayPlan {
+                state: p.state.clone(),
+                mode: p.mode.clone(),
+                modules_per_root: p.modules_per_root,
+                runs: p.runs,
+                memory_bytes: p.memory_bytes.clone(),
+                modules: p.modules,
+                roots: p.roots,
+                split: p.split,
+                left: p.left,
+                stuck: p
+                    .stuck
+                    .iter()
+                    .map(|s| r::LibraryReplayStuckRoot {
+                        root: s.root.clone(),
+                        why: s.why.clone(),
+                    })
+                    .collect(),
+                stuck_count: p.stuck_count,
+                started_at: p.started_at.as_ref().map(util::rfc3339),
+                progress_at: p.progress_at.as_ref().map(util::rfc3339),
+                updated_at: util::rfc3339(&p.updated_at),
+            }),
+            held_jobs: c.held_jobs,
         },
         older: i
             .older
@@ -2397,4 +2511,26 @@ pub struct FeedQuery {
     pub tab: Option<String>,
     /// `next_cursor` of the previous page.
     pub after: Option<String>,
+}
+
+#[cfg(test)]
+mod status_tests {
+    use qed_core::read::registry::WORKER_STARTS_SHOWN;
+
+    /// The status's worker starts name the limit of their list that the read applies.
+    #[test]
+    fn the_worker_starts_name_the_limit_of_their_list() {
+        let doc = crate::openapi::document("https://qedsquare.com");
+        let said =
+            doc["components"]["schemas"]["WorkerStarts"]["properties"]["first_seen"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        assert!(
+            said.contains(&format!("at most {WORKER_STARTS_SHOWN}.")),
+            "{said:?}"
+        );
+    }
 }

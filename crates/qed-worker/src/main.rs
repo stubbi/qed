@@ -156,6 +156,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     init_tracing();
+    // The process's start time, for `/healthz` and qed_worker_start_time_seconds.
+    std::sync::LazyLock::force(&qed_worker::health::HEALTH);
     metrics::init();
     let cli = Cli::parse();
     if let Cmd::BackupManifest(options) = &cli.cmd {

@@ -3,6 +3,28 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0436_runs_finished.sql (engine, 19 Dec 2026)
+
+- New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
+  `finished_at` is set. `GET /api/v1/status` counts the runs of every visibility that ended in the
+  last hour and day (only public runs by verdict), and reads when the last run ended with a result
+  (`qed_core::read::registry::RUNS_SQL`).
+  Without the index each call reads all of `runs`, which keeps every run. A test fails when the
+  counts scan the table. Reader: site.
+
+## 0435_library_replay_resilience.sql (engine, 19 Dec 2026)
+
+The library replay keeps going on its own and says where it stands (ADR 0048, decisions 8 to 10).
+New columns on `library_replays`: `created_at` (when the root's row was first written; rows that
+exist get the migration's time) and `room_waits` (waits for room since the root's last record,
+default 0). Both have constant defaults, so the table is not rewritten. New table
+`library_replay_splits`: one row per root split into its halves after it ran out of memory or
+time, referencing the root's row; evidence, so the worker appends and never changes or removes
+one. New table `library_replay_plans`: the worker's plan for an image under one key, one row per
+key, which it replaces on each pass of its loop; `GET /api/v1/status` reads it. Writer: the
+worker. No verdict or attestation changes; a root's record is now `qed.library-replay/v3`, which
+adds `memory_bytes`.
+
 ## 0434_job_interruptions.sql (engine, 19 Dec 2026)
 
 New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because
