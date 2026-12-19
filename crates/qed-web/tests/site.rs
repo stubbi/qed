@@ -249,6 +249,24 @@ async fn the_site_the_api_and_mcp() {
         let r = a.get(path).await;
         assert_eq!(r.status, StatusCode::OK, "{path} answered {}", r.status);
     }
+    // One browser colour (design.md, Colour tokens): the manifest's, every page's theme-color
+    // and the stylesheet's page colour agree, so the chrome does not change between pages.
+    let r = a.get("/site.webmanifest").await;
+    let m: serde_json::Value = serde_json::from_str(&r.body).expect("manifest");
+    assert_eq!(m["theme_color"], qed_web::seo::THEME_COLOR);
+    assert_eq!(m["background_color"], qed_web::seo::THEME_COLOR);
+    let css = include_str!("../../../web/static/site.css");
+    assert!(css.contains(&format!("--qa-paper:{}", qed_web::seo::THEME_COLOR)));
+    for path in ["/", "/explore", "/about", "/auth", "/connect", "/nope"] {
+        let r = a.get(path).await;
+        assert!(
+            r.body.contains(&format!(
+                "<meta name=\"theme-color\" content=\"{}\">",
+                qed_web::seo::THEME_COLOR
+            )),
+            "{path} has another theme-color"
+        );
+    }
     let r = a.get("/data/theorems.jsonl").await;
     assert_eq!(r.body.lines().count() as i64, listed);
     let r = a.get("/server.json").await;
