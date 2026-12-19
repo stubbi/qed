@@ -3,6 +3,25 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
+
+Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
+column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
+  source counts against the account's upload bytes of the last day; a resend counts nothing. The
+  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
+  store, since a sealed check's record names its source.
+- `check_upload_charges`: an upload the site stopped reading (too slow, past its deadline, broken
+  off), charged its declared length or 16 MiB against the day's bytes. The site inserts; the sweep
+  deletes rows older than 7 days.
+- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
+  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
+  process. Adding a column with a constant default rewrites nothing.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
@@ -31,25 +50,6 @@ New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`,
 `source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
 the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
 0448: new drafts wait for it, reads do not. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
-
-## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
-
-Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
-column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
-environment.
-
-- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
-  source counts against the account's upload bytes of the last day; a resend counts nothing. The
-  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
-  store, since a sealed check's record names its source.
-- `check_upload_charges`: an upload the site stopped reading (too slow, past its deadline, broken
-  off), charged its declared length or 16 MiB against the day's bytes. The site inserts; the sweep
-  deletes rows older than 7 days.
-- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
-  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
-  process. Adding a column with a constant default rewrites nothing.
-
-No verdict, run, candidate or attestation changes. The previous binary reads none of these.
 
 ## 0456_check_intake.sql (engine, 19 Dec 2026)
 
