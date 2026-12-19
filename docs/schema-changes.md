@@ -3,6 +3,17 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0435_web_statement_constants.sql (site, 19 Dec 2026)
+
+New column `statement_shapes.constants` (text array) with the GIN index
+`statement_shapes_constants`: the constants a statement's printed type names, by name or by the
+notation it writes, kept when the declaration's `uses` has them (`qed_core::read::constants`).
+The site computes it with the shapes; `shapes::VERSION` 5 queues every older row again, which the
+site's shape loop works through at start. New materialized view `web_search_constants` (name,
+lower-case last part, how many listed public theorems name it), refreshed with the slow views; the
+worker only reads it and the site has MAINTAIN on it. Search and the statement lookup read both.
+Writer: the site. Derived from `declarations`; no verdict, run or attestation changes.
+
 ## 0434_job_interruptions.sql (engine, 19 Dec 2026)
 
 New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because
