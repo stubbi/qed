@@ -18,7 +18,11 @@ process per target (decision 2); a root of several targets that runs out of memo
 into halves (decision 8); a root stuck on a fault no longer stops the other roots (decision 4); up
 to `QED_LIBRARY_REPLAY_RUNS` roots run at once, waits for room back off, and a replay in which no
 root ends for six hours no longer holds the queue (decisions 7 and 9); the status shows each root's
-step evidence and the worker's plan (decision 10). All under `RULES` 5 (decision 3).
+step evidence and the worker's plan (decision 10). All under `RULES` 5 (decision 3). Amended again
+19 Dec 2026: both counted kernels leave out of a module's replay a theorem its imports have the
+same and refuse any other name its imports have, and lean4lean moves to `8a3735a`
+(stubbi/qed#176, stubbi/qed#298). Their binaries change, so `kernels_sha256` changes and the image
+is replayed again in full under the new key (decision 3, "What the replay takes as given").
 
 ## Context
 
@@ -332,6 +336,18 @@ as every profile does; Lean's reader of compiled files; and what no kernel check
 such as environment extensions. A `=M` root replays nothing: `M` has no constant for a kernel to
 check. What a kernel's replay of `M` adds besides is the import of `M`'s closure, which refuses one
 name declared twice across it; every run that imports `M` does that import in its own kernel step.
+
+A module may declare a name its imports have. Under the module system Lean realizes an equation or
+congruence lemma again where the imported one is private: in the pinned image eight Mathlib
+modules redeclare such a theorem from their imports, `Quotient.lift.congr_simp` (from
+`Std.Data.ExtDHashMap.Lemmas`) in six of them, each the same in type and value (measured over all
+13,362 modules of the image on 19 Dec 2026; none in Formal Conjectures, Batteries or Aesop). The
+lean4lean build `61ff34d` refused those eight modules with `(kernel) constant has already been
+declared`, which this replay reads as a verdict, so no set could have been sealed under its key.
+Lean's replay accepted them, and would equally have skipped a redeclared theorem with any other
+proof. Since 19 Dec 2026 both counted kernels leave out a theorem whose imported constant is the
+same theorem, value included, and fail the module on any other name its imports have. The left-out
+copy equals one that the root of its own module checked, or the toolchain's.
 
 A module of the module system has a public part (`.olean`) beside its private part. The counted
 kernels replay the private part, and every Lean process QED runs reads its imports at the private

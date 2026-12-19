@@ -8,14 +8,15 @@
  
  open Lean hiding Environment Exception
  open Kernel Lean4Lean.Replay
-@@ -24,6 +25,33 @@
+@@ -24,6 +25,36 @@
      -- `← getRootPackage` from `Lake`, but I can't make that work with the monads involved.
      return manifest.name.capitalize
  
 +/-- `Lean4Lean.Replay.replayFromImports`, with the module's imports from `imports`, which this
 +process's other replays share: the build checks that the original is unchanged
-+(deploy/lean/replay/lean4lean-replay.sha256). Nothing is freed: the shared import keeps the names
-+of the module's imports, which point into the module's own data. -/
++(deploy/lean/replay/lean4lean-replay.sha256), and with the module's constants from
++`QedModules.toReplay`. Nothing is freed: the shared import keeps the names of the module's
++imports, which point into the module's own data. -/
 +unsafe def replayShared (imports : QedModules.Imports) (module : Name) (verbose := false)
 +    (compare := false) (fuel : Lean4Lean.FuelConfig := {}) : IO Nat := do
 +  let mFile ← findOLean module
@@ -34,15 +35,17 @@
 +  let env ← match Kernel.Environment.finalizeImport s mod.imports module 0 with
 +    | .ok env => pure env
 +    | .error e => throw <| .userError <| ← (e.toMessageData {}).toString
-+  let mut newConstants := {}
-+  for name in mod.constNames, ci in mod.constants do
-+    newConstants := newConstants.insert name ci
++  -- Without a theorem the imports have the same, which the kernel would refuse as declared
++  -- already, and none the imports have otherwise (QedModules).
++  let newConstants ← match QedModules.toReplay env mod.constNames mod.constants with
++    | .ok cs => pure cs
++    | .error n => throw <| IO.userError s!"at {n}: {QedModules.alreadyDeclared n}"
 +  return (← replay { newConstants, verbose, compare, fuel } env).1
 +
  namespace Lean4Lean.FuelConfig
  
  /-- Serialize `cfg` to its JSON object map, or panic — it's derived so it must be an object. -/
-@@ -113,11 +141,10 @@
+@@ -113,11 +144,10 @@
    let sp ← searchPathRef.get
    for target in targets do
      let mut found := false
@@ -58,7 +61,7 @@
      if not found then
        throw <| IO.userError <| match args with
        | [] => s!"Could not infer main module (tried {target}). \
-@@ -132,13 +159,11 @@
+@@ -132,13 +162,11 @@
        if verbose then IO.println s!"replaying {m} with --fresh"
        n := n + (← replayFromFresh m verbose compare (fuel := fuel))
    else

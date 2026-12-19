@@ -5,11 +5,14 @@ against its upstream program run once per module, and the image build stops when
 Stand-ins answer like the programs. `lean -o` writes `compiled` to its output and `lean --run
 Forge.lean` writes `forged` to its third argument. Each checker prints `replaying <module>` for each
 module it is given, and fails on a module whose file is forged, naming what the fixture's source
-names, as the real programs name the constant or import that fails. Variants misbehave only when
-given several modules, as a shared import would. The comparison must pass the stand-ins that agree,
-run every case it names, and fail every variant. Other tests check that both build steps run it,
-that the lean4lean build checks the replay it copies, and that the driver keeps each module's
-environment to its own imports.
+names, as the real programs name the constant or import that fails, and on a Dup module also the
+kernel's error for the name it redeclares. QedDupI is the exception: its forged import has the same
+theorem, which QED's programs keep. Variants misbehave only when given
+several modules, as a shared import would, or on the modules that redeclare a name of their
+imports. The comparison must pass the stand-ins that agree, run every case it names, and fail every
+variant. Other tests check that both build steps run it, that the lean4lean build checks the
+replay it copies, that the driver keeps each module's environment to its own imports, and that
+both programs replay a module's constants through the check of names its imports have.
 """
 
 import os
@@ -49,10 +52,14 @@ for m in $modules; do
   [ -n "$file" ] || { echo "uncaught exception: Could not find any oleans for: $m" >&2; exit 1; }
   bad=no
   grep -q forged "$file" && bad=yes
+  [ "$m" = QedDupI ] && bad=no
   @HOOK@
   @PRINT@
   if [ "$bad" = yes ]; then
     echo "checker found a problem in $m: $(cat "$fixtures/$m.lean")" >&2
+    case "$m" in QedDup*)
+      echo "(kernel) constant has already been declared '$(awk '$1 == "theorem" { print $2 }' "$fixtures/$m.lean")'" >&2 ;;
+    esac
     @EXIT@
   fi
   count=$((count + 1))
@@ -102,6 +109,26 @@ ACCEPTS_IN_THE_REVERSED_ORDER = checker(
 )
 FAILS_EVERYTHING = checker(hook="bad=yes")
 PASSES_EVERYTHING = checker(hook="bad=no")
+# Upstream leanchecker: skips a redeclared theorem whose statement matches its import's, unchecked.
+SKIPS_REDECLARED = checker(hook='case "$m" in QedDupT | QedDupS) bad=no ;; esac')
+# Upstream lean4lean: refuses every name the imports have, the same theorem too.
+REFUSES_EVERY_REDECLARED = checker(hook='[ "$m" = QedDupI ] && bad=yes')
+# Accepts a redeclared theorem with another proof.
+ACCEPTS_ANOTHER_PROOF = checker(hook='[ "$m" = QedDupT ] && bad=no')
+# Refuses a redeclared theorem, but exits 0.
+REFUSES_WITH_EXIT_ZERO = checker(exit='case "$m" in QedDup*) ;; *) exit 1 ;; esac')
+# Refuses a redeclared theorem without naming it.
+REFUSES_WITHOUT_A_NAME = checker(hook='case "$m" in QedDupT | QedDupS) echo "refused $m" >&2; exit 1 ;; esac')
+# Refuses a redeclared theorem with an error that names it, but not the kernel's error for it, as
+# lean4lean's `-v` names every theorem it adds.
+REFUSES_NAMING_ONLY = checker(
+    hook="case \"$m\" in QedDupT | QedDupS | QedDupA) "
+    "echo \"adding thmDecl $(awk '$1 == \"theorem\" { print $2 }' \"$fixtures/$m.lean\")\" >&2; exit 1 ;; esac"
+)
+# Accepts a theorem that redeclares an imported axiom.
+ACCEPTS_A_THEOREM_FOR_AN_AXIOM = checker(hook='[ "$m" = QedDupA ] && bad=no')
+# Keeps the same theorem, but replays only the first of several modules.
+KEEPS_FIRST_ONLY = checker(hook='[ "$m" = QedDupI ] && [ "$several" = yes ] && break')
 
 # Every case the comparison must run, in order: the expectation and the modules. Each case of
 # several modules also runs in the reverse order.
@@ -124,6 +151,13 @@ CASES = [
     ("fails", "QedO1 QedU3"),
     ("fails", "QedR"),
     ("fails", "QedC1 QedR"),
+    ("refused", "QedDupT"),
+    ("refused", "QedT2 QedDupT"),
+    ("refused", "QedDupS"),
+    ("refused", "QedDupA"),
+    ("refused", "QedA0 QedDupA"),
+    ("kept", "QedDupI"),
+    ("kept", "QedT2 QedDupI"),
     ("same", "QedP0 QedC1"),
 ]
 RUNS = [
@@ -220,6 +254,48 @@ class SameVerdicts(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("QedBad (QedBad.t): upstream passed it", run.stderr)
 
+    def test_a_redeclared_name_is_judged_by_ours_whatever_upstream_does(self):
+        for upstream in (SKIPS_REDECLARED, REFUSES_EVERY_REDECLARED):
+            run = compare(upstream, AGREEING)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("same-verdicts: QedDupT: exit 1, upstream exit ", run.stdout)
+            self.assertIn("same-verdicts: QedDupI: exit 0, upstream exit ", run.stdout)
+
+    def test_accepting_a_redeclared_theorem_with_another_proof_does_not_pass(self):
+        run = compare(SKIPS_REDECLARED, ACCEPTS_ANOTHER_PROOF)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupT (QedTwice.same): ours did not refuse it", run.stderr)
+
+    def test_refusing_a_redeclared_theorem_with_exit_zero_does_not_pass(self):
+        run = compare(AGREEING, REFUSES_WITH_EXIT_ZERO)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupT (QedTwice.same): ours did not refuse it", run.stderr)
+
+    def test_refusing_a_redeclared_theorem_without_naming_it_does_not_pass(self):
+        run = compare(AGREEING, REFUSES_WITHOUT_A_NAME)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupT (QedTwice.same): ours did not name QedTwice.same", run.stderr)
+
+    def test_refusing_without_the_kernels_error_for_the_name_does_not_pass(self):
+        run = compare(AGREEING, REFUSES_NAMING_ONLY)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupT (QedTwice.same): ours did not name QedTwice.same", run.stderr)
+
+    def test_accepting_a_theorem_for_an_imported_axiom_does_not_pass(self):
+        run = compare(AGREEING, ACCEPTS_A_THEOREM_FOR_AN_AXIOM)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupA (QedAx.t): ours did not refuse it", run.stderr)
+
+    def test_refusing_the_same_theorem_does_not_pass(self):
+        run = compare(AGREEING, REFUSES_EVERY_REDECLARED)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedDupI (a theorem the imports have the same): ours did not keep it", run.stderr)
+
+    def test_keeping_the_same_theorem_without_replaying_every_module_does_not_pass(self):
+        run = compare(AGREEING, KEEPS_FIRST_ONLY)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("a module was not replayed", run.stderr)
+
 
 class Wiring(unittest.TestCase):
     def test_build_sh_compares_verdicts_after_modules(self):
@@ -297,6 +373,78 @@ class Driver(unittest.TestCase):
         ]:
             self.assertIn("\n" + line + "\n", l4l)
         self.assertNotIn("\n+  let (_, s) ← (importModulesCore", l4l)
+
+    def test_both_programs_replay_what_the_check_of_names_leaves(self):
+        # stubbi/qed#176: Lean's replay skips a theorem whose statement the imports have, unchecked.
+        lc = (REPLAY / "leanchecker.patch").read_text()
+        for line in [
+            "+  let last := parts[parts.size-1].1",
+            "+  let newConstants ← match QedModules.toReplay env.toKernelEnv last.constNames last.constants with",
+            "+    | .ok cs => pure cs",
+            "+    | .error n =>",
+            "+      throw <| IO.userError s!\"while replaying declaration '{n}':\\n{QedModules.alreadyDeclared n}\"",
+            "+  discard <| env.replay newConstants",
+        ]:
+            self.assertIn("\n" + line + "\n", lc)
+        l4l = (REPLAY / "lean4lean.patch").read_text()
+        for line in [
+            "+  let newConstants ← match QedModules.toReplay env mod.constNames mod.constants with",
+            "+    | .ok cs => pure cs",
+            "+    | .error n => throw <| IO.userError s!\"at {n}: {QedModules.alreadyDeclared n}\"",
+            "+  return (← replay { newConstants, verbose, compare, fuel } env).1",
+        ]:
+            self.assertIn("\n" + line + "\n", l4l)
+        # No other table of a module's constants reaches either replay.
+        for patch in (lc, l4l):
+            for line in patch.splitlines():
+                if "newConstants := newConstants.insert" in line:
+                    self.assertTrue(line.startswith("-"), line)
+
+    def test_only_the_same_theorem_may_have_a_name_of_the_imports(self):
+        text = (REPLAY / "QedModules.lean").read_text()
+        same = text[text.index("def sameTheorem") :]
+        same = same[: same.index("\n\n")]
+        # Only a theorem over a theorem, every field compared: no other arm, such as a theorem over
+        # an axiom, which Lean's import would let the theorem replace.
+        self.assertEqual(
+            same,
+            "def sameTheorem : ConstantInfo → ConstantInfo → Bool\n"
+            "  | .thmInfo t, .thmInfo p =>\n"
+            "    t.name == p.name && t.levelParams == p.levelParams && t.type.equal p.type &&\n"
+            "      t.value.equal p.value && t.all == p.all\n"
+            "  | _, _ => false",
+        )
+        replay = text[text.index("def toReplay") :]
+        replay = replay[: replay.index("\n\n")]
+        for line in [
+            "  for n in names, ci in constants do",
+            "    match env.find? n with",
+            "    | none => replayed := replayed.insert n ci",
+            "    | some prev => unless sameTheorem ci prev do throw n",
+        ]:
+            self.assertIn(line + "\n", replay)
+        # The library replay reads a line that starts with `(kernel) ` as a verdict (ADR 0048).
+        self.assertIn('  s!"(kernel) constant has already been declared \'{n}\'"\n', text)
+
+    def test_the_comparison_forges_each_redeclaration(self):
+        text = SCRIPT.read_text()
+        for line in [
+            "forge import QedDupT QedT2",
+            "forge value QedDupT QedTwice.same False",
+            "forge import QedDupS QedS0",
+            "forge import QedDupI QedT2",
+            "forge import QedDupA QedA0",
+        ]:
+            self.assertIn("\n" + line + "\n", text)
+        for module in ("run/QedS0", "run/QedDupT", "run/QedDupS", "run/QedDupI", "run/QedA0", "run/QedDupA"):
+            self.assertIn(module, text)
+        sorry = (REPLAY / "fixtures/QedS0.lean").read_text()
+        self.assertIn("theorem QedSorry.t : True := sorry", sorry)
+        for name in ("QedDupT", "QedDupI"):
+            self.assertIn("theorem QedTwice.same : True := trivial", (REPLAY / f"fixtures/{name}.lean").read_text())
+        self.assertIn("theorem QedSorry.t : True := trivial", (REPLAY / "fixtures/QedDupS.lean").read_text())
+        self.assertIn("\naxiom QedAx.t : True\n", (REPLAY / "fixtures/QedA0.lean").read_text())
+        self.assertIn("\ntheorem QedAx.t : True := trivial\n", (REPLAY / "fixtures/QedDupA.lean").read_text())
 
 
 if __name__ == "__main__":
