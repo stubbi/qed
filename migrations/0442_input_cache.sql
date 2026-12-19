@@ -5,10 +5,10 @@
 
 -- What each live worker verifies with: per route (`source:<toolchain>`, `course:<toolchain>`,
 -- `pair:<environment>`), the SHA-256 of everything a verdict of that route depends on except the
--- input (`qed_core::db::input_cache::prefix`). The worker replaces its row on every housekeeping
--- pass and removes it when it stops. The site answers from the cache only while every live worker
--- names the same prefix for the route, so a reused verdict never crosses a change of verifier,
--- environment, kernel profile or policy, a rollout included.
+-- input (`qed_core::db::input_cache::prefix`). The worker writes its row before it takes a job,
+-- replaces it every 15 seconds and removes it when it stops. The site answers from the cache only
+-- while every live worker names the same prefix for the route, so a reused verdict never crosses a
+-- change of verifier, environment, kernel profile or policy, a rollout included.
 create table input_cache_workers (
     worker_id        text primary key,
     verifier_sha256  text not null check (verifier_sha256 ~ '^[0-9a-f]{64}$'),

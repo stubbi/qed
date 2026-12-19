@@ -107,9 +107,10 @@ qed clone <release-id> restored-proof
 ```
 
 A revision you, or anyone publicly, already verified under QED's current verifier is answered at
-once from that verification: status names it in `reused_from`, and nothing runs. To publish such a
-draft, upload it again with `?fresh=true` so that it gets a run of its own (docs/verification.md,
-"Identical inputs").
+once from that verification: `qed push` and `qed status` name it ("Answered from verification …"),
+the API returns it as `reused_from`, and nothing runs. To publish such a draft, give it a run of
+its own with `qed push --fresh` and the same file and project, then publish the verification its
+run shows (docs/verification.md, "Identical inputs").
 
 The publish command takes the verification ID shown by status. The public release page
 shows the exact revision, the listed theorem statements and axioms, and the attestation.
@@ -122,7 +123,9 @@ Sign in at `/auth` with GitHub, an email code or a passkey, then open `/workspac
 proof** takes a name, the Lean version, the source or a file, and optionally a paper URL and
 the result's place in it. **Verify privately** saves a private draft and queues its run. The
 draft page keeps a private link across reloads and shows each verification step and its
-diagnostic. A passing draft previews the theorem results before publication. The public link
+diagnostic. A draft answered from an identical earlier verification says which one and when, and
+offers **Run it again** instead of publication. A passing draft previews the theorem results before
+publication. The public link
 opens the frozen release and its source download.
 
 **Settings** creates named access tokens for the CLI and MCP. They expire after 30 days and can

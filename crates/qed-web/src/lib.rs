@@ -150,6 +150,7 @@ pub fn app(st: Shared) -> Router {
         .route("/workspace/drafts", post(workspace::push))
         .route("/workspace/drafts/{id}", get(workspace::draft))
         .route("/workspace/drafts/{id}/publish", post(workspace::publish))
+        .route("/workspace/drafts/{id}/fresh", post(workspace::run_again))
         .layer(middleware::from_fn(workspace::uncached));
 
     Router::new()

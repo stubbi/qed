@@ -1545,10 +1545,15 @@ The worker binary's digest changes with every release (the image embeds its comm
 release starts the cache empty. ADR 0052's defect records are not built; a known defect is fixed
 by a new kernel or verifier binary, which is a new key.
 
-**Which verifier is current.** Every live worker publishes its prefix for each route it serves
-(`input_cache_workers`, on each housekeeping pass, removed when it stops). A draft is answered only
-while every worker seen in the last two minutes names the same prefix for its route. During a
-rollout, or with a worker whose settings differ, nothing is answered.
+**Which verifier is current.** Every worker publishes its prefix for each route it serves
+(`input_cache_workers`): once before it takes its first job, trying again until that succeeds,
+then every 15 seconds in a loop of its own, and it removes its row when it stops. A draft is
+answered only while every worker seen in the last 60 seconds names the same prefix for its route.
+During a rollout, or with a worker whose settings differ, nothing is answered. A worker killed
+without removing its row counts for up to 60 seconds; its row only adds a prefix, so it can make
+the workers disagree, and nothing is answered, but it never makes them agree on a verifier no live
+worker runs. A live worker whose publication fails for a minute drops out of the count; the
+others answer only from verdicts of the verifier they run.
 
 **Which verdicts answer.** A sealed pass or fail of an ordinary QED run (`runner: qed`) of a source
 or a pair, recorded by the worker in the transaction that records the run, after checking that the
@@ -1556,23 +1561,32 @@ attestation names this worker's binary, environment, profile and reference. A fa
 among them, is never cached and never answers. A private base capture or dependency trial writes
 nothing. A later pass or fail of the same candidate removes its earlier rows: a recheck that fails
 withdraws the earlier pass from the cache, as it withdraws a release. The latest verdict answers.
+Every draft that a removed row answered, and that has no run of its own, is queued in the same
+transaction and runs (`input_cache::supersede`): no draft keeps a verdict that is no longer the
+latest, after a failed recheck or a sweep in a new environment alike.
 
-**Who may be answered.** This follows ADR 0025 decision 3. A request whose result stays private to
-its owner, a native draft, is answered from the owner's own verifications of any visibility and
-from public ones. A request whose result would be public is answered from public verifications
-only, the owner's own private ones included, and a draft answered from the cache cannot be
-published: a release needs a run of the draft's own. A verification is public when its candidate is,
-or once its own draft is published. The lookup reads two scopes only, each by an exact digest of
-the scope and the key (`owner_sha256`, `public_sha256`), and never another owner's private scope:
-another account's private verdict gives the same statements, plan, rows and answer as no verdict at
-all. The course's drafts belong to the course's identity and are shared among learners as before
-(docs/learn.md); a shared course draft whose verdict was made under another verifier than the
-current one is queued again once when a learner sends it.
+**Who may be answered.** This follows ADR 0025 decision 3. Only a native draft takes an answer,
+and its result stays private to its owner: it is answered from the owner's own verifications of
+any visibility and from public ones. A public request reuses only public runs: no request whose
+result would be public reads the cache, and a draft answered from it cannot be published (`409
+reused_verification`), since a release needs a run of the draft's own. A verification is public
+when its candidate is, or once its draft is published; a later run of a published draft is public
+too, since its release shows the draft's latest verdict. The lookup reads two scopes only, each by
+an exact digest of the scope and the key (`owner_sha256`, `public_sha256`) through its own index,
+and never another owner's private scope: another account's private verdict gives the same
+statements, plan, rows and answer as no verdict at all. The course's drafts belong to the course's
+identity and are shared among learners as before (docs/learn.md); a shared course draft whose
+verdict was made under another verifier than the current one is queued again once when a learner
+sends it.
 
-**What never takes an answer.** `fresh=true` on the upload (`fresh` in MCP), which runs the
-revision and gives an answered draft a run of its own; the course's own drafts; every job the
-worker claims, sweeps and rechecks included: the worker records verdicts and never answers from
-the cache. Pairs sent as verification batches are recorded but not yet answered from the cache.
+**A run of its own.** `qed push --fresh`, `?fresh=true` on the upload, `fresh: true` in MCP, or
+**Run it again** on the workspace draft page runs the revision, and gives a draft answered from the
+cache a run of its own, which it can then publish. The draft page shows which verification
+answered the draft and when, and offers no publication until then.
+
+**What never takes an answer.** A fresh request; the course's own drafts; every job the worker
+claims, sweeps and rechecks included: the worker records verdicts and never answers from the
+cache. Pairs sent as verification batches are recorded but not yet answered from the cache.
 
 ## Publication sources
 

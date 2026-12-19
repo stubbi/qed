@@ -21,22 +21,27 @@
 //!
 //! **Which verdicts answer.** Passes and fails of ordinary runs. A fault, a refusal among them,
 //! never answers and is never cached. A later pass or fail of a candidate removes its earlier
-//! rows, so a superseded verdict never answers. A request for a fresh run never takes an answer,
-//! and the worker's sweeps never look.
+//! rows, so a superseded verdict never answers, and queues a run of every draft it answered, so
+//! no draft keeps it either ([`supersede`]). A request for a fresh run never takes an answer, and
+//! the worker's sweeps never look.
 //!
-//! **Who may be answered** ([`Asker`]). A request whose result stays private to its owner, from
-//! the owner's verifications of any visibility and from public ones; a request whose result would
-//! be public, from public verifications only, so that no public result rests on private evidence.
-//! A draft answered from the cache is never published: a release needs a run of the draft's own.
-//! A lookup reads at most two scopes, the asker's and the public one, each by an exact digest of
-//! the scope and the key ([`owner_scope`], [`public_scope`]), so it never reads a row of another
-//! owner's private scope. A private verdict of another account looks exactly like no verdict: same
-//! statements, same plan, no row. The course's drafts belong to the course's own identity, which
+//! **Who may be answered.** Only a native draft, whose result stays private to its owner, takes
+//! an answer: from the owner's verifications of any visibility and from public ones. No request
+//! whose result would be public reads the cache, and a draft answered from it is never published:
+//! a release needs a run of the draft's own, so no public result rests on private evidence. A
+//! lookup reads two scopes, the owner's and the public one, each by an exact digest of the scope
+//! and the key ([`owner_scope`], [`public_scope`]), through its own index, so it never reads a row
+//! of another owner's private scope. A private verdict of another account looks exactly like no
+//! verdict: same statements, same plan, no row. A verdict is public when its verification is, or
+//! when its draft has a release. The course's drafts belong to the course's own identity, which
 //! shares them among learners as before (`learn::submit`).
 //!
-//! **Which verifier is current.** Each live worker publishes its prefixes ([`publish_routes`]). A
-//! draft takes an answer only while every live worker names the same prefix for its route, so an
-//! answer never crosses a change of verifier, environment, profile or policy, a rollout included.
+//! **Which verifier is current.** Each live worker publishes its prefixes ([`publish_routes`]),
+//! once before it takes a job and then every 15 seconds. A draft takes an answer only while every
+//! live worker names the same prefix for its route, so an answer never crosses a change of
+//! verifier, environment, profile or policy: during a rollout the old and new workers disagree. A
+//! worker that stopped without saying so counts as live for [`LIVE_SECS`]; its row only adds a
+//! prefix, which can make the workers disagree and never makes them agree on another one.
 
 use std::collections::BTreeMap;
 
@@ -50,9 +55,9 @@ use crate::canonical::{self, CanonicalError};
 /// The schema of the key. Raise it when what a prefix or an input binds changes.
 pub const SCHEMA: &str = "qed.input-cache/v1";
 
-/// How long a worker counts as live after it last published its routes. Housekeeping publishes
-/// every 15 seconds or so; a pass may take longer when a step is slow.
-pub const LIVE_SECS: i64 = 120;
+/// How long a worker counts as live after it last published its routes. A worker publishes every
+/// 15 seconds in a loop of its own, so this is four missed publications.
+pub const LIVE_SECS: i64 = 60;
 
 /// What a run is asked for, beside its input: part of every prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -179,43 +184,79 @@ pub async fn current_prefix(
     })
 }
 
-/// A later pass or fail of `candidate` was recorded: its earlier verdicts answer no more. The
-/// worker calls it in the transaction that records the run, before [`record`].
+/// A later pass or fail of `candidate` was recorded: its earlier verdicts answer no more, and
+/// every draft they answered runs on its own, so it does not keep a verdict that is no longer
+/// current (a recheck that failed, a sweep in a new environment). Says how many drafts were
+/// queued. The worker calls it in the transaction that records the run, before [`record`].
 pub async fn supersede(
     tx: &mut Transaction<'_, Postgres>,
     candidate: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    Ok(
-        sqlx::query("delete from input_cache where candidate_id = $1")
-            .bind(candidate)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected(),
+    // The delete waits for an answer that holds one of the rows (`lookup` locks it), so the next
+    // statement, which reads anew, sees that answer's draft.
+    let removed: Vec<Uuid> = sqlx::query_scalar(
+        "delete from input_cache where candidate_id = $1 returning verification_id",
     )
+    .bind(candidate)
+    .fetch_all(&mut **tx)
+    .await?;
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    // A draft answered from the cache has no verify job (`reused_from`); one with a job runs or
+    // ran on its own already.
+    let queued = sqlx::query(
+        "with drafts as (
+             select h.candidate_id from input_cache_hits h
+             where h.verification_id = any($1)
+               and not exists (select 1 from jobs j
+                               where j.idempotency_key = 'verify:' || h.candidate_id || ':native')),
+         runs as (
+             insert into jobs (kind, payload, idempotency_key, cost_class)
+             select 'verify', jsonb_build_object('candidate', candidate_id, 'via', 'native'),
+                    'verify:' || candidate_id || ':native', 'S'
+             from drafts
+             on conflict (idempotency_key) where idempotency_key is not null do nothing)
+         update candidates set state = 'queued', reason = null, updated_at = now()
+         where id in (select candidate_id from drafts)",
+    )
+    .bind(&removed)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if queued > 0 {
+        tracing::info!(%candidate, drafts = queued, "a superseded verdict's drafts are queued to run");
+    }
+    Ok(queued)
 }
 
 /// Let `verification`, a sealed pass or fail of an ordinary QED run, answer later identical
-/// inputs (`key`) of its candidate's owner, and of anyone when it is public already. The worker
-/// calls it in the transaction that records the run. Says whether a row was written: none for a
-/// fault, another runner, or a private verification with no owner.
+/// inputs (`key`) of its candidate's owner, and of anyone when it is public already: a public
+/// verification, or a run of a draft its owner published, whose release shows the latest verdict
+/// of the draft (withdrawn after a fail). The worker calls it in the transaction that records the
+/// run. Says whether a row was written: none for a fault, another runner, or a private
+/// verification with no owner.
 pub async fn record(
     tx: &mut Transaction<'_, Postgres>,
     verification: Uuid,
     key: &str,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "select v.candidate_id, c.owner_id, v.visibility from verifications v
+    let row: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+        "select v.candidate_id, c.owner_id,
+                v.visibility = 'public'
+                or exists (select 1 from native_releases l where l.candidate_id = c.id)
+         from verifications v
          join candidates c on c.id = v.candidate_id
          where v.id = $1 and v.result in ('pass', 'fail') and v.runner = 'qed'",
     )
     .bind(verification)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((candidate, owner, visibility)) = row else {
+    let Some((candidate, owner, public)) = row else {
         return Ok(false);
     };
     let owner = owner.map(|owner| owner_scope(owner, key));
-    let public = (visibility == "public").then(|| public_scope(key));
+    let public = public.then(|| public_scope(key));
     if owner.is_none() && public.is_none() {
         return Ok(false);
     }
@@ -280,31 +321,17 @@ impl Hit {
     }
 }
 
-/// Who will see what a request answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Asker {
-    /// A request whose result stays private to this owner, such as a native draft: answered from
-    /// the owner's own verdicts of any visibility, or from public ones.
-    Private(Uuid),
-    /// A request whose result would be public: answered from public verdicts only, the asker's
-    /// own private ones included, so that a public result never rests on private evidence.
-    Public,
-}
-
-/// The latest verdict of `key` that `asker` may be answered from. Reads only the scopes the
-/// asker is entitled to, by exact digest, and locks the row it returns until the transaction
-/// ends, so a supersession waits for the answer that reads it.
+/// The latest verdict of `key` that a private draft of `owner` may be answered from: the owner's
+/// own, of any visibility, or a public one. Reads only those two scopes, by exact digest, and
+/// locks the row it returns until the transaction ends, so a supersession waits for the answer
+/// that reads it and then queues its draft ([`supersede`]).
 pub async fn lookup(
     tx: &mut Transaction<'_, Postgres>,
-    asker: Asker,
+    owner: Uuid,
     key: &str,
 ) -> Result<Option<Hit>, sqlx::Error> {
-    let owner = match asker {
-        Asker::Private(owner) => Some(owner_scope(owner, key)),
-        Asker::Public => None,
-    };
     sqlx::query_as(LOOKUP_SQL)
-        .bind(owner)
+        .bind(owner_scope(owner, key))
         .bind(public_scope(key))
         .fetch_optional(&mut **tx)
         .await
@@ -320,12 +347,12 @@ const LOOKUP_SQL: &str = "select c.verification_id, c.key_sha256, v.result,
  order by c.verified_at desc, c.verification_id desc limit 1
  for share of c";
 
-/// The verdict that answers a request for `revision` now, when there is one: the route's prefix
-/// is known (every live worker names the same) and a verdict of the same key is in a scope the
-/// asker may read.
+/// The verdict that answers `owner`'s draft of `revision` now, when there is one: the route's
+/// prefix is known (every live worker names the same) and a verdict of the same key is in a scope
+/// the owner may read ([`lookup`]).
 pub async fn lookup_source(
     tx: &mut Transaction<'_, Postgres>,
-    asker: Asker,
+    owner: Uuid,
     revision: &qed_source::Revision,
 ) -> Result<Option<Hit>, sqlx::Error> {
     let route = source_route(revision.toolchain(), false);
@@ -335,7 +362,7 @@ pub async fn lookup_source(
     let key = source_input(revision.id())
         .and_then(|input| key(&prefix, &input))
         .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-    lookup(tx, asker, &key).await
+    lookup(tx, owner, &key).await
 }
 
 /// Record that `hit` answers the new draft `candidate`, in the transaction that makes it.
@@ -371,7 +398,7 @@ pub struct ReusedVerification {
 }
 
 /// The reused answer of draft `candidate`, while no run of its own was asked for: once a fresh
-/// request queues its job, the draft answers from that run.
+/// request, or the supersession of the verdict, queues its job, the draft answers from that run.
 pub async fn reused_from(
     conn: &mut PgConnection,
     candidate: Uuid,

@@ -271,6 +271,13 @@ async fn another_owner_learns_nothing_from_a_private_verdict() {
         r: &Revision,
     ) -> (Vec<String>, String, bool, i64, i64) {
         let mut tx = pool.begin().await.unwrap();
+        // The test's tables are too small for the planner to prefer an index; a production table
+        // is not. With sequential scans off, a lookup whose shape no longer matches its indexes
+        // fails here.
+        sqlx::query("set local enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         let (mine, public) = (owner_scope(bob.id, k), public_scope(k));
         let plan: Vec<String> = sqlx::query_scalar(&format!(
             "explain (analyze, costs off, timing off, summary off, buffers off) {LOOKUP_SQL}"
@@ -281,16 +288,17 @@ async fn another_owner_learns_nothing_from_a_private_verdict() {
         .await
         .unwrap();
         // The plan may show the digests it looked for; only they differ.
-        let plan = plan
+        let plan: Vec<String> = plan
             .into_iter()
             .map(|line| line.replace(&mine, "<bob>").replace(&public, "<public>"))
             .collect();
-        assert!(
-            lookup(&mut tx, Asker::Private(bob.id), k)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // Each scope is read through its own index, by its digest, and nothing else of the table.
+        let text = plan.join("\n");
+        for index in ["input_cache_owner", "input_cache_public"] {
+            assert!(text.contains(index), "no scan of {index}:\n{text}");
+        }
+        assert!(!text.contains("Seq Scan on input_cache"), "{text}");
+        assert!(lookup(&mut tx, bob.id, k).await.unwrap().is_none());
         tx.rollback().await.unwrap();
         let before = hits(pool).await;
         let draft = push(pool, bob, project, r).await;
@@ -363,11 +371,17 @@ async fn a_public_verdict_answers_anyone_until_it_is_superseded() {
         native::publish(&pool, bob.id, b.id, verification).await,
         Err(native::Error::Reused)
     ));
-    // Alice's recheck fails: her release is withdrawn, and the pass answers no one.
+    // Alice's recheck fails: her release is withdrawn, and the pass answers no one. Bob's draft
+    // does not keep it: it runs on its own.
     verdict(&pool, a.id, "fail", Some(&k)).await;
     let c = push(&pool, &bob, "again", &proof).await;
     assert_eq!(c.state, "queued");
     assert!(c.reused_from.is_none());
+    let b = native::draft(&pool, bob.id, b.id).await.unwrap();
+    assert_eq!(b.state, "queued");
+    assert!(b.reused_from.is_none());
+    assert_eq!(b.verification_id, None);
+    assert_eq!(jobs_of(&pool, b.id).await, 1);
     // A later verdict under another key (another environment or verifier) supersedes too.
     let d = push(
         &pool,
@@ -394,8 +408,9 @@ async fn a_public_verdict_answers_anyone_until_it_is_superseded() {
     assert!(e.reused_from.is_none());
 }
 
-/// A request whose result would be public is answered from public verdicts only, its own
-/// owner's private ones included; and a draft answered from a private verdict cannot be published.
+/// A public result never rests on a private run: no public request reads the cache, a draft
+/// answered from the owner's private verdict cannot be published, and "Run it again" gives it a
+/// run of its own, whose pass it can publish.
 #[tokio::test]
 async fn a_public_request_reuses_only_public_verdicts() {
     let Some(pool) = pool().await else {
@@ -408,17 +423,6 @@ async fn a_public_request_reuses_only_public_verdicts() {
     let k = key_of(&p, &proof);
     let a = push(&pool, &alice, "research", &proof).await;
     let verification = verdict(&pool, a.id, "pass", Some(&k)).await;
-    let mut tx = pool.begin().await.unwrap();
-    assert!(lookup(&mut tx, Asker::Public, &k).await.unwrap().is_none());
-    assert!(
-        lookup(&mut tx, Asker::Private(alice.id), &k)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let route = lookup_source(&mut tx, Asker::Public, &proof).await.unwrap();
-    assert!(route.is_none());
-    tx.rollback().await.unwrap();
     // Her own draft answered from her private verdict stays private.
     let b = push(&pool, &alice, "teaching", &proof).await;
     assert_eq!(
@@ -434,12 +438,116 @@ async fn a_public_request_reuses_only_public_verdicts() {
         .await
         .unwrap();
     assert_eq!(releases, 0);
-    // Once the verification is public, a public request may reuse it.
+    // Run it again: a run of its own, which the publication then needs.
+    assert!(native::run_again(&pool, &alice, b.id).await.unwrap());
+    assert!(
+        !native::run_again(&pool, &alice, b.id).await.unwrap(),
+        "once"
+    );
+    let b = native::draft(&pool, alice.id, b.id).await.unwrap();
+    assert_eq!(b.state, "queued");
+    assert!(b.reused_from.is_none());
+    assert_eq!(jobs_of(&pool, b.id).await, 1);
+    let own = verdict(&pool, b.id, "pass", Some(&k)).await;
+    let b = native::draft(&pool, alice.id, b.id).await.unwrap();
+    assert!(b.reused_from.is_none());
+    assert_eq!(
+        b.verification_id, None,
+        "no run row in this test: only its verdict"
+    );
+    assert_ne!(own, verification);
+    // Nobody else's draft can be run again by alice.
+    let bob = account(&pool, "bob").await;
+    let theirs = push(
+        &pool,
+        &bob,
+        "reading",
+        &revision("theorem t : True := trivial"),
+    )
+    .await;
+    assert!(matches!(
+        native::run_again(&pool, &alice, theirs.id).await,
+        Err(native::Error::DraftMissing)
+    ));
+}
+
+/// A verdict that answered drafts and is then superseded, by a fail or by another pass, takes
+/// them with it: each runs on its own. A draft with a run of its own is left alone.
+#[tokio::test]
+async fn a_superseded_verdict_runs_the_drafts_it_answered() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = account(&pool, "alice").await;
+    let p = worker(&pool, "w1", "v1").await;
+    let proof = revision("theorem proof : True := trivial");
+    let k = key_of(&p, &proof);
+    let a = push(&pool, &alice, "research", &proof).await;
+    let first = verdict(&pool, a.id, "pass", Some(&k)).await;
+    let answered = push(&pool, &alice, "teaching", &proof).await;
+    let fresh = push(&pool, &alice, "reading", &proof).await;
+    assert_eq!(
+        answered.reused_from.as_ref().map(|r| r.verification_id),
+        Some(first)
+    );
+    assert!(native::run_again(&pool, &alice, fresh.id).await.unwrap());
+    // A sweep passes again: the first pass answers no more, and the draft it answered runs.
     let mut tx = pool.begin().await.unwrap();
-    make_public(&mut tx, verification).await.unwrap();
-    let hit = lookup(&mut tx, Asker::Public, &k).await.unwrap();
-    assert_eq!(hit.map(|h| h.verification_id), Some(verification));
+    let supersession = supersede(&mut tx, a.id).await.unwrap();
     tx.rollback().await.unwrap();
+    assert_eq!(supersession, 1, "one answered draft without a run");
+    let second = verdict(&pool, a.id, "pass", Some(&k)).await;
+    let answered = native::draft(&pool, alice.id, answered.id).await.unwrap();
+    assert_eq!(answered.state, "queued");
+    assert!(answered.reused_from.is_none());
+    assert_eq!(jobs_of(&pool, answered.id).await, 1);
+    assert_eq!(jobs_of(&pool, fresh.id).await, 1);
+    // A new draft is answered from the second pass.
+    let later = push(&pool, &alice, "later", &proof).await;
+    assert_eq!(later.reused_from.map(|r| r.verification_id), Some(second));
+}
+
+/// A published draft's later runs stay public: its release shows the draft's latest verdict, so
+/// anyone may be answered from it, as from the verification it published.
+#[tokio::test]
+async fn a_published_drafts_recheck_stays_public() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = account(&pool, "alice").await;
+    let bob = account(&pool, "bob").await;
+    let p = worker(&pool, "w1", "v1").await;
+    let proof = revision("theorem proof : True := trivial");
+    let k = key_of(&p, &proof);
+    let a = push(&pool, &alice, "research", &proof).await;
+    let published = verdict(&pool, a.id, "pass", Some(&k)).await;
+    // What `native::publish` writes.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "insert into native_releases (candidate_id, verification_id, account, project, revision,
+                                      results)
+         values ($1, $2, 'alice', 'research', '{}', '[]')",
+    )
+    .bind(a.id)
+    .bind(published)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    make_public(&mut tx, published).await.unwrap();
+    tx.commit().await.unwrap();
+    // The recheck: a private verification of a published draft.
+    let recheck = verdict(&pool, a.id, "pass", Some(&k)).await;
+    let public: Option<String> =
+        sqlx::query_scalar("select public_sha256 from input_cache where verification_id = $1")
+            .bind(recheck)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(public, Some(public_scope(&k)));
+    let b = push(&pool, &bob, "reading", &proof).await;
+    assert_eq!(b.reused_from.map(|r| r.verification_id), Some(recheck));
 }
 
 /// A fault is no verdict: it is never cached, never answers, and leaves the earlier verdict.
@@ -562,8 +670,8 @@ async fn a_fresh_request_runs() {
     assert!(now.reused_from.is_none());
     assert_eq!(now.verification_id, None);
     assert_eq!(jobs_of(&pool, same).await, 1);
-    // `enqueue`, which the course uses, never looks.
-    let (plain, _) = native::enqueue(&pool, &alice, "plain", &proof)
+    // `Reuse::Never`, which the course uses (`enqueue_at`), never looks.
+    let (plain, _) = native::enqueue_with(&pool, &alice, "plain", &proof, Reuse::Never)
         .await
         .unwrap();
     assert_eq!(jobs_of(&pool, plain).await, 1);
@@ -579,7 +687,7 @@ async fn a_course_draft_runs_again_under_a_new_verifier() {
     };
     let course = account(&pool, "course").await;
     let proof = revision("theorem proof : True := trivial");
-    let (draft, _) = native::enqueue(&pool, &course, "lean", &proof)
+    let (draft, _) = native::enqueue_with(&pool, &course, "lean", &proof, Reuse::Never)
         .await
         .unwrap();
     let job = format!("verify:{draft}:native");
@@ -809,7 +917,7 @@ async fn latency_of_a_repeated_course_check() {
     let course = account(&pool, "course").await;
     worker(&pool, "w1", "v1").await;
     let proof = revision("theorem proof : True := trivial");
-    let (draft, _) = native::enqueue(&pool, &course, "lean", &proof)
+    let (draft, _) = native::enqueue_with(&pool, &course, "lean", &proof, Reuse::Never)
         .await
         .unwrap();
     let job = format!("verify:{draft}:native");

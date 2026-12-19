@@ -114,7 +114,14 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         "theorem Discovery.fixtureProof : True := trivial".into(),
         None,
     )?;
-    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let (draft, _) = native::enqueue_with(
+        &db.pool,
+        &account,
+        "source-project",
+        &revision,
+        native::Reuse::Never,
+    )
+    .await?;
     let verification: Uuid = sqlx::query_scalar(
         "insert into verifications
             (candidate_id, verifier_version, started_at, finished_at, result,
@@ -267,6 +274,83 @@ async fn the_workspace_uses_the_sign_in_session_and_stays_on_the_qed_origin() ->
     assert!(private.body.contains("@alice / research"));
     assert!(private.body.contains(revision.id()));
     assert!(!private.body.contains("Publish this revision"));
+
+    // A worker verified it under the current verifier: the same revision in another project is
+    // answered from that verification, says so, and offers no publication but a run of its own.
+    use qed_core::db::input_cache as cache;
+    let prefix = cache::prefix(
+        &json!({"binary_sha256": "v1"}),
+        &json!({"descriptor_sha256": "e"}),
+        cache::Request::Source { course: false },
+    )?;
+    cache::publish_routes(
+        &db.pool,
+        "w",
+        &"a".repeat(64),
+        &[(cache::source_route(TOOLCHAIN, false), prefix.clone())].into(),
+    )
+    .await?;
+    let first: uuid::Uuid = draft.trim_start_matches("/workspace/drafts/").parse()?;
+    let mut tx = db.pool.begin().await?;
+    let verification: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, attestation, attestation_sha256)
+         values ($1, 'test', now(), now(), 'pass', '{}', repeat('c', 64)) returning id",
+    )
+    .bind(first)
+    .fetch_one(&mut *tx)
+    .await?;
+    let key = cache::key(&prefix, &cache::source_input(revision.id())?)?;
+    cache::supersede(&mut tx, first).await?;
+    assert!(cache::record(&mut tx, verification, &key).await?);
+    sqlx::query("update candidates set state = 'verified' where id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let again = body.replace("project=research", "project=teaching");
+    let pushed = site
+        .req("POST", "/workspace/drafts", &headers, Some(&again))
+        .await;
+    assert_eq!(pushed.status, StatusCode::SEE_OTHER, "{}", pushed.body);
+    let reused = pushed.headers[header::LOCATION].to_str()?.to_string();
+    let page = site.req("GET", &reused, &[("cookie", &cookie)], None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Answered from an earlier verification"));
+    assert!(page.body.contains(&verification.to_string()));
+    assert!(page.body.contains("Run it again"));
+    assert!(!page.body.contains("Publish this revision"));
+    let fresh = format!("{reused}/fresh");
+    let foreign = site
+        .req(
+            "POST",
+            &fresh,
+            &[("origin", "https://example.test"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    let ran = site
+        .req(
+            "POST",
+            &fresh,
+            &[("origin", "https://qedsquare.com"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(ran.status, StatusCode::SEE_OTHER, "{}", ran.body);
+    assert_eq!(ran.headers[header::LOCATION].to_str()?, reused);
+    let page = site.req("GET", &reused, &[("cookie", &cookie)], None).await;
+    assert!(page.body.contains("Waiting for a worker."), "{}", page.body);
+    assert!(!page.body.contains("Run it again"));
+    let id = reused.trim_start_matches("/workspace/drafts/");
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from jobs where idempotency_key = 'verify:' || $1 || ':native'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(jobs, 1);
     db.drop().await;
     Ok(())
 }

@@ -3,7 +3,8 @@
 //!
 //! The worker says what it verifies with: for each route it serves, the prefix of the key, the
 //! SHA-256 of everything a verdict depends on besides the input ([`prefix`]). It publishes them
-//! on every housekeeping pass and removes them when it stops. When it records a pass or a fail of
+//! before it takes its first job ([`publish_first`]), then every 15 seconds ([`publish_loop`]),
+//! and removes them when it stops. When it records a pass or a fail of
 //! an ordinary run of a source or a pair, it writes the verdict under the key the run's own facts
 //! give, in the same transaction. The worker never answers from the cache: sweeps, rechecks and
 //! every job it claims run.
@@ -38,7 +39,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use qed_core::attestation::Attestation;
 use qed_core::db::input_cache::{self as cache, Request};
@@ -294,11 +296,53 @@ pub async fn routes(app: &App) -> anyhow::Result<BTreeMap<String, String>> {
     Ok(routes)
 }
 
-/// Publish the routes this worker serves (housekeeping).
+/// How often a worker publishes its routes: four times within `cache::LIVE_SECS`.
+pub const PUBLISH_EVERY: Duration = Duration::from_secs(15);
+
+/// Publish the routes this worker serves.
 pub async fn publish(app: &App) -> anyhow::Result<()> {
     let routes = routes(app).await?;
     cache::publish_routes(&app.pool, &app.config.worker_id, &binary_sha256(), &routes).await?;
     Ok(())
+}
+
+/// Publish before the worker takes its first job, trying again until it succeeds: the site
+/// answers a draft only while every worker that may run it names the same verifier, so a worker
+/// it does not know of must not run anything.
+pub async fn publish_first(app: &App) {
+    loop {
+        match tokio::time::timeout(PUBLISH_EVERY, publish(app)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %format!("{e:#}"), "publishing the cache routes failed; trying again")
+            }
+            Err(_) => tracing::warn!("publishing the cache routes took too long; trying again"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Publish every [`PUBLISH_EVERY`] until `stop`, in a loop of its own: a housekeeping pass may take
+/// minutes, and the worker must not drop out of the live set while it takes jobs.
+pub async fn publish_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut every = tokio::time::interval(PUBLISH_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            _ = stop.changed() => {}
+        }
+        if *stop.borrow() {
+            return;
+        }
+        match tokio::time::timeout(PUBLISH_EVERY, publish(&app)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %format!("{e:#}"), "publishing the cache routes failed")
+            }
+            Err(_) => tracing::warn!("publishing the cache routes took too long"),
+        }
+    }
 }
 
 /// The worker stops: it serves no route.

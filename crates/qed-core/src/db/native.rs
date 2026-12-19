@@ -160,19 +160,10 @@ pub const OWNER_ACTIVE: &str = concat!(
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
-/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. Never answered from the cache
-/// ([`enqueue_with`]).
-pub async fn enqueue(
-    pool: &PgPool,
-    owner: &Account,
-    project: &str,
-    revision: &Revision,
-) -> Result<(Uuid, bool), Error> {
-    enqueue_with(pool, owner, project, revision, Reuse::Never).await
-}
-
-/// [`enqueue`], answered at once from an identical earlier verification when `reuse` allows it
-/// (docs/verification.md, "Identical inputs").
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. With [`Reuse::Allowed`] a new
+/// draft is answered at once from an identical earlier verification when there is one
+/// (docs/verification.md, "Identical inputs"); with [`Reuse::Never`] it runs, and so does an
+/// existing draft that was answered that way.
 pub async fn enqueue_with(
     pool: &PgPool,
     owner: &Account,
@@ -183,7 +174,7 @@ pub async fn enqueue_with(
     draft_at(pool, owner, project, revision, None, &json!({}), reuse).await
 }
 
-/// [`enqueue`] at the interactive `priority` the caller chose, with `extra` in the payload of the
+/// [`enqueue_with`], never answered from the cache, at the interactive `priority` the caller chose, with `extra` in the payload of the
 /// draft's verify jobs. A course check chooses by its learner's share, not the course's, which
 /// owns every course draft, and asks for what the course's rules follow (`learn::submit`). Never
 /// answered from the cache: `learn::submit` shares course drafts itself.
@@ -307,10 +298,7 @@ async fn draft_at(
     // One indexed read of the owner's and the public scope (ADR 0055 decision 7). A draft's
     // result is private to its owner; a release of it needs a run of its own (`publish`).
     let hit = match reuse {
-        Reuse::Allowed => {
-            let asker = input_cache::Asker::Private(owner.id);
-            input_cache::lookup_source(&mut tx, asker, revision).await?
-        }
+        Reuse::Allowed => input_cache::lookup_source(&mut tx, owner.id, revision).await?,
         Reuse::Never => None,
     };
     let id: Uuid = sqlx::query_scalar(
@@ -339,6 +327,32 @@ async fn draft_at(
     }
     tx.commit().await?;
     Ok((id, true))
+}
+
+/// Give `owner`'s draft `id`, answered from an identical earlier verification, a run of its own,
+/// as a fresh upload of the same revision does: the browser's "Run it again". Says whether it was
+/// queued; a draft that has a run or a queued one already is left as it is.
+pub async fn run_again(pool: &PgPool, owner: &Account, id: Uuid) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "select c.id from candidates c join projects p on p.id = c.project_id
+         where c.id = $1 and c.owner_id = $2 and p.owner_id = $2 and c.source_id = 'native'
+         for update of c",
+    )
+    .bind(id)
+    .bind(owner.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Err(Error::DraftMissing);
+    }
+    if input_cache::reused_from(&mut tx, id).await?.is_none() {
+        return Ok(false);
+    }
+    let priority = owner_priority(&mut tx, owner.id).await?;
+    queue(&mut tx, id, priority, &json!({})).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Queue the verify job of draft `id`, the first or, for a draft answered from the cache, its
@@ -901,7 +915,8 @@ mod tests {
             .bind(revision.toolchain())
             .execute(&pool)
             .await?;
-        let (candidate, _) = enqueue(&pool, &alice, "research", &revision).await?;
+        let (candidate, _) =
+            enqueue_with(&pool, &alice, "research", &revision, Reuse::Never).await?;
         assert!(matches!(
             publish(&pool, alice.id, candidate, Uuid::new_v4()).await,
             Err(Error::VerificationChanged)
@@ -1204,9 +1219,13 @@ mod tests {
         );
         let mut sent = Vec::new();
         for n in 0..5 {
-            sent.push(enqueue(&pool, &agent, "flood", &nth_draft(n)?).await?.0);
+            sent.push(
+                enqueue_with(&pool, &agent, "flood", &nth_draft(n)?, Reuse::Never)
+                    .await?
+                    .0,
+            );
         }
-        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?).await?;
+        let (first, _) = enqueue_with(&pool, &person, "own", &nth_draft(0)?, Reuse::Never).await?;
         let mut priorities = Vec::new();
         for &c in &sent {
             priorities.push(priority_of(&pool, c).await?);
@@ -1249,8 +1268,10 @@ mod tests {
             return Ok(());
         };
         let owner = sender(&pool, "client").await?;
-        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        let (failed, _) =
+            enqueue_with(&pool, &owner, "drafts", &nth_draft(0)?, Reuse::Never).await?;
+        let (faulted, _) =
+            enqueue_with(&pool, &owner, "drafts", &nth_draft(1)?, Reuse::Never).await?;
         sqlx::query("update jobs set state = 'done', finished_at = now() where kind = 'verify'")
             .execute(&pool)
             .await?;
@@ -1283,8 +1304,8 @@ mod tests {
                 .execute(&pool)
                 .await?;
         }
-        enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        enqueue_with(&pool, &owner, "drafts", &nth_draft(0)?, Reuse::Never).await?;
+        enqueue_with(&pool, &owner, "drafts", &nth_draft(1)?, Reuse::Never).await?;
         let swept = |c: Uuid| {
             sqlx::query_scalar::<_, i32>("select priority from jobs where idempotency_key = $1")
                 .bind(format!("verify:{c}:sweep:0"))

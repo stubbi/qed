@@ -532,19 +532,9 @@ async fn a_run_records_its_verdict_under_the_published_key() {
     assert_eq!(workers, 0);
 }
 
-/// An attestation that is not sealed, or that names another verifier or environment than the
-/// worker's, gives no key.
-#[tokio::test]
-async fn only_an_attestation_of_this_worker_has_a_key() {
-    let root = tempfile::tempdir().unwrap();
-    let app = offline(root.path());
-    let (env, reference) = room_test(&app);
-    let spec: qed_verify::spec::Spec = serde_json::from_value(json!({"kind": "pair",
-        "source": "s", "external_id": "e",
-        "challenge": [{"module": "Challenge", "path": "Challenge.lean", "text": ""}],
-        "solution": {"module": "QedSubmission", "path": "Solution.lean", "text": ""},
-        "target": "T", "target_module": "Challenge"}))
-    .unwrap();
+/// An unsealed passing attestation of a run in `env` with the reference table `reference`, as
+/// this worker describes it.
+fn attestation(env: &Environment, reference: &str) -> Attestation {
     let mut att: Attestation = serde_json::from_value(json!({
         "schema": qed_core::attestation::SCHEMA,
         "subject": {"kind": "pair", "source": "s", "external_id": "e", "inputs": [],
@@ -571,7 +561,24 @@ async fn only_an_attestation_of_this_worker_has_a_key() {
     att.environment.kernel_profile = env.kernel_profile.clone();
     att.environment.images = env.images.clone();
     att.environment.verifier_sha256 = binary_sha256();
-    att.evidence.reference_sha256 = reference.clone();
+    att.evidence.reference_sha256 = reference.to_string();
+    att
+}
+
+/// An attestation that is not sealed, or that names another verifier or environment than the
+/// worker's, gives no key.
+#[tokio::test]
+async fn only_an_attestation_of_this_worker_has_a_key() {
+    let root = tempfile::tempdir().unwrap();
+    let app = offline(root.path());
+    let (env, reference) = room_test(&app);
+    let spec: qed_verify::spec::Spec = serde_json::from_value(json!({"kind": "pair",
+        "source": "s", "external_id": "e",
+        "challenge": [{"module": "Challenge", "path": "Challenge.lean", "text": ""}],
+        "solution": {"module": "QedSubmission", "path": "Solution.lean", "text": ""},
+        "target": "T", "target_module": "Challenge"}))
+    .unwrap();
+    let att = attestation(&env, &reference);
     let sealed = att.clone().seal().unwrap();
     let key = run_key(&app, &spec, &env, &reference, false, &sealed).unwrap();
     assert!(key.is_some());
@@ -610,4 +617,114 @@ async fn only_an_attestation_of_this_worker_has_a_key() {
     let replayed = run_key(&app, &spec, &env, &reference, false, &a).unwrap();
     assert!(replayed.is_some());
     assert_ne!(replayed, key);
+}
+
+/// A native source's verdict is recorded under the very key the site computes from the `source:`
+/// route this worker publishes, so the next identical draft is answered from it. The run is the
+/// attestation the pipeline would seal (no Lean here): its environment and spec are the ones
+/// `verify::run` chooses for the draft.
+#[tokio::test]
+async fn a_source_run_answers_the_next_identical_draft() {
+    use qed_core::db::native::{self, Reuse};
+    const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut app = crate::testing::app(&pool, root.path(), Arc::new(Steps), None, "M=4");
+    app.environments = crate::testing::environments(&root.path().join("core"), "core", TOOLCHAIN);
+    sqlx::query("insert into environments (id, toolchain) values ('core', $1)")
+        .bind(TOOLCHAIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+    publish(&app).await.unwrap();
+    let token = format!("qed_{}", "a".repeat(64));
+    native::issue_token(&pool, "alice", &qed_core::sha256_hex(token.as_bytes()))
+        .await
+        .unwrap();
+    let alice = native::authenticate(&pool, &token).await.unwrap().unwrap();
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )
+    .unwrap();
+    let (draft, created) =
+        native::enqueue_with(&pool, &alice, "research", &revision, Reuse::Allowed)
+            .await
+            .unwrap();
+    assert!(created);
+    assert!(
+        native::draft(&pool, alice.id, draft)
+            .await
+            .unwrap()
+            .reused_from
+            .is_none()
+    );
+
+    // The environment and spec of the draft's run, as `verify::run` chooses them.
+    let payload: Value = sqlx::query_scalar("select payload from candidates where id = $1")
+        .bind(draft)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let spec: Spec = serde_json::from_value(payload["spec"].clone()).unwrap();
+    let (env, _, reference) = app
+        .environments
+        .choose(
+            &payload,
+            Some(revision.toolchain()),
+            app.config.default_environment.as_deref(),
+        )
+        .unwrap();
+    let att = attestation(env, reference).seal().unwrap();
+    let key = run_key(&app, &spec, env, reference, false, &att)
+        .unwrap()
+        .expect("a key");
+
+    // What the site computes from the published route.
+    let mut conn = pool.acquire().await.unwrap();
+    let prefix = cache::current_prefix(&mut conn, &cache::source_route(TOOLCHAIN, false))
+        .await
+        .unwrap()
+        .expect("one live worker");
+    drop(conn);
+    assert_eq!(
+        key,
+        cache::key(&prefix, &cache::source_input(revision.id()).unwrap()).unwrap()
+    );
+
+    // Recorded as the run's transaction records it: the next identical draft is answered.
+    let mut tx = pool.begin().await.unwrap();
+    let verification: Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, attestation, attestation_sha256)
+         values ($1, 'test', now(), now(), 'pass', $2, $3) returning id",
+    )
+    .bind(draft)
+    .bind(serde_json::to_value(&att).unwrap())
+    .bind(&att.attestation_sha256)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    record(&mut tx, draft, verification, &att, Some(&key))
+        .await
+        .unwrap();
+    sqlx::query("update candidates set state = 'verified' where id = $1")
+        .bind(draft)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (again, _) = native::enqueue_with(&pool, &alice, "teaching", &revision, Reuse::Allowed)
+        .await
+        .unwrap();
+    let again = native::draft(&pool, alice.id, again).await.unwrap();
+    assert_eq!(again.state, "verified");
+    assert_eq!(
+        again.reused_from.map(|r| r.verification_id),
+        Some(verification)
+    );
 }

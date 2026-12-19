@@ -108,7 +108,10 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
             StatusCode::CONFLICT,
             "reused_verification",
             "An identical earlier verification answered this draft; a release needs a run of the draft's own.",
-            "Upload the same revision again with ?fresh=true, wait for its run to pass, then publish that verification.",
+            "Upload the same revision again with ?fresh=true (CLI: qed push --fresh), wait for its run to pass, then publish that verification.",
+        )
+        .mcp(
+            "Call push_native_draft with the same project, revision and fresh: true, wait until get_native_draft shows a passing run of its own, then call publish_native_draft with that verification.",
         ),
         Database(error) => error.into(),
     }

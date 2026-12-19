@@ -401,7 +401,7 @@ static TASK_PANICS: LazyLock<IntCounterVec> = LazyLock::new(|| {
                 "Tasks of the worker that panicked, by task: job (the job is recorded as \
                  failed and tried again), loop (a loop the worker cannot do without; the worker \
                  stops), or a side loop that starts again after a backoff: metrics, \
-                 registry-publication, registry-retry, trust or signing",
+                 registry-publication, registry-retry, trust, cache-routes or signing",
             ),
             &["task"],
         )
