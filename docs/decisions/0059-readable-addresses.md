@@ -1,4 +1,4 @@
-# ADR 0056: Readable addresses
+# ADR 0059: Readable addresses
 
 Status: accepted (19 Dec 2026). Amends ADR 0004, which named a project by host, owner and
 repository, and ADR 0051, which put profiles at the root.

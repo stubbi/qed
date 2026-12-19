@@ -20,7 +20,7 @@ The server holds the repository password and nothing else of the membership.
 `10.82995/qed.2612.k7q2m`: the namespace `qed`, the year and month of minting, and five characters
 of Crockford base 32 (`0-9a-z` without `i`, `l`, `o`, `u`) drawn from the operating system's random
 source. That gives 33,554,432 suffixes a month. The suffix never names the entry, because names
-change and a DOI does not. Every DOI resolves to `https://qedsquare.com/doi/{doi}`, which redirects to the theorem address, such as `https://qedsquare.com/stubbi/qed-examples/Nat.add_comm` (ADR 0056).
+change and a DOI does not. Every DOI resolves to `https://qedsquare.com/doi/{doi}`, which redirects to the theorem address, such as `https://qedsquare.com/stubbi/qed-examples/Nat.add_comm` (ADR 0059).
 
 A DOI names QED's verification record of one entry:
 
