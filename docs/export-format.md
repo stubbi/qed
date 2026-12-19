@@ -271,7 +271,11 @@ it has a code, a message and, where there is one, the constant it is about.
 | `cyclic` | declarations that mention each other where no kernel can add them in order |
 
 A table of another image or environment, or a table or export QED cannot read, is no refusal: the
-answer is a fault on QED's side, and the request ends without a verdict.
+answer is a fault on QED's side, and the request ends without a verdict. A child that reaches its memory or CPU
+limit gives no answer: `Analyzer::delta` returns the reason, and the check ends without a verdict.
+The printer stops at 16,384 characters a statement and at depth 400, but some shapes (thousands of
+binders, heavily shared terms) still cost it time out of proportion to their bytes; the CPU limit
+bounds that.
 
 A reading gives the canonical export (its path, SHA-256 and size) and, for each new declaration, its
 name, display name, kind, universe parameters, `type_sha256`, `closure_sha256`,
