@@ -6,8 +6,9 @@
 //! A module counts in a link L of its environment's chain (ADR 0052, decision 7) while:
 //!
 //! 1. it was made in L or in an earlier link of L's chain;
-//! 2. no counted kernel rejected it in a re-check, unless an active `may_reject` record names
-//!    every rejecting build, its verifier or its image;
+//! 2. no counted kernel rejected it in a re-check. A `may_reject` record excuses no rejection
+//!    until a record's scope predicate is read (ADR 0052, Work 4): without it, a record would
+//!    excuse rejections outside what it names;
 //! 3. some acceptance of it in L's chain holds: a check in which every counted kernel of the
 //!    check's environment accepted it (decision 5), resting on no binary, kernel build, verifier,
 //!    image or environment that an active `may_accept` record names. A check by fewer kernels is
@@ -85,6 +86,7 @@ pub struct ConstantFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     MayAccept,
+    /// Excuses no rejection until a record's scope predicate is read (ADR 0052, Work 4).
     MayReject,
 }
 
@@ -148,18 +150,6 @@ impl CheckFacts {
         self.names(d)
             || self.kernels.iter().any(|k| {
                 d.affects.contains(&k.binary_sha256) || d.affects.contains(&k.kernel_build_sha256)
-            })
-    }
-
-    /// Whether active `may_reject` records set this check's rejection aside.
-    fn rejection_excused(&self, defects: &[Defect]) -> bool {
-        let may_reject = || defects.iter().filter(|d| d.effect == Effect::MayReject);
-        may_reject().any(|d| self.names(d))
-            || self.kernels.iter().filter(|k| !k.accepted).all(|k| {
-                may_reject().any(|d| {
-                    d.affects.contains(&k.binary_sha256)
-                        || d.affects.contains(&k.kernel_build_sha256)
-                })
             })
     }
 }
@@ -332,11 +322,7 @@ fn judge(m: &ModuleFacts, link: &Link<'_>, defects: &[Defect]) -> Result<bool, R
     if !link.holds(&m.environment) {
         return Err(Reason::OtherEnvironment);
     }
-    if let Some(c) = m
-        .checks
-        .iter()
-        .find(|c| c.rejected() && !c.rejection_excused(defects))
-    {
+    if let Some(c) = m.checks.iter().find(|c| c.rejected()) {
         return Err(Reason::Rejected {
             environment: c.environment.clone(),
             kernels: c

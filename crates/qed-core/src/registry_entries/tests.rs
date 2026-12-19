@@ -420,6 +420,10 @@ fn run_facts_come_from_the_sealed_attestation() {
     let mut none = a.clone();
     none.steps.clear();
     assert!(RunFacts::of(&none).is_err());
+    // Boundary review, round 2: two counted steps of one kernel are no result.
+    let mut twice = a.clone();
+    twice.steps[1] = kernel("lc", &h('f'), StepVerdict::Ok);
+    assert!(RunFacts::of(&twice).is_err());
     let mut no_build = a.clone();
     no_build.steps[0].outputs.remove("kernel_build_sha256");
     assert!(RunFacts::of(&no_build).is_err());
