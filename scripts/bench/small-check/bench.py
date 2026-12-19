@@ -294,6 +294,17 @@ def fc_inputs(args, ind):
     local, lib_imports, seen = [], [], set()
 
     def find(mod):
+        # tools/oma_stage.lean: OMAStatements.S_<k> is statements/<stem>.lean, OMAReductions.R_<k>
+        # reductions/<stem>.lean, with every non-alphanumeric character of <stem> replaced by '_'.
+        parts = mod.split(".")
+        libs = {"OMAStatements": ("statements/", "S_"), "OMAReductions": ("reductions/", "R_")}
+        if len(parts) == 2 and parts[0] in libs:
+            d, pre = libs[parts[0]]
+            hits = [p for p in args.tree if p.startswith(d) and p.endswith(".lean") and
+                    pre + re.sub(r"[^A-Za-z0-9]", "_", Path(p).stem) == parts[1]]
+            print(f"{mod}: {hits[:3]}", flush=True)
+            if hits:
+                return hits[0]
         rel = mod.replace(".", "/") + ".lean"
         hits = [p for p in args.tree if p.endswith("/" + rel) or p == rel]
         if hits:

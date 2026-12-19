@@ -141,15 +141,36 @@ jobs:
           git -C /mnt/b/oma update-ref refs/heads/bench FETCH_HEAD
           git -C /mnt/b/oma symbolic-ref HEAD refs/heads/bench
           git -C /mnt/b/oma show HEAD:lean-toolchain || true
-          proof="$OMA_PROOF"
-          if ! git -C /mnt/b/oma cat-file -e "HEAD:$proof"; then
-            proof=$(git -C /mnt/b/oma ls-tree -l HEAD proofs/ | awk '$5 ~ /\.lean$/ {print $4, $5}' | sort -n | head -1 | cut -d' ' -f2)
-          fi
+          # tools/oma_stage.lean's rule: OMAStatements.S_<k> is statements/<stem>.lean with every
+          # character of <stem> that is not a letter or digit replaced by '_'. If the proof's
+          # statement is not at the commit, take the smallest proof of at least 3,000 bytes whose
+          # statement is.
+          python3 - <<'PY'
+          import os, re, subprocess
+          def git(*a):
+              return subprocess.run(["git", "-C", "/mnt/b/oma", *a], capture_output=True, text=True,
+                                    check=True).stdout
+          def key(path):
+              return "S_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(path)[:-5])
+          def listing(d):
+              for line in git("ls-tree", "-l", "HEAD", d).splitlines():
+                  meta, path = line.split("\t", 1)
+                  if path.endswith(".lean"):
+                      yield path, int(meta.split()[3])
+          st = {key(p): (p, n) for p, n in listing("statements/")}
+          proof = os.environ["OMA_PROOF"]
+          print("statements:", len(st), "wanted:", key(proof), st.get(key(proof)))
+          if key(proof) not in st:
+              c = sorted((n, p) for p, n in listing("proofs/") if key(p) in st and n >= 3000)
+              print("proofs with a statement at the commit:", len(c), c[:5])
+              proof = c[0][1]
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"PROOF={proof}\n")
+          PY
+          proof=$(grep '^PROOF=' "$GITHUB_ENV" | tail -1 | cut -d= -f2)
           mkdir -p "/mnt/b/oma/$(dirname "$proof")"
           git -C /mnt/b/oma show "HEAD:$proof" > "/mnt/b/oma/$proof"
-          echo "PROOF=$proof" >> "$GITHUB_ENV"
-          wc -c "/mnt/b/oma/$proof"; head -5 "/mnt/b/oma/$proof"
-          git -C /mnt/b/oma ls-tree -r --name-only HEAD | grep -i -E "288037|^[^/]*$" | head -40 || true
+          wc -c "/mnt/b/oma/$proof"; head -12 "/mnt/b/oma/$proof"
       - name: Formal Conjectures phases, native and runsc
         timeout-minutes: 100
         run: python3 scripts/bench/small-check/bench.py fc --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --reps 2
