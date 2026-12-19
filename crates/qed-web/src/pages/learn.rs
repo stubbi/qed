@@ -392,7 +392,7 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
     let c = &st.course;
     let path = base(&st);
     // Search results quote this, so it promises video only once a video is out.
-    let description = if c.episodes.iter().any(|e| e.youtube.is_some()) {
+    let description = if c.episodes.iter().any(|e| e.released()) {
         "A free video course on Lean 4 with exercises QED checks. Write your first proof, then \
          learn to read a proof someone else or an AI wrote."
             .to_owned()

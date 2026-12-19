@@ -254,12 +254,14 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
         c.episodes.len()
     )));
     assert!(course.body.contains(&format!(">{tasks} tasks solved<")));
-    // No video is out in the course file, so the description promises none.
-    assert!(course.body.contains(&format!(
+    // The description promises video only once the course file has one.
+    let video = c.episodes.iter().any(|e| e.released());
+    let neutral = format!(
         "content=\"A free Lean 4 course in {} episodes with tasks QED checks.",
         c.episodes.len()
-    )));
-    assert!(!course.body.contains("content=\"A free video course"));
+    );
+    assert_eq!(course.body.contains(&neutral), !video);
+    assert_eq!(course.body.contains("content=\"A free video course"), video);
     // Status words: nothing out is a row without a link; tasks without a video say so.
     assert!(course.body.contains(
         "<span class=\"lr-row off\"><span class=\"lr-code\">0.0</span><span class=\"lr-t\">Why learn Lean now</span><span class=\"lr-st\">Not out yet</span></span>"
