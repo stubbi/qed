@@ -100,7 +100,7 @@ login; switch the Deployments back to the owner first.
 | Workflow and release rules | CI, on pull requests and pushes to `main` |
 | Container startup, version, and verifier smoke checks | CI and Images |
 | Image signatures and immutable digest pins | Images and deployment CI |
-| Live version and availability; runs that stopped ending, a library replay that cannot end in a set, worker restarts | Production check |
+| Live version and availability; runs that stopped ending, worker restarts | Production check |
 
 ## The image contract
 

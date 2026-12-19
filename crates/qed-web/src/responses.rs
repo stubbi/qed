@@ -715,13 +715,18 @@ pub struct Runs {
     pub last_finished_at: Option<String>,
 }
 
-/// Runs by how they ended.
+/// Runs by how they ended. A private run's verdict is not counted on its own: the counts say
+/// nothing of how a private batch went.
 #[derive(Serialize, JsonSchema)]
 pub struct RunCounts {
-    pub pass: i64,
-    pub fail: i64,
-    /// Ended without a verdict: a check that could not run. The job is tried again while it has
-    /// attempts left.
+    /// Runs of every visibility that ended with a result: a pass, a fail or a fault.
+    pub ended: i64,
+    /// Public runs that passed.
+    pub public_pass: i64,
+    /// Public runs that failed.
+    pub public_fail: i64,
+    /// Runs of every visibility that ended without a verdict: a check that could not run. The job
+    /// is tried again while it has attempts left.
     pub fault: i64,
     /// Cut off without a result: its worker stopped or lost the job's lease, or put the job back.
     pub abandoned: i64,
@@ -783,12 +788,6 @@ pub struct LibraryReplay {
     /// The image's digest, 64 hexadecimal digits.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub image_sha256: String,
-    /// Whether the worker still uses the image: the last run of the environment to end with a
-    /// result in the last day mounted it, or verify jobs of the environment are held for a replay
-    /// and this is the environment's image whose roots changed last. Replay rows stay after the
-    /// worker pins another image, so an image not in use is history; the Production check judges
-    /// only images in use.
-    pub in_use: bool,
     /// The key the image is replayed under now: the one whose newest root started last.
     pub current: LibraryReplayCurrent,
     /// Up to 3 keys before the current one, newest first.

@@ -5,9 +5,10 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 
-- New index `runs_finished` on `runs (finished_at) include (state, result)` where `finished_at` is
-  set. `GET /api/v1/status` counts the runs of every visibility that ended in the last hour and
-  day by result, and reads when the last run ended with one (`qed_core::read::registry::RUNS_SQL`).
+- New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
+  `finished_at` is set. `GET /api/v1/status` counts the runs of every visibility that ended in the
+  last hour and day (only public runs by verdict), and reads when the last run ended with a result
+  (`qed_core::read::registry::RUNS_SQL`).
   Without the index each call reads all of `runs`, which keeps every run. A test fails when the
   counts scan the table. Reader: site.
 

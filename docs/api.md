@@ -435,10 +435,11 @@ The original graph and verification date remain available for reference.
 `GET /api/v1/status` counts the work of every visibility, so a queue of private batches shows too.
 It gives counts and times only and names no private run.
 
-- `runs.last_hour` and `runs.last_day` count the runs that ended in that time by result: `pass`,
-  `fail`, `fault`, and `abandoned` for a run cut off without a result (its worker stopped, or lost
-  the job's lease). `runs.running` counts the runs under way, and `runs.last_finished_at` is when
-  the last run of any visibility ended with a result.
+- `runs.last_hour` and `runs.last_day` count the runs that ended in that time: `ended` with a
+  result, `fault`, and `abandoned` for a run cut off without a result (its worker stopped, or lost
+  the job's lease), of every visibility; `public_pass` and `public_fail` count public runs only,
+  so the counts say nothing of how a private batch went. `runs.running` counts the runs under
+  way, and `runs.last_finished_at` is when the last run of any visibility ended with a result.
 - `queue.verify` counts the queued verify jobs: `ready` (due now), `held` (put back while the
   library replay of their environment is pending) and `delayed` (in a backoff), in all and for
   each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
@@ -446,14 +447,10 @@ It gives counts and times only and names no private run.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
   time of each in `first_seen`. No table records a start: a worker counts from its first claim
   whose job still names it, so the counts are a lower bound.
-- `in_use` on each entry of `library_replays` says whether the worker still uses that image: the
-  last run of its environment to end with a result in the last day mounted it, or verify jobs of
-  the environment are held for a replay and its roots changed last. Replay rows stay after the
-  worker pins another image, so an image not in use is history.
 
 Ready jobs with no run ending for hours, many abandoned runs, or many worker starts mean that
 QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
-these fields every two hours, and judges only the library replays in use.
+these fields every two hours.
 
 ## Errors
 

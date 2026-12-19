@@ -1728,7 +1728,6 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let c = st.counts().await?;
     let head = qlog::latest_head(&st.db).await?;
     let replays = library_replay::status(&st.db).await?;
-    let in_use = replays_in_use(&st.db, &replays).await?;
     let mut resp = Json(r::Status {
         database: "ok",
         counts: c,
@@ -1782,40 +1781,12 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         verifications_last_day: q.verifications_last_day,
         log_head: head.as_ref().map(|h| head_json(&st, h)),
         fixtures: st.has_fixtures(),
-        library_replays: replays
-            .iter()
-            .zip(in_use)
-            .map(|(i, in_use)| r::LibraryReplay {
-                in_use,
-                ..library_replay_json(i)
-            })
-            .collect(),
+        library_replays: replays.iter().map(library_replay_json).collect(),
     })
     .into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
-}
-
-/// Whether the worker still uses each listed replay's image ([`registry::ReplayUse::in_use`]).
-async fn replays_in_use(
-    db: &sqlx::PgPool,
-    replays: &[library_replay::ImageReplay],
-) -> Result<Vec<bool>, sqlx::Error> {
-    let mut environments: Vec<String> = replays.iter().map(|i| i.environment.clone()).collect();
-    environments.sort();
-    environments.dedup();
-    let listed: Vec<registry::ListedReplay<'_>> = replays
-        .iter()
-        .map(|i| registry::ListedReplay {
-            environment: &i.environment,
-            image_sha256: &i.image_sha256,
-            updated_at: i.current.counts.updated_at,
-        })
-        .collect();
-    Ok(registry::replay_use(db, &environments)
-        .await?
-        .in_use(&listed))
 }
 
 fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
@@ -1839,8 +1810,9 @@ fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
 
 fn run_counts_json(c: &registry::RunCounts) -> r::RunCounts {
     r::RunCounts {
-        pass: c.pass,
-        fail: c.fail,
+        ended: c.ended,
+        public_pass: c.public_pass,
+        public_fail: c.public_fail,
         fault: c.fault,
         abandoned: c.abandoned,
     }
@@ -1861,7 +1833,6 @@ fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
     r::LibraryReplay {
         environment: i.environment.clone(),
         image_sha256: i.image_sha256.clone(),
-        in_use: false,
         current: r::LibraryReplayCurrent {
             kernels_sha256: c.counts.kernels_sha256.clone(),
             roots: replay_roots(&c.counts.roots),

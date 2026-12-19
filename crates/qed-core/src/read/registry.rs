@@ -1,7 +1,5 @@
 //! Counts of the registry, the repositories behind owners' pages, and the health of the queue.
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
@@ -157,11 +155,17 @@ pub struct VerifyClass {
     pub oldest_ready_since: Option<DateTime<Utc>>,
 }
 
-/// Runs by how they ended.
+/// Runs by how they ended. A private run's verdict is not counted on its own, so the counts say
+/// nothing of how a private batch went.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct RunCounts {
-    pub pass: i64,
-    pub fail: i64,
+    /// Runs of every visibility that ended with a pass, a fail or a fault.
+    pub ended: i64,
+    /// Public runs that passed.
+    pub public_pass: i64,
+    /// Public runs that failed.
+    pub public_fail: i64,
+    /// Runs of every visibility that ended with a fault: a check that could not run.
     pub fault: i64,
     /// Cut off without a result: the worker stopped, lost the job's lease or put the job back.
     pub abandoned: i64,
@@ -212,16 +216,21 @@ const VERIFY_SQL: &str = "select j.cost_class,
 /// the end of the last run with a result. A publication has no run of its own, so nothing is
 /// counted twice.
 const RUNS_SQL: &str = "select
-            count(*) filter (where state = 'finished' and result = 'pass'
-                             and finished_at > now() - interval '1 hour') as pass_hour,
-            count(*) filter (where state = 'finished' and result = 'fail'
-                             and finished_at > now() - interval '1 hour') as fail_hour,
+            count(*) filter (where state = 'finished'
+                             and finished_at > now() - interval '1 hour') as ended_hour,
+            count(*) filter (where state = 'finished' and result = 'pass' and visibility = 'public'
+                             and finished_at > now() - interval '1 hour') as public_pass_hour,
+            count(*) filter (where state = 'finished' and result = 'fail' and visibility = 'public'
+                             and finished_at > now() - interval '1 hour') as public_fail_hour,
             count(*) filter (where state = 'finished' and result = 'fault'
                              and finished_at > now() - interval '1 hour') as fault_hour,
             count(*) filter (where state = 'abandoned'
                              and finished_at > now() - interval '1 hour') as abandoned_hour,
-            count(*) filter (where state = 'finished' and result = 'pass') as pass_day,
-            count(*) filter (where state = 'finished' and result = 'fail') as fail_day,
+            count(*) filter (where state = 'finished') as ended_day,
+            count(*) filter (where state = 'finished' and result = 'pass'
+                             and visibility = 'public') as public_pass_day,
+            count(*) filter (where state = 'finished' and result = 'fail'
+                             and visibility = 'public') as public_fail_day,
             count(*) filter (where state = 'finished' and result = 'fault') as fault_day,
             count(*) filter (where state = 'abandoned') as abandoned_day,
             (select count(*) from runs where state = 'running') as running,
@@ -230,29 +239,35 @@ const RUNS_SQL: &str = "select
 
 #[derive(FromRow)]
 struct RunRow {
-    pass_hour: i64,
-    fail_hour: i64,
+    ended_hour: i64,
+    public_pass_hour: i64,
+    public_fail_hour: i64,
     fault_hour: i64,
     abandoned_hour: i64,
-    pass_day: i64,
-    fail_day: i64,
+    ended_day: i64,
+    public_pass_day: i64,
+    public_fail_day: i64,
     fault_day: i64,
     abandoned_day: i64,
     running: i64,
     last_finished_at: Option<DateTime<Utc>>,
 }
 
-/// Each worker ID seen in the last day: its first and last claim that still name it, and whether
-/// the first is within the last hour or day. One scan of `jobs` serves the list of workers and the
-/// starts.
-const WORKERS_SQL: &str = "select locked_by, first_seen, last_seen,
-            first_seen > now() - interval '1 hour' as started_last_hour,
-            first_seen > now() - interval '1 day' as started_last_day
-     from (select locked_by, min(locked_at) as first_seen, max(locked_at) as last_seen
-           from jobs where locked_by is not null and locked_at is not null
-           group by locked_by) w
-     where last_seen > now() - interval '1 day'
-     order by last_seen desc, locked_by";
+/// Each worker ID with a claim in the last day: its last claim, its first claim that still names
+/// it, and whether the first is within the last hour or day. The workers of the last day are found
+/// first, so the grouping holds only them, never every ID that ever claimed a job. `jobs` has no
+/// index on `locked_by` or `locked_at`, so this reads `jobs` twice, as the list of workers alone
+/// read it once before.
+const WORKERS_SQL: &str = "with seen as (
+         select locked_by, max(locked_at) as last_seen from jobs
+         where locked_by is not null and locked_at > now() - interval '1 day'
+         group by locked_by)
+     select s.locked_by, min(j.locked_at) as first_seen, s.last_seen,
+            min(j.locked_at) > now() - interval '1 hour' as started_last_hour,
+            min(j.locked_at) > now() - interval '1 day' as started_last_day
+     from seen s join jobs j on j.locked_by = s.locked_by and j.locked_at is not null
+     group by s.locked_by, s.last_seen
+     order by s.last_seen desc, s.locked_by";
 
 #[derive(FromRow)]
 struct SeenWorker {
@@ -302,14 +317,16 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
     let r: RunRow = sqlx::query_as(RUNS_SQL).fetch_one(pool).await?;
     let runs = Runs {
         last_hour: RunCounts {
-            pass: r.pass_hour,
-            fail: r.fail_hour,
+            ended: r.ended_hour,
+            public_pass: r.public_pass_hour,
+            public_fail: r.public_fail_hour,
             fault: r.fault_hour,
             abandoned: r.abandoned_hour,
         },
         last_day: RunCounts {
-            pass: r.pass_day,
-            fail: r.fail_day,
+            ended: r.ended_day,
+            public_pass: r.public_pass_day,
+            public_fail: r.public_fail_day,
             fault: r.fault_day,
             abandoned: r.abandoned_day,
         },
@@ -353,85 +370,6 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
         verify,
         runs,
         worker_starts,
-    })
-}
-
-/// For each environment of `$1`: the environment image that its last run to end with a result in
-/// the last day mounted, from that run's attestation. A run mounts the image the worker pins for
-/// its environment now.
-const LAST_IMAGE_SQL: &str = "select e.environment_id,
-            v.attestation #>> '{environment,images,environment}' as image
-     from unnest($1::text[]) as e(environment_id)
-     cross join lateral (
-        select r.verification_id from runs r
-        where r.environment_id = e.environment_id and r.state = 'finished'
-          and r.finished_at > now() - interval '1 day' and r.verification_id is not null
-        order by r.finished_at desc limit 1) r
-     join verifications v on v.id = r.verification_id";
-
-/// Verify jobs held for a library replay now, by environment, as [`VERIFY_SQL`] counts them held.
-const HELD_SQL: &str = "select h.environment_id, count(*) as held
-     from library_replay_holds h join jobs j on j.id = h.job_id and j.run_after = h.until
-     where j.state = 'queued' and j.kind = 'verify' and j.run_after > now()
-     group by h.environment_id";
-
-/// What tells whether the worker still uses a library image: replay rows are never removed, so
-/// the status lists images the worker pinned once and pins no more.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReplayUse {
-    /// Environment → the digest of the image its last run in the last day mounted.
-    pub last_image: HashMap<String, String>,
-    /// Environment → verify jobs held for a library replay now.
-    pub held: HashMap<String, i64>,
-}
-
-/// One library replay as the status lists it, for [`ReplayUse::in_use`].
-#[derive(Debug, Clone, Copy)]
-pub struct ListedReplay<'a> {
-    pub environment: &'a str,
-    pub image_sha256: &'a str,
-    /// When a root under the image's current key last changed.
-    pub updated_at: DateTime<Utc>,
-}
-
-impl ReplayUse {
-    /// Whether the worker still uses each replay's image: the last run of its environment in the
-    /// last day mounted it, or verify jobs of the environment are held for a replay and this is the
-    /// environment's image whose roots changed last (a pending replay changes them; held jobs
-    /// never run, so no run mounts its image). An image the worker no longer pins is neither.
-    pub fn in_use(&self, replays: &[ListedReplay<'_>]) -> Vec<bool> {
-        replays
-            .iter()
-            .map(|r| {
-                let mounted =
-                    self.last_image.get(r.environment).map(String::as_str) == Some(r.image_sha256);
-                let holds = self.held.get(r.environment).is_some_and(|n| *n > 0)
-                    && !replays.iter().any(|o| {
-                        o.environment == r.environment
-                            && (o.updated_at, o.image_sha256) > (r.updated_at, r.image_sha256)
-                    });
-                mounted || holds
-            })
-            .collect()
-    }
-}
-
-/// What [`ReplayUse`] needs for the replays of `environments`.
-pub async fn replay_use(pool: &PgPool, environments: &[String]) -> Result<ReplayUse, sqlx::Error> {
-    let images: Vec<(String, Option<String>)> = sqlx::query_as(LAST_IMAGE_SQL)
-        .bind(environments)
-        .fetch_all(pool)
-        .await?;
-    let held: Vec<(String, i64)> = sqlx::query_as(HELD_SQL).fetch_all(pool).await?;
-    Ok(ReplayUse {
-        last_image: images
-            .into_iter()
-            .filter_map(|(env, image)| {
-                let digest = crate::library_replay::image_sha256(image.as_deref()?)?;
-                Some((env, digest.to_string()))
-            })
-            .collect(),
-        held: held.into_iter().collect(),
     })
 }
 

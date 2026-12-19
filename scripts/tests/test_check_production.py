@@ -2,15 +2,13 @@
 and keeps up with main."""
 
 import json
-import re
 import unittest
 from datetime import datetime, timezone
 
-from support import ROOT, Scratch
+from support import Scratch
 
 HANDED_OFF = "2026-12-02T10:00:00Z"
 HANDED_OFF_EPOCH = 1796205600
-ENV = "v4.33.1-fc-9097e2f9"
 
 
 def iso(epoch):
@@ -40,8 +38,8 @@ def healthy(now):
         },
         "workers": [{"name": "worker-a", "last_locked_at": iso(now - 60)}],
         "runs": {
-            "last_hour": {"pass": 4, "fail": 1, "fault": 0, "abandoned": 0},
-            "last_day": {"pass": 90, "fail": 7, "fault": 2, "abandoned": 3},
+            "last_hour": {"ended": 6, "public_pass": 4, "public_fail": 1, "fault": 0, "abandoned": 0},
+            "last_day": {"ended": 120, "public_pass": 90, "public_fail": 7, "fault": 2, "abandoned": 3},
             "running": 2,
             "last_finished_at": iso(now - 300),
         },
@@ -52,37 +50,6 @@ def healthy(now):
         "log_head": None,
         "fixtures": False,
         "library_replays": [],
-    }
-
-
-def replay(roots, not_passed, sealed=False, in_use=True, image="a" * 64):
-    """A library replay of ENV under its current key, as the status shows it."""
-    return {
-        "environment": ENV,
-        "image_sha256": image,
-        "in_use": in_use,
-        "current": {
-            "kernels_sha256": "b" * 64,
-            "roots": [{"state": state, "count": count} for state, count in roots],
-            "sealed": sealed,
-            "set_sha256": "c" * 64 if sealed else None,
-            "updated_at": not_passed[0]["updated_at"] if not_passed else HANDED_OFF,
-            "not_passed": not_passed,
-        },
-        "older": [],
-    }
-
-
-def root(name, state, attempts, started_at, reason=None):
-    return {
-        "root": name,
-        "state": state,
-        "attempts": attempts,
-        "interruptions": 0,
-        "reason": reason,
-        "started_at": started_at,
-        "finished_at": None if state in ("running", "waiting") else started_at,
-        "updated_at": started_at,
     }
 
 
@@ -222,28 +189,64 @@ class ProductionCheck(unittest.TestCase):
     def test_reports_the_runs_and_the_queue_while_they_move(self):
         self.record(self.released)
         result = self.check(300)
-        self.assertPasses(result, "runs in the last hour: 4 pass, 1 fail, 0 fault, 0 abandoned")
+        self.assertPasses(
+            result, "runs in the last hour: 6 ended (4 public pass, 1 public fail, 0 fault), 0 abandoned"
+        )
         self.assertIn("verify jobs: 3 ready, 0 held, 1 delayed", result.stdout)
         self.assertIn("1 worker starts in the last day", result.stdout)
         self.assertIn("main's latest release", result.stdout)
 
     def test_fails_when_ready_jobs_see_no_run_end_for_two_hours(self):
-        def last_run(minutes):
-            return lambda body, now: body["runs"].update(last_finished_at=iso(now - minutes * 60))
+        def stalled(last_run_minutes, ready_minutes=180):
+            def change(body, now):
+                body["runs"]["last_finished_at"] = iso(now - last_run_minutes * 60)
+                body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - ready_minutes * 60)
 
-        self.with_status(last_run(119))
+            return change
+
+        self.with_status(stalled(119))
         self.assertPasses(self.check(1), "runs in the last hour")
-        self.with_status(last_run(121))
+        self.with_status(stalled(121))
         result = self.check(1)
-        self.assertFails(result, "3 verify jobs are ready, and no run of any visibility has ended with a result")
+        self.assertFails(result, "3 verify jobs are ready, the oldest since")
+        self.assertIn("no run of any visibility has ended with a result", result.stdout)
         self.assertIn("over 2 hours ago", result.stdout)
-        # Before the release freshness, which would pass.
         self.record(self.released)
         self.assertFails(self.check(300), "3 verify jobs are ready")
 
+    def test_a_burst_after_an_idle_queue_or_a_seal_is_no_stall(self):
+        # No run ended for hours because nothing was ready; jobs came 10 minutes ago, or a replay
+        # released its held jobs.
+        def burst(ready_minutes):
+            def change(body, now):
+                body["runs"]["last_finished_at"] = iso(now - 6 * 3600)
+                body["queue"]["verify"] = {
+                    "ready": 6000,
+                    "held": 0,
+                    "delayed": 0,
+                    "classes": [verify_class("M", ready=6000, oldest_ready_since=iso(now - ready_minutes * 60))],
+                }
+
+            return change
+
+        self.with_status(burst(10))
+        self.assertPasses(self.check(1), "verify jobs: 6000 ready")
+        self.with_status(burst(119))
+        self.assertPasses(self.check(1), "verify jobs: 6000 ready")
+        # Two hours later with still no run ended, it is a stall.
+        self.with_status(burst(121))
+        self.assertFails(self.check(1), "6000 verify jobs are ready")
+
     def test_fails_when_ready_jobs_never_saw_a_run_end(self):
-        self.with_status(lambda body, now: body["runs"].update(last_finished_at=None))
+        def never(body, now):
+            body["runs"]["last_finished_at"] = None
+            body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - 3 * 3600)
+
+        self.with_status(never)
         self.assertFails(self.check(1), "has ended with a result yet.")
+        # Jobs that came a minute ago into a new deployment are no stall.
+        self.with_status(lambda body, now: body["runs"].update(last_finished_at=None))
+        self.assertPasses(self.check(1), "runs in the last hour")
 
     def test_held_delayed_and_parked_jobs_are_no_stall(self):
         def quiet_queue(body, now):
@@ -264,49 +267,6 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1, PARKED_CLASSES=""), "2 verify jobs are ready")
         self.assertPasses(self.check(1, PARKED_CLASSES="L,XL"), "runs in the last hour")
 
-    def test_fails_on_a_library_replay_that_cannot_end_in_a_set(self):
-        def replays(*items):
-            return lambda body, now: body.update(library_replays=list(items))
-
-        started = iso(HANDED_OFF_EPOCH - 3600)
-        stuck = root(
-            "FormalConjectures.ErdosProblems.«184»..«246»", "fault", 3, started, "kernel: exit code 128"
-        )
-        self.with_status(replays(replay([("pass", 120), ("fault", 1)], [stuck])))
-        self.assertFails(
-            self.check(1),
-            "The library replay of v4.33.1-fc-9097e2f9 is stuck: root "
-            "FormalConjectures.ErdosProblems.«184»..«246» faulted on each of its 3 attempts "
-            "(kernel: exit code 128).",
-        )
-        self.with_status(replays(replay([("pass", 120), ("fail", 1)], [root("Mathlib.A", "fail", 1, started)])))
-        self.assertFails(self.check(1), "cannot end in a set: 1 of its roots failed")
-        # A fault with attempts left is tried again; a sealed replay is done.
-        self.with_status(replays(replay([("pass", 120), ("fault", 1)], [root("Mathlib.A", "fault", 2, started)])))
-        self.assertPasses(self.check(1), "runs in the last hour")
-        self.with_status(replays(replay([("pass", 200), ("fault", 1)], [stuck], sealed=True)))
-        self.assertPasses(self.check(1), "runs in the last hour")
-        self.with_status(replays(replay([("pass", 200)], [], sealed=True)))
-        self.assertPasses(self.check(1), "runs in the last hour")
-
-    def test_fails_when_a_replay_root_has_not_passed_in_a_day(self):
-        def waiting_since(hours):
-            def change(body, now):
-                roots = [
-                    root("Mathlib.B", "running", 1, iso(now - 600)),
-                    root("Mathlib.A", "waiting", 1, iso(now - hours * 3600)),
-                ]
-                body["library_replays"] = [replay([("pass", 50), ("waiting", 1), ("running", 1)], roots)]
-
-            return change
-
-        self.with_status(waiting_since(23))
-        self.assertPasses(self.check(1), "runs in the last hour")
-        self.with_status(waiting_since(25))
-        result = self.check(1)
-        self.assertFails(result, "The library replay of v4.33.1-fc-9097e2f9 has been pending for over 24 hours")
-        self.assertIn("root Mathlib.A is waiting and has not passed", result.stdout)
-
     def test_fails_when_workers_keep_starting(self):
         def starts(*minutes_ago, last_hour=0):
             return lambda body, now: body.update(
@@ -317,83 +277,62 @@ class ProductionCheck(unittest.TestCase):
                 }
             )
 
-        self.with_status(starts(70, 80, 90, 100, 110, last_hour=0))
-        self.assertFails(self.check(1), "5 worker processes started within an hour (limit 4)")
-        self.with_status(starts(80, 90, 100, 110))
-        self.assertPasses(self.check(1), "4 worker starts in the last day")
-        # Five in two hours, never five in one, and five that are older.
-        self.with_status(starts(1, 30, 61, 90, 119))
+        # A restart every 30 to 50 minutes, as on 18 Dec 2026.
+        self.with_status(starts(10, 40, 70, 100))
+        self.assertFails(self.check(1), "4 worker processes started in the last two hours (limit 2)")
+        self.with_status(starts(5, 55, 105))
+        self.assertFails(self.check(1), "3 worker processes started in the last two hours")
+        # Two in two hours, and older ones, are no burst.
+        self.with_status(starts(10, 100, 130, 140, 150))
         self.assertPasses(self.check(1), "5 worker starts in the last day")
-        self.with_status(starts(130, 140, 150, 160, 170))
-        self.assertPasses(self.check(1), "5 worker starts in the last day")
-        # The list is bounded; the count of the last hour is not.
-        self.with_status(starts(last_hour=7))
-        self.assertFails(self.check(1), "7 worker processes started within an hour")
+
+    @staticmethod
+    def stalled(body, now):
+        body["runs"]["last_finished_at"] = iso(now - 5 * 3600)
+        body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - 5 * 3600)
+        body["worker_starts"] = {
+            "last_hour": 2,
+            "last_day": 3,
+            "first_seen": [iso(now - m * 60) for m in (10, 40, 70)],
+        }
 
     def test_reports_every_stall_at_once(self):
-        def stalled(body, now):
-            body["runs"]["last_finished_at"] = iso(now - 5 * 3600)
-            body["library_replays"] = [replay([("fault", 1)], [root("Mathlib.A", "fault", 3, iso(now - 7200))])]
-
-        self.with_status(stalled)
+        self.with_status(self.stalled)
         result = self.check(1)
         self.assertFails(result, "3 verify jobs are ready")
-        self.assertIn("is stuck: root Mathlib.A", result.stdout)
+        self.assertIn("3 worker processes started", result.stdout)
         self.assertIn("status: runs in the last hour", result.stdout)
 
     def test_a_stall_does_not_hide_a_release_that_did_not_arrive(self):
-        def stalled(body, now):
-            body["library_replays"] = [replay([("fault", 1)], [root("Mathlib.A", "fault", 3, iso(now - 7200))])]
-
-        self.with_status(stalled)
+        self.with_status(self.stalled)
         self.record(self.released)
         self.serve(self.older)
         result = self.check(61)
-        self.assertFails(result, "is stuck: root Mathlib.A")
+        self.assertFails(result, "3 verify jobs are ready")
         self.assertIn("main's latest release", result.stdout)
         self.assertIn("handed off 61 minutes ago", result.stdout)
         self.assertEqual(result.stdout.count("FAIL:"), 1, result.stdout)
         # A healthy status leaves the release alone to fail.
         self.status = healthy
-        self.assertFails(self.check(61), "handed off 61 minutes ago")
-        self.assertNotIn("stuck", self.check(61).stdout)
+        result = self.check(61)
+        self.assertFails(result, "handed off 61 minutes ago")
+        self.assertNotIn("verify jobs are ready", result.stdout)
 
-    def test_judges_only_replays_of_images_the_worker_still_uses(self):
-        # The pin moved to a new image (or environment); the old image's stuck root stays in the
-        # status, last changed long ago, and is history.
-        old = "2026-12-15T09:00:00Z"
-        stuck = root("FormalConjectures.ErdosProblems.«184»..«246»", "fault", 3, old, "exit code 128")
+    def test_names_held_jobs_when_runs_stall(self):
+        def holding(held):
+            def change(body, now):
+                self.stalled(body, now)
+                body["queue"]["verify"]["held"] = held
 
-        def retired(body, now):
-            body["library_replays"] = [
-                replay([("pass", 120), ("fault", 1)], [stuck], in_use=False),
-                replay([("pass", 40), ("running", 1)], [root("Mathlib.B", "running", 1, iso(now - 600))],
-                       image="d" * 64),
-            ]
+            return change
 
-        self.with_status(retired)
-        self.assertPasses(self.check(1), "library images in use: 1 of 2")
-        # While the worker still uses it, the same root fails the check, however old it is.
-        self.with_status(lambda body, now: body.update(library_replays=[replay([("fault", 1)], [stuck])]))
-        self.assertFails(self.check(1), "is stuck: root FormalConjectures.ErdosProblems.«184»..«246»")
-
-    def test_names_a_pending_replay_that_holds_jobs_when_runs_stall(self):
-        def holding(body, now):
-            body["runs"]["last_finished_at"] = iso(now - 3 * 3600)
-            body["queue"]["verify"]["held"] = 6000
-            body["library_replays"] = [
-                replay([("pass", 40), ("running", 1)], [root("Mathlib.B", "running", 1, iso(now - 600))])
-            ]
-
-        self.with_status(holding)
-        self.assertFails(
-            self.check(1), "6000 verify jobs are held for the library replay of v4.33.1-fc-9097e2f9"
-        )
-        self.with_status(lambda body, now: body["runs"].update(last_finished_at=iso(now - 3 * 3600)))
-        self.assertNotIn("held for the library replay", self.check(1).stdout)
+        self.with_status(holding(6000))
+        self.assertFails(self.check(1), "6000 verify jobs are held for a library replay, which keeps a run")
+        self.with_status(holding(0))
+        self.assertNotIn("held for a library replay", self.check(1).stdout)
 
     def test_reports_a_stall_without_failing_while_qed_is_held(self):
-        self.with_status(lambda body, now: body["runs"].update(last_finished_at=None))
+        self.with_status(self.stalled)
         self.assertPasses(self.check(1, mode="held"), "held: 3 verify jobs are ready")
 
     def test_reports_a_status_without_the_counts_and_does_not_judge_it(self):
@@ -401,9 +340,6 @@ class ProductionCheck(unittest.TestCase):
             for key in ("runs", "worker_starts"):
                 del body[key]
             del body["queue"]["verify"]
-            stuck = replay([("fault", 1)], [root("Mathlib.A", "fault", 3, iso(now - 7200))])
-            del stuck["in_use"]
-            body["library_replays"] = [stuck]
 
         self.with_status(older_release)
         self.record(self.released)
@@ -416,15 +352,6 @@ class ProductionCheck(unittest.TestCase):
         self.assertPasses(self.check(1, mode="held", FAKE_CURL_STATUS_FAIL="1"), "held:")
         self.status = lambda now: "<html>"
         self.assertFails(self.check(1), "answered with something the check cannot read: <html>")
-
-    def test_a_stuck_root_is_one_with_the_attempts_the_code_allows(self):
-        code = (ROOT / "crates/qed-core/src/db/library_replay.rs").read_text()
-        script = (ROOT / "scripts/check-production.sh").read_text()
-        allowed = re.search(r"pub const MAX_ATTEMPTS: i32 = (\d+);", code)
-        checked = re.search(r"^REPLAY_ATTEMPTS=(\d+)$", script, re.M)
-        self.assertIsNotNone(allowed)
-        self.assertIsNotNone(checked)
-        self.assertEqual(checked.group(1), allowed.group(1))
 
 
 if __name__ == "__main__":
