@@ -1537,46 +1537,13 @@ mod tests {
         }
     }
 
-    /// The replay of `local`'s image passes over its one root, and the worker seals the set.
+    /// The set of `local`'s image, as the replay of ADR 0048 sealed it before ADR 0058.
     async fn sealed_replay(
         pool: &sqlx::PgPool,
         local: &crate::library_replay::LibraryReplaySet,
     ) -> crate::library_replay::LibraryReplaySet {
-        let modules: Vec<String> = vec!["A".into(), "B".into()];
-        let image = crate::library_replay::image_sha256(&local.image)
-            .unwrap()
-            .to_string();
-        let root = crate::db::library_replay::Root {
-            image_sha256: &image,
-            kernels_sha256: &local.kernels_sha256,
-            root: "A..B",
-            modules_sha256: &local.modules_sha256,
-            environment_id: &local.environment,
-            kernel_profile: &local.kernel_profile,
-            modules: &modules,
-            mode: "per-module",
-        };
-        let run = Uuid::new_v4();
-        crate::db::library_replay::claim(pool, &root, run, "w", 60, 0)
-            .await
-            .unwrap()
-            .unwrap();
-        let record = serde_json::json!({"root": "A..B", "result": "pass"});
-        let sha = crate::canonical::sha256_of(&record).unwrap();
-        assert!(
-            crate::db::library_replay::finish(pool, run, "w", "pass", "", &sha, &record)
-                .await
-                .unwrap()
-        );
-        let template = crate::library_replay::LibraryReplaySet {
-            records: vec![],
-            ..local.clone()
-        };
-        crate::db::library_replay::seal(pool, &template, &image, &modules)
-            .await
-            .unwrap()
-            .unwrap()
-            .set
+        crate::db::library_replay::tests::store_set(pool, local).await;
+        local.clone()
     }
 
     /// A passing library run that counts no kernel only because it names no replay QED holds for

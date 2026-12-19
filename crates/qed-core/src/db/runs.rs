@@ -6,17 +6,13 @@ use uuid::Uuid;
 
 use crate::run::{StepKind, StepRecord};
 
-/// The executor runs that are running, by id as text: verification runs, the roots of a library
-/// replay (ADR 0048), whose step Jobs and volumes are labelled with their run id too, and the
-/// running pair groups, whose volume is named after the group (ADR 0046). A suspended run and a
-/// root put back by a stop until `adopt_until` count too: the next worker may adopt their Jobs
-/// (ADR 0053). The worker's reaper keeps their Jobs and volumes, and its reading of the room
-/// counts them.
+/// The executor runs that are running, by id as text: verification runs and the running pair
+/// groups, whose volume is named after the group (ADR 0046). A suspended run counts too: the next
+/// worker may adopt its Jobs (ADR 0053). The worker's reaper keeps their Jobs and volumes, and its
+/// reading of the room counts them. The roots of a library replay counted until ADR 0058 removed
+/// the loop that ran them; a root's row that still says `running` runs nothing, so its Jobs go.
 pub const RUNNING_SQL: &str = "select id::text from runs where state = 'running'
      union all select id::text from runs where state = 'suspended'
-     union all select run_id::text from library_replays where state = 'running'
-     union all select run_id::text from library_replays
-         where adopt_until is not null and state = 'waiting' and adopt_until > now()
      union all select distinct run_group::text from jobs
          where state = 'running' and run_group is not null";
 

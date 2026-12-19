@@ -864,34 +864,6 @@ pub async fn settle(pool: &PgPool, source: &Source, page: i64) -> anyhow::Result
     }
 }
 
-/// Re-read every waiting item of environment `environment`: each goes back to `checking_source`,
-/// and its source gets a `publish` job that decides it again. QED calls it when it records a
-/// passing replay of the environment's library, the condition `library_replay_required` waits
-/// for (ADR 0021, ADR 0045). Returns how many items it moved.
-pub async fn requeue_waiting(
-    tx: &mut Transaction<'_, Postgres>,
-    environment: &str,
-) -> anyhow::Result<u64> {
-    let moved: Vec<Uuid> = sqlx::query_scalar(
-        "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
-             updated_at = now()
-         from verification_batch_items i join candidates c on c.id = i.candidate_id
-         where bp.state = 'waiting' and i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
-           and c.payload->>'environment' = $1
-         returning bp.source_id",
-    )
-    .bind(environment)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut sources = moved.clone();
-    sources.sort();
-    sources.dedup();
-    for source in sources {
-        queue_publish_job(tx, source).await?;
-    }
-    Ok(moved.len() as u64)
-}
-
 async fn set_state(
     tx: &mut Transaction<'_, Postgres>,
     item: &Pending,

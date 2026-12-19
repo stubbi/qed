@@ -33,25 +33,33 @@ pub async fn of_run(
     }
 }
 
+/// What the counted kernels checked of a run in a library environment. A theorem of the run that
+/// is the same, proof included, as one the library declares is taken from the library and not
+/// checked again (`QedModules.toReplay`, docs/verification.md).
+const OWN_MODULES: &str = "Every counted kernel checked each declaration of the run's own modules, except a theorem identical to one the library declares, which they take from the library.";
+
 /// What a listed record says of its library, under its kernels: `None` when its run took no
-/// library as given.
+/// library as given. A run on a library QED takes as given that also names a replay of it says
+/// both; no run recorded since ADR 0058 names a replay.
 pub fn listed_note(environment: &str, library: &RunLibrary) -> Option<String> {
+    let replayed = format!(
+        "The same kernels replayed every module of the library under them, {environment}, in a replay QED holds (ADR 0048)."
+    );
     match library {
         RunLibrary::None | RunLibrary::WithoutBasis => None,
-        RunLibrary::Replayed { .. }
-        | RunLibrary::Given {
-            replay_set_sha256: Some(_),
-            ..
-        } => Some(format!(
-            "Every counted kernel checked the run's own modules, and the same kernels replayed every module of the library under them, {environment}, in a replay QED holds (ADR 0048)."
-        )),
+        RunLibrary::Replayed { .. } => Some(format!("{OWN_MODULES} {replayed}")),
         RunLibrary::Given {
-            replay_set_sha256: None,
-            ..
-        } => Some(format!(
-            "Every counted kernel checked the run's own modules. QED takes the library under them, {environment}, as given. {}",
-            qed_core::library_basis::GUARANTEE
-        )),
+            replay_set_sha256, ..
+        } => {
+            let given = format!(
+                "{OWN_MODULES} QED takes the library under them, {environment}, as given. {}",
+                qed_core::library_basis::GUARANTEE
+            );
+            Some(match replay_set_sha256 {
+                Some(_) => format!("{given} {replayed}"),
+                None => given,
+            })
+        }
     }
 }
 
@@ -59,11 +67,13 @@ pub fn listed_note(environment: &str, library: &RunLibrary) -> Option<String> {
 pub fn rail(library: &RunLibrary) -> Option<&'static str> {
     match library {
         RunLibrary::None => None,
-        RunLibrary::Replayed { .. }
-        | RunLibrary::Given {
+        RunLibrary::Replayed { .. } => Some("Replayed by the same kernels (ADR 0048)"),
+        RunLibrary::Given {
             replay_set_sha256: Some(_),
             ..
-        } => Some("Replayed by the same kernels (ADR 0048)"),
+        } => Some(
+            "Taken as given: QED's own build, which Lean's kernel checked at build time; QED's counted kernels do not check it again (ADR 0058). Also replayed by the same kernels (ADR 0048)",
+        ),
         RunLibrary::Given {
             replay_set_sha256: None,
             ..
@@ -144,9 +154,18 @@ mod tests {
             Some(qed_core::library_basis::DECISION)
         );
         assert!(j.replay_set_sha256.is_none());
-        // A sealed replay, when there is one, is the stronger evidence and is what the note says.
-        let replayed = listed_note(env, &given(true)).unwrap();
-        assert!(replayed.contains("replayed every module of the library"));
+        // A run that also names a sealed replay says both.
+        let both = listed_note(env, &given(true)).unwrap();
+        assert!(both.contains("as given"), "{both}");
+        assert!(
+            both.contains("replayed every module of the library"),
+            "{both}"
+        );
+        assert!(rail(&given(true)).unwrap().contains("Taken as given"));
+        assert!(rail(&given(true)).unwrap().contains("Also replayed"));
+        assert!(!rail(&given(false)).unwrap().contains("replayed"));
+        // A theorem the library already has is not checked again, and the note says so.
+        assert!(note.contains("except a theorem identical to one the library declares"));
         assert!(listed_note(env, &RunLibrary::WithoutBasis).is_none());
         assert_eq!(json(env, &RunLibrary::WithoutBasis).unwrap().basis, "none");
         assert!(json(env, &RunLibrary::None).is_none());

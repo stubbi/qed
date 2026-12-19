@@ -2,9 +2,11 @@
 //! profile), and a random sample every day, candidates are verified again. Candidates whose last
 //! run ended in a fault, which is no verdict, are tried again every six hours and when a new worker
 //! or verifier starts, except those whose inputs QED's input policy refused under the verifier
-//! that runs the sweep (`qed_core::refusal`). A sweep enqueues verify jobs; their runs are new
-//! verifications beside the old ones, and nothing earlier is changed. Housekeeping schedules them
-//! ([`schedule`]).
+//! that runs the sweep (`qed_core::refusal`). Once for each library image QED takes as given,
+//! public candidates whose last run there passed but counted no kernel, for want of a basis for
+//! the library, run again ([`library_given`], ADR 0058). A sweep enqueues verify jobs; their runs
+//! are new verifications beside the old ones, and nothing earlier is changed. Housekeeping
+//! schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use qed_core::db::registry::CandidateInput;
@@ -201,10 +203,17 @@ pub async fn retry_faults_under(
 /// A sweep job: `{"reason": "environment", "environment": "<id>"}` re-verifies, in that
 /// environment, every candidate whose latest QED verification used another environment of the same
 /// toolchain; `{"reason": "sample", "size": N}` re-verifies N random verified candidates in their
-/// own environment.
+/// own environment; `{"reason": "library-given", "environment": "<id>"}` runs [`library_given`].
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
+    if let ("library-given", Some(env)) = (reason, env) {
+        let sweep = format!("sweep-{}", job.id);
+        let n = library_given(&app.pool, env, &sweep).await?;
+        tracing::info!(reason, environment = env, enqueued = n, "sweep");
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
+        return Ok(());
+    }
     if reason == "faults" {
         let verifier = crate::refusal::verifier(app);
         let sweep = format!("sweep-{}", job.id);
@@ -265,6 +274,62 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Queue one more run of each public candidate whose latest QED run in `environment` passed but
+/// counted no kernel, because its record names no basis for the library it took as given
+/// (`listing::library_without_basis`): it was recorded before QED took the environment's library
+/// image as given (ADR 0058), and no replay set covered the image then (ADR 0048). Its new run
+/// records the basis and is judged by its counted kernels. A candidate a verify job already works
+/// on is left to that job. Private batch items are not candidates of this kind: their client
+/// submits them again (ADR 0045). Returns how many jobs were queued; the idempotency key of
+/// [`enqueue_verify`] queues each candidate once for each `sweep`.
+pub async fn library_given(
+    pool: &sqlx::PgPool,
+    environment: &str,
+    sweep: &str,
+) -> anyhow::Result<usize> {
+    let rows: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+        "select c.id, last.attestation from candidates c
+         join lateral (select v.environment_id, v.result, v.attestation from verifications v
+                       where v.candidate_id = c.id and v.runner = 'qed'
+                         and v.candidate_input_generation = c.input_generation
+                       order by v.finished_at desc limit 1) last on true
+         where c.visibility = 'public' and c.source_id <> 'verification-requests'
+           and c.state not in ('skipped', 'parked')
+           and last.environment_id = $1 and last.result = 'pass'
+           and not exists (select 1 from jobs j where j.kind = 'verify'
+                           and j.state in ('queued', 'running')
+                           and j.payload->>'candidate' = c.id::text)",
+    )
+    .bind(environment)
+    .fetch_all(pool)
+    .await?;
+    let ids: Vec<uuid::Uuid> = rows
+        .into_iter()
+        .filter(|(_, a)| {
+            serde_json::from_value::<qed_core::attestation::Attestation>(a.clone())
+                .is_ok_and(|a| qed_core::listing::library_without_basis(&a))
+        })
+        .map(|(c, _)| c)
+        .collect();
+    enqueue_verify(pool, &ids, sweep, 200, Some(environment)).await
+}
+
+/// The library environments whose image QED takes as given (`library_basis::GIVEN`), by id with
+/// the image's digest: each gets one [`library_given`] sweep.
+fn given_libraries(environments: &crate::config::Environments) -> Vec<(&str, &str)> {
+    environments
+        .by_id
+        .iter()
+        .filter_map(|(id, (env, _, _))| {
+            let image = env.images.get("environment")?;
+            let digest = qed_core::library_replay::image_sha256(image)?;
+            (qed_core::library_basis::basis_of_digest(id, digest)
+                == qed_core::library_basis::Basis::Given)
+                .then_some((id.as_str(), digest))
+        })
+        .collect()
+}
+
 /// Whether a new environment gets an environment sweep. Not one whose counted kernels replay modules
 /// on top of a library's compiled modules (ADR 0021): its runs list nothing until a replay of its
 /// image is sealed (ADR 0048), and a pass there would become the candidate's pass environment
@@ -302,6 +367,17 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     for id in environment_sweeps(&app.environments) {
         let mut j = NewJob::new("sweep", json!({"reason": "environment", "environment": id}));
         j.idempotency_key = Some(format!("sweep:environment:{id}"));
+        j.cost_class = "S";
+        j.priority = 300;
+        n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    }
+    // Once for each library image QED takes as given, whichever worker sees it first.
+    for (id, digest) in given_libraries(&app.environments) {
+        let mut j = NewJob::new(
+            "sweep",
+            json!({"reason": "library-given", "environment": id}),
+        );
+        j.idempotency_key = Some(format!("sweep:library-given:{id}:{digest}"));
         j.cost_class = "S";
         j.priority = 300;
         n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);

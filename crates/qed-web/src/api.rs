@@ -1899,12 +1899,12 @@ fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
     let basis = qed_core::library_basis::basis_of_digest(&i.environment, &i.image_sha256);
     let note = match basis {
         qed_core::library_basis::Basis::Given => format!(
-            "QED takes this image of {} as given. {} Its runs count their kernels without this replay, which runs only in room the queue leaves free and holds no job. A sealed set is named in later runs' attestations as stronger evidence.",
+            "QED takes this image of {} as given. {} Its runs count their kernels without a replay. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md); this is the record of the replay that ran before, and a run that names its sealed set says so.",
             i.environment,
             qed_core::library_basis::GUARANTEE
         ),
         qed_core::library_basis::Basis::Replayed => format!(
-            "A run in {} counts its kernels only once a set of passing roots covers every module of this image (docs/decisions/0048-library-environment-replay.md).",
+            "QED does not take this image of {} as given. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md), so only a run recorded with a sealed set of this replay counts its kernels; this is the record of the replay that ran before.",
             i.environment
         ),
     };

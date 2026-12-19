@@ -123,10 +123,11 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 1. **Mathlib, Physlib, CSLib and Reservoir end to end.** Not run here: Mathlib's build is 6.5 GB
    (8,322 modules at `0df444a3`) and this workspace has about 2 GB free. The plan for the qed-lean
    node is below.
-2. **Gating on the replay.** Done for library images by ADR 0048: a run names the sealed replay
-   set of its image, and the listing gate counts its kernels only then. Not yet run in production.
-   Since ADR 0058 the image of `v4.33.1-fc-9097e2f9` is taken as given instead: its runs count
-   their kernels without a set, and its replay is optional evidence.
+2. **Gating on the replay.** Done for library images by ADR 0048, and removed by ADR 0058: the
+   replay of `v4.33.1-fc-9097e2f9` sealed its set in production on 19 Dec 2026, and QED now takes
+   that image as given instead, so its runs count their kernels without a set. QED no longer
+   replays library images. The `relist` of ADR 0052 for a library image, and the one-time scan of
+   its pinned sources for anything that turns the kernel check off, come in later changes.
 3. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
    and every query rewritten as a macro. Queries are checked by the database tests instead.
 4. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated

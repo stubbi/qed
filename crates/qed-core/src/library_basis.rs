@@ -5,11 +5,16 @@
 //! basis QED accepts:
 //!
 //! - `given`: the image is one [`GIVEN`] names, by environment and image digest. QED built it from
-//!   sources pinned by commit, Lean's kernel checked every declaration while QED compiled it, and
-//!   QED's counted kernels do not check its modules again ([`GUARANTEE`]; the owner's decision of
-//!   19 Dec 2026, ADR 0058);
+//!   sources pinned by commit, and QED's counted kernels do not check its modules again
+//!   ([`GUARANTEE`]; the owner's decision of 19 Dec 2026, ADR 0058). Lean's kernel checked each
+//!   declaration while QED compiled it unless a source or a package option turned that check off
+//!   (`debug.skipKernelTC`, or a metaprogram that adds a declaration with
+//!   `addDeclWithoutChecking`). A recorded one-time scan of the pinned sources and package options
+//!   for those is what supports the build-time check (ADR 0058, decided, built in a later change);
+//!   it is a signal, not a proof;
 //! - `replayed`: every other image. The run's kernels count only when its attestation names a
-//!   sealed replay of the image by the same kernels that QED holds (ADR 0048).
+//!   sealed replay of the image by the same kernels that QED holds (ADR 0048). QED no longer
+//!   replays images, so no new run on such an image lists.
 //!
 //! The table is code, so that a change of what QED trusts is a reviewed change with a second
 //! reviewer (AGENTS.md, "One trust boundary"), and the listing rule can check it without the
@@ -24,7 +29,9 @@ use crate::library_replay::image_sha256;
 pub const DECISION: &str = "docs/decisions/0058-library-images-taken-as-given.md";
 
 /// What a run on a library QED takes as given rests on, in the words the decision, the
-/// attestation, the pages and the docs use.
+/// attestation, the pages and the docs use. "Lean's kernel checked at build time" holds where no
+/// pinned source or package option turned the check off; the one-time scan of the pinned sources
+/// that ADR 0058 records for each image is what supports it, as a signal and not a proof.
 pub const GUARANTEE: &str = "Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not check them again (ADR 0058).";
 
 /// A library image QED takes as given.

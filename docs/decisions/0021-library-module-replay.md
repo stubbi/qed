@@ -13,7 +13,9 @@ given"). Amended again 19 Dec 2026 by ADR 0058, on the owner's decision of that 
 them. no need to re verify them"): a run on a library image QED takes as given counts its kernels
 without a replay (decision 3), and its attestation names the image and that it was taken as given.
 Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
-build time; QED's counted kernels do not check them again (ADR 0058).
+build time; QED's counted kernels do not check them again (ADR 0058). ADR 0058 also removes the
+replay of library images that ADR 0048 ran: QED replays no library any more, so on any other image
+a run's kernels count only if it was recorded naming a sealed set.
 
 ## Context
 

@@ -7,9 +7,14 @@ legacy signed library image until step 61 replaces it with sealed package checks
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
 packages, and step 44 supersedes its listing rule. ADR 0058 amends it on 19 Dec 2026, on the
 owner's decision of that day ("we can trust them. no need to re verify them"): for an image QED
-takes as given (`library_basis::GIVEN`), a run lists without a set (decision 5), and the replay is
-optional evidence that holds no job (decision 7), keeps no room (decision 9) and claims a root only
-while no verify job is ready. Every other image is replayed as below.
+takes as given (`library_basis::GIVEN`), a run lists without a set (decision 5). On the owner's
+answer of the same day ("Remove it"), ADR 0058 also removes the worker's replay loop and runtime,
+the hold on verify jobs (decision 7), the room kept for roots (decision 9), its gauges and the
+settings `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY` and `QED_LIBRARY_REPLAY_RUNS`: QED no
+longer replays library images, and no new run names a set. The replay of `v4.33.1-fc-9097e2f9`
+sealed its set before that, on 19 Dec 2026. The tables, the records, the verifier's runner of a
+root, the listing rule for a run that names a set (decision 5) and the status (decision 10) stay.
+What follows is the decision as it was taken and as the replay ran.
 Amended 14 Dec 2026: a root's steps that use
 all of the step memory run once more with 16 GiB (decisions 2 and 6); a root's record names its
 attempt (decision 3); a run cut off by a worker that stopped, or by no room for that retry, uses

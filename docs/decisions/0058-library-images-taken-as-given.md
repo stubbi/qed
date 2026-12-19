@@ -1,11 +1,12 @@
 # 0058: Take the pinned library image as given
 
-Status: proposed, 19 Dec 2026, on the owner's decision of the same day. Amends ADR 0021
-(decision 3: a run that took a library as given lists nothing) and ADR 0048 (decision 5, the
-listing gate; decision 7, the held queue; decision 9, the room the replay keeps; decision 10, what
-the status says). Touches what QED trusts: the pull request needs a second reviewer and the
-owner's review. Amends what ADR 0055, decision 5, step 4, keys its library name table by, and its
-decision 7's reuse key, for an image QED takes as given.
+Status: accepted, 19 Dec 2026, on the owner's decision of the same day and the owner's answers of
+that day ("For the owner"). Amends ADR 0021 (decision 3: a run that took a library as given lists
+nothing) and ADR 0048 (decision 5, the listing gate), and removes the replay the worker ran under
+ADR 0048 (decisions 6, 7 and 9, and the worker's side of decisions 1, 4, 8 and 10). Touches what
+QED trusts: the pull request needs a second reviewer and the owner's review. Amends what ADR 0055,
+decision 5, step 4, keys its library name table by, and its decision 7's reuse key, for an image
+QED takes as given.
 
 ## Context
 
@@ -19,7 +20,11 @@ is replayed again: 16 to 38 hours at one root at a time (ADR 0048, "Consequences
 
 On 19 Dec 2026 at 18:32Z, `GET /api/v1/status` showed the replay of `v4.33.1-fc-9097e2f9` under
 its current key pending with 141 roots passed, 5 in a fault and 2 running, no set sealed, and
-9,985 verify jobs held for it since 13:24Z.
+9,985 verify jobs held for it since 13:24Z. At about 20:00Z it showed the replay's set sealed
+(`d421b2aed5b0951bb5098c96a8d6eb4b865e62ba715eb3632c4a8df5794c9554`, 205 roots passed, 5 roots
+split after faults, the last root ended at 19:38:53Z), no verify job held and 9,973 ready: the
+replay let the held jobs go when it sealed the set. It counted 11 public candidates: 9 verified, 1
+failed and 1 queued.
 
 The toolchain's own compiled modules (`Init`, `Std`, `Lean`, `Lake`) are already taken as given in
 every profile, from the checksum-pinned Lean release.
@@ -84,35 +89,92 @@ decision covers it.
 
    It is part of the seal. `seal()` refuses a record that is not `given`, has no digest, has no
    decision or note, or names another image than the one the run mounted. The field is left out
-   in every other environment, so earlier attestations keep their form and digests. A run that
-   also names a sealed replay set keeps `library_replay` beside it, as the stronger evidence.
+   in every other environment, so earlier attestations keep their form and digests. No run
+   recorded since this change names a replay set (decision 6); a run recorded before it that named
+   the sealed set keeps `library_replay`.
 
 5. **The pages and the API say it.** A listed theorem's page says under its kernels, and the API's
-   `note` adds: "Every counted kernel checked the run's own modules. QED takes the library under
-   them, `<environment>`, as given." followed by the sentence of decision 4. The theorem and
-   verification records carry `environment.library` (`basis` `given`, `replayed` or `none`, the
-   image, the decision, the replay set when QED holds one, and a note). A run's page names the
-   basis beside its environment. `GET /api/v1/status` gives each replayed image's `basis` and what
-   it means. Nothing says that QED checked the library.
+   `note` adds: "Every counted kernel checked each declaration of the run's own modules, except a
+   theorem identical to one the library declares, which they take from the library. QED takes the
+   library under them, `<environment>`, as given." followed by the sentence of decision 4. Both
+   counted kernels leave such a theorem out of the replay (`QedModules.toReplay`, stubbi/qed#176),
+   so the note does not say they checked every declaration. A run that names a sealed replay set
+   too says both. The theorem and verification records carry `environment.library` (`basis`
+   `given`, `replayed` or `none`, the image, the decision, the replay set when QED holds one, and a
+   note). Every run's page names the basis beside its environment, and so does every listed
+   theorem's page. `GET /api/v1/status` gives each replayed image's `basis` and what it means.
+   Nothing says that QED checked the library.
 
-6. **The replay becomes optional evidence for a `given` image.** It keeps running where
-   `QED_LIBRARY_REPLAY` names the image, with the same roots, records and set:
-   - it holds no verify job: the worker's runtime is never `pending` for a `given` image, so
-     `hold_job` is never called and the loop's first pass lets go every job held before
-     (`release_holds`);
-   - it keeps no room: the job loops lease every run the quotas leave (`reserved` is 0);
-   - it claims a root only while no verify job is ready (`db::jobs::verify_ready`), so it runs in
-     room the queue leaves free. A root that runs keeps its run until it ends; each of its steps
-     may take 30 minutes (ADR 0048, "Context");
-   - it gates no listing. A sealed set is still named in later runs' attestations
-     (`library_replay`), and a theorem's page then says that the same kernels replayed the library.
+6. **QED no longer replays library images** (the owner's answer of 19 Dec 2026, "Remove it").
+   Removed:
+   - the worker's replay loop and runtime (`qed_worker::library_replay`), and with them the
+     claims, heartbeats, splits, plans and seals the worker wrote (`db::library_replay`);
+   - the hold: no verify job waits for a replay (`hold_job` is gone, and neither a run alone nor
+     the lead of a pair group looks for a hold);
+   - the room kept for roots: the job loops lease every run the quotas leave, and replay roots no
+     longer count as running (`runs::RUNNING_SQL`);
+   - the naming of a sealed set in a new run's attestation (`Context::library_replay`);
+   - the settings `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY` and `QED_LIBRARY_REPLAY_RUNS`:
+     a worker that finds one set to anything but empty or `off` logs a warning naming it and
+     starts as usual;
+   - the gauges `qed_library_replay_roots{environment,state}`, `qed_library_replay_set{environment}`,
+     `qed_library_replay_stuck{environment,root}` and
+     `qed_library_replay_pending_seconds{environment}`, and the log warning for a plan that is
+     `stalled`. `qed_verify_lease_budget` is now `qed_verify_run_slots`, with no run kept back.
 
-   A failed root still stops the replay and seals no set, as ADR 0048 decision 4 says; it changes
-   no listing. In a `replayed` image the replay holds jobs and gates listings as before.
+   Kept:
+   - the tables `library_replays`, `library_replay_sets`, `library_replay_plans`,
+     `library_replay_splits` and `library_replay_holds`, and the root records in the blob store,
+     for history. `GET /api/v1/status` still shows them under `library_replays`, with `basis`;
+   - `db::library_replay::set_holds` and `listing::names_library_replay`, so a run recorded naming
+     the sealed set keeps counting its kernels, at record time and at every read;
+   - the verifier's runner of one root (`pipeline::run_library_root`, `qed_verify::library_replay`)
+     and the Kubernetes executor's support for it, with their tests and the attack tests on a root
+     in `crates/qed-verify/tests/attacks.rs`: the attack corpus only grows (AGENTS.md).
+
+   **Held jobs are let go when a worker starts.** `app::release_replay_holds` calls
+   `db::library_replay::release_holds` once at start: every verify job still held, whose `run_after`
+   is still its hold's `until`, is due at once, its candidate's reason no longer says it waits for
+   the replay, and every hold row is deleted. A second start finds none. If the database cannot be
+   reached then, each held job is due when its hold runs out, six hours at most after it was held.
+   No step is manual. Tests: `db::library_replay::tests::held_jobs_are_let_go_once` and
+   `app::tests::a_worker_that_starts_lets_held_jobs_go`. In production the replay let the 9,985
+   jobs go itself when it sealed its set (Context); the start covers any job still held, for
+   example by a worker of an earlier release during the rollout.
+
+   **A `replayed` image can no longer list**: a new run on it names no set. So every library image
+   QED builds from pinned sources is in `GIVEN`. There is one: `v4.33.1-fc-9097e2f9`
+   (`deploy/environments/v4.33.1-fc-9097e2f9`, the only environment
+   `.github/workflows/library-images.yaml` builds). The core environments (`v4.33.1-core`,
+   `v4.36.0-core`) have no library image. The catalogue's `v4.33.1-mathlib-0df444a3` has no image
+   QED built from source and serves no run (`deploy/README.md`); built, it needs its own entry. No
+   `replayed` image is live: on 19 Dec 2026 the status named one library image, `ab24a654…` of
+   `v4.33.1-fc-9097e2f9`, which is the one `GIVEN` names.
 
 7. **Runs recorded before this change are judged as they were.** Their attestations have no
    `environment.library`, so under the rule of decision 2 they still count no kernel, at record
-   time and at every read. See "Runs recorded before this change".
+   time and at every read, unless they name the sealed set. See "Runs recorded before this change".
+
+8. **Public results recorded without a basis run once more** (the owner's answer of 19 Dec 2026,
+   "Re-run them"). Once for each image `GIVEN` names, housekeeping queues a `sweep` job with reason
+   `library-given` (idempotency key `sweep:library-given:<environment>:<image digest>`). It queues one
+   verify job for each public candidate whose latest QED run, at its current inputs, was in that
+   environment, passed, and names no basis for its library (`listing::library_without_basis`),
+   unless a verify job already works on it (`sweep::library_given`). The new run records
+   `environment.library` and lists as any other. The key makes it once per image: a worker that
+   starts again queues nothing, and neither does the same sweep run twice. A migration was
+   considered and not chosen: it would have to judge attestations in SQL, while the sweep uses the
+   listing rule itself. On 19 Dec 2026 the status counted 11 public candidates in all; the sweep
+   takes those of them that passed without a basis. Batch items are not public candidates (below).
+
+9. **A one-time scan of the pinned sources** (the owner's answer of 19 Dec 2026, "Accept, add the
+   scan"). For each library version `GIVEN` names, a recorded check searches the pinned sources
+   and the package options once for anything that turns Lean's kernel check off at build time:
+   `debug.skipKernelTC`, set in a source or in a package's Lean options, and a metaprogram that
+   adds a declaration with `addDeclWithoutChecking`. Its record is kept with the image. It is a
+   signal, not a proof: a text search cannot rule out a metaprogram that reaches the same effect
+   another way. It costs nothing per run. It is decided here and built in a later change; until
+   then nothing in QED checks the sources for these.
 
 ## What is taken as given
 
@@ -143,8 +205,10 @@ build time; QED's counted kernels do not check them again (ADR 0058).
   of the image, once, outside any record.
 - **A source can turn the check off.** Lean's kernel checks a declaration at build time only when
   the build leaves it on: `set_option debug.skipKernelTC true` in a source, or the same option in
-  a package's Lean arguments, skips it. Nothing in QED checks the pinned sources for that today.
-  A replay would catch such a declaration; QED now takes the build's word for it.
+  a package's Lean arguments, skips it, and a metaprogram that adds a declaration with
+  `addDeclWithoutChecking` never sends it to the kernel. A replay would catch such a declaration;
+  QED now takes the build's word for it. The one-time scan of decision 9 looks for both, as a
+  signal; until it is built, nothing in QED does.
 - **The library's sources are upstream's.** Their content is whatever the pinned commits hold.
   That was true before; the replay only checked that QED's kernels accept what was built from them.
 
@@ -152,21 +216,19 @@ These hold for library constants only. Everything a run declares itself is check
 
 ## What happens to the replay machinery
 
-It stays, as optional evidence for `given` images and as the gate for `replayed` ones. ADR 0048's
-decisions 1 to 5, 8 and 10 are unchanged. Decision 7 (the held queue) and decision 9's room apply
-only to `replayed` images. Decision 4's failed root stops only the replay and no listing for a
-`given` image. The tables, records and sets stay; nothing is deleted. Operators may also turn
-`QED_LIBRARY_REPLAY` off in stubbi/cloud, which stops the replay and lists exactly as with it on.
-"For the owner" asks whether to keep it or remove it.
+It is removed, as decision 6 says. ADR 0048's decisions 2 (the checks of a root, which the
+verifier's runner still makes), 3 (the binding of a set), 5 (the listing rule for a run that names
+a set) and the status of decision 10 stay. Decisions 6, 7 and 9 are gone with the settings, the
+hold and the room. Decisions 1, 4 and 8 describe how the worker ran roots, and no worker runs one
+now. The tables, records and the sealed set stay; nothing is deleted.
 
 ## ADR 0055: the name table and the reuse key
 
 ADR 0055, decision 5, step 4, builds the library name table "once per image, under the key of the
-image's sealed replay". A `given` image may have no sealed replay. For a `given` image the table is
-keyed by the pinned image's digest, the one `library_basis::GIVEN` names, together with the
-SHA-256 of the program that builds the table, so that a new builder builds a new table. It stays
-content-addressed, and the attestation names its SHA-256 as before. For a `replayed` image it
-stays under the sealed replay's key.
+image's sealed replay". A `given` image has no replay QED still runs. For a `given` image the table
+is keyed by the image's digest alone, the one `library_basis::GIVEN` names, as ADR 0056 and ADR
+0057 key it. It stays content-addressed, and the attestation names its SHA-256 as before. For a
+`replayed` image it stays under the sealed replay's key, where one exists.
 
 ADR 0055, decision 7, keys a reused result by "the sealed replay record the run names". For a
 `given` image the key holds `environment.library` instead, so that no verdict recorded before this
@@ -174,7 +236,7 @@ decision answers a request after it, and none recorded under a basis answers und
 
 ## Wording for AGENTS.md principle 1
 
-ADR 0056 also changes principle 1. This decision would change its first sentence to:
+ADR 0056 also changes principle 1. This decision changes its first sentence to:
 
 > **Only what we verified.** An entry is public only after a QED verification passed: a sandboxed
 > build, an export of the compiled environment, a replay of the run's own declarations through
@@ -182,12 +244,12 @@ ADR 0056 also changes principle 1. This decision would change its first sentence
 > pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not check
 > them again (ADR 0058).
 
-This pull request does not edit AGENTS.md, so that the owner can accept one wording for both
-decisions. `docs/verification.md` takes the second sentence in this change: in "What a run may
-bring", the sentence "The packages were built from source into the environment image and rest on
-the library replay" becomes "The packages were built from source into the environment image.
-Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
-build time; QED's counted kernels do not check them again (ADR 0058)", for a `given` image, with
+This pull request does not edit AGENTS.md: stubbi/qed#327 changes principle 1 for both decisions
+and ships separately. `docs/verification.md` takes the second sentence in this change: in "What a
+run may bring", the sentence "The packages were built from source into the environment image and
+rest on the library replay" becomes "The packages were built from source into the environment
+image. Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked
+at build time; QED's counted kernels do not check them again (ADR 0058)", for a `given` image, with
 the replay rule kept for `replayed` ones.
 
 ## Runs recorded before this change
@@ -199,13 +261,14 @@ its sealed attestation, all through `listing::counted_kernels`:
 
 - `read::theorems::run_record`: the status a run gave a declaration, for a theorem's run history;
 - `publication::decide`: whether a batch item's private pass is published, when the worker checks
-  its source, and again for waiting items (`requeue_waiting`, when a replay set is sealed);
+  its source. Waiting items were read again when a replay set was sealed (`requeue_waiting`); that
+  went with the replay (decision 6);
 - `db::native::released_theorems`: when an owner releases a native revision;
 - `module::status`: a module record's `kernels_accepted` or `unchecked`.
 
 Each reads the attestation alone. An attestation recorded before this change has no
-`environment.library`, so all four still find that its run counts no kernel. Nothing that a run
-recorded before this change lists, at record time or at a read.
+`environment.library`, so all four still find that its run counts no kernel unless it names the
+sealed set. Nothing that such a run left unlisted lists, at record time or at a read.
 
 **Did their own kernel steps run and pass?** For every such run whose result is `pass`, yes. A run
 passes only when every counted step is `ok` (`RunResult::of_steps`), so `check:modules` and both
@@ -225,48 +288,68 @@ before #176, which ADR 0052 expects no listing to rest on.
 
 **How they run again, without changing ADR 0045's batch contract.**
 
-- The 9,985 held jobs need nothing. The worker lets them go on its first pass, they run under this
-  rule, and they list.
-- A batch item recorded before this change waits with `library_replay_required`, whose detail now
-  says to submit the item again in a new batch once QED takes the library as given. That is the
-  path ADR 0045 already gives ("Each costs one more private run when the observer submits it
-  again"). The client resubmits; QED queues nothing by itself, so no finished item turns back to
-  `queued`. The resubmission is a new item with its own job and run, which publishes as any
-  verified pass does. A cache of identical inputs (stubbi/qed#325, open) must not answer it from
-  the old run, so that cache's key needs the run's library basis.
-- A public candidate whose latest QED run in the environment passed and lists nothing lists only
-  through a new job of the candidate. On 19 Dec 2026 the status counted 11 public candidates in
-  all. Which runs to repeat, and at what pace beside the queue, stays the decision of its own that
-  ADR 0048's "Consequences" names; this change queues none.
+- The 9,985 held jobs: the replay let them go when it sealed its set at 19:38:53Z, before this
+  change. A job that runs before this change is deployed names the set and lists on it; one that
+  runs after records `environment.library` and lists on that. A job still held when a worker of
+  this change starts is let go then (decision 6).
+- A public candidate whose latest QED run in the environment passed and names no basis runs once
+  more through the sweep of decision 8.
+- A batch item recorded before this change, whose private run named neither a basis nor the
+  sealed set, waits with `library_replay_required`. QED cannot run it again: a batch item is its
+  client's, and QED queues nothing for it by itself, so no finished item turns back to `queued`
+  (ADR 0045). The detail of `library_replay_required` now says that QED takes the library as given
+  and that the client should submit the item again in a new batch and publish the new item. The
+  Left to Solve observer would need to read its batches (`GET /api/v1/verification-batches/{id}`),
+  take each item `waiting` with that reason, submit it again in a new batch, and publish the new
+  item once it passes. Each costs one more private run ("Each costs one more private run when the
+  observer submits it again", ADR 0045). An item that ran after the seal named the set and needs
+  nothing. QED does not contact the observer. A cache of identical inputs (stubbi/qed#325, open)
+  must not answer a resubmission from the old run, so that cache's key needs the run's library
+  basis.
 
 ## Consequences
 
-- No verify job waits for a library replay in `v4.33.1-fc-9097e2f9`. A change to a counted kernel,
-  `qed-modcheck`, a descriptor or the profile name no longer stops the queue there; it starts a new
-  optional replay under the new key.
-- Runs there list when their own modules pass every counted kernel, from the first run after the
-  worker with this change starts.
-- ADR 0021's decision 4 stays: a library environment gets no environment sweep. Lifting it for a
-  `given` image is a separate decision.
-- ADR 0052's re-checks apply to a `given` image's runs as to any: a `may_accept` record for a
-  counted kernel covers their own declarations. A defect in Lean's kernel at the build, or in the
-  build, has no record kind yet; it would need a new image and a change of the table.
-- Withdrawing the decision for an image is a change that removes it from the table. New runs then
-  count no kernel without a set. Listings already made stay until re-checked; ADR 0052's `relist`
-  is the way to take them back.
+- No verify job waits for a library replay, and a change to a counted kernel, `qed-modcheck`, a
+  descriptor or the profile name no longer starts one.
+- Runs in `v4.33.1-fc-9097e2f9` list when their own modules pass every counted kernel, from the
+  first run after the worker with this change starts.
+- A library image QED builds later lists only once a change names it in `GIVEN`, after its
+  one-time scan (decision 9).
+- ADR 0021's decision 4 stays: a library environment gets no environment sweep. The sweep of
+  decision 8 is not one: it runs once per image, and only public candidates recorded without a
+  basis.
+- ADR 0052's `relist` is not built: no `relist` job, `rechecking` status or defect table exists
+  yet. ADR 0052, decision 5, already has the record kind for a defect in a library image
+  (`component: environment image`), and the selector for the runs it touches is the sealed
+  `environment.library.image` of their attestations. Until `relist` exists, a library defect is
+  handled with a new image: QED builds the library again from fixed sources and a change puts the
+  new digest in `GIVEN` in place of the old one. New runs then list on the new image. Listings
+  already made on the old image stay listed until `relist` takes them back, since a run with no
+  basis does not move a listed theorem (`db::record`) and no person and no hand-written query sets
+  a status (ADR 0052, decision 6). The owner chose to ship this before `relist` ("Ship now, build
+  it next"); `relist` for an `environment image` record comes in the next change.
+- Removing an image from `GIVEN` without a replacement works the same way: new runs count no
+  kernel, and listings already made stay until `relist` exists.
+- Alert rules on the removed gauges (decision 6) read nothing and can be removed from stubbi/cloud,
+  and so can the retired settings.
 
 ## For the owner
 
-1. **The replay machinery.** Keep it as optional evidence, as built here: it runs in spare room,
-   holds no job, gates no listing, and a sealed set is named in later attestations as stronger
-   evidence. Or remove it: delete ADR 0048's loop, the worker's runtime, the hold and the room
-   reservation, and keep the tables and records for history; `replayed` images then cannot list
-   at all until another way exists. Recommended: keep it.
-2. **Principle 1.** Accept the wording above, combined with ADR 0056's into one sentence.
-3. **Items recorded before this change.** Ask the Left to Solve observer to resubmit them (one
-   private run each), or leave them waiting.
-4. **What the guarantee loses.** Confirm that the four points of "What the guarantee loses" are
-   what you accepted.
-5. **A guard on the sources.** A recorded check that no source or package option at the pinned
-   commits sets `debug.skipKernelTC` would make "Lean's kernel checked at build time" a fact QED
-   verified for this image. It reads the sources once and needs no new image. Not done here.
+Answered by the owner on 19 Dec 2026.
+
+1. **Shipping before the take-back.** Reviewers found that QED cannot yet take back listings on a
+   library image found to be wrong, since ADR 0052's `relist` is not built. Answer: "Ship now,
+   build it next". This change ships once its review is clean; `relist` for an `environment image`
+   record comes in the next change, and until then a library defect is handled with a new image
+   (Consequences).
+2. **What the guarantee loses.** The four points of "What the guarantee loses" are accepted, with
+   `addDeclWithoutChecking` named beside `debug.skipKernelTC`, and the one-time scan of the pinned
+   sources is added (decision 9). Answer: "Accept, add the scan". The scan is built in a later
+   change.
+3. **The replay machinery.** Answer: "Remove it". Decision 6 removes the loop, the runtime, the hold
+   and the room reservation and keeps the tables and records for history.
+4. **Results recorded before this change.** Answer: "Re-run them". Public candidates run once more
+   through the sweep of decision 8; batch items are their client's to submit again ("Runs recorded
+   before this change").
+5. **Principle 1.** stubbi/qed#327 changes AGENTS.md principle 1 for this decision and ADR 0056
+   together and ships separately.

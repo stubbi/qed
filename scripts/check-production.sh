@@ -91,7 +91,7 @@ stalls() {
   | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
     + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
     + (if .queue.verify.held > 0 then
-         " \(.queue.verify.held) verify jobs are held for a library replay, which keeps up to QED_LIBRARY_REPLAY_RUNS runs of room for its roots while it is pending: where that is all the room, no other verify job runs until the replay ends or stalls."
+         " \(.queue.verify.held) verify jobs are still held for a library replay, which QED no longer runs (ADR 0058): a worker that starts lets them go, and each is due when its hold runs out at the latest."
        else "" end)
     + " Check the worker log, worker_starts and runs in \($site)/api/v1/status, and the Jobs in qed-verify."
 '
