@@ -446,6 +446,22 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `last_error` `the worker stopped renewing its lease`. Many jobs with interruptions point at
   worker restarts (`kubectl -n qed get pods`: restarts and the last state's reason, such as
   `OOMKilled`); one job far ahead of the others may itself be what kills its worker.
+- **No run ends.** `GET /api/v1/status` counts runs of every visibility (`runs`), the queued verify
+  jobs by readiness and cost class (`queue.verify`) and the worker starts (`worker_starts`). Jobs
+  ready for over two hours with no run ending in two hours fail the Production check. A run that
+  faults counts as ended, so a worker whose every run faults does not look stalled here;
+  QedVerificationFaultsRising in stubbi/cloud covers that. Many `abandoned` runs with several
+  worker starts mean the worker restarts before its runs end: each restart abandons the runs under
+  way and counts an interruption of their jobs. The Production check does not judge worker
+  starts, since every release starts a new worker; QedWorkerRestarting in stubbi/cloud reads the
+  restart counter of each worker pod and leaves rollouts out. Look at the worker pod's restarts
+  and its last state (`OOMKilled`, a failed liveness probe) and at its log before the restart.
+  Ready jobs of one class with an old `oldest_ready_since` while others run point at that class:
+  parked in `QED_CLASSES`, or without room in the cluster. The Production check does not judge
+  library replays yet: `library_replays` lists every image with replay rows, also images the
+  worker pins no more, and nothing in the status tells an idle pinned image from a retired one.
+  The next step, once stubbi/qed#313 lands, reads its `library_replay_plans` row, which the worker
+  writes on every pass, and judges only a plan updated in the last 10 minutes.
 - **A library replay ends without a set.** `GET /api/v1/status` shows each replayed library image
   under `library_replays`: its roots by state under the current kernels, whether a set is sealed,
   and up to five roots that have not passed, with their attempts, interruptions and reasons

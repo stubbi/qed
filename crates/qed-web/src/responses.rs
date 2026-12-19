@@ -668,6 +668,83 @@ pub struct Queue {
     pub jobs: Vec<JobCount>,
     pub oldest_queued: Option<String>,
     pub failed_last_day: i64,
+    /// Queued verify jobs, by when they can be claimed. Jobs of every visibility, counted only.
+    pub verify: VerifyQueue,
+}
+
+/// Queued verify jobs, by when they can be claimed.
+#[derive(Serialize, JsonSchema)]
+pub struct VerifyQueue {
+    /// Due now: their time to run has passed. A worker claims one once it takes the job's cost
+    /// class and the cluster has room for a run.
+    pub ready: i64,
+    /// Put back without using an attempt while QED's replay of the library of their environment
+    /// is pending (`library_replays`). They are due once the replay is sealed or ends.
+    pub held: i64,
+    /// Due later for another reason: the backoff after a fault or a failed attempt, or after the
+    /// cluster had no room for the run.
+    pub delayed: i64,
+    /// The same counts for each cost class that has a queued verify job, by class.
+    pub classes: Vec<VerifyClass>,
+}
+
+/// The queued verify jobs of one cost class.
+#[derive(Serialize, JsonSchema)]
+pub struct VerifyClass {
+    #[schemars(extend("enum" = ["S", "M", "L", "XL"]))]
+    pub cost_class: String,
+    pub ready: i64,
+    pub held: i64,
+    pub delayed: i64,
+    /// Since when the oldest ready job of the class has been due, in RFC 3339: the later of its
+    /// time to run and its creation. Null when none is ready.
+    pub oldest_ready_since: Option<String>,
+}
+
+/// Runs of every visibility, by how they ended. Counts and times only: no run is named.
+#[derive(Serialize, JsonSchema)]
+pub struct Runs {
+    /// Runs that ended in the last hour.
+    pub last_hour: RunCounts,
+    /// Runs that ended in the last 24 hours.
+    pub last_day: RunCounts,
+    /// Runs under way now.
+    pub running: i64,
+    /// When the last run of any visibility ended with a pass, a fail or a fault, in RFC 3339;
+    /// null when none has.
+    pub last_finished_at: Option<String>,
+}
+
+/// Runs by how they ended. A private run's verdict is not counted on its own: the counts say
+/// nothing of how a private batch went.
+#[derive(Serialize, JsonSchema)]
+pub struct RunCounts {
+    /// Runs of every visibility that ended with a result: a pass, a fail or a fault.
+    pub ended: i64,
+    /// Public runs that passed.
+    pub public_pass: i64,
+    /// Public runs that failed.
+    pub public_fail: i64,
+    /// Runs of every visibility that ended without a verdict: a check that could not run. The job
+    /// is tried again while it has attempts left.
+    pub fault: i64,
+    /// Cut off without a result: its worker stopped or lost the job's lease, or put the job back.
+    pub abandoned: i64,
+}
+
+/// Worker processes that started, as far as the last day's claims show. No table records a start,
+/// so a worker counts from its first claim in the last day that still names it: each process takes
+/// a new ID, and a job keeps the ID of the worker that completed it or runs it now. Only the last
+/// day's claims are read, so a worker running since before the day counts in `last_day` too. A
+/// claim that was put back or taken over loses the ID, so a worker whose every claim went that way
+/// is not counted. Every release starts a new worker, so starts are not a fault by themselves.
+#[derive(Serialize, JsonSchema)]
+pub struct WorkerStarts {
+    pub last_hour: i64,
+    pub last_day: i64,
+    /// When each worker counted in `last_day` first claimed a job in the last day, in RFC 3339,
+    /// newest first, at most 100.
+    pub first_seen: Vec<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -690,6 +767,8 @@ pub struct Status {
     pub counts: qed_core::read::registry::Counts,
     pub queue: Queue,
     pub workers: Vec<Worker>,
+    pub runs: Runs,
+    pub worker_starts: WorkerStarts,
     pub candidates: Vec<StateCount>,
     pub last_verification_at: Option<String>,
     pub verifications_last_day: i64,

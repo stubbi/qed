@@ -47,6 +47,9 @@ pub struct Command {
     /// Trusted pipeline metadata for a shared copy-in to a Kubernetes run's volume. It never
     /// adds a path to a command's mounts and is ignored by the local executor.
     pub prestage: Option<Prestage>,
+    /// For the ordinary standalone build, include the future empty export directory in the
+    /// already necessary input archive. This never adds mounts or starts a separate copy.
+    pub prestage_source_export_dirs: bool,
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,

@@ -3,7 +3,7 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
-## 0435_run_adoption.sql (engine, 19 Dec 2026)
+## 0437_run_adoption.sql (engine, 19 Dec 2026)
 
 A run whose worker stopped may be taken up by the next worker with the step Jobs it left (ADR
 0053). `runs.state` may also be `suspended`: the run of a job put back by a stop or a lease that
@@ -20,6 +20,15 @@ Housekeeping deletes the entries of runs that no longer run. The state check
 three partial indexes (`runs_suspended`, `jobs_resume`, `library_replays_adoptable`) are plain
 builds. Writer: worker. A journal entry stands for an attempt only when a fresh run would make the
 same one; no verdict, record or attestation changes.
+
+## 0436_runs_finished.sql (engine, 19 Dec 2026)
+
+- New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
+  `finished_at` is set. `GET /api/v1/status` counts the runs of every visibility that ended in the
+  last hour and day (only public runs by verdict), and reads when the last run ended with a result
+  (`qed_core::read::registry::RUNS_SQL`).
+  Without the index each call reads all of `runs`, which keeps every run. A test fails when the
+  counts scan the table. Reader: site.
 
 ## 0434_job_interruptions.sql (engine, 19 Dec 2026)
 

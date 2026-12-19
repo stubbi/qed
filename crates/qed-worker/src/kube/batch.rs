@@ -297,6 +297,7 @@ impl KubeExecutor {
                 &staged_paths,
                 &[],
                 false,
+                false,
                 None,
                 &mut timing.first_warm_placement,
                 &mut measurement,

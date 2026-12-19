@@ -825,6 +825,7 @@ impl KubeExecutor {
                 &paths,
                 &fresh_dirs,
                 preparation == Prestage::PairExportReaders,
+                false,
                 seed,
                 warm_evidence,
                 measurement,
@@ -850,6 +851,7 @@ impl KubeExecutor {
         paths: &[String],
         fresh_dirs: &[String],
         reader_batch: bool,
+        source_export_prestage: bool,
         seed: Option<&early_reader_seed::Seed>,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
@@ -895,11 +897,20 @@ impl KubeExecutor {
                             .collect(),
                     )
                 };
-                let (send, removed) = if reader_batch {
+                let (mut send, removed) = if reader_batch {
                     prestage::reader_diff(&now, &on_volume, paths)
                 } else {
                     transfer::diff(&now, &on_volume, paths)
                 };
+                // Never start a separate copy for the optional directory metadata or consume
+                // the remaining archive entry allowance of the ordinary copy.
+                if source_export_prestage
+                    && (!send.is_empty() || !removed.is_empty())
+                    && (send.len() + removed.len() + 2) as u64 <= Limits::default().max_entries
+                    && let Some(dirs) = prestage::source_export_dirs(dir, &on_volume)
+                {
+                    send.extend(dirs);
+                }
                 let additions = seed.and_then(|s| s.additions(dir, &on_volume));
                 (send, removed, additions, cleared)
             };
@@ -1324,11 +1335,27 @@ impl KubeExecutor {
             .filter(|m| !m.writable)
             .map(|m| m.sub.clone())
             .collect();
+        // Only the trusted standalone build can opportunistically prepare this separate
+        // output tree. The extra write claim covers copying and is not a sandbox mount;
+        // the normal step mounts and copy-back paths are unchanged.
+        let source_export_prestage = cmd.prestage_source_export_dirs
+            && cmd.stage == Stage::Build
+            && !cmd.network
+            && !cmd.strict_dependency_readback
+            && cmd.prestage.is_none()
+            && cmd.stdout_to.is_none()
+            && reads == [prestage::SOURCE_PROJECT]
+            && writes == [prestage::SOURCE_BUILD];
+        let mut claim_writes = writes.clone();
+        if source_export_prestage {
+            claim_writes.push(prestage::SOURCE_EXPORT_ROOT.into());
+        }
         // The run's share of memory, then the paths: a step that waits for memory holds no path.
         let memory = self.settings.step_reservation_of(cmd)?;
         // The Job's identity, for the journal and for a worker that takes up the run (ADR 0053).
         let template = self.identity_template(&run, &dir, cmd)?;
-        let used: Vec<String> = reads.iter().chain(&writes).cloned().collect();
+        // What the step copies onto or runs on.
+        let used: Vec<String> = reads.iter().chain(&claim_writes).cloned().collect();
         // What a run taken up has of this attempt already, by its inputs as they are now: an entry
         // of the journal, which needs no memory, or a Job that still runs, whose memory it holds.
         // Both are checked again once the step holds its paths.
@@ -1403,7 +1430,7 @@ impl KubeExecutor {
         }
         let start = Instant::now();
         let (claimed, identity) = loop {
-            let claimed = run.steps.claim(reads.clone(), writes.clone()).await;
+            let claimed = run.steps.claim(reads.clone(), claim_writes.clone()).await;
             // While the step holds its paths, no other step changes what it mounts.
             let identity = match &template {
                 Some(t) => {
@@ -1557,6 +1584,7 @@ impl KubeExecutor {
                         &rels,
                         &[],
                         false,
+                        source_export_prestage,
                         None,
                         &mut timing.first_warm_placement,
                         &mut measurement,

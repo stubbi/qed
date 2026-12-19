@@ -151,6 +151,7 @@ fn setup_group_with(
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: runsc::Runtime::from_env(),
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch,

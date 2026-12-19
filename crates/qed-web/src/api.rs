@@ -1743,6 +1743,7 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
                 .collect(),
             oldest_queued: q.oldest_queued.as_ref().map(util::rfc3339),
             failed_last_day: q.failed_last_day,
+            verify: verify_queue_json(&q.verify),
         },
         workers: q
             .workers
@@ -1752,6 +1753,22 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
                 last_locked_at: util::rfc3339(t),
             })
             .collect(),
+        runs: r::Runs {
+            last_hour: run_counts_json(&q.runs.last_hour),
+            last_day: run_counts_json(&q.runs.last_day),
+            running: q.runs.running,
+            last_finished_at: q.runs.last_finished_at.as_ref().map(util::rfc3339),
+        },
+        worker_starts: r::WorkerStarts {
+            last_hour: q.worker_starts.last_hour,
+            last_day: q.worker_starts.last_day,
+            first_seen: q
+                .worker_starts
+                .first_seen
+                .iter()
+                .map(util::rfc3339)
+                .collect(),
+        },
         candidates: q
             .candidates
             .iter()
@@ -1770,6 +1787,35 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
+}
+
+fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
+    let sum = |f: fn(&registry::VerifyClass) -> i64| classes.iter().map(f).sum();
+    r::VerifyQueue {
+        ready: sum(|c| c.ready),
+        held: sum(|c| c.held),
+        delayed: sum(|c| c.delayed),
+        classes: classes
+            .iter()
+            .map(|c| r::VerifyClass {
+                cost_class: c.cost_class.clone(),
+                ready: c.ready,
+                held: c.held,
+                delayed: c.delayed,
+                oldest_ready_since: c.oldest_ready_since.as_ref().map(util::rfc3339),
+            })
+            .collect(),
+    }
+}
+
+fn run_counts_json(c: &registry::RunCounts) -> r::RunCounts {
+    r::RunCounts {
+        ended: c.ended,
+        public_pass: c.public_pass,
+        public_fail: c.public_fail,
+        fault: c.fault,
+        abandoned: c.abandoned,
+    }
 }
 
 fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
@@ -2397,4 +2443,26 @@ pub struct FeedQuery {
     pub tab: Option<String>,
     /// `next_cursor` of the previous page.
     pub after: Option<String>,
+}
+
+#[cfg(test)]
+mod status_tests {
+    use qed_core::read::registry::WORKER_STARTS_SHOWN;
+
+    /// The status's worker starts name the limit of their list that the read applies.
+    #[test]
+    fn the_worker_starts_name_the_limit_of_their_list() {
+        let doc = crate::openapi::document("https://qedsquare.com");
+        let said =
+            doc["components"]["schemas"]["WorkerStarts"]["properties"]["first_seen"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        assert!(
+            said.contains(&format!("at most {WORKER_STARTS_SHOWN}.")),
+            "{said:?}"
+        );
+    }
 }

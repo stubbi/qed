@@ -533,7 +533,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": ok("Published theorem and its connections", native_proof_graph),
                                       "404": err("Theorem not found in the release")}))
         }},
-        "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers and the attestation chain", "responses": with(json!({"200": ok("Status", status)}))}},
+        "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, runs, workers and the attestation chain", "responses": with(json!({"200": ok("Status", status)}))}},
         "/api/v1/version": {"get": {"tags": ["registry"], "operationId": "getVersion", "summary": "What this server was built from", "responses": {"200": json_body("The version", version)}}}
     });
     json!({

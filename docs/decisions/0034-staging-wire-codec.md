@@ -85,6 +85,15 @@ The local tests compare ordinary archives in raw and gzip mode and check their e
 lengths and digests. They do not establish production throughput, resource costs,
 or a speedup on the GitHub comparison. No production qualification has run.
 
+A hosted measurement over a mock transport, #198 at `4c9a1d14`
+([run 48007242293](https://github.com/stubbi/qed/actions/runs/48007242293), 8 Dec 2026), ran the
+collect library under runsc with a 512 MiB limit at 0.25 and 2 CPU. The archive of compiled
+modules and exported files was 114.8 MB raw (114,763,747 bytes) and 26.8 MB as gzip
+(26,817,079 bytes). All five round trips out and in kept the exact extracted tree, and all ten
+transfers stayed under 512 MiB with no OOM kill. At 0.25 CPU, gzip took 6.30 s out and 7.80 s in,
+against 4.80 s and 5.51 s raw. The mock is a file-backed HTTP adapter. It measures no HTTPS, S3
+or contention, so it says nothing about end-to-end staging time in production.
+
 ## Coordinated release
 
 The staging codec, pair preparation and advisory comparator memory hint (ADR 0024)
