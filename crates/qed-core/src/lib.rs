@@ -20,6 +20,7 @@ pub mod package;
 pub mod project;
 pub mod publication;
 pub mod refusal;
+pub mod registry_entries;
 pub mod rekor;
 pub mod run;
 pub mod shutdown;

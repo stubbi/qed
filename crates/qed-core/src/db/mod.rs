@@ -30,6 +30,7 @@ pub mod profiles;
 pub mod record;
 pub mod refusals;
 pub mod registry;
+pub mod registry_entries;
 #[cfg(test)]
 mod roles;
 pub mod runs;
