@@ -452,7 +452,7 @@ async fn under_page(
         Ok(None) => {}
         Err(e) => return pages::PageError::Db(e).render(&st, uri.path()),
     }
-    if let Some(page) = native::at_path(&st, &uri, &parts).await {
+    if let Some(page) = native::at_path(&st, &uri, &parts, &headers).await {
         return page;
     }
     if let [tab] = rest
