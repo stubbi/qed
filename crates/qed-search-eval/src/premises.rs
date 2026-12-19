@@ -691,10 +691,11 @@ pub fn report(sets: &Sets, outcomes: &[Outcome], coverage: Coverage) -> String {
          does. `term`: the conclusion lane reads the statement as a term. Recall@k: the share of \
          a query's answers among its first k results, averaged; any@10: a query with an answer \
          among the first 10 (R@10 above); all@10: every answer among the first 10; MRR counts \
-         the first answer within {COUNTED}. The ± is half a 95% interval. The conclusion lane \
-         runs in memory, so its times are not a database's. Fused: reciprocal rank fusion \
-         (k = {RRF_K}) of today's search, or of the constants lane alone, with the conclusion lane, \
-         timed as both. There is no \
+         the first answer within {COUNTED}. The ± is half a 95% interval. The lanes that ask \
+         the database run {CONCURRENCY} queries at once, as MathlibQR's do; the conclusion lane \
+         runs in memory, one query at a time, so its times are not a database's. Fused: \
+         reciprocal rank fusion (k = {RRF_K}) of today's search, or of the constants lane alone, \
+         with the conclusion lane, timed as the sum of both. There is no \
          dense lane to measure (ADR 0054 proposes one).\n\n\
          The conclusion lane read {} of {} statements and {} of {} goals.\n",
         TOOLING.join(", "),

@@ -29,13 +29,22 @@ and internal names left out by the exporter). The answers are those constants:
   first of them with their counts.
 
 A theorem with an answer whose printed statement is its own is a restatement, and is left out.
+The comparison is of the printed text as it stands, so a restatement that differs only in a bound
+variable's name or in spacing stays in, and its answer counts as found when a lane finds it. Such
+a near-restatement has the same shape, so `find_statement` would put its answer first. It puts
+the answer first for 18 of the 340 `closing` queries (Recall@1 0.053), and its Recall@1 on
+`premises` is 0.012, so near-restatements lift recall by at most about that much.
 
 **`closing`.** Theorems drawn the same way whose proof cites exactly one theorem and no other,
 plumbing included. That theorem is the answer. It is what `exact?` would find, and what a goal
 lane should find best.
 
-Each theorem falls in a dev or a test split by its hash, as the other sets do. Nothing here was
-tuned, so the report gives every query and the test split.
+Each theorem falls in a dev or a test split by its hash, as the other sets do. No weight or
+threshold here was chosen by its numbers, so the report gives every query and the test split.
+The test split is no longer unseen, though: the sketch was fixed after two runs on these sets
+(a bug a reviewer found in its code, under Results), and its author has read both splits' numbers.
+Work 2 should be judged on a fresh draw, with another salt for the hash, or on Left to Solve's
+set.
 
 ### Guarding against leaks
 
@@ -67,9 +76,9 @@ Search takes the first 300 characters of a query, as `GET /api/v1/theorems` does
 | constants lane alone | The structural lane of #317 by itself: theorems that name the query's rarest constants, ranked by the weight of the constants they name, then by use. Benchmark code; search never runs it alone |
 | search + constants ×4 (today) | `search_theorems` as it ships |
 | find_statement | `find_statement` with the statement: same statement, same shape, then similar ones |
-| conclusion match (sketch) | A type-directed lane, in the benchmark only (below) |
-| today + conclusion match, fused | Reciprocal rank fusion, k = 60, of today's search and the sketch |
-| constants lane + conclusion match, fused | The same fusion of the constants lane alone and the sketch: a goal lane without full text |
+| conclusion match (sketch) † | A type-directed lane, in the benchmark only (below) |
+| today + conclusion match, fused † | Reciprocal rank fusion, k = 60, of today's search and the sketch |
+| constants lane + conclusion match, fused † | The same fusion of the constants lane alone and the sketch: a goal lane without full text |
 
 There is no dense lane to measure: ADR 0054 proposes one and nothing has built it.
 
@@ -105,6 +114,13 @@ send (ADR 0057 has QED read that text). Its times are in memory and are not a da
 
 The ± is half a 95% interval for Recall@10.
 
+**How times are taken.** Every lane that asks the database (full text, the constants lane,
+today's search, `find_statement`) runs 8 queries at once against the one Postgres on the runner
+(`CONCURRENCY` in `premises.rs`), as MathlibQR's and the statement set's queries do (`run.rs`). Its
+times include waiting on the other 7, and they compare with MathlibQR's of the same run. The
+sketch runs in memory, one query at a time, with no database. A fused row's time is its database
+lane's time plus the sketch's. The tables mark the rows with in-memory time (†).
+
 ## How to run it
 
 The same command as the other sets (`docs/research/search-evaluation.md`). `--premises N` and
@@ -136,11 +152,15 @@ Every query, by the statement without its name (`term` for the sketch):
 | constants lane alone | 0.013 | 0.043 ± 0.010 | 0.090 | 0.109 | 0.016 | 0.055 | 13 | 34 |
 | search + constants ×4 (today) | 0.013 | 0.050 ± 0.010 | 0.116 | 0.130 | 0.021 | 0.066 | 511 | 914 |
 | find_statement | 0.012 | 0.039 ± 0.010 | 0.062 | 0.085 | 0.019 | 0.049 | 935 | 1272 |
-| conclusion match (sketch), `term` | 0.027 | 0.079 ± 0.014 | 0.132 | 0.149 | 0.049 | 0.082 | 2 | 6 |
-| today + conclusion match, fused | 0.019 | 0.093 ± 0.015 | 0.178 | 0.185 | 0.050 | 0.090 | 515 | 919 |
-| constants lane + conclusion match, fused | 0.021 | 0.090 ± 0.015 | 0.166 | 0.180 | 0.050 | 0.091 | 15 | 36 |
-| the same, by the `target` | 0.025 | 0.090 ± 0.015 | 0.161 | 0.172 | 0.054 | 0.087 | 8 | 22 |
+| conclusion match (sketch) †, `term` | 0.027 | 0.079 ± 0.014 | 0.132 | 0.149 | 0.049 | 0.082 | 2 | 6 |
+| today + conclusion match, fused † | 0.019 | 0.093 ± 0.015 | 0.178 | 0.185 | 0.050 | 0.090 | 515 | 919 |
+| constants lane + conclusion match, fused † | 0.021 | 0.090 ± 0.015 | 0.166 | 0.180 | 0.050 | 0.091 | 15 | 36 |
+| the same, by the `target` † | 0.025 | 0.090 ± 0.015 | 0.161 | 0.172 | 0.054 | 0.087 | 8 | 22 |
 | dense | not built | | | | | | | |
+
+† The sketch's time is in memory, one query at a time; a fused row adds it to its database
+lane's time, taken 8 queries at once. A conclusion lane in Postgres would add its own candidate
+query, which nothing here measures.
 
 Recall@10 by query, with p50 / p95 ms:
 
@@ -149,8 +169,8 @@ Recall@10 by query, with p50 / p95 ms:
 | search, full text alone | 0.003 (262 / 553) | 0.003 (233 / 495) | 0.013 (57 / 180) |
 | constants lane alone | 0.041 (14 / 51) | 0.043 (13 / 34) | 0.043 (5 / 18) |
 | search + constants ×4 (today) | 0.054 (592 / 988) | 0.050 (511 / 914) | 0.046 (82 / 325) |
-| today + conclusion match, fused | 0.097 (594 / 993) | 0.093 (515 / 919) | 0.084 (85 / 329) |
-| constants lane + conclusion match, fused | 0.091 (17 / 55) | 0.090 (15 / 36) | 0.090 (8 / 22) |
+| today + conclusion match, fused † | 0.097 (594 / 993) | 0.093 (515 / 919) | 0.084 (85 / 329) |
+| constants lane + conclusion match, fused † | 0.091 (17 / 55) | 0.090 (15 / 36) | 0.090 (8 / 22) |
 
 ### `closing`
 
@@ -162,10 +182,10 @@ Recall@10 by query, with p50 / p95 ms:
 | constants lane alone | 0.029 | 0.094 ± 0.031 | 0.150 | 0.048 | 11 | 25 |
 | search + constants ×4 (today) | 0.032 | 0.106 ± 0.033 | 0.182 | 0.054 | 427 | 829 |
 | find_statement | 0.053 | 0.076 ± 0.028 | 0.100 | 0.060 | 930 | 1254 |
-| conclusion match (sketch), `term` | 0.088 | 0.191 ± 0.042 | 0.279 | 0.122 | 2 | 6 |
-| today + conclusion match, fused | 0.056 | 0.209 ± 0.043 | 0.344 | 0.103 | 428 | 830 |
-| constants lane + conclusion match, fused | 0.056 | 0.203 ± 0.043 | 0.315 | 0.100 | 14 | 28 |
-| the same, by the `target` | 0.071 | 0.203 ± 0.043 | 0.374 | 0.118 | 7 | 22 |
+| conclusion match (sketch) †, `term` | 0.088 | 0.191 ± 0.042 | 0.279 | 0.122 | 2 | 6 |
+| today + conclusion match, fused † | 0.056 | 0.209 ± 0.043 | 0.344 | 0.103 | 428 | 830 |
+| constants lane + conclusion match, fused † | 0.056 | 0.203 ± 0.043 | 0.315 | 0.100 | 14 | 28 |
+| the same, by the `target` † | 0.071 | 0.203 ± 0.043 | 0.374 | 0.118 | 7 | 22 |
 
 With the name, today's search finds 0.126; by the `target`, 0.112.
 
@@ -176,9 +196,9 @@ The split ADR 0057 sets its bars on, Recall@10:
 | Lane | `premises` (531) | `closing` (163) |
 | --- | ---: | ---: |
 | search + constants ×4 (today), `statement` | 0.050 ± 0.015 | 0.110 ± 0.048 |
-| conclusion match (sketch) | 0.067 ± 0.018 | 0.239 ± 0.065 |
-| today + conclusion match, fused, `statement` | 0.082 ± 0.019 | 0.270 ± 0.068 |
-| constants lane + conclusion match, fused, `target` | 0.079 ± 0.019 | 0.270 ± 0.068 |
+| conclusion match (sketch) † | 0.067 ± 0.018 | 0.239 ± 0.065 |
+| today + conclusion match, fused †, `statement` | 0.082 ± 0.019 | 0.270 ± 0.068 |
+| constants lane + conclusion match, fused †, `target` | 0.079 ± 0.019 | 0.270 ± 0.068 |
 
 ### Reading them
 
@@ -197,7 +217,7 @@ The split ADR 0057 sets its bars on, Recall@10:
   from 0.106 to 0.209 on `closing`.
 - **Full text adds nothing to a goal lane.** The constants lane and the sketch fused, by the
   target, come within 0.003 of today's search and the sketch fused on `premises`, and within 0.006
-  on `closing`, at 22 ms p95 instead of 919.
+  on `closing`, at 22 ms p95 (†) instead of 919.
 - **Most of what proofs cite is out of reach from the statement.** No lane has Recall@50 above
   0.18 on `premises`. A proof cites lemmas for side goals and for steps deep inside it.
 - **The sketch misses what needs unfolding.** It misses 245 of the 340 `closing` answers within
@@ -212,11 +232,15 @@ The split ADR 0057 sets its bars on, Recall@10:
 
 - *Recall@10 beats the baseline by more than the 95% margin on `premises`' test split.* The
   constants lane and the sketch fused, by the target: 0.079 against 0.050 ± 0.015, a gain of
-  0.029, about twice the baseline's margin. The two intervals still overlap a little; a paired interval
-  over the same queries is the better test for Work 2.
-- *p95 at most that of `search_theorems` on MathlibQR in the same run* (271 ms): the constants
-  lane and the sketch fused take 22 ms. Today's search fused with the sketch takes 919 ms and
-  fails it. The sketch runs in memory; a lane in Postgres adds its candidate query.
+  0.029, about twice the baseline's margin. The two intervals still overlap a little, and this
+  test split has been seen (above); a paired interval on a fresh draw is the better test for
+  Work 2.
+- *p95 at most that of `search_theorems` on MathlibQR in the same run* (271 ms, 8 queries at
+  once): the part of the fused lane that runs in the database, the constants lane by the target,
+  takes 18 ms p95 under the same load, and today's search fused with the sketch takes 919 ms,
+  which fails the bar. The 22 ms of the constants lane and the sketch fused is that 18 ms plus the
+  sketch in memory, so it does not show the bar met. Whether a conclusion lane meets it once its
+  candidate query runs in Postgres, 8 at once, is not measured here; Work 2 has to show it.
 - *Target, not gate: R@10 of 0.6 on `closing`.* The best here is 0.270 on the test split.
 
 ### What to build first
@@ -225,7 +249,8 @@ ADR 0057's Work 2, shaped by these numbers: conclusion keys in `statement_shapes
 preorder keys with explicit arity, the heads of each side of an `=` or `↔`), a candidate query by
 head, the matcher in Rust, fused with the constants lane. It should send the goal's target and
 leave full text out. Measured here, that is Recall@10 0.050 → 0.090 on `premises` and
-0.106 → 0.203 on `closing`, at 22 ms p95 instead of 914. The next gain is in Lean's own keys
+0.106 → 0.203 on `closing`. Its database part took 18 ms p95 against today's 914, both 8 queries
+at once; what the conclusion lane costs in Postgres is for Work 2 to measure. The next gain is in Lean's own keys
 (ADR 0057's Lean-side indexer), for the unfolding the sketch cannot do.
 
 ## Limits
@@ -240,7 +265,8 @@ leave full text out. Measured here, that is Recall@10 0.050 → 0.090 on `premis
 - **One environment.** The corpus is Lean v4.36.0 with Mathlib `54500a67`. Production serves
   other environments.
 - **Times.** As on MathlibQR, runner speed varies about 1.8× between runs; compare times within
-  one run. The sketch's times are in memory.
+  one run. The sketch's times are in memory and one query at a time; the database lanes' are 8 at
+  once (Metrics).
 - **Some lanes vary.** Between runs of the same code, `find_statement` moved by up to 0.012 on a
   test split and full text by up to 0.003 (its partial stage ranks an unordered 2,000 matches).
   The constants lane and the sketch gave the same numbers every run.
