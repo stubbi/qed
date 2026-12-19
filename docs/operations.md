@@ -114,15 +114,15 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_REKOR_URL` | none | `https://rekor.sigstore.dev`, or `memory` for tests; unset means no anchoring |
 | `QED_EXECUTOR` | `kube` inside a cluster, else `local` | `local` (bubblewrap) or `kube` |
 | `QED_SANDBOX` | `bwrap` | Local sandbox; `none` only for tests on machines without bubblewrap |
-| `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
+| `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives. `qed-worker serve` takes it as its own: it keeps `.qed-worker.json` there and removes what earlier workers left (see "Health") |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
-| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, and deletes their runs' Jobs and volumes, which takes at most 20 seconds more. Keep this 20 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, deletes their runs' Jobs and volumes, and removes their work directories, which takes at most 25 seconds more. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
 | `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
-| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
+| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080`. It answers from the start, before the database and the environments (see "Health") |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |
@@ -251,6 +251,12 @@ an evidence table revokes the worker's writes.
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
+| `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots` less the run a library replay keeps while it has roots left (ADR 0048); 0 before the first reading; -1 when leasing is not limited. At 0 with `qed_verify_run_slots` at 1, the replay keeps the one run the quotas leave, and the queued verify jobs say so |
+| `qed_worker_start_time_seconds` | gauge | When this worker process started |
+| `qed_worker_starts_total` | counter | `reason`: starts of a worker on this pod's work volume, this one included, by why it started (see "Health"). Every reason is exposed at zero from start-up |
+| `qed_worker_loop_progress_timestamp_seconds` | gauge | `loop`: when each loop last made a pass: `housekeeping`, `room`, and `jobs-<class>` or `jobs-elastic`. A job loop whose slots are all busy still passes every 30 seconds |
+| `qed_worker_task_panics_total` | counter | `task`: `job` (the job is recorded as failed with what the panic said, and uses its attempt) or `loop` (the worker stops) |
+| `qed_worker_resident_memory_bytes` | gauge | `at`: `now` (`VmRSS`) or `peak` (`VmHWM`) of the worker process, read at each scrape (see "Memory") |
 | `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (a request to the staging bucket failed, the worker's own or the `collect` Job's), `outputs` (what the step left cannot be archived: a name that is not UTF-8, a file or outputs over the limit; the `collect` Job exits 4, or the worker refuses the archive), `volume` (the `collect` Job could not read or write the volume, exit 5), `collector` (the `collect` Job did not start, did not finish, or failed some other way) or `other` (an archive or index that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A submitted file can cause `outputs` and `volume`, for example with a file it names in bytes that are not UTF-8 or makes unreadable; only `storage` says the bucket is unwell. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
 | `qed_fast_path_inactive` | gauge | `setting`, `reason`: 1 for each configured fast path setting that the worker's own pins keep from every run. `verifier_mismatch` (`QED_COMPARATOR_DERIVE_CANARY` is not `QED_VERIFY_IMAGE`), `library_not_admitted` (the `QED_SHARED_MODULE_REPLAY` scope names a library that `QED_ENVIRONMENT_IMAGES` does not), `replay_selector_inactive` and `comparator_derive_inactive` (a setting that depends on one of those). Set at start; no series means none (ADR 0047) |
 
@@ -338,6 +344,63 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 `qed_registry_byte_cache_flight_keys` show current cache pressure.
 
 
+## Health
+
+`/healthz` answers 200 while the worker's housekeeping makes progress, and 503 when its last step
+is more than five minutes old or a loop of the worker has panicked. Housekeeping stamps each step:
+releasing expired leases, signing, queueing sweeps, reaping and cleaning the work root. It runs
+every 15 seconds, and each step but signing gives up after a minute and is tried again, so a
+database or API server that does not answer does not make the worker unhealthy by itself.
+Verification steps stamp nothing here, so however long one runs it never fails the probe. The
+body is JSON: `status`, `why` when unhealthy, `housekeeping_secs_ago`, `started_at`, and for
+`qed-worker serve` the `worker`, its `start_reason` and `starts_on_this_volume`.
+
+The health endpoints start before the database connection and the environments, and answer 200
+during start-up for five minutes. A start-up that takes longer fails the probe.
+
+A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
+and uses its attempt; its lease ends with it. A loop that panics (a job loop, the room loop,
+housekeeping, the metrics, registry or trust loops) stops the worker the way SIGTERM does, and
+the process exits with status 1 for the kubelet to start it again.
+
+`qed-worker serve` keeps `.qed-worker.json` in `QED_WORK_ROOT`, a volume that outlives a restart
+of the container but not the pod. At each start it reads why the last worker on the volume ended,
+and logs "worker started" with the reason, the earlier worker's id, start and last sign of life.
+The reasons, the label of `qed_worker_starts_total`:
+
+| Reason | Meaning |
+| --- | --- |
+| `first` | No earlier worker on this volume: a new pod (a release, an eviction, a preemption, a node that went away) |
+| `killed` | The earlier worker ended without shutting down: the out-of-memory killer, SIGKILL after the grace period, a crash |
+| `signal` | The earlier worker stopped on SIGTERM or SIGINT and the container started again in the same pod, most often after a failed liveness probe |
+| `loop_failed` | The earlier worker stopped because one of its loops panicked |
+| `error` | The earlier worker stopped on an error, at start-up or after |
+| `unknown` | The file could not be read |
+
+Every minute housekeeping also removes from the work root what was last changed before this
+worker started: the directories of runs that are no longer running, and staged archives under
+`.qed-staging`. A worker that was killed leaves them, and a volume that fills gets the pod
+evicted. The directories of runs still running stay until their runs end. At shutdown the worker
+removes the directories of the jobs it put back.
+
+## Memory
+
+What the worker process holds, from the code, with production's `QED_CLASSES` (`S=1,M=6,L=1`):
+
+- The reference constants of each loaded environment, for the whole process.
+- Per running step, the first 4 MiB and the last 1 MiB of its log.
+- One export analysis at a time (`EXPORT_READS`): both exports of a pair parsed at once, 229 MiB
+  at peak for the Formal Conjectures pair's 70 and 83 MB exports, and an export kept in the blob
+  store read whole into memory, up to `QED_KEEP_EXPORTS_UP_TO`.
+- Per run that copies files in, one multipart upload to the staging bucket: up to four 16 MiB
+  parts in flight and an 8 MiB read buffer. Copies back stream to files.
+- Each compiled module stored for reuse, read whole, one at a time.
+
+glibc keeps memory freed by one thread in that thread's arena for reuse, and the worker has a
+runtime thread per core, so the resident size grows past what is in use. stubbi/cloud sets
+`MALLOC_ARENA_MAX=2`. `qed_worker_resident_memory_bytes{at="peak"}` near the container's memory
+limit, and starts with reason `killed`, mean the limit is too low.
+
 ## Runbook
 
 - **The log does not verify.** `qed-worker verify-log` names the first broken entry or the stored
@@ -346,6 +409,15 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 - **Jobs stuck in `running`.** Housekeeping releases expired leases every 15 seconds and marks the runs
   they left behind abandoned. A job stuck longer than its lease means no worker is running
   housekeeping.
+- **The worker restarts.** The worker logs "worker started" with the reason, and
+  `qed_worker_starts_total` counts the starts of a pod by reason (see "Health"). `killed` with
+  `qed_worker_resident_memory_bytes{at="peak"}` near the limit is the out-of-memory killer: check
+  `kubectl -n qed get pod -l app.kubernetes.io/name=qed-worker -o
+  jsonpath='{..lastState}'` for `OOMKilled` and raise the worker's memory. `signal` is most often
+  a failed liveness probe (`kubectl -n qed get events`): `/healthz` says why, and
+  `qed_worker_loop_progress_timestamp_seconds{loop="housekeeping"}` when housekeeping last passed.
+  `loop_failed` names the loop and what it said in the log line before the stop. A new pod each
+  time (`first`) is an eviction, a preemption or a release.
 - **A library replay ends without a set.** `GET /api/v1/status` shows each replayed library image
   under `library_replays`: its roots by state under the current kernels, whether a set is sealed,
   and up to five roots that have not passed, with their attempts, interruptions and reasons

@@ -338,6 +338,147 @@ static ROOM_READ_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static LEASE_BUDGET: LazyLock<IntGauge> = LazyLock::new(|| {
+    let gauge = register(
+        IntGauge::new(
+            "qed_verify_lease_budget",
+            "Verify jobs this worker may lease at once: qed_verify_run_slots less the run the \
+             library replay keeps while roots are left; -1 when leasing is not limited",
+        )
+        .expect("valid metric"),
+    );
+    gauge.set(-1);
+    gauge
+});
+static STARTED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_worker_start_time_seconds",
+            "Unix timestamp of the start of this worker process",
+        )
+        .expect("valid metric"),
+    )
+});
+static STARTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_worker_starts_total",
+                "Starts of a worker on this pod's work volume, this one included, by why it \
+                 started: first (a new pod), killed (the worker before ended without shutting \
+                 down: the out-of-memory killer, SIGKILL, a crash), signal (it stopped on \
+                 SIGTERM or SIGINT, most often after a failed liveness probe), loop_failed, \
+                 error or unknown",
+            ),
+            &["reason"],
+        )
+        .expect("valid metric"),
+    );
+    for reason in crate::health::START_REASONS {
+        counter.with_label_values(&[reason]);
+    }
+    counter
+});
+static LOOP_PROGRESS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_worker_loop_progress_timestamp_seconds",
+                "Unix timestamp of the last pass of each of the worker's loops: housekeeping, \
+                 room, and jobs-<class> or jobs-elastic. A job loop with every slot busy \
+                 still passes every 30 s",
+            ),
+            &["loop"],
+        )
+        .expect("valid metric"),
+    )
+});
+static TASK_PANICS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_worker_task_panics_total",
+                "Tasks of the worker that panicked, by task: job (the job is recorded as \
+                 failed and tried again) or loop (the worker stops)",
+            ),
+            &["task"],
+        )
+        .expect("valid metric"),
+    );
+    for task in ["job", "loop"] {
+        counter.with_label_values(&[task]);
+    }
+    counter
+});
+static RESIDENT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_worker_resident_memory_bytes",
+                "Resident memory of the worker process, from /proc/self/status: now (VmRSS) \
+                 and its peak (VmHWM)",
+            ),
+            &["at"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// The leasing budget the room loop sends the job loops; `None` when leasing is not limited.
+pub fn lease_budget(budget: Option<i64>) {
+    LEASE_BUDGET.set(budget.unwrap_or(-1));
+}
+
+/// This worker started at `unix_seconds`, after `starts` starts on its work volume by reason.
+pub fn worker_started(unix_seconds: i64, starts: &std::collections::BTreeMap<String, u64>) {
+    STARTED_AT.set(unix_seconds);
+    for (reason, n) in starts {
+        let counter = STARTS.with_label_values(&[reason.as_str()]);
+        counter.inc_by(n.saturating_sub(counter.get()));
+    }
+}
+
+/// The loop `name` made a pass.
+pub fn loop_progress(name: &str) {
+    LOOP_PROGRESS
+        .with_label_values(&[name])
+        .set(chrono::Utc::now().timestamp());
+}
+
+/// A task of the worker panicked: `job` or `loop`.
+pub fn task_panicked(task: &str) {
+    TASK_PANICS.with_label_values(&[task]).inc();
+}
+
+#[cfg(test)]
+pub(crate) fn task_panics(task: &str) -> u64 {
+    TASK_PANICS.with_label_values(&[task]).get()
+}
+
+/// `VmRSS` and `VmHWM` of `/proc/self/status`, in bytes; absent fields are `None`.
+fn resident_memory(status: &str) -> (Option<i64>, Option<i64>) {
+    let field = |name: &str| {
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+            let kib: i64 = rest.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            kib.checked_mul(1024)
+        })
+    };
+    (field("VmRSS"), field("VmHWM"))
+}
+
+fn refresh_resident_memory() {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return;
+    };
+    let (now, peak) = resident_memory(&status);
+    for (at, bytes) in [("now", now), ("peak", peak)] {
+        if let Some(bytes) = bytes {
+            RESIDENT.with_label_values(&[at]).set(bytes);
+        }
+    }
+}
+
 /// The phases and causes of [`STAGING_FAILURES`], each exposed at zero from start-up so that an
 /// alert sees the first failure.
 const STAGING_PHASES: [StagingPhase; 4] = [
@@ -480,6 +621,12 @@ pub fn init() {
     LazyLock::force(&PUBLICATION_ITEMS);
     LazyLock::force(&LIBRARY_REPLAY_ROOTS);
     LazyLock::force(&LIBRARY_REPLAY_SET);
+    LazyLock::force(&LEASE_BUDGET);
+    LazyLock::force(&STARTED_AT);
+    LazyLock::force(&STARTS);
+    LazyLock::force(&LOOP_PROGRESS);
+    LazyLock::force(&TASK_PANICS);
+    LazyLock::force(&RESIDENT);
 }
 
 /// How many roots of the replay of `environment` are in each state, and whether a set covers it.
@@ -697,25 +844,34 @@ pub async fn refresh(
 }
 
 pub fn render() -> String {
+    refresh_resident_memory();
     let _guard = lock_snapshot();
     let mut buf = Vec::new();
     let _ = TextEncoder::new().encode(&REGISTRY.gather(), &mut buf);
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Serve `/metrics` and `/healthz` on `addr`.
-pub async fn serve(addr: String) -> anyhow::Result<()> {
-    use axum::{Router, routing::get};
+/// Serve `/metrics` and the worker's `/healthz` (`crate::health`) on `addr`.
+pub async fn serve(addr: String, health: &'static crate::health::Health) -> anyhow::Result<()> {
+    use axum::routing::get;
     init();
-    let app = Router::new()
-        .route("/metrics", get(|| async { render() }))
-        .route("/healthz", get(|| async { "ok" }));
+    let app = crate::health::router(health).route("/metrics", get(|| async { render() }));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-/// Serve `/healthz` alone on `addr`, the port the kubelet probes.
+/// Serve the worker's `/healthz` (`crate::health`) alone on `addr`, the port the kubelet probes.
+pub async fn serve_worker_health(
+    addr: String,
+    health: &'static crate::health::Health,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, crate::health::router(health)).await?;
+    Ok(())
+}
+
+/// Serve `/healthz` alone on `addr`, always `ok`: the signer's, which has no loop to watch.
 pub async fn serve_health(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
     let app = Router::new().route("/healthz", get(|| async { "ok" }));
@@ -762,6 +918,62 @@ pub(crate) fn init_registry_capture_outcomes() {
 
 #[cfg(test)]
 mod tests {
+    /// The worker's own series are there from the start, before anything sets them.
+    #[test]
+    fn worker_health_metrics_are_exposed_from_startup() {
+        super::init();
+        let text = super::render();
+        for series in [
+            "qed_verify_lease_budget ",
+            "qed_worker_start_time_seconds ",
+            "qed_worker_starts_total{reason=\"first\"} ",
+            "qed_worker_starts_total{reason=\"unknown\"} ",
+            "qed_worker_task_panics_total{task=\"job\"} ",
+            "qed_worker_task_panics_total{task=\"loop\"} ",
+        ] {
+            assert!(text.contains(series), "{series} missing from\n{text}");
+        }
+    }
+
+    /// The counts of starts come from the work volume's marker: each start sets them to what the
+    /// marker counts, never lower.
+    #[test]
+    fn worker_starts_are_counted_by_reason() {
+        let starts = |pairs: &[(&str, u64)]| {
+            pairs
+                .iter()
+                .map(|(r, n)| (r.to_string(), *n))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        super::worker_started(1_797_000_000, &starts(&[("killed", 3), ("signal", 1)]));
+        super::worker_started(1_797_000_000, &starts(&[("killed", 3), ("signal", 1)]));
+        let text = super::render();
+        assert!(
+            text.contains("qed_worker_starts_total{reason=\"killed\"} 3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("qed_worker_starts_total{reason=\"signal\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("qed_worker_start_time_seconds 1797000000"),
+            "{text}"
+        );
+    }
+
+    /// Resident memory comes from /proc/self/status, in kB.
+    #[test]
+    fn resident_memory_is_read_from_proc_status() {
+        let status = "Name:\tqed-worker\nVmHWM:\t 1572864 kB\nVmRSS:\t  524288 kB\nThreads:\t9\n";
+        assert_eq!(
+            super::resident_memory(status),
+            (Some(512 << 20), Some(1536 << 20))
+        );
+        assert_eq!(super::resident_memory("Name:\tx\n"), (None, None));
+        assert_eq!(super::resident_memory("VmRSS:\tlots kB\n"), (None, None));
+    }
+
     #[test]
     fn publication_metrics_are_exposed_from_startup() {
         super::init();
