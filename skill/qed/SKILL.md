@@ -162,7 +162,9 @@ text (at most 1 MiB), your source, the `module`, the `environment`, a `namespace
 `expected_names`. QED's counted kernels check the
 exact declarations in the export, and the record says the source is as you sent it, not compiled
 by QED. Call `get_check` until its `state` is `ended`, then `get_verification` with its
-`verification_id`. `qed push --check Module.lean --environment ENV --namespace NS` does all of it
+`verification_id`. An ended check names what it registered: `registry_module` (its
+`module_sha256` is what a later check names in `imports`; null when nothing was registered) and
+`entries`, each with its `entry_sha256` and `names`. `qed push --check Module.lean --environment ENV --namespace NS` does all of it
 from the command line. Larger exports go through `PUT /api/v1/exports/{sha256}` and
 `POST /api/v1/checks`; many checks go as batch items of `kind: "export"`.
 

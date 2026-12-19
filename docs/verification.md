@@ -90,6 +90,13 @@ name against the library's name table and the registry, and has the counted kern
 declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
 submitted and say that QED checked the export, never that it compiled the source.
 
+An ended check answers what it registered (`db::checks::get`): the registry module its run made,
+found through the run's `made` row of `registry_checks`, or null, and that module's entries in
+order, each with its `entry_sha256` and names, read from `registry_module_entries`,
+`registry_entries` and `registry_constants`. Only the account's own modules and public ones are
+read. A list of checks and a batch's status show at most 256 entries a check, so an answer stays
+small; the check's own answer shows them all.
+
 Everything here is off unless `QED_EXPORT_CHECKS` names the environment; while it names none, every
 request of this kind answers `export_checks_off` and nothing is recorded.
 

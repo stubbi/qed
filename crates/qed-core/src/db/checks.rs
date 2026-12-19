@@ -163,6 +163,123 @@ pub struct Check {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The registry module the check's run made (ADR 0056, decision 6), once it ended with one;
+    /// null when it registered nothing.
+    #[sqlx(skip)]
+    pub registry_module: Option<RegisteredModule>,
+    /// The module's entries in the run's order, each with its `entry_sha256` and its names. The
+    /// check's own answer lists them all; a list of checks or a batch's status lists at most
+    /// [`ENTRIES_LISTED`] a check, and `registry_module.entry_count` says how many there are.
+    #[sqlx(skip)]
+    pub entries: Vec<RegisteredEntry>,
+}
+
+/// A registry module, as `registry_modules` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RegisteredModule {
+    /// Its key: what a later check names in `imports`.
+    pub module_sha256: String,
+    pub lean_module: String,
+    pub namespace: String,
+    pub visibility: String,
+    /// How many entries the module lists.
+    pub entry_count: i64,
+}
+
+/// A registry entry of a module (`qed.entry/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RegisteredEntry {
+    /// Its key: the SHA-256 of its canonical `qed.entry/v1` record, what a pair's `target` names.
+    pub entry_sha256: String,
+    /// The names it adds, the main one first.
+    pub names: Vec<String>,
+    /// `definition`, `theorem`, `opaque` or `inductive`.
+    pub kind: String,
+    /// A theorem from a challenge's `statements` whose value is sorry: a target, never a proof.
+    pub statement: bool,
+}
+
+/// The most entries a check lists in a list of checks or a batch's status.
+pub const ENTRIES_LISTED: i32 = 256;
+
+/// Fill in what each ended check of `owner` registered: the module its run made, with at most
+/// `per_check` of its entries (all of them when `None`). A run's module is the one its `made`
+/// registry check names; only the account's own modules and public ones are read.
+async fn registered(
+    pool: &PgPool,
+    owner: Uuid,
+    checks: &mut [Check],
+    per_check: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    let runs: Vec<Uuid> = checks
+        .iter()
+        .filter(|c| c.state == "ended")
+        .filter_map(|c| c.verification_id)
+        .collect();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let modules = sqlx::query(
+        "select rc.verification_id, m.id, m.module_sha256, m.lean_module, n.name as namespace,
+                m.visibility,
+                (select count(*) from registry_module_entries me where me.module_id = m.id)
+                    as entry_count
+         from registry_checks rc
+         join registry_modules m on m.id = rc.module_id
+         join registry_namespaces n on n.id = m.namespace_id
+         where rc.kind = 'made' and rc.verification_id = any($1)
+           and (m.owner_id = $2 or m.visibility = 'public')",
+    )
+    .bind(&runs)
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = modules.iter().map(|r| r.get("id")).collect();
+    let entries = sqlx::query(
+        "select me.module_id, e.entry_sha256, e.kind, e.statement,
+                array(select c.name from registry_constants c where c.entry_id = e.id
+                      order by c.position) as names
+         from registry_module_entries me
+         join registry_entries e on e.id = me.entry_id
+         where me.module_id = any($1) and ($2::int is null or me.position < $2)
+         order by me.module_id, me.position",
+    )
+    .bind(&ids)
+    .bind(per_check)
+    .fetch_all(pool)
+    .await?;
+    for m in &modules {
+        let run: Uuid = m.get("verification_id");
+        let id: i64 = m.get("id");
+        let module = RegisteredModule {
+            module_sha256: m.get("module_sha256"),
+            lean_module: m.get("lean_module"),
+            namespace: m.get("namespace"),
+            visibility: m.get("visibility"),
+            entry_count: m.get("entry_count"),
+        };
+        let listed: Vec<RegisteredEntry> = entries
+            .iter()
+            .filter(|e| e.get::<i64, _>("module_id") == id)
+            .map(|e| RegisteredEntry {
+                entry_sha256: e.get("entry_sha256"),
+                names: e.get("names"),
+                kind: e.get("kind"),
+                statement: e.get("statement"),
+            })
+            .collect();
+        for c in checks
+            .iter_mut()
+            .filter(|c| c.state == "ended" && c.verification_id == Some(run))
+        {
+            c.registry_module = Some(module.clone());
+            c.entries = listed.clone();
+        }
+    }
+    Ok(())
 }
 
 const COLUMNS: &str = "id, environment_id as environment, state, path, outcome, code, reason, \
@@ -173,13 +290,18 @@ const COLUMNS: &str = "id, environment_id as environment, state, path, outcome, 
 /// The account's check `id`, or `None` when there is none or it is another account's: the same
 /// answer either way.
 pub async fn get(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Option<Check>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let check: Option<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks where owner_id = $1 and id = $2"
     ))
     .bind(owner)
     .bind(id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    let Some(mut check) = check else {
+        return Ok(None);
+    };
+    registered(pool, owner, std::slice::from_mut(&mut check), None).await?;
+    Ok(Some(check))
 }
 
 /// A page of the account's checks, newest first, after the check `after` if given.
@@ -190,7 +312,7 @@ pub async fn list(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<Check>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let mut checks: Vec<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks
          where owner_id = $1 and ($2::text is null or state = $2)
            and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1))
@@ -201,7 +323,9 @@ pub async fn list(
     .bind(after)
     .bind(limit)
     .fetch_all(pool)
-    .await
+    .await?;
+    registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;
+    Ok(checks)
 }
 
 /// A check item of a verification batch, recorded with the batch in its transaction.
@@ -518,13 +642,14 @@ pub async fn of_batch(
         .iter()
         .filter_map(|r| r.try_get::<Option<Uuid>, _>("check_id").ok().flatten())
         .collect();
-    let checks: Vec<Check> = sqlx::query_as(&format!(
+    let mut checks: Vec<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2)"
     ))
     .bind(owner)
     .bind(&ids)
     .fetch_all(pool)
     .await?;
+    registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let id: Option<Uuid> = r.try_get("check_id")?;

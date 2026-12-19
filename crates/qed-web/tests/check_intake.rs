@@ -1533,3 +1533,232 @@ async fn an_accounts_checks_are_read_by_an_index() {
     );
     db.drop().await;
 }
+
+/// What a run of `owner` registered, as the worker records it after a pass: a sealed verification,
+/// the namespace, a module of `entries` entries (the first with two names) and its `made` check.
+/// Returns the verification and the module's key.
+async fn registered(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    namespace: &str,
+    entries: i32,
+) -> (Uuid, String) {
+    let v: Uuid = sqlx::query_scalar(
+        "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
+                                    attestation_sha256, kind, visibility, owner_id)
+         values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'export', 'private', $2)
+         returning id",
+    )
+    .bind("f".repeat(64))
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .expect("verification");
+    let ns: i64 = sqlx::query_scalar(
+        "insert into registry_namespaces (name, owner_id) values ($1, $2) returning id",
+    )
+    .bind(namespace)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .expect("namespace");
+    let key = "d".repeat(64);
+    let m: i64 = sqlx::query_scalar(
+        "insert into registry_modules (module_sha256, environment_id, image_digest, lean_module,
+             imports, namespace_id, owner_id, visibility, own_bytes, own_lines, own_declarations,
+             closure_bytes, closure_lines, closure_declarations, closure_modules, depth,
+             verification_id, attestation_sha256)
+         values ($1, $2, 'sha256:test', 'Submission', '[]', $3, $4, 'private', 10, 1, $5, 10, 1,
+                 $5, 0, 0, $6, $7)
+         returning id",
+    )
+    .bind(&key)
+    .bind(ENV)
+    .bind(ns)
+    .bind(owner)
+    .bind(i64::from(entries))
+    .bind(v)
+    .bind("f".repeat(64))
+    .fetch_one(pool)
+    .await
+    .expect("module");
+    sqlx::query(
+        "with e as (
+             insert into registry_entries (entry_sha256, scope_owner, environment_id, kind, levels,
+                 form, lines, lines_sha256, entry_refs, closure_sha256, axioms, statement, copy)
+             select lpad(to_hex(g), 64, '0'), $1, $2, 'theorem', '{}', 'qed.entry/v1', 'x',
+                    repeat('a', 64), '{}', repeat('b', 64), '{}', false, false
+             from generate_series(0, $4 - 1) g
+             returning id, entry_sha256
+         ), listed as (
+             insert into registry_module_entries (module_id, position, entry_id)
+             select $3, ('x' || right(entry_sha256, 8))::bit(32)::int, id from e
+         )
+         insert into registry_constants (entry_id, position, name, kind, type_sha256)
+         select id, 0, 'Sol.t' || ('x' || right(entry_sha256, 8))::bit(32)::int, 'theorem',
+                repeat('c', 64)
+         from e
+         union all
+         select id, 1, 'Sol.t0.extra', 'theorem', repeat('c', 64) from e
+         where entry_sha256 = lpad('0', 64, '0')",
+    )
+    .bind(owner)
+    .bind(ENV)
+    .bind(m)
+    .bind(entries)
+    .execute(pool)
+    .await
+    .expect("entries");
+    sqlx::query(
+        "insert into registry_checks (module_id, verification_id, kind, environment_id,
+                                      image_digest, verifier_sha256)
+         values ($1, $2, 'made', $3, 'sha256:test', $4)",
+    )
+    .bind(m)
+    .bind(v)
+    .bind(ENV)
+    .bind("e".repeat(64))
+    .execute(pool)
+    .await
+    .expect("made check");
+    (v, key)
+}
+
+/// End check `id` with `outcome` and the sealed verification `v`, as the worker does.
+async fn end(pool: &sqlx::PgPool, id: &str, outcome: &str, v: Option<Uuid>) {
+    sqlx::query(
+        "update export_checks set state = 'ended', outcome = $2, ended_at = now(),
+                verification_id = $3, deadline = null
+         where id = $1",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .bind(outcome)
+    .bind(v)
+    .execute(pool)
+    .await
+    .expect("end the check");
+}
+
+/// The gate (#358): a client learns what an ended check registered, the module and each entry's
+/// `entry_sha256` with its names, from the check's answer, a list of checks and the batch's
+/// status; a check that registered nothing answers null.
+#[tokio::test]
+async fn an_ended_check_names_the_module_and_entries_it_registered() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (auth, owner) = client(&db.pool, "c").await;
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &auth, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let made = post(&site.app, &auth, &check(&sha(&bytes), "batchc/run-1")).await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{}", made.body);
+    let made = body(&made)["id"].as_str().unwrap().to_string();
+    let none = post(&site.app, &auth, &check(&sha(&bytes), "batchc/run-2")).await;
+    let none = body(&none)["id"].as_str().unwrap().to_string();
+    let request = batch(vec![item("a", &sha(&bytes))]);
+    let r = send(&site.app, &auth, &request).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let item_check = body(&r)["checks"][0]["check"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Not ended yet: nothing registered.
+    let r = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{made}"),
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+    assert!(body(&r)["registry_module"].is_null(), "{}", r.body);
+
+    let entries = qed_core::db::checks::ENTRIES_LISTED + 1;
+    let (v, key) = registered(&db.pool, owner, "batchc/run-1", entries).await;
+    end(&db.pool, &made, "pass", Some(v)).await;
+    end(&db.pool, &item_check, "pass", Some(v)).await;
+    end(&db.pool, &none, "fail", None).await;
+
+    let r = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{made}"),
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    fits(&site.app, "get", "/api/v1/checks/{id}", &r).await;
+    let one = body(&r);
+    let module = &one["registry_module"];
+    assert_eq!(module["module_sha256"], key.as_str(), "{one}");
+    assert_eq!(module["lean_module"], "Submission");
+    assert_eq!(module["namespace"], "batchc/run-1");
+    assert_eq!(module["entry_count"], i64::from(entries));
+    let listed = one["entries"].as_array().unwrap();
+    assert_eq!(
+        listed.len(),
+        entries as usize,
+        "its own answer lists every entry"
+    );
+    assert_eq!(listed[0]["entry_sha256"], "0".repeat(64));
+    assert_eq!(listed[0]["names"], json!(["Sol.t0", "Sol.t0.extra"]));
+    assert_eq!(listed[1]["names"], json!(["Sol.t1"]));
+    assert_eq!(listed[0]["kind"], "theorem");
+    assert_eq!(listed[0]["statement"], false);
+
+    let r = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{none}"),
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+    let nothing = body(&r);
+    assert!(nothing["registry_module"].is_null(), "{nothing}");
+    assert_eq!(nothing["entries"], json!([]));
+
+    // A list and the batch's status list at most ENTRIES_LISTED entries a check.
+    let r = site
+        .app
+        .req("GET", "/api/v1/checks", &[("authorization", &auth)], None)
+        .await;
+    let page = body(&r);
+    let in_list = page["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == made.as_str())
+        .unwrap();
+    assert_eq!(
+        in_list["registry_module"]["entry_count"],
+        i64::from(entries)
+    );
+    assert_eq!(
+        in_list["entries"].as_array().unwrap().len(),
+        qed_core::db::checks::ENTRIES_LISTED as usize
+    );
+    let again = send(&site.app, &auth, &request).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let item = &body(&again)["checks"][0]["check"];
+    assert_eq!(
+        item["registry_module"]["module_sha256"],
+        key.as_str(),
+        "{item}"
+    );
+    assert_eq!(
+        item["entries"].as_array().unwrap().len(),
+        qed_core::db::checks::ENTRIES_LISTED as usize
+    );
+    assert_eq!(item["entries"][0]["entry_sha256"], "0".repeat(64));
+    db.drop().await;
+}

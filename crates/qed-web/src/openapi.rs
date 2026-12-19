@@ -564,6 +564,7 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/checks/{id}": {"get": {
             "tags": ["checks"], "operationId": "getCheck",
             "summary": "Read a check you made: queued, started, or ended with its outcome",
+            "description": "Once the check ended, registry_module is the registry module its run made, or null when it registered nothing, and entries lists every entry of that module with its entry_sha256 and names, the main one first. A list of checks and a batch's status list at most 256 entries a check.",
             "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
             "parameters": [path_param("id", "Check id")],
             "responses": with(json!({"200": json_body("The check", check_reply.clone()),
