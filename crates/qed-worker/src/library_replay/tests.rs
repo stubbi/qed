@@ -148,6 +148,17 @@ async fn app_with(
     max: usize,
     executor: Arc<dyn qed_verify::pipeline::Executor>,
 ) -> (App, Arc<Runtime>) {
+    app_tuned(pool, root, max, executor, ReplayTuning::default()).await
+}
+
+/// [`app_with`] with `QED_LIBRARY_REPLAY_MEMORY` and `QED_LIBRARY_REPLAY_RUNS` as `tuning` says.
+async fn app_tuned(
+    pool: &sqlx::PgPool,
+    root: &Path,
+    max: usize,
+    executor: Arc<dyn qed_verify::pipeline::Executor>,
+    tuning: ReplayTuning,
+) -> (App, Arc<Runtime>) {
     let mut app = crate::testing::app(pool, root, executor, None, "M=1");
     let (env, reference) = environment(root);
     qed_core::db::registry::upsert_environment(
@@ -171,20 +182,42 @@ async fn app_with(
         library_image: IMAGE.into(),
         mode: Mode::PerModule,
         modules_per_root: max,
+        tuning,
     };
     let rt = Runtime::load(&setting, &app.library_identities).expect("a runtime");
     app.library_replay = Some(rt.clone());
     (app, rt)
 }
 
+/// Claim what is due and run it, as the loop does, until nothing more is claimed. Returns how
+/// many roots ran.
 async fn run_all(app: &App, rt: &Runtime) -> usize {
-    let (_keep, cancel) = tokio::sync::watch::channel(false);
     let mut ran = 0;
-    while next(app, rt, cancel.clone()).await.unwrap() {
-        ran += 1;
-        assert!(ran < 50, "the loop ends");
+    loop {
+        let n = next(app, rt).await;
+        if n == 0 {
+            return ran;
+        }
+        ran += n;
+        assert!(ran < 100, "the loop ends");
     }
-    ran
+}
+
+/// One pass of the loop: claim what is due, run those roots at once, and return how many ran.
+async fn next(app: &App, rt: &Runtime) -> usize {
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let claimed = claim_due(app, rt, 0).await.unwrap();
+    let n = claimed.len();
+    let ran = futures::future::join_all(
+        claimed
+            .into_iter()
+            .map(|c| run_claimed(app, rt, c, cancel.clone())),
+    )
+    .await;
+    for r in ran {
+        r.unwrap();
+    }
+    n
 }
 
 async fn states(pool: &sqlx::PgPool, rt: &Runtime) -> BTreeMap<String, String> {
@@ -485,11 +518,12 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
     );
 }
 
-/// Once a planned root has faulted three times, no set can be sealed for this plan: the replay
-/// ends without one. Its run room and the verify jobs it held are let go at once, and no other
-/// root runs.
+/// Once a planned root has faulted three times and cannot be split, no set can be sealed for
+/// this plan: the replay is stuck. The verify jobs it held are let go at once, and the other roots
+/// still run, so that one pass finds every root that does not pass. The run room goes once
+/// nothing is left to run.
 #[tokio::test]
-async fn a_root_that_faults_for_good_ends_the_replay_and_lets_its_jobs_go() {
+async fn a_root_that_faults_for_good_lets_its_jobs_go_and_the_others_run() {
     let Some(pool) = crate::testing::pool().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -571,26 +605,49 @@ async fn a_root_that_faults_for_good_ends_the_replay_and_lets_its_jobs_go() {
     );
     assert_eq!(rt.reserved(), 1);
 
-    assert_eq!(run_all(&app, &rt).await, 0, "no other root runs");
-    assert_eq!(rt.reserved(), 0, "the replay holds no room");
+    // The first pass lets the held job go and claims another root.
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let claimed = claim_due(&app, &rt, 0).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_ne!(claimed[0].root.root, root.root);
     let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
     assert!(!rt.holds(&env), "no job waits for it");
+    assert_eq!(rt.reserved(), 1, "the other roots keep their room");
     let due: bool = sqlx::query_scalar("select run_after <= now() from jobs where id = $1")
         .bind(job)
         .fetch_one(&pool)
         .await
         .unwrap();
     assert!(due, "the held job is due at once");
-    let rows = db::roots(
-        &pool,
-        &rt.identity.image_sha256,
-        &rt.identity.kernels_sha256,
+    for c in claimed {
+        run_claimed(&app, &rt, c, cancel.clone()).await.unwrap();
+    }
+    assert_eq!(run_all(&app, &rt).await, rt.plan.len() - 2);
+    assert_eq!(rt.reserved(), 0, "nothing is left to run");
+    let s = states(&pool, &rt).await;
+    assert_eq!(s.len(), rt.plan.len());
+    assert_eq!(s[&root.root], "fault");
+    assert_eq!(
+        s.values().filter(|v| *v == "pass").count(),
+        rt.plan.len() - 1,
+        "{s:?}"
+    );
+    assert!(named_set(&app, &env).await.is_none());
+    let (state, stuck): (String, serde_json::Value) = sqlx::query_as(
+        "select state, stuck from library_replay_plans where image_sha256 = $1 and kernels_sha256 = $2",
     )
+    .bind(&rt.identity.image_sha256)
+    .bind(&rt.identity.kernels_sha256)
+    .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(!t.path().join("kernel-a.log").exists());
-    assert!(named_set(&app, &env).await.is_none());
+    assert_eq!(state, "stuck");
+    assert_eq!(stuck[0]["root"], root.root.as_str(), "{stuck}");
+    let why = stuck[0]["why"].as_str().unwrap();
+    assert!(
+        why.starts_with("faulted on each of its 3 attempts"),
+        "{why}"
+    );
 }
 
 /// Production's worker restarted every 10 to 60 minutes on 13 and 14 Dec 2026, and each restart
@@ -645,7 +702,12 @@ async fn worker_restarts_during_a_root_do_not_end_the_replay() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(record["schema"], "qed.library-replay/v2");
+    assert_eq!(record["schema"], "qed.library-replay/v3");
+    assert_eq!(
+        record["memory_bytes"],
+        10u64 << 30,
+        "the first attempt's memory"
+    );
     assert_eq!(record["attempt"], 1);
     assert_eq!(record["interruptions"], db::MAX_ATTEMPTS);
 }
@@ -689,7 +751,7 @@ impl qed_verify::pipeline::Executor for NoRoomForRetry {
     }
 }
 
-/// A root whose step ran out of the step memory and found no room for its retry with 16 GiB would
+/// A root whose step ran out of the step memory and found no room for its retry with more would
 /// repeat that without end. It goes back without using an attempt while it has interruptions
 /// left; then the run ends with its record, a fault.
 #[tokio::test]
@@ -705,7 +767,6 @@ async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_use
     let (app, rt) = app_with(&pool, t.path(), 3, executor).await;
     let root = &rt.plan[0];
     assert!(!root.targets.is_empty(), "its kernels run");
-    let (_keep, cancel) = tokio::sync::watch::channel(false);
     let row = || {
         let pool = pool.clone();
         let name = root.root.clone();
@@ -719,14 +780,14 @@ async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_use
             .unwrap()
         }
     };
-    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(next(&app, &rt).await, 1);
     assert_eq!(row().await, ("waiting".to_string(), 0, 1));
     sqlx::query("update library_replays set interruptions = $1, run_after = now()")
         .bind(db::MAX_INTERRUPTIONS)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(next(&app, &rt, cancel.clone()).await.unwrap());
+    assert_eq!(next(&app, &rt).await, 1);
     assert_eq!(row().await, ("fault".to_string(), 1, db::MAX_INTERRUPTIONS));
     let reason: String = sqlx::query_scalar("select reason from library_replays where root = $1")
         .bind(&root.root)
@@ -736,10 +797,13 @@ async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_use
     assert!(reason.contains("no node took the step's pod"), "{reason}");
 }
 
-/// Runs each step locally and keeps the memory it may run with once more.
+/// A step's command, the memory it asks for, and the memory it may run with once more.
+type Asked = (Vec<String>, Option<u64>, Option<u64>);
+
+/// Runs each step locally and keeps the memory it asks for and may run with once more.
 struct RetryMemories {
     local: LocalExecutor,
-    seen: std::sync::Mutex<Vec<(Vec<String>, Option<u64>)>>,
+    seen: std::sync::Mutex<Vec<Asked>>,
 }
 
 #[async_trait::async_trait]
@@ -752,7 +816,7 @@ impl qed_verify::pipeline::Executor for RetryMemories {
         self.seen
             .lock()
             .unwrap()
-            .push((cmd.argv.clone(), cmd.retry_memory));
+            .push((cmd.argv.clone(), cmd.memory, cmd.retry_memory));
         self.local.run(cmd, log).await
     }
 
@@ -769,10 +833,11 @@ impl qed_verify::pipeline::Executor for RetryMemories {
     }
 }
 
-/// A root's module check and kernel steps may run once more with 16 GiB when they use all of the
-/// step memory (ADR 0048, decision 2): every step the executor runs for a root says so.
+/// A root's module check and kernel steps ask for the memory of the root's attempt (ADR 0048,
+/// decision 2): every step the executor runs for a root on its first attempt asks for the first
+/// amount of `QED_LIBRARY_REPLAY_MEMORY`.
 #[tokio::test]
-async fn a_roots_steps_may_run_again_with_more_memory() {
+async fn a_roots_steps_ask_for_their_attempts_memory() {
     let Some(pool) = crate::testing::pool().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -789,21 +854,18 @@ async fn a_roots_steps_may_run_again_with_more_memory() {
     let seen = executor.seen.lock().unwrap();
     let ran = |tool: &str| {
         seen.iter()
-            .filter(|(argv, _)| argv.iter().any(|a| a.ends_with(tool)))
+            .filter(|(argv, _, _)| argv.iter().any(|a| a.ends_with(tool)))
             .count()
     };
     assert_eq!(ran("qed-modcheck"), rt.plan.len());
     assert!(ran("kernel-a") > 0 && ran("kernel-b") > 0, "{seen:?}");
-    for (argv, more) in seen.iter() {
-        assert_eq!(
-            *more,
-            Some(qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES),
-            "{argv:?}"
-        );
+    for (argv, memory, more) in seen.iter() {
+        assert_eq!(*memory, Some(10 << 30), "{argv:?}");
+        assert_eq!(*more, Some(10 << 30), "{argv:?}");
     }
     assert_eq!(
-        qed_verify::library_replay::ROOT_RETRY_MEMORY_BYTES,
-        16 << 30
+        ReplayTuning::default().memory,
+        [10 << 30, 16 << 30, 20 << 30]
     );
 }
 
@@ -867,4 +929,512 @@ async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
         "one run of the root was cut off when its worker stopped"
     );
     assert_eq!(record["attempt"], 1);
+}
+
+/// Runs each step locally, except a kernel step of `kernel-a` that replays `heavy`: it runs out
+/// of memory while it asks for less than `need` bytes, as `FormalConjectures.ErdosProblems.«231»`
+/// did under gVisor. Keeps the memory each such step asked for.
+struct Heavy {
+    local: LocalExecutor,
+    heavy: &'static str,
+    need: u64,
+    asked: std::sync::Mutex<Vec<u64>>,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for Heavy {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        let kernel_a = cmd.argv.iter().any(|a| a.ends_with("/kernel-a"));
+        if kernel_a && cmd.argv.iter().any(|a| a == self.heavy) {
+            let memory = cmd.memory.unwrap_or(0);
+            self.asked.lock().unwrap().push(memory);
+            if memory < self.need {
+                return Ok(qed_verify::local::Outcome {
+                    exit_code: None,
+                    signal: Some(9),
+                    out_of_memory: Some(memory),
+                    ..Default::default()
+                });
+            }
+        }
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+fn heavy(target: &'static str, need: u64) -> Arc<Heavy> {
+    Arc::new(Heavy {
+        local: LocalExecutor::new(Sandbox::None),
+        heavy: target,
+        need,
+        asked: Default::default(),
+    })
+}
+
+/// Make every fault claimable now, past its backoff.
+async fn past_backoff(pool: &sqlx::PgPool) {
+    sqlx::query("update library_replays set run_after = now() where state = 'fault'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The replay's plan row: its state, roots, splits and stuck roots.
+async fn plan_row(pool: &sqlx::PgPool, rt: &Runtime) -> (String, i32, i32, serde_json::Value) {
+    sqlx::query_as(
+        "select state, roots, split, stuck from library_replay_plans
+         where image_sha256 = $1 and kernels_sha256 = $2",
+    )
+    .bind(&rt.identity.image_sha256)
+    .bind(&rt.identity.kernels_sha256)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A root that ran out of memory on its first attempt asks for more on its second
+/// (`QED_LIBRARY_REPLAY_MEMORY`, 10, 16 and 20 GiB by default), passes, and the set is sealed.
+#[tokio::test]
+async fn each_attempt_of_a_root_asks_for_more_memory() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = heavy("Other", 13 << 30);
+    let (app, rt) = app_with(&pool, t.path(), 3, executor.clone()).await;
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    for _ in 0..db::MAX_ATTEMPTS {
+        run_all(&app, &rt).await;
+        past_backoff(&pool).await;
+    }
+    assert_eq!(*executor.asked.lock().unwrap(), [10 << 30, 16 << 30]);
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+    assert!(named_set(&app, &env).await.is_some());
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where 'Other' = any(modules)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["attempt"], 2);
+    assert_eq!(record["memory_bytes"], 16u64 << 30);
+    let previous: Option<String> = sqlx::query_scalar(
+        "select previous_record_sha256 from library_replays where 'Other' = any(modules)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(previous.is_some(), "the fault before is kept by its digest");
+}
+
+/// A root of several targets that ran out of memory with all an attempt may have is split into
+/// its halves, which run on their own. The half that passes counts toward the set; the module that
+/// still runs out of memory on each attempt is stuck, with the reason, and only it.
+#[tokio::test]
+async fn a_root_out_of_memory_is_split_until_one_module_is_left() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = heavy("Other", u64::MAX);
+    let tuning = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 1,
+    };
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), tuning).await;
+    assert_eq!(rt.plan.len(), 1);
+    let whole = rt.plan[0].clone();
+    assert_eq!(whole.root, "Other..Pkg");
+    for _ in 0..=db::MAX_ATTEMPTS {
+        run_all(&app, &rt).await;
+        past_backoff(&pool).await;
+    }
+    // One attempt of the whole root at the most memory, then three of `Other` alone.
+    assert_eq!(
+        executor.asked.lock().unwrap().len(),
+        1 + db::MAX_ATTEMPTS as usize
+    );
+    let s = states(&pool, &rt).await;
+    assert_eq!(
+        s,
+        BTreeMap::from([
+            ("Other".to_string(), "fault".to_string()),
+            ("Other..Pkg".to_string(), "fault".to_string()),
+            ("Pkg".to_string(), "pass".to_string()),
+        ])
+    );
+    let reason: String =
+        sqlx::query_scalar("select reason from library_replay_splits where root = 'Other..Pkg'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reason,
+        "Other..Pkg ran out of memory with 10240 MiB on attempt 1; split into Other (1 modules) \
+         and Pkg (6 modules)"
+    );
+    let (state, roots, split, stuck) = plan_row(&pool, &rt).await;
+    assert_eq!((state.as_str(), roots, split), ("stuck", 2, 1));
+    assert_eq!(stuck.as_array().unwrap().len(), 1, "{stuck}");
+    assert_eq!(stuck[0]["root"], "Other");
+    assert_eq!(
+        stuck[0]["why"],
+        "faulted on each of its 3 attempts, the last with 10240 MiB; its one module cannot be split"
+    );
+    assert_eq!(rt.reserved(), 0);
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(!rt.holds(&env));
+    assert!(named_set(&app, &env).await.is_none());
+
+    // Once `Other` passes under the same key, its row and `Pkg`'s cover the image, and the set
+    // is sealed although the whole root stays a fault.
+    sqlx::query("update library_replays set attempts = 2, run_after = now() where root = 'Other'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let passes = Arc::new(Heavy {
+        local: LocalExecutor::new(Sandbox::None),
+        heavy: "Other",
+        need: 0,
+        asked: Default::default(),
+    });
+    let (app, rt) = app_tuned(&pool, t.path(), 7, passes, ReplayTuning::default()).await;
+    assert_eq!(run_all(&app, &rt).await, 1);
+    let r = named_set(&app, &env).await.expect("a set");
+    assert_eq!(r.modules, 7);
+    assert_eq!(states(&pool, &rt).await["Other..Pkg"], "fault");
+    assert_eq!(plan_row(&pool, &rt).await.0, "sealed");
+}
+
+/// Runs each step locally after a pause, so that roots overlap.
+struct Slow {
+    local: LocalExecutor,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for Slow {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// `QED_LIBRARY_REPLAY_RUNS` roots run at once, never more, and the replay keeps a run's room
+/// for each root that runs or could run, up to that many.
+#[tokio::test]
+async fn up_to_the_set_number_of_roots_run_at_once() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let tuning = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 3,
+    };
+    let (app, rt) = app_tuned(
+        &pool,
+        t.path(),
+        2,
+        Arc::new(LocalExecutor::new(Sandbox::None)),
+        tuning,
+    )
+    .await;
+    let roots = rt.plan.len();
+    assert!(roots >= 4, "{roots}");
+    assert_eq!(rt.reserved(), 3, "before the first look, all it may use");
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let first = claim_due(&app, &rt, 0).await.unwrap();
+    assert_eq!(first.len(), 3);
+    assert_eq!(rt.reserved(), 3);
+    // Three run: nothing more is claimed, by this worker or by one that counts only the rows.
+    assert!(claim_due(&app, &rt, 3).await.unwrap().is_empty());
+    assert!(claim_due(&app, &rt, 0).await.unwrap().is_empty());
+    let count = |state: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("select count(*) from library_replays where state = $1")
+                .bind(state)
+                .fetch_one(&pool)
+                .await
+                .unwrap() as usize
+        }
+    };
+    assert_eq!(count("running").await, 3);
+    let mut first = first.into_iter();
+    run_claimed(&app, &rt, first.next().unwrap(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(claim_due(&app, &rt, 2).await.unwrap().len(), 1);
+    assert_eq!(count("running").await, 3);
+    // The workers of the other claims stopped: the room follows the roots left.
+    sqlx::query(
+        "update library_replays set lease_expires_at = now() - interval '1 second'
+         where state = 'running'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    loop {
+        let left = roots - count("pass").await;
+        let claimed = claim_due(&app, &rt, 0).await.unwrap();
+        if claimed.is_empty() {
+            assert_eq!(left, 0);
+            break;
+        }
+        assert_eq!(rt.reserved() as usize, left.min(3), "{left} roots left");
+        assert_eq!(claimed.len(), left.min(3));
+        for c in claimed {
+            run_claimed(&app, &rt, c, cancel.clone()).await.unwrap();
+        }
+    }
+    assert_eq!(rt.reserved(), 0, "a sealed replay holds no room");
+    assert!(rt.sealed.load(Ordering::SeqCst));
+}
+
+/// The loop itself, on roots that take a while: at most `QED_LIBRARY_REPLAY_RUNS` rows run at any
+/// time, that many do, and the set is sealed. On `stop` the loop returns.
+#[tokio::test]
+async fn the_loop_runs_roots_side_by_side() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let tuning = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 2,
+    };
+    let executor = Arc::new(Slow {
+        local: LocalExecutor::new(Sandbox::None),
+    });
+    let (app, rt) = app_tuned(&pool, t.path(), 2, executor, tuning).await;
+    assert!(rt.plan.len() >= 4);
+    let app = Arc::new(app);
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+    let replay = tokio::spawn(replay_loop(app.clone(), rt.clone(), stop_rx, cancel_rx));
+    let mut most = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !rt.sealed.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "the replay ends");
+        let running: i64 =
+            sqlx::query_scalar("select count(*) from library_replays where state = 'running'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        most = most.max(running);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), replay)
+        .await
+        .expect("the loop returns on stop")
+        .unwrap();
+    assert_eq!(most, 2, "two roots ran side by side, never more");
+    let s = states(&pool, &rt).await;
+    assert!(s.values().all(|v| v == "pass"), "{s:?}");
+}
+
+/// A row as `db::roots` reads it, for the survey of a plan.
+fn row(root: &Root, state: &str, attempts: i32, record: Option<serde_json::Value>) -> db::RootRow {
+    let at = chrono::Utc::now();
+    db::RootRow {
+        outcome: qed_core::library_replay::RootOutcome {
+            root: root.root.clone(),
+            modules_sha256: root.modules_sha256(),
+            modules: root.modules.clone(),
+            state: state.into(),
+            record_sha256: None,
+        },
+        attempts,
+        interruptions: 0,
+        claimable: state == "fault" && attempts < db::MAX_ATTEMPTS,
+        live: state == "running",
+        room_waits: 0,
+        fault_record: if state == "fault" { record } else { None },
+        created_at: at,
+        finished_at: (state != "running").then_some(at),
+    }
+}
+
+/// A root's record whose kernel step ended as `how` says, asking `memory` GiB.
+fn fault_record(how: &str, memory: u64) -> serde_json::Value {
+    let mut step = serde_json::json!({"name": "kernel:kernel-a", "verdict": "fault",
+        "exit_code": null, "signal": null, "reason": "", "outputs": {}});
+    match how {
+        "memory" => step["outputs"]["out_of_memory_limit_bytes"] = (memory << 30).into(),
+        "128" => step["exit_code"] = 128.into(),
+        "time" => step["reason"] = "time limit: the step did not finish within 1800s".into(),
+        _ => step["exit_code"] = 1.into(),
+    }
+    serde_json::json!({"schema": "qed.library-replay/v3", "memory_bytes": memory << 30,
+        "steps": [step]})
+}
+
+fn runtime(plan: Vec<Root>) -> Runtime {
+    let rt = Runtime::pending_for(&environment(tempfile::tempdir().unwrap().path()).0);
+    let rt = Arc::try_unwrap(rt).unwrap();
+    Runtime { plan, ..rt }
+}
+
+/// Which faults split a root: only one for want of memory or time, of a root of several targets,
+/// with no attempt left, at the most memory, or at a time limit. Every other fault with no
+/// attempt left is stuck, with why.
+#[test]
+fn a_survey_splits_only_roots_that_ran_out_of_memory_or_time() {
+    let modules: Vec<String> = ["A", "B", "C", "D", "D.X"].map(String::from).to_vec();
+    let whole = split(&modules, 10).remove(0);
+    assert_eq!(whole.targets, ["A", "B", "C", "D"]);
+    let one = split(&modules, 2)
+        .into_iter()
+        .find(|r| r.targets == ["D"])
+        .unwrap();
+    let rt = runtime(vec![whole.clone()]);
+    let none = BTreeSet::new();
+    let survey_of = |rt: &Runtime, rows: Vec<db::RootRow>| survey(rt, &rows, &none);
+    // Out of memory at 20 GiB, the most, on the third attempt: split.
+    for how in ["memory", "128", "time"] {
+        let s = survey_of(
+            &rt,
+            vec![row(&whole, "fault", 3, Some(fault_record(how, 20)))],
+        );
+        assert_eq!(s.to_split.len(), 1, "{how}");
+        assert!(s.stuck.is_empty() && s.due.is_empty());
+        assert_eq!(s.runnable, 1);
+    }
+    // Out of memory at 10 GiB on the first attempt: tried again, not split.
+    let s = survey_of(
+        &rt,
+        vec![row(&whole, "fault", 1, Some(fault_record("memory", 10)))],
+    );
+    assert!(s.to_split.is_empty());
+    assert_eq!(s.due.len(), 1);
+    // A time limit is not lifted by more memory: split at once.
+    let s = survey_of(
+        &rt,
+        vec![row(&whole, "fault", 1, Some(fault_record("time", 10)))],
+    );
+    assert_eq!(s.to_split.len(), 1);
+    assert!(
+        s.to_split[0].1.contains("reached its time limit"),
+        "{:?}",
+        s.to_split
+    );
+    // Exit 1 without a verdict, three times: stuck, not split.
+    let s = survey_of(
+        &rt,
+        vec![row(&whole, "fault", 3, Some(fault_record("1", 20)))],
+    );
+    assert!(s.to_split.is_empty());
+    assert_eq!(s.stuck.len(), 1);
+    assert_eq!(
+        s.stuck[0]["why"],
+        "faulted on each of its 3 attempts, the last with 20480 MiB; it did not end for want of \
+         memory or time, so it is not split"
+    );
+    assert_eq!(state_of(&s, false, chrono::Utc::now()), "stuck");
+    // A root of one target with modules under it cannot be split.
+    let rt = runtime(vec![one.clone()]);
+    let s = survey_of(
+        &rt,
+        vec![row(&one, "fault", 3, Some(fault_record("memory", 20)))],
+    );
+    assert!(s.to_split.is_empty());
+    assert_eq!(
+        s.stuck[0]["why"],
+        "faulted on each of its 3 attempts, the last with 20480 MiB; its one target replays \
+         every module under it, so it cannot be split"
+    );
+    // A split root is replaced by its halves, which have no rows yet.
+    let rt = runtime(vec![whole.clone()]);
+    let split = BTreeSet::from([(whole.root.clone(), whole.modules_sha256())]);
+    let rows = vec![row(&whole, "fault", 3, Some(fault_record("memory", 20)))];
+    let s = survey(&rt, &rows, &split);
+    assert!(s.to_split.is_empty());
+    assert_eq!(s.roots.len(), 2);
+    assert_eq!(s.due.len(), 2);
+    assert_eq!(s.states.get("planned"), Some(&2));
+    assert_eq!(
+        s.states.get("fault"),
+        None,
+        "the split root is no root of the plan"
+    );
+}
+
+/// A replay with roots left in which no root ended for six hours has stalled: its jobs no longer
+/// wait. A sealed set, a failure and a stuck root say more, in that order.
+#[test]
+fn a_replay_in_which_no_root_ends_for_six_hours_has_stalled() {
+    let now = chrono::Utc::now();
+    let ago = |h: i64| Some(now - chrono::Duration::hours(h));
+    let mut s = Survey {
+        left: 3,
+        started_at: ago(30),
+        progress_at: ago(1),
+        ..Default::default()
+    };
+    assert_eq!(state_of(&s, false, now), "pending");
+    s.progress_at = ago(7);
+    assert_eq!(state_of(&s, false, now), "stalled");
+    s.progress_at = None;
+    assert_eq!(
+        state_of(&s, false, now),
+        "stalled",
+        "nothing ended since it began"
+    );
+    s.started_at = ago(2);
+    assert_eq!(state_of(&s, false, now), "pending");
+    s.stuck.push(serde_json::json!({"root": "A"}));
+    assert_eq!(state_of(&s, false, now), "stuck");
+    s.failed = true;
+    assert_eq!(state_of(&s, false, now), "failed");
+    assert_eq!(state_of(&s, true, now), "sealed");
+    assert_eq!(state_of(&Survey::default(), false, now), "pending");
+}
+
+/// The two gauges are in the worker's registry once a replay is loaded.
+#[test]
+fn the_replay_gauges_are_registered() {
+    LazyLock::force(&STUCK);
+    LazyLock::force(&PENDING_SECONDS);
+    for gauge in [STUCK.clone(), PENDING_SECONDS.clone()] {
+        assert!(
+            crate::metrics::REGISTRY.register(Box::new(gauge)).is_err(),
+            "registered already"
+        );
+    }
 }

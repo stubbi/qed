@@ -1,7 +1,7 @@
 //! The replay of a library image's own modules (ADR 0048): what a run in a library environment
 //! names so that its declarations are judged with its counted kernels.
 //!
-//! A library image is replayed root by root. Each root's record (`qed.library-replay/v2`, written
+//! A library image is replayed root by root. Each root's record (`qed.library-replay/v3`, written
 //! by `qed_verify::pipeline::run_library_root`) says which modules it covered and what every step
 //! did. Once passing records cover every module of the image and no record failed, the worker seals
 //! a replay set (`qed.library-replay-set/v1`) that lists them. A run's attestation names that set
@@ -11,11 +11,13 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::canonical::{self, CanonicalError};
 
-/// The record of one root. Version 2 adds the attempt and the interruptions before it.
-pub const RECORD_SCHEMA: &str = "qed.library-replay/v2";
+/// The record of one root. Version 2 adds the attempt and the interruptions before it, version 3
+/// the memory a step of the attempt could run with (`memory_bytes`).
+pub const RECORD_SCHEMA: &str = "qed.library-replay/v3";
 /// The sealed list of passing roots that covers a whole image.
 pub const SET_SCHEMA: &str = "qed.library-replay-set/v1";
 /// What binds a replay to the programs that checked it (`qed_verify::library_replay`).
@@ -168,6 +170,182 @@ pub fn cover(outcomes: &[RootOutcome], modules: &[String]) -> Option<Vec<SetReco
     Some(records)
 }
 
+/// What ended a step that faulted for want of a resource, as its record shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resource {
+    /// The container was killed for its memory limit (`out_of_memory_limit_bytes`).
+    Memory,
+    /// Exit code 128 with no signal: the container runtime's internal error code, which runsc
+    /// 20261012.0 also gives a memory kill under the systemd cgroup driver (ADR 0048, decision 2).
+    #[serde(rename = "exit_128")]
+    Exit128,
+    /// The step's time limit.
+    Time,
+}
+
+impl Resource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resource::Memory => "memory",
+            Resource::Exit128 => "exit_128",
+            Resource::Time => "time",
+        }
+    }
+}
+
+/// One run of a step in the cluster: the memory it had and how its container ended
+/// (`kubernetes_timing.attempts`). A step that used all of its memory runs a second time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepRun {
+    pub memory_limit_bytes: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub out_of_memory: Option<bool>,
+    pub timed_out: Option<bool>,
+    /// The container's own run time, in milliseconds, when the runtime reported it.
+    pub container_wall_ms: Option<u64>,
+}
+
+/// How one step of a root's record ended: numbers and QED's own step names, no log text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepEvidence {
+    /// `check:modules`, or `kernel:<name>` for a counted kernel.
+    pub name: String,
+    /// `ok`, `rejected` or `fault`.
+    pub verdict: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub wall_ms: Option<u64>,
+    /// The most resident memory measured, when the executor measured it; Kubernetes gives none.
+    pub peak_memory_bytes: Option<u64>,
+    /// `shared` or `per-module`, for a kernel step.
+    pub module_replay_mode: Option<String>,
+    /// What ended a fault for want of a resource; null for any other ending.
+    pub resource: Option<Resource>,
+    /// Each run of the step in the cluster, in order.
+    pub runs: Vec<StepRun>,
+}
+
+/// What a root's record (`qed.library-replay/v2` or later) says of its last attempt, read
+/// without trusting its shape: a field it lacks is null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RootEvidence {
+    pub attempt: Option<u32>,
+    /// `shared` or `per-module`.
+    pub mode: Option<String>,
+    pub modules: Option<u64>,
+    pub targets: Option<u64>,
+    /// The most a step of the attempt could use (`memory_bytes`, version 3 on).
+    pub memory_bytes: Option<u64>,
+    /// The steps that ran, in order: every step but those skipped or not applicable.
+    pub steps: Vec<StepEvidence>,
+}
+
+impl RootEvidence {
+    /// The evidence of `record`, or `None` when it has no steps, as the record of an abandoned
+    /// root or of an error on QED's own side has none.
+    pub fn of(record: &Value) -> Option<RootEvidence> {
+        let steps = record.get("steps")?.as_array()?;
+        let u64_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+        let i32_of = |v: &Value, k: &str| {
+            v.get(k)
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+        };
+        let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let steps = steps
+            .iter()
+            .filter_map(|step| {
+                let verdict = str_of(step, "verdict")?;
+                if matches!(verdict.as_str(), "skipped" | "not_applicable") {
+                    return None;
+                }
+                let outputs = step.get("outputs").cloned().unwrap_or(Value::Null);
+                let timing = outputs.get("kubernetes_timing");
+                let runs: Vec<StepRun> = timing
+                    .and_then(|t| t.get("attempts"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|r| StepRun {
+                                memory_limit_bytes: u64_of(r, "memory_limit_bytes").unwrap_or(0),
+                                exit_code: i32_of(r, "job_exit_code"),
+                                signal: i32_of(r, "job_signal"),
+                                out_of_memory: r.get("job_out_of_memory").and_then(Value::as_bool),
+                                timed_out: r.get("job_timed_out").and_then(Value::as_bool),
+                                container_wall_ms: u64_of(r, "container_wall_ms"),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let exit_code = i32_of(step, "exit_code");
+                let signal = i32_of(step, "signal");
+                let last = runs.last();
+                let resource = if verdict != "fault" {
+                    None
+                } else if outputs.get("out_of_memory_limit_bytes").is_some()
+                    || last.is_some_and(|r| r.out_of_memory == Some(true))
+                {
+                    Some(Resource::Memory)
+                } else if last.is_some_and(|r| r.timed_out == Some(true))
+                    || str_of(step, "reason").is_some_and(|r| r.starts_with("time limit:"))
+                {
+                    Some(Resource::Time)
+                } else if exit_code == Some(128) && signal.is_none() {
+                    Some(Resource::Exit128)
+                } else {
+                    None
+                };
+                let peak = u64_of(step, "peak_memory_bytes")
+                    .filter(|p| *p > 0)
+                    .or_else(|| timing.and_then(|t| u64_of(t, "peak_memory_bytes")));
+                Some(StepEvidence {
+                    name: str_of(step, "name")?,
+                    verdict,
+                    exit_code,
+                    signal,
+                    wall_ms: u64_of(step, "wall_ms"),
+                    peak_memory_bytes: peak,
+                    module_replay_mode: str_of(&outputs, "module_replay_mode"),
+                    resource,
+                    runs,
+                })
+            })
+            .collect();
+        let count = |k: &str| {
+            record
+                .get(k)
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u64)
+        };
+        Some(RootEvidence {
+            attempt: u64_of(record, "attempt").and_then(|n| u32::try_from(n).ok()),
+            mode: str_of(record, "mode"),
+            modules: count("modules"),
+            targets: count("targets"),
+            memory_bytes: u64_of(record, "memory_bytes"),
+            steps,
+        })
+    }
+
+    /// Whether the attempt faulted only for want of memory or time: a step faulted, and every step
+    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit. Fewer
+    /// modules in a step need less of both, so the worker may split such a root (ADR 0048,
+    /// decision 8). Any other fault, such as a kernel's exit 1 without a verdict, is not one, and
+    /// neither is an attempt in which a step rejected.
+    pub fn resource_fault(&self) -> bool {
+        let mut faults = self
+            .steps
+            .iter()
+            .filter(|s| s.verdict == "fault")
+            .peekable();
+        faults.peek().is_some()
+            && faults.all(|s| s.resource.is_some())
+            && self.steps.iter().all(|s| s.verdict != "rejected")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -257,6 +435,115 @@ pub(crate) mod tests {
             b(&mut r);
             assert!(!r.valid(), "{r:?}");
         }
+    }
+
+    /// A step as `qed-verify` records it, with the Kubernetes executor's runs.
+    fn step(name: &str, verdict: &str, exit: Option<i32>, runs: &[(u64, Option<i32>)]) -> Value {
+        let attempts: Vec<Value> = runs
+            .iter()
+            .map(|(gib, code)| {
+                serde_json::json!({"memory_limit_bytes": gib << 30, "total_elapsed_ms": 1,
+                    "job_exit_code": code, "job_signal": null, "job_timed_out": false,
+                    "job_out_of_memory": false, "container_wall_ms": 60000})
+            })
+            .collect();
+        serde_json::json!({"idx": 0, "name": name, "verdict": verdict, "exit_code": exit,
+            "signal": null, "wall_ms": 90000, "peak_memory_bytes": 0, "reason": "",
+            "outputs": {"module_replay_mode": "shared",
+                        "kubernetes_timing": {"attempts": attempts, "cpu_ms": null,
+                                              "peak_memory_bytes": null}}})
+    }
+
+    fn root_record(steps: Vec<Value>) -> Value {
+        serde_json::json!({"schema": RECORD_SCHEMA, "mode": "shared", "attempt": 2,
+            "memory_bytes": 16u64 << 30, "modules": ["A", "B", "C"], "targets": ["A", "B"],
+            "steps": steps})
+    }
+
+    /// The root of 15 Dec 2026: lean's kernel step ended with 128 at 10 GiB and again at 16 GiB.
+    #[test]
+    fn a_record_shows_each_run_of_a_step_and_what_ended_it() {
+        let record = root_record(vec![
+            serde_json::json!({"name": "check:library-parts", "verdict": "ok", "outputs": {}}),
+            step("check:modules", "ok", Some(0), &[(10, Some(0))]),
+            step(
+                "kernel:lean",
+                "fault",
+                Some(128),
+                &[(10, Some(128)), (16, Some(128))],
+            ),
+            step("kernel:lean4lean", "skipped", None, &[]),
+        ]);
+        let e = RootEvidence::of(&record).unwrap();
+        assert_eq!(
+            (
+                e.attempt,
+                e.mode.as_deref(),
+                e.modules,
+                e.targets,
+                e.memory_bytes
+            ),
+            (Some(2), Some("shared"), Some(3), Some(2), Some(16 << 30))
+        );
+        let names: Vec<&str> = e.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["check:library-parts", "check:modules", "kernel:lean"]
+        );
+        let k = &e.steps[2];
+        assert_eq!(k.resource, Some(Resource::Exit128));
+        assert_eq!(k.peak_memory_bytes, None, "Kubernetes measures no peak");
+        let limits: Vec<u64> = k.runs.iter().map(|r| r.memory_limit_bytes >> 30).collect();
+        assert_eq!(limits, [10, 16]);
+        assert_eq!(k.runs[1].exit_code, Some(128));
+        assert!(e.resource_fault());
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["steps"][2]["resource"], "exit_128");
+    }
+
+    #[test]
+    fn only_memory_and_time_are_resource_faults() {
+        let mut oom = step("kernel:lean", "fault", None, &[(20, None)]);
+        oom["outputs"]["out_of_memory_limit_bytes"] = serde_json::json!(20u64 << 30);
+        let mut time = step("kernel:lean4lean", "fault", None, &[(10, None)]);
+        time["reason"] = serde_json::json!("time limit: the step did not finish within 1800s");
+        let e = RootEvidence::of(&root_record(vec![oom.clone(), time.clone()])).unwrap();
+        assert_eq!(e.steps[0].resource, Some(Resource::Memory));
+        assert_eq!(e.steps[1].resource, Some(Resource::Time));
+        assert!(e.resource_fault());
+        // An exit 1 without a verdict, or a fault that is anything else, is no resource fault.
+        let crash = step("kernel:lean", "fault", Some(1), &[(10, Some(1))]);
+        assert!(
+            !RootEvidence::of(&root_record(vec![oom.clone(), crash]))
+                .unwrap()
+                .resource_fault()
+        );
+        let mut setup = step("kernel:lean", "fault", None, &[]);
+        setup["reason"] = serde_json::json!("the step could not be run: no such image");
+        assert!(
+            !RootEvidence::of(&root_record(vec![setup]))
+                .unwrap()
+                .resource_fault()
+        );
+        // A pass, or a fail, has no fault to split for.
+        let ok = step("kernel:lean", "ok", Some(0), &[(10, Some(0))]);
+        assert!(
+            !RootEvidence::of(&root_record(vec![ok]))
+                .unwrap()
+                .resource_fault()
+        );
+        let rejected = step("kernel:lean", "rejected", Some(1), &[(10, Some(1))]);
+        assert!(
+            !RootEvidence::of(&root_record(vec![rejected, oom]))
+                .unwrap()
+                .resource_fault()
+        );
+        // A record without steps (an abandoned root, an error on QED's side) gives none.
+        assert_eq!(RootEvidence::of(&serde_json::json!({})), None);
+        assert_eq!(
+            RootEvidence::of(&serde_json::json!({"schema": "qed.library-replay-error/v1"})),
+            None
+        );
     }
 
     #[test]

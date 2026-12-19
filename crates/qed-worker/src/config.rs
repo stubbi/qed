@@ -255,7 +255,92 @@ pub enum LibraryReplaySetting {
         library_image: String,
         mode: qed_verify::library_replay::Mode,
         modules_per_root: usize,
+        tuning: ReplayTuning,
     },
+}
+
+/// How the worker runs a library replay's roots (ADR 0048, decisions 2 and 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayTuning {
+    /// `QED_LIBRARY_REPLAY_MEMORY`: the most a root's step may use on its first, second and third
+    /// attempt, in bytes. A step starts with the step memory and, after it used all of it, runs
+    /// once more with its attempt's amount. A list shorter than three repeats its last amount.
+    pub memory: Vec<u64>,
+    /// `QED_LIBRARY_REPLAY_RUNS`: roots that run at once, each as a run of its own that holds one
+    /// run's room.
+    pub runs: u32,
+}
+
+impl Default for ReplayTuning {
+    /// 10, 16 and 20 GiB, one root at a time. Natively the largest module of v4.33.1-fc-9097e2f9
+    /// measured, `FormalConjectures.ErdosProblems.«231»`, needs 13.2 GiB; under gVisor it ran out
+    /// of 16 GiB (19 Dec 2026). 20 GiB is one run's memory in production and fits a cpx52.
+    fn default() -> Self {
+        ReplayTuning {
+            memory: vec![10 << 30, 16 << 30, 20 << 30],
+            runs: 1,
+        }
+    }
+}
+
+impl ReplayTuning {
+    /// The most roots at once.
+    pub const MAX_RUNS: u32 = 32;
+
+    /// The settings from `QED_LIBRARY_REPLAY_MEMORY` (`10Gi,16Gi,20Gi`: one to three amounts, none
+    /// below the one before) and `QED_LIBRARY_REPLAY_RUNS` (1 to [`Self::MAX_RUNS`]), each
+    /// defaulted when unset.
+    pub fn parse(memory: Option<&str>, runs: Option<&str>) -> anyhow::Result<Self> {
+        let mut tuning = ReplayTuning::default();
+        if let Some(memory) = memory.filter(|m| !m.trim().is_empty()) {
+            let amounts = memory
+                .split(',')
+                .map(|q| {
+                    crate::kube::spec::bytes(q.trim()).map_err(|e| {
+                        anyhow::anyhow!(
+                            "QED_LIBRARY_REPLAY_MEMORY: {:?} is no amount: {e}",
+                            q.trim()
+                        )
+                    })
+                })
+                .collect::<anyhow::Result<Vec<u64>>>()?;
+            anyhow::ensure!(
+                (1..=3).contains(&amounts.len()) && amounts.windows(2).all(|w| w[0] <= w[1]),
+                "QED_LIBRARY_REPLAY_MEMORY is one to three amounts of memory, one for each attempt \
+                 of a root, none below the one before, such as 10Gi,16Gi,20Gi"
+            );
+            anyhow::ensure!(
+                amounts[0] >= 1 << 30,
+                "QED_LIBRARY_REPLAY_MEMORY: give each attempt at least 1Gi"
+            );
+            tuning.memory = amounts;
+        }
+        if let Some(runs) = runs.filter(|r| !r.trim().is_empty()) {
+            tuning.runs = runs
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=Self::MAX_RUNS).contains(n))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "QED_LIBRARY_REPLAY_RUNS is the number of roots that run at once, 1 to {}",
+                        Self::MAX_RUNS
+                    )
+                })?;
+        }
+        Ok(tuning)
+    }
+
+    /// The most a step of a root may use on attempt `attempt` (from 1).
+    pub fn memory_for(&self, attempt: i32) -> u64 {
+        let i = usize::try_from(attempt.max(1) - 1).unwrap_or(0);
+        self.memory[i.min(self.memory.len() - 1)]
+    }
+
+    /// The most a step of any attempt may use.
+    pub fn most(&self) -> u64 {
+        self.memory.last().copied().unwrap_or(0)
+    }
 }
 
 impl LibraryReplaySetting {
@@ -300,6 +385,7 @@ impl LibraryReplaySetting {
             library_image,
             mode,
             modules_per_root,
+            tuning: ReplayTuning::default(),
         })
     }
 }
@@ -730,12 +816,38 @@ impl Config {
         );
         let shared_module_replay =
             SharedModuleReplay::parse(&var("QED_SHARED_MODULE_REPLAY").unwrap_or_default())?;
-        let library_replay =
+        let mut library_replay =
             LibraryReplaySetting::parse(&var("QED_LIBRARY_REPLAY").unwrap_or_default())?;
         anyhow::ensure!(
             library_replay == LibraryReplaySetting::Off || executor == "kube",
             "QED_LIBRARY_REPLAY requires the kube executor"
         );
+        if let LibraryReplaySetting::On { tuning, .. } = &mut library_replay {
+            let memory = var("QED_LIBRARY_REPLAY_MEMORY").filter(|m| !m.trim().is_empty());
+            *tuning =
+                ReplayTuning::parse(memory.as_deref(), var("QED_LIBRARY_REPLAY_RUNS").as_deref())?;
+            // A root's steps share the run's memory on one node, and the kube executor gives a
+            // step no more (`kube::spec::JobSettings::most_memory_of`), as it reads the settings.
+            let run_memory = var("QED_RUN_MEMORY")
+                .or_else(|| var("QED_STEP_MEMORY"))
+                .unwrap_or_else(|| "14Gi".into());
+            let run = crate::kube::spec::bytes(&run_memory)
+                .map_err(|e| anyhow::anyhow!("QED_RUN_MEMORY is {run_memory:?}: {e}"))?;
+            if memory.is_some() {
+                anyhow::ensure!(
+                    tuning.most() <= run,
+                    "QED_LIBRARY_REPLAY_MEMORY asks for up to {} MiB, more than a run's memory \
+                     (QED_RUN_MEMORY, {run_memory}), which a root's steps share on one node; \
+                     lower it, or raise QED_RUN_MEMORY and the LimitRange of qed-verify",
+                    tuning.most() >> 20
+                );
+            } else {
+                // The defaults, within the run's memory.
+                for m in &mut tuning.memory {
+                    *m = (*m).min(run);
+                }
+            }
+        }
         let replay_memory_canary = match var("QED_REPLAY_MEMORY_CANARY").as_deref() {
             None => false,
             Some("5Gi") => {
@@ -1161,6 +1273,7 @@ mod tests {
                 library_image: format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
                 mode: qed_verify::library_replay::Mode::PerModule,
                 modules_per_root: 40,
+                tuning: ReplayTuning::default(),
             }
         );
         for bad in [
@@ -1189,6 +1302,78 @@ mod tests {
             config("local").is_err(),
             "the replay runs only in the cluster"
         );
+    }
+
+    #[test]
+    fn the_replay_memory_is_one_amount_per_attempt_within_a_runs_memory() {
+        let t = |m: Option<&str>, r: Option<&str>| ReplayTuning::parse(m, r);
+        assert_eq!(t(None, None).unwrap(), ReplayTuning::default());
+        assert_eq!(t(Some(""), Some(" ")).unwrap(), ReplayTuning::default());
+        let got = t(Some("8Gi, 12Gi"), Some("6")).unwrap();
+        assert_eq!(got.memory, [8 << 30, 12 << 30]);
+        assert_eq!(got.runs, 6);
+        // By attempt; a shorter list repeats its last amount.
+        assert_eq!(
+            (1..=4).map(|a| got.memory_for(a) >> 30).collect::<Vec<_>>(),
+            [8, 12, 12, 12]
+        );
+        let d = ReplayTuning::default();
+        assert_eq!(
+            (0..=3).map(|a| d.memory_for(a) >> 30).collect::<Vec<_>>(),
+            [10, 10, 16, 20]
+        );
+        assert_eq!(d.most(), 20 << 30);
+        for bad in [
+            "10Gi,8Gi",
+            "1Gi,2Gi,3Gi,4Gi",
+            "10Gi,,16Gi",
+            "512Mi",
+            "ten",
+            "10Xi",
+        ] {
+            assert!(t(Some(bad), None).is_err(), "{bad}");
+        }
+        for bad in ["0", "33", "-1", "two"] {
+            assert!(t(None, Some(bad)).is_err(), "{bad}");
+        }
+
+        let digest = "ab".repeat(32);
+        let config = |memory: Option<&str>, run: Option<&str>| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_EXECUTOR" => Some("kube".into()),
+                "QED_LIBRARY_REPLAY" => Some(format!("v4.33.1-fc-9097e2f9:{digest}:shared:64")),
+                "QED_LIBRARY_REPLAY_MEMORY" => memory.map(str::to_owned),
+                "QED_LIBRARY_REPLAY_RUNS" => Some("8".into()),
+                "QED_STEP_MEMORY" => Some("10Gi".into()),
+                "QED_RUN_MEMORY" => run.map(str::to_owned),
+                _ => None,
+            })
+        };
+        // Production: a step memory of 10 GiB and a run memory of 20 GiB.
+        let c = config(None, Some("20Gi")).unwrap();
+        let LibraryReplaySetting::On { tuning, .. } = &c.library_replay else {
+            panic!("on")
+        };
+        assert_eq!(
+            tuning,
+            &ReplayTuning {
+                runs: 8,
+                ..ReplayTuning::default()
+            }
+        );
+        // An attempt may not ask for more than a run's memory, which its steps share on a node:
+        // the defaults are bounded by it, a setting that asks for more is refused.
+        let c = config(None, None).unwrap();
+        let LibraryReplaySetting::On { tuning, .. } = &c.library_replay else {
+            panic!("on")
+        };
+        assert_eq!(tuning.memory, [10 << 30; 3]);
+        let e = config(Some("10Gi,16Gi"), None).unwrap_err().to_string();
+        assert!(e.contains("more than a run's memory"), "{e}");
+        assert!(config(Some("10Gi"), None).is_ok());
+        assert!(config(Some("10Gi,24Gi"), Some("20Gi")).is_err());
+        assert!(config(Some("10Gi,16Gi,20Gi"), Some("20Gi")).is_ok());
     }
 
     #[test]

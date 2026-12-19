@@ -6,8 +6,11 @@
 //! a worker whose lease ran out writes nothing. A wait for room puts the row back without using an
 //! attempt, and so do the first [`MAX_INTERRUPTIONS`] runs of a root cut off for a reason outside
 //! it. A pass or a fail is final; a fault is tried again after a backoff until [`MAX_ATTEMPTS`]
-//! attempts ran.
+//! attempts ran. A root of several targets that ran out of memory or time is split into halves
+//! ([`split`], `migrations/0435_library_replay_resilience.sql`), and the worker writes what it
+//! plans for the image ([`write_plan`]) for the status.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -139,8 +142,8 @@ pub async fn heartbeat(
 }
 
 /// End a running root with its record: `pass`, `fail` or `fault`. A fault waits 30 s, doubling
-/// with each attempt up to an hour, before it may be claimed again. False when the lease was lost,
-/// and nothing is written.
+/// with each attempt up to an hour, before it may be claimed again. The root's waits for room
+/// start again from the shortest. False when the lease was lost, and nothing is written.
 pub async fn finish(
     pool: &PgPool,
     run_id: Uuid,
@@ -158,7 +161,7 @@ pub async fn finish(
     let r = sqlx::query(
         "update library_replays set state = $3, reason = nullif($4, ''), record_sha256 = $5,
                 record = $6, finished_at = now(), updated_at = now(), worker = null,
-                lease_expires_at = null,
+                lease_expires_at = null, room_waits = 0,
                 run_after = case when $3 = 'fault'
                     then now() + make_interval(secs => least(3600, 30 * power(2, greatest(attempts, 1) - 1)))
                     else run_after end
@@ -175,8 +178,19 @@ pub async fn finish(
     Ok(r.rows_affected() == 1)
 }
 
-/// Put a running root back without using its attempt: the cluster had no room for it, or its
-/// worker is stopping. It may be claimed again after `after_secs`.
+/// The longest a root waits for room before it is claimed again: each wait since its last record
+/// doubles the one before, from the `after_secs` its caller gives.
+pub const MAX_ROOM_WAIT_SECS: i64 = 15 * 60;
+
+/// How long the next wait for room of a root that waited `room_waits` times since its last record
+/// lasts: `after_secs` doubled for each, at most [`MAX_ROOM_WAIT_SECS`].
+const ROOM_WAIT: &str = "least(greatest($4::float8, 0) * power(2, least(room_waits, 16)),
+                              greatest($4::float8, $5::float8))";
+
+/// Put a running root back without using its attempt: the cluster had no room for it. It may be
+/// claimed again after `after_secs`, doubled for each wait for room since its last record, up to
+/// [`MAX_ROOM_WAIT_SECS`], so that a root the cluster has no room for asks less and less often.
+/// The root keeps the replay's room while it waits (ADR 0048, decision 9).
 pub async fn put_back(
     pool: &PgPool,
     run_id: Uuid,
@@ -185,16 +199,18 @@ pub async fn put_back(
     after_secs: i64,
 ) -> anyhow::Result<bool> {
     let why: String = why.chars().take(4000).collect();
-    let r = sqlx::query(
+    let r = sqlx::query(&format!(
         "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
                 reason = $3, worker = null, lease_expires_at = null,
-                run_after = now() + make_interval(secs => $4), updated_at = now()
-         where run_id = $1 and worker = $2 and state = 'running'",
-    )
+                run_after = now() + make_interval(secs => {ROOM_WAIT}),
+                room_waits = room_waits + 1, updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running'"
+    ))
     .bind(run_id)
     .bind(worker)
     .bind(&why)
     .bind(after_secs.max(0) as f64)
+    .bind(MAX_ROOM_WAIT_SECS as f64)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)
@@ -202,8 +218,9 @@ pub async fn put_back(
 
 /// Put a running root back after the cluster had no room for a step's retry with more memory than
 /// a step asks for. That says nothing about the root, so it uses no attempt while the root has
-/// interruptions left ([`MAX_INTERRUPTIONS`]), and counts as one. False when the root has none
-/// left, or is no longer this worker's: the run then ends with its record.
+/// interruptions left ([`MAX_INTERRUPTIONS`]), and counts as one. It waits as [`put_back`] does.
+/// False when the root has none left, or is no longer this worker's: the run then ends with its
+/// record.
 pub async fn put_back_interrupted(
     pool: &PgPool,
     run_id: Uuid,
@@ -212,17 +229,19 @@ pub async fn put_back_interrupted(
     after_secs: i64,
 ) -> anyhow::Result<bool> {
     let why: String = why.chars().take(4000).collect();
-    let r = sqlx::query(
+    let r = sqlx::query(&format!(
         "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
                 interruptions = interruptions + 1,
                 reason = $3, worker = null, lease_expires_at = null,
-                run_after = now() + make_interval(secs => $4), updated_at = now()
-         where run_id = $1 and worker = $2 and state = 'running' and interruptions < $5",
-    )
+                run_after = now() + make_interval(secs => {ROOM_WAIT}),
+                room_waits = room_waits + 1, updated_at = now()
+         where run_id = $1 and worker = $2 and state = 'running' and interruptions < $6"
+    ))
     .bind(run_id)
     .bind(worker)
     .bind(&why)
     .bind(after_secs.max(0) as f64)
+    .bind(MAX_ROOM_WAIT_SECS as f64)
     .bind(MAX_INTERRUPTIONS)
     .execute(pool)
     .await?;
@@ -327,6 +346,15 @@ pub struct RootRow {
     /// Runs of the root cut off without a record ([`MAX_INTERRUPTIONS`]).
     pub interruptions: i32,
     pub claimable: bool,
+    /// Running under a lease that has not run out.
+    pub live: bool,
+    /// Waits for room since its last record ([`put_back`]).
+    pub room_waits: i32,
+    /// The record of a fault, which says whether the root may be split; `None` in any other
+    /// state.
+    pub fault_record: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 pub async fn roots(
@@ -339,7 +367,10 @@ pub async fn roots(
                 run_after <= now()
                   and ((state in ('waiting', 'fault') and attempts < $3)
                        or (state = 'running' and lease_expires_at < now()
-                           and (interruptions < $4 or attempts < $3))) as claimable
+                           and (interruptions < $4 or attempts < $3))) as claimable,
+                state = 'running' and lease_expires_at >= now() as live,
+                room_waits, case when state = 'fault' then record end as fault_record,
+                created_at, finished_at
          from library_replays where image_sha256 = $1 and kernels_sha256 = $2
          order by root, modules_sha256",
     )
@@ -362,9 +393,119 @@ pub async fn roots(
                 attempts: r.try_get("attempts")?,
                 interruptions: r.try_get("interruptions")?,
                 claimable: r.try_get("claimable")?,
+                live: r.try_get("live")?,
+                room_waits: r.try_get("room_waits")?,
+                fault_record: r.try_get("fault_record")?,
+                created_at: r.try_get("created_at")?,
+                finished_at: r.try_get("finished_at")?,
             })
         })
         .collect()
+}
+
+/// Record that the faulted root `(root, modules_sha256)` of the replay is split into its halves
+/// (ADR 0048, decision 8). Its row must exist. Writing it again changes nothing. Returns whether
+/// this call recorded it.
+pub async fn split(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+    root: &str,
+    modules_sha256: &str,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let reason: String = reason.chars().take(4000).collect();
+    let r = sqlx::query(
+        "insert into library_replay_splits
+            (image_sha256, kernels_sha256, root, modules_sha256, reason)
+         select image_sha256, kernels_sha256, root, modules_sha256, $5 from library_replays
+         where image_sha256 = $1 and kernels_sha256 = $2 and root = $3 and modules_sha256 = $4
+           and state = 'fault'
+         on conflict do nothing",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .bind(root)
+    .bind(modules_sha256)
+    .bind(&reason)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// The roots of the replay that were split, each as its name and the SHA-256 of its modules.
+pub async fn splits(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select root, modules_sha256 from library_replay_splits
+         where image_sha256 = $1 and kernels_sha256 = $2",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// What the worker plans for an image under one key, and where the replay stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan<'a> {
+    pub image_sha256: &'a str,
+    pub kernels_sha256: &'a str,
+    pub environment_id: &'a str,
+    pub mode: &'a str,
+    pub modules_per_root: i32,
+    pub runs: i32,
+    pub memory_bytes: Vec<i64>,
+    pub modules: i32,
+    pub roots: i32,
+    pub split: i32,
+    pub left_roots: i32,
+    /// `[{"root", "modules_sha256", "why"}]` for each root that faulted for good.
+    pub stuck: Value,
+    /// `pending`, `stalled`, `stuck`, `failed` or `sealed`.
+    pub state: &'a str,
+    pub started_at: Option<DateTime<Utc>>,
+    pub progress_at: Option<DateTime<Utc>>,
+}
+
+/// Write the worker's plan for the image under its key, replacing the one before.
+pub async fn write_plan(pool: &PgPool, p: &Plan<'_>) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into library_replay_plans
+            (image_sha256, kernels_sha256, environment_id, mode, modules_per_root, runs,
+             memory_bytes, modules, roots, split, left_roots, stuck, state, started_at,
+             progress_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
+         on conflict (image_sha256, kernels_sha256) do update set
+            environment_id = excluded.environment_id, mode = excluded.mode,
+            modules_per_root = excluded.modules_per_root, runs = excluded.runs,
+            memory_bytes = excluded.memory_bytes, modules = excluded.modules,
+            roots = excluded.roots, split = excluded.split, left_roots = excluded.left_roots,
+            stuck = excluded.stuck, state = excluded.state, started_at = excluded.started_at,
+            progress_at = excluded.progress_at, updated_at = now()",
+    )
+    .bind(p.image_sha256)
+    .bind(p.kernels_sha256)
+    .bind(p.environment_id)
+    .bind(p.mode)
+    .bind(p.modules_per_root)
+    .bind(p.runs)
+    .bind(&p.memory_bytes)
+    .bind(p.modules)
+    .bind(p.roots)
+    .bind(p.split)
+    .bind(p.left_roots)
+    .bind(&p.stuck)
+    .bind(p.state)
+    .bind(p.started_at)
+    .bind(p.progress_at)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// A replay set [`seal`] returned, and whether that call stored it.

@@ -1828,6 +1828,42 @@ fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
         .collect()
 }
 
+fn replay_evidence(e: &qed_core::library_replay::RootEvidence) -> r::LibraryReplayEvidence {
+    r::LibraryReplayEvidence {
+        attempt: e.attempt,
+        mode: e.mode.clone(),
+        modules: e.modules,
+        targets: e.targets,
+        memory_bytes: e.memory_bytes,
+        steps: e
+            .steps
+            .iter()
+            .map(|s| r::LibraryReplayStep {
+                name: s.name.clone(),
+                verdict: s.verdict.clone(),
+                exit_code: s.exit_code,
+                signal: s.signal,
+                wall_ms: s.wall_ms,
+                peak_memory_bytes: s.peak_memory_bytes,
+                module_replay_mode: s.module_replay_mode.clone(),
+                resource: s.resource.map(|r| r.as_str().to_string()),
+                runs: s
+                    .runs
+                    .iter()
+                    .map(|r| r::LibraryReplayStepRun {
+                        memory_limit_bytes: r.memory_limit_bytes,
+                        exit_code: r.exit_code,
+                        signal: r.signal,
+                        out_of_memory: r.out_of_memory,
+                        timed_out: r.timed_out,
+                        container_wall_ms: r.container_wall_ms,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
 fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
     let c = &i.current;
     r::LibraryReplay {
@@ -1851,8 +1887,38 @@ fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
                     started_at: util::rfc3339(&n.started_at),
                     finished_at: n.finished_at.as_ref().map(util::rfc3339),
                     updated_at: util::rfc3339(&n.updated_at),
+                    modules: n.modules,
+                    room_waits: n.room_waits,
+                    run_after: util::rfc3339(&n.run_after),
+                    split: n.split,
+                    stuck: n.stuck.clone(),
+                    evidence: n.evidence.as_ref().map(replay_evidence),
                 })
                 .collect(),
+            plan: c.plan.as_ref().map(|p| r::LibraryReplayPlan {
+                state: p.state.clone(),
+                mode: p.mode.clone(),
+                modules_per_root: p.modules_per_root,
+                runs: p.runs,
+                memory_bytes: p.memory_bytes.clone(),
+                modules: p.modules,
+                roots: p.roots,
+                split: p.split,
+                left: p.left,
+                stuck: p
+                    .stuck
+                    .iter()
+                    .map(|s| r::LibraryReplayStuckRoot {
+                        root: s.root.clone(),
+                        why: s.why.clone(),
+                    })
+                    .collect(),
+                stuck_count: p.stuck_count,
+                started_at: p.started_at.as_ref().map(util::rfc3339),
+                progress_at: p.progress_at.as_ref().map(util::rfc3339),
+                updated_at: util::rfc3339(&p.updated_at),
+            }),
+            held_jobs: c.held_jobs,
         },
         older: i
             .older
