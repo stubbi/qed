@@ -105,6 +105,11 @@ jobs:
               | tee "$RUNNER_TEMP/out/course-$environment.txt"
           done
 
+      # The runner's own tools live under /opt too; its post steps need them back.
+      - name: Give /opt back to the runner
+        if: ${{ always() }}
+        run: if mountpoint -q /opt; then sudo umount --lazy /opt; fi
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
