@@ -1,0 +1,130 @@
+{
+ "id": "v4.37.1-core",
+ "toolchain": "leanprover/lean4:v4.37.1",
+ "toolchain_dir": "/opt/lean/v4.37.1",
+ "lean_path": [],
+ "packages": {},
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake"
+ ],
+ "exporter": "/opt/qed-export/v4.37.1/bin/qed-export",
+ "reference": "/opt/qed/environments/reference-v4.37.1.json",
+ "kernel_profile": "v4.37-four",
+ "kernels": [
+  {
+   "name": "lean-default",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean",
+   "own": true,
+   "reader": "lean4export"
+  },
+  {
+   "name": "lean-paranoid",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean",
+   "own": true,
+   "reader": "lean4export"
+  },
+  {
+   "name": "nanoda",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "0.4.31",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "nanoda",
+   "own": false,
+   "reader": "nanoda"
+  },
+  {
+   "name": "con-ron",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1",
+   "version": "4.37.1",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-ron"
+  },
+  {
+   "name": "lean4lean-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1, whose lean4lean is Kha/lean4lean lean4-bundle-4.35 (456abe5), built on nightly-2026-09-06",
+   "version": "456abe5",
+   "counts": false,
+   "note": "advisory: the lean4lean that Lean v4.37.1 ships is not built for v4.37.1 and lacks lean4lean's fixes ba5cc53 and 8a3735a; no lean4lean commit targets v4.37",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean4lean",
+   "own": false,
+   "reader": "lean4export"
+  },
+  {
+   "name": "con-leche-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1, whose con-leche is leanprover/con-leche b399852, written for v4.36.0",
+   "version": "b399852",
+   "counts": false,
+   "note": "advisory: the con-leche that Lean v4.37.1 ships was written for v4.36.0, and no con-leche commit targets v4.37.1",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-leche"
+  }
+ ],
+ "comparator": {
+  "lake": "/opt/lean/v4.37.1/bin/lake",
+  "toolchain_dir": "/opt/lean/v4.37.1",
+  "from": "leanprover/lean4:v4.37.1",
+  "counts": true,
+  "note": ""
+ }
+}

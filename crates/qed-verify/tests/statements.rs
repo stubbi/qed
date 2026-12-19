@@ -29,8 +29,9 @@ fn exported(env: &Environment, module: &str, source: &Path) -> (Export, Vec<Desc
         .unwrap();
     assert!(
         st.status.success(),
-        "{}",
-        String::from_utf8_lossy(&st.stdout)
+        "{}{}",
+        String::from_utf8_lossy(&st.stdout),
+        String::from_utf8_lossy(&st.stderr)
     );
     let described = dir.path().join("describe.jsonl");
     let out = std::process::Command::new(&env.exporter)
@@ -290,7 +291,12 @@ fn reads_back(env: &Environment, listed: &[qed_verify::analysis::Listed]) {
         .env("PATH", &path)
         .output()
         .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
     let mut check = String::from(
         "import Stmt\nimport Lean\nopen Lean Elab Command Term Meta\nuniverse u\n\
          set_option linter.unusedVariables false\n\

@@ -56,8 +56,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # Release tarballs, checked against the SHA-256 measured when the pin moved.
 ARG LEAN_4_33_1_SHA256=890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235
+ARG LEAN_4_35_0_SHA256=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
 ARG LEAN_4_36_0_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
-RUN for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}"; do \
+ARG LEAN_4_37_1_SHA256=dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+RUN for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.35.0:${LEAN_4_35_0_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}" \
+             "4.37.1:${LEAN_4_37_1_SHA256}"; do \
       ver="${v%%:*}"; sum="${v##*:}"; \
       curl -fsSL -o /tmp/lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v${ver}/lean-${ver}-linux.tar.zst"; \
       echo "${sum}  /tmp/lean.tar.zst" | sha256sum -c -; \
@@ -65,14 +68,17 @@ RUN for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}"; do \
       rm /tmp/lean.tar.zst; \
     done
 COPY deploy/lean /src/deploy/lean
-# lean4export at v4.33.0 for toolchains before v4.36; lean4lean at the last commit for v4.33, with
-# its fixes to inductive types (ba5cc53) and to the size of Nat numerals (8a3735a, stubbi/qed#298).
+# lean4export at v4.33.0 for v4.33.1, the one toolchain here before v4.35, which bundles its exporter;
+# lean4lean at the last commit for v4.33, with its fixes to inductive types (ba5cc53) and to the size
+# of Nat numerals (8a3735a, stubbi/qed#298).
 ARG LEAN4EXPORT_COMMIT=15f6055e299ad5b89345e533cc2192f4cc00f659
 ARG LEAN4LEAN_COMMIT=8a3735aa0b6674445a04ec48a75fdbdd3343020a
 RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export; \
     git -C /src/lean4export checkout --quiet "${LEAN4EXPORT_COMMIT}"; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
-    PATH="/opt/lean/v4.36.0/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.36.0 /opt/qed-export/v4.36.0; \
+    for ver in 4.35.0 4.36.0 4.37.1; do \
+      PATH="/opt/lean/v${ver}/bin:$PATH" sh /src/deploy/lean/build.sh "leanprover/lean4:v${ver}" "/opt/qed-export/v${ver}"; \
+    done; \
     rm -rf /src/lean4export
 # The held private import observer is built only for the exact v4.33.1 pin.
 # It is not a kernel, and no environment descriptor selects it.
@@ -102,6 +108,59 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     sha256sum bin/*; \
     rm -rf .git
 
+# lean4lean for v4.35.0: the last commit whose lean-toolchain is v4.35.0, which has ba5cc53 and
+# 8a3735a, with the export reader (`--import`) of digama0's branch arena-v4.35.0 (396a638), kept as
+# deploy/lean/lean4lean-v4.35.0-reader.patch and checked against its SHA-256. That commit adds the
+# reader to b73a4e7, the first commit on v4.35.0, and the three files it changes are the same at
+# b73a4e7 and at the pinned commit: the build checks this and applies the patch. The first step
+# fetches the source and the packages at the commits its manifest names (batteries, and lean4export
+# for the reader), and prints them; the build then runs without a network and stops unless the
+# binary has the SHA-256 measured when a pin moved (deploy/verify/keyed-binaries.sha256 names it
+# too). The lean4lean that Lean v4.35.0, v4.36.0 and v4.37.1 ship is built from Kha/lean4lean
+# (lean4-bundle-4.35) on nightly-2026-09-06, without either fix (docs/verification.md, "Kernels
+# per toolchain").
+ARG LEAN4LEAN_V4_35_0_COMMIT=b3ad4b39d94526395d2f39682208c7bd6fb0c1f3
+ARG LEAN4LEAN_V4_35_0_READER_BASE=b73a4e74c5a6ac59800d64c08f79d3f3b746dd0c
+ARG LEAN4LEAN_V4_35_0_READER_SHA256=0154be7acec955d9cd4939c6ff5cb5622a84ae0c585899ecf5580bb3b98f1e15
+ARG LEAN4LEAN_V4_35_0_SHA256=8abeb55e4a93339d0a5f879833246cb48eca71e34cd963085f12a5f34abcf59c
+WORKDIR /opt/lean4lean/v4.35.0
+RUN git clone --quiet https://github.com/digama0/lean4lean .; \
+    git checkout --quiet "${LEAN4LEAN_V4_35_0_COMMIT}"; \
+    test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0; \
+    echo "${LEAN4LEAN_V4_35_0_READER_SHA256}  /src/deploy/lean/lean4lean-v4.35.0-reader.patch" | sha256sum -c -; \
+    git diff --quiet "${LEAN4LEAN_V4_35_0_READER_BASE}" HEAD -- Main.lean lakefile.toml lake-manifest.json; \
+    git apply /src/deploy/lean/lean4lean-v4.35.0-reader.patch; \
+    PATH="/opt/lean/v4.35.0/bin:$PATH" lake env true; \
+    for p in .lake/packages/*; do echo "${p##*/} $(git -C "$p" rev-parse HEAD)"; done
+RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build lean4lean; \
+    install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
+    echo "${LEAN4LEAN_V4_35_0_SHA256}  bin/lean4lean" | sha256sum -c -; \
+    rm -rf .git
+
+# con-leche for v4.35.0: QED's own build of c11cd43, the last con-leche commit whose lean-toolchain
+# is v4.35.0, with v4.35.0's Lean and the command Lean's own build uses (`lake build con-leche`).
+# ADR 0052, decision 3: a kernel counts on a release only when it was built for it. The con-leche
+# that Lean v4.35.0 ships is c11cd43's ancestor 67f0463, written for v4.35.0-rc3, and v4.37.1's is
+# b399852, written for v4.36.0; both are advisory there (docs/verification.md, "Kernels per
+# toolchain"). con-leche requires no package, so the build runs without a network after the
+# fetch, and stops unless the binary has the SHA-256 measured when a pin moved
+# (deploy/verify/keyed-binaries.sha256 names it too). The source is removed after the build. The
+# binary goes in /opt/qed-export/v4.35.0/bin with QED's other builds for the release: the cloud
+# worker mounts each top-level directory of /opt on its own, and a new one needs a mount there first
+# (scripts/tests/test_library_recipe.py, CLOUD_WORKER_OPT_DIRS).
+ARG CON_LECHE_V4_35_0_COMMIT=c11cd433a330e1e397172454553b684d471e725d
+ARG CON_LECHE_V4_35_0_SHA256=2be093a3cc3f821a618376eedee603e4c8d57abad2744a3f4ede3bd4239be2ad
+WORKDIR /src/con-leche
+RUN git clone --quiet https://github.com/leanprover/con-leche .; \
+    git checkout --quiet "${CON_LECHE_V4_35_0_COMMIT}"; \
+    test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0; \
+    test "$(tr -d ' \n' < lake-manifest.json | grep -o '"packages":\[[^]]*\]')" = '"packages":[]'
+RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build con-leche; \
+    install -D -m 0755 .lake/build/bin/con-leche /opt/qed-export/v4.35.0/bin/con-leche; \
+    echo "${CON_LECHE_V4_35_0_SHA256}  /opt/qed-export/v4.35.0/bin/con-leche" | sha256sum -c -; \
+    rm -rf /src/con-leche
+WORKDIR /opt/qed-export/v4.35.0
+
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
 # produce. The worker reads them, with the toolchains, from this image's /opt
@@ -115,9 +174,13 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
     done; \
-    qed-verify toolchain-manifest --root /opt/lean/v4.33.1 \
-      --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
-      --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
+    for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.35.0:${LEAN_4_35_0_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}" \
+             "4.37.1:${LEAN_4_37_1_SHA256}"; do \
+      ver="${v%%:*}"; sum="${v##*:}"; \
+      qed-verify toolchain-manifest --root "/opt/lean/v${ver}" \
+        --release "leanprover/lean4:v${ver}" --distribution-sha256 "${sum}" \
+        --os linux --architecture amd64 --out "/opt/qed/environments/toolchain-v${ver}.json"; \
+    done
 
 FROM debian
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -136,17 +199,25 @@ RUN apt-get update \
  && rm "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" \
  && [[ "$(bwrap --version)" == "bubblewrap ${BUBBLEWRAP_VERSION%%-*}" && ! -u /usr/bin/bwrap ]] \
  && rm -rf /var/lib/apt/lists/*
-# Separate toolchain layers: a new version must not make nodes pull the other one again.
+# One layer per toolchain: a new version must not make nodes pull the others again.
 COPY --from=lean /opt/lean/v4.33.1 /opt/lean/v4.33.1
+COPY --from=lean /opt/lean/v4.35.0 /opt/lean/v4.35.0
 COPY --from=lean /opt/lean/v4.36.0 /opt/lean/v4.36.0
+COPY --from=lean /opt/lean/v4.37.1 /opt/lean/v4.37.1
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
 COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report
+COPY --from=lean /opt/qed-export/v4.35.0/bin/qed-export /opt/qed-export/v4.35.0/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.35.0/bin/qed-modcheck /opt/qed-export/v4.35.0/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
+COPY --from=lean /opt/qed-export/v4.37.1/bin/qed-export /opt/qed-export/v4.37.1/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.37.1/bin/qed-modcheck /opt/qed-export/v4.37.1/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
+COPY --from=lean /opt/lean4lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean
+COPY --from=lean /opt/qed-export/v4.35.0/bin/con-leche /opt/qed-export/v4.35.0/bin/con-leche
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify

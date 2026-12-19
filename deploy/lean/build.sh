@@ -3,11 +3,13 @@
 #
 #   deploy/lean/build.sh <toolchain, e.g. leanprover/lean4:v4.36.0> <out dir> [<lean4export checkout>]
 #
-# From v4.36 the toolchain ships the exporter library (`LeanExport`); before it, the library comes
+# From v4.35 the toolchain ships the exporter library (`LeanExport`); before it, the library comes
 # from leanprover/lean4export at the tag of the same release (pass its checkout as the third
-# argument; the Dockerfile clones it at a pinned commit). The results are <out dir>/bin/qed-export
-# and <out dir>/bin/qed-modcheck, the module check and root writer of the module-replay profile.
-# Before v4.36 there is also <out dir>/bin/qed-leanchecker: the toolchain's own LeanChecker.lean
+# argument; the Dockerfile clones it at a pinned commit). v4.35.0's LeanExport/Basic.lean, the
+# module qed-export imports, is the file v4.36.0 and v4.37.1 ship. The results are
+# <out dir>/bin/qed-export and <out dir>/bin/qed-modcheck, the module check and root writer of the
+# module-replay profile.
+# Before v4.35 there is also <out dir>/bin/qed-leanchecker: the toolchain's own LeanChecker.lean
 # with the module lookup and the shared import of deploy/lean/replay, which these toolchains'
 # profiles replay modules with (docs/decisions/0022-module-lookup-without-a-scan.md,
 # 0026-kernel-replay-imports-once.md).
@@ -21,7 +23,7 @@ minor=$(printf '%s' "$toolchain" | sed -n 's/.*:v4\.\([0-9]*\)\..*/\1/p')
 mkdir -p "$out"
 cd "$out"
 printf '%s\n' "$toolchain" > lean-toolchain
-if [ "$minor" -ge 36 ]; then
+if [ "$minor" -ge 35 ]; then
   sed -e 's/@IMPORTS@/import LeanExport.Basic/' -e 's/@OPEN@/LeanExport/' "$here/qed-export/QedExport.lean.in" > QedExport.lean
   cat > lakefile.toml <<'EOF'
 name = "qedexport"
@@ -37,7 +39,7 @@ name = "qed-modcheck"
 root = "QedModcheck"
 EOF
 else
-  [ -n "$export_src" ] || { echo "toolchains before v4.36 need a lean4export checkout" >&2; exit 2; }
+  [ -n "$export_src" ] || { echo "toolchains before v4.35 need a lean4export checkout" >&2; exit 2; }
   sed -e 's/@IMPORTS@/import Export/' -e 's/@OPEN@//' "$here/qed-export/QedExport.lean.in" > QedExport.lean
   mkdir -p Export
   cp "$export_src/Export.lean" .

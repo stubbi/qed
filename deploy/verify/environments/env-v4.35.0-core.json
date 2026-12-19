@@ -1,0 +1,167 @@
+{
+ "id": "v4.35.0-core",
+ "toolchain": "leanprover/lean4:v4.35.0",
+ "toolchain_dir": "/opt/lean/v4.35.0",
+ "lean_path": [],
+ "packages": {},
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake"
+ ],
+ "exporter": "/opt/qed-export/v4.35.0/bin/qed-export",
+ "reference": "/opt/qed/environments/reference-v4.35.0.json",
+ "kernel_profile": "v4.35-five",
+ "kernels": [
+  {
+   "name": "lean-default",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0",
+   "version": "4.35.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "lean",
+   "own": true,
+   "reader": "lean4export"
+  },
+  {
+   "name": "lean-paranoid",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0",
+   "version": "4.35.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "lean",
+   "own": true,
+   "reader": "lean4export"
+  },
+  {
+   "name": "nanoda",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.35.0",
+   "version": "0.4.19",
+   "counts": false,
+   "note": "advisory: nanoda 0.4.19 was killed at 14.4 GB on Lean's own library and lacks nanoda_lib's fixes 14a85b7, 2dbe93c and c1155e8",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "nanoda",
+   "own": false,
+   "reader": "nanoda"
+  },
+  {
+   "name": "lean4lean",
+   "input": "export",
+   "argv": [
+    "/opt/lean4lean/v4.35.0/bin/lean4lean",
+    "--config:whnf=1000000000",
+    "--config:lazyDelta=1000000000",
+    "--import",
+    "{export}"
+   ],
+   "from": "digama0/lean4lean@b3ad4b3 with the export reader of 396a638 (arena-v4.35.0), built with v4.35.0",
+   "version": "b3ad4b3",
+   "counts": true,
+   "note": "lean4lean, built for v4.35.0 at its last commit on that toolchain",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "lean4lean",
+   "own": false,
+   "reader": "lean4export"
+  },
+  {
+   "name": "con-leche",
+   "input": "export",
+   "argv": [
+    "/opt/qed-export/v4.35.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/con-leche@c11cd43, built with v4.35.0",
+   "version": "c11cd43",
+   "counts": true,
+   "note": "con-leche, built for v4.35.0 at its last commit on that toolchain",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-leche"
+  },
+  {
+   "name": "con-ron",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0",
+   "version": "4.35.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-ron"
+  },
+  {
+   "name": "lean4lean-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0, whose lean4lean is Kha/lean4lean lean4-bundle-4.35 (456abe5), built on nightly-2026-09-06",
+   "version": "456abe5",
+   "counts": false,
+   "note": "advisory: the lean4lean that Lean v4.35.0 ships is not built for v4.35.0 and lacks lean4lean's fixes ba5cc53 and 8a3735a",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "lean4lean",
+   "own": false,
+   "reader": "lean4export"
+  },
+  {
+   "name": "con-leche-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0, whose con-leche is leanprover/con-leche 67f0463, written for v4.35.0-rc3",
+   "version": "67f0463",
+   "counts": false,
+   "note": "advisory: the con-leche that Lean v4.35.0 ships was written for v4.35.0-rc3, not v4.35.0; QED's own build of c11cd43 counts instead",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-leche"
+  }
+ ],
+ "comparator": {
+  "lake": "/opt/lean/v4.35.0/bin/lake",
+  "toolchain_dir": "/opt/lean/v4.35.0",
+  "from": "leanprover/lean4:v4.35.0",
+  "counts": true,
+  "note": ""
+ }
+}

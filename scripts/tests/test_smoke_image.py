@@ -15,6 +15,7 @@ from support import ROOT
 COMMIT = "a" * 40
 BUBBLEWRAP = re.search(r"^ARG BUBBLEWRAP_VERSION=(\S+)$", (ROOT / "deploy/verify/Dockerfile").read_text(), re.M)[1]
 TAG = "main-20261207000000-aaaaaaa"
+CORE_ENVS = ("v4.37.1-core", "v4.36.0-core", "v4.35.0-core", "v4.33.1-core")
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -101,8 +102,8 @@ class SmokeVerify(unittest.TestCase):
         result = self.smoke(SMOKE_JOBS="3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         runs = self.intervals()
-        self.assertEqual(len(runs), 8)
-        self.assertEqual(sorted(runs)[:2], ["pair-v4.33.1-core", "pair-v4.36.0-core"])
+        self.assertEqual(len(runs), 16)
+        self.assertEqual(sorted(runs)[:4], sorted(f"pair-{env}" for env in CORE_ENVS))
         times = sorted({t for interval in runs.values() for t in interval})
         overlap = max(sum(a <= t < b for a, b in runs.values()) for t in times)
         self.assertGreaterEqual(overlap, 2, "the verifications ran one after another")
@@ -111,8 +112,8 @@ class SmokeVerify(unittest.TestCase):
         # slowest run is checked to start in the first wave, before any run has ended.
         first_end = min(end for _, end in runs.values())
         self.assertLess(runs["project-v4.33.1-core-accepted"][0], first_end, "the slowest run starts in the first wave")
-        for line in ("ok: the good pair passes in v4.36.0-core", "ok: the good pair passes in v4.33.1-core",
-                     *(f"ok: {env} project {case}" for env in ("v4.36.0-core", "v4.33.1-core")
+        for line in (*(f"ok: the good pair passes in {env}" for env in CORE_ENVS),
+                     *(f"ok: {env} project {case}" for env in CORE_ENVS
                        for case in ("accepted", "weaker", "linked"))):
             self.assertIn(line, result.stdout)
         self.assertIn("kernel log of project-v4.33.1-core-weaker", result.stderr)
@@ -129,7 +130,10 @@ class SmokeVerify(unittest.TestCase):
 
     def test_a_failed_verification_fails_the_smoke_test_with_its_log(self):
         for case, message in [("pair-v4.33.1-core", "the good pair did not pass in v4.33.1-core"),
-                              ("project-v4.36.0-core-weaker", "no project attestation for v4.36.0-core weaker")]:
+                              ("pair-v4.35.0-core", "the good pair did not pass in v4.35.0-core"),
+                              ("pair-v4.37.1-core", "the good pair did not pass in v4.37.1-core"),
+                              ("project-v4.36.0-core-weaker", "no project attestation for v4.36.0-core weaker"),
+                              ("project-v4.37.1-core-accepted", "no project attestation for v4.37.1-core accepted")]:
             with self.subTest(case=case):
                 self.runs.unlink(missing_ok=True)
                 result = self.smoke(SMOKE_JOBS="4", FAIL=case)
@@ -138,7 +142,7 @@ class SmokeVerify(unittest.TestCase):
                 self.assertIn(f"the kernel rejected {case}", result.stderr)
 
     def test_a_wrong_verdict_fails_the_smoke_test(self):
-        for case in ("project-v4.36.0-core-weaker", "project-v4.33.1-core-linked"):
+        for case in ("project-v4.36.0-core-weaker", "project-v4.33.1-core-linked", "project-v4.35.0-core-weaker"):
             with self.subTest(case=case):
                 self.runs.unlink(missing_ok=True)
                 result = self.smoke(SMOKE_JOBS="4", WRONG=case)
@@ -149,12 +153,29 @@ class SmokeVerify(unittest.TestCase):
     def test_checks_the_pinned_bubblewrap_and_logs_the_hashes_that_key_the_library_replay(self):
         result = self.smoke(SMOKE_JOBS="4")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"bubblewrap {BUBBLEWRAP} and both Lean toolchains", result.stdout)
+        self.assertIn(f"bubblewrap {BUBBLEWRAP} and every Lean toolchain", result.stdout)
         logged = re.findall(r"^sha256: ([0-9a-f]{64}  \S+)$", result.stdout, re.M)
         self.assertEqual(logged, (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())
         self.assertEqual([line.split("  ")[1] for line in logged],
-                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
-                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
+                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.35.0/bin/qed-modcheck",
+                          "/opt/qed-export/v4.36.0/bin/qed-modcheck", "/opt/qed-export/v4.37.1/bin/qed-modcheck",
+                          "/opt/qed-export/v4.35.0/bin/qed-export", "/opt/qed-export/v4.36.0/bin/qed-export",
+                          "/opt/qed-export/v4.37.1/bin/qed-export",
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+                          "/opt/lean4lean/v4.35.0/bin/lean4lean", "/opt/qed-export/v4.35.0/bin/con-leche"])
+
+    def test_the_kernels_qed_builds_have_the_hash_their_build_checks(self):
+        # The build stops unless the binary has the pinned SHA-256, and the smoke test checks the
+        # image has it: the two must be one hash.
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        keyed = {path: sum for sum, path in (line.split("  ") for line in
+                 (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())}
+        for pin, path in [("LEAN4LEAN_V4_35_0_SHA256", "/opt/lean4lean/v4.35.0/bin/lean4lean"),
+                          ("CON_LECHE_V4_35_0_SHA256", "/opt/qed-export/v4.35.0/bin/con-leche")]:
+            value = re.search(rf"^ARG {pin}=([0-9a-f]{{64}})$", dockerfile, re.M)
+            self.assertIsNotNone(value, pin)
+            self.assertEqual(keyed[path], value.group(1), path)
+            self.assertIn(f'echo "${{{pin}}}  ', dockerfile)
 
     def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
         result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")

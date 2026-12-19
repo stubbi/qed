@@ -76,8 +76,12 @@ fi
 # user with HOME on the only writable path, and the binaries the environments name. The batch pod's
 # bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md).
 # qed-modcheck and the counted module kernels key the library replay
-# (docs/decisions/0048-library-environment-replay.md): the image must have exactly the SHA-256
-# that deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too.
+# (docs/decisions/0048-library-environment-replay.md), qed-export of each release that bundles
+# LeanExport writes the export every kernel reads, and the counted kernels QED builds from source
+# are pinned by their SHA-256 (ADR 0052, decision 3): the image must have exactly the SHA-256 that
+# deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too. The Lean
+# each bundled lean4lean and con-leche was built with is printed: the commits and release names its
+# binary holds, next to each toolchain's own commit.
 bubblewrap="$(sed -n 's/^ARG BUBBLEWRAP_VERSION=//p' deploy/verify/Dockerfile)"
 [[ -n "$bubblewrap" ]] || fail "deploy/verify/Dockerfile pins no BUBBLEWRAP_VERSION"
 keyed_file=deploy/verify/keyed-binaries.sha256
@@ -95,17 +99,30 @@ test "$(dpkg-query -W -f "\${Version}" bubblewrap)" = "$BUBBLEWRAP_VERSION"
 test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION%%-*}"
 test ! -u /usr/bin/bwrap && test ! -g /usr/bin/bwrap
 sha256sum '"${keyed[*]}"'
-for v in 4.33.1 4.36.0; do
+for v in 4.33.1 4.35.0 4.36.0 4.37.1; do
   /opt/lean/v$v/bin/lean --version | grep -q "version $v"
   /opt/lean/v$v/bin/lake --version >/dev/null
   test -x /opt/qed-export/v$v/bin/qed-export
   test -x /opt/qed-export/v$v/bin/qed-modcheck
 done
-for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
-  test -x /opt/lean/v4.36.0/bin/$k
+for v in 4.35.0 4.36.0 4.37.1; do
+  for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
+    test -x /opt/lean/v$v/bin/$k
+  done
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+test -x /opt/lean4lean/v4.35.0/bin/lean4lean
+test -x /opt/qed-export/v4.35.0/bin/con-leche
+for v in 4.33.1 4.35.0 4.36.0 4.37.1; do
+  echo "built-by: lean $v $(/opt/lean/v$v/bin/lean --githash)"
+done
+for b in /opt/lean/v4.35.0/bin/con-leche /opt/lean/v4.36.0/bin/con-leche /opt/lean/v4.37.1/bin/con-leche \
+    /opt/qed-export/v4.35.0/bin/con-leche /opt/lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean; do
+  commits="$(grep -aoE "[0-9a-f]{40,}" "$b" | grep -xE "[0-9a-f]{40}" | sort -u | head -n 8 | tr "\n" " ")"
+  names="$(grep -aoE "nightly-20[0-9]{2}-[0-9]{2}-[0-9]{2}|v4\.[0-9]{2}\.[0-9]+(-rc[0-9]+)?" "$b" | sort -u | head -n 8 | tr "\n" " ")"
+  echo "built-by: $b commits: $commits names: $names"
+done
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 # Qualify the exact pinned readers on ordinary, freshly built compiled bytes. No
@@ -134,10 +151,11 @@ for line in "${expected[@]}"; do
   binary="${line#*  }"
   actual="$(grep -E "^[0-9a-f]{64}  $binary\$" <<<"$out")" || fail "$ref gave no SHA-256 of $binary: $out"
   [[ "$actual" == "$line" ]] ||
-    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names; the library replay is keyed by it"
+    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names"
   echo "sha256: $actual"
 done
-echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and both Lean toolchains with their kernels, exporters and module checkers"
+grep "^built-by: " <<<"$out" || true
+echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and every Lean toolchain with its kernels, exporters and module checkers"
 
 # The verifications below are independent, and each kernel uses one core: they run side by side,
 # at most one per core, the slowest first. Each is judged once all have finished, in a fixed order,
@@ -182,7 +200,8 @@ chmod -R a+rX "$spec"
 # A directory-scoped project can contain a challenge and solution that declare the
 # same theorem. Exercise the real kernels, export ownership and final comparison.
 project_fixtures=crates/qed-verify/tests/fixtures/projects
-for env in v4.36.0-core v4.33.1-core; do
+core_envs=(v4.37.1-core v4.36.0-core v4.35.0-core v4.33.1-core)
+for env in "${core_envs[@]}"; do
   for case_name in accepted weaker linked; do
     repo="$spec/$env-$case_name"
     mkdir -p "$repo/proof"
@@ -237,19 +256,27 @@ pair v4.33.1-core
 project v4.36.0-core accepted
 project v4.36.0-core weaker
 pair v4.36.0-core
+project v4.35.0-core accepted
+project v4.35.0-core weaker
+pair v4.35.0-core
+project v4.37.1-core accepted
+project v4.37.1-core weaker
+pair v4.37.1-core
 project v4.33.1-core linked
 project v4.36.0-core linked
+project v4.35.0-core linked
+project v4.37.1-core linked
 wait
-[[ "${#runs[@]}" == 8 ]] || fail "started ${#runs[@]} verifications, not 8"
+[[ "${#runs[@]}" == 16 ]] || fail "started ${#runs[@]} verifications, not 16"
 
-for env in v4.36.0-core v4.33.1-core; do
+for env in "${core_envs[@]}"; do
   out="$(cat "$spec/pair-$env.out")"
   finished "pair-$env" || fail "the good pair did not pass in $env: $out"
   [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
   echo "ok: the good pair passes in $env"
 done
 
-for env in v4.36.0-core v4.33.1-core; do
+for env in "${core_envs[@]}"; do
   for case_name in accepted weaker linked; do
     finished "project-$env-$case_name" || fail "no project attestation for $env $case_name"
     out="$(cat "$spec/project-$env-$case_name.out")"

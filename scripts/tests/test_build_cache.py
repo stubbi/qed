@@ -69,7 +69,7 @@ class BuildCache(unittest.TestCase):
     def test_verifier_toolchains_are_separate_runtime_layers(self):
         text = (ROOT / "deploy/verify/Dockerfile").read_text()
         self.assertNotIn("COPY --from=lean /opt/lean /opt/lean", text)
-        for toolchain in ("v4.33.1", "v4.36.0"):
+        for toolchain in ("v4.33.1", "v4.35.0", "v4.36.0", "v4.37.1"):
             self.assertIn(f"COPY --from=lean /opt/lean/{toolchain} /opt/lean/{toolchain}", text)
 
     def test_only_a_main_push_in_this_repository_can_export(self):

@@ -47,7 +47,7 @@
                 <h3>Export the Lean environment</h3>
                 <p><code>lean4export</code> writes the environment from each compiled module. It includes the declarations and definitions that Lean loaded.</p>
                 <details class="qa-detail"><summary>What the kernels read</summary><div>
-                  <p>On Lean 4.36 and later, every kernel reads the export. On Lean 4.33.1, the kernels that count load the compiled modules as Lean's import does.</p>
+                  <p>On Lean 4.35.0 and later, every kernel reads the export. On Lean 4.33.1, the kernels that count load the compiled modules as Lean's import does.</p>
                 </div></details>
               </div>
             </li>
@@ -56,7 +56,10 @@
                 <h3>Check with independent kernels</h3>
                 <p>Several kernels re-check the declarations, each in a separate sandbox. Which verdicts count depends on the Lean version.</p>
                 <details class="qa-detail"><summary>Which kernels count</summary><div>
-                  <p>For Lean 4.36 and later, six kernels count: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron.</p>
+                  <p>For Lean 4.35.0, five kernels count: Lean's kernel, Lean's kernel in paranoid mode, con-ron, and QED's own builds of lean4lean and con-leche for that version. nanoda and the lean4lean and con-leche that Lean 4.35.0 ships run in an advisory role.</p>
+                  <p>For Lean 4.36.0, six kernels count: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron.</p>
+                  <p>For Lean 4.37.1, four kernels count: Lean's kernel, Lean's kernel in paranoid mode, nanoda and con-ron. The lean4lean and con-leche it ships are not built for it and run in an advisory role.</p>
+                  <p>From Lean 4.35.0 on, a result is listed only if two kernels of different families that read the export with different code accepted it. Lean's kernel and QED's lean4lean share one reader, so on Lean 4.35.0 a result that rests on axioms the con kernels decline is not listed.</p>
                   <p>For Lean 4.33.1, Lean's own kernel and lean4lean built for that version count. Without a library, they re-check every declaration loaded, including Lean's own.</p>
                   <p>With Mathlib, they re-check each module the run built, on top of library modules QED built from source. Before replay, QED checks that the module's list of names matches its declarations. No kernel of such a run checks the library itself, so QED does not list its results. A run can be listed once QED has replayed that library and the run names that replay.</p>
                   <p>The Lean 4.36 kernels also run on Lean 4.33.1 exports in an advisory role. Their verdicts appear in the record and do not affect the result's status.</p>

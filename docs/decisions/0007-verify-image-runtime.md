@@ -124,6 +124,7 @@ and provide reproduction commands for the subject (`reproduce` in
   same release tarballs unpacked), lean4lean and the two `qed-export` builds (about 0.24 GB each).
   A QED Lean node pulls it on its first use. CI and the Images workflow
   delete preinstalled software from the runner first (`scripts/free-runner-disk.sh`).
+  With four toolchains it is now about 15 GB (docs/deployment.md, "Image size").
 - An attestation's verify image changes only when the verifier's inputs change.
 - While a release's hand-off fails (the owner steps in docs/deployment.md are not done), the last
   successful release stays old, and each release publishes the verify image again.

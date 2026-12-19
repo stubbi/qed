@@ -628,7 +628,7 @@ qed-worker sign-head && qed-worker verify-log
 ```
 
 The attack corpus needs a toolchain and an environment file. Run it once per toolchain profile;
-on v4.36.0 the comparator counts, and only there does it decide a pair:
+from v4.35.0 the comparator counts, and on v4.33.1 it is advisory:
 
 ```
 QED_TEST_ENV=/path/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
@@ -638,6 +638,73 @@ QED_TEST_ENV=/path/env-test-v4.36.0-core.json cargo test -p qed-verify --test at
 The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparator's own source
 (`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
 primitive fails there first.
+
+CI does this in the verify image (`scripts/qualify-environments.sh`, in the job `image (verify)`)
+for every core environment a pull request adds, edits, renames or copies, and for every one whose
+kernels a changed `ARG LEAN…` or `ARG CON_LECHE…` pin of `deploy/verify/Dockerfile` builds. When a
+pull request changes another input of the verify image (`VERIFY_PATHS` in
+`.github/workflows/ci.yaml`: the verifier and its corpora, the programs built against each
+toolchain, the Dockerfile beyond its pins), it qualifies the newest core environment too, and
+every other one runs both corpora without the replays: the corpus runs again on every serving
+profile when it grows or the verifier's trusted side changes (ADR 0052, decision 3). After such a change lands, the workflow `qualify.yaml`
+qualifies every core environment of main, replays included; run it by hand with
+`gh workflow run qualify.yaml`. The qualification also replays the release's own
+`Init` and `Lean` with every kernel of the environment that reads the export, one replay at a time,
+since a kernel on `Lean` can need most of the runner's memory. Each counted one must accept both;
+an advisory one may reject or fault. The log gives each kernel's verdict, time and memory.
+v4.33.1's counted kernels replay a run's import closure, so it has no replay there, and the corpora
+check them. The corpora run as user 65534 with no capabilities and put each step in a nested
+bubblewrap sandbox (`QED_TEST_SANDBOX=bwrap-userns`), so the attacks that check containment are
+real checks. `n10_dependency_adds_false` runs without a sandbox, because its fetch step needs a
+network (docs/verification.md, "Attacks").
+
+### Add a Lean release
+
+A release from v4.35.0 on ships the six kernels, `LeanExport` and `lake comparator`. The lean4lean
+it ships is built from one tag on that tag's own toolchain, and its con-leche from a commit written
+for another release, so both run as advisory. QED counts its own build of each where a commit
+targets the release (ADR 0052, decision 3).
+Serving one takes one pull request:
+
+1. Download `lean-<version>-linux.tar.zst` from the release, measure its SHA-256, and compare it with
+   the asset digest GitHub gives (`gh api repos/leanprover/lean4/releases/tags/v<version>`).
+2. Unpack it in a new directory. Check that `bin/` holds `leanchecker`, `leanchecker-paranoid`,
+   `lean4lean`, `nanoda_bin`, `con-leche` and `con-ron`, and read nanoda's version from the binary
+   (`strings bin/nanoda_bin | grep 'nanoda_bin 0'`). Compare `src/lean/LeanExport/Basic.lean` and
+   `src/lean/lake/Lake/CLI/Check.lean` with those of the newest release QED serves; a change to
+   either is read before the release is added. Read the commits that the release's
+   `src/CMakeLists.txt` pins for lean4lean, nanoda_lib, con-leche and con-ron, and record them in
+   `docs/verification.md`, "Kernels per toolchain".
+3. Find the last commit of digama0/lean4lean whose `lean-toolchain` is the release, and check that
+   `ba5cc53` and `8a3735a` are its ancestors. If one exists, find the export reader on upstream's
+   branch `arena-v<version>`, and add a build of the commit with that reader, as for v4.35.0
+   (`LEAN4LEAN_V4_35_0_COMMIT` in `deploy/verify/Dockerfile`). If none exists, the release's own
+   lean4lean runs as advisory and does not count. Do the same for leanprover/con-leche: the last
+   commit whose `lean-toolchain` is the release, built as for v4.35.0 (`CON_LECHE_V4_35_0_COMMIT`),
+   or the release's own con-leche as advisory. Pin each build's SHA-256 in the Dockerfile and in
+   `deploy/verify/keyed-binaries.sha256`, and name each kernel's `reader` in the environment file
+   (`docs/verification.md`, "Readers").
+4. In `deploy/verify/Dockerfile`, add the `LEAN_<version>_SHA256` pin, the version to the download
+   loop and the `build.sh` loop, and one `COPY` per toolchain directory and per `qed-export` binary.
+   Name each new `ARG LEAN…` and `ARG CON_LECHE…` pin's environments in the `pins` table of
+   `scripts/qualify-environments.sh`, which fails on a pin it has no line for.
+5. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
+   its paths, versions, nanoda's version and the profile `v<major>.<minor>-<n>`, named for its n
+   counted kernels, and the release's lean4lean and con-leche as `lean4lean-bundle` and
+   `con-leche-bundle` with `counts: false` where QED builds its own or none counts.
+6. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
+   to `SMOKE_ORDER` in `scripts/tests/mutate.py` and to the count in
+   `the_verify_images_environments_name_its_paths` (`crates/qed-verify/src/env.rs`).
+7. Open the pull request. The verify image job builds the image, smoke-tests it and qualifies the
+   new environment. Add the `qed-modcheck` SHA-256 that the build log prints to
+   `deploy/verify/keyed-binaries.sha256`.
+8. Record the qualification's `Init` and `Lean` measurements in `docs/verification.md`, "Kernels per
+   toolchain". If any counted kernel rejects or faults on `Init` or `Lean`, or the corpus fails,
+   the release is not added. The owner may instead make a kernel that faults advisory, when the
+   others still meet the listing rule, as for nanoda on v4.35.0.
+
+The worker reads every environment file in the image, so the release is served once the image is
+deployed.
 
 ### Check step Jobs with runsc
 
