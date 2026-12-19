@@ -23,7 +23,10 @@ pub async fn pool() -> Option<PgPool> {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
+    // The schema names the pool's connections too, so that a test finds its own in
+    // `pg_stat_activity`.
+    let url =
+        format!("{url}{sep}options=-csearch_path%3D{schema},public&application_name={schema}");
     let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
     qed_core::db::migrate(&pool).await.unwrap();
     Some(pool)

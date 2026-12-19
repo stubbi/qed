@@ -1534,6 +1534,64 @@ mod tests {
         stop_fixture(&pool, &app, loops, stop, cancel).await;
     }
 
+    /// The backend of this test's interactive listener other than `not`, within 10 s.
+    async fn listener_backend(pool: &sqlx::PgPool, not: Option<i32>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity
+                     where application_name = current_setting('application_name')
+                       and query ilike 'listen%' and pid <> pg_backend_pid()
+                       and pid is distinct from $1
+                     order by backend_start desc limit 1",
+                )
+                .bind(not)
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker listens")
+    }
+
+    /// The listener's connection ended by the server, as a failover or a restart of Postgres ends
+    /// it: the listener connects again, and a check is claimed within milliseconds once more.
+    #[tokio::test]
+    async fn after_its_connection_is_ended_the_listener_wakes_the_loops_again() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let first = listener_backend(&pool, None).await;
+        let ended: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(ended);
+        let ended_at = std::time::Instant::now();
+        let second = listener_backend(&pool, Some(first)).await;
+        eprintln!(
+            "listener backend {first} ended; {second} listens {:?} later",
+            ended_at.elapsed()
+        );
+        let (waits, median) = checks_claimed(&pool, 3).await;
+        eprintln!("after the listener connected again: checks claimed after {waits:?}");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
     /// With room held for checks, batch work fills only the rest, and a check takes a held run at
     /// once. Without, batch work fills the room and a check waits for a batch run to end: no slot
     /// is kept empty for checks (#319).

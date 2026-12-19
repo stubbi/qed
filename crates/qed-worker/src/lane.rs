@@ -95,12 +95,41 @@ pub fn describe_metrics() {
     LISTENING.set(0);
 }
 
+/// How the listener tells a dead connection from a quiet one. A connection that died without a
+/// word (a dropped NAT entry, a lost host) leaves `try_recv` waiting for good. So after `every`
+/// without a notification the listener asks its connection `select 1`, and one that does not
+/// answer within `within` is dropped and made again; meanwhile `qed_interactive_listening` is 0.
+#[derive(Debug, Clone, Copy)]
+pub struct Health {
+    pub every: Duration,
+    pub within: Duration,
+}
+
+/// Production's: a dead connection shows within 35 s.
+pub const HEALTH: Health = Health {
+    every: Duration::from_secs(30),
+    within: Duration::from_secs(5),
+};
+
 /// Listen on `jobs::INTERACTIVE_CHANNEL` until `stop`, and wake each of the loops in `wake` for
 /// each notification. One connection of `pool` is held for it: one per worker, whatever the number
 /// of checks. After a (re)connection the loops are woken once too, since notifications sent while
 /// no connection listened are lost. A failure to connect is retried after 1 s, doubling to 30 s;
-/// meanwhile the loops' poll every 2 s claims the checks.
-pub async fn listen(pool: PgPool, wake: Vec<Arc<Notify>>, mut stop: watch::Receiver<bool>) {
+/// meanwhile the loops' poll every 2 s claims the checks. The connection is checked as [`HEALTH`]
+/// says.
+pub async fn listen(pool: PgPool, wake: Vec<Arc<Notify>>, stop: watch::Receiver<bool>) {
+    listen_with(pool, wake, stop, HEALTH, &LISTENING).await
+}
+
+/// [`listen`], checking the connection as `health` says and showing whether it listens on
+/// `listening`.
+pub async fn listen_with(
+    pool: PgPool,
+    wake: Vec<Arc<Notify>>,
+    mut stop: watch::Receiver<bool>,
+    health: Health,
+    listening: &IntGauge,
+) {
     let wake_all = || wake.iter().for_each(|w| w.notify_one());
     let mut backoff = Duration::from_secs(1);
     while !*stop.borrow() {
@@ -126,30 +155,43 @@ pub async fn listen(pool: PgPool, wake: Vec<Arc<Notify>>, mut stop: watch::Recei
             },
         };
         backoff = Duration::from_secs(1);
-        LISTENING.set(1);
+        listening.set(1);
         wake_all();
         loop {
+            // `try_recv` keeps what it read of a message when a branch beside it ends first.
             tokio::select! {
                 _ = stop.changed() => {
-                    LISTENING.set(0);
+                    listening.set(0);
                     return;
                 }
-                next = listener.try_recv() => match next {
-                    Ok(Some(_)) => {
+                next = tokio::time::timeout(health.every, listener.try_recv()) => match next {
+                    Ok(Ok(Some(_))) => {
                         NOTIFICATIONS.inc();
                         wake_all();
                     }
                     // The connection was lost and made again: look once.
-                    Ok(None) => wake_all(),
-                    Err(error) => {
+                    Ok(Ok(None)) => wake_all(),
+                    Ok(Err(error)) => {
                         tracing::warn!(error = %format!("{error:#}"),
                             "the interactive listener stopped; connecting again");
                         break;
                     }
+                    Err(_quiet) => {
+                        let answered = tokio::time::timeout(
+                            health.within,
+                            sqlx::query("select 1").execute(&mut listener),
+                        )
+                        .await;
+                        if !matches!(answered, Ok(Ok(_))) {
+                            tracing::warn!(within_secs = health.within.as_secs(),
+                                "the interactive listener's connection did not answer; connecting again");
+                            break;
+                        }
+                    }
                 },
             }
         }
-        LISTENING.set(0);
+        listening.set(0);
     }
 }
 
@@ -193,5 +235,162 @@ mod tests {
         assert_eq!(split(Lease::Within(5), 2), (Some(5), 2));
         assert_eq!(split(Lease::Unread, 2), (Some(0), 0));
         assert_eq!(split(Lease::Any, 2), (None, 0));
+    }
+
+    /// A TCP proxy to Postgres, as the network between a worker and its database: `freeze` holds
+    /// every connection made so far open and passes nothing more, as a connection whose peer is
+    /// gone without a word; while `refuse` is set, new connections are closed at once.
+    struct Proxy {
+        addr: std::net::SocketAddr,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        frozen: watch::Sender<usize>,
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Proxy {
+        async fn to(server: String) -> Proxy {
+            use std::sync::atomic::Ordering;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (frozen, _) = watch::channel(0usize);
+            let (counted, refused, freezes) = (accepted.clone(), refuse.clone(), frozen.clone());
+            tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    if refused.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    let Ok(db) = tokio::net::TcpStream::connect(&server).await else {
+                        continue;
+                    };
+                    let (client_read, client_write) = client.into_split();
+                    let (db_read, db_write) = db.into_split();
+                    tokio::spawn(pipe(client_read, db_write, freezes.subscribe(), n));
+                    tokio::spawn(pipe(db_read, client_write, freezes.subscribe(), n));
+                }
+            });
+            Proxy {
+                addr,
+                accepted,
+                frozen,
+                refuse,
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn freeze(&self) {
+            self.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.frozen.send_replace(self.accepted());
+        }
+
+        fn heal(&self) {
+            self.refuse
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Copy `from` to `to` until connection `n` is frozen; then hold both and pass nothing.
+    async fn pipe(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        mut frozen: watch::Receiver<usize>,
+        n: usize,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; 16 << 10];
+        loop {
+            let freeze = async { frozen.wait_for(|upto| *upto >= n).await.is_ok() };
+            tokio::select! {
+                _ = freeze => break,
+                read = from.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => return,
+                    Ok(k) => {
+                        if to.write_all(&buf[..k]).await.is_err() {
+                            return;
+                        }
+                    }
+                },
+            }
+        }
+        let _held = (from, to);
+        std::future::pending::<()>().await
+    }
+
+    async fn until(within: Duration, what: impl Fn() -> bool) -> Option<Duration> {
+        let started = std::time::Instant::now();
+        while started.elapsed() < within {
+            if what() {
+                return Some(started.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    /// A connection that answers keeps listening through its health checks. One that stops
+    /// answering without a word shows as not listening within `every` and `within`, and the
+    /// listener connects again once the database can be reached, and wakes the loops.
+    #[tokio::test]
+    async fn a_connection_that_stops_answering_shows_and_is_made_again() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let proxy = Proxy::to(format!("{}:{}", options.get_host(), options.get_port())).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy_with(
+                options
+                    .host(&proxy.addr.ip().to_string())
+                    .port(proxy.addr.port()),
+            );
+        let listening = IntGauge::new("test_interactive_listening", "test").unwrap();
+        let wake = Arc::new(Notify::new());
+        let (stop, stopped) = watch::channel(false);
+        let health = Health {
+            every: Duration::from_millis(300),
+            within: Duration::from_millis(300),
+        };
+        let task = tokio::spawn({
+            let (listening, wake) = (listening.clone(), wake.clone());
+            async move { listen_with(pool, vec![wake], stopped, health, &listening).await }
+        });
+        until(Duration::from_secs(10), || listening.get() == 1)
+            .await
+            .expect("the listener connects");
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("a connection wakes the loops");
+        // Four health checks of a connection that answers change nothing.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!((listening.get(), proxy.accepted()), (1, 1));
+
+        proxy.freeze();
+        let shown = until(Duration::from_secs(5), || listening.get() == 0)
+            .await
+            .expect("a dead connection shows as not listening");
+        eprintln!("a connection that stopped answering showed after {shown:?}");
+        assert!(shown < Duration::from_secs(2), "{shown:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(listening.get(), 0, "no connection can be made");
+
+        proxy.heal();
+        let back = until(Duration::from_secs(10), || listening.get() == 1)
+            .await
+            .expect("the listener connects again");
+        eprintln!("the listener connected again {back:?} after the database could be reached");
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("connecting again wakes the loops");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(listening.get(), 0);
     }
 }
