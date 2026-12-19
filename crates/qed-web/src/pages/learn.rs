@@ -391,9 +391,19 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
     }
     let c = &st.course;
     let path = base(&st);
-    let description = "A free video course on Lean 4 with exercises QED checks. Write your first \
-                       proof, then learn to read a proof someone else or an AI wrote.";
-    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), description)
+    // Search results quote this, so it promises video only once a video is out.
+    let description = if c.episodes.iter().any(|e| e.youtube.is_some()) {
+        "A free video course on Lean 4 with exercises QED checks. Write your first proof, then \
+         learn to read a proof someone else or an AI wrote."
+            .to_owned()
+    } else {
+        format!(
+            "A free Lean 4 course in {} with tasks QED checks. Write your first proof, then \
+             learn to read a proof someone else or an AI wrote.",
+            util::plural(c.episodes.len() as i64, "episode", "episodes")
+        )
+    };
+    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), &description)
         .ld(json!({
             "@type": "Course",
             "name": c.title,
