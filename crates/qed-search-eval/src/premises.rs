@@ -72,6 +72,7 @@ pub const SEARCH: &str = "search + constants ×4 (today)";
 pub const FIND: &str = "find_statement";
 pub const CONCLUSION: &str = "conclusion match (sketch)";
 pub const FUSED: &str = "today + conclusion match, fused";
+pub const CONSTANTS_FUSED: &str = "constants lane + conclusion match, fused";
 
 /// One theorem asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,9 +519,12 @@ pub async fn run(
         sketch.insert((g.set, g.name.as_str()), o.clone());
         out.push(o);
     }
-    // Today's search fused with the sketch.
+    // Today's search, and the constants lane without full text, each fused with the sketch.
     let mut fused = Vec::new();
-    for o in out.iter().filter(|o| o.lane == SEARCH) {
+    for o in out
+        .iter()
+        .filter(|o| o.lane == SEARCH || o.lane == CONSTANTS)
+    {
         let Some(c) = sketch.get(&(o.set, o.id.as_str())) else {
             continue;
         };
@@ -530,7 +534,11 @@ pub async fn run(
         let ranked = rrf(&[&o.ranked, &c.ranked]);
         fused.push(outcome(
             g,
-            FUSED,
+            if o.lane == SEARCH {
+                FUSED
+            } else {
+                CONSTANTS_FUSED
+            },
             o.style,
             ranked,
             o.cut,
@@ -623,7 +631,15 @@ pub fn scores<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> Scores {
     s
 }
 
-const LANES: [&str; 6] = [FULL_TEXT, CONSTANTS, SEARCH, FIND, CONCLUSION, FUSED];
+const LANES: [&str; 7] = [
+    FULL_TEXT,
+    CONSTANTS,
+    SEARCH,
+    FIND,
+    CONCLUSION,
+    FUSED,
+    CONSTANTS_FUSED,
+];
 
 fn table(out: &mut String, outcomes: &[&Outcome], keep: &dyn Fn(&Outcome) -> bool) {
     out.push_str(
@@ -677,7 +693,8 @@ pub fn report(sets: &Sets, outcomes: &[Outcome], coverage: Coverage) -> String {
          among the first 10 (R@10 above); all@10: every answer among the first 10; MRR counts \
          the first answer within {COUNTED}. The ± is half a 95% interval. The conclusion lane \
          runs in memory, so its times are not a database's. Fused: reciprocal rank fusion \
-         (k = {RRF_K}) of today's search and the conclusion lane, timed as both. There is no \
+         (k = {RRF_K}) of today's search, or of the constants lane alone, with the conclusion lane, \
+         timed as both. There is no \
          dense lane to measure (ADR 0054 proposes one).\n\n\
          The conclusion lane read {} of {} statements and {} of {} goals.\n",
         TOOLING.join(", "),
