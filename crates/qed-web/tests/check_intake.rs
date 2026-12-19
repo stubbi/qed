@@ -754,7 +754,8 @@ async fn intake_throughput() {
     let report = format!(
         "### Check intake throughput (one process, sequential)\n\n| Path | Checks a second |\n| --- | --- |\n| POST /api/v1/checks | {single:.0} |\n| Batch items, 100 a batch | {batched:.0} |\n"
     );
-    eprintln!("{report}");
+    // Straight to stderr, which the test harness does not capture, so the CI log shows it too.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes());
     if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
