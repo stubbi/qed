@@ -130,6 +130,8 @@ struct FakeCluster {
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
+    /// When set, a step's Job runs this instead of a sandbox, as [`Self::simulate`] does, but it
+    /// also sees the pod: a fixture that checks the step's mounts or writes its standard output.
     step_fixture: Option<StepFixture>,
     deleted: Mutex<Vec<String>>,
     /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
@@ -443,6 +445,7 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
         after_batch: None,

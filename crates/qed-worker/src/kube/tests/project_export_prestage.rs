@@ -71,6 +71,9 @@ impl Fixture {
             runsc: None,
             step_fixture: Some(step),
             deleted: Mutex::new(vec![]),
+            simulate: None,
+            after_batch: None,
+            ends_128: Mutex::default(),
         });
         let mut settings = spec::test_settings(&work);
         settings.stage_codec = codec;
