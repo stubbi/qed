@@ -485,6 +485,22 @@ impl KubeExecutor {
         timing: &mut KubernetesAttemptTiming,
         retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
+        self.run_ended_on_volume(run, job, wait, log, timing, retry_deadline)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::run_on_volume`], with how its pod ended as the API server said
+    /// ([`cluster::ended_status`]).
+    async fn run_ended_on_volume(
+        &self,
+        run: &Run,
+        job: k8s_openapi::api::batch::v1::Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        timing: &mut KubernetesAttemptTiming,
+        retry_deadline: Option<Instant>,
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
         timing.placement_wait_ms = Some(elapsed_ms(start));
@@ -526,7 +542,7 @@ impl KubeExecutor {
         mut wait: Duration,
         log: &Sender<Vec<u8>>,
         placement: JobPlacement<'_>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let JobPlacement {
             place,
             retry,
@@ -583,7 +599,7 @@ impl KubeExecutor {
             );
             *retry.remaining_secs = Some(remaining.as_secs());
             if remaining < spec::MIN_POD_DEADLINE {
-                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
+                return Ok((fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()), None));
             }
             let job_spec = job
                 .spec
@@ -663,7 +679,7 @@ impl KubeExecutor {
             }
             run.volume.lock().await.node = Some(node);
         }
-        Ok(ran.outcome)
+        Ok((ran.outcome, ran.ended))
     }
 
     /// Run a `collect` Job with `plan`. Returns what failed and the end of its log when it did not
@@ -705,6 +721,7 @@ impl KubeExecutor {
                 },
             )
             .await
+            .map(|(outcome, _)| outcome)
         };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
@@ -1546,7 +1563,7 @@ impl KubeExecutor {
             let (result, kept) = adopt::teed(None, rx, adopt::LOG_CAP, follow).await;
             run.release(&mut o);
             match (result, kept) {
-                (Ok(outcome), Some(kept))
+                (Ok((outcome, ended)), Some(kept))
                     if outcome.sandbox_error.is_none() && outcome.exit_code == Some(0) =>
                 {
                     for chunk in kept.chunks(16 << 10) {
@@ -1560,7 +1577,7 @@ impl KubeExecutor {
                     });
                     step_seq = o.seq;
                     step_name = o.name.clone();
-                    followed = Some((outcome, Some(kept)));
+                    followed = Some((outcome, Some(kept), ended));
                 }
                 (result, _) => {
                     if let Err(error) = &result {
@@ -1589,7 +1606,7 @@ impl KubeExecutor {
                 }
             }
         }
-        let (outcome, kept) = match followed {
+        let (outcome, kept, ended) = match followed {
             Some(followed) => followed,
             None => {
                 // Nothing a stopped worker left may write what this step copies or runs on, or read
@@ -1655,11 +1672,18 @@ impl KubeExecutor {
                 let wait = cmd.timeout + Duration::from_secs(900);
                 let running = async {
                     let tx = tx;
-                    self.run_on_volume(&run, job, wait, &tx, timing, cmd.replay_retry_deadline)
-                        .await
+                    self.run_ended_on_volume(
+                        &run,
+                        job,
+                        wait,
+                        &tx,
+                        timing,
+                        cmd.replay_retry_deadline,
+                    )
+                    .await
                 };
                 let (outcome, kept) = adopt::teed(Some(log), rx, cap, running).await;
-                let outcome = match outcome {
+                let (outcome, ended) = match outcome {
                     Ok(outcome) => outcome,
                     Err(e) => {
                         if identity.is_some()
@@ -1675,7 +1699,7 @@ impl KubeExecutor {
                     // The full retry had insufficient time before submission; no process ran.
                     return Ok(outcome);
                 }
-                (outcome, kept)
+                (outcome, kept, ended)
             }
         };
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
@@ -1694,6 +1718,7 @@ impl KubeExecutor {
             job: step_name,
             seq: step_seq,
             log: kept,
+            ended,
         };
         if writes.is_empty() || outcome.timed_out || outcome.sandbox_error.is_some() {
             self.settle(&run, attempt, &outcome, timing, Settled::NotCopied)
@@ -1873,7 +1898,7 @@ impl KubeExecutor {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         run.fenced()?;
         let start = Instant::now();
         let ran = self
@@ -1885,7 +1910,7 @@ impl KubeExecutor {
         if let Some(node) = ran.node {
             run.volume.lock().await.node = Some(node);
         }
-        Ok(ran.outcome)
+        Ok((ran.outcome, ran.ended))
     }
 
     /// Journal an attempt whose Job is kept (one with an identity) when it ended and what it wrote
@@ -1913,9 +1938,10 @@ impl KubeExecutor {
                 special_files: copied.special,
             })),
         };
-        if let (Some(out), Some(log), None, false) = (
+        if let (Some(out), Some(log), Some(status), None, false) = (
             out,
             attempt.log,
+            attempt.ended,
             &outcome.sandbox_error,
             outcome.copy_back_failed,
         ) {
@@ -1924,7 +1950,7 @@ impl KubeExecutor {
                 identity_sha256: identity,
                 job: attempt.job.clone(),
                 seq: attempt.seq,
-                outcome: adopt::Ended::of(outcome),
+                outcome: adopt::Ended::of(outcome, status),
                 timing: timing.clone(),
                 log: adopt::Logged {
                     key: String::new(),
@@ -2151,6 +2177,8 @@ struct Attempt {
     seq: u32,
     /// Its log, when it was at most [`adopt::LOG_CAP`].
     log: Option<Vec<u8>>,
+    /// How its pod ended, as the API server said ([`cluster::ended_status`]).
+    ended: Option<k8s_openapi::api::core::v1::PodStatus>,
 }
 
 /// What became of an attempt's outputs.

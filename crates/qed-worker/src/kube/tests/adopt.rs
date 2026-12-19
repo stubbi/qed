@@ -584,3 +584,39 @@ async fn a_copy_waits_for_a_step_job_that_reads_the_same_inputs() {
     assert!(copies_in(&setup) > before, "then it copied");
     next.finish(&setup.dir).await;
 }
+
+/// The journal keeps how an attempt's pod ended as the API server said, and the worker that takes
+/// the run up reads that itself: what the worker that ran it made of it is not in the entry. An
+/// entry of the format before is not read: its attempt runs again.
+#[tokio::test]
+async fn a_journaled_attempt_is_read_by_the_worker_that_counts_it() {
+    for (exit_code, format) in [(1, "qed.step-journal/v2"), (0, "qed.step-journal/v1")] {
+        let (setup, journal) = adopting(writes_its_module);
+        let (first, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+        assert!(first.ok(), "{first:?}");
+        {
+            let mut entries = journal.0.lock().unwrap();
+            let entry = entries.values_mut().next().unwrap();
+            assert_eq!(entry["format"], "qed.step-journal/v2");
+            let ended = &mut entry["outcome"];
+            assert!(ended.get("exit_code").is_none(), "{ended}");
+            let terminated = &mut ended["status"]["containerStatuses"][0]["state"]["terminated"];
+            assert_eq!(terminated["exitCode"], 0);
+            // As if its pod had ended otherwise than its worker read it.
+            terminated["exitCode"] = exit_code.into();
+            entry["format"] = format.into();
+        }
+        fresh_directory(&setup);
+        let next = worker(&setup, &journal, |_| {});
+        take_up(&next, &setup.dir, 1).await.unwrap();
+        let (again, _) = run(&next, sh(&setup.dir, "true")).await;
+        assert_eq!(again.exit_code, Some(exit_code), "{format}");
+        if format == crate::kube::adopt::ENTRY_FORMAT {
+            assert_eq!(adopted_from(&again), Some(AdoptedFrom::Journal));
+            assert_eq!(step_jobs(&setup).len(), 1, "no Job");
+        } else {
+            assert_eq!(adopted_from(&again), None, "{format}");
+            assert_eq!(step_jobs(&setup).len(), 2, "{format}: a Job of its own");
+        }
+    }
+}

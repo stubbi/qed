@@ -352,7 +352,8 @@ pub(super) struct Entry {
     pub out: Option<CopiedOut>,
 }
 
-pub(super) const ENTRY_FORMAT: &str = "qed.step-journal/v1";
+/// v2 keeps how the pod ended as the API server gave it, where v1 kept how its worker read that.
+pub(super) const ENTRY_FORMAT: &str = "qed.step-journal/v2";
 
 /// The log of an attempt, in the staging bucket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,57 +373,43 @@ pub(super) struct CopiedOut {
     pub special_files: Vec<String>,
 }
 
-/// How an attempt's Job ended: the fields of its [`Outcome`] that come from the cluster.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// How an attempt's Job ended, as the worker that ran it saw it: its pod's status as the API server
+/// gave it ([`super::cluster::ended_status`]), and what the worker measured. A worker that takes up
+/// the run reads the status with its own [`super::cluster::outcome_of`], so that an attempt counts
+/// as the worker that counts it reads its end, whatever build ran it (ADR 0053).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Ended {
-    pub exit_code: Option<i32>,
-    pub signal: Option<i32>,
-    pub timed_out: bool,
+    pub status: k8s_openapi::api::core::v1::PodStatus,
     pub wall_ms: u64,
-    pub cpu_ms: u64,
-    pub peak_memory_bytes: u64,
+    /// Whether its log stream ended, and whether its worker took its log for less than all.
+    pub log_eof: bool,
     pub log_incomplete: bool,
-    pub log_transport_interrupted: bool,
-    pub out_of_memory: Option<u64>,
-    pub runtime_error_exit: bool,
-    pub container_wall_ms: Option<u64>,
     pub kubernetes_pod_timing: Option<KubernetesPodTiming>,
 }
 
 impl Ended {
-    pub fn of(o: &Outcome) -> Ended {
+    pub fn of(o: &Outcome, status: k8s_openapi::api::core::v1::PodStatus) -> Ended {
         Ended {
-            exit_code: o.exit_code,
-            signal: o.signal,
-            timed_out: o.timed_out,
+            status,
             wall_ms: o.wall_ms,
-            cpu_ms: o.cpu_ms,
-            peak_memory_bytes: o.peak_memory_bytes,
+            log_eof: !o.log_transport_interrupted,
             log_incomplete: o.log_incomplete,
-            log_transport_interrupted: o.log_transport_interrupted,
-            out_of_memory: o.out_of_memory,
-            runtime_error_exit: o.runtime_error_exit,
-            container_wall_ms: o.container_wall_ms,
             kubernetes_pod_timing: o.kubernetes_pod_timing.clone(),
         }
     }
 
     pub fn outcome(self, dir: &Path, special_files: &[String]) -> Outcome {
+        let pod = k8s_openapi::api::core::v1::Pod {
+            status: Some(self.status),
+            ..Default::default()
+        };
+        let read = super::cluster::outcome_of(&pod, self.wall_ms, self.log_eof);
         Outcome {
-            exit_code: self.exit_code,
-            signal: self.signal,
-            timed_out: self.timed_out,
-            wall_ms: self.wall_ms,
-            cpu_ms: self.cpu_ms,
-            peak_memory_bytes: self.peak_memory_bytes,
-            log_incomplete: self.log_incomplete,
-            log_transport_interrupted: self.log_transport_interrupted,
-            out_of_memory: self.out_of_memory,
-            runtime_error_exit: self.runtime_error_exit,
-            container_wall_ms: self.container_wall_ms,
+            // A log either worker took for incomplete is one.
+            log_incomplete: read.log_incomplete || self.log_incomplete,
             kubernetes_pod_timing: self.kubernetes_pod_timing,
             special_files: special_files.iter().map(|p| dir.join(p)).collect(),
-            ..Default::default()
+            ..read
         }
     }
 }
@@ -898,8 +885,10 @@ impl KubeExecutor {
     pub(super) async fn journaled(&self, run: &Run, identity: &str) -> Option<Entry> {
         let journal = self.journal.as_ref()?;
         match journal.get(&run.id, identity).await {
+            // An entry of another format is one this worker cannot read: the attempt runs again.
+            Ok(Some(v)) if v["format"] != ENTRY_FORMAT => None,
             Ok(Some(v)) => match serde_json::from_value::<Entry>(v) {
-                Ok(e) if e.format == ENTRY_FORMAT && e.identity_sha256 == identity => Some(e),
+                Ok(e) if e.identity_sha256 == identity => Some(e),
                 Ok(_) => None,
                 Err(error) => {
                     tracing::warn!(run = %run.id, %error, "a journal entry cannot be read; the attempt runs again");

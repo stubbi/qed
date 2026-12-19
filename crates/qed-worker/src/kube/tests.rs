@@ -408,8 +408,8 @@ impl Cluster for FakeCluster {
                 *left -= usize::from(ends);
                 ends
             });
-        Ok(Ran {
-            outcome: if ends_128 {
+        Ok(ran(
+            if ends_128 {
                 ended_with_128(None)
             } else {
                 Outcome {
@@ -417,8 +417,8 @@ impl Cluster for FakeCluster {
                     ..Default::default()
                 }
             },
-            node: None,
-        })
+            None,
+        ))
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
         // A Job deleted while its pod runs stops it.
@@ -509,12 +509,19 @@ impl Cluster for FakeCluster {
             .clone()
             .unwrap();
         let _ = log.send(text.into_bytes()).await;
+        // As the API server reports a kept Job's end: a log it never says is whole.
+        let ended = pod_status_of(&Outcome {
+            exit_code: Some(code),
+            ..Default::default()
+        });
+        let pod = k8s_openapi::api::core::v1::Pod {
+            status: ended.clone(),
+            ..Default::default()
+        };
         Ok(Ran {
-            outcome: Outcome {
-                exit_code: Some(code),
-                ..Default::default()
-            },
+            outcome: cluster::outcome_of(&pod, 0, true),
             node: None,
+            ended,
         })
     }
     async fn jobs_of_run(&self, run: &str) -> anyhow::Result<Vec<KeptJob>> {
@@ -673,6 +680,62 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
 /// A container that ended with exit code 128 and `reason`, as the executor reads the pod. On
 /// 15 Dec 2026 the cluster's runsc, release 20261012.0 under the systemd cgroup driver, reported
 /// memory kills so (google/gvisor#14905): containerd gives such an end the reason `Error`.
+/// A Job's result in the fake: with the status the API server would give its pod for `outcome`.
+fn ran(outcome: Outcome, node: Option<String>) -> Ran {
+    Ran {
+        ended: pod_status_of(&outcome),
+        outcome: Outcome {
+            log_incomplete: true,
+            ..outcome
+        },
+        node,
+    }
+}
+
+/// The status of a pod that ended as `o`, as [`cluster::outcome_of`] reads it: it gives `o`'s
+/// exit code, signal, memory kill, runtime error and deadline again.
+fn pod_status_of(o: &Outcome) -> Option<k8s_openapi::api::core::v1::PodStatus> {
+    let mut status = serde_json::json!({"phase": "Failed"});
+    if o.timed_out {
+        status["reason"] = "DeadlineExceeded".into();
+    }
+    if o.exit_code.is_some() || o.signal.is_some() {
+        let mut terminated = serde_json::json!({
+            "exitCode": o.exit_code.unwrap_or(128 + o.signal.unwrap_or(0))
+        });
+        if o.out_of_memory.is_some() {
+            terminated["reason"] = "OOMKilled".into();
+        } else if let Some(signal) = o.signal {
+            terminated["signal"] = signal.into();
+        } else if o.exit_code == Some(128) && !o.runtime_error_exit {
+            terminated["reason"] = "StartError".into();
+        }
+        status["containerStatuses"] = serde_json::json!([{"name": "step", "ready": false,
+            "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": terminated}}]);
+    }
+    let status: k8s_openapi::api::core::v1::PodStatus = serde_json::from_value(status).unwrap();
+    let pod = k8s_openapi::api::core::v1::Pod {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let again = cluster::outcome_of(&pod, 0, true);
+    let verdict = |o: &Outcome| {
+        (
+            o.exit_code,
+            o.signal,
+            o.out_of_memory.is_some(),
+            o.runtime_error_exit,
+            o.timed_out,
+        )
+    };
+    assert_eq!(
+        verdict(&again),
+        verdict(o),
+        "the fake's pod status for {o:?}"
+    );
+    Some(status)
+}
+
 fn ended_with_128(reason: Option<&str>) -> Outcome {
     let mut terminated = serde_json::json!({"exitCode": 128});
     if let Some(reason) = reason {
@@ -826,13 +889,13 @@ impl Cluster for PlacingCluster {
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let node = self.nodes.lock().unwrap().remove(0);
-        Ok(Ran {
-            outcome: Outcome {
+        Ok(ran(
+            Outcome {
                 exit_code: Some(0),
                 ..Default::default()
             },
-            node: node.map(String::from),
-        })
+            node.map(String::from),
+        ))
     }
     async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
         Ok(())
@@ -1108,8 +1171,8 @@ impl Cluster for HoldingCluster {
                 .send(format!("fixture exit {code}\n").into_bytes())
                 .await;
         }
-        Ok(Ran {
-            outcome: if oom {
+        Ok(ran(
+            if oom {
                 Outcome {
                     signal: Some(9),
                     out_of_memory: Some(0),
@@ -1123,8 +1186,8 @@ impl Cluster for HoldingCluster {
                     ..Default::default()
                 }
             },
-            node: Some("node-a".into()),
-        })
+            Some("node-a".into()),
+        ))
     }
     async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
         Ok(())
@@ -3414,8 +3477,8 @@ impl Cluster for RoomCluster {
         if name.ends_with("-step") {
             tokio::time::sleep(self.successful_step_delay).await;
         }
-        Ok(Ran {
-            outcome: if self.oom_first_step && name.ends_with("-0001-step") {
+        Ok(ran(
+            if self.oom_first_step && name.ends_with("-0001-step") {
                 Outcome {
                     out_of_memory: Some(0),
                     signal: Some(9),
@@ -3427,8 +3490,8 @@ impl Cluster for RoomCluster {
                     ..Default::default()
                 }
             },
-            node: None,
-        })
+            None,
+        ))
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
         self.deleted.lock().unwrap().push(name.into());

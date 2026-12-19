@@ -72,6 +72,21 @@ pub fn owned_by(pod: &Pod, job: &str, uid: &str) -> bool {
 pub struct Ran {
     pub outcome: Outcome,
     pub node: Option<String>,
+    /// How its container ended, as its pod's status said, when the worker read that: what
+    /// [`outcome_of`] reads. The journal keeps it, so that a worker that takes the run up reads it
+    /// with its own `outcome_of` (ADR 0053).
+    pub ended: Option<k8s_openapi::api::core::v1::PodStatus>,
+}
+
+/// What [`outcome_of`] reads of a pod's status: its reason and its first container's state.
+pub fn ended_status(pod: &Pod) -> Option<k8s_openapi::api::core::v1::PodStatus> {
+    let status = pod.status.as_ref()?;
+    Some(k8s_openapi::api::core::v1::PodStatus {
+        reason: status.reason.clone(),
+        container_statuses: Some(status.container_statuses.as_ref()?.first()?.clone())
+            .map(|c| vec![c]),
+        ..Default::default()
+    })
 }
 
 #[async_trait]
@@ -281,6 +296,8 @@ impl KubeCluster {
             .find(|p| uid.is_none_or(|uid| owned_by(p, job, uid))))
     }
 
+    /// [`Self::wait_owned`] for any pod of the Job, without how it ended: what the tests read.
+    #[cfg(test)]
     async fn wait(
         &self,
         name: &str,
@@ -291,9 +308,11 @@ impl KubeCluster {
     ) -> anyhow::Result<Outcome> {
         self.wait_owned(name, wait, log, submission, fast_terminal_poll, None)
             .await
+            .map(|(outcome, _)| outcome)
     }
 
-    /// [`Self::wait`], counting with `owner` only the Job of that UID and a pod it owns.
+    /// [`Self::wait`], counting with `owner` only the Job of that UID and a pod it owns, with how
+    /// its container ended ([`ended_status`]).
     async fn wait_owned(
         &self,
         name: &str,
@@ -302,7 +321,7 @@ impl KubeCluster {
         submission: Option<(&Job, &Job)>,
         fast_terminal_poll: bool,
         owner: Option<&str>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let mut observed = super::timing::Observed::default();
         if let Some((_, created)) = submission {
             observed.job(created);
@@ -322,7 +341,7 @@ impl KubeCluster {
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
-        Ok(outcome)
+        Ok((outcome, observed.ended.take()))
     }
 
     async fn wait_strict(
@@ -360,6 +379,7 @@ impl KubeCluster {
         Ok(Ran {
             outcome,
             node: strict.node,
+            ended: observed.ended,
         })
     }
 
@@ -571,6 +591,7 @@ impl KubeCluster {
                 observed.terminal_status_poll_elapsed_ms =
                     Some(status_poll_started.elapsed().as_millis() as u64);
                 let outcome = outcome_of(&p, started.elapsed().as_millis() as u64, log_eof);
+                observed.ended = ended_status(&p);
                 if let Some(strict) = strict.as_deref_mut() {
                     strict.finish(&p, &outcome)?;
                 }
@@ -1025,7 +1046,14 @@ impl Cluster for KubeCluster {
             return result;
         }
         let out = self
-            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .wait_owned(
+                &name,
+                wait,
+                log,
+                Some((job, &created)),
+                fast_terminal_poll,
+                None,
+            )
             .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
@@ -1040,9 +1068,11 @@ impl Cluster for KubeCluster {
         if let Err(e) = self.delete_job(&name).await {
             tracing::warn!(job = %name, error = %e, "could not delete a finished Job");
         }
+        let (outcome, ended) = out?;
         Ok(Ran {
-            outcome: out?,
+            outcome,
             node,
+            ended,
         })
     }
 
@@ -1068,15 +1098,24 @@ impl Cluster for KubeCluster {
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
         let out = self
-            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .wait_owned(
+                &name,
+                wait,
+                log,
+                Some((job, &created)),
+                fast_terminal_poll,
+                None,
+            )
             .await;
         let node = self.node_of(&name).await.unwrap_or_else(|e| {
             tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
             None
         });
+        let (outcome, ended) = out?;
         Ok(Ran {
-            outcome: out?,
+            outcome,
             node,
+            ended,
         })
     }
 
@@ -1100,9 +1139,11 @@ impl Cluster for KubeCluster {
             tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
             None
         });
+        let (outcome, ended) = out?;
         Ok(Ran {
-            outcome: out?,
+            outcome,
             node,
+            ended,
         })
     }
 
