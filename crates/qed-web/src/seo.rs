@@ -23,6 +23,8 @@ pub const SITEMAP_SIZE: i64 = 45_000;
 pub const SITEMAP_MAX: i64 = 50_000;
 /// Profiles per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
 pub const PROFILE_SHARD: i64 = 45_000;
+/// Project pages per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
+pub const PROJECT_SHARD: i64 = 45_000;
 
 pub(crate) fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
@@ -74,6 +76,10 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
         Ok(b) => b.len().max(1),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     };
+    let project_shards = match st.project_bounds(PROJECT_SHARD).await {
+        Ok(b) => b.len().max(1),
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
     let last = theorems::latest(&st.db, 1)
         .await
         .ok()
@@ -99,6 +105,13 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
     for i in 0..profile_shards {
         s.push_str(&format!(
             "<sitemap><loc>{}/sitemaps/profiles-{}.xml</loc></sitemap>\n",
+            st.cfg.origin,
+            i + 1
+        ));
+    }
+    for i in 0..project_shards {
+        s.push_str(&format!(
+            "<sitemap><loc>{}/sitemaps/projects-{}.xml</loc></sitemap>\n",
             st.cfg.origin,
             i + 1
         ));
@@ -163,6 +176,9 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     if file.starts_with("profiles-") {
         return sitemap_profiles(st, &file).await;
     }
+    if file.starts_with("projects-") {
+        return sitemap_projects(st, &file).await;
+    }
     let n: i64 = match file
         .strip_prefix("theorems-")
         .and_then(|f| f.strip_suffix(".xml"))
@@ -206,6 +222,52 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
                 .as_ref()
                 .map(|t| format!("<lastmod>{}</lastmod>", util::rfc3339(t)))
                 .unwrap_or_default()
+        ));
+    }
+    s.push_str("</urlset>\n");
+    text(s, "application/xml; charset=utf-8", 600)
+}
+
+/// `/sitemaps/projects-{n}.xml`: one shard of the project pages QED indexes, in address order,
+/// each at its canonical address. A shard runs from its first address to the next shard's.
+async fn sitemap_projects(st: Shared, file: &str) -> Response {
+    let n: usize = match file
+        .strip_prefix("projects-")
+        .and_then(|f| f.strip_suffix(".xml"))
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if n >= 1 => n,
+        _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
+    };
+    let bounds = match st.project_bounds(PROJECT_SHARD).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    if n > bounds.len().max(1) {
+        return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
+    }
+    let i = n - 1;
+    // The first shard is open at its start, as for profiles.
+    let from = if i == 0 { "" } else { bounds[i].as_str() };
+    let addresses = match qed_core::read::registry::indexed_addresses(
+        &st.db,
+        from,
+        bounds.get(i + 1).map(String::as_str),
+        SITEMAP_MAX,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
+    let mut s = String::with_capacity(addresses.len() * 80 + 200);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for a in addresses {
+        s.push_str(&format!(
+            "<url><loc>{}</loc></url>\n",
+            xml(&st.cfg.url(&qed_core::address::project_path(&a)))
         ));
     }
     s.push_str("</urlset>\n");

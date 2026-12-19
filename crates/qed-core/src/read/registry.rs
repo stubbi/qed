@@ -104,6 +104,51 @@ pub async fn project_at(pool: &PgPool, address: &str) -> Result<Option<Uuid>, sq
         .await
 }
 
+/// The public projects whose pages QED indexes, as a query with the keyset bounds
+/// `$1 <= address < $3` (`$3` null for no upper bound) and the row limit `$2`. A project page is
+/// indexed when it lists a theorem: a public one with a listed status. The scan walks
+/// `projects_address` in order and tests each project with one probe of
+/// `web_theorems_project_name`, so a page costs in proportion to its size.
+const INDEXED_ADDRESSES: &str = "
+    select p.address from projects p
+    where p.visibility = 'public' and p.address >= $1 and (p.address < $3 or $3 is null)
+      and exists (select 1 from theorems t
+                  where t.project_id = p.id and t.visibility = 'public'
+                    and t.status in ('verified', 'conditional'))
+    order by p.address limit $2";
+
+/// The addresses of the project pages QED indexes, from `from` up to but not including `to`, at
+/// most `limit`, in address order: the project sitemap shards.
+pub async fn indexed_addresses(
+    pool: &PgPool,
+    from: &str,
+    to: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(INDEXED_ADDRESSES)
+        .bind(from)
+        .bind(limit)
+        .bind(to)
+        .fetch_all(pool)
+        .await
+}
+
+/// The first address of each project sitemap shard of `size` projects, for the sitemap index.
+pub async fn indexed_address_bounds(pool: &PgPool, size: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "select address from (
+             select address, row_number() over (order by address) as n
+             from ({INDEXED_ADDRESSES}) a
+         ) x where n % $4 = 1 order by address"
+    ))
+    .bind("")
+    .bind(i64::MAX)
+    .bind(None::<&str>)
+    .bind(size.max(1))
+    .fetch_all(pool)
+    .await
+}
+
 /// The addresses of the public Lake projects in the repository of project `id`, itself
 /// included, in order: the repository's own project, then its directories (`repo_key`
 /// `{repository}//{dir}`). Empty for a project without a repository key. Reads

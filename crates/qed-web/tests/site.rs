@@ -1411,6 +1411,58 @@ async fn profiles_in_the_sitemap_and_within_budget() {
     let missing = a.get("/sitemaps/profiles-99.xml").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
+    // Project pages that list a theorem are in their own shards, each at its canonical address,
+    // and a project page in a shard is indexable.
+    let index = a.get("/sitemap.xml").await;
+    assert!(index.body.contains("/sitemaps/projects-1.xml"), "{}", index.body);
+    let projects = a.get("/sitemaps/projects-1.xml").await;
+    assert_eq!(projects.status, StatusCode::OK);
+    assert!(
+        projects
+            .body
+            .contains("<loc>https://qedsquare.com/leanprover-community/mathlib4</loc>"),
+        "{}",
+        projects.body
+    );
+    for loc in projects.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        let path = url.trim_start_matches("https://qedsquare.com");
+        let page = a.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(
+            page.body
+                .contains(&format!("<link rel=\"canonical\" href=\"{url}\"")),
+            "{path} is not its own canonical address"
+        );
+        assert!(
+            !page.body.contains("<meta name=\"robots\" content=\"noindex"),
+            "{path} is listed but not indexable"
+        );
+    }
+    let every = qed_core::read::registry::indexed_addresses(&db.pool, "", None, 1000)
+        .await
+        .expect("addresses");
+    assert_eq!(projects.body.matches("<loc>").count(), every.len());
+    let bounds = qed_core::read::registry::indexed_address_bounds(&db.pool, 2)
+        .await
+        .expect("bounds");
+    let mut joined = vec![];
+    for (i, from) in bounds.iter().enumerate() {
+        joined.extend(
+            qed_core::read::registry::indexed_addresses(
+                &db.pool,
+                if i == 0 { "" } else { from },
+                bounds.get(i + 1).map(String::as_str),
+                1000,
+            )
+            .await
+            .expect("shard"),
+        );
+    }
+    assert_eq!(joined, every, "shards drop or repeat a project");
+    let missing = a.get("/sitemaps/projects-99.xml").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
     // The query reads indexed sources and stops at its limit; it never reads every account.
     let mut conn = db.pool.acquire().await.expect("connection");
     sqlx::query("analyze")
