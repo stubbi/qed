@@ -418,7 +418,7 @@ pub async fn theorem_page(
     if chars > search::QUERY_CHARS {
         return Err(ApiError::bad_request(
             format!(
-                "q has {chars} characters; search takes at most {}.",
+                "The query has {chars} characters; search takes at most {}.",
                 search::QUERY_CHARS
             ),
             "Shorten q to a name or a few words, or send a Lean statement to POST /api/v1/statements/find.",

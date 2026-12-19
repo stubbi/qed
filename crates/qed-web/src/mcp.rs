@@ -90,8 +90,7 @@ fn output<T: JsonSchema>() -> Arc<serde_json::Map<String, Value>> {
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
     /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes",
-    /// in at most 300 characters.
-    #[schemars(extend("maxLength" = 300))]
+    /// in at most 300 characters; send a longer Lean statement to find_statement.
     pub query: Option<String>,
     /// A field id, such as mathematics/number-theory. list_fields names them.
     pub field: Option<String>,
