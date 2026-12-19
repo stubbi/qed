@@ -1,0 +1,66 @@
+name: Bench kernels of 314
+
+# One-off measurement on branch bench/kernels-314 only, not for main: builds the verify image of
+# stubbi/qed#314 (lean4lean 8a3735a, redeclaration rule), then runs its counted module kernels
+# on the 8 Mathlib modules the production lean4lean refuses and on the Formal Conjectures root
+# «184»..«246» that faulted for memory in production.
+on:
+  push:
+    branches: [bench/kernels-314]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+      ENVID: v4.33.1-fc-9097e2f9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Make room
+        run: scripts/free-runner-disk.sh
+      - name: Install buildx
+        run: scripts/install-ci-tools.sh buildx
+      - name: Build the verify image
+        timeout-minutes: 150
+        run: |
+          tag="main-$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
+          scripts/build-image.sh verify "$GITHUB_SHA" "$tag" load
+          echo "IMG=ghcr.io/stubbi/qed-verify:$tag" >> "$GITHUB_ENV"
+      - name: Copy the kernels and the library
+        run: |
+          set -eux
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          mkdir -p /mnt/b/opt/lean /mnt/b/opt/qed-export /mnt/b/opt/lean4lean /mnt/b/env
+          v=$(docker create "$IMG" true)
+          docker cp "$v:/opt/lean/v4.33.1" /mnt/b/opt/lean/v4.33.1
+          docker cp "$v:/opt/qed-export/v4.33.1" /mnt/b/opt/qed-export/v4.33.1
+          docker cp "$v:/opt/lean4lean/v4.33.1" /mnt/b/opt/lean4lean/v4.33.1
+          docker rm "$v"
+          docker system prune --all --force >/dev/null
+          docker buildx prune --all --force >/dev/null || true
+          df -h / /mnt
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          docker cp "$e:/opt/env/$ENVID" /mnt/b/env/$ENVID
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          df -h / /mnt
+      - name: Check the 8 Mathlib modules
+        run: |
+          sudo apt-get install -y -qq time >/dev/null
+          sh scripts/bench/replay-memory/check-modules.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out/modules Mathlib.Analysis.Normed.Operator.Mul Mathlib.CategoryTheory.Monoidal.Free.Coherence Mathlib.Data.Multiset.Functor Mathlib.GroupTheory.Coprod.Basic Mathlib.GroupTheory.Coset.Basic Mathlib.ModelTheory.DirectLimit Mathlib.RingTheory.Ideal.IsPrincipal Mathlib.Topology.Connected.Clopen
+      - name: Measure the faulted root
+        run: sh scripts/bench/replay-memory/measure.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out/root 184 246
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kernels-314
+          path: /mnt/b/out
