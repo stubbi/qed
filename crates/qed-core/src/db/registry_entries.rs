@@ -17,27 +17,35 @@
 //!    carries.
 //!
 //! **Scopes.** Every read takes a [`Scope`]. A private record is seen by its owner only, and a
-//! request whose result would be public sees public records only. A lookup by hash probes each
-//! scope it may see on its own index key, so another owner's private record is never read: it
-//! answers as a record that does not exist would, through the same query, with the same response.
+//! request whose result would be public sees public records only. Every lookup probes each scope
+//! it may see on its own index key, so another owner's private record is never read: it answers
+//! as a record that does not exist would, through the same query, with the same response.
 //!
-//! **Off.** [`record_module`] refuses unless `QED_EXPORT_CHECKS` names the environment, so while
-//! it names none the tables stay empty and every lookup finds nothing.
+//! **Sealed runs only.** What the registry records of a run (its environment, library image,
+//! verifier, the module its counted kernels checked and their results) is read from the run's
+//! sealed attestation ([`RunFacts`]), never taken from the caller.
+//!
+//! **Off.** [`record_module`] and [`record_check`] refuse unless `QED_EXPORT_CHECKS` names the
+//! environment, so while it names none the tables stay empty and every lookup finds nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use futures::stream::{BoxStream, StreamExt};
 use serde_json::{Value, json};
-use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
+use sqlx::{Acquire, PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::attestation::Attestation;
 use crate::module::is_sha256;
 use crate::registry_entries::counting::{
     self, CheckFacts, ConstantFacts, Defect, KernelFacts, Link, ModuleFacts, NotCounted,
 };
 use crate::registry_entries::{
-    Constant, ConstantKind, Entry, EntryKind, ExportChecks, Import, LibraryRef, Limits,
-    MAX_NAME_BYTES, ModuleKey, OverLimit, Scope, Sizes, is_lean_module, namespace_account,
+    Constant, ConstantKind, Entry, EntryKind, ExportChecks, Import, KernelResult, LibraryRef,
+    Limits, ModuleKey, OverLimit, RunFacts, Scope, Sizes, display_name, is_lean_module,
+    namespace_account, private_name_problem,
 };
+use crate::run::RunResult;
 
 /// A registry module's row. Only the database gives one, so a module reached through one was
 /// found within a scope or from the worker's own records.
@@ -70,6 +78,7 @@ pub struct NameRef {
 /// An entry found by its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRef {
+    /// The first module of the scope that lists it.
     pub module: ModuleRef,
     pub entry_sha256: String,
     pub kind: EntryKind,
@@ -116,7 +125,7 @@ impl Closure {
     pub fn modules(&self) -> &[ClosureModule] {
         &self.modules
     }
-    /// The export's sizes and the closure's together.
+    /// The export's sizes and the closure's together. An entry two modules list counts twice.
     pub fn sizes(&self) -> Sizes {
         self.sizes
     }
@@ -144,6 +153,7 @@ pub struct LoadedModule {
     pub module_sha256: String,
     pub lean_module: String,
     pub environment: String,
+    pub image_digest: String,
     pub imports: Vec<Import>,
     pub entries: Vec<LoadedEntry>,
 }
@@ -204,15 +214,15 @@ impl IntakeError {
     }
 }
 
-/// Why the worker could not record a module. A run whose module is refused keeps its verdict;
-/// it only makes no entries.
+/// Why the worker could not record a module or a check. A run whose module is refused keeps its
+/// verdict; it only makes no entries. Nothing of a refused record stays.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
     #[error("QED_EXPORT_CHECKS does not name {0}, so no entry is recorded there")]
     ExportChecksOff(String),
     #[error("the module cannot be recorded: {0}")]
     Invalid(String),
-    #[error("the verification cannot make entries: {0}")]
+    #[error("the verification cannot make entries or checks: {0}")]
     Verification(String),
     #[error("the namespace {0} belongs to another account, or is not this account's name")]
     NamespaceNotOwned(String),
@@ -222,9 +232,7 @@ pub enum RecordError {
     OverLimit(#[from] OverLimit),
     #[error("the registry module {0} is recorded in this scope already")]
     ModuleExists(String),
-    #[error("the entry {0} is recorded in this scope already")]
-    EntryExists(String),
-    #[error("the namespace binds {0} already")]
+    #[error("the namespace binds {0}, or a name printed as it, already")]
     NameBound(String),
     #[error("the namespace binds the Lean module name {0} already")]
     ModuleNameBound(String),
@@ -232,42 +240,35 @@ pub enum RecordError {
     Database(#[from] sqlx::Error),
 }
 
-/// One counted kernel's result on a module.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelResult {
-    pub kernel: String,
-    pub binary_sha256: String,
-    /// The `qed.kernel-build/v1` identity.
-    pub kernel_build_sha256: String,
-    /// The kernel's export parser, by source commit and path.
-    pub parser: String,
-    pub accepted: bool,
-    pub cpu_ms: u64,
-}
-
-/// What a run gives the registry when every counted kernel accepted its declarations.
+/// What a run gives the registry when every counted kernel accepted its declarations. Its
+/// environment, image, verifier and kernel results come from the run's sealed attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewModule {
-    pub environment: String,
-    pub image_digest: String,
-    pub name_table_sha256: String,
+    pub verification_id: Uuid,
     pub lean_module: String,
     pub imports: Vec<Import>,
     pub namespace: String,
     pub entries: Vec<Entry>,
-    pub verification_id: Uuid,
-    pub verifier_sha256: String,
-    pub kernels: Vec<KernelResult>,
 }
 
-/// A re-check of a module by the counted kernels of a link of its chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewCheck {
-    pub verification_id: Uuid,
-    pub environment: String,
-    pub image_digest: String,
-    pub verifier_sha256: String,
-    pub kernels: Vec<KernelResult>,
+impl NewModule {
+    /// The module's hash in `environment` with the library image `image_digest`: what each
+    /// counted kernel step of the run names as `registry_module_sha256`. The reader's output
+    /// gives it before any kernel runs.
+    pub fn module_sha256(&self, environment: &str, image_digest: &str) -> String {
+        ModuleKey {
+            environment,
+            image_digest,
+            lean_module: &self.lean_module,
+            imports: &self.imports,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| (e.key(), e.lines_sha256()))
+                .collect(),
+        }
+        .sha256()
+    }
 }
 
 /// What [`record_module`] recorded.
@@ -277,18 +278,26 @@ pub struct Recorded {
     pub module_sha256: String,
     /// Each entry's key, in the run's order.
     pub entries: Vec<String>,
+    /// How many of them the scope held already, from an earlier module, and are listed again.
+    pub reused: usize,
 }
 
-/// A module a defect record touches: one whose check rests on something it names, or one whose
-/// closure holds such a module. Its run is `verification_id`.
+/// A run a defect record touches: one that made a module whose check rests on something the
+/// record names, or whose closure holds such a module, or one whose registry imports hold one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Touched {
-    pub id: ModuleId,
-    pub module_sha256: String,
-    pub lean_module: String,
-    pub environment: String,
-    pub scope_owner: Option<Uuid>,
     pub verification_id: Uuid,
+    /// The module the run made, if it made one.
+    pub module: Option<ModuleId>,
+}
+
+/// A sealed run, as the registry reads it.
+struct SealedRun {
+    facts: RunFacts,
+    visibility: String,
+    owner: Option<Uuid>,
+    scope: Scope,
+    attestation_sha256: String,
 }
 
 const MODULE_REF: &str = "m.id, m.module_sha256, m.lean_module, m.environment_id, m.visibility,
@@ -315,8 +324,8 @@ async fn probe_modules<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
     sqlx::query(
         "select h.ord, m.id, m.module_sha256, m.lean_module, m.environment_id, m.visibility,
-                n.name as namespace, m.closure_bytes, m.closure_lines, m.closure_declarations,
-                m.closure_modules, m.depth
+                m.scope_owner, n.name as namespace, m.closure_bytes, m.closure_lines,
+                m.closure_declarations, m.closure_modules, m.depth
          from unnest($1::text[]) with ordinality as h(sha, ord)
          cross join lateral (
              select s.* from (
@@ -336,6 +345,40 @@ async fn probe_modules<'e, E: PgExecutor<'e>>(
     .await
 }
 
+/// The binding of kind `$2` and name `$3` in the namespace `n`, probed in the public scope and in
+/// the scope of the owner `$4` on `registry_bindings_key`, each with its own key, public first.
+const BINDING: &str = "select s.* from (
+         select b.*, 0 as preference from registry_bindings b
+          where b.namespace_id = n.id and b.kind = $2 and b.name = $3 and b.scope_owner is null
+         union all
+         select b.*, 1 from registry_bindings b
+          where b.namespace_id = n.id and b.kind = $2 and b.name = $3 and b.scope_owner = $4
+     ) s order by s.preference limit 1";
+
+fn resolve_module_sql() -> String {
+    format!(
+        "select {MODULE_REF}
+         from registry_namespaces n
+         cross join lateral ({BINDING}) b
+         join registry_modules m on m.id = b.module_id
+         where n.name = $1"
+    )
+}
+
+fn resolve_name_sql() -> String {
+    format!(
+        "select {MODULE_REF}, e.entry_sha256, e.kind as entry_kind, e.statement, e.copy, e.axioms,
+                c.name as constant, c.kind as constant_kind, c.type_sha256, c.value_sha256,
+                c.statement_sha256
+         from registry_namespaces n
+         cross join lateral ({BINDING}) b
+         join registry_modules m on m.id = b.module_id
+         join registry_entries e on e.id = b.entry_id
+         join registry_constants c on c.entry_id = e.id and c.position = b.position
+         where n.name = $1"
+    )
+}
+
 /// The module a namespace binds under a Lean module name, if `scope` may see it.
 pub async fn resolve_module(
     pool: &PgPool,
@@ -343,18 +386,13 @@ pub async fn resolve_module(
     namespace: &str,
     lean_module: &str,
 ) -> sqlx::Result<Option<ModuleRef>> {
-    let row = sqlx::query(&format!(
-        "select {MODULE_REF}
-         from registry_namespaces n
-         join registry_bindings b on b.namespace_id = n.id and b.kind = 'module' and b.name = $2
-         join registry_modules m on m.id = b.module_id
-         where n.name = $1 and (b.scope_owner is null or b.scope_owner = $3)"
-    ))
-    .bind(namespace)
-    .bind(lean_module)
-    .bind(scope.owner())
-    .fetch_optional(pool)
-    .await?;
+    let row = sqlx::query(&resolve_module_sql())
+        .bind(namespace)
+        .bind("module")
+        .bind(lean_module)
+        .bind(scope.owner())
+        .fetch_optional(pool)
+        .await?;
     Ok(row.as_ref().map(module_ref))
 }
 
@@ -365,22 +403,13 @@ pub async fn resolve_name(
     namespace: &str,
     name: &str,
 ) -> sqlx::Result<Option<NameRef>> {
-    let row = sqlx::query(&format!(
-        "select {MODULE_REF}, e.entry_sha256, e.kind as entry_kind, e.statement, e.copy, e.axioms,
-                c.name as constant, c.kind as constant_kind, c.type_sha256, c.value_sha256,
-                c.statement_sha256
-         from registry_namespaces n
-         join registry_bindings b on b.namespace_id = n.id and b.kind = 'constant' and b.name = $2
-         join registry_modules m on m.id = b.module_id
-         join registry_entries e on e.id = b.entry_id
-         join registry_constants c on c.entry_id = e.id and c.position = b.position
-         where n.name = $1 and (b.scope_owner is null or b.scope_owner = $3)"
-    ))
-    .bind(namespace)
-    .bind(name)
-    .bind(scope.owner())
-    .fetch_optional(pool)
-    .await?;
+    let row = sqlx::query(&resolve_name_sql())
+        .bind(namespace)
+        .bind("constant")
+        .bind(name)
+        .bind(scope.owner())
+        .fetch_optional(pool)
+        .await?;
     let Some(r) = row else {
         return Ok(None);
     };
@@ -430,7 +459,11 @@ pub async fn find_entry(
                   where o.entry_sha256 = $1 and o.scope_owner = $2
              ) s order by s.preference limit 1
          ) e
-         join registry_modules m on m.id = e.module_id
+         cross join lateral (
+             select me.module_id from registry_module_entries me
+              where me.entry_id = e.id order by me.module_id limit 1
+         ) home
+         join registry_modules m on m.id = home.module_id
          join registry_namespaces n on n.id = m.namespace_id"
     ))
     .bind(entry_sha256)
@@ -589,19 +622,10 @@ pub async fn counting(
     defects: &[Defect],
     verifier: &str,
 ) -> Result<Vec<Due>, IntakeError> {
-    let facts = facts(pool, &closure.modules, link, verifier).await?;
-    let due = counting::evaluate(&facts, None, link, defects, verifier)?;
-    Ok(due
-        .into_iter()
-        .map(|i| Due {
-            id: closure.modules[i].id,
-            module_sha256: closure.modules[i].module_sha256.clone(),
-        })
-        .collect())
+    evaluate(pool, closure.modules.clone(), None, link, defects, verifier).await
 }
 
-/// Whether one module counts in `link`, its closure included: what `relist` asks of each module
-/// [`touched_by`] names, and so of the run that made it.
+/// Whether one module counts in `link`, its closure included.
 pub async fn module_counting(
     pool: &PgPool,
     module: ModuleId,
@@ -609,16 +633,63 @@ pub async fn module_counting(
     defects: &[Defect],
     verifier: &str,
 ) -> Result<Vec<Due>, IntakeError> {
-    let mut members = closure_members(pool, &[module.0]).await?;
-    let subject = members
-        .iter()
-        .position(|m| m.id == module)
-        .ok_or(sqlx::Error::RowNotFound)?;
-    // The module comes after its closure.
-    let s = members.remove(subject);
-    members.push(s);
+    let members = closure_members(pool, &[module.0]).await?;
+    evaluate(pool, members, Some(module), link, defects, verifier).await
+}
+
+/// Whether a run still counts in `link`: the module it made, if any, and every module of its
+/// registry imports' closures. What `relist` asks of each run [`touched_by`] names, and what the
+/// listing of a run of the export kind asks, in the transaction that lists it and after the run
+/// is recorded, so that a record that arrived while the run was checked is read then.
+pub async fn run_counting(
+    pool: &PgPool,
+    verification_id: Uuid,
+    link: &Link<'_>,
+    defects: &[Defect],
+    verifier: &str,
+) -> Result<Vec<Due>, IntakeError> {
+    let made: Option<i64> = sqlx::query_scalar(
+        "select id from registry_modules where verification_id = $1 order by id limit 1",
+    )
+    .bind(verification_id)
+    .fetch_optional(pool)
+    .await?;
+    let mut ids: Vec<i64> =
+        sqlx::query_scalar("select module_id from registry_run_imports where verification_id = $1")
+            .bind(verification_id)
+            .fetch_all(pool)
+            .await?;
+    ids.extend(made);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let members = closure_members(pool, &ids).await?;
+    evaluate(pool, members, made.map(ModuleId), link, defects, verifier).await
+}
+
+/// Counting over `members`, with `subject`, if any, moved after the rest.
+async fn evaluate(
+    pool: &PgPool,
+    mut members: Vec<ClosureModule>,
+    subject: Option<ModuleId>,
+    link: &Link<'_>,
+    defects: &[Defect],
+    verifier: &str,
+) -> Result<Vec<Due>, IntakeError> {
+    let at = match subject {
+        Some(id) => {
+            let i = members
+                .iter()
+                .position(|m| m.id == id)
+                .ok_or(sqlx::Error::RowNotFound)?;
+            let s = members.remove(i);
+            members.push(s);
+            Some(members.len() - 1)
+        }
+        None => None,
+    };
     let facts = facts(pool, &members, link, verifier).await?;
-    let due = counting::evaluate(&facts, Some(members.len() - 1), link, defects, verifier)?;
+    let due = counting::evaluate(&facts, at, link, defects, verifier)?;
     Ok(due
         .into_iter()
         .map(|i| Due {
@@ -630,7 +701,8 @@ pub async fn module_counting(
 
 /// What counting reads of `modules`: their checks, their trusted checks under `verifier` in the
 /// link, and, for each whose image is not the link's, the library constants and names of its
-/// entries.
+/// entries. Rule 4 compares those only for such a module: where the module's image is the
+/// link's, the made acceptance, if it holds, is one with the link's image.
 async fn facts(
     pool: &PgPool,
     modules: &[ClosureModule],
@@ -640,7 +712,7 @@ async fn facts(
     let ids: Vec<i64> = modules.iter().map(|m| m.id.0).collect();
     let mut checks: HashMap<i64, Vec<CheckFacts>> = HashMap::new();
     let rows = sqlx::query(
-        "select c.id, c.module_id, c.verification_id, c.environment_id, c.image_digest,
+        "select c.id, c.module_id, c.verification_id, c.kind, c.environment_id, c.image_digest,
                 c.verifier_sha256, k.kernel, k.binary_sha256, k.kernel_build_sha256, k.verdict
          from registry_checks c join registry_check_kernels k on k.check_id = c.id
          where c.module_id = any($1)
@@ -657,6 +729,7 @@ async fn facts(
         if last != Some(check) {
             list.push(CheckFacts {
                 verification_id: r.get("verification_id"),
+                made: r.get::<String, _>("kind") == "made",
                 environment: r.get("environment_id"),
                 image: r.get("image_digest"),
                 verifier: r.get("verifier_sha256"),
@@ -702,12 +775,12 @@ async fn facts(
     let mut names: HashMap<i64, Vec<ConstantFacts>> = HashMap::new();
     if !other.is_empty() {
         for r in sqlx::query(
-            "select e.module_id, c0.name as entry, r.module, r.name, r.closure_sha256
-             from registry_library_refs r
-             join registry_entries e on e.id = r.entry_id
-             join registry_constants c0 on c0.entry_id = e.id and c0.position = 0
-             where e.module_id = any($1)
-             order by e.module_id, e.position, r.name",
+            "select me.module_id, c0.name as entry, r.module, r.name, r.closure_sha256
+             from registry_module_entries me
+             join registry_library_refs r on r.entry_id = me.entry_id
+             join registry_constants c0 on c0.entry_id = me.entry_id and c0.position = 0
+             where me.module_id = any($1)
+             order by me.module_id, me.position, r.name",
         )
         .bind(&other)
         .fetch_all(pool)
@@ -723,10 +796,12 @@ async fn facts(
             ));
         }
         for r in sqlx::query(
-            "select e.module_id, c.name, c.kind, e.levels, c.type_sha256, c.value_sha256, e.copy
-             from registry_constants c join registry_entries e on e.id = c.entry_id
-             where e.module_id = any($1)
-             order by e.module_id, e.position, c.position",
+            "select me.module_id, c.name, c.kind, e.levels, c.type_sha256, c.value_sha256, e.copy
+             from registry_module_entries me
+             join registry_entries e on e.id = me.entry_id
+             join registry_constants c on c.entry_id = e.id
+             where me.module_id = any($1)
+             order by me.module_id, me.position, c.position",
         )
         .bind(&other)
         .fetch_all(pool)
@@ -747,46 +822,56 @@ async fn facts(
     }
     Ok(modules
         .iter()
-        .map(|m| ModuleFacts {
-            module_sha256: m.module_sha256.clone(),
-            lean_module: m.lean_module.clone(),
-            environment: m.environment.clone(),
-            image: m.image_digest.clone(),
-            checks: checks.remove(&m.id.0).unwrap_or_default(),
-            trusted: trusted.get(&m.id.0).cloned(),
-            library: library.remove(&m.id.0).unwrap_or_default(),
-            constants: names.remove(&m.id.0).unwrap_or_default(),
+        .map(|m| {
+            let read = m.image_digest != image;
+            ModuleFacts {
+                module_sha256: m.module_sha256.clone(),
+                lean_module: m.lean_module.clone(),
+                environment: m.environment.clone(),
+                image: m.image_digest.clone(),
+                checks: checks.remove(&m.id.0).unwrap_or_default(),
+                trusted: trusted.get(&m.id.0).cloned(),
+                library: read.then(|| library.remove(&m.id.0).unwrap_or_default()),
+                constants: read.then(|| names.remove(&m.id.0).unwrap_or_default()),
+            }
         })
         .collect())
 }
 
 /// Every entry of `closure`, with its canonical lines, in import order and each module's order:
 /// what the reader resolves the submission's names against and what the slot request carries
-/// (ADR 0056, decision 5). Each entry's lines are hashed again and its key computed again from
-/// what is stored, and so is each module's hash; a difference refuses the submission
-/// (`registry_entry_damaged`). Bounded by decision 1's limit, which [`closure`] applied.
+/// (ADR 0056, decision 5). Each entry's key is computed again from everything stored of it (its
+/// lines, its constants and their hashes, its references, axioms and flags), and each module's
+/// hash from its environment, image, name, imports and entries; a difference refuses the
+/// submission (`registry_entry_damaged`). Bounded by decision 1's limit, which [`closure`]
+/// applied.
 pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>, IntakeError> {
     let ids: Vec<i64> = closure.modules.iter().map(|m| m.id.0).collect();
     let rows = sqlx::query(
-        "select e.id, e.module_id, e.entry_sha256, e.environment_id, e.kind, e.levels, e.form,
+        "select me.module_id, e.id, e.entry_sha256, e.environment_id, e.kind, e.levels, e.form,
                 e.lines, e.lines_sha256, e.entry_refs, e.closure_sha256, e.axioms, e.statement,
                 e.copy
-         from registry_entries e where e.module_id = any($1)
-         order by e.module_id, e.position",
+         from registry_module_entries me join registry_entries e on e.id = me.entry_id
+         where me.module_id = any($1)
+         order by me.module_id, me.position",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?;
-    let entry_ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
-    let mut constants = constants_of(pool, &entry_ids).await?;
+    let entry_ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.get::<i64, _>("id"))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let constants = constants_of(pool, &entry_ids).await?;
     let mut library: HashMap<i64, Vec<LibraryRef>> = HashMap::new();
     for r in sqlx::query(
-        "select r.entry_id, r.module, r.name, r.closure_sha256
-         from registry_library_refs r join registry_entries e on e.id = r.entry_id
-         where e.module_id = any($1)
-         order by r.entry_id, r.name, r.module",
+        "select entry_id, module, name, closure_sha256 from registry_library_refs
+         where entry_id = any($1)
+         order by entry_id, name, module",
     )
-    .bind(&ids)
+    .bind(&entry_ids)
     .fetch_all(pool)
     .await?
     {
@@ -812,10 +897,10 @@ pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>,
             environment: r.get("environment_id"),
             kind: entry_kind(r.get("kind"))?,
             levels: r.get("levels"),
-            constants: constants.remove(&id).unwrap_or_default(),
+            constants: constants.get(&id).cloned().unwrap_or_default(),
             form: r.get("form"),
             lines: r.get("lines"),
-            library: library.remove(&id).unwrap_or_default(),
+            library: library.get(&id).cloned().unwrap_or_default(),
             entries: r.get("entry_refs"),
             closure_sha256: r.get("closure_sha256"),
             axioms: r.get("axioms"),
@@ -844,6 +929,7 @@ pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>,
         let entries = by_module.remove(&m.id.0).unwrap_or_default();
         let key = ModuleKey {
             environment: &m.environment,
+            image_digest: &m.image_digest,
             lean_module: &m.lean_module,
             imports: &m.imports,
             entries: entries
@@ -861,6 +947,7 @@ pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>,
             module_sha256: m.module_sha256.clone(),
             lean_module: m.lean_module.clone(),
             environment: m.environment.clone(),
+            image_digest: m.image_digest.clone(),
             imports: m.imports.clone(),
             entries,
         });
@@ -868,68 +955,146 @@ pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>,
     Ok(out)
 }
 
-/// Record a run's module and its entries, in the transaction that records the run's
-/// verification or one after it (an entry exists once its run is sealed). The scope is the
-/// verification's: a private run makes private entries of its requester, a public run public
+/// The sealed run `id`, as the registry reads it: its stored attestation must hash to the digest
+/// it was sealed with and agree with the verification row on runner, environment and result. The
+/// scope is the verification's: a private run is its requester's.
+async fn sealed_run(conn: &mut PgConnection, id: Uuid) -> Result<SealedRun, RecordError> {
+    let v = sqlx::query(
+        "select v.visibility, v.owner_id, c.owner_id as candidate_owner,
+                c.visibility as candidate_visibility, v.environment_id, v.result, v.runner,
+                v.attestation, v.attestation_sha256
+         from verifications v left join candidates c on c.id = v.candidate_id
+         where v.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| RecordError::Verification("no such verification".into()))?;
+    let wrong = |why: &str| RecordError::Verification(why.into());
+    let sealed: String = v.get("attestation_sha256");
+    let a: Attestation = serde_json::from_value(v.get("attestation"))
+        .map_err(|_| wrong("its attestation is not one QED seals"))?;
+    if a.attestation_sha256 != sealed || !a.check_seal() {
+        return Err(wrong("its attestation does not hash to its seal"));
+    }
+    let facts = RunFacts::of(&a).map_err(RecordError::Verification)?;
+    if v.get::<String, _>("runner") != "qed" || facts.runner != "qed" {
+        return Err(wrong("it is not QED's own run"));
+    }
+    if v.get::<Option<String>, _>("environment_id").as_deref() != Some(facts.environment.as_str()) {
+        return Err(wrong("its row and its attestation name other environments"));
+    }
+    if v.get::<String, _>("result") != facts.result.as_str() {
+        return Err(wrong("its row and its attestation give other results"));
+    }
+    let visibility: String = v.get("visibility");
+    let v_owner: Option<Uuid> = v.get("owner_id");
+    let c_owner: Option<Uuid> = v.get("candidate_owner");
+    let scope = match (visibility.as_str(), c_owner) {
+        ("private", Some(owner))
+            if v.get::<Option<String>, _>("candidate_visibility")
+                .as_deref()
+                == Some("private")
+                && v_owner.is_none_or(|o| o == owner) =>
+        {
+            Scope::Owner(owner)
+        }
+        ("private", _) => {
+            return Err(wrong(
+                "its owner and visibility disagree with its request's",
+            ));
+        }
+        _ => Scope::Public,
+    };
+    Ok(SealedRun {
+        facts,
+        visibility,
+        owner: v_owner.or(c_owner),
+        scope,
+        attestation_sha256: sealed,
+    })
+}
+
+/// A savepoint of `tx`: a refused record rolls back to it and leaves nothing behind, even in a
+/// transaction the caller goes on to commit.
+async fn savepoint<'t>(
+    tx: &'t mut Transaction<'_, Postgres>,
+) -> Result<Transaction<'t, Postgres>, RecordError> {
+    Ok(Acquire::begin(&mut **tx).await?)
+}
+
+/// Release the savepoint when `result` is a success, and roll back to it otherwise.
+async fn settle<T>(
+    sp: Transaction<'_, Postgres>,
+    result: Result<T, RecordError>,
+) -> Result<T, RecordError> {
+    match result {
+        Ok(v) => {
+            sp.commit().await?;
+            Ok(v)
+        }
+        Err(e) => {
+            // A failed rollback leaves the transaction aborted, so nothing of the body commits.
+            let _ = sp.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Record a run's module and its entries, once its verification is recorded (an entry exists
+/// once its run is sealed). Everything about the run is read from its sealed attestation: its
+/// environment, library image and verifier, and its counted kernels, every one of which must
+/// have accepted the module whose hash they name, which must be the hash of `m`. The scope is
+/// the verification's: a private run makes private entries of its requester, a public run public
 /// ones, which may import public modules only. The namespace is the owner's, made on first use.
-/// On an error the caller rolls the transaction back: nothing of the module stays.
+/// An entry the scope holds already, from an earlier module, is listed again, not copied. On any
+/// error nothing of the module stays.
 pub async fn record_module(
     tx: &mut Transaction<'_, Postgres>,
     gate: &ExportChecks,
     limits: &Limits,
     m: &NewModule,
 ) -> Result<Recorded, RecordError> {
-    if !gate.names(&m.environment) {
-        return Err(RecordError::ExportChecksOff(m.environment.clone()));
+    let mut sp = savepoint(tx).await?;
+    let result = record_module_in(&mut sp, gate, limits, m).await;
+    settle(sp, result).await
+}
+
+async fn record_module_in(
+    conn: &mut PgConnection,
+    gate: &ExportChecks,
+    limits: &Limits,
+    m: &NewModule,
+) -> Result<Recorded, RecordError> {
+    let run = sealed_run(conn, m.verification_id).await?;
+    let env = run.facts.environment.clone();
+    if !gate.names(&env) {
+        return Err(RecordError::ExportChecksOff(env));
     }
-    if let Some(p) = module_problem(m, limits) {
+    if run.facts.result != RunResult::Pass {
+        return Err(RecordError::Verification("it did not pass".into()));
+    }
+    if let Some(k) = run.facts.kernels.iter().find(|k| !k.accepted) {
+        return Err(RecordError::Verification(format!(
+            "its counted kernel {} did not accept the module: only accepted declarations become entries",
+            k.kernel
+        )));
+    }
+    if let Some(p) = module_problem(m, limits, &env) {
         return Err(RecordError::Invalid(p));
     }
-    let account = namespace_account(&m.namespace).map_err(RecordError::Invalid)?;
-
-    // The scope comes from the sealed verification, never from the caller.
-    let v = sqlx::query(
-        "select v.visibility, v.owner_id, c.owner_id as candidate_owner,
-                c.visibility as candidate_visibility, v.environment_id, v.result, v.runner,
-                v.attestation_sha256
-         from verifications v left join candidates c on c.id = v.candidate_id
-         where v.id = $1",
-    )
-    .bind(m.verification_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| RecordError::Verification("no such verification".into()))?;
-    let visibility: String = v.get("visibility");
-    let v_owner: Option<Uuid> = v.get("owner_id");
-    let c_owner: Option<Uuid> = v.get("candidate_owner");
-    let owner = v_owner
-        .or(c_owner)
+    let image = run.facts.image_digest.clone();
+    let module_sha256 = m.module_sha256(&env, &image);
+    if module_sha256 != run.facts.module_sha256 {
+        return Err(RecordError::Verification(
+            "its counted kernels checked another module than this one".into(),
+        ));
+    }
+    let owner = run
+        .owner
         .ok_or_else(|| RecordError::Verification("it has no owner".into()))?;
-    if v.get::<String, _>("runner") != "qed" {
-        return Err(RecordError::Verification("it is not QED's own run".into()));
-    }
-    if !matches!(v.get::<String, _>("result").as_str(), "pass" | "fail") {
-        return Err(RecordError::Verification("it ended in a fault".into()));
-    }
-    if v.get::<Option<String>, _>("environment_id").as_deref() != Some(m.environment.as_str()) {
-        return Err(RecordError::Verification(
-            "it ran in another environment".into(),
-        ));
-    }
-    if visibility == "private"
-        && (v
-            .get::<Option<String>, _>("candidate_visibility")
-            .as_deref()
-            != Some("private")
-            || c_owner.is_none()
-            || v_owner.is_some_and(|o| Some(o) != c_owner))
-    {
-        return Err(RecordError::Verification(
-            "its owner and visibility disagree with its request's".into(),
-        ));
-    }
-    let scope = Scope::of(&visibility, owner);
-    let scope_owner = scope.owner();
+    let account = namespace_account(&m.namespace).map_err(RecordError::Invalid)?;
+    let scope_owner = run.scope.owner();
 
     // The namespace belongs to the account its first part names.
     sqlx::query(
@@ -940,12 +1105,12 @@ pub async fn record_module(
     .bind(&m.namespace)
     .bind(owner)
     .bind(account)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     let namespace: Option<(i64, Uuid)> =
         sqlx::query_as("select id, owner_id from registry_namespaces where name = $1")
             .bind(&m.namespace)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *conn)
             .await?;
     let namespace_id = match namespace {
         Some((id, o)) if o == owner => id,
@@ -958,7 +1123,7 @@ pub async fn record_module(
         .iter()
         .filter_map(|i| i.registry().map(str::to_string))
         .collect();
-    let rows = probe_modules(&mut **tx, &hashes, scope_owner).await?;
+    let rows = probe_modules(&mut *conn, &hashes, scope_owner).await?;
     let found: HashSet<String> = rows.iter().map(|r| r.get("module_sha256")).collect();
     if let Some(missing) = hashes.iter().find(|h| !found.contains(*h)) {
         return Err(RecordError::UnknownImport(missing.clone()));
@@ -969,13 +1134,13 @@ pub async fn record_module(
         .map(|r| r.get::<i32, _>("depth") + 1)
         .max()
         .unwrap_or(0);
-    let (member_ids, members) = member_sums(&mut **tx, &import_ids).await?;
+    let (member_ids, members) = member_sums(&mut *conn, &import_ids).await?;
     let own = Sizes::of_entries(&m.entries);
     let total = own.plus(members);
     limits.check(total)?;
 
-    // Every entry it refers to is in its closure or earlier in the module, and none is a
-    // statement entry, which is a target and never a dependency.
+    // Every entry it refers to is listed by a module of its closure or is earlier in this one,
+    // and none is a statement entry, which is a target and never a dependency.
     let keys: Vec<String> = m.entries.iter().map(Entry::key).collect();
     let refs: Vec<String> = m
         .entries
@@ -985,12 +1150,13 @@ pub async fn record_module(
         .into_iter()
         .collect();
     let in_closure: HashSet<String> = sqlx::query_scalar(
-        "select entry_sha256 from registry_entries
-         where module_id = any($1) and entry_sha256 = any($2) and not statement",
+        "select e.entry_sha256
+         from registry_module_entries me join registry_entries e on e.id = me.entry_id
+         where me.module_id = any($1) and e.entry_sha256 = any($2) and not e.statement",
     )
     .bind(&member_ids)
     .bind(&refs)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?
     .into_iter()
     .collect();
@@ -1013,37 +1179,23 @@ pub async fn record_module(
         }
     }
 
-    let module_sha256 = ModuleKey {
-        environment: &m.environment,
-        lean_module: &m.lean_module,
-        imports: &m.imports,
-        entries: m
-            .entries
-            .iter()
-            .zip(&keys)
-            .map(|(e, k)| (k.clone(), e.lines_sha256()))
-            .collect(),
-    }
-    .sha256();
     let id: Option<i64> = sqlx::query_scalar(
-        "insert into registry_modules (module_sha256, environment_id, image_digest,
-             name_table_sha256, lean_module, imports, namespace_id, owner_id, visibility,
-             own_bytes, own_lines, own_declarations, closure_bytes, closure_lines,
-             closure_declarations, closure_modules, depth, verification_id, attestation_sha256)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19)
+        "insert into registry_modules (module_sha256, environment_id, image_digest, lean_module,
+             imports, namespace_id, owner_id, visibility, own_bytes, own_lines, own_declarations,
+             closure_bytes, closure_lines, closure_declarations, closure_modules, depth,
+             verification_id, attestation_sha256)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          on conflict do nothing
          returning id",
     )
     .bind(&module_sha256)
-    .bind(&m.environment)
-    .bind(&m.image_digest)
-    .bind(&m.name_table_sha256)
+    .bind(&env)
+    .bind(&image)
     .bind(&m.lean_module)
     .bind(json!(m.imports))
     .bind(namespace_id)
     .bind(owner)
-    .bind(&visibility)
+    .bind(&run.visibility)
     .bind(own.bytes as i64)
     .bind(own.lines as i64)
     .bind(own.declarations as i64)
@@ -1053,8 +1205,8 @@ pub async fn record_module(
     .bind(member_ids.len() as i32)
     .bind(depth)
     .bind(m.verification_id)
-    .bind(v.get::<String, _>("attestation_sha256"))
-    .fetch_optional(&mut **tx)
+    .bind(&run.attestation_sha256)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(id) = id else {
         return Err(RecordError::ModuleExists(module_sha256));
@@ -1065,28 +1217,27 @@ pub async fn record_module(
     )
     .bind(id)
     .bind(&member_ids)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
 
-    let entries: Vec<Value> = m
+    // Entries: new ones are inserted; ones the scope holds already are listed again.
+    let rows: Vec<Value> = m
         .entries
         .iter()
         .zip(&keys)
-        .enumerate()
-        .map(|(i, (e, k))| {
+        .map(|(e, k)| {
             json!({
-                "position": i, "entry_sha256": k, "kind": e.kind.as_str(), "levels": e.levels,
+                "entry_sha256": k, "kind": e.kind.as_str(), "levels": e.levels,
                 "form": e.form, "lines": e.lines, "lines_sha256": e.lines_sha256(),
                 "entry_refs": e.entries, "closure_sha256": e.closure_sha256, "axioms": e.axioms,
                 "statement": e.statement, "copy": e.copy,
             })
         })
         .collect();
-    let added: Vec<i32> = sqlx::query_scalar(
-        "insert into registry_entries (module_id, position, entry_sha256, scope_owner,
-             environment_id, kind, levels, form, lines, lines_sha256, entry_refs, closure_sha256,
-             axioms, statement, copy)
-         select $1, e.position, e.entry_sha256, $2, $3, e.kind,
+    let added: HashSet<String> = sqlx::query_scalar(
+        "insert into registry_entries (entry_sha256, scope_owner, environment_id, kind, levels,
+             form, lines, lines_sha256, entry_refs, closure_sha256, axioms, statement, copy)
+         select e.entry_sha256, $1, $2, e.kind,
                 array(select x from jsonb_array_elements_text(e.levels) with ordinality t(x, i)
                       order by i),
                 e.form, e.lines, e.lines_sha256,
@@ -1096,159 +1247,197 @@ pub async fn record_module(
                 array(select x from jsonb_array_elements_text(e.axioms) with ordinality t(x, i)
                       order by i),
                 e.statement, e.copy
-         from jsonb_to_recordset($4) as e(position int, entry_sha256 text, kind text,
-              levels jsonb, form text, lines text, lines_sha256 text, entry_refs jsonb,
-              closure_sha256 text, axioms jsonb, statement boolean, copy boolean)
+         from jsonb_to_recordset($3) as e(entry_sha256 text, kind text, levels jsonb, form text,
+              lines text, lines_sha256 text, entry_refs jsonb, closure_sha256 text, axioms jsonb,
+              statement boolean, copy boolean)
          on conflict do nothing
-         returning position",
+         returning entry_sha256",
     )
-    .bind(id)
     .bind(scope_owner)
-    .bind(&m.environment)
-    .bind(Value::Array(entries))
-    .fetch_all(&mut **tx)
-    .await?;
-    if added.len() != m.entries.len() {
-        let added: HashSet<usize> = added.into_iter().map(|p| p as usize).collect();
-        let first = (0..m.entries.len())
-            .find(|i| !added.contains(i))
-            .unwrap_or(0);
-        return Err(RecordError::EntryExists(
-            m.entries[first].constants[0].name.clone(),
-        ));
-    }
-
+    .bind(&env)
+    .bind(Value::Array(rows))
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let entry_ids: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "select entry_sha256, id from registry_entries
+          where entry_sha256 = any($1) and scope_owner is null and $2::uuid is null
+         union all
+         select entry_sha256, id from registry_entries
+          where entry_sha256 = any($1) and scope_owner = $2",
+    )
+    .bind(&keys)
+    .bind(scope_owner)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let ids: Vec<i64> = keys
+        .iter()
+        .map(|k| entry_ids.get(k).copied().ok_or(sqlx::Error::RowNotFound))
+        .collect::<Result<_, _>>()?;
     let constants: Vec<Value> = m
         .entries
         .iter()
-        .enumerate()
-        .flat_map(|(i, e)| {
+        .zip(&keys)
+        .zip(&ids)
+        .filter(|((_, k), _)| added.contains(*k))
+        .flat_map(|((e, _), entry_id)| {
             e.constants.iter().enumerate().map(move |(j, c)| {
                 json!({
-                    "entry": i, "position": j, "name": c.name, "kind": c.kind.as_str(),
+                    "entry_id": entry_id, "position": j, "name": c.name, "kind": c.kind.as_str(),
                     "type_sha256": c.type_sha256, "value_sha256": c.value_sha256,
                     "statement_sha256": c.statement_sha256,
                 })
             })
         })
         .collect();
-    let constant_count = constants.len();
     sqlx::query(
         "insert into registry_constants (entry_id, position, name, kind, type_sha256,
              value_sha256, statement_sha256)
-         select e.id, c.position, c.name, c.kind, c.type_sha256, c.value_sha256,
+         select c.entry_id, c.position, c.name, c.kind, c.type_sha256, c.value_sha256,
                 c.statement_sha256
-         from jsonb_to_recordset($2) as c(entry int, position int, name text, kind text,
-              type_sha256 text, value_sha256 text, statement_sha256 text)
-         join registry_entries e on e.module_id = $1 and e.position = c.entry",
+         from jsonb_to_recordset($1) as c(entry_id bigint, position int, name text, kind text,
+              type_sha256 text, value_sha256 text, statement_sha256 text)",
     )
-    .bind(id)
     .bind(Value::Array(constants))
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
-    let refs: Vec<Value> = m
+    let library: Vec<Value> = m
         .entries
         .iter()
-        .enumerate()
-        .flat_map(|(i, e)| {
+        .zip(&keys)
+        .zip(&ids)
+        .filter(|((_, k), _)| added.contains(*k))
+        .flat_map(|((e, _), entry_id)| {
             e.library.iter().map(move |r| {
-                json!({"entry": i, "module": r.module, "name": r.name,
+                json!({"entry_id": entry_id, "module": r.module, "name": r.name,
                        "closure_sha256": r.closure_sha256})
             })
         })
         .collect();
     sqlx::query(
         "insert into registry_library_refs (entry_id, module, name, closure_sha256)
-         select e.id, r.module, r.name, r.closure_sha256
-         from jsonb_to_recordset($2) as r(entry int, module text, name text,
-              closure_sha256 text)
-         join registry_entries e on e.module_id = $1 and e.position = r.entry",
+         select r.entry_id, r.module, r.name, r.closure_sha256
+         from jsonb_to_recordset($1) as r(entry_id bigint, module text, name text,
+              closure_sha256 text)",
+    )
+    .bind(Value::Array(library))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into registry_module_entries (module_id, position, entry_id)
+         select $1, t.position - 1, t.entry_id
+         from unnest($2::bigint[]) with ordinality as t(entry_id, position)",
     )
     .bind(id)
-    .bind(Value::Array(refs))
-    .execute(&mut **tx)
+    .bind(&ids)
+    .execute(&mut *conn)
     .await?;
 
-    // The namespace binds the Lean module name and every declaration name, once and for good.
+    // The namespace binds the Lean module name, and every declaration name and display name,
+    // once in the scope and for good. A name it binds to the same entry already stays as it is.
     let bound: Option<i32> = sqlx::query_scalar(
-        "insert into registry_bindings (namespace_id, kind, name, module_id, scope_owner)
-         values ($1, 'module', $2, $3, $4)
+        "insert into registry_bindings (namespace_id, kind, name, display_name, module_id,
+             scope_owner)
+         values ($1, 'module', $2, $2, $3, $4)
          on conflict do nothing returning 1",
     )
     .bind(namespace_id)
     .bind(&m.lean_module)
     .bind(id)
     .bind(scope_owner)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await?;
     if bound.is_none() {
         return Err(RecordError::ModuleNameBound(m.lean_module.clone()));
     }
+    let wanted: BTreeMap<&str, (i64, i32)> = m
+        .entries
+        .iter()
+        .zip(&ids)
+        .flat_map(|(e, entry_id)| {
+            e.constants
+                .iter()
+                .enumerate()
+                .map(move |(j, c)| (c.name.as_str(), (*entry_id, j as i32)))
+        })
+        .collect();
+    let names: Vec<Value> = wanted
+        .iter()
+        .map(|(name, (entry_id, position))| {
+            json!({"name": name, "display_name": display_name(name), "entry_id": entry_id,
+                   "position": position})
+        })
+        .collect();
     let bound: HashSet<String> = sqlx::query_scalar(
-        "insert into registry_bindings (namespace_id, kind, name, module_id, entry_id, position,
-             scope_owner)
-         select $1, 'constant', c.name, $2, c.entry_id, c.position, $3
-         from registry_constants c join registry_entries e on e.id = c.entry_id
-         where e.module_id = $2
+        "insert into registry_bindings (namespace_id, kind, name, display_name, module_id,
+             entry_id, position, scope_owner)
+         select $1, 'constant', b.name, b.display_name, $2, b.entry_id, b.position, $3
+         from jsonb_to_recordset($4) as b(name text, display_name text, entry_id bigint,
+              position int)
          on conflict do nothing returning name",
     )
     .bind(namespace_id)
     .bind(id)
     .bind(scope_owner)
-    .fetch_all(&mut **tx)
+    .bind(Value::Array(names))
+    .fetch_all(&mut *conn)
     .await?
     .into_iter()
     .collect();
-    if bound.len() != constant_count {
-        let name = m
-            .entries
-            .iter()
-            .flat_map(|e| &e.constants)
-            .find(|c| !bound.contains(&c.name))
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
-        return Err(RecordError::NameBound(name));
+    let unbound: Vec<&str> = wanted
+        .keys()
+        .copied()
+        .filter(|n| !bound.contains(*n))
+        .collect();
+    if !unbound.is_empty() {
+        let same: HashMap<String, (i64, i32)> = sqlx::query_as::<_, (String, i64, i32)>(
+            "select name, entry_id, position from registry_bindings
+              where namespace_id = $1 and kind = 'constant' and name = any($2)
+                and scope_owner is null and $3::uuid is null
+             union all
+             select name, entry_id, position from registry_bindings
+              where namespace_id = $1 and kind = 'constant' and name = any($2)
+                and scope_owner = $3",
+        )
+        .bind(namespace_id)
+        .bind(&unbound)
+        .bind(scope_owner)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(n, e, p)| (n, (e, p)))
+        .collect();
+        if let Some(name) = unbound.iter().find(|n| same.get(**n) != wanted.get(**n)) {
+            return Err(RecordError::NameBound((*name).to_string()));
+        }
     }
 
-    insert_check(
-        tx,
-        id,
-        "made",
-        &NewCheck {
-            verification_id: m.verification_id,
-            environment: m.environment.clone(),
-            image_digest: m.image_digest.clone(),
-            verifier_sha256: m.verifier_sha256.clone(),
-            kernels: m.kernels.clone(),
-        },
-    )
-    .await?;
-    // The run's own trusted checks passed, or it would have made no entries.
+    insert_check(conn, id, "made", m.verification_id, &run.facts).await?;
+    // The run's own trusted checks passed, or it would not have passed.
     record_trusted_check(
-        &mut **tx,
+        &mut *conn,
         ModuleId(id),
-        &m.verifier_sha256,
-        &m.environment,
+        &run.facts.verifier_sha256,
+        &env,
         Ok(()),
     )
     .await?;
+    insert_run_imports(conn, m.verification_id, &import_ids).await?;
     Ok(Recorded {
         id: ModuleId(id),
         module_sha256,
+        reused: keys.len() - added.len(),
         entries: keys,
     })
 }
 
-/// Why `m` cannot be recorded, before anything is read.
-fn module_problem(m: &NewModule, limits: &Limits) -> Option<String> {
+/// Why `m` cannot be recorded in `environment`, before anything is read.
+fn module_problem(m: &NewModule, limits: &Limits, environment: &str) -> Option<String> {
     if !is_lean_module(&m.lean_module) {
         return Some(format!("{:?} is not a Lean module name", m.lean_module));
-    }
-    if m.image_digest.is_empty() || m.image_digest.len() > MAX_NAME_BYTES {
-        return Some("the library image's digest is missing".into());
-    }
-    if !is_sha256(&m.name_table_sha256) || !is_sha256(&m.verifier_sha256) {
-        return Some("the name table and the verifier are named by SHA-256".into());
     }
     if m.imports.len() as u64 > limits.imports {
         return Some(format!(
@@ -1274,51 +1463,33 @@ fn module_problem(m: &NewModule, limits: &Limits) -> Option<String> {
     }
     let mut names = HashSet::new();
     for e in &m.entries {
-        if e.environment != m.environment {
-            return Some("an entry was checked in another environment".into());
+        if e.environment != environment {
+            return Some("an entry was checked in another environment than its run".into());
         }
         if let Some(p) = e.problem(limits) {
             return Some(p);
         }
-        if let Some(c) = e.constants.iter().find(|c| !names.insert(c.name.as_str())) {
-            return Some(format!("the module declares {} twice", c.name));
-        }
-    }
-    kernels_problem(&m.kernels, true)
-}
-
-fn kernels_problem(kernels: &[KernelResult], all_accepted: bool) -> Option<String> {
-    if kernels.is_empty() {
-        return Some("no counted kernel result".into());
-    }
-    let mut seen = HashSet::new();
-    for k in kernels {
-        if k.kernel.is_empty()
-            || k.kernel.len() > 128
-            || !seen.insert(&k.kernel)
-            || !is_sha256(&k.binary_sha256)
-            || !is_sha256(&k.kernel_build_sha256)
-            || k.parser.is_empty()
-            || k.parser.len() > 512
-        {
-            return Some(format!("the kernel result of {:?} is malformed", k.kernel));
-        }
-        if all_accepted && !k.accepted {
-            return Some(format!(
-                "{} did not accept the module: only accepted declarations become entries",
-                k.kernel
-            ));
+        for c in &e.constants {
+            if !names.insert(c.name.as_str()) {
+                return Some(format!("the module declares {} twice", c.name));
+            }
+            if let Some(p) = private_name_problem(&c.name, &m.lean_module) {
+                return Some(p);
+            }
         }
     }
     None
 }
 
+/// Record the check of module `module` by the run `verification_id`, with the run's environment,
+/// image, verifier and counted kernels. False when the run is recorded as a check already.
 async fn insert_check(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     module: i64,
     kind: &str,
-    c: &NewCheck,
-) -> Result<(), RecordError> {
+    verification_id: Uuid,
+    run: &RunFacts,
+) -> Result<bool, RecordError> {
     let check: Option<i64> = sqlx::query_scalar(
         "insert into registry_checks (module_id, verification_id, kind, environment_id,
              image_digest, verifier_sha256)
@@ -1326,17 +1497,17 @@ async fn insert_check(
          on conflict do nothing returning id",
     )
     .bind(module)
-    .bind(c.verification_id)
+    .bind(verification_id)
     .bind(kind)
-    .bind(&c.environment)
-    .bind(&c.image_digest)
-    .bind(&c.verifier_sha256)
-    .fetch_optional(&mut **tx)
+    .bind(&run.environment)
+    .bind(&run.image_digest)
+    .bind(&run.verifier_sha256)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(check) = check else {
-        return Ok(());
+        return Ok(false);
     };
-    let col = |f: &dyn Fn(&KernelResult) -> String| c.kernels.iter().map(f).collect::<Vec<_>>();
+    let col = |f: &dyn Fn(&KernelResult) -> String| run.kernels.iter().map(f).collect::<Vec<_>>();
     sqlx::query(
         "insert into registry_check_kernels (check_id, kernel, binary_sha256,
              kernel_build_sha256, parser, verdict, cpu_ms)
@@ -1353,34 +1524,145 @@ async fn insert_check(
         if k.accepted { "accepted" } else { "rejected" }.to_string()
     }))
     .bind(
-        c.kernels
+        run.kernels
             .iter()
             .map(|k| k.cpu_ms as i64)
             .collect::<Vec<_>>(),
     )
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Record a re-check of a module by the counted kernels of a link of its chain (ADR 0056,
 /// decision 13): evidence that keeps it counting where an earlier acceptance no longer does, or a
-/// rejection that takes it back with everything whose closure held it. A second record of the
-/// same run is ignored.
+/// rejection that takes it back with everything whose closure held it. Read from the sealed run
+/// `verification_id`, whose counted kernel steps must name this module, and whose scope must be
+/// the module's: a re-check of a private module is its owner's private run. A run is the check of
+/// one module; recording it again for the same module is ignored.
 pub async fn record_check(
     tx: &mut Transaction<'_, Postgres>,
+    gate: &ExportChecks,
     module: ModuleId,
-    check: &NewCheck,
+    verification_id: Uuid,
 ) -> Result<(), RecordError> {
-    if let Some(p) = kernels_problem(&check.kernels, false) {
-        return Err(RecordError::Invalid(p));
+    let mut sp = savepoint(tx).await?;
+    let result = record_check_in(&mut sp, gate, module, verification_id).await;
+    settle(sp, result).await
+}
+
+async fn record_check_in(
+    conn: &mut PgConnection,
+    gate: &ExportChecks,
+    module: ModuleId,
+    verification_id: Uuid,
+) -> Result<(), RecordError> {
+    let run = sealed_run(conn, verification_id).await?;
+    if !gate.names(&run.facts.environment) {
+        return Err(RecordError::ExportChecksOff(run.facts.environment));
     }
-    if !is_sha256(&check.verifier_sha256) || check.image_digest.is_empty() {
-        return Err(RecordError::Invalid(
-            "a check names its verifier by SHA-256 and its image by digest".into(),
+    if run.facts.result == RunResult::Fault {
+        return Err(RecordError::Verification("it ended in a fault".into()));
+    }
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("select module_sha256, scope_owner from registry_modules where id = $1")
+            .bind(module.0)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((module_sha256, scope_owner)) = row else {
+        return Err(RecordError::Verification("no such module".into()));
+    };
+    if run.facts.module_sha256 != module_sha256 {
+        return Err(RecordError::Verification(
+            "its counted kernels checked another module than this one".into(),
         ));
     }
-    insert_check(tx, module.0, "recheck", check).await
+    if run.scope.owner() != scope_owner {
+        return Err(RecordError::Verification(
+            "it is not in the module's scope".into(),
+        ));
+    }
+    if !insert_check(conn, module.0, "recheck", verification_id, &run.facts).await? {
+        let recorded: Option<i64> =
+            sqlx::query_scalar("select module_id from registry_checks where verification_id = $1")
+                .bind(verification_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if recorded != Some(module.0) {
+            return Err(RecordError::Verification(
+                "it is recorded as the check of another module".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Record the registry modules a run of the export kind imported, so that [`touched_by`] finds
+/// the run when one of them stops counting. [`record_module`] records them for a run that made a
+/// module; the worker calls this for a run that made none. Every module must be one the run's
+/// scope may import.
+pub async fn record_run_imports(
+    tx: &mut Transaction<'_, Postgres>,
+    verification_id: Uuid,
+    imports: &[ModuleId],
+) -> Result<(), RecordError> {
+    let imports: Vec<i64> = imports.iter().map(|m| m.0).collect();
+    let mut sp = savepoint(tx).await?;
+    let result = record_run_imports_in(&mut sp, verification_id, &imports).await;
+    settle(sp, result).await
+}
+
+async fn record_run_imports_in(
+    conn: &mut PgConnection,
+    verification_id: Uuid,
+    imports: &[i64],
+) -> Result<(), RecordError> {
+    let row: Option<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select v.visibility, v.owner_id, c.owner_id
+         from verifications v left join candidates c on c.id = v.candidate_id
+         where v.id = $1",
+    )
+    .bind(verification_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((visibility, v_owner, c_owner)) = row else {
+        return Err(RecordError::Verification("no such verification".into()));
+    };
+    let owner = if visibility == "private" {
+        v_owner.or(c_owner)
+    } else {
+        None
+    };
+    let outside: Option<String> = sqlx::query_scalar(
+        "select module_sha256 from registry_modules
+         where id = any($1) and scope_owner is not null and scope_owner is distinct from $2
+         limit 1",
+    )
+    .bind(imports)
+    .bind(owner)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(sha) = outside {
+        return Err(RecordError::UnknownImport(sha));
+    }
+    insert_run_imports(conn, verification_id, imports).await
+}
+
+async fn insert_run_imports(
+    conn: &mut PgConnection,
+    verification_id: Uuid,
+    imports: &[i64],
+) -> Result<(), RecordError> {
+    sqlx::query(
+        "insert into registry_run_imports (verification_id, module_id)
+         select $1, unnest($2::bigint[])
+         on conflict do nothing",
+    )
+    .bind(verification_id)
+    .bind(imports)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Record the outcome of the trusted checks of decisions 2 to 4 over a module under `verifier`
@@ -1412,20 +1694,16 @@ pub async fn record_trusted_check<'e, E: PgExecutor<'e>>(
     Ok(())
 }
 
-/// The modules a defect record touches, in pages of `limit` after `after`: every module one of
-/// whose checks names something the record names (a binary, a kernel build, a verifier, an image
-/// or an environment), and every module whose closure holds one. With each, the run that made
-/// it. When a record arrives or is withdrawn, `relist` asks [`module_counting`] of each again
-/// under the records then active, and lists or takes back its run (ADR 0052, decision 6). Read
-/// from indexes and the stored closures, without recursion.
-pub async fn touched_by(
-    pool: &PgPool,
-    defect: &Defect,
-    after: Option<ModuleId>,
-    limit: i64,
-) -> sqlx::Result<Vec<Touched>> {
-    let affects: Vec<&String> = defect.affects.iter().collect();
-    let rows = sqlx::query(
+/// Every run a defect record touches, each once, in order of verification id, read in one pass
+/// as a stream: the runs that made a module one of whose checks names something the record names
+/// (a binary, a kernel build, a verifier, an image or an environment), or whose closure holds
+/// such a module, and the runs whose registry imports hold one. When a record arrives or is
+/// withdrawn, `relist` asks [`run_counting`] of each under the records then active, and lists or
+/// takes it back (ADR 0052, decision 6). Read from indexes and stored closures, without
+/// recursion; a consumer that stops may resume after the last id it handled.
+pub fn touched_by<'a>(pool: &'a PgPool, defect: &Defect) -> BoxStream<'a, sqlx::Result<Touched>> {
+    let affects: Vec<String> = defect.affects.iter().cloned().collect();
+    sqlx::query(
         "with direct as (
              select c.module_id from registry_checks c
               where c.verifier_sha256 = any($1) or c.image_digest = any($1)
@@ -1439,30 +1717,25 @@ pub async fn touched_by(
              union
              select cl.module_id from registry_module_closure cl
               join direct d on d.module_id = cl.member_id
+         ), runs as (
+             select m.verification_id, m.id as module_id
+               from registry_modules m join touched t on t.module_id = m.id
+             union all
+             select i.verification_id, null::bigint
+               from registry_run_imports i join touched t on t.module_id = i.module_id
          )
-         select m.id, m.module_sha256, m.lean_module, m.environment_id, m.scope_owner,
-                m.verification_id
-         from registry_modules m join touched t on t.module_id = m.id
-         where m.id > $2
-         order by m.id
-         limit $3",
+         select verification_id, max(module_id) as module_id
+         from runs group by verification_id order by verification_id",
     )
-    .bind(&affects)
-    .bind(after.map_or(0, |a| a.0))
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|r| Touched {
-            id: ModuleId(r.get("id")),
-            module_sha256: r.get("module_sha256"),
-            lean_module: r.get("lean_module"),
-            environment: r.get("environment_id"),
-            scope_owner: r.get("scope_owner"),
+    .bind(affects)
+    .fetch(pool)
+    .map(|r| {
+        r.map(|r| Touched {
             verification_id: r.get("verification_id"),
+            module: r.get::<Option<i64>, _>("module_id").map(ModuleId),
         })
-        .collect())
+    })
+    .boxed()
 }
 
 async fn constants_of(

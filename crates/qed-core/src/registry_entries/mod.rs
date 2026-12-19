@@ -165,7 +165,7 @@ pub struct Entry {
     /// The key of every entry it refers to: an imported entry's, or an earlier entry's of the
     /// same submission.
     pub entries: Vec<String>,
-    /// Recorded beside the key. A copy of these lives in the run's export.
+    /// The SHA-256 of the closure of its main constant, as the reader computed it.
     pub closure_sha256: String,
     /// The axioms its closure rests on.
     pub axioms: Vec<String>,
@@ -183,15 +183,18 @@ impl Entry {
     }
 
     /// The canonical JSON of `qed.entry/v1`: the environment, the kind, the universe parameters,
-    /// every name with its kind, the lines (which hold the type, the value and the inductive
-    /// block, binder names and kinds included) by the form they are in and their SHA-256, and
-    /// every constant they refer to as resolved: a library constant by module, name and
-    /// `closure_sha256`, an entry by its key. Library constants are sorted by name, entries by
-    /// key. Everything else an entry records is derived from these.
+    /// every name with its kind and its type, value and statement hashes, the lines (which hold
+    /// the type, the value and the inductive block, binder names and kinds included) by the form
+    /// they are in and their SHA-256, every constant they refer to as resolved (a library constant
+    /// by module, name and `closure_sha256`, an entry by its key), `closure_sha256`, the axioms,
+    /// and whether it is a statement entry or a copy. Library constants are sorted by name,
+    /// entries and axioms are sets. So everything the reader and the kernels read of a stored
+    /// entry is under its key, and a stored entry whose fields changed no longer hashes to it.
     pub fn key_json(&self) -> Value {
         let mut library = self.library.clone();
         library.sort_by(|a, b| a.name.cmp(&b.name).then(a.module.cmp(&b.module)));
         let entries: BTreeSet<&String> = self.entries.iter().collect();
+        let axioms: BTreeSet<&String> = self.axioms.iter().collect();
         json!({
             "schema": ENTRY_SCHEMA,
             "environment": self.environment,
@@ -200,9 +203,16 @@ impl Entry {
             "constants": self.constants.iter().map(|c| json!({
                 "name": c.name,
                 "kind": c.kind.as_str(),
+                "type_sha256": c.type_sha256,
+                "value_sha256": c.value_sha256,
+                "statement_sha256": c.statement_sha256,
             })).collect::<Vec<_>>(),
             "form": self.form,
             "lines_sha256": self.lines_sha256(),
+            "closure_sha256": self.closure_sha256,
+            "axioms": axioms,
+            "statement": self.statement,
+            "copy": self.copy,
             "library": library.iter().map(|r| json!({
                 "module": r.module,
                 "name": r.name,
@@ -214,7 +224,7 @@ impl Entry {
 
     /// `entry_sha256`.
     pub fn key(&self) -> String {
-        // Strings, booleans and arrays of them only: canonical JSON refuses nothing here.
+        // Strings, nulls, booleans and arrays of them only: canonical JSON refuses nothing here.
         canonical::sha256_of(&self.key_json()).unwrap_or_default()
     }
 
@@ -379,6 +389,9 @@ impl Import {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleKey<'a> {
     pub environment: &'a str,
+    /// The library image the run checked it with, by digest (ADR 0058). Counting compares it
+    /// with a later link's image (decision 6), so it is under the hash.
+    pub image_digest: &'a str,
     /// The Lean module name the client compiled the submission as.
     pub lean_module: &'a str,
     pub imports: &'a [Import],
@@ -387,13 +400,15 @@ pub struct ModuleKey<'a> {
 }
 
 impl ModuleKey<'_> {
-    /// The canonical JSON: the environment, the Lean module name, the header's imports in order,
-    /// and each entry by its key and the SHA-256 of its lines. A kernel that receives a module's
-    /// fields and its entries' lines can compute it without the rest of an entry's record.
+    /// The canonical JSON: the environment, the library image's digest, the Lean module name, the
+    /// header's imports in order, and each entry by its key and the SHA-256 of its lines. A kernel
+    /// that receives a module's fields and its entries' lines can compute it without the rest of
+    /// an entry's record.
     pub fn json(&self) -> Value {
         json!({
             "schema": MODULE_SCHEMA,
             "environment": self.environment,
+            "image": self.image_digest,
             "module": self.lean_module,
             "imports": self.imports,
             "entries": self.entries.iter().map(|(e, l)| json!({
@@ -635,6 +650,146 @@ pub fn namespace_account(name: &str) -> Result<&str, String> {
         Ok(account)
     } else {
         Err(wrong())
+    }
+}
+
+/// A constant's name as Lean prints it: a private name without its `_private.<module>.<n>.`
+/// prefix, as `display_name` in qed-verify's `pretty.rs` has it. A namespace binds each display
+/// name once (ADR 0056, decision 2).
+pub fn display_name(name: &str) -> &str {
+    match private_parts(name) {
+        Some(Some((_, rest))) => rest,
+        _ => name,
+    }
+}
+
+/// `None` for a name that is not private; for a private name `_private.<M>.<n>.<rest>`, its
+/// module part `M` and `rest`, or `None` inside when it is not of that form.
+fn private_parts(name: &str) -> Option<Option<(&str, &str)>> {
+    let tail = name.strip_prefix("_private.")?;
+    let mut at = 0;
+    for part in tail.split('.') {
+        if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+            let module = tail.get(..at.max(1) - 1).unwrap_or_default();
+            let rest = tail.get(at + part.len() + 1..).unwrap_or_default();
+            return Some((!module.is_empty() && !rest.is_empty()).then_some((module, rest)));
+        }
+        at += part.len() + 1;
+    }
+    Some(None)
+}
+
+/// ADR 0056, decision 2: a private name's module part must be the submission's Lean module.
+/// Otherwise an export could declare `_private.X.0.Nat.Prime` for a module `X` it is not, and a
+/// page would print it as `Nat.Prime`.
+pub fn private_name_problem(name: &str, lean_module: &str) -> Option<String> {
+    match private_parts(name) {
+        None => None,
+        Some(Some((module, _))) if module == lean_module => None,
+        Some(Some((module, _))) => Some(format!(
+            "{name} is a private name of the module {module}, not of {lean_module}"
+        )),
+        Some(None) => Some(format!("{name} is not a private name Lean makes")),
+    }
+}
+
+/// One counted kernel's result on a module, as the sealed run recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelResult {
+    /// The kernel's name, as in its step `kernel:<name>`.
+    pub kernel: String,
+    pub binary_sha256: String,
+    /// The `qed.kernel-build/v1` identity.
+    pub kernel_build_sha256: String,
+    /// The kernel's export parser, by source commit and path.
+    pub parser: String,
+    pub accepted: bool,
+    pub cpu_ms: u64,
+}
+
+/// What the registry takes from a sealed run of the `export` kind, and from nothing else
+/// (ADR 0056, decision 6). Each counted kernel step (`kind: kernel`, `counts: true`) names in its
+/// outputs the registry module it checked (`registry_module_sha256`), its binary
+/// (`binary_sha256`), its build (`kernel_build_sha256`) and its export parser (`parser`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFacts {
+    pub runner: String,
+    pub result: crate::run::RunResult,
+    pub environment: String,
+    /// The library image, `environment.images["environment"]`.
+    pub image_digest: String,
+    pub verifier_sha256: String,
+    /// The registry module every counted kernel step checked.
+    pub module_sha256: String,
+    pub kernels: Vec<KernelResult>,
+}
+
+impl RunFacts {
+    /// The facts of `a`, or why it is no run the registry can take a module or a check from.
+    pub fn of(a: &crate::attestation::Attestation) -> Result<RunFacts, String> {
+        use crate::run::{StepKind, StepVerdict};
+        let image = a
+            .environment
+            .images
+            .get("environment")
+            .filter(|i| !i.is_empty() && i.len() <= MAX_NAME_BYTES)
+            .ok_or("it names no library image")?;
+        if !is_sha256(&a.environment.verifier_sha256) {
+            return Err("it names no verifier by SHA-256".into());
+        }
+        let mut module: Option<&str> = None;
+        let mut kernels: Vec<KernelResult> = Vec::new();
+        for s in a
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Kernel && s.counts)
+        {
+            let out = |k: &str| s.outputs.get(k).and_then(Value::as_str).unwrap_or_default();
+            let name = s.name.strip_prefix("kernel:").unwrap_or(&s.name);
+            let accepted = match s.verdict {
+                StepVerdict::Ok => true,
+                StepVerdict::Rejected => false,
+                _ => return Err(format!("its counted kernel {name} gave no verdict")),
+            };
+            let checked = out("registry_module_sha256");
+            if !is_sha256(checked) || module.is_some_and(|m| m != checked) {
+                return Err(format!(
+                    "its counted kernel {name} names no registry module, or another one"
+                ));
+            }
+            module = Some(checked);
+            let k = KernelResult {
+                kernel: name.to_string(),
+                binary_sha256: out("binary_sha256").to_string(),
+                kernel_build_sha256: out("kernel_build_sha256").to_string(),
+                parser: out("parser").to_string(),
+                accepted,
+                cpu_ms: s.cpu_ms,
+            };
+            if k.kernel.is_empty()
+                || k.kernel.len() > 128
+                || kernels.iter().any(|o| o.kernel == k.kernel)
+                || !is_sha256(&k.binary_sha256)
+                || !is_sha256(&k.kernel_build_sha256)
+                || k.parser.is_empty()
+                || k.parser.len() > MAX_NAME_BYTES
+            {
+                return Err(format!(
+                    "the result of its counted kernel {name} is malformed"
+                ));
+            }
+            kernels.push(k);
+        }
+        let module = module.ok_or("no counted kernel of it checked a registry module")?;
+        Ok(RunFacts {
+            runner: a.run.runner.clone(),
+            result: a.claim.result,
+            environment: a.environment.id.clone(),
+            image_digest: image.clone(),
+            verifier_sha256: a.environment.verifier_sha256.clone(),
+            module_sha256: module.to_string(),
+            kernels,
+        })
     }
 }
 

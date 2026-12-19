@@ -1286,24 +1286,42 @@ lookup finds nothing while the tables are empty.
 
 **Formats.** An entry (`qed.entry/v1`) is one Lean declaration that every counted kernel of its run
 accepted: a definition, theorem or opaque, or an inductive block with its constructors and
-recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of the schema, environment,
-kind, universe levels, constant names and kinds, canonical form, the SHA-256 of its canonical
-lines, the library constants it names (module, name, `closure_sha256`, sorted by name), and the
-keys of the entries it refers to (a sorted set). The constants' type and value hashes, the axioms
-and the statement flag are stored beside the key. An entry rests only on `propext`,
-`Classical.choice` and `Quot.sound`; a statement entry (a challenge's statement, value `sorry`)
-also on `sorryAx`, and is a target, never a dependency. A registry module
-(`qed.registry-module/v1`) is a run's entries as one module: environment, Lean module name, the
-header's imports in order (`{"library": ...}` or `{"registry": <module_sha256>}`), and each
-entry's key and lines hash in order. Later submissions import it by that hash.
+recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of everything stored of it: the
+schema, environment, kind, universe levels, each constant's name, kind and type, value and
+statement hashes, the canonical form, the SHA-256 of its canonical lines, the library constants it
+names (module, name, `closure_sha256`, sorted by name), the keys of the entries it refers to (a
+sorted set), its `closure_sha256`, its axioms (a sorted set) and its statement and copy flags. An
+entry rests only on `propext`, `Classical.choice` and `Quot.sound`; a statement entry (a
+challenge's statement, value `sorry`) also on `sorryAx`, and is a target, never a dependency. A
+registry module (`qed.registry-module/v1`) is a run's entries as one module: environment, library
+image, Lean module name, the header's imports in order (`{"library": ...}` or
+`{"registry": <module_sha256>}`), and each entry's key and lines hash in order. Later submissions
+import it by that hash. Loading a closure computes every entry's key and every module's hash again
+from the stored rows, and a difference refuses the submission (`registry_entry_damaged`).
+
+**Sealed runs.** What the registry records of a run is read from its sealed attestation, which must
+hash to the digest it was sealed with and agree with the verification row: the environment, the
+library image (`environment.images["environment"]`), the verifier, and each counted kernel step
+(`kind: kernel`, `counts: true`), whose outputs name the registry module it checked
+(`registry_module_sha256`), its binary (`binary_sha256`), its build (`kernel_build_sha256`) and its
+export parser (`parser`). Every counted step names the same module. A module is recorded only from
+a run that passed, whose counted kernels all accepted it and named its hash; a re-check only from a
+run whose kernels named the module's hash, in the module's scope. A run is the check of one module.
+
+**Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
+the submission's own Lean module. A namespace binds each name, and each display name (the name
+without its private prefix, as Lean prints it), once per scope, so no two entries of a namespace
+print alike.
 
 **Scopes.** A public run makes public entries; a private run makes entries private to its
 requester. The scope comes from the sealed verification, never from the caller. A public run
-imports public modules only. A module and an entry are recorded once per scope; another account's
-identical private declaration is its own entry. Every read takes a scope and probes each scope it
-may see on its own index key, so another owner's private module answers as a missing one does:
-same query, same response. A namespace (`<account>/<rest>`) belongs to the account its first part
-names and binds each Lean module name and each declaration name once, for good.
+imports public modules only. A module is recorded once per scope, and so is an entry: a later run
+of the same scope that repeats an entry lists the stored one again, so an entry may be in many
+modules. Another account's identical private declaration is its own entry. Every read takes a
+scope and probes each scope it may see on its own index key, so another owner's private module
+answers as a missing one does: same query, same response. A namespace (`<account>/<rest>`) belongs
+to the account its first part names and binds each Lean module name and each declaration name
+once per scope, for good.
 
 **Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
 registry modules, 256 imports) hold for the export and its whole transitive registry closure
@@ -1314,18 +1332,22 @@ imports' closure sums is within the limits, so is their union; otherwise one agg
 
 **Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
 made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it, unless an
-active `may_reject` record excuses that rejection, (3) some acceptance of it in the chain, by every
-counted kernel of that check, rests on no binary, kernel build, verifier, image or environment that
-an active `may_accept` record names, (4) where `L`'s library image differs from the one it was
-checked with and no such acceptance with `L`'s image exists, every library constant its entries
-name has the same `closure_sha256` in `L`'s image and the image declares none of its names, and
-(5) the trusted checks of decisions 2 to 4 under the current verifier passed in `L`, once per
-verifier, from stored data. An entry counts where its module and every module of its closure
-count. Counting is computed when asked, never stored: a `may_accept` record takes back the modules
-it touches and everything whose closure holds one at once, and a withdrawal gives back what no
-other active record holds. A refusal is `entry_not_counted`, naming each module and why. Until
-ADR 0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a
-record's scope predicate is not read, so a record takes back everything its identities touch.
+active `may_reject` record excuses that rejection, (3) some acceptance of it in the chain rests on
+no binary, kernel build, verifier, image or environment that an active `may_accept` record names,
+where an acceptance is a check in which every counted kernel of its environment took part and
+accepted, (4) one such acceptance was made with `L`'s library image, or else the acceptance of the
+run that made it still holds and every library constant its entries name has the same
+`closure_sha256` in `L`'s image, which declares none of its names (an acceptance made with a third
+image never stands in for either), and (5) the trusted checks of decisions 2 to 4 under the current
+verifier passed in `L`, once per verifier, from stored data. An entry counts where its module and
+every module of its closure count. Counting is computed when asked, never stored: a `may_accept`
+record takes back the modules it touches and everything whose closure holds one at once, and a
+withdrawal gives back what no other active record holds. `touched_by` names every run a record
+touches in one pass: the runs that made such a module and the runs whose registry imports hold
+one, which `registry_run_imports` records; relist and the listing of a run of the export kind ask
+`run_counting` of each. A refusal is `entry_not_counted`, naming each module and why. Until ADR
+0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a record's
+scope predicate is not read, so a record takes back everything its identities touch.
 
 ## Hashes
 

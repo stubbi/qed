@@ -4,6 +4,7 @@ use super::*;
 
 const E: &str = "v4.33.1-fc-e";
 const S: &str = "v4.33.1-fc-s";
+const T: &str = "v4.33.1-fc-t";
 const IMAGE: &str = "sha256:image-e";
 const NEW_IMAGE: &str = "sha256:image-s";
 const V1: &str = "verifier-1";
@@ -49,6 +50,7 @@ fn kernel(name: &str, binary: &str, accepted: bool) -> KernelFacts {
 fn check(environment: &str, image: &str, binaries: [&str; 2], accepted: bool) -> CheckFacts {
     CheckFacts {
         verification_id: Uuid::new_v4(),
+        made: false,
         environment: environment.into(),
         image: image.into(),
         verifier: V1.into(),
@@ -67,24 +69,27 @@ fn module(sha: &str) -> ModuleFacts {
         lean_module: format!("M{sha}"),
         environment: E.into(),
         image: IMAGE.into(),
-        checks: vec![check(E, IMAGE, ["lc-1", "l4l-1"], true)],
+        checks: vec![CheckFacts {
+            made: true,
+            ..check(E, IMAGE, ["lc-1", "l4l-1"], true)
+        }],
         trusted: Some(Ok(())),
-        library: vec![(
+        library: Some(vec![(
             "X".into(),
             LibraryRef {
                 module: "Lib".into(),
                 name: "Lib.c".into(),
                 closure_sha256: "c1".into(),
             },
-        )],
-        constants: vec![ConstantFacts {
+        )]),
+        constants: Some(vec![ConstantFacts {
             name: "X".into(),
             kind: ConstantKind::Theorem,
             levels: vec![],
             type_sha256: "t".into(),
             value_sha256: Some("v".into()),
             copy: false,
-        }],
+        }]),
     }
 }
 
@@ -93,7 +98,19 @@ fn link<'a>(environment: &str, earlier: &[&str], image: &'a Table) -> Link<'a> {
         environment: environment.into(),
         earlier: earlier.iter().map(|e| e.to_string()).collect(),
         image,
+        counted: [E, S, T]
+            .iter()
+            .map(|e| (e.to_string(), counted()))
+            .collect(),
     }
+}
+
+/// The counted kernels of every environment here.
+fn counted() -> BTreeSet<String> {
+    ["qed-leanchecker", "qed-lean4lean"]
+        .iter()
+        .map(|k| k.to_string())
+        .collect()
 }
 
 fn defect(id: &str, effect: Effect, affects: &[&str]) -> Defect {
@@ -330,5 +347,115 @@ fn an_excused_rejection_is_no_acceptance() {
     assert_eq!(
         reason(evaluate(&m, Some(0), &link(E, &[], &t), &[wrong], V1)),
         Some(Reason::NoAcceptance)
+    );
+}
+
+/// Boundary review, round 1, M1. X states `Lib.c = 2` and is accepted in E, where `Lib.c` is 1,
+/// through a kernel defect; a may_accept record takes E's acceptance back. S, where `Lib.c` is 2,
+/// re-checks X and rightly accepts it. T goes back to E's image. S's acceptance says nothing of
+/// T's library, and E's no longer holds, so X does not count in T.
+#[test]
+fn an_acceptance_with_another_image_does_not_stand_in_for_the_made_one() {
+    let e_image = table(IMAGE, "c1");
+    let defect_in_e = defect("d1", Effect::MayAccept, &["l4l-1"]);
+    let mut m = [module("x")];
+    m[0].checks
+        .push(check(S, NEW_IMAGE, ["lc-1", "l4l-2"], true));
+    let in_t = link(T, &[E, S], &e_image);
+    assert_eq!(
+        reason(evaluate(
+            &m,
+            Some(0),
+            &in_t,
+            std::slice::from_ref(&defect_in_e),
+            V1
+        )),
+        Some(Reason::NotRechecked)
+    );
+    // Nor in a third image where Lib.c is what E's run resolved: the made acceptance is gone.
+    let third = table("sha256:image-t", "c1");
+    assert_eq!(
+        reason(evaluate(
+            &m,
+            Some(0),
+            &link(T, &[E, S], &third),
+            std::slice::from_ref(&defect_in_e),
+            V1
+        )),
+        Some(Reason::NotRechecked)
+    );
+    // While E's acceptance holds, it counts in T, whose image is E's.
+    assert_eq!(evaluate(&m, Some(0), &in_t, &[], V1), Ok(vec![]));
+    // And a re-check with T's image, by T's counted kernels, counts on its own.
+    m[0].checks.push(check(T, IMAGE, ["lc-1", "l4l-2"], true));
+    assert_eq!(evaluate(&m, Some(0), &in_t, &[defect_in_e], V1), Ok(vec![]));
+    // Library references that were not read never stand in for ones that match.
+    let mut unread = [module("x")];
+    unread[0].library = None;
+    assert_eq!(
+        reason(evaluate(
+            &unread,
+            Some(0),
+            &link(S, &[E], &table(NEW_IMAGE, "c1")),
+            &[],
+            V1
+        )),
+        Some(Reason::NotRechecked)
+    );
+}
+
+/// Boundary review, round 1, M2. Decision 5: an acceptance is one by every counted kernel of its
+/// environment. A re-check by one of S's kernels alone lifts neither a changed library constant
+/// nor a may_accept record, and a check in an environment with no counted kernels on record is
+/// no acceptance.
+#[test]
+fn a_check_by_fewer_than_the_counted_kernels_is_no_acceptance() {
+    let changed = table(NEW_IMAGE, "c2");
+    let mut m = [module("x")];
+    let mut alone = check(S, NEW_IMAGE, ["lc-1", "l4l-2"], true);
+    alone.kernels.remove(0);
+    m[0].checks.push(alone.clone());
+    assert_eq!(
+        reason(evaluate(&m, Some(0), &link(S, &[E], &changed), &[], V1)),
+        Some(Reason::LibraryChanged {
+            entry: "X".into(),
+            constant: "Lib.c".into()
+        })
+    );
+    let same = table(IMAGE, "c1");
+    let d = defect("d1", Effect::MayAccept, &["l4l-1"]);
+    m[0].checks[1].image = IMAGE.into();
+    assert_eq!(
+        reason(evaluate(
+            &m,
+            Some(0),
+            &link(S, &[E], &same),
+            std::slice::from_ref(&d),
+            V1
+        )),
+        Some(Reason::MayAccept {
+            records: vec!["d1".into()]
+        })
+    );
+    // With both of S's kernels it is an acceptance.
+    m[0].checks[1] = check(S, IMAGE, ["lc-1", "l4l-2"], true);
+    assert_eq!(
+        evaluate(
+            &m,
+            Some(0),
+            &link(S, &[E], &same),
+            std::slice::from_ref(&d),
+            V1
+        ),
+        Ok(vec![])
+    );
+    // An environment whose counted kernels the link does not name accepts nothing.
+    let mut l = link(S, &[E], &same);
+    l.counted.remove(S);
+    assert_eq!(
+        reason(evaluate(&m, Some(0), &l, &[d], V1)),
+        Some(Reason::MayAccept {
+            records: vec!["d1".into()]
+        })
     );
 }

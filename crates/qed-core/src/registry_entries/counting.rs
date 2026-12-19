@@ -8,14 +8,16 @@
 //! 1. it was made in L or in an earlier link of L's chain;
 //! 2. no counted kernel rejected it in a re-check, unless an active `may_reject` record names
 //!    every rejecting build, its verifier or its image;
-//! 3. some acceptance of it in L's chain, by every counted kernel of that check, rests on no
-//!    binary, kernel build, verifier, image or environment that an active `may_accept` record
-//!    names. A record's scope predicate is not read yet (ADR 0052, Work 4), so a record takes back
-//!    everything its identities touch, which is never less than it should;
-//! 4. where L's image is not the one it was made with, and no acceptance in L's chain was made
-//!    with L's image: every library constant its entries name has the same `closure_sha256` in
-//!    L's image, and L's image declares none of its names (decision 2's rules, which the image's
-//!    name table applies);
+//! 3. some acceptance of it in L's chain holds: a check in which every counted kernel of the
+//!    check's environment accepted it (decision 5), resting on no binary, kernel build, verifier,
+//!    image or environment that an active `may_accept` record names. A check by fewer kernels is
+//!    no acceptance. A record's scope predicate is not read yet (ADR 0052, Work 4), so a record
+//!    takes back everything its identities touch, which is never less than it should;
+//! 4. an acceptance that holds was made with L's library image, or the acceptance of the run that
+//!    made it holds and, in L's image, every library constant its entries name has the same
+//!    `closure_sha256` as in the image it was made with and no name of it clashes (decision 2's
+//!    rules, which the image's name table applies). An acceptance made with a third image proves
+//!    nothing about L's library, so it never stands in for these;
 //! 5. the trusted checks of decisions 2 to 4, run again from stored data under the current
 //!    verifier in L, did not refuse it. Where they have not run yet, they are due: the caller runs
 //!    and records them before it uses the module;
@@ -27,7 +29,7 @@
 //! The evaluation reads stored facts only, never a kernel, and is bounded by the closure limit:
 //! a closure holds at most `Limits::modules` modules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
@@ -41,6 +43,10 @@ pub struct Link<'a> {
     pub earlier: Vec<String>,
     /// The link's library image, through its name table.
     pub image: &'a dyn LibraryImage,
+    /// The counted kernels of the link and of each earlier link, by environment, as each
+    /// environment's kernel profile names them (decision 5). A check is an acceptance only where
+    /// every counted kernel of its environment accepted; an environment missing here has none.
+    pub counted: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Link<'_> {
@@ -105,6 +111,8 @@ pub(crate) struct KernelFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckFacts {
     pub verification_id: Uuid,
+    /// The check of the run that made the module, not a re-check.
+    pub made: bool,
     pub environment: String,
     pub image: String,
     pub verifier: String,
@@ -112,8 +120,17 @@ pub(crate) struct CheckFacts {
 }
 
 impl CheckFacts {
-    fn accepted(&self) -> bool {
-        !self.kernels.is_empty() && self.kernels.iter().all(|k| k.accepted)
+    /// An acceptance: every kernel of the check accepted, and they are every counted kernel of
+    /// its environment.
+    fn accepted(&self, link: &Link<'_>) -> bool {
+        let Some(counted) = link.counted.get(&self.environment) else {
+            return false;
+        };
+        !counted.is_empty()
+            && self.kernels.iter().all(|k| k.accepted)
+            && counted
+                .iter()
+                .all(|name| self.kernels.iter().any(|k| &k.kernel == name))
     }
 
     fn rejected(&self) -> bool {
@@ -157,11 +174,12 @@ pub(crate) struct ModuleFacts {
     pub checks: Vec<CheckFacts>,
     /// The trusted checks under the current verifier in the link: `None` when they have not run.
     pub trusted: Option<Result<(), String>>,
-    /// Each library constant its entries name, with the entry's main name. Read only where the
-    /// module's image is not the link's.
-    pub library: Vec<(String, LibraryRef)>,
-    /// Every name its entries add. Read only where the module's image is not the link's.
-    pub constants: Vec<ConstantFacts>,
+    /// Each library constant its entries name, with the entry's main name, as resolved in the
+    /// image it was made with. `None` where not read: the database reads them only where the
+    /// module's image is not the link's, the one case rule 4 compares them in.
+    pub library: Option<Vec<(String, LibraryRef)>>,
+    /// Every name its entries add. `None` where not read, as `library`.
+    pub constants: Option<Vec<ConstantFacts>>,
 }
 
 /// Why a module does not count.
@@ -183,6 +201,9 @@ pub enum Reason {
     LibraryChanged { entry: String, constant: String },
     /// The link's image declares a name the module has.
     NameConflict { constant: String, library: String },
+    /// Every acceptance of it that holds was made with another library image than the link's,
+    /// and the acceptance of the run that made it no longer holds.
+    NotRechecked,
     /// The current verifier's trusted checks refused it.
     TrustedCheckRefused { verifier: String, reason: String },
 }
@@ -216,6 +237,9 @@ impl Reason {
             Reason::NameConflict { constant, library } => format!(
                 "the library image of {environment} declares {library}, which clashes with its constant {constant}"
             ),
+            Reason::NotRechecked => format!(
+                "the acceptances of it that hold were made with other library images than {environment}'s, and the acceptance of the run that made it no longer holds"
+            ),
             Reason::TrustedCheckRefused { verifier, reason } => {
                 format!("the trusted checks of verifier {verifier} refused it: {reason}")
             }
@@ -227,7 +251,7 @@ impl Reason {
             Reason::MayAccept { .. } => {
                 "QED checks it again once a fix for the record serves. Until then, send its declarations in this submission instead of importing it."
             }
-            Reason::LibraryChanged { .. } | Reason::NameConflict { .. } => {
+            Reason::LibraryChanged { .. } | Reason::NameConflict { .. } | Reason::NotRechecked => {
                 "It counts again once this environment's kernels check it again. Until then, send its declarations in this submission, written against this environment's library."
             }
             Reason::OtherEnvironment => {
@@ -327,7 +351,7 @@ fn judge(m: &ModuleFacts, link: &Link<'_>, defects: &[Defect]) -> Result<bool, R
     let accepted: Vec<&CheckFacts> = m
         .checks
         .iter()
-        .filter(|c| c.accepted() && link.holds(&c.environment))
+        .filter(|c| c.accepted(link) && link.holds(&c.environment))
         .collect();
     if accepted.is_empty() {
         return Err(Reason::NoAcceptance);
@@ -348,8 +372,15 @@ fn judge(m: &ModuleFacts, link: &Link<'_>, defects: &[Defect]) -> Result<bool, R
         });
     }
     let image = link.image.digest();
-    if m.image != image && !valid.iter().any(|c| c.image == image) {
-        for (entry, r) in &m.library {
+    if !valid.iter().any(|c| c.image == image) {
+        // Rule 4: only the made acceptance's image is the one its library references were
+        // resolved in, so only it, still holding, can stand in for a check with L's image.
+        let (true, Some(library), Some(constants)) =
+            (valid.iter().any(|c| c.made), &m.library, &m.constants)
+        else {
+            return Err(Reason::NotRechecked);
+        };
+        for (entry, r) in library {
             if link.image.closure_sha256(&r.module, &r.name).as_deref()
                 != Some(r.closure_sha256.as_str())
             {
@@ -359,7 +390,7 @@ fn judge(m: &ModuleFacts, link: &Link<'_>, defects: &[Defect]) -> Result<bool, R
                 });
             }
         }
-        for c in &m.constants {
+        for c in constants {
             if let Some(library) = link.image.name_conflict(c) {
                 return Err(Reason::NameConflict {
                     constant: c.name.clone(),
