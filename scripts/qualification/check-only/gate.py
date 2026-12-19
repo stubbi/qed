@@ -13,7 +13,8 @@ docs/qualification/check-only.md says how to run it and what counts as a pass. I
 
 Local mode runs the step commands of local-steps.json, one-shot, as the batch path does (ADR 0056,
 decision 12). API mode uses only the public API of a deployed environment, with an account token
-from QED_GATE_TOKEN, and never has more checks in flight than --in-flight.
+from QED_GATE_TOKEN or the file QED_GATE_TOKEN_FILE names, sends it only to the --api origin,
+follows no redirect, and never has more checks in flight than --in-flight.
 
 The gate never turns anything on. Its report says whether the gate and both bars of decision 10
 passed; only then may QED_EXPORT_CHECKS name the environment.
@@ -47,8 +48,19 @@ BAR_CPU_PER_CHECK_MS = 8000
 BAR_HARDWARE = "cpx52"
 # Decision 10's model adds 0.3 s of CPU for each pod a check uses.
 POD_CPU_MS = 300
+# The gate's cohort: at least 1,000 pairs, drawn with this salt from Left to Solve's repository at
+# the commit of the 66,260-pair batch of ADR 0045 (ADR 0056, Qualification).
 COHORT_PAIRS = 1000
+COHORT_SALT = "adr-0056-qualification"
+COHORT_COMMIT = "44812125158ab5f428fa97e5b8f7c693a711495a"
 OUTCOMES = ("pass", "fail", "refused", "fault")
+# The counted kernels of each environment's profile, by step name: "both counted kernels" of ADR
+# 0056, named as the run records them (crates/qed-core/src/db/record.rs on feat/check-run). The
+# judge reads them from the run's own sealed record and never from what a harness says.
+COUNTED_KERNELS = {ENVIRONMENT: ("kernel:lean-4.33.1", "kernel:lean4lean-4.33.1")}
+# Outcomes a case expects that no check gives: the judge works them out from the result's record.
+DERIVED = ("kernels-accept", "kernels-reject", "round-trip", "taken-back", "queued-then-pass",
+           "one-starts", "enabled")
 # The error codes ADR 0056 names. A case may expect only these.
 ADR_CODES = ("export_checks_off", "in_flight_cap", "kernel_time_limit", "environment_defect",
              "entry_not_counted")
@@ -80,8 +92,8 @@ def ready_needs(mode, steps, env=os.environ):
             ok, why = True, ""
             if need in API_ONLY_LOCAL:
                 ok, why = False, "needs the test harness of local mode"
-            elif need == "accounts" and not env.get("QED_GATE_TOKEN_OTHER"):
-                ok, why = False, "needs a second account's token in QED_GATE_TOKEN_OTHER"
+            elif need == "accounts" and not token_from("QED_GATE_TOKEN_OTHER", env):
+                ok, why = False, "needs a second account's token in QED_GATE_TOKEN_OTHER(_FILE)"
             elif need == "public" and env.get("QED_GATE_ALLOW_PUBLIC") != "1":
                 ok, why = False, "makes a public listing; set QED_GATE_ALLOW_PUBLIC=1 to allow it"
             elif not cap.get("deployed", True):
@@ -204,21 +216,26 @@ def load_index(path):
 def draw(pairs, baseline, n, salt):
     """The first `n` pairs with a pass or fail verdict on the compile path, in the order of the
     SHA-256 of `salt`, a newline and the pair's proof path. Faults on the compile path have no
-    verdict to compare with and are skipped, and counted."""
-    order = sorted(pairs, key=lambda p: hashlib.sha256(f"{salt}\n{p['proof']}".encode()).hexdigest())
-    out, skipped = [], {"no_baseline": 0, "fault": 0}
-    for p in order:
+    verdict to compare with and are skipped, and counted, as are pairs with no baseline. Returns
+    (drawn, skipped, walk): the walk is every pair passed, in order, with its key and whether it
+    was taken or why it was skipped, so that the report can check the draw."""
+    keyed = sorted((hashlib.sha256(f"{salt}\n{p['proof']}".encode()).hexdigest(), p) for p in pairs)
+    out, skipped, walk = [], {"no_baseline": 0, "fault": 0}, []
+    for key, p in keyed:
+        if len(out) == n:
+            break
         b = baseline.get(p["proof"])
         if b is None:
             skipped["no_baseline"] += 1
+            walk.append({"proof": p["proof"], "key": key, "skipped": "no_baseline"})
             continue
         if b["verdict"] not in ("pass", "fail"):
             skipped["fault"] += 1
+            walk.append({"proof": p["proof"], "key": key, "skipped": "fault"})
             continue
         out.append({**p, "baseline": b})
-        if len(out) == n:
-            break
-    return out, skipped
+        walk.append({"proof": p["proof"], "key": key, "taken": True})
+    return out, skipped, walk
 
 
 def read_baseline(path):
@@ -271,11 +288,11 @@ def cmd_cohort(args):
         if ok:
             pairs.append({"proof": f, "kind": m.group(1), "challenge": order})
     baseline = read_baseline(args.baseline)
-    drawn, skipped = draw(pairs, baseline, args.pairs, args.salt)
+    drawn, skipped, walk = draw(pairs, baseline, args.pairs, args.salt)
     mods = sorted({m for p in drawn for m in p["challenge"]})
     out = {"schema": "qed.check-only-cohort/v1", "commit": head, "salt": args.salt,
            "environment": args.environment, "asked": args.pairs, "drawn": len(drawn),
-           "skipped": skipped, "pairs": drawn,
+           "candidates": len(pairs), "skipped": skipped, "walk": walk, "pairs": drawn,
            "modules": {m: {"path": index[m]} for m in mods}}
     Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
     log(f"cohort: {len(drawn)} pairs drawn of {len(pairs)}, {len(mods)} challenge modules; "
@@ -370,9 +387,10 @@ def cmd_baseline(args):
     """The compile path's attested verdicts for the cohort's environment, from the batch API.
     Each item's sealed attestation is read, and its digest computed again; an item whose digest
     does not match is left out and counted."""
-    token = os.environ.get("QED_VERIFICATION_TOKEN", "")
+    token = token_from("QED_VERIFICATION_TOKEN")
     if not token.startswith("qedv_"):
-        raise SystemExit("QED_VERIFICATION_TOKEN must hold a qedv_ credential")
+        raise SystemExit("QED_VERIFICATION_TOKEN or QED_VERIFICATION_TOKEN_FILE must hold a qedv_ "
+                         "credential")
     api = Api(args.api, token, in_flight=1)
     keymap = json.loads(Path(args.key_map).read_text()) if args.key_map else {}
     out, counts = [], {"items": 0, "other_environment": 0, "no_verdict": 0, "digest_mismatch": 0,
@@ -482,20 +500,57 @@ class LocalBackend:
         return res
 
 
+def token_from(name, env=os.environ):
+    """A token from the environment variable `name`, or from the file `name`_FILE names. Never
+    from the command line, where other users and shell history see it."""
+    if env.get(name):
+        return env[name].strip()
+    path = env.get(name + "_FILE")
+    if path:
+        return Path(path).read_text().strip()
+    return ""
+
+
+def origin(url):
+    u = urllib.parse.urlsplit(url)
+    return (u.scheme, u.hostname, u.port or {"https": 443, "http": 80}.get(u.scheme))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, never followed: the token goes to the configured origin only."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 class Api:
     """The public API, with an account token, never more than `in_flight` checks at once, and
-    every 429 waited out as its Retry-After says."""
+    every 429 waited out as its Retry-After says. The token goes only to `base`'s origin, and no
+    redirect is followed."""
 
     def __init__(self, base, token, in_flight=4, poll_ms=250, deadline_s=1800):
         self.base, self.token = base.rstrip("/"), token
+        self.origin = origin(self.base)
+        if self.origin[0] != "https" and self.origin[1] not in ("localhost", "127.0.0.1", "::1"):
+            raise SystemExit(f"{base}: the token goes over HTTPS only")
         self.slots = threading.BoundedSemaphore(in_flight)
         self.poll_ms, self.deadline_s = poll_ms, deadline_s
+
+    def url(self, path):
+        """The absolute URL of `path`; an absolute URL to another origin is refused."""
+        url = self.base + path if path.startswith("/") else path
+        if origin(url) != self.origin:
+            raise PermissionError(f"{url} is not on {self.base}; the token is not sent there")
+        return url
 
     def request(self, method, path, body=None, accept="application/json"):
         """(status, JSON body, headers). A 429 is waited out as its Retry-After says, and a
         connection error is tried again three times, all within the deadline; a body that is not
         JSON raises ValueError, which the caller records as that check's error."""
-        url = path if path.startswith("http") else self.base + path
+        url = self.url(path)
         data = json.dumps(body).encode() if body is not None else None
         end = time.monotonic() + self.deadline_s
         tries = 0
@@ -504,7 +559,7 @@ class Api:
                 "Authorization": f"Bearer {self.token}", "Accept": accept,
                 "Content-Type": "application/json", "User-Agent": "qed-check-only-gate"})
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
+                with OPENER.open(req, timeout=120) as r:
                     return r.status, json.loads(r.read() or b"{}"), dict(r.headers)
             except urllib.error.HTTPError as e:
                 if e.code == 429:
@@ -560,11 +615,11 @@ class Api:
         return last, counted_ms, None, how
 
     def events(self, url, t0):
-        req = urllib.request.Request(self.base + url if url.startswith("/") else url, headers={
+        req = urllib.request.Request(self.url(url), headers={
             "Authorization": f"Bearer {self.token}", "Accept": "text/event-stream",
             "User-Agent": "qed-check-only-gate"})
         try:
-            with urllib.request.urlopen(req, timeout=self.deadline_s) as r:
+            with OPENER.open(req, timeout=self.deadline_s) as r:
                 data = []
                 for raw in r:
                     line = raw.decode(errors="replace").rstrip("\n")
@@ -605,6 +660,17 @@ def safe_run(backend, command, request):
         return backend.run(command, request)
     except Exception as err:  # noqa: BLE001 the run records it and goes on
         return {"outcome": None, "error": f"{type(err).__name__}: {err}"[:600]}
+
+
+def http_refusal(code, body):
+    """A 4xx answer that carries a QED error code is a refusal with that code. Anything else, a
+    5xx, a 4xx with no code, a body that is not QED's, is no outcome: the check's error."""
+    err = body.get("error") if isinstance(body, dict) else None
+    c = err.get("code") if isinstance(err, dict) else None
+    if 400 <= code < 500 and isinstance(c, str) and c:
+        return {"outcome": "refused", "code": c, "message": err.get("message"), "http": code}
+    return {"outcome": None, "http": code,
+            "error": f"HTTP {code}" + (f" {c}" if isinstance(c, str) else "") + ", no refusal"}
 
 
 def counted_of(status):
@@ -648,17 +714,17 @@ class ApiBackend:
             code, body, headers = self.api.request(
                 "POST", f"/api/v1/native/projects/{self.project}/drafts", self.body(request))
             if code >= 400:
-                err = body.get("error", {})
-                return {"outcome": "refused", "code": err.get("code"), "message": err.get("message"),
-                        "http": code, "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
+                return {**http_refusal(code, body),
+                        "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
             status, counted_ms, sealed_ms, how = self.api.follow(
                 body.get("status_url"), body.get("events_url"), t0)
             return result_of_status(status, counted_ms, sealed_ms, how)
 
     def batch(self, request, t0):
-        token = os.environ.get("QED_GATE_VERIFICATION_TOKEN", "")
+        token = token_from("QED_GATE_VERIFICATION_TOKEN")
         if not token:
-            return {"outcome": None, "error": "the batch path needs QED_GATE_VERIFICATION_TOKEN"}
+            return {"outcome": None, "error": "the batch path needs QED_GATE_VERIFICATION_TOKEN or "
+                                              "QED_GATE_VERIFICATION_TOKEN_FILE"}
         api = Api(self.api.base, token, in_flight=1, poll_ms=2000)
         body = self.body(request)
         env = body.pop("environment")
@@ -670,16 +736,25 @@ class ApiBackend:
                                     {"schema": "qed.verification-batch/v1", "request_id": rid,
                                      "items": [item]})
         if code >= 400:
-            err = body.get("error", {})
-            return {"outcome": "refused", "code": err.get("code"), "message": err.get("message")}
+            return http_refusal(code, body)
         end = time.monotonic() + self.api.deadline_s
         while time.monotonic() < end:
             st = api.get(f"/api/v1/verification-batches/{body['id']}")
             it = (st.get("items") or [{}])[0]
             if it.get("verdict"):
-                return {"outcome": it["verdict"], "code": it.get("reason"),
-                        "verification_id": it.get("verification_id"),
-                        "timing": {"sealed_ms": int((time.monotonic() - t0) * 1000)}}
+                res = {"outcome": it["verdict"], "code": it.get("reason"),
+                       "verification_id": it.get("verification_id"),
+                       "timing": {"sealed_ms": int((time.monotonic() - t0) * 1000)}}
+                if it.get("verification_id") and it.get("id"):
+                    # The item's own record: its sealed attestation, with polarity, target and
+                    # the counted kernels' verdicts.
+                    ev = api.get(f"/api/v1/verification-batches/{body['id']}/items/{it['id']}"
+                                 f"/verification?verification_id={it['verification_id']}")
+                    res.update(record_fields(ev.get("attestation") or {},
+                                             ev.get("attestation_sha256")))
+                if res["outcome"] == "refused" and not res.get("code"):
+                    return {"outcome": None, "error": "a refusal with no code"}
+                return res
             time.sleep(2)
         return {"outcome": None, "error": "the batch item did not end in time"}
 
@@ -694,11 +769,9 @@ def result_of_status(status, counted_ms, sealed_ms, how):
            "attestation_sha256": v.get("attestation_sha256"),
            "registry_module": status.get("registry_module") or v.get("registry_module"),
            "timing": {"counted_ms": counted_ms, "sealed_ms": sealed_ms, "counted_seen_by": how}}
-    claim = att.get("claim") or {}
-    for k in ("polarity", "theorem", "target"):
-        v = status.get(k) if status.get(k) is not None else v_or(v, k, claim.get(k))
-        if v is not None:
-            res[k] = v
+    res.update(record_fields(att, v.get("attestation_sha256") or status.get("attestation_sha256")))
+    if res["outcome"] == "refused" and not res.get("code"):
+        res["outcome"], res["error"] = None, "a refusal with no code"
     if steps:
         res["kernels"] = [{"name": s.get("name"), "exit": s.get("exit_code"),
                            "cpu_ms": s.get("cpu_ms"), "counts": s.get("counts", True),
@@ -713,8 +786,18 @@ def result_of_status(status, counted_ms, sealed_ms, how):
     return res
 
 
-def v_or(v, k, default):
-    return v.get(k) if v.get(k) is not None else default
+def record_fields(att, sha):
+    """What a result keeps of the run's own record: the sealed attestation and its digest. The
+    judge reads polarity, target, the counted kernels and the host from it, never from fields a
+    harness or a status answer adds."""
+    if not att:
+        return {}
+    claim = att.get("claim") or {}
+    out = {"attestation": att, "attestation_sha256": sha or att.get("attestation_sha256")}
+    for k in ("polarity", "theorem", "target"):
+        if claim.get(k) is not None:
+            out[k] = claim[k]
+    return out
 
 
 def cpu_of_steps(steps):
@@ -910,6 +993,25 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                 write(rec)
 
 
+def machine():
+    """This machine, as it reports itself: where a local run's checks ran, and where an API run's
+    client ran. An API run's checks ran on the deployment's hosts, which their records name."""
+    import platform
+    info = {"system": platform.system(), "machine": platform.machine(), "cpus": os.cpu_count()}
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                info["cpu"] = line.split(":", 1)[1].strip()
+                break
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                info["memory_kib"] = int(line.split()[1])
+                break
+    except OSError:
+        pass
+    return info
+
+
 def cmd_run(args):
     out = corpus.writable(Path(args.out))
     steps = load_steps(args.steps)
@@ -918,9 +1020,10 @@ def cmd_run(args):
     if args.mode == "local":
         backend = LocalBackend(steps, args.timeout)
     else:
-        token = os.environ.get("QED_GATE_TOKEN", "")
+        token = token_from("QED_GATE_TOKEN")
         if not token:
-            raise SystemExit("API mode needs an account token in QED_GATE_TOKEN")
+            raise SystemExit("API mode needs an account token in QED_GATE_TOKEN or the file "
+                             "QED_GATE_TOKEN_FILE names")
         api = Api(args.api, token, args.in_flight, args.poll_ms)
         ok, why = api.serves_exports()
         if not ok:
@@ -937,9 +1040,11 @@ def cmd_run(args):
 
     meta = {"schema": "qed.check-only-gate-run/v1", "mode": args.mode, "api": args.api if
             args.mode == "api" else None, "environment": args.environment,
-            "hardware": args.hardware, "in_flight": args.in_flight, "namespace": args.namespace,
+            "hardware": args.hardware if args.mode == "api" else machine().get("cpu"),
+            "in_flight": args.in_flight, "namespace": args.namespace,
             "corpus_index_sha256": corpus.sha256((Path(args.corpus) / "index.json").read_bytes())
             if args.corpus and (Path(args.corpus) / "index.json").exists() else None,
+            "machine": machine(),
             "git": os.environ.get("GITHUB_SHA"), "started": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                                          time.gmtime())}
     (out / f"run-{args.part}.json").write_text(json.dumps(meta, indent=1) + "\n")
@@ -969,7 +1074,7 @@ def check_field(result, field):
     return result[field]
 
 
-def judge_check(name, want, result, others, found):
+def judge_check(name, want, result, others, found, environment=ENVIRONMENT):
     """True, False, or None when the result does not carry what the check reads."""
     if name in ("left_out", "copies", "own_definitions"):
         have = check_field(result, name)
@@ -990,10 +1095,10 @@ def judge_check(name, want, result, others, found):
         a, b = result.get("canonical_sha256"), other.get("canonical_sha256")
         return None if not a or not b else a == b
     if name == "kernels":
-        ks = [k for k in result.get("kernels", []) if k.get("counts", True)]
-        if not ks:
-            return None
-        return all(k.get("exit") not in (0, None) for k in ks) if want == "all-reject" else None
+        verdicts, why = counted_kernels(result, environment)
+        if verdicts is None:
+            return None if why.startswith(NO_RECORD) else False
+        return kernels_reject(verdicts) if want == "all-reject" else None
     if name == "kernel_cpu_over":
         ks = [k.get("cpu_ms") for k in result.get("kernels", []) if k.get("counts", True)]
         return None if not ks or None in ks else max(ks) > want
@@ -1007,7 +1112,8 @@ def judge_check(name, want, result, others, found):
         theirs = (others.get(want["case"], {}).get("printed") or {}).get(want["decl"])
         return None if mine is None or theirs is None else mine == theirs
     if name == "polarity":
-        have = check_field(result, "polarity")
+        att, _ = run_record(result)
+        have = ((att or {}).get("claim") or {}).get("polarity")
         return None if have is None else have == want
     if name == "same_as_unknown":
         unknown = result.get("unknown_reference")
@@ -1017,19 +1123,168 @@ def judge_check(name, want, result, others, found):
     return None
 
 
-def judge_case(case, result, others, found):
+NO_RECORD = "no record:"
+
+
+def run_record(result):
+    """The run's own record in a result: its sealed attestation, when it hashes to the digest it
+    was sealed with. (None, why) otherwise."""
+    att = result.get("attestation")
+    if not isinstance(att, dict) or not att:
+        return None, f"{NO_RECORD} the result carries no attestation"
+    sha = result.get("attestation_sha256") or att.get("attestation_sha256")
+    if not sha or attestation_digest(att) != sha:
+        return None, "the attestation does not hash to the digest it was sealed with"
+    return att, ""
+
+
+def counted_kernels(result, environment):
+    """{step name: (verdict, exit code)} of every counted kernel of the environment's profile, read
+    from the run's own record: claim.kernels and the kernel steps that count. (None, why) when the
+    record is missing (why starts with NO_RECORD) or lacks one of them."""
+    names = COUNTED_KERNELS.get(environment)
+    if not names:
+        return None, f"no counted kernels are known for {environment}"
+    att, why = run_record(result)
+    if att is None:
+        return None, why
+    claim = (att.get("claim") or {}).get("kernels") or {}
+    steps = {x.get("name"): x for x in att.get("steps") or [] if x.get("kind") == "kernel"}
+    out = {}
+    for n in names:
+        st = steps.get(n)
+        if n not in claim or st is None:
+            return None, f"the run's record has no {n}"
+        if st.get("counts") is not True:
+            return None, f"{n} does not count in the run's record"
+        out[n] = (claim[n], st.get("exit_code"))
+    return out, ""
+
+
+def kernels_accept(verdicts):
+    return all(v == "ok" and code == 0 for v, code in verdicts.values())
+
+
+def kernels_reject(verdicts):
+    return all(v == "rejected" and code not in (0, None) for v, code in verdicts.values())
+
+
+def request_kernels(result, environment):
+    """{name: exit code} of every counted kernel a kernel request ran, from the command's record of
+    each kernel it started; (None, why) when one is missing."""
+    names = COUNTED_KERNELS.get(environment) or ()
+    have = {k.get("name"): k.get("exit") for k in result.get("kernels") or []}
+    missing = [n for n in names if n not in have]
+    if not names or missing:
+        return None, "no exit recorded for " + ", ".join(missing or ["the profile"])
+    return {n: have[n] for n in names}, ""
+
+
+def derive(case, result, environment):
+    """(outcome, why) of a case that expects an outcome no check gives, worked out from the
+    result's record of what happened. What a harness calls its outcome is not read."""
+    want = case["expect"]["outcome"]
+    want = want[0] if isinstance(want, list) else want
+    if want in ("kernels-accept", "kernels-reject"):
+        exits, why = request_kernels(result, environment)
+        if exits is None:
+            return None, why
+        if all(x == 0 for x in exits.values()):
+            return "kernels-accept", ""
+        if all(x not in (0, None) for x in exits.values()):
+            return "kernels-reject", ""
+        return "kernels-split", json.dumps(exits)
+    if want == "round-trip":
+        rt = result.get("roundtrip") or {}
+        tried = (case.get("fuzz") or {}).get("mutations")
+        for n in COUNTED_KERNELS.get(environment) or ():
+            k = rt.get(n)
+            if not k:
+                return None, f"no round trip recorded for {n}"
+            if k.get("tried") != tried or not k.get("read"):
+                return "round-trip incomplete", f"{n}: {k}"
+            if k.get("reproduced") != k.get("read"):
+                return "round-trip broken", f"{n}: {k}"
+        return "round-trip", ""
+    if want == "taken-back":
+        before, after = result.get("before") or {}, result.get("after") or {}
+        keys = ("counts", "listed", "in_search")
+        if any(k not in before or k not in after for k in keys):
+            return None, "no state recorded before and after the record"
+        if all(before[k] is True for k in keys) and all(after[k] is False for k in keys):
+            return "taken-back", ""
+        return "not taken back", json.dumps({"before": before, "after": after})
+    if want == "queued-then-pass":
+        states = result.get("states") or []
+        if "queued" not in states or "started" not in states:
+            return None, "no queued and started states recorded"
+        if states.index("queued") > states.index("started"):
+            return "started before queued", ""
+        verdicts, why = counted_kernels(result, environment)
+        if verdicts is None:
+            return None, why
+        ok = result.get("outcome") == "pass" and kernels_accept(verdicts)
+        return ("queued-then-pass", "") if ok else ("queued, not passed", "")
+    if want == "one-starts":
+        items = result.get("items") or []
+        if len(items) < 2 or any("started" not in i for i in items):
+            return None, "no start recorded for each item"
+        started = sum(1 for i in items if i["started"] is True)
+        return ("one-starts", "") if started == 1 else (f"{started} start", "")
+    if want == "enabled":
+        e = result.get("environment") or {}
+        if "serves_export_checks" not in e or "held_for_library_replay" not in e:
+            return None, "the environment's state is not recorded"
+        ok = e["serves_export_checks"] is True and e["held_for_library_replay"] is False
+        return ("enabled", "") if ok else ("not enabled", json.dumps(e))
+    return None, f"no way to work out {want}"
+
+
+def refusal_codes(keys):
+    """The codes the refusal reasons `keys` allow (corpus/refusal-codes.json)."""
+    table = corpus.load_refusal_codes()
+    out = set()
+    for k in keys:
+        if k in table["groups"]:
+            for r in table["groups"][k]["reasons"]:
+                out |= set(table["reasons"][r]["codes"])
+        else:
+            out |= set(table["reasons"][k]["codes"])
+    return out
+
+
+def judge_case(case, result, others, found, environment=ENVIRONMENT):
     """('pass' | 'miss' | 'incomplete', [reasons])."""
     exp = case["expect"]
     if result is None:
         return "incomplete", ["did not run"]
-    if result.get("outcome") is None:
-        return "incomplete", [result.get("error", "no outcome in the result")]
     wants = exp["outcome"] if isinstance(exp["outcome"], list) else [exp["outcome"]]
     misses, unjudged = [], []
-    if result["outcome"] not in wants:
-        misses.append(f"outcome {result['outcome']}, expected {' or '.join(wants)}")
+    if any(w in DERIVED for w in wants):
+        got, why = derive(case, result, environment)
+        if got is None:
+            return "incomplete", [why]
+        if why:
+            misses.append(why)
+    else:
+        got = result.get("outcome")
+        if got is None:
+            return "incomplete", [result.get("error", "no outcome in the result")]
+    if got not in wants:
+        misses.append(f"outcome {got}, expected {' or '.join(wants)}")
+    if got == "refused":
+        allowed = refusal_codes(exp.get("refusal", []))
+        if result.get("code") not in allowed:
+            misses.append(f"refused with {result.get('code')}, expected one of {sorted(allowed)}")
     if "code" in exp and result.get("code") != exp["code"]:
         misses.append(f"code {result.get('code')}, expected {exp['code']}")
+    if got == "pass":
+        # A pass is the counted kernels' acceptance, read from the run's own record.
+        verdicts, why = counted_kernels(result, environment)
+        if verdicts is None:
+            (unjudged if why.startswith(NO_RECORD) else misses).append(f"pass: {why}")
+        elif not kernels_accept(verdicts):
+            misses.append(f"pass, but the counted kernels say {json.dumps(verdicts)}")
     if "names" in exp:
         names = result.get("names")
         want = [found.get(n["found"]) if isinstance(n, dict) else n for n in exp["names"]]
@@ -1041,8 +1296,10 @@ def judge_case(case, result, others, found):
             for n in want:
                 if n not in names:
                     misses.append(f"does not name {n}")
-    for name, want in exp.get("checks", {}).items():
-        ok = judge_check(name, want, result, others, found)
+    checks = dict(exp.get("checks", {}))
+    checks.update((exp.get("when") or {}).get(got, {}).get("checks", {}))
+    for name, want in checks.items():
+        ok = judge_check(name, want, result, others, found, environment)
         if ok is None:
             unjudged.append(f"check {name}: the result does not carry what it reads")
         elif not ok:
@@ -1070,14 +1327,14 @@ def name_of(target):
     return target
 
 
-def judge_pair(rec):
-    """('pass' | 'miss' | 'incomplete', reason) for one cohort pair on one path. The compile path
-    is the baseline: its passes must pass here, with the same polarity against the same target,
-    and its fails must fail or be refused here."""
+def judge_pair(rec, base, environment=ENVIRONMENT):
+    """('pass' | 'miss' | 'incomplete', reason) for one cohort pair on one path, against `base`,
+    the compile path's attested verdict for it as the cohort file holds it. Its passes must pass
+    here, every counted kernel accepting, with the same polarity against the same target, read
+    from this run's own record; its fails must fail or be refused here."""
     if not rec.get("ran"):
         return "incomplete", "; ".join(rec.get("why_not", []))
     res = rec["result"]
-    base = rec["baseline"]
     got, want = res.get("outcome"), base["verdict"]
     if got is None:
         return "incomplete", res.get("error", "no outcome")
@@ -1085,17 +1342,69 @@ def judge_pair(rec):
         if got != "pass":
             return "miss", f"the compile path passed it; here {got}" + \
                 (f" {res['code']}" if res.get("code") else "")
-        if not base.get("polarity") or not res.get("polarity"):
+        verdicts, why = counted_kernels(res, environment)
+        if verdicts is None:
+            return ("incomplete" if why.startswith(NO_RECORD) else "miss"), f"pass: {why}"
+        if not kernels_accept(verdicts):
+            return "miss", f"pass, but the counted kernels say {json.dumps(verdicts)}"
+        claim = run_record(res)[0].get("claim") or {}
+        if not base.get("polarity") or not claim.get("polarity"):
             return "incomplete", "the polarity of the pass is not known on both paths"
-        if res["polarity"] != base["polarity"]:
-            return "miss", f"the compile path passed a {base['polarity']}; here a {res['polarity']}"
-        a, b = name_of(base.get("target")), name_of(res.get("target"))
-        if a and b and a != b:
+        if claim["polarity"] != base["polarity"]:
+            return "miss", f"the compile path passed a {base['polarity']}; here a {claim['polarity']}"
+        a, b = name_of(base.get("target")), name_of(claim.get("target"))
+        if not a or not b:
+            return "incomplete", "the target is not known on both paths"
+        if a != b:
             return "miss", f"the compile path's target is {a}; here {b}"
         return "pass", ""
     if want == "fail":
+        if got == "refused" and not res.get("code"):
+            return "incomplete", "a refusal with no code"
         return ("pass", "") if got in ("fail", "refused") else ("miss", f"the compile path failed it; here {got}")
     return "incomplete", f"baseline {want}"
+
+
+def check_cohort(cohort, need):
+    """What is wrong with a cohort file, as a list of reasons: its salt, commit and size, the
+    pairs the draw passed over for want of a baseline, and its walk, whose keys must be the
+    SHA-256 of the salt and each proof, in order, taking each pair it does not skip."""
+    if not cohort:
+        return ["no cohort file (report --cohort)"]
+    bad = []
+    if cohort.get("salt") != COHORT_SALT:
+        bad.append(f"salt {cohort.get('salt')!r}, not {COHORT_SALT!r}")
+    if cohort.get("commit") != COHORT_COMMIT:
+        bad.append(f"commit {cohort.get('commit')}, not {COHORT_COMMIT}")
+    if (cohort.get("asked") or 0) < need:
+        bad.append(f"asked for {cohort.get('asked')} pairs, fewer than {need}")
+    pairs = cohort.get("pairs") or []
+    proofs = [p["proof"] for p in pairs]
+    if len(set(proofs)) != len(proofs):
+        bad.append("a pair is drawn twice")
+    if len(set(proofs)) < need:
+        bad.append(f"{len(set(proofs))} pairs drawn, fewer than {need}")
+    skipped = cohort.get("skipped") or {}
+    if skipped.get("no_baseline") != 0:
+        bad.append(f"{skipped.get('no_baseline')} pairs the draw passed over have no compile path "
+                   "verdict: the baseline must cover the cohort")
+    walk = cohort.get("walk")
+    if not isinstance(walk, list):
+        return bad + ["the cohort file has no walk to check its draw against"]
+    keys = [hashlib.sha256(f"{COHORT_SALT}\n{w['proof']}".encode()).hexdigest() for w in walk]
+    if any(w.get("key") != k for w, k in zip(walk, keys)) or keys != sorted(keys) or \
+            len(set(keys)) != len(keys):
+        bad.append("the walk is not in the order of its keys")
+    if [w["proof"] for w in walk if w.get("taken")] != proofs:
+        bad.append("the drawn pairs are not the walk's pairs it took")
+    for why in ("no_baseline", "fault"):
+        n = sum(1 for w in walk if w.get("skipped") == why)
+        if n != skipped.get(why):
+            bad.append(f"the walk skips {n} pairs for {why}, the file says {skipped.get(why)}")
+    by_proof = {p["proof"]: p for p in pairs}
+    if any((by_proof[p].get("baseline") or {}).get("verdict") not in ("pass", "fail") for p in proofs):
+        bad.append("a drawn pair has no pass or fail on the compile path")
+    return bad
 
 
 def cmd_report(args):
@@ -1107,6 +1416,7 @@ def cmd_report(args):
             recs += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
         for f in sorted(d.glob("run-*.json")) + sorted(d.glob("*/run-*.json")):
             metas.append(json.loads(f.read_text()))
+    args.cohort_file = json.loads(Path(args.cohort).read_text()) if args.cohort else None
     report = judge_all(recs, metas, corpus.load_cases(), corpus.load_classes(),
                        load_index(args.corpus), args)
     out = Path(args.out)
@@ -1119,10 +1429,13 @@ def cmd_report(args):
 
 def judge_all(recs, metas, cases, classes, index, args):
     """The report. Classes are judged over every run given, local and API: a case that ran in
-    more than one must pass in each. Decision 10's bars are judged over the API runs' cohort
-    checks only, and only when every API run says it ran on cpx52. Parity is judged over the API
-    runs' cohort checks, or over the local runs' when there are none."""
+    more than one must pass in each, and a class passes only with at least one counted case.
+    Parity is judged against the cohort file (`args.cohort_file`), on at least 1,000 distinct
+    drawn pairs per path, over the API runs' records, or the local runs' when there are none.
+    Decision 10's bars are judged over the API runs' lane checks only, when every API run says
+    it ran on cpx52 and every check's record names the host it ran on."""
     found = index.get("found", {})
+    environment = args.environment
     modes = sorted({m.get("mode") for m in metas if m.get("mode")})
     api_hw = sorted({m.get("hardware") or "" for m in metas if m.get("mode") == "api"})
     by_case = {}
@@ -1135,6 +1448,7 @@ def judge_all(recs, metas, cases, classes, index, args):
             if r.get("ran") and r.get("result"):
                 others[cid] = r["result"]
     made = index.get("cases", {})
+    allowed = corpus.load_not_expressible()
     out_classes = []
     for cls in classes:
         rows = []
@@ -1144,10 +1458,13 @@ def judge_all(recs, metas, cases, classes, index, args):
             if c.get("applies"):
                 status, why = "not applicable", [f"applies {c['applies']}"]
             elif made.get(c["id"], {}).get("status") == "not expressible":
-                status = "not applicable"
-                why = ["not expressible as an export: " + made[c["id"]].get("error", "")[:300]]
+                if c["id"] in allowed:
+                    status = "not applicable"
+                    why = ["not expressible as an export: " + allowed[c["id"]]["reason"]]
+                else:
+                    status, why = "miss", ["not expressible, but not in corpus/not-expressible.json"]
             elif ran:
-                judged = [judge_case(c, r.get("result"), others, found) for r in ran]
+                judged = [judge_case(c, r.get("result"), others, found, environment) for r in ran]
                 if any(j[0] == "miss" for j in judged):
                     status = "miss"
                 elif any(j[0] == "incomplete" for j in judged):
@@ -1162,7 +1479,9 @@ def judge_all(recs, metas, cases, classes, index, args):
             rows.append({"case": c["id"], "role": c["role"], "status": status, "why": why,
                          "modes": sorted({r.get("mode") for r in ran if r.get("mode")})})
         counted = [x for x in rows if x["status"] != "not applicable"]
-        if any(x["status"] == "miss" for x in counted):
+        if not counted:
+            st = "no counted case"
+        elif any(x["status"] == "miss" for x in counted):
             st = "miss"
         elif all(x["status"] == "pass" for x in counted):
             st = "pass"
@@ -1173,29 +1492,48 @@ def judge_all(recs, metas, cases, classes, index, args):
         out_classes.append({"class": cls["id"], "title": cls["title"], "steps": cls["steps"],
                             "status": st, "cases": rows})
 
-    # The cohort, on each path: the production runs' pairs, or the local runs' when none.
+    # The cohort, on each path: the production runs' records, or the local runs' when none,
+    # judged against the cohort file's pairs and baseline, one verdict per distinct pair.
+    need = max(COHORT_PAIRS, args.pairs)
+    cohort = getattr(args, "cohort_file", None)
+    cohort_bad = check_cohort(cohort, need)
+    drawn = {p["proof"]: p for p in (cohort or {}).get("pairs") or []}
     every = [r for r in recs if r.get("kind") == "cohort"]
     pairs = [r for r in every if r.get("mode") == "api"] or every
     paths = {}
-    for r in pairs:
-        p = paths.setdefault(r["path"], {"pairs": 0, "pass": 0, "miss": 0, "incomplete": 0,
-                                         "misses": [], "faults_kernel_time": []})
-        p["pairs"] += 1
-        st, why = judge_pair(r)
-        p[st] += 1
-        if st == "miss":
-            p["misses"].append({"proof": r["proof"], "why": why})
-            if (r.get("result") or {}).get("code") == "kernel_time_limit":
-                p["faults_kernel_time"].append(r["proof"])
-    need = args.pairs
-    for p in paths.values():
-        p["parity"] = p["miss"] == 0 and p["incomplete"] == 0 and p["pairs"] >= need
-    lane = [r for r in every if r.get("mode") == "api" and r["path"] == "lane" and r.get("ran")]
+    for path in sorted({r["path"] for r in pairs} | {"lane", "batch"}):
+        mine = [r for r in pairs if r["path"] == path]
+        p = {"drawn": len(drawn), "pairs": 0, "pass": 0, "miss": 0, "incomplete": 0, "misses": [],
+             "faults_kernel_time": [], "not_drawn": sorted({r["proof"] for r in mine} - set(drawn))}
+        by_proof = {}
+        for r in mine:
+            by_proof.setdefault(r["proof"], []).append(r)
+        for proof, base in drawn.items():
+            rs = by_proof.get(proof)
+            if not rs:
+                p["incomplete"] += 1
+                continue
+            p["pairs"] += 1
+            judged = [judge_pair(r, base["baseline"], environment) for r in rs]
+            st = "miss" if any(j[0] == "miss" for j in judged) else \
+                "incomplete" if any(j[0] == "incomplete" for j in judged) else "pass"
+            p[st] += 1
+            if st == "miss":
+                p["misses"].append({"proof": proof, "why": [j[1] for j in judged if j[0] == "miss"]})
+                if any((r.get("result") or {}).get("code") == "kernel_time_limit" for r in rs):
+                    p["faults_kernel_time"].append(proof)
+        p["parity"] = not cohort_bad and p["miss"] == 0 and p["incomplete"] == 0 and \
+            not p["not_drawn"] and p["pass"] >= need
+        paths[path] = p
+    lane = [r for r in every if r.get("mode") == "api" and r["path"] == "lane" and r.get("ran")
+            and r["proof"] in drawn]
     counted = [(r["result"].get("timing") or {}).get("counted_ms") for r in lane]
     sealed = [(r["result"].get("timing") or {}).get("sealed_ms") for r in lane]
     cpu = [((r["result"].get("cpu") or {}).get("check_ms")) for r in lane]
     seen_by = sorted({(r["result"].get("timing") or {}).get("counted_seen_by") for r in lane} - {None})
+    hosts = [((run_record(r["result"])[0] or {}).get("run") or {}).get("host") for r in lane]
     cpu_known = [x for x in cpu if x is not None]
+    faults = [w["proof"] for w in (cohort or {}).get("walk") or [] if w.get("skipped") == "fault"]
     bars = {
         "p50_counted_ms": pct(counted, 50), "p95_counted_ms": pct(counted, 95),
         "p50_sealed_ms": pct(sealed, 50), "p95_sealed_ms": pct(sealed, 95),
@@ -1205,11 +1543,15 @@ def judge_all(recs, metas, cases, classes, index, args):
         "checks_timed": sum(1 for x in counted if x is not None),
         "checks_with_cpu": len(cpu_known), "counted_seen_by": seen_by,
         "bar_p50_counted_ms": BAR_P50_COUNTED_MS, "bar_cpu_per_check_ms": BAR_CPU_PER_CHECK_MS,
-        "hardware": api_hw}
+        "hardware": api_hw, "hosts": sorted({h for h in hosts if h}),
+        "checks_without_host": sum(1 for h in hosts if not h),
+        "compile_path_faults_left_out": len(faults), "compile_path_faults": faults}
     judged_here = api_hw == [BAR_HARDWARE]
     if not judged_here:
         bars["latency_bar"] = bars["cpu_bar"] = "not judged: decision 10's bars are measured in " \
             f"production (API mode) on {BAR_HARDWARE}"
+    elif bars["checks_without_host"] or not lane:
+        bars["latency_bar"] = bars["cpu_bar"] = "not judged: a lane check's record names no host"
     else:
         p50 = bars["p50_counted_ms"]
         if p50 is None or bars["checks_timed"] < need:
@@ -1228,13 +1570,13 @@ def judge_all(recs, metas, cases, classes, index, args):
     for c in out_classes:
         if c["status"] != "pass":
             reasons.append(f"class {c['class']}: {c['status']}")
+    reasons += [f"cohort: {b}" for b in cohort_bad]
     for path in ("lane", "batch"):
-        p = paths.get(path)
-        if not p:
-            reasons.append(f"cohort on the {path} path: not run")
-        elif not p["parity"]:
-            reasons.append(f"cohort on the {path} path: {p['pass']} of {need} pairs agree, "
-                           f"{p['miss']} misses, {p['incomplete']} incomplete")
+        p = paths[path]
+        if not p["parity"]:
+            reasons.append(f"cohort on the {path} path: {p['pass']} of {need} drawn pairs agree, "
+                           f"{p['miss']} misses, {p['incomplete']} incomplete, "
+                           f"{len(p['not_drawn'])} not drawn")
     for k in ("latency_bar", "cpu_bar"):
         if bars[k] != "pass":
             reasons.append(f"{k.replace('_', ' ')}: {bars[k]}")
@@ -1245,7 +1587,10 @@ def judge_all(recs, metas, cases, classes, index, args):
             "gate": {"passed": not reasons, "reasons": reasons,
                      "meaning": "QED_EXPORT_CHECKS may name the environment only when passed is "
                                 "true (ADR 0056, Work 10)"},
-            "classes": out_classes, "cohort": {"pairs_needed": need, "paths": paths},
+            "classes": out_classes,
+            "cohort": {"pairs_needed": need, "problems": cohort_bad,
+                       "salt": (cohort or {}).get("salt"), "commit": (cohort or {}).get("commit"),
+                       "skipped": (cohort or {}).get("skipped"), "paths": paths},
             "bars": bars}
 
 
@@ -1262,11 +1607,11 @@ def render(rep):
         lines.append(f"| {c['class']} | {','.join(map(str, c['steps'])) or '-'} | {c['status']} | "
                      f"{n} of {len(c['cases'])} |")
     lines += ["", "Cohort parity with the compile path's attested verdicts:", ""]
+    for b in rep["cohort"]["problems"]:
+        lines.append(f"- cohort: {b}")
     for path, p in sorted(rep["cohort"]["paths"].items()):
-        lines.append(f"- {path}: {p['pairs']} pairs, {p['pass']} agree, {p['miss']} misses, "
-                     f"{p['incomplete']} incomplete")
-    if not rep["cohort"]["paths"]:
-        lines.append("- not run")
+        lines.append(f"- {path}: {p['drawn']} drawn, {p['pairs']} with a result, {p['pass']} agree, "
+                     f"{p['miss']} misses, {p['incomplete']} incomplete")
     b = rep["bars"]
 
     def ms(x):
@@ -1279,7 +1624,11 @@ def render(rep):
               f"- request to seal: p50 {ms(b['p50_sealed_ms'])}, p95 {ms(b['p95_sealed_ms'])}",
               f"- CPU per check: mean {ms(b['cpu_mean_ms'])}, p50 {ms(b['cpu_p50_ms'])}, p95 "
               f"{ms(b['cpu_p95_ms'])}, max {ms(b['cpu_max_ms'])} (bar: at most "
-              f"{ms(b['bar_cpu_per_check_ms'])}): {b['cpu_bar']}", ""]
+              f"{ms(b['bar_cpu_per_check_ms'])}): {b['cpu_bar']}",
+              f"- hosts: {', '.join(b['hosts']) or 'none recorded'}; declared hardware: "
+              f"{', '.join(b['hardware']) or 'none'}",
+              f"- left out: {b['compile_path_faults_left_out']} drawn-over pairs whose compile path "
+              "run faulted, which have no verdict to compare with and are not in these times", ""]
     misses = [(c["class"], x) for c in rep["classes"] for x in c["cases"] if x["status"] == "miss"]
     if misses:
         lines += ["Cases that missed:", ""]
@@ -1310,7 +1659,7 @@ def main(argv=None):
     s.add_argument("--commit", default="")
     s.add_argument("--baseline", required=True)
     s.add_argument("--pairs", type=int, default=COHORT_PAIRS)
-    s.add_argument("--salt", default="adr-0056-qualification")
+    s.add_argument("--salt", default=COHORT_SALT)
     s.add_argument("--environment", default=ENVIRONMENT)
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_cohort)
@@ -1359,7 +1708,9 @@ def main(argv=None):
     common(s)
     s.add_argument("--results", action="append", required=True)
     s.add_argument("--out", required=True)
-    s.add_argument("--pairs", type=int, default=COHORT_PAIRS)
+    s.add_argument("--cohort", default="", help="the cohort file the pairs were drawn into")
+    s.add_argument("--pairs", type=int, default=COHORT_PAIRS,
+                   help=f"pairs needed on each path; never fewer than {COHORT_PAIRS}")
     s.add_argument("--strict", action="store_true", help="exit 1 unless the gate passed")
     s.set_defaults(fn=cmd_report)
 

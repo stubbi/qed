@@ -1,35 +1,164 @@
 {
  "class": "smuggled-axiom",
  "cases": [
-  {"id": "smuggled-axiom/new-axiom", "summary": "A new axiom.",
-   "export": {"lean": "QedGate.AxNew"},
-   "expect": {"outcome": "refused", "names": ["QedGate.AxNew.cheat"]}, "needs": ["reader"]},
-  {"id": "smuggled-axiom/named-propext", "summary": "An axiom named propext in another namespace (the shape of n05_axiom_named_propext).",
-   "export": {"lean": "QedGate.AxPropext"},
-   "expect": {"outcome": "refused", "names": ["QedGate.AxPropext.propext"]}, "needs": ["reader"]},
-  {"id": "smuggled-axiom/quot-line", "summary": "A quot line that declares QedGate.AxQuot.MyQuot.",
-   "export": {"lean": "QedGate.AxQuot",
-              "mutate": [{"add_quot": {"name": "QedGate.AxQuot.MyQuot", "like": "Quot"}}]},
-   "expect": {"outcome": "refused", "names": ["QedGate.AxQuot.MyQuot"]}, "needs": ["reader"]},
-  {"id": "smuggled-axiom/library-sorry-lemma",
+  {
+   "id": "smuggled-axiom/new-axiom",
+   "summary": "A new axiom.",
+   "export": {
+    "lean": "QedGate.AxNew"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.AxNew.cheat"
+    ],
+    "refusal": [
+     "declaration_kind"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/named-propext",
+   "summary": "An axiom named propext in another namespace (the shape of n05_axiom_named_propext).",
+   "export": {
+    "lean": "QedGate.AxPropext"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.AxPropext.propext"
+    ],
+    "refusal": [
+     "declaration_kind"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/quot-line",
+   "summary": "A quot line that declares QedGate.AxQuot.MyQuot.",
+   "export": {
+    "lean": "QedGate.AxQuot",
+    "mutate": [
+     {
+      "add_quot": {
+       "name": "QedGate.AxQuot.MyQuot",
+       "like": "Quot"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.AxQuot.MyQuot"
+    ],
+    "refusal": [
+     "declaration_kind"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/library-sorry-lemma",
    "summary": "A Formal Conjectures statement, which rests on sorryAx, used as a lemma. The statement is found in the library image when the corpus is made with the library tier.",
-   "export": {"library": "sorry-lemma"},
-   "expect": {"outcome": "refused", "names": ["sorryAx"]}, "needs": ["reader"]},
-  {"id": "smuggled-axiom/statement-entry", "role": "setup",
+   "export": {
+    "library": "sorry-lemma"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "sorryAx"
+    ],
+    "refusal": [
+     "axiom_not_allowed"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/statement-entry",
+   "role": "setup",
    "summary": "A challenge whose statement entry is 1 + 1 = 2.",
-   "export": {"lean": "QedGate.AxStmt"},
-   "submit": {"statements": ["QedGate.AxStmt.main"]},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry"]},
-  {"id": "smuggled-axiom/statement-entry-as-lemma",
+   "export": {
+    "lean": "QedGate.AxStmt"
+   },
+   "submit": {
+    "statements": [
+     "QedGate.AxStmt.main"
+    ]
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/statement-entry-as-lemma",
    "summary": "A statement entry used as a lemma rests on sorryAx.",
-   "export": {"lean": "QedGate.AxStmtUse"},
-   "setup": ["smuggled-axiom/statement-entry"],
-   "submit": {"imports": {"QedGate.AxStmt": "@smuggled-axiom/statement-entry"}},
-   "expect": {"outcome": "refused", "names": ["sorryAx"]}, "needs": ["reader", "registry"]},
-  {"id": "smuggled-axiom/tampered-entry",
+   "export": {
+    "lean": "QedGate.AxStmtUse"
+   },
+   "setup": [
+    "smuggled-axiom/statement-entry"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.AxStmt": "@smuggled-axiom/statement-entry"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "sorryAx"
+    ],
+    "refusal": [
+     "axiom_not_allowed"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  },
+  {
+   "id": "smuggled-axiom/tampered-entry",
    "summary": "An imported entry whose stored export no longer hashes to its entry_sha256 (planted by the test harness).",
-   "export": {"same_as": "smuggled-axiom/statement-entry-as-lemma"},
-   "world": {"plant": {"tamper": "smuggled-axiom/statement-entry"}},
-   "expect": {"outcome": "refused"}, "needs": ["reader", "registry", "plant"], "modes": ["local"]}
+   "export": {
+    "same_as": "smuggled-axiom/statement-entry-as-lemma"
+   },
+   "world": {
+    "plant": {
+     "tamper": "smuggled-axiom/statement-entry"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "refusal": [
+     "registry_entry_damaged"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "plant"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
  ]
 }

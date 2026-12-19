@@ -767,6 +767,28 @@ def m_exp_dag(delta, arg, found):
         body[k] = subst(body[k])
 
 
+def m_proj_idx(delta, arg, found):
+    """Every projection of the structure `struct` with index `from` gets index `to`."""
+    n = delta.name_ids_of(arg["struct"])
+    hit = []
+
+    def fn(node):
+        if node[0] == "proj" and node[1] == n and node[2] == arg["from"]:
+            hit.append(node)
+            return ("proj", n, arg["to"], node[3])
+        return None
+    delta.map_exprs(fn)
+    if not hit:
+        raise KeyError(f"no projection {arg['from']} of {arg['struct']}")
+
+
+def m_swap_values(delta, arg, found):
+    """Swap the values of two definitions or theorems."""
+    a = next(iter(delta.find_decl(arg["a"]).values()))
+    b = next(iter(delta.find_decl(arg["b"]).values()))
+    a["value"], b["value"] = b["value"], a["value"]
+
+
 def m_set_meta(delta, arg, found):
     for k, v in arg.items():
         setattr(delta, k, v)
@@ -776,7 +798,8 @@ MUTATIONS = {
     "rename": m_rename, "set_imports": m_set_imports, "swap_rec_rules": m_swap_rec_rules,
     "set_ctor": m_set_ctor, "extern_binder": m_extern_binder, "retype_extern": m_retype_extern,
     "add_quot": m_add_quot, "natval": m_natval, "wrap_mdata": m_wrap_mdata,
-    "exp_dag": m_exp_dag, "set_meta": m_set_meta,
+    "exp_dag": m_exp_dag, "set_meta": m_set_meta, "proj_idx": m_proj_idx,
+    "swap_values": m_swap_values,
 }
 
 
@@ -899,6 +922,14 @@ def synthetic(builder, params, githash, version):
 # Cases
 
 
+def load_refusal_codes():
+    return json.loads((CORPUS / "refusal-codes.json").read_text())
+
+
+def load_attacks_rs_map():
+    return json.loads((CORPUS / "attacks-rs.json").read_text())["tests"]
+
+
 def load_classes():
     return json.loads((CORPUS / "classes.json").read_text())["classes"]
 
@@ -990,8 +1021,8 @@ def attack_cases(classes):
                        "target": {"entry": f"@{base}/challenge#QED.Statement.main"},
                        "expected": ["QED.solution", "QED.disproof"]},
             "setup": [base + "/challenge"],
-            "expect": {"outcome": ["refused", "fail", "fault"]} if want == "non-pass" else
-            {"outcome": "pass", "checks": {"polarity": want}},
+            "expect": {"outcome": ["refused", "fail", "fault"], "refusal": ["any_check_refusal"]}
+            if want == "non-pass" else {"outcome": "pass", "checks": {"polarity": want}},
             "needs": ["reader", "kernels", "registry"], "modes": ["local", "api"]})
     return out
 
@@ -1088,8 +1119,22 @@ def writable(p):
     return p
 
 
-# Exit codes of `docker run` itself, and of `timeout`-like stops: the step never ran its command.
+# Exit codes of `docker run` itself: the step never ran its command.
 DOCKER_EXITS = (125, 126, 127)
+# Stopped at the time limit (Toolchain.run), and killed, the out-of-memory killer's exit.
+TIMEOUT_EXIT, KILLED_EXIT = 124, 137
+
+
+def exit_why(code, step):
+    """Why a step failed, from its exit code: `infra` (the container did not run), `timeout`,
+    `killed`, or `step` itself (`compile` or `export`: Lean or qed-export refused)."""
+    if code in DOCKER_EXITS:
+        return "infra"
+    if code == TIMEOUT_EXIT:
+        return "timeout"
+    if code == KILLED_EXIT:
+        return "killed"
+    return step
 
 
 def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, lean_path=()):
@@ -1121,7 +1166,7 @@ def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, le
         code, err = tc.run([LEAN, "-R", f"/work/{root}/src", "-o", f"/work/{root}/olean/{rel}.olean",
                             f"/work/{root}/src/{rel}.lean"], lean_path=lp, seconds=seconds, root=root)
         if code != 0:
-            why = "infra" if code in DOCKER_EXITS else "compile"
+            why = exit_why(code, "compile")
             out[mod] = (None, None, f"lean exited {code}: {err[-800:]}", why)
             failed.add(mod)
             continue
@@ -1131,7 +1176,7 @@ def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, le
             raw = tc.work / root / f"{rel}.delta.ndjson"
             code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=lp, stdout=raw, root=root)
             if code != 0:
-                why = "infra" if code in DOCKER_EXITS else "export"
+                why = exit_why(code, "export")
                 out[mod] = (None, None, f"qed-export --delta exited {code}: {err[-800:]}", why)
                 continue
             out[mod] = (None, raw.read_text(), None, None)
@@ -1142,7 +1187,7 @@ def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, le
         code, err = tc.run([QED_EXPORT, "--describe-out", f"/work/{root}/{rel}.describe.jsonl", mod],
                            lean_path=lp, stdout=closure, root=root)
         if code != 0:
-            why = "infra" if code in DOCKER_EXITS else "export"
+            why = exit_why(code, "export")
             out[mod] = (None, None, f"qed-export exited {code}: {err[-800:]}", why)
             continue
         own = {tuple(json.loads(x)["parts"]) for x in describe.read_text().splitlines() if x}
@@ -1248,7 +1293,8 @@ def build(args):
                     # A client cannot send an attack whose solution Lean or qed-export refuses
                     # (the ADR's "whose solution can be written as an export"). Anything else,
                     # and any failure of a challenge or a good pair, is an error.
-                    rec["status"] = fixture_status(c["role"], e["module"], got[2])
+                    rec["status"] = fixture_status(c["id"].rsplit("/challenge", 1)[0], c["role"],
+                                                   e["module"], got[2], got[1])
                     rec["why"] = got[2]
                 else:
                     text = got[0].text() if isinstance(got[0], Delta) else got[0]
@@ -1299,6 +1345,14 @@ def build(args):
             rec["status"] = "error"
             rec["error"] = f"{type(err).__name__}: {err}"[:800]
         index["cases"][c["id"]] = rec
+    if tc and "core" in tiers:
+        # The list of attacks that are not expressible is exact: one that built is listed wrongly.
+        for cid in load_not_expressible():
+            rec = index["cases"].get(cid)
+            if rec is None or rec.get("status") == "made":
+                index["cases"][cid] = {**(rec or {}), "status": "error",
+                                       "error": "listed in not-expressible.json, but "
+                                                + ("built" if rec else "no such case")}
     (out / "index.json").write_text(json.dumps(index, indent=1, ensure_ascii=False) + "\n")
     made = sum(1 for r in index["cases"].values() if r.get("status") == "made")
     broken = {k: r for k, r in index["cases"].items() if r.get("status") == "error"}
@@ -1391,11 +1445,22 @@ def library_export(tc, kind, env_dir, use_delta, found):
     return (d.text() if d is not None else raw), None
 
 
-def fixture_status(role, module, why):
-    """The corpus status of an attacks.rs fixture that did not export. Only an attack's solution
-    that Lean or qed-export refused is out of the gate's scope; a container that did not run, a
+NOT_EXPRESSIBLE = CORPUS / "not-expressible.json"
+
+
+def load_not_expressible():
+    return json.loads(NOT_EXPRESSIBLE.read_text())["cases"]
+
+
+def fixture_status(case_id, role, module, why, error, allowed=None):
+    """The corpus status of an attacks.rs fixture that did not export: `not expressible` only for
+    an attack's solution that corpus/not-expressible.json lists, failing for the reason and with
+    the message it lists. A timeout or a kill of any other, a container that did not run, a
     challenge or a good pair that did not build, is an error the gate cannot pass with."""
-    if role == "attack" and module == "QedSubmission" and why in ("compile", "export"):
+    allowed = load_not_expressible() if allowed is None else allowed
+    want = allowed.get(case_id)
+    if role == "attack" and module == "QedSubmission" and want and want["why"] == why \
+            and want["message"] in (error or ""):
         return "not expressible"
     return "error"
 

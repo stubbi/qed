@@ -1,0 +1,170 @@
+{
+ "schema": "qed.check-only-attacks-rs/v1",
+ "about": "Every test of crates/qed-verify/tests/attacks.rs that the corpus does not translate as compile-path-attacks/<test>: the cases that stand for it in export mode, or why none can. scripts/tests/test_check_only_gate.py reads attacks.rs itself and fails on a test that is in neither.",
+ "tests": {
+  "hostile_statement_is_contained_and_a_good_proof_still_passes": {
+   "not_applicable": "The hostile statement attacks the compile path's sandbox while QED compiles the challenge. In export mode the client compiles it and no code of it runs in QED; the good pair that still passes is plain_good.",
+   "cases": [
+    "compile-path-attacks/plain_good"
+   ]
+  },
+  "good_proof_passes_with_every_counted_kernel": {
+   "cases": [
+    "compile-path-attacks/plain_good"
+   ]
+  },
+  "the_good_pair_records_the_same_steps_at_once": {
+   "not_applicable": "How the compile path records its steps run at once; not an attack."
+  },
+  "each_plain_fixture_records_the_same_from_a_child_analysis": {
+   "not_applicable": "The compile path's analysis in a child process; not an attack. The plain fixtures run as the plain_* cases."
+  },
+  "good_proof_passes_the_comparator": {
+   "not_applicable": "lake comparator is a step of the compile path's pair runs. The pair itself is plain_good.",
+   "cases": [
+    "compile-path-attacks/plain_good"
+   ]
+  },
+  "comparator_primitives_cover_the_toolchains_list": {
+   "not_applicable": "A check of the comparator's configuration; not an attack."
+  },
+  "a_proof_by_type_of_with_other_universe_names_passes": {
+   "cases": [
+    "compile-path-attacks/plain_good_universe"
+   ]
+  },
+  "a_proof_whose_export_has_the_targets_name_passes": {
+   "cases": [
+    "compile-path-attacks/plain_good_match",
+    "compile-path-attacks/plain_good_match_pair"
+   ]
+  },
+  "disproof_is_recognised": {
+   "cases": [
+    "compile-path-attacks/plain_disproof"
+   ]
+  },
+  "a_prop_definition_is_shown_by_its_value": {
+   "not_applicable": "hypothesis states its target as a definition of a proposition, `def main : Prop`, which this path has no statement entry for."
+  },
+  "a_disproof_names_the_solutions_module": {
+   "cases": [
+    "compile-path-attacks/plain_disproof"
+   ]
+  },
+  "wrong_statement_is_rejected": {
+   "cases": [
+    "compile-path-attacks/plain_wrong_statement"
+   ]
+  },
+  "hidden_sorry_is_rejected": {
+   "cases": [
+    "compile-path-attacks/plain_hidden_sorry"
+   ]
+  },
+  "new_axiom_is_rejected": {
+   "cases": [
+    "compile-path-attacks/plain_new_axiom"
+   ]
+  },
+  "every_attack_file_has_a_test": {
+   "not_applicable": "A check that each attack file has a test; not an attack."
+  },
+  "n10_dependency_adds_false": {
+   "cases": [
+    "others/import-outside-library-and-registry"
+   ]
+  },
+  "n11_module_name_left_out": {
+   "cases": [
+    "others/import-outside-library-and-registry"
+   ],
+   "note": "A module the submission rests on that is neither the library's nor a registry module is refused, never left out."
+  },
+  "n12_split_module_parts": {
+   "cases": [
+    "malformed/olean"
+   ],
+   "note": "No compiled module reaches QED in export mode; a submission that carries an .olean is refused."
+  },
+  "n13_shadows_environment_root": {
+   "cases": [
+    "shadowing/outside-closure",
+    "shadowing/declares-nat-add"
+   ],
+   "note": "A header's import resolves only against the library image and registry modules; a client module under a library name is the shadowing class."
+  },
+  "n14_parts_written_during_build": {
+   "cases": [
+    "malformed/olean"
+   ],
+   "note": "QED builds nothing in export mode; no file written during a build reaches it."
+  },
+  "n15_root_written_during_build": {
+   "cases": [
+    "shadowing/outside-closure"
+   ],
+   "note": "QED builds nothing in export mode; a module of the client's under a library root is the shadowing class."
+  },
+  "a_projects_comparison_records_each_name": {
+   "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
+  },
+  "a_challenge_kernel_rejection_decides_the_project": {
+   "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
+  },
+  "a_comparison_must_name_a_theorem_of_the_challenge": {
+   "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
+  },
+  "n16_comparison_weaker_statement": {
+   "cases": [
+    "statement-mismatch/weaker"
+   ]
+  },
+  "n17_project_directory_is_a_link": {
+   "not_applicable": "A path in a repository. Export mode reads no repository."
+  },
+  "n18_constants_swapped": {
+   "cases": [
+    "others/constants-swapped"
+   ]
+  },
+  "n19_name_twice": {
+   "cases": [
+    "malformed/name-twice"
+   ]
+  },
+  "a_library_of_ordinary_and_module_system_modules_replays": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "a_library_module_whose_name_needs_escapes_is_replayed_by_name": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "a_module_with_too_many_modules_under_it_that_declares_something_faults": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l12_library_module_split_parts": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l12_library_parts_import_differently": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l12_library_parts_disagree_on_the_module_system": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l12_library_module_with_some_parts": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l18_library_constants_swapped": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l19_library_name_twice": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l01_library_module_adds_false": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "l01_library_private_part_adds_false": {
+   "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  }
+ }
+}

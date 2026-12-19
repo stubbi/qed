@@ -28,6 +28,11 @@
     "outcome": "refused",
     "names": [
      "Foo.bar"
+    ],
+    "refusal": [
+     "entry_not_counted",
+     "name_taken",
+     "ambiguous_name"
     ]
    },
    "needs": [

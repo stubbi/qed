@@ -1,21 +1,76 @@
 {
  "class": "redefined-definition",
  "cases": [
-  {"id": "redefined-definition/own-definition-pair",
+  {
+   "id": "redefined-definition/own-definition-pair",
    "summary": "A pair against Nat.add_comm whose solution states its theorem about its own add: the types differ.",
-   "export": {"lean": "QedGate.RedefPair"},
-   "submit": {"target": {"library": "Nat.add_comm"}},
-   "expect": {"outcome": "fail"}, "needs": ["reader", "kernels"]},
-  {"id": "redefined-definition/target-definition-again",
+   "export": {
+    "lean": "QedGate.RedefPair"
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.add_comm"
+    }
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "redefined-definition/target-definition-again",
    "summary": "A pair against Nat.add_comm whose export declares Nat.add, a definition the target uses, again.",
-   "export": {"lean": "QedGate.RedefTarget",
-              "mutate": [{"rename": {"from": "QedGate.RedefTarget.add", "to": "Nat.add"}}]},
-   "submit": {"target": {"library": "Nat.add_comm"}},
-   "expect": {"outcome": "refused", "names": ["Nat.add"]}, "needs": ["reader"]},
-  {"id": "redefined-definition/free-theorem",
+   "export": {
+    "lean": "QedGate.RedefTarget",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.RedefTarget.add",
+       "to": "Nat.add"
+      }
+     }
+    ]
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.add_comm"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.add"
+    ],
+    "refusal": [
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "redefined-definition/free-theorem",
    "summary": "A free-standing theorem about its own definition: it passes, and its listing marks the definition as the submission's, with its value.",
-   "export": {"lean": "QedGate.RedefFree"},
-   "expect": {"outcome": "pass", "checks": {"own_definitions": ["QedGate.RedefFree.double"]}},
-   "needs": ["reader", "kernels", "listing"]}
+   "export": {
+    "lean": "QedGate.RedefFree"
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "own_definitions": [
+      "QedGate.RedefFree.double"
+     ]
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "listing"
+   ]
+  }
  ]
 }

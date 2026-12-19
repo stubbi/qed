@@ -37,7 +37,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "in_flight_cap"
+    "code": "in_flight_cap",
+    "refusal": [
+     "in_flight_cap"
+    ]
    },
    "needs": [
     "reader",
@@ -128,7 +131,10 @@
     "outcome": "refused",
     "checks": {
      "message_has_date": true
-    }
+    },
+    "refusal": [
+     "kernel_budget"
+    ]
    },
    "needs": [
     "reader",

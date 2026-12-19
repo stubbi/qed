@@ -43,7 +43,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "entry_not_counted"
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
    },
    "needs": [
     "reader",
@@ -65,7 +68,10 @@
     "code": "entry_not_counted",
     "checks": {
      "message_has_queue_place": true
-    }
+    },
+    "refusal": [
+     "entry_not_counted"
+    ]
    },
    "needs": [
     "reader",
@@ -84,7 +90,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "environment_defect"
+    "code": "environment_defect",
+    "refusal": [
+     "environment_defect"
+    ]
    },
    "needs": [
     "intake",

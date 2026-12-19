@@ -11,6 +11,9 @@
     "outcome": "refused",
     "names": [
      "QedGate.OtUnsafe.f"
+    ],
+    "refusal": [
+     "unsafe_or_partial"
     ]
    },
    "needs": [
@@ -24,7 +27,10 @@
     "lean": "QedGate.OtPartial"
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "unsafe_or_partial"
+    ]
    },
    "needs": [
     "reader"
@@ -48,6 +54,9 @@
     "outcome": "refused",
     "names": [
      "Nat.add"
+    ],
+    "refusal": [
+     "environment_mismatch"
     ]
    },
    "needs": [
@@ -96,6 +105,9 @@
     "outcome": "refused",
     "names": [
      "QedGate.OtEntryBase.g"
+    ],
+    "refusal": [
+     "environment_mismatch"
     ]
    },
    "needs": [
@@ -167,6 +179,61 @@
     "reader",
     "kernels",
     "registry"
+   ]
+  },
+  {
+   "id": "others/import-outside-library-and-registry",
+   "summary": "A proof of 1 = 2 from QedGate.DepBad.bad : False, declared in a module that is neither the library's nor a registry module the request imports (n10_dependency_adds_false, n11_module_name_left_out).",
+   "export": {
+    "lean": "QedGate.DepUser"
+   },
+   "expect": {
+    "outcome": "refused",
+    "refusal": [
+     "unresolved_name",
+     "registry_module_unknown"
+    ],
+    "names": [
+     "QedGate.DepBad.bad"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/constants-swapped",
+   "summary": "The values of QedGate.OtSwap.a and QedGate.OtSwap.b swapped, so that a := ¬ a (n18_constants_swapped). The reader refuses the cycle, or both counted kernels reject.",
+   "export": {
+    "lean": "QedGate.OtSwap",
+    "mutate": [
+     {
+      "swap_values": {
+       "a": "QedGate.OtSwap.a",
+       "b": "QedGate.OtSwap.b"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail"
+    ],
+    "refusal": [
+     "cyclic"
+    ],
+    "when": {
+     "fail": {
+      "checks": {
+       "kernels": "all-reject"
+      }
+     }
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
    ]
   }
  ]

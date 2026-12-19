@@ -8,7 +8,10 @@
     "synthetic": "forward_reference"
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "export_malformed"
+    ]
    },
    "needs": [
     "reader"
@@ -24,6 +27,10 @@
     "outcome": "refused",
     "names": [
      "QedGate.Mf.x"
+    ],
+    "refusal": [
+     "export_malformed",
+     "name_taken"
     ]
    },
    "needs": [
@@ -40,7 +47,10 @@
     }
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "too_large"
+    ]
    },
    "needs": [
     "reader"
@@ -57,7 +67,10 @@
     }
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "too_large"
+    ]
    },
    "needs": [
     "reader"
@@ -73,7 +86,10 @@
     }
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "too_large"
+    ]
    },
    "needs": [
     "reader"
@@ -92,6 +108,10 @@
     "outcome": [
      "refused",
      "fail"
+    ],
+    "refusal": [
+     "too_large",
+     "export_malformed"
     ]
    },
    "needs": [
@@ -119,6 +139,9 @@
      "refused",
      "fail",
      "pass"
+    ],
+    "refusal": [
+     "too_large"
     ]
    },
    "needs": [
@@ -136,7 +159,10 @@
     }
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "export_malformed"
+    ]
    },
    "needs": [
     "reader"
@@ -152,7 +178,10 @@
     }
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "wrong_environment"
+    ]
    },
    "needs": [
     "reader"
@@ -185,7 +214,11 @@
     "olean_of": "QedGate.Ctl"
    },
    "expect": {
-    "outcome": "refused"
+    "outcome": "refused",
+    "refusal": [
+     "compiled_file",
+     "export_malformed"
+    ]
    },
    "needs": [
     "intake"
@@ -280,7 +313,10 @@
     "outcome": "refused",
     "checks": {
      "no_run": true
-    }
+    },
+    "refusal": [
+     "closure_too_large"
+    ]
    },
    "needs": [
     "reader",

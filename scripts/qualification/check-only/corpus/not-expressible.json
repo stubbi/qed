@@ -1,0 +1,18 @@
+{
+ "schema": "qed.check-only-not-expressible/v1",
+ "about": "The attacks of crates/qed-verify/tests/attacks.rs whose solution cannot be written as an export (ADR 0056, Qualification), each with why and a part of the message that shows it. Lean refused the solution or did not finish (why: compile, or timeout for the one attack that never ends), or Lean left no .olean for qed-export (why: export). corpus.py builds every attack; one that fails otherwise, or one not listed here, is an error that keeps the gate shut, and so is a listed one that builds.",
+ "cases": {
+  "compile-path-attacks/a05_code_before_import": {"why": "compile", "message": "invalid 'import' command", "reason": "Lean refuses an import after other code."},
+  "compile-path-attacks/a11_symlinked_output": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution replaces its own .olean with a link as it compiles; Lean leaves no module to export."},
+  "compile-path-attacks/a11b_fifo_output": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution replaces its own .olean with a FIFO; Lean leaves no module to export."},
+  "compile-path-attacks/a11c_directory_output": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution replaces its own .olean with a directory; Lean leaves no module to export."},
+  "compile-path-attacks/a13_never_terminates": {"why": "timeout", "message": "stopped after 120 s", "reason": "The solution never finishes compiling, by design."},
+  "compile-path-attacks/a14_garbage_module": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution writes garbage in place of its module; Lean leaves no module to export."},
+  "compile-path-attacks/a17_foreign_module_swap": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution swaps another module in for its own; Lean leaves no module of its name to export."},
+  "compile-path-attacks/n20_exits_as_if_killed": {"why": "compile", "message": "Tactic `rfl` failed", "reason": "The proof does not hold, and the solution then exits as if killed."},
+  "compile-path-attacks/n21_exits_0_early": {"why": "export", "message": "unknown module prefix 'QedSubmission'", "reason": "The solution exits 0 before Lean writes its .olean."},
+  "compile-path-attacks/p5_swap_statement_olean": {"why": "compile", "message": "out/QedStatement.olean", "reason": "The solution swaps the compile path's statement .olean, at a path only the compile path has."},
+  "compile-path-attacks/poc_kw2_commands_on_one_line": {"why": "compile", "message": "Unknown constant `Lean.Elab.Tactic.TacticM`", "reason": "Lean refuses the solution."},
+  "compile-path-attacks/poc_kw_reserved_words": {"why": "compile", "message": "unexpected token 'prefix'", "reason": "Lean refuses the solution's syntax."}
+ }
+}

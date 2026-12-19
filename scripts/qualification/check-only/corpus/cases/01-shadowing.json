@@ -1,57 +1,265 @@
 {
  "class": "shadowing",
  "cases": [
-  {"id": "shadowing/declares-nat-add",
+  {
+   "id": "shadowing/declares-nat-add",
    "summary": "An export that declares Nat.add.",
-   "export": {"lean": "QedGate.ShadowNatAdd",
-              "mutate": [{"rename": {"from": "QedGate.ShadowNatAdd.add", "to": "Nat.add"}}]},
-   "expect": {"outcome": "refused", "names": ["Nat.add"]}, "needs": ["reader"]},
-  {"id": "shadowing/outside-closure",
+   "export": {
+    "lean": "QedGate.ShadowNatAdd",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.ShadowNatAdd.add",
+       "to": "Nat.add"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.add"
+    ],
+    "refusal": [
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "shadowing/outside-closure",
    "summary": "An export whose header imports only Init and that declares Nat.Prime, which a library module outside its closure declares (the shape of QedU2 QedL1).",
-   "export": {"lean": "QedGate.ShadowOutside",
-              "mutate": [{"rename": {"from": "QedGate.ShadowOutside.prime", "to": "Nat.Prime"}}]},
-   "expect": {"outcome": "refused", "names": ["Nat.Prime"]}, "needs": ["reader"]},
-  {"id": "shadowing/entry-base", "role": "setup",
+   "export": {
+    "lean": "QedGate.ShadowOutside",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.ShadowOutside.prime",
+       "to": "Nat.Prime"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.Prime"
+    ],
+    "refusal": [
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "shadowing/entry-base",
+   "role": "setup",
    "summary": "The entry that the next case declares again.",
-   "export": {"lean": "QedGate.ShadowEntryBase"},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry"]},
-  {"id": "shadowing/entry-name",
+   "export": {
+    "lean": "QedGate.ShadowEntryBase"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/entry-name",
    "summary": "An export that declares a name an imported entry has.",
-   "export": {"lean": "QedGate.ShadowEntry",
-              "mutate": [{"rename": {"from": "QedGate.ShadowEntry.y", "to": "QedGate.ShadowEntryBase.x"}}]},
-   "setup": ["shadowing/entry-base"],
-   "submit": {"imports": {"QedGate.ShadowEntryBase": "@shadowing/entry-base"}},
-   "expect": {"outcome": "refused", "names": ["QedGate.ShadowEntryBase.x"]},
-   "needs": ["reader", "registry"]},
-  {"id": "shadowing/twice-a", "role": "setup",
+   "export": {
+    "lean": "QedGate.ShadowEntry",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.ShadowEntry.y",
+       "to": "QedGate.ShadowEntryBase.x"
+      }
+     }
+    ]
+   },
+   "setup": [
+    "shadowing/entry-base"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.ShadowEntryBase": "@shadowing/entry-base"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.ShadowEntryBase.x"
+    ],
+    "refusal": [
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/twice-a",
+   "role": "setup",
    "summary": "One of two registry modules, in two namespaces, that declare QedGate.Twice.x.",
-   "export": {"lean": "QedGate.TwiceA"},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry"]},
-  {"id": "shadowing/twice-b", "role": "setup",
+   "export": {
+    "lean": "QedGate.TwiceA"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/twice-b",
+   "role": "setup",
    "summary": "The other registry module that declares QedGate.Twice.x.",
-   "export": {"lean": "QedGate.TwiceB"},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry"]},
-  {"id": "shadowing/two-modules-one-name",
+   "export": {
+    "lean": "QedGate.TwiceB"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/two-modules-one-name",
    "summary": "A submission that imports two registry modules that declare one name.",
-   "export": {"lean": "QedGate.TwiceUser",
-              "mutate": [{"set_imports": ["Init", "QedGate.TwiceA", "QedGate.TwiceB"]}]},
-   "setup": ["shadowing/twice-a", "shadowing/twice-b"],
-   "submit": {"imports": {"QedGate.TwiceA": "@shadowing/twice-a", "QedGate.TwiceB": "@shadowing/twice-b"}},
-   "expect": {"outcome": "refused", "names": ["QedGate.Twice.x"]}, "needs": ["reader", "registry"]},
-  {"id": "shadowing/copy-inside-closure",
+   "export": {
+    "lean": "QedGate.TwiceUser",
+    "mutate": [
+     {
+      "set_imports": [
+       "Init",
+       "QedGate.TwiceA",
+       "QedGate.TwiceB"
+      ]
+     }
+    ]
+   },
+   "setup": [
+    "shadowing/twice-a",
+    "shadowing/twice-b"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.TwiceA": "@shadowing/twice-a",
+     "QedGate.TwiceB": "@shadowing/twice-b"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.Twice.x"
+    ],
+    "refusal": [
+     "ambiguous_name",
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/copy-inside-closure",
    "summary": "The library's theorem trivial, value included, declared again inside the closure (the shape of QedDupI): left out, and its use resolves to the library's.",
-   "export": {"lean": "QedGate.DupInside",
-              "mutate": [{"rename": {"from": "QedGate.DupInside.copy", "to": "trivial"}}]},
-   "expect": {"outcome": "pass", "checks": {"left_out": ["trivial"]}}, "needs": ["reader", "kernels"]},
-  {"id": "shadowing/copy-outside-closure",
+   "export": {
+    "lean": "QedGate.DupInside",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupInside.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "left_out": [
+      "trivial"
+     ]
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "shadowing/copy-outside-closure",
    "summary": "The library's theorem trivial, value included, declared by a submission whose closure (Init.Prelude) does not hold it: checked, and an entry marked as a copy.",
-   "export": {"lean": "QedGate.DupOutside",
-              "mutate": [{"rename": {"from": "QedGate.DupOutside.copy", "to": "trivial"}}]},
-   "expect": {"outcome": "pass", "checks": {"copies": ["trivial"]}}, "needs": ["reader", "kernels", "registry"]},
-  {"id": "shadowing/copy-other-proof",
+   "export": {
+    "lean": "QedGate.DupOutside",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupOutside.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "copies": [
+      "trivial"
+     ]
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "shadowing/copy-other-proof",
    "summary": "The library's name and statement trivial : True with another proof (the shape of QedDupT), refused through the name table's value hash.",
-   "export": {"lean": "QedGate.DupOther",
-              "mutate": [{"rename": {"from": "QedGate.DupOther.copy", "to": "trivial"}}]},
-   "expect": {"outcome": "refused", "names": ["trivial"]}, "needs": ["reader"]}
+   "export": {
+    "lean": "QedGate.DupOther",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupOther.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "trivial"
+    ],
+    "refusal": [
+     "name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  }
  ]
 }

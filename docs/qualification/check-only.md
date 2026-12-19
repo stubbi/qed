@@ -14,6 +14,9 @@ The tool is in `scripts/qualification/check-only/`:
 | `corpus/cases/*.json` | The cases: what each submits, the result it expects, and what it needs from the pipeline |
 | `corpus/lean/QedGate/*.lean` | The Lean modules the client-side exports are made from |
 | `corpus/lean/world/` | The libraries and entries of the cases that need a successor environment (Work 8) |
+| `corpus/refusal-codes.json` | Each reason a check may be refused for, with the codes that stand for it and where they are named |
+| `corpus/not-expressible.json` | The attacks of `attacks.rs` that cannot be sent as an export, each with the message that shows it and why |
+| `corpus/attacks-rs.json` | Every other test of `attacks.rs`, with the cases that cover it or why it does not apply |
 | `corpus.py` | Makes every case's delta export |
 | `gate.py` | Draws the cohort, reads the compile path's verdicts, runs the checks and judges them |
 | `local-steps.json` | What local mode can run now, and the branch each part waits for |
@@ -25,7 +28,13 @@ Every class of the ADR's Qualification has cases, each named `<class>/<what>`, w
 expects: `pass`, `fail`, `refused` or `fault`, a code where the ADR names one
 (`export_checks_off`, `in_flight_cap`, `kernel_time_limit`, `environment_defect`,
 `entry_not_counted`), the constants a refusal must name, and checks on what the result carries
-(an entry marked as a copy, a printed statement, a reused kernel result). A case has a role:
+(an entry marked as a copy, a printed statement, a reused kernel result). A case that may end
+refused names the reasons it may be refused for (`refusal`), and `refusal-codes.json` gives the
+codes of each reason: the reader's (`docs/export-format.md` on feat/export-delta) and the
+intake's (feat/check-intake). A refusal counts only with one of those codes. A refusal of the
+request itself (no token, the path off, a malformed request, the in-flight cap) answers no attack.
+The attacks translated from `attacks.rs` may end refused for any reason of the reader or a limit
+(`any_check_refusal`), since `attacks.rs` asserts only that they do not pass. A case has a role:
 `attack` (must end as expected, never as a pass unless it says so), `control` (a well-formed
 submission that must pass) or `setup` (a registry module or statement entry another case imports).
 
@@ -35,10 +44,21 @@ is a challenge module `QedStatement`, sent with its statement entry `QED.Stateme
 solution `QedSubmission` that imports it. The ADR asks for the attacks "whose solution can be
 written as an export". An attack whose solution Lean refuses or does not finish within 120 s, or
 whose module `qed-export` refuses, cannot be sent by a client, and the corpus records it as not
-expressible, with Lean's or qed-export's message; the report lists it as not applicable. Any other
-failure is an error that keeps the gate shut: a container that did not run, a challenge module or
-a good pair that did not build. Every other attack must end non-pass, and every good pair must
-pass with the polarity its test in `attacks.rs` asserts.
+expressible. Only the 12 attacks in `not-expressible.json` may be: each entry names the step
+that refuses it (`compile`, `export` or `timeout`), a part of the message that shows it, and why.
+An attack that is not listed and does not build, or a listed one whose step or message differs,
+or a listed one that builds, is an error. A container that Docker could not run (exit 125 to 127),
+a time limit (124) and a kill (137) are never taken for Lean's refusal; only the listed timeout of
+`a13_never_terminates` is. A challenge module or a good pair that does not build is an error as
+well. Every other attack must end non-pass, and every good pair must pass with the polarity its
+test in `attacks.rs` asserts.
+
+`attacks.rs` has tests that are not entries of its `attack!` table: the native attacks (`n08`,
+`n10` to `n19`, `n25`, `n26`), the library tests (`l01` to `l19`), comparisons with the project
+path and its own controls. `attacks-rs.json` maps each of them to the cases of this corpus that
+cover it, or gives why it does not apply to a check of an export (no library replay, no project
+path). The tests read `attacks.rs` itself and fail on any test function or `attack!` entry that
+neither runs here nor is listed.
 
 ### How the exports are made
 
@@ -95,9 +115,24 @@ Local mode runs each case through one-shot step commands, as the batch path runs
 
 Each command reads one request (`qed.gate-check-request/v1`) as JSON on standard input and writes
 one result as JSON on standard output: `outcome`, `code`, `message`, `names`, `registry_module`,
-`kernels` (each with `name`, `exit`, `cpu_ms` and `counts`), `cpu`, `timing`, and the fields the
-case's checks read. A result without a field that a check reads leaves the case incomplete. It is
-never a pass.
+`cpu`, `timing`, the fields the case's checks read, and for a check that ran, the run's record:
+`attestation` and `attestation_sha256`, as the verifier writes them. A result without a field that
+a check reads leaves the case incomplete. It is never a pass.
+
+The judge takes nothing the harness says about itself as evidence of a verdict:
+
+- A pass, and a fail that a case says every kernel must reject, are read from the attestation,
+  after its digest is computed again: each counted kernel of the environment's profile, by name
+  (`kernel:lean-4.33.1` and `kernel:lean4lean-4.33.1` for `v4.33.1-fc-9097e2f9`), must have its
+  verdict in `claim.kernels` and its step with an exit code, 0 and `ok` for a pass, non-zero and
+  `rejected` for a reject. Polarity and target come from `claim`.
+- A forged kernel request (`kernels-accept`, `kernels-reject`) is judged from `kernels`: each
+  counted kernel by name with its exit code.
+- `round-trip` needs `roundtrip`: per counted kernel, how many mutations it tried, read and
+  reproduced, and every one it read must be reproduced. `taken-back` needs `before` and `after`,
+  each with `counts`, `listed` and `in_search`. `queued-then-pass` needs `states` and the pass's
+  record. `one-starts` needs `items`, each with `started`. `enabled` needs `environment` with
+  `serves_export_checks` and `held_for_library_replay`.
 
 Today every capability in `local-steps.json` is `ready: false` and no command is set, because the
 work they need is on branches that have not merged: the reader's delta mode (feat/export-delta),
@@ -137,17 +172,19 @@ with `library: true` on the commit under qualification:
 ```console
 $ gate=scripts/qualification/check-only/gate.py
 $ VERIFY=ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
-$ QED_VERIFICATION_TOKEN=qedv_... python3 $gate baseline --batch BATCH_ID [--batch ...] --out baseline.jsonl
+$ export QED_VERIFICATION_TOKEN_FILE=~/.config/qed/compile-path-qedv QED_GATE_TOKEN_FILE=~/.config/qed/gate \
+    QED_GATE_TOKEN_OTHER_FILE=~/.config/qed/gate-other QED_GATE_VERIFICATION_TOKEN_FILE=~/.config/qed/gate-qedv
+$ python3 $gate baseline --batch BATCH_ID [--batch ...] --out baseline.jsonl
 $ git clone https://github.com/lefttosolve2/open-math-agents oma
 $ git -C oma checkout 44812125158ab5f428fa97e5b8f7c693a711495a
 $ python3 $gate cohort --oma oma --commit 44812125158ab5f428fa97e5b8f7c693a711495a \
     --baseline baseline.jsonl --out cohort.json
 $ python3 $gate prepare --cohort cohort.json --oma oma --image "$VERIFY" \
     --env-dir env/v4.33.1-fc-9097e2f9 --out prepared [--shard 0/4]
-$ QED_GATE_TOKEN=... QED_GATE_TOKEN_OTHER=... QED_GATE_VERIFICATION_TOKEN=qedv_... \
-    python3 $gate run --mode api --project PROJECT --hardware cpx52 --corpus corpus \
+$ python3 $gate run --mode api --project PROJECT --hardware cpx52 --corpus corpus \
     --cohort cohort.json --prepared prepared --out api
-$ python3 $gate report --strict --corpus corpus --results local --results api --out api
+$ python3 $gate report --strict --corpus corpus --cohort cohort.json --results local --results api \
+    --out api
 ```
 
 1. `gate.py baseline` reads the compile path's verdicts for the environment from the batches named,
@@ -157,7 +194,9 @@ $ python3 $gate report --strict --corpus corpus --results local --results api --
    of the 66,260-pair batch of ADR 0045: the first 1,000 pairs, in the order of the SHA-256 of the
    salt `adr-0056-qualification`, a newline and the proof's path, among the pairs whose compile
    path verdict is a pass or a fail. A pair whose verdict was a fault has nothing to compare with
-   and is skipped, and counted.
+   and is skipped, and counted. `cohort.json` records the salt, the commit, how many pairs were
+   asked for, the drawn pairs with their compile path verdicts, and the walk: every pair looked
+   at, in order, with its key and whether it was taken or why it was skipped.
 3. `gate.py prepare` builds each pair's challenge modules and solution against the library image
    (its `/opt/env/v4.33.1-fc-9097e2f9` copied out to `env/`) and exports them, as Left to Solve's
    CI would. `--shard i/n` splits the work.
@@ -165,8 +204,12 @@ $ python3 $gate report --strict --corpus corpus --results local --results api --
    entries, then each solution importing them, in the lane and then on the batch path. A request
    that fails (a connection error after three tries, a body that is not JSON, a rate limit past
    the deadline) is that check's error, recorded as incomplete; the run goes on.
-5. `gate.py report --strict` judges the local and the API results together and exits 1 unless the
-   gate passed.
+5. `gate.py report --strict --cohort cohort.json` judges the local and the API results together
+   and exits 1 unless the gate passed.
+
+The tokens are read from the environment, or from the file named by the variable with `_FILE`
+added (`QED_GATE_TOKEN_FILE`), never from the command line. The client sends them only to the
+origin of `--api`, over HTTPS unless it is localhost, and follows no redirect.
 
 ## What counts as a pass
 
@@ -178,16 +221,24 @@ The report passes the gate only when all of these hold:
   A case that could not run, or whose result lacks what a check reads, leaves its class
   incomplete. The one case that applies only from v4.36, and the attacks that are not expressible,
   are listed and not counted.
-- **Cohort parity on both paths.** On at least 1,000 drawn pairs, in the lane and on the batch path
-  each: every pair the compile path passed passes here, with the same polarity (proof or disproof)
-  against the same target, and every pair it failed fails or is refused here. A pass whose
-  polarity either path does not record is incomplete. Parity is judged over the API runs' pairs,
+- **Cohort parity on both paths.** The report reads `cohort.json` and checks it first: the salt
+  and the commit are the ADR's, it asked for at least 1,000 pairs, no drawn pair lacks a compile
+  path verdict, and the walk, its keys computed again, is in order and takes exactly the drawn
+  pairs. `--pairs` can raise the floor of 1,000, never lower it. Then on every drawn pair, in the
+  lane and on the batch path each, counted once however many results it has: every pair the
+  compile path passed passes here, by the counted kernels of its record, with the same polarity
+  (proof or disproof) against the same target, and every pair it failed fails or is refused here.
+  A result for a proof that was not drawn keeps parity shut. A pass whose polarity or target
+  either path does not record is incomplete. Parity is judged over the API runs' pairs,
   or the local runs' when there are none. A fault here on a pair the compile path judged is a
   miss; those that are
   `kernel_time_limit` are listed apart, since the gate does not lift the limit. A pair whose
   challenge module did not pass here, or that the client could not build, is incomplete.
-- **Decision 10's bars**, judged over the API runs' cohort checks in the lane, and only when every
-  API run says its deployment checks on cpx52 (`--hardware cpx52`):
+- **Decision 10's bars**, judged over the API runs' cohort checks of drawn pairs in the lane, and
+  only when every API run says its deployment checks on cpx52 (`--hardware cpx52`) and every
+  check's attestation names the host it ran on. The report lists those hosts next to the
+  hardware the runs declared, so that a reader can compare them; local runs record the machine
+  they ran on instead:
   - the p50 time from request to counted result at most 0.97 s. It is timed from the request to
     the counted result on the draft's event stream. Where the deployment gives no event stream the
     gate polls, every 250 ms by default; a polled time is an upper bound, so a polled p50 over the
@@ -198,7 +249,13 @@ The report passes the gate only when all of these hold:
     capacity it protects is a sum over checks. It reports the p50, the p95 and the maximum too.
 
 The report also gives the p95 time to the counted result and the p50 and p95 time to the seal,
-which Work 10 records while the answer waits for the seal.
+which Work 10 records while the answer waits for the seal. Next to the bars it gives how many
+pairs of the walk were left out because their compile path verdict was a fault, and which: the
+bars do not cover them.
+
+`gate.py baseline` checks that each attestation's digest matches the attestation it came with.
+That shows the item was not changed after it was sealed, not who sealed it: the gate takes the
+compile path's verdicts from the deployment it reads them from.
 
 A miss keeps the environment out of `QED_EXPORT_CHECKS` (ADR 0056, Work 10).
 

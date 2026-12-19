@@ -1,28 +1,219 @@
 {
  "class": "parser",
  "cases": [
-  {"id": "parser/projection", "summary": "Projections of a structure: proj nodes with their index.",
-   "export": {"lean": "QedGate.ParseProj"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/let", "summary": "A let node.",
-   "export": {"lean": "QedGate.ParseLet"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/mdata", "summary": "The let definition with its value wrapped in an mdata node, which lean4export leaves out and a client may write.",
-   "export": {"lean": "QedGate.ParseLet", "mutate": [{"wrap_mdata": "QedGate.ParseLet.f"}]},
-   "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/nat-literals", "summary": "Natural number literals: 0 and 2^128 + 1.",
-   "export": {"lean": "QedGate.ParseNat"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/nat-literal-spelling", "summary": "The literal 0 spelled 00. The reader writes one spelling for each value, or refuses.",
-   "export": {"lean": "QedGate.ParseNat", "mutate": [{"natval": {"from": "0", "to": "00"}}]},
-   "expect": {"outcome": ["pass", "refused"]}, "needs": ["reader", "kernels"]},
-  {"id": "parser/string-literal", "summary": "A string literal with NUL, quotes, a backslash, guillemets, control characters and a character outside the Basic Multilingual Plane.",
-   "export": {"lean": "QedGate.ParseStr"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/name-escapes", "summary": "Name parts with a dot, a part of digits that is a string, a space, and a private name with the number 0.",
-   "export": {"lean": "QedGate.ParseName"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/imax", "summary": "Universe levels with imax.",
-   "export": {"lean": "QedGate.ParseImax"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels"]},
-  {"id": "parser/differential-fuzz",
+  {
+   "id": "parser/projection",
+   "summary": "Projections of a structure: proj nodes with their index.",
+   "export": {
+    "lean": "QedGate.ParseProj"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/projection-index",
+   "summary": "The projection index of P.b changed from 1 to 0, so that (P.mk 0 1).b = 1 is false. A parser that misreads a projection's index as the other field reads a term that type-checks; read correctly, both counted kernels must reject it.",
+   "export": {
+    "lean": "QedGate.ParseProj",
+    "mutate": [
+     {
+      "proj_idx": {
+       "struct": "QedGate.ParseProj.P",
+       "from": 1,
+       "to": 0
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/rule-1-respelled-line",
+   "summary": "Rule 1: a kernel request whose canonical export has one line spelled otherwise (its keys in reverse order), under the SHA-256 the request names for it. Each counted kernel's writer must fail to reproduce the line byte for byte, and the kernel exit non-zero.",
+   "export": {
+    "same_as": "parser/projection"
+   },
+   "kernel_request": {
+    "registry_modules": [],
+    "forge": "respell-line"
+   },
+   "expect": {
+    "outcome": "kernels-reject"
+   },
+   "needs": [
+    "kernels",
+    "request"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "parser/let",
+   "summary": "A let node.",
+   "export": {
+    "lean": "QedGate.ParseLet"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/mdata",
+   "summary": "The let definition with its value wrapped in an mdata node, which lean4export leaves out and a client may write. The reader of feat/export-delta refuses an mdata line in a delta export; a reader that takes it must give the kernels the same term.",
+   "export": {
+    "lean": "QedGate.ParseLet",
+    "mutate": [
+     {
+      "wrap_mdata": "QedGate.ParseLet.f"
+     }
+    ]
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "pass"
+    ],
+    "refusal": [
+     "export_malformed"
+    ]
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/nat-literals",
+   "summary": "Natural number literals: 0 and 2^128 + 1.",
+   "export": {
+    "lean": "QedGate.ParseNat"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/nat-literal-spelling",
+   "summary": "The literal 0 spelled 00. The reader writes one spelling for each value, or refuses.",
+   "export": {
+    "lean": "QedGate.ParseNat",
+    "mutate": [
+     {
+      "natval": {
+       "from": "0",
+       "to": "00"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": [
+     "pass",
+     "refused"
+    ],
+    "refusal": [
+     "export_malformed"
+    ]
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/string-literal",
+   "summary": "A string literal with NUL, quotes, a backslash, guillemets, control characters and a character outside the Basic Multilingual Plane.",
+   "export": {
+    "lean": "QedGate.ParseStr"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/name-escapes",
+   "summary": "Name parts with a dot, a part of digits that is a string, a space, and a private name with the number 0.",
+   "export": {
+    "lean": "QedGate.ParseName"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/imax",
+   "summary": "Universe levels with imax.",
+   "export": {
+    "lean": "QedGate.ParseImax"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "parser/differential-fuzz",
    "summary": "Differential fuzzing: every mutation of the parser cases' exports that QED's reader accepts is written back byte for byte by each counted kernel's writer (rule 1).",
-   "export": {"none": "the mutations are made from the parser cases' exports when the case runs"},
-   "fuzz": {"from": ["parser/projection", "parser/let", "parser/nat-literals", "parser/string-literal", "parser/name-escapes", "parser/imax"], "seed": 56, "mutations": 2000},
-   "expect": {"outcome": "round-trip"}, "needs": ["reader", "kernels", "roundtrip"], "modes": ["local"]}
+   "export": {
+    "none": "the mutations are made from the parser cases' exports when the case runs"
+   },
+   "fuzz": {
+    "from": [
+     "parser/projection",
+     "parser/let",
+     "parser/nat-literals",
+     "parser/string-literal",
+     "parser/name-escapes",
+     "parser/imax"
+    ],
+    "seed": 56,
+    "mutations": 2000
+   },
+   "expect": {
+    "outcome": "round-trip"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "roundtrip"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
  ]
 }

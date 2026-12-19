@@ -9,7 +9,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "entry_not_counted"
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
    },
    "needs": [
     "reader",
@@ -28,7 +31,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "entry_not_counted"
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
    },
    "needs": [
     "reader",
@@ -64,7 +70,10 @@
    },
    "expect": {
     "outcome": "refused",
-    "code": "entry_not_counted"
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
    },
    "needs": [
     "reader",
