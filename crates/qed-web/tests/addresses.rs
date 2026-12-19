@@ -635,6 +635,16 @@ async fn runs_live_at_short_addresses() {
         r.body
     );
     assert!(!r.body.contains("/v/"), "{path} links a /v/ address");
+    // Each run is named as on its own page and on a theorem's Runs tab.
+    let titled = [
+        "First verification",
+        "Re-check",
+        "New commit",
+        "Verification",
+    ]
+    .iter()
+    .any(|t| r.body.contains(&format!("href=\"/runs/d88c56c2\">{t}</a>")));
+    assert!(titled, "{path} names no run: {}", r.body);
     db.drop().await;
 }
 

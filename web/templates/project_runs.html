@@ -17,7 +17,7 @@
         {%- else %}
         <ol class="rc-runs">
         {%- for r in runs %}
-          <li><a href="{{ r.href }}" class="rc-result {{ r.class }}">{{ r.result }}</a>{{ r.strip|safe }}<time datetime="{{ r.date_iso }}">{{ r.date }}</time><span class="rc-muted">{{ r.detail }}</span></li>
+          <li><a href="{{ r.href }}">{{ r.title }}</a><span class="rc-result {{ r.class }}">{{ r.result }}</span>{{ r.strip|safe }}<time datetime="{{ r.date_iso }}">{{ r.date }}</time><span class="rc-muted">{{ r.detail }}</span></li>
         {%- endfor %}
         </ol>
         {%- endif %}
