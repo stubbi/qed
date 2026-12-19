@@ -11,6 +11,7 @@
 //! Queries against them read rows as `jsonb` (`to_jsonb(t.*)`) and pick the fields they know, so a
 //! column added later does not break the site, and a missing table reads as "none yet".
 
+pub mod constants;
 pub mod explore;
 pub mod feed;
 pub mod fields;

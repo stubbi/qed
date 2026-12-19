@@ -770,10 +770,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     // The title is the docstring's first paragraph, shown as the author's words. Search covers the
     // name, the title, the docstring and the statement, as the site's queries read them.
     let doc = l.declaration.docstring.as_deref().map(str::trim);
-    let title = doc
-        .and_then(|d| d.split("\n\n").next())
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
+    let title = crate::read::search::title_of(doc);
     sqlx::query(&format!(
         "update theorems set title = $3, search = {} where project_id = $1 and name = $2",
         crate::read::search::search_vector_sql(4)

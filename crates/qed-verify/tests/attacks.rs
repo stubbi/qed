@@ -1237,6 +1237,12 @@ fn n12_split_module_parts() {
         FAULT,
         "is a Lake build or package directory",
     );
+    // Decided from the checkout alone: a refusal by the input policy, which neither the job's
+    // retries nor a sweep runs again under the same verifier.
+    assert_eq!(
+        qed_core::refusal::of_run(&out.attestation.steps),
+        Some(qed_core::refusal::INPUT_POLICY)
+    );
 }
 
 /// The test environment with two packages of its own, `base` and `top` (`Top.thm : Base.foo = 0`),

@@ -5,7 +5,9 @@
 //! (docs/decisions/0005-modules-qed-built.md):
 //!
 //! - Before the build, a checkout or a fetched package that holds a compiled Lean file, Lake's
-//!   build directory, or a native library is refused ([`refuse_compiled`]).
+//!   build directory, or a native library is refused ([`refuse_compiled`]). That is a refusal
+//!   ([`Refused::Policy`], `qed_core::refusal`): decided from the tree alone, so the same inputs
+//!   are refused again and are not run again under the same policy and verifier.
 //! - After the build, every module on the run's part of `LEAN_PATH` is named and replayed, has one
 //!   part when module kernels count, and has a root that no library of the environment has
 //!   ([`run_modules`]). Lean takes a root from the first directory on `LEAN_PATH` that has it, and
@@ -49,13 +51,48 @@ fn compiled_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-fn refused(rel: &Path, what: &str) -> String {
-    format!(
+/// Why a scan did not admit a checkout or its packages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The tree holds what the input policy refuses (`qed_core::refusal::INPUT_POLICY`). The scan
+    /// decided from the tree alone, so the same inputs are refused again: a refusal.
+    Policy(String),
+    /// The scan could not decide: a directory it could not read, or a package the environment
+    /// links that the fetch step replaced, which depends on what Lake did. A fault like any other,
+    /// retried as before.
+    Undecided(String),
+}
+
+impl Refused {
+    /// The policy that refused, when the scan decided.
+    pub fn policy(&self) -> Option<&'static str> {
+        match self {
+            Refused::Policy(_) => Some(qed_core::refusal::INPUT_POLICY),
+            Refused::Undecided(_) => None,
+        }
+    }
+
+    /// What a person reads: the path and what to remove, or what could not be read.
+    pub fn reason(&self) -> &str {
+        match self {
+            Refused::Policy(why) | Refused::Undecided(why) => why,
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+fn refused(rel: &Path, what: &str) -> Refused {
+    Refused::Policy(format!(
         "{} is {what}; QED builds every module from source and refuses compiled Lean files, \
          Lake's build directories (.lake) and native libraries in a repository or a package. \
          Remove it from the repository (and add /.lake to .gitignore)",
         rel.display()
-    )
+    ))
 }
 
 /// Refuse a checkout that holds anything Lake would reuse instead of building: a compiled file
@@ -67,7 +104,7 @@ fn refused(rel: &Path, what: &str) -> String {
 /// is never on a module path. In `packages`, a linked package must still be a link to the
 /// environment's directory, and every other package is scanned like the checkout; its own `.lake`
 /// may hold `config` only.
-pub fn refuse_compiled(root: &Path, fetched: Option<&[(String, PathBuf)]>) -> Result<(), String> {
+pub fn refuse_compiled(root: &Path, fetched: Option<&[(String, PathBuf)]>) -> Result<(), Refused> {
     let mut seen = 0usize;
     let Some(linked) = fetched else {
         return scan(root, root, Lake::Refused, None, &mut seen);
@@ -82,7 +119,7 @@ pub fn refuse_compiled_dependencies(
     root: &Path,
     linked: &[(String, PathBuf)],
     subdirs: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let mut seen = 0usize;
     scan(root, root, Lake::Fetched, None, &mut seen)?;
     let lake = root.join(".lake");
@@ -125,16 +162,16 @@ fn packages(
     linked: &[(String, PathBuf)],
     subdirs: &BTreeMap<String, String>,
     seen: &mut usize,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     for (name, ft) in read_dir(root, dir)? {
         let p = dir.join(&name);
         if let Some((_, target)) = linked.iter().find(|(n, _)| *n == name) {
             let ok = ft.is_symlink() && std::fs::read_link(&p).is_ok_and(|t| t == *target);
             if !ok {
-                return Err(format!(
+                return Err(Refused::Undecided(format!(
                     "{} is not the environment's package any more; the fetch step replaced it",
                     rel(root, &p).display()
-                ));
+                )));
             }
             continue;
         }
@@ -156,15 +193,15 @@ fn scan(
     lake: Lake,
     config_at: Option<&Path>,
     seen: &mut usize,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for (name, ft) in read_dir(root, &d)? {
             *seen += 1;
             if *seen > MAX_ENTRIES {
-                return Err(format!(
+                return Err(Refused::Policy(format!(
                     "the repository and its packages have more than {MAX_ENTRIES} files"
-                ));
+                )));
             }
             let p = d.join(&name);
             if ft.is_dir() && name == ".git" {
@@ -202,13 +239,14 @@ fn scan(
 }
 
 /// Entries of `dir` with their types, links not followed.
-fn read_dir(root: &Path, dir: &Path) -> Result<Vec<(String, std::fs::FileType)>, String> {
+fn read_dir(root: &Path, dir: &Path) -> Result<Vec<(String, std::fs::FileType)>, Refused> {
+    let unread = |p: &Path, e: std::io::Error| {
+        Refused::Undecided(format!("{}: {e}", rel(root, p).display()))
+    };
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", rel(root, dir).display()))? {
-        let e = e.map_err(|e| format!("{}: {e}", rel(root, dir).display()))?;
-        let ft = e
-            .file_type()
-            .map_err(|err| format!("{}: {err}", rel(root, &e.path()).display()))?;
+    for e in std::fs::read_dir(dir).map_err(|e| unread(dir, e))? {
+        let e = e.map_err(|e| unread(dir, e))?;
+        let ft = e.file_type().map_err(|err| unread(&e.path(), err))?;
         out.push((e.file_name().to_string_lossy().to_string(), ft));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -496,7 +534,13 @@ mod tests {
         ] {
             let added = first_new(&root, bad);
             file(&root, bad);
-            let e = refuse_compiled(&root, None).unwrap_err();
+            let refusal = refuse_compiled(&root, None).unwrap_err();
+            assert_eq!(
+                refusal.policy(),
+                Some(qed_core::refusal::INPUT_POLICY),
+                "{bad}"
+            );
+            let e = refusal.to_string();
             let first = Path::new(bad).iter().next().unwrap().to_string_lossy();
             assert!(e.contains(&*first), "{bad}: {e}");
             assert!(e.contains("from source"), "{bad}: {e}");
@@ -537,7 +581,9 @@ mod tests {
         ] {
             let added = first_new(&root, bad);
             file(&root, bad);
-            let e = refuse_compiled(&root, Some(&linked)).unwrap_err();
+            let refusal = refuse_compiled(&root, Some(&linked)).unwrap_err();
+            assert!(matches!(refusal, Refused::Policy(_)), "{bad}: {refusal}");
+            let e = refusal.to_string();
             assert!(e.contains("from source"), "{bad}: {e}");
             remove(&added);
             refuse_compiled(&root, Some(&linked)).unwrap();
@@ -547,11 +593,61 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::remove_file(root.join(".lake/packages/mathlib")).unwrap();
         std::os::unix::fs::symlink(&other, root.join(".lake/packages/mathlib")).unwrap();
-        let e = refuse_compiled(&root, Some(&linked)).unwrap_err();
-        assert!(e.contains("not the environment's package"), "{e}");
+        let replaced = refuse_compiled(&root, Some(&linked)).unwrap_err();
+        assert!(
+            matches!(&replaced, Refused::Undecided(e) if e.contains("not the environment's package")),
+            "{replaced}"
+        );
+        assert_eq!(
+            replaced.policy(),
+            None,
+            "what Lake did, not the inputs alone"
+        );
         std::fs::remove_file(root.join(".lake/packages/mathlib")).unwrap();
         file(&root, ".lake/packages/mathlib/Mathlib.lean");
-        assert!(refuse_compiled(&root, Some(&linked)).is_err(), "a copy");
+        assert!(
+            matches!(
+                refuse_compiled(&root, Some(&linked)),
+                Err(Refused::Undecided(_))
+            ),
+            "a copy in its place"
+        );
+    }
+
+    /// The dependency scan after `fetch:dependencies` that refused projects pinning ProofWidgets:
+    /// its repository holds `widget/package-lock.json.trace`, which has a Lake trace's name. The
+    /// scan decides from the tree alone, so it is a refusal by the input policy, at the package
+    /// as in the checkout. A tree that cannot be read is no decision.
+    #[test]
+    fn a_traced_dependency_is_a_refusal_and_an_unreadable_tree_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("src");
+        file(&root, "Proj.lean");
+        file(&root, ".lake/packages/proofwidgets/ProofWidgets.lean");
+        refuse_compiled_dependencies(&root, &[], &BTreeMap::new()).unwrap();
+        file(
+            &root,
+            ".lake/packages/proofwidgets/widget/package-lock.json.trace",
+        );
+        let refusal = refuse_compiled_dependencies(&root, &[], &BTreeMap::new()).unwrap_err();
+        assert_eq!(refusal.policy(), Some(qed_core::refusal::INPUT_POLICY));
+        assert!(
+            refusal.reason().starts_with(
+                ".lake/packages/proofwidgets/widget/package-lock.json.trace is a Lake build trace"
+            ),
+            "{refusal}"
+        );
+        // A package Lake left that is no directory is refused by the same policy.
+        file(&root, ".lake/packages/stray");
+        std::fs::remove_dir_all(root.join(".lake/packages/proofwidgets")).unwrap();
+        assert!(matches!(
+            refuse_compiled_dependencies(&root, &[], &BTreeMap::new()),
+            Err(Refused::Policy(_))
+        ));
+        let missing = t.path().join("missing");
+        let unread = refuse_compiled(&missing, None).unwrap_err();
+        assert!(matches!(unread, Refused::Undecided(_)), "{unread}");
+        assert_eq!(unread.policy(), None);
     }
 
     fn olean(dir: &Path, rel: &str) {

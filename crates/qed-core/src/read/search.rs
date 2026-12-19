@@ -8,6 +8,7 @@
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use super::constants::{self, Resolved};
 use super::query::{self, Parsed};
 use super::theorems::{ROW_SELECT, TheoremRow};
 use super::{LISTED, LISTED_SQL, like_escape};
@@ -15,6 +16,54 @@ use super::{LISTED, LISTED_SQL, like_escape};
 /// How many matching theorems a search ranks. A query that matches more says so and asks for
 /// another word or a filter.
 pub const MATCH_CAP: i64 = 2000;
+
+/// The longest query search takes, in characters, as the API documents it for `q`. Full text
+/// reads every word of a query, so a longer one holds a connection for seconds.
+pub const QUERY_CHARS: usize = 300;
+
+/// How much the structural lane counts in a score: a theorem whose statement names every constant
+/// a query mentions gains this much, about as much as a strong word match. Tuned on the dev split
+/// of `crates/qed-search-eval` (docs/research/search-evaluation.md).
+pub const STRUCTURAL_WEIGHT: f64 = 4.0;
+
+/// The most theorems the structural lane adds to a search by their constants.
+pub const STRUCTURAL_CAP: i64 = 1000;
+
+/// Which lanes a search uses besides full text: `structural` is the weight of the constants a
+/// query mentions ([`super::constants`]), 0 to leave them out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lanes {
+    pub structural: f64,
+}
+
+impl Lanes {
+    /// Full text only, as search was before the structural lane.
+    pub const LEXICAL: Lanes = Lanes { structural: 0.0 };
+}
+
+impl Default for Lanes {
+    fn default() -> Lanes {
+        Lanes {
+            structural: STRUCTURAL_WEIGHT,
+        }
+    }
+}
+
+/// The structural lane of one search: the query's resolved constants and their weight.
+pub(super) struct Structural<'a> {
+    pub resolved: &'a Resolved,
+    pub weight: f64,
+}
+
+impl Structural<'_> {
+    fn on(&self) -> bool {
+        self.weight > 0.0 && !self.resolved.is_empty()
+    }
+}
+
+/// The most theorems a statement lookup compares by their constants, those that name the most of
+/// the statement's rare constants first.
+const STATEMENT_CANDIDATES: i64 = 250;
 
 /// Filters for a search.
 #[derive(Debug, Clone, Default)]
@@ -108,12 +157,22 @@ pub fn name_text(name: &str) -> String {
     format!("{} {name}", words(name))
 }
 
+/// A theorem's title: its docstring's first paragraph, shown as the author's words.
+pub fn title_of(docstring: Option<&str>) -> Option<&str> {
+    docstring
+        .map(str::trim)
+        .and_then(|d| d.split("\n\n").next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
 #[derive(FromRow)]
 struct Scored {
     id: Option<Uuid>,
     score: Option<f64>,
     total: i64,
     words: i64,
+    lexical: i64,
 }
 
 /// True when `q` reads as (part of) a Lean name rather than words: one token, no spaces.
@@ -161,7 +220,8 @@ const PIN_PREFIX: i32 = 2;
 const PIN_LAST_PART: i32 = 1;
 
 /// One ranked page for a `to_tsquery` expression: the theorems found, how many were found (at
-/// most `MATCH_CAP` by words plus the name matches), and whether the words matched more.
+/// most `MATCH_CAP` by words plus the name matches and the structural matches), whether the words
+/// matched more, and how many were found by name or words.
 ///
 /// For a name-like query the exact name, up to 50 names that start with it and up to 50 whose last
 /// part is it are found first through name indexes, so no number of theorems sharing its words
@@ -171,14 +231,16 @@ async fn ranked(
     q: &str,
     tsq: &str,
     filters: &Filters,
+    structural: &Structural<'_>,
     after: Option<SearchKey>,
     limit: i64,
-) -> Result<(Vec<(Uuid, f64)>, i64, bool), sqlx::Error> {
+) -> Result<Ranked, sqlx::Error> {
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("");
-    push_scored(&mut b, q, tsq, filters);
+    push_scored(&mut b, q, tsq, filters, structural);
     b.push(
-        " select s.id, s.score, c.total, c.words
-         from (select (select count(*) from m) as total, (select count(*) from w) as words) c
+        " select s.id, s.score, c.total, c.words, c.lexical
+         from (select (select count(*) from m) as total, (select count(*) from w) as words,
+                      (select count(*) from m where m.lex) as lexical) c
          left join lateral (select id, score from scored",
     );
     if let Some(k) = after {
@@ -192,35 +254,50 @@ async fn ranked(
         .push_bind(limit + 1)
         .push(") s on true");
     let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
-    let total = rows.first().map(|r| r.total).unwrap_or(0);
-    let capped = rows.first().is_some_and(|r| r.words >= MATCH_CAP);
-    let hits = rows
-        .into_iter()
-        .filter_map(|r| Some((r.id?, r.score?)))
-        .collect();
-    Ok((hits, total, capped))
+    let first = rows.first();
+    Ok(Ranked {
+        total: first.map(|r| r.total).unwrap_or(0),
+        capped: first.is_some_and(|r| r.words >= MATCH_CAP),
+        lexical: first.map(|r| r.lexical).unwrap_or(0),
+        hits: rows
+            .into_iter()
+            .filter_map(|r| Some((r.id?, r.score?)))
+            .collect(),
+    })
+}
+
+/// What [`ranked`] found.
+struct Ranked {
+    hits: Vec<(Uuid, f64)>,
+    total: i64,
+    capped: bool,
+    /// Found by name or words, not only by constants.
+    lexical: i64,
 }
 
 /// The common table expressions of a ranked search for `tsq`: `p` the name matches, `w` at most
-/// `MATCH_CAP` word matches, `m` both once each, and `scored` every theorem of `m` with its score.
-/// The caller pushes the select that reads them.
+/// `MATCH_CAP` word matches, `s` at most `STRUCTURAL_CAP` theorems that name the query's rarest
+/// constants, `m` all of them once each (`lex` when found by name or words), and `scored` every
+/// theorem of `m` with its score. The caller pushes the select that reads them.
 pub(super) fn push_scored(
     b: &mut QueryBuilder<'_, Postgres>,
     q: &str,
     tsq: &str,
     filters: &Filters,
+    structural: &Structural<'_>,
 ) {
+    const COLUMNS: &str = "t.id, t.name, t.search, t.latest_declaration_id as decl";
     b.push("with p as materialized (");
     if name_like(q) {
         b.push(format!(
-            "(select t.id, t.name, t.search, {PIN_EXACT} as pin from theorems t where"
+            "(select {COLUMNS}, {PIN_EXACT} as pin, true as lex from theorems t where"
         ));
         push_filters(b, filters);
         b.push(" and t.name collate \"C\" = ")
             .push_bind(q.to_string())
             .push(" limit 10) union all ");
         b.push(format!(
-            "(select t.id, t.name, t.search, {PIN_PREFIX} from theorems t where"
+            "(select {COLUMNS}, {PIN_PREFIX}, true from theorems t where"
         ));
         push_filters(b, filters);
         b.push(" and t.name collate \"C\" > ")
@@ -230,7 +307,7 @@ pub(super) fn push_scored(
             .push(" order by t.name collate \"C\" limit 50)");
         if q.chars().count() >= 3 {
             b.push(format!(
-                " union all (select t.id, t.name, t.search, {PIN_LAST_PART} from theorems t where"
+                " union all (select {COLUMNS}, {PIN_LAST_PART}, true from theorems t where"
             ));
             push_filters(b, filters);
             b.push(" and t.name like ")
@@ -238,9 +315,14 @@ pub(super) fn push_scored(
                 .push(" limit 50)");
         }
     } else {
-        b.push("select null::uuid as id, null::text as name, null::tsvector as search, 0 as pin where false");
+        b.push(
+            "select null::uuid as id, null::text as name, null::tsvector as search, \
+             null::uuid as decl, 0 as pin, true as lex where false",
+        );
     }
-    b.push("), w as materialized (select t.id, t.name, t.search, 0 as pin from theorems t where");
+    b.push(format!(
+        "), w as materialized (select {COLUMNS}, 0 as pin, true as lex from theorems t where"
+    ));
     push_filters(b, filters);
     if tsq.is_empty() {
         b.push(" and false");
@@ -249,10 +331,32 @@ pub(super) fn push_scored(
             .push_bind(tsq.to_string())
             .push(")");
     }
-    b.push(" limit ").push_bind(MATCH_CAP).push(
+    b.push(" limit ").push_bind(MATCH_CAP);
+    b.push(format!(
+        "), s as materialized (select {COLUMNS}, 0 as pin, false as lex"
+    ));
+    let rare = structural
+        .on()
+        .then(|| structural.resolved.rare(STRUCTURAL_CAP))
+        .flatten();
+    if let Some(rare) = rare {
+        b.push(
+            " from statement_shapes sh join theorems t on t.latest_declaration_id = sh.declaration_id
+             where",
+        );
+        push_filters(b, filters);
+        b.push(" and sh.constants && ")
+            .push_bind(rare)
+            .push("::text[] limit ")
+            .push_bind(STRUCTURAL_CAP);
+    } else {
+        b.push(" from theorems t where false");
+    }
+    b.push(
         "), m as (
-            select distinct on (id) id, name, search, pin from (select * from p union all select * from w) x
-            where id is not null order by id, pin desc
+            select distinct on (id) id, name, search, decl, pin, lex
+            from (select * from p union all select * from w union all select * from s) x
+            where id is not null order by id, pin desc, lex desc
          ), scored as (
             select m.id, (m.pin * 30 + (case when lower(m.name) = lower(",
     );
@@ -267,9 +371,37 @@ pub(super) fn push_scored(
         .push(") * 2 + (case when m.name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
         .push(format!(
-            " then 1 else 0 end) + ln(1 + coalesce(u.used_by, 0)) * {USE_WEIGHT})::float8 as score
-            from m left join web_usage_stats u on u.name = m.name)"
+            " then 1 else 0 end) + ln(1 + coalesce(u.used_by, 0)) * {USE_WEIGHT}"
         ));
+    if structural.on() {
+        // The weight of the query's mentions the statement names, as a share of all of them.
+        b.push(" + ");
+        push_constant_weight(b, structural.resolved);
+        b.push(" * ")
+            .push_bind(structural.weight / structural.resolved.total().max(f64::MIN_POSITIVE));
+    }
+    b.push(
+        ")::float8 as score
+            from m left join web_usage_stats u on u.name = m.name",
+    );
+    if structural.on() {
+        b.push(" left join statement_shapes sh on sh.declaration_id = m.decl");
+    }
+    b.push(")");
+}
+
+/// The summed weight of the groups of `resolved` that `sh.constants` names: one array overlap
+/// per group, which the planner evaluates without unnesting anything.
+fn push_constant_weight(b: &mut QueryBuilder<'_, Postgres>, resolved: &Resolved) {
+    b.push("(0");
+    for (names, weight, _) in &resolved.groups {
+        b.push(" + (case when sh.constants && ")
+            .push_bind(names.clone())
+            .push("::text[] then ")
+            .push_bind(*weight)
+            .push("::float8 else 0 end)");
+    }
+    b.push(")");
 }
 
 /// Search listed theorems. `q` may be words, symbols, a Lean name or the start of one
@@ -295,26 +427,64 @@ pub async fn search_as(
     limit: i64,
     correct: bool,
 ) -> Result<Results, sqlx::Error> {
+    search_lanes(pool, q, filters, after, limit, correct, Lanes::default()).await
+}
+
+/// [`search_as`] with the lanes given. Theorems that name the constants the query mentions are
+/// found besides the word matches and rank higher the more of its rare constants they name; the
+/// stages (every word, a corrected spelling, some words) follow the word matches only.
+pub async fn search_lanes(
+    pool: &PgPool,
+    q: &str,
+    filters: &Filters,
+    after: Option<SearchKey>,
+    limit: i64,
+    correct: bool,
+    lanes: Lanes,
+) -> Result<Results, sqlx::Error> {
     let q = q.trim();
     let parsed = Parsed::parse(q);
-    let (mut hits, mut total, mut capped) =
-        ranked(pool, q, &parsed.all(), filters, after, limit).await?;
+    let resolved = if lanes.structural > 0.0 {
+        constants::resolve(pool, &constants::mentions(q)).await
+    } else {
+        Resolved::default()
+    };
+    let structural = Structural {
+        resolved: &resolved,
+        weight: lanes.structural,
+    };
+    let mut r = ranked(pool, q, &parsed.all(), filters, &structural, after, limit).await?;
     let mut partial = false;
     let mut corrected = None;
-    if total == 0
+    if r.lexical == 0
         && correct
         && let Some(c) = correction(pool, q, &parsed).await
     {
-        let r = ranked(pool, &c, &Parsed::parse(&c).all(), filters, after, limit).await?;
-        if r.1 > 0 {
-            (hits, total, capped) = r;
+        let rc = ranked(
+            pool,
+            &c,
+            &Parsed::parse(&c).all(),
+            filters,
+            &structural,
+            after,
+            limit,
+        )
+        .await?;
+        if rc.lexical > 0 {
+            r = rc;
             corrected = Some(c);
         }
     }
-    if total == 0 && parsed.len() > 1 {
-        (hits, total, capped) = ranked(pool, q, &parsed.any(), filters, after, limit).await?;
+    if r.lexical == 0 && parsed.len() > 1 {
+        r = ranked(pool, q, &parsed.any(), filters, &structural, after, limit).await?;
         partial = true;
     }
+    let Ranked {
+        mut hits,
+        total,
+        capped,
+        ..
+    } = r;
     let more = hits.len() as i64 > limit;
     hits.truncate(limit as usize);
     let next = if more {
@@ -408,6 +578,16 @@ mod tests {
     }
 
     use super::words;
+
+    #[test]
+    fn a_title_is_the_first_paragraph() {
+        assert_eq!(
+            super::title_of(Some("  Euclid's theorem.\nIn this form.\n\nMore.")),
+            Some("Euclid's theorem.\nIn this form.")
+        );
+        assert_eq!(super::title_of(Some(" \n ")), None);
+        assert_eq!(super::title_of(None), None);
+    }
 
     #[test]
     fn search_keys_round_trip() {
@@ -546,12 +726,35 @@ pub fn is_sha256(s: &str) -> bool {
 /// `statement_shapes` for the same shape and for negations, with binder types and without them,
 /// and the GIN index on `theorems.search` for close statements that share the statement's words
 /// (at most `MATCH_CAP`; shapes are computed for those candidates only).
+///
+/// The structural lane adds the theorems that name the statement's rare constants
+/// ([`super::constants`]), those naming the most of them first, compared like the others.
 pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
     type_sha256: Option<&str>,
     statement_sha256: Option<&str>,
     limit: i64,
+) -> Result<StatementMatches, sqlx::Error> {
+    find_statement_lanes(
+        pool,
+        statement,
+        type_sha256,
+        statement_sha256,
+        limit,
+        Lanes::default(),
+    )
+    .await
+}
+
+/// [`find_statement`] with the lanes given.
+pub async fn find_statement_lanes(
+    pool: &PgPool,
+    statement: Option<&str>,
+    type_sha256: Option<&str>,
+    statement_sha256: Option<&str>,
+    limit: i64,
+    lanes: Lanes,
 ) -> Result<StatementMatches, sqlx::Error> {
     use super::statement::{Relation, compare, shapes, similarity};
     let mut m = StatementMatches::default();
@@ -640,6 +843,34 @@ pub async fn find_statement(
                         compare(w, &theirs),
                         similarity(&w.strict, &theirs.strict),
                     );
+                }
+            }
+        }
+    }
+    if lanes.structural > 0.0
+        && let Some(w) = &wanted
+    {
+        let resolved = constants::resolve(pool, &constants::mentions(&bare)).await;
+        if let Some(rare) = resolved.rare(STRUCTURAL_CAP) {
+            let mut b: QueryBuilder<Postgres> = QueryBuilder::new(
+                "select t.id, coalesce(d.type_text, '') from statement_shapes sh
+                 join theorems t on t.latest_declaration_id = sh.declaration_id
+                 join declarations d on d.id = sh.declaration_id
+                 where sh.constants && ",
+            );
+            b.push_bind(rare).push(format!(
+                "::text[] and t.status in {LISTED_SQL} and t.visibility = 'public' order by "
+            ));
+            push_constant_weight(&mut b, &resolved);
+            b.push(" desc, t.id limit ").push_bind(STATEMENT_CANDIDATES);
+            let rows: Vec<(Uuid, String)> = b.build_query_as().fetch_all(pool).await?;
+            for (id, ty) in rows {
+                if let Some(b) = shapes(&ty) {
+                    let s = similarity(&w.strict, &b.strict);
+                    match compare(w, &b) {
+                        None if s >= SIMILAR_AT_LEAST => found.file(id, Some(Relation::Agrees), s),
+                        r => found.file(id, r, s),
+                    }
                 }
             }
         }

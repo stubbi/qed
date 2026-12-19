@@ -491,6 +491,30 @@ pub async fn retry_fault<'e, E: sqlx::PgExecutor<'e>>(
     Ok(r.rows_affected() == 1)
 }
 
+/// Finish a job whose run QED's own policy refused (`crate::refusal`). Like any fault it is no
+/// verdict, and the job keeps the reason. Its inputs are refused again under the same policy and
+/// verifier, so the job is done now, whatever attempts it has left; only a new policy or verifier
+/// runs them again (`input_refusals`). Returns false when the lease was lost.
+pub async fn finish_refused<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    id: Uuid,
+    worker: &str,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let reason: String = reason.chars().take(4000).collect();
+    let r = sqlx::query(
+        "update jobs j set state = 'done', finished_at = now(), locked_by = null,
+            lease_expires_at = null, last_error = $3, updated_at = now()
+         where j.id = $1 and j.locked_by = $2 and j.state = 'running'",
+    )
+    .bind(id)
+    .bind(worker)
+    .bind(&reason)
+    .execute(exec)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
 /// The candidate, at the job's input generation, that a job row `$j` names (SQL, a condition on
 /// `candidates c`). It looks the candidate up by its UUID primary key, never by a cast of every
 /// candidate's id. A job need not name a candidate, and an older payload may hold an invalid id,

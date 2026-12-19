@@ -55,6 +55,7 @@ pub async fn record_marker(
     attempt: CaptureAttempt<'_>,
 ) -> Option<Uuid> {
     let materializing = attempt.materializing;
+    let refused = attempt.refused;
     let verification = attempt.verification_id;
     let result = async {
         let digest = runtime.profile().build.digest()?;
@@ -82,7 +83,9 @@ pub async fn record_marker(
     .await;
     match result {
         Ok(Some(marker)) => {
-            if !materializing {
+            if refused {
+                metrics::registry_capture_outcome("refused", 1);
+            } else if !materializing {
                 metrics::registry_capture_outcome("capture_fault", 1);
             }
             Some(marker)

@@ -3,6 +3,30 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0440_input_refusals.sql (engine, 19 Dec 2026)
+
+A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,
+"Refusals"). New table `input_refusals`: one row per candidate's inputs (`candidate_id`,
+`input_generation`) and policy, with the verifier and the verification of the latest refusal. A
+refusal under a new verifier replaces the row, so the table holds at most one row per inputs and
+policy. The worker writes it in the transaction that records the run, and ends the job instead of
+trying it again. The fault sweep leaves out a candidate whose current inputs have a row under the
+input policy and its own verifier. On `registry_package_capture_retries`, the new state and outcome
+`refused`: a capture the capture policy refused, final for its row, which is never scheduled again.
+Writer: worker. No verdict, run, candidate or attestation changes. The previous binary reads
+neither and runs refused candidates again, as before.
+
+## 0439_web_statement_constants.sql (site, 19 Dec 2026)
+
+New column `statement_shapes.constants` (text array) with the GIN index
+`statement_shapes_constants`: the constants a statement's printed type names, by name or by the
+notation it writes, kept when the declaration's `uses` has them (`qed_core::read::constants`).
+The site computes it with the shapes; `shapes::VERSION` 5 queues every older row again, which the
+site's shape loop works through at start. New materialized view `web_search_constants` (name,
+lower-case last part, how many listed public theorems name it), refreshed with the slow views; the
+worker only reads it and the site has MAINTAIN on it. Search and the statement lookup read both.
+Writer: the site. Derived from `declarations`; no verdict, run or attestation changes.
+
 ## 0438_interactive_jobs.sql (engine, 19 Dec 2026)
 
 - New partial index `jobs_verify_ended` on `jobs (finished_at) include (priority)` for verify jobs
