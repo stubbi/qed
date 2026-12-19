@@ -17,6 +17,13 @@
 //!
 //! The axioms of a declaration are the `axiom` declarations reachable from it through types and
 //! values, as Lean's `collectAxioms` computes them.
+//!
+//! A delta export (docs/export-format.md, "The delta export") holds one module's own declarations
+//! and an `extern` line for every constant they refer to outside the module: its name, universe
+//! parameters and type, and nothing else. Its constants of kind [`Kind::Extern`] have no closure
+//! of their own in the export: until [`Export::settle_externs`] gives each the closure hash and
+//! axioms QED trusts for that name, the closure hashes of everything that mentions one are
+//! placeholders, and no statement hash of it means anything.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -63,6 +70,28 @@ pub struct Meta {
     pub format_version: String,
     pub lean_version: String,
     pub lean_githash: String,
+    /// The `qed` header of a delta export; `None` for a whole export.
+    pub delta: Option<DeltaHeader>,
+}
+
+/// The format a delta export names in its `qed.delta` header.
+pub const DELTA_FORMAT: &str = "qed.delta-export/v1";
+
+/// What a delta export's first line says about its module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaHeader {
+    /// The module whose declarations the export holds, spelled as QED spells names.
+    pub module: String,
+    /// Its direct imports, in the order its header lists them.
+    pub imports: Vec<String>,
+}
+
+/// What QED trusts about a constant a delta export names in an `extern` line: its closure hash
+/// and the axioms it rests on (docs/export-format.md, "The library name table").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFacts {
+    pub closure: Hash,
+    pub axioms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,6 +104,9 @@ pub enum Kind {
     Inductive,
     Ctor,
     Rec,
+    /// A constant outside the module of a delta export: an `extern` line. Last, so that the other
+    /// kinds keep the bytes they are hashed as.
+    Extern,
 }
 
 impl Kind {
@@ -88,6 +120,7 @@ impl Kind {
             Kind::Inductive => "inductive",
             Kind::Ctor => "constructor",
             Kind::Rec => "recursor",
+            Kind::Extern => "extern",
         }
     }
 }
@@ -171,6 +204,8 @@ pub struct Export {
     pub sha256: String,
     pub bytes: u64,
     analysis: Analysis,
+    /// For a delta export: the facts [`Export::settle_externs`] gave its `extern` constants.
+    extern_facts: HashMap<usize, ExternFacts>,
 }
 
 #[derive(Default)]
@@ -178,7 +213,11 @@ struct Analysis {
     type_refs: Vec<Vec<usize>>,
     value_refs: Vec<Vec<usize>>,
     closure: Vec<Hash>,
-    axioms: Vec<Vec<usize>>,
+    /// Each constant's axioms, as indices into `axiom_names`.
+    axioms: Vec<Vec<u32>>,
+    /// The names of the axioms: the export's `axiom` declarations, then those the facts of its
+    /// `extern` lines name.
+    axiom_names: Vec<String>,
 }
 
 fn h(parts: &[&[u8]]) -> Hash {
@@ -314,6 +353,9 @@ impl Export {
         let mut by_name: HashMap<String, usize> = HashMap::new();
         let mut blocks: Vec<Vec<usize>> = Vec::new();
         let mut meta: Option<Meta> = None;
+        // A delta export: `extern` lines are taken, and `mdata` and name parts with `«` or `»`
+        // are refused.
+        let mut delta = false;
         let mut buf: Vec<u8> = Vec::new();
         loop {
             buf.clear();
@@ -372,7 +414,12 @@ impl Export {
                         .as_str()
                         .unwrap_or_default()
                         .to_string(),
+                    delta: match m.get("qed") {
+                        None => None,
+                        Some(q) => Some(delta_header(&p, q)?),
+                    },
                 });
+                delta = meta.as_ref().is_some_and(|m| m.delta.is_some());
                 let fv = meta
                     .as_ref()
                     .map(|m| m.format_version.clone())
@@ -395,6 +442,11 @@ impl Export {
                     let Some(part) = s["str"].as_str() else {
                         return p.err("name part is not a string");
                     };
+                    if delta && part.contains(['«', '»']) {
+                        return p.err(format!(
+                            "the name part {part:?} has « or », which a delta export may not have"
+                        ));
+                    }
                     join_name(&names[pre as usize], &escape_part(part))
                 } else if let Some(s) = obj.get("num") {
                     let pre = p.idx(&s["pre"], names.len(), "name prefix")?;
@@ -465,6 +517,9 @@ impl Export {
                         index: &mut level_list_index,
                     },
                 )?;
+                if delta && matches!(e, Expr::MData(_)) {
+                    return p.err("a delta export has no mdata");
+                }
                 if matches!(e, Expr::Let(..))
                     && let Some(nm) = obj.get("letE").map(|x| &x["name"])
                 {
@@ -524,6 +579,11 @@ impl Export {
                 c.value = Some(p.idx(&d["value"], exprs.len(), "value")?);
                 c.is_unsafe = p.b(&d["isUnsafe"], "isUnsafe")?;
                 new_consts.push(c);
+            } else if let Some(d) = obj.get("extern") {
+                if !delta {
+                    return p.err("an extern line outside a delta export");
+                }
+                new_consts.push(mk(&p, d, Kind::Extern)?);
             } else if let Some(d) = obj.get("quot") {
                 let mut c = mk(&p, d, Kind::Quot)?;
                 c.shape = vec![match d["kind"].as_str() {
@@ -626,6 +686,7 @@ impl Export {
             sha256: hex::encode(file_hash.finalize()),
             bytes: total,
             analysis: Analysis::default(),
+            extern_facts: HashMap::new(),
         };
         e.analyze()
             .map_err(|msg| ExportError::Malformed { line: 0, msg })?;
@@ -834,7 +895,7 @@ impl Export {
         for (i, c) in self.consts.iter().enumerate() {
             if a.axioms[i]
                 .iter()
-                .any(|&j| !permitted.contains(&self.consts[j].name.as_str()))
+                .any(|&j| !permitted.contains(&a.axiom_names[j as usize].as_str()))
             {
                 lines.insert(c.line);
                 declarations += 1;
@@ -911,9 +972,10 @@ impl Export {
 
     /// The axioms declaration `i` depends on, sorted by name.
     pub fn axioms(&self, i: usize) -> Vec<String> {
-        let mut v: Vec<String> = self.a().axioms[i]
+        let a = self.a();
+        let mut v: Vec<String> = a.axioms[i]
             .iter()
-            .map(|&j| self.consts[j].name.clone())
+            .map(|&j| a.axiom_names[j as usize].clone())
             .collect();
         v.sort();
         v
@@ -938,7 +1000,7 @@ impl Export {
             self.consts[j].name == "sorryAx"
                 || a.axioms[j]
                     .iter()
-                    .any(|&k| self.consts[k].name == "sorryAx")
+                    .any(|&k| a.axiom_names[k as usize] == "sorryAx")
         })
     }
 
@@ -1033,6 +1095,12 @@ impl Export {
         let mut value_refs = Vec::with_capacity(n);
         for i in 0..n {
             let c = &self.consts[i];
+            if c.kind == Kind::Extern {
+                // What an extern constant rests on is in its facts, not in the export.
+                type_refs.push(vec![]);
+                value_refs.push(vec![]);
+                continue;
+            }
             type_refs.push(self.collect_refs(&[c.ty], c.block, i)?);
             let mut vroots: Vec<u32> = c.value.into_iter().collect();
             if c.kind == Kind::Rec {
@@ -1070,8 +1138,29 @@ impl Export {
         // `partial` and `unsafe` definitions refer to each other in a cycle; the kernels judge them.
         let sccs = tarjan(&adj, &members);
         let mut closure: Vec<Hash> = vec![[0; 32]; n];
-        let mut node_axioms: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nnodes];
-        let mut axioms: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut node_axioms: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); nnodes];
+        let mut axioms: Vec<Vec<u32>> = vec![vec![]; n];
+        // Each axiom's index in `axiom_names`: the export's own axioms, then those of extern facts.
+        let mut axiom_names: Vec<String> = Vec::new();
+        let mut axiom_index: HashMap<String, u32> = HashMap::new();
+        let mut intern = |name: &str| -> u32 {
+            if let Some(&k) = axiom_index.get(name) {
+                return k;
+            }
+            let k = axiom_names.len() as u32;
+            axiom_names.push(name.to_string());
+            axiom_index.insert(name.to_string(), k);
+            k
+        };
+        let mut own_axioms: Vec<Vec<u32>> = vec![vec![]; n];
+        for (i, c) in self.consts.iter().enumerate() {
+            if c.kind == Kind::Axiom {
+                own_axioms[i].push(intern(&c.name));
+            }
+        }
+        for (&i, facts) in &self.extern_facts {
+            own_axioms[i] = facts.axioms.iter().map(|a| intern(a)).collect();
+        }
         let mut comp_of: Vec<usize> = vec![usize::MAX; nnodes];
         for (k, scc) in sccs.iter().enumerate() {
             for &node in scc {
@@ -1083,12 +1172,10 @@ impl Export {
                 .iter()
                 .flat_map(|&nd| members[nd].iter().copied())
                 .collect();
-            let mut ax: BTreeSet<usize> = BTreeSet::new();
+            let mut ax: BTreeSet<u32> = BTreeSet::new();
             for &node in scc {
                 for &i in &members[node] {
-                    if self.consts[i].kind == Kind::Axiom {
-                        ax.insert(i);
-                    }
+                    ax.extend(own_axioms[i].iter().copied());
                 }
                 for &r in &adj[node] {
                     if comp_of[r] != k {
@@ -1129,6 +1216,18 @@ impl Export {
             };
             for (node, hsh) in sorted.iter().zip(hashes.iter()) {
                 for &i in &members[*node] {
+                    if self.consts[i].kind == Kind::Extern {
+                        // A leaf: its closure is the one QED trusts for its name, or, until the
+                        // facts are in, a placeholder that no trusted closure equals.
+                        closure[i] = match self.extern_facts.get(&i) {
+                            Some(f) => f.closure,
+                            None => {
+                                h(&[b"c-extern-unsettled", &lp(self.consts[i].name.as_bytes())])
+                            }
+                        };
+                        axioms[i] = ax.iter().copied().collect();
+                        continue;
+                    }
                     let base = match scc_hash {
                         Some(sh) => h(&[b"c-scc-member", &lp(self.consts[i].name.as_bytes()), &sh]),
                         None => *hsh,
@@ -1150,8 +1249,69 @@ impl Export {
             value_refs,
             closure,
             axioms,
+            axiom_names,
         };
         Ok(())
+    }
+
+    /// Whether this is a delta export (its first line has the `qed` header).
+    pub fn is_delta(&self) -> bool {
+        self.meta.delta.is_some()
+    }
+
+    /// The constants of the export's `extern` lines, by index.
+    pub fn externs(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.consts.len()).filter(|&i| self.consts[i].kind == Kind::Extern)
+    }
+
+    /// Give every `extern` constant of a delta export the closure hash and axioms QED trusts for
+    /// its name, and hash the export again with them. `facts` gives them by name; a name it does
+    /// not have is an error, and so is an export that is not a delta export.
+    pub fn settle_externs(
+        &mut self,
+        mut facts: impl FnMut(&Const) -> Option<ExternFacts>,
+    ) -> Result<(), String> {
+        if !self.is_delta() {
+            return Err("only a delta export has extern constants".into());
+        }
+        let mut settled = HashMap::new();
+        for i in self.externs() {
+            let Some(f) = facts(&self.consts[i]) else {
+                return Err(format!("nothing is known of {}", self.consts[i].name));
+            };
+            settled.insert(i, f);
+        }
+        self.extern_facts = settled;
+        self.analyze()
+    }
+
+    /// Whether every `extern` constant has its facts (always true of a whole export).
+    pub fn is_settled(&self) -> bool {
+        self.externs().all(|i| self.extern_facts.contains_key(&i))
+    }
+
+    /// The binder kinds of the leading `∀`s of constant `i`'s type, one digit each: `0` default,
+    /// `1` implicit, `2` strict implicit, `3` instance implicit. A delta export shares expressions
+    /// only where binder kinds agree, so there these are the declaration's own; in a whole export
+    /// they can be another declaration's (module documentation of [`crate::pretty`]).
+    pub fn binder_kinds(&self, i: usize) -> String {
+        let mut out = String::new();
+        let mut e = self.consts[i].ty;
+        loop {
+            match self.exprs[e as usize] {
+                Expr::Binder {
+                    lam: false,
+                    bi,
+                    body,
+                    ..
+                } => {
+                    out.push(char::from(b'0' + bi));
+                    e = body;
+                }
+                Expr::MData(x) => e = x,
+                _ => return out,
+            }
+        }
     }
 
     /// A declaration's own content: kind, name, universe parameters, type, value (not a theorem's
@@ -1450,6 +1610,35 @@ fn parse_expr(
     p.err("unknown expression entry")
 }
 
+/// The `qed` object of a delta export's first line.
+fn delta_header(p: &Parser, q: &Value) -> Result<DeltaHeader, ExportError> {
+    if q["delta"].as_str() != Some(DELTA_FORMAT) {
+        return p.err(format!(
+            "the qed header names {}, not {DELTA_FORMAT}",
+            q["delta"]
+        ));
+    }
+    let name = |v: &Value, what: &str| -> Result<String, ExportError> {
+        let parts = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        let quoted = parts
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.contains(['«', '»'])));
+        match name_from_parts(parts) {
+            Some(n) if !quoted => Ok(n),
+            _ => p.err(format!("the {what} in the qed header is not a name")),
+        }
+    };
+    let module = name(&q["module"], "module")?;
+    let Some(imports) = q["imports"].as_array() else {
+        return p.err("the imports in the qed header are not an array");
+    };
+    let imports = imports
+        .iter()
+        .map(|i| name(i, "import"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DeltaHeader { module, imports })
+}
+
 /// A name from its parts (strings and numbers, as the exporter writes them), spelled as this
 /// parser spells the export's names.
 pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
@@ -1614,6 +1803,188 @@ mod tests {
 {"ie":2,"const":{"name":2,"us":[]}}
 {"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}
 "#;
+
+    use super::testing::W;
+
+    fn delta_b() -> W {
+        let mut w = W::delta("B", &["A"]);
+        let one = w.succ(0);
+        let ty1 = w.sort(one);
+        w.ext("T", &[], ty1);
+        let t = w.c("T", &[]);
+        w.ext("t1", &[], t);
+        let t1 = w.c("t1", &[]);
+        w.thm("t2", &[], t, t1);
+        w
+    }
+
+    fn parse_str(s: &str) -> Result<Export, ExportError> {
+        Export::parse(s.as_bytes(), Limits::default())
+    }
+
+    #[test]
+    fn a_delta_export_reads_its_header_and_settles_its_externs() {
+        let mut e = parse_str(&delta_b().finish()).unwrap();
+        assert!(e.is_delta() && !e.is_settled());
+        assert_eq!(
+            e.meta.delta,
+            Some(DeltaHeader {
+                module: "B".into(),
+                imports: vec!["A".into()]
+            })
+        );
+        assert_eq!(e.externs().count(), 2);
+        let t2 = e.index_of("t2").unwrap();
+        let before = e.closure_hash(t2);
+        // Nothing is known of t1: settling fails and names it.
+        let err = e
+            .settle_externs(|c| {
+                (c.name == "T").then(|| ExternFacts {
+                    closure: [1; 32],
+                    axioms: vec![],
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err, "nothing is known of t1");
+        e.settle_externs(|c| {
+            Some(ExternFacts {
+                closure: if c.name == "T" { [1; 32] } else { [2; 32] },
+                axioms: if c.name == "t1" {
+                    vec!["ax".into(), "propext".into()]
+                } else {
+                    vec![]
+                },
+            })
+        })
+        .unwrap();
+        assert!(e.is_settled());
+        assert_ne!(e.closure_hash(t2), before);
+        assert_eq!(e.axioms(t2), vec!["ax".to_string(), "propext".to_string()]);
+        assert_eq!(e.closure_hash(e.index_of("T").unwrap()), [1; 32]);
+        // The statement rests on T's closure only, the proof on t1's axioms.
+        let other_t1 = {
+            let mut e2 = parse_str(&delta_b().finish()).unwrap();
+            e2.settle_externs(|c| {
+                Some(ExternFacts {
+                    closure: if c.name == "T" { [1; 32] } else { [3; 32] },
+                    axioms: vec![],
+                })
+            })
+            .unwrap();
+            e2.statement_hash(t2)
+        };
+        assert_eq!(e.statement_hash(t2), other_t1);
+        // A whole export has nothing to settle.
+        let mut w = parse_str(SMALL).unwrap();
+        assert!(!w.is_delta() && w.is_settled());
+        assert!(w.settle_externs(|_| None).is_err());
+    }
+
+    #[test]
+    fn a_delta_export_refuses_what_only_a_whole_export_may_have() {
+        // An extern line outside a delta export.
+        let mut w = W::whole();
+        let prop = w.prop();
+        w.ext("P", &[], prop);
+        let err = parse_str(&w.finish()).err().unwrap().to_string();
+        assert!(
+            err.contains("an extern line outside a delta export"),
+            "{err}"
+        );
+        // mdata: a whole export may have it, a delta export may not.
+        for delta in [false, true] {
+            let mut w = if delta {
+                W::delta("M", &[])
+            } else {
+                W::whole()
+            };
+            let prop = w.prop();
+            let m = w.mdata(prop);
+            let one = w.succ(0);
+            let ty1 = w.sort(one);
+            w.def("D", &[], ty1, m);
+            let r = parse_str(&w.finish());
+            assert_eq!(r.is_ok(), !delta);
+            if delta {
+                assert!(
+                    r.err()
+                        .unwrap()
+                        .to_string()
+                        .contains("a delta export has no mdata")
+                );
+            }
+        }
+        // A name part with « or », which could spell another name.
+        for delta in [false, true] {
+            let mut w = if delta {
+                W::delta("M", &[])
+            } else {
+                W::whole()
+            };
+            let prop = w.prop();
+            let one = w.succ(0);
+            let ty1 = w.sort(one);
+            w.raw(r#"{"in":1,"str":{"pre":0,"str":"x»"}}"#);
+            w.raw(&format!(
+                r#"{{"def":{{"all":[1],"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":{ty1},"value":{prop}}}}}"#
+            ));
+            let r = parse_str(&w.finish());
+            assert_eq!(r.is_ok(), !delta);
+            if delta {
+                assert!(r.err().unwrap().to_string().contains("has « or »"));
+            }
+        }
+        // A header of another format, and a header whose module is not a name.
+        let text = delta_b().finish();
+        let other = text.replacen(
+            "\"delta\":\"qed.delta-export/v1\"",
+            "\"delta\":\"qed.delta-export/v2\"",
+            1,
+        );
+        assert!(
+            parse_str(&other)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not qed.delta-export/v1")
+        );
+        let bad = text.replacen("\"module\":[\"B\"]", "\"module\":[]", 1);
+        assert!(
+            parse_str(&bad)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("the module in the qed header is not a name")
+        );
+        let quoted = text.replacen("\"module\":[\"B\"]", "\"module\":[\"«B»\"]", 1);
+        assert!(parse_str(&quoted).is_err());
+        // An extern constant must be declared before use, like any other.
+        let mut w = W::delta("M", &[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.thm("q", &[], p, p);
+        w.ext("P", &[], prop);
+        assert!(
+            parse_str(&w.finish()).is_ok(),
+            "the reader orders nothing itself (step 3 does)"
+        );
+    }
+
+    #[test]
+    fn binder_kinds_are_read_from_the_leading_foralls() {
+        let mut w = W::delta("M", &[]);
+        let prop = w.prop();
+        let b0 = w.bvar(0);
+        let inner = w.pi("h", "instImplicit", prop, b0);
+        let mid = w.pi("y", "strictImplicit", prop, inner);
+        let ty = w.pi("x", "implicit", prop, mid);
+        let outer = w.pi("z", "default", prop, ty);
+        w.axiom("a", &[], outer);
+        w.axiom("b", &[], prop);
+        let e = parse_str(&w.finish()).unwrap();
+        assert_eq!(e.binder_kinds(e.index_of("a").unwrap()), "0123");
+        assert_eq!(e.binder_kinds(e.index_of("b").unwrap()), "");
+    }
 
     #[test]
     fn parses_hashes_and_finds_axioms() {
@@ -1979,5 +2350,197 @@ mod tests {
         assert_eq!(escape_part("x'"), "x'");
         assert_eq!(escape_part("a.b"), "«a.b»");
         assert_eq!(escape_part("1x"), "«1x»");
+    }
+}
+
+/// A writer of small exports for tests: names, levels and expressions are written on first use
+/// and shared when the same line would be written again.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+
+    pub(crate) struct W {
+        lines: Vec<String>,
+        names: HashMap<String, u32>,
+        levels: HashMap<String, u32>,
+        exprs: HashMap<String, u32>,
+    }
+
+    impl W {
+        fn start(qed: Option<String>) -> W {
+            let qed = qed.map(|q| format!(r#","qed":{q}"#)).unwrap_or_default();
+            W {
+                lines: vec![format!(
+                    r#"{{"meta":{{"exporter":{{"name":"qed-export","version":"qed.delta-export/v1"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"abc","version":"4.33.1"}}{qed}}}}}"#
+                )],
+                names: HashMap::from([(String::new(), 0)]),
+                levels: HashMap::from([("zero".to_string(), 0)]),
+                exprs: HashMap::new(),
+            }
+        }
+
+        /// A delta export of `module`, which imports `imports`.
+        pub(crate) fn delta(module: &str, imports: &[&str]) -> W {
+            let parts = |n: &str| serde_json::to_string(&n.split('.').collect::<Vec<_>>()).unwrap();
+            let imports: Vec<String> = imports.iter().map(|i| parts(i)).collect();
+            W::start(Some(format!(
+                r#"{{"delta":"qed.delta-export/v1","imports":[{}],"module":{}}}"#,
+                imports.join(","),
+                parts(module)
+            )))
+        }
+
+        /// A whole export.
+        pub(crate) fn whole() -> W {
+            W::start(None)
+        }
+
+        /// A name, by its dotted spelling: plain parts, and numeric parts of digits only.
+        pub(crate) fn name(&mut self, n: &str) -> u32 {
+            if let Some(&i) = self.names.get(n) {
+                return i;
+            }
+            let (pre, last) = match n.rfind('.') {
+                Some(k) => (self.name(&n[..k]), &n[k + 1..]),
+                None => (0, n),
+            };
+            let i = self.names.len() as u32;
+            // A part of digits only is a numeric part, as in `_private.M.0.x`.
+            if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+                self.lines
+                    .push(format!(r#"{{"in":{i},"num":{{"i":{last},"pre":{pre}}}}}"#));
+            } else {
+                self.lines.push(format!(
+                    r#"{{"in":{i},"str":{{"pre":{pre},"str":{}}}}}"#,
+                    serde_json::to_string(last).unwrap()
+                ));
+            }
+            self.names.insert(n.to_string(), i);
+            i
+        }
+
+        fn level(&mut self, body: String) -> u32 {
+            if let Some(&i) = self.levels.get(&body) {
+                return i;
+            }
+            let i = self.levels.len() as u32;
+            self.lines.push(format!(r#"{{"il":{i},{body}}}"#));
+            self.levels.insert(body, i);
+            i
+        }
+
+        pub(crate) fn param(&mut self, u: &str) -> u32 {
+            let n = self.name(u);
+            self.level(format!(r#""param":{n}"#))
+        }
+
+        pub(crate) fn succ(&mut self, l: u32) -> u32 {
+            self.level(format!(r#""succ":{l}"#))
+        }
+
+        /// An expression line with the given body, shared with an equal one written before.
+        pub(crate) fn e(&mut self, body: String) -> u32 {
+            if let Some(&i) = self.exprs.get(&body) {
+                return i;
+            }
+            let i = self.exprs.len() as u32;
+            self.lines.push(format!(r#"{{"ie":{i},{body}}}"#));
+            self.exprs.insert(body, i);
+            i
+        }
+
+        pub(crate) fn sort(&mut self, l: u32) -> u32 {
+            self.e(format!(r#""sort":{l}"#))
+        }
+
+        pub(crate) fn prop(&mut self) -> u32 {
+            self.sort(0)
+        }
+
+        pub(crate) fn bvar(&mut self, k: u32) -> u32 {
+            self.e(format!(r#""bvar":{k}"#))
+        }
+
+        pub(crate) fn c(&mut self, name: &str, us: &[u32]) -> u32 {
+            let n = self.name(name);
+            self.e(format!(r#""const":{{"name":{n},"us":{us:?}}}"#))
+        }
+
+        /// `∀`, with binder kind `bi` (`default`, `implicit`, `strictImplicit`, `instImplicit`).
+        pub(crate) fn pi(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
+            let n = self.name(x);
+            self.e(format!(
+                r#""forallE":{{"binderInfo":"{bi}","body":{body},"name":{n},"type":{ty}}}"#
+            ))
+        }
+
+        pub(crate) fn lam(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
+            let n = self.name(x);
+            self.e(format!(
+                r#""lam":{{"binderInfo":"{bi}","body":{body},"name":{n},"type":{ty}}}"#
+            ))
+        }
+
+        pub(crate) fn mdata(&mut self, x: u32) -> u32 {
+            self.e(format!(r#""mdata":{{"data":{{}},"expr":{x}}}"#))
+        }
+
+        fn lps(&mut self, lps: &[&str]) -> Vec<u32> {
+            lps.iter().map(|l| self.name(l)).collect()
+        }
+
+        pub(crate) fn axiom(&mut self, name: &str, lps: &[&str], ty: u32) {
+            let n = self.name(name);
+            let l = self.lps(lps);
+            self.lines.push(format!(
+                r#"{{"axiom":{{"isUnsafe":false,"levelParams":{l:?},"name":{n},"type":{ty}}}}}"#
+            ));
+        }
+
+        pub(crate) fn def(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
+            self.def_with(name, lps, ty, value, "safe");
+        }
+
+        pub(crate) fn def_with(
+            &mut self,
+            name: &str,
+            lps: &[&str],
+            ty: u32,
+            value: u32,
+            safety: &str,
+        ) {
+            let n = self.name(name);
+            let l = self.lps(lps);
+            self.lines.push(format!(
+                r#"{{"def":{{"all":[{n}],"hints":{{"regular":1}},"levelParams":{l:?},"name":{n},"safety":"{safety}","type":{ty},"value":{value}}}}}"#
+            ));
+        }
+
+        pub(crate) fn thm(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
+            let n = self.name(name);
+            let l = self.lps(lps);
+            self.lines.push(format!(
+                r#"{{"thm":{{"all":[{n}],"levelParams":{l:?},"name":{n},"type":{ty},"value":{value}}}}}"#
+            ));
+        }
+
+        pub(crate) fn ext(&mut self, name: &str, lps: &[&str], ty: u32) {
+            let n = self.name(name);
+            let l = self.lps(lps);
+            self.lines.push(format!(
+                r#"{{"extern":{{"levelParams":{l:?},"name":{n},"type":{ty}}}}}"#
+            ));
+        }
+
+        /// A raw line.
+        pub(crate) fn raw(&mut self, line: &str) {
+            self.lines.push(line.to_string());
+        }
+
+        pub(crate) fn finish(&self) -> String {
+            let mut s = self.lines.join("\n");
+            s.push('\n');
+            s
+        }
     }
 }
