@@ -891,6 +891,7 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         library_replay: None,
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
         modules: None,
     };
     let project = ProjectSpec {

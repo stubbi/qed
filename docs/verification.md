@@ -479,6 +479,19 @@ The worker runs the pipeline for a run in its own process, on a work directory o
 namespace `qed-verify` (`KubeExecutor`, `crates/qed-worker/src/kube/`). The trusted steps
 (`fetch:inputs`, `analyze`, `seal`) run in the worker and are recorded as `trusted`.
 
+**A pair's analysis in a child.** A pair's `analyze` step parses its two exports in a child
+process of the worker's own executable (`qed-worker analyze`, `pipeline::analyze`), and so does
+writing the files its export kernels check. The child is on the trusted side: the same binary
+and functions, given the run's file paths, the limits and the reference table as JSON on its
+standard input, with an empty environment. It answers with the step's verdict, reason, outputs
+and evidence as JSON on its standard output and exits, so the memory of the parse goes back to
+the system. It has `QED_ANALYSIS_MEMORY_MIB` (1 GiB) of address space and the environment's step
+timeout. A child that runs out of either, crashes or answers with anything else faults the
+`analyze` step with the reason, and the worker goes on. `qed-verify run` does the same
+(`--analysis child`, `--analysis-memory`); `--analysis in-process` parses in its own process.
+`tests/analyze_child.rs` runs every pair of its fixtures both ways and compares the attestations.
+A project's and a library's exports are parsed in the worker, one at a time.
+
 **The run's volume.** Each run has a PersistentVolumeClaim, `qed-run-<id>`, made at its first
 step. It holds the same relative paths as the run's work directory. A step's Job mounts exactly
 the paths the step reads (read-only) and writes, each at the same absolute path as in the worker,
@@ -1332,7 +1345,7 @@ line.
 | Limit | Local | Kubernetes |
 | --- | --- | --- |
 | Time per step | `step_timeout_secs` of the environment (1,800 s); process group killed | `activeDeadlineSeconds` |
-| Memory | none (see above) | pod limit (`QED_STEP_MEMORY`, requested at the limit) |
+| Memory | none (see above); a pair's analysis 1 GiB of address space (`--analysis-memory`) | pod limit (`QED_STEP_MEMORY`, requested at the limit); a pair's analysis `QED_ANALYSIS_MEMORY_MIB` of address space |
 | Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |

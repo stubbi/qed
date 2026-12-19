@@ -56,6 +56,19 @@ struct RunArgs {
     /// that many steps.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     steps_at_once: u16,
+    /// Where a pair's exports are parsed: `child`, a child process of this binary as in the
+    /// worker, or `in-process`. Both give the same record.
+    #[arg(long, value_enum, default_value_t = Analysis::Child)]
+    analysis: Analysis,
+    /// The address space of each analysis child, in bytes.
+    #[arg(long, default_value_t = pipeline::analyze::DEFAULT_MEMORY_BYTES)]
+    analysis_memory: u64,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Analysis {
+    Child,
+    InProcess,
 }
 
 /// Internal arguments written by the trusted worker for one advisory comparator Job.
@@ -173,6 +186,10 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Read one analysis request from standard input and write the answer to standard output:
+    /// the child process that parses a pair's exports (internal).
+    #[command(hide = true)]
+    Analyze,
     /// The measuring shim the sandbox runs in front of every step (internal).
     #[command(hide = true)]
     Measure {
@@ -284,6 +301,17 @@ async fn run(
     };
     std::fs::create_dir_all(&work)?;
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let child;
+    let analyzer = match args.analysis {
+        Analysis::InProcess => &pipeline::IN_PROCESS,
+        Analysis::Child => {
+            child = pipeline::Analyzer::this_binary(
+                args.analysis_memory,
+                pipeline::analyze::DEFAULT_AT_ONCE,
+            );
+            &child
+        }
+    };
     let ctx = Context {
         env: &env,
         reference: &reference,
@@ -304,6 +332,7 @@ async fn run(
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         library_replay: None,
+        analyzer,
         modules: None,
     };
     let out = match &spec {
@@ -326,6 +355,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    if let Cmd::Analyze = &cli.cmd {
+        // Single-threaded, without the runtime: all its address space is for the parse.
+        pipeline::analyze::child_main();
+    }
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
@@ -342,7 +375,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {
@@ -459,6 +492,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 warm_placement_canary: false,
                 pair_readers_prestage_canary: false,
                 library_replay: None,
+                analyzer: &pipeline::IN_PROCESS,
                 modules: None,
             };
             let roots = if roots.is_empty() {

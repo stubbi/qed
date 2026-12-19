@@ -452,6 +452,7 @@ async fn run_root(
         pair_readers_prestage_canary: false,
         modules: None,
         library_replay: None,
+        analyzer: &app.analyzer,
     };
     let ran = tokio::select! {
         r = qed_verify::pipeline::run_library_root(&ctx, root, &id.kernels_sha256) => Some(r),

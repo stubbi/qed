@@ -92,6 +92,13 @@ pub struct Config {
     /// `/metrics` and `/healthz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
+    /// Whether a pair's exports are parsed in a child process of this binary (`QED_ANALYSIS`:
+    /// `child`, the default, or `in-process`).
+    pub analysis_in_child: bool,
+    /// The address space of each analysis child (`QED_ANALYSIS_MEMORY_MIB`).
+    pub analysis_memory_bytes: u64,
+    /// Analysis children at once (`QED_ANALYSES_AT_ONCE`).
+    pub analyses_at_once: usize,
     /// Seconds a run may spend storing and recording its compiled modules once its verdict is
     /// recorded (ADR 0023).
     pub module_cache_secs: u64,
@@ -928,6 +935,33 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
+            analysis_in_child: match var("QED_ANALYSIS").as_deref() {
+                None | Some("child") => true,
+                Some("in-process") => false,
+                Some(other) => {
+                    anyhow::bail!("QED_ANALYSIS must be child or in-process, not {other:?}")
+                }
+            },
+            analysis_memory_bytes: match var("QED_ANALYSIS_MEMORY_MIB") {
+                None => qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+                Some(s) => {
+                    let mib: u64 = s.parse()?;
+                    // The binary's own mappings take about 100 MiB of address space.
+                    anyhow::ensure!(
+                        (256..=1 << 20).contains(&mib),
+                        "QED_ANALYSIS_MEMORY_MIB must be from 256 to 1048576, not {mib}"
+                    );
+                    mib << 20
+                }
+            },
+            analyses_at_once: match var("QED_ANALYSES_AT_ONCE") {
+                None => qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
+                Some(s) => {
+                    let n: usize = s.parse()?;
+                    anyhow::ensure!(n >= 1, "QED_ANALYSES_AT_ONCE must be at least 1");
+                    n
+                }
+            },
             module_cache_secs: var("QED_MODULE_CACHE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

@@ -213,6 +213,7 @@ async fn replay_on(
         pair_readers_prestage_canary: false,
         modules: None,
         library_replay: None,
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
     };
     let record = run_library_root(&ctx, &the_root(), &"0".repeat(64))
         .await
