@@ -259,6 +259,9 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         http_addr: None,
         metrics_addr: None,
         keep_exports_up_to: 0,
+        analysis_in_child: true,
+        analysis_memory_bytes: qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+        analyses_at_once: qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
         module_cache_secs,
         pisa_url: None,
         namespace: "qed".into(),
@@ -307,6 +310,12 @@ impl Harness {
             registry_packages: None,
             library_identities: Default::default(),
             library_replay: None,
+            // The worker's own binary parses each pair's exports, as in production.
+            analyzer: qed_verify::pipeline::Analyzer::child(
+                env!("CARGO_BIN_EXE_qed-worker").into(),
+                qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+                qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
+            ),
             sent_alone: Default::default(),
             pool: pool.clone(),
             config: config(

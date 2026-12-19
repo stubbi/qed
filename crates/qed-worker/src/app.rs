@@ -36,6 +36,9 @@ pub struct App {
     pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
     /// Members of pair groups sent to run alone and not yet back in the queue (ADR 0046).
     pub sent_alone: crate::pair_group::SentAlone,
+    /// Where a pair's exports are parsed: children of this binary, so that what a parse used goes
+    /// back to the operating system (`QED_ANALYSIS`).
+    pub analyzer: qed_verify::pipeline::Analyzer,
 }
 
 impl App {
@@ -137,6 +140,14 @@ impl App {
         let library_identities = crate::library_replay::identities(&environments);
         let library_replay =
             crate::library_replay::Runtime::load(&config.library_replay, &library_identities);
+        let analyzer = if config.analysis_in_child {
+            qed_verify::pipeline::Analyzer::this_binary(
+                config.analysis_memory_bytes,
+                config.analyses_at_once,
+            )
+        } else {
+            qed_verify::pipeline::Analyzer::in_process()
+        };
         Ok(App {
             pool,
             config,
@@ -150,6 +161,7 @@ impl App {
             library_identities,
             library_replay,
             sent_alone: Default::default(),
+            analyzer,
         })
     }
 }

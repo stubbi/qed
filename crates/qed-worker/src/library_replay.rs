@@ -929,6 +929,7 @@ async fn run_root(
         pair_readers_prestage_canary: false,
         modules: None,
         library_replay: None,
+        analyzer: &app.analyzer,
     };
     let memory = rt.tuning.memory_for(claim.attempt);
     let ran = tokio::select! {

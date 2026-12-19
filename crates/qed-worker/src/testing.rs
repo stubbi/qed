@@ -86,6 +86,7 @@ pub fn app(
         library_identities: Default::default(),
         library_replay: None,
         sent_alone: Default::default(),
+        analyzer: qed_verify::pipeline::Analyzer::in_process(),
     }
 }
 

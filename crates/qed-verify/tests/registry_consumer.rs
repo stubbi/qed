@@ -871,6 +871,13 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
         evidence: Mutex::new(vec![]),
     };
     let blobs = LocalBlobStore::new(root.join("blobs"));
+    // A project's exports are parsed in this process (`run_project_input`), never in an analysis
+    // child: one that cannot start must change nothing here.
+    let no_child = qed_verify::pipeline::Analyzer::child(
+        "/nonexistent/qed-verify".into(),
+        qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+        1,
+    );
     let context = Context {
         env: &env,
         reference: &reference,
@@ -891,6 +898,7 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         library_replay: None,
+        analyzer: &no_child,
         modules: None,
     };
     let project = ProjectSpec {

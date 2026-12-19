@@ -512,6 +512,7 @@ pub(crate) async fn run_created(
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
         library_replay,
+        analyzer: &app.analyzer,
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks && !private_policy)

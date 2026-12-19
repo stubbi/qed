@@ -29,7 +29,7 @@ pub type Hash = [u8; 32];
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
 /// Bounds on what a parse accepts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Limits {
     pub max_bytes: u64,
     pub max_line_bytes: usize,
