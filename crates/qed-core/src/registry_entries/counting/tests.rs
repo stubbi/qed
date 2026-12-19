@@ -317,3 +317,18 @@ fn a_module_without_an_acceptance_in_the_chain_does_not_count() {
         Some(Reason::NoAcceptance)
     );
 }
+
+/// A check counts as an acceptance only when every counted kernel of it accepted. A may_reject
+/// record sets a rejection aside, and the other kernel's acceptance in that check is still not
+/// one by every counted kernel.
+#[test]
+fn an_excused_rejection_is_no_acceptance() {
+    let t = table(IMAGE, "c1");
+    let mut m = [module("x")];
+    m[0].checks = vec![check(E, IMAGE, ["lc-1", "l4l-2"], false)];
+    let wrong = defect("d-reject", Effect::MayReject, &["build-l4l-2"]);
+    assert_eq!(
+        reason(evaluate(&m, Some(0), &link(E, &[], &t), &[wrong], V1)),
+        Some(Reason::NoAcceptance)
+    );
+}
