@@ -25,9 +25,13 @@ entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `regist
 - An entry may be in many modules of its scope: `registry_module_entries` lists each module's
   entries in order, and a run that repeats an entry its scope holds lists the stored row again.
 - A namespace binds each name, and each display name (a name without its private prefix), once
-  per scope: `registry_bindings_key` and `registry_bindings_display`.
-- A run is the check of one module: `registry_checks.verification_id` is unique. The module, the
-  environment, the image and the kernels' results are read from the run's sealed attestation.
+  whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
+  `(namespace_id, kind, name)` and `(namespace_id, kind, display_name)`.
+- A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
+  module is found through its `made` check, so a later run of a module the scope holds is recorded
+  against it. The module, the environment, the image and the kernels' results are read from the
+  run's sealed attestation, which must be the one `log_entries` holds for the run.
+- `registry_trusted_checks` is keyed by module, verifier, environment and library image.
 - `registry_run_imports` holds the registry modules each run of the export kind imported, so a
   defect record finds a run that made no module.
 - Whether a module counts is computed when asked, from `registry_checks`, its kernels' verdicts,

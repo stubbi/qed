@@ -139,10 +139,11 @@ create table registry_library_refs (
 );
 
 -- What a namespace binds: a Lean module name to a module, or a declaration name to an entry's
--- constant. A name binds once per scope, for good; scope_owner is the module's. A lookup probes
--- each scope it may see on registry_bindings_key with its own key, so another owner's private
--- binding is never read. A declaration's display name (the name without a private prefix, as
--- Lean prints it) is bound once per scope too, so no two entries of a namespace print alike.
+-- constant. A name binds once, for good, whatever the scope, so a later public binding never
+-- changes what a private one resolves to; scope_owner is the module's, and is null or the
+-- namespace's owner. A lookup reads the name's one row on registry_bindings_key and checks its
+-- scope. A declaration's display name (the name without a private prefix, as Lean prints it) is
+-- bound once too, so no two entries of a namespace print alike.
 create table registry_bindings (
     namespace_id  bigint not null references registry_namespaces(id),
     kind          text not null check (kind in ('module', 'constant')),
@@ -156,14 +157,14 @@ create table registry_bindings (
     check ((kind = 'module') = (entry_id is null)),
     check ((entry_id is null) = (position is null))
 );
-create unique index registry_bindings_key on registry_bindings
-    (namespace_id, kind, name, scope_owner) nulls not distinct;
+create unique index registry_bindings_key on registry_bindings (namespace_id, kind, name);
 create unique index registry_bindings_display on registry_bindings
-    (namespace_id, kind, display_name, scope_owner) nulls not distinct;
+    (namespace_id, kind, display_name);
 
--- Each run that checked a module: the run that made it (`made`), and re-checks in later links of
--- its environment's chain (`recheck`), with the counted kernels' results. Counting reads these
--- with the active defect records.
+-- Each run that checked a module: the runs that recorded it (`made`: the first, and any later run
+-- of the same module, in its environment and image, in another namespace), and re-checks in later
+-- links of its environment's chain (`recheck`), with the counted kernels' results. Counting reads
+-- these with the active defect records; a run's module is found through its `made` check.
 create table registry_checks (
     id               bigint generated always as identity primary key,
     module_id        bigint not null references registry_modules(id),
@@ -198,15 +199,17 @@ create index registry_check_kernels_binary on registry_check_kernels (binary_sha
 create index registry_check_kernels_build on registry_check_kernels (kernel_build_sha256);
 
 -- The trusted checks of decisions 2 to 4, run over a module from stored data and without a
--- kernel, once per verifier and environment that uses it. The first result stays.
+-- kernel, once per verifier, environment and library image that uses it: an environment's image
+-- may change under the same id. The first result stays.
 create table registry_trusted_checks (
     module_id        bigint not null references registry_modules(id),
     verifier_sha256  text not null check (verifier_sha256 ~ '^[0-9a-f]{64}$'),
     environment_id   text not null references environments(id),
+    image_digest     text not null check (length(image_digest) between 1 and 512),
     passed           boolean not null,
     reason           text check (length(reason) between 1 and 512),
     checked_at       timestamptz not null default now(),
-    primary key (module_id, verifier_sha256, environment_id),
+    primary key (module_id, verifier_sha256, environment_id, image_digest),
     check (passed = (reason is null))
 );
 
