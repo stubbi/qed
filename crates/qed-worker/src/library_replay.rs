@@ -614,7 +614,8 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
                         "root": root.root, "modules_sha256": sha, "why": stuck_reason(root, r),
                     }));
                 } else {
-                    // Waits out the backoff after a fault.
+                    // Waits out the backoff after a fault, or, given one more attempt for more
+                    // memory than this worker's attempts may have, waits for a worker whose may.
                     s.left += 1;
                 }
             }
@@ -693,7 +694,13 @@ pub(crate) async fn claim_due(
              their own kernels");
     }
     let sealed = seal(app, rt).await?;
-    let mut rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
+    let mut rows = db::roots(
+        &app.pool,
+        &id.image_sha256,
+        &id.kernels_sha256,
+        rt.tuning.most(),
+    )
+    .await?;
     let mut splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut s = survey(rt, &rows, &splits);
     if !rt.clock_read.load(Ordering::SeqCst) {
@@ -733,7 +740,13 @@ pub(crate) async fn claim_due(
             tracing::warn!(environment = %id.environment, root = %root.root, %why,
                 "library replay root split into its halves");
         }
-        rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
+        rows = db::roots(
+            &app.pool,
+            &id.image_sha256,
+            &id.kernels_sha256,
+            rt.tuning.most(),
+        )
+        .await?;
         splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
         s = survey(rt, &rows, &splits);
         s.floor = Some(floor);
@@ -848,17 +861,19 @@ pub(crate) async fn claim_due(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
-        let claim = match db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await {
-            Ok(Some(claim)) => claim,
-            Ok(None) => continue,
-            // The roots claimed so far run: dropped, each would wait for its lease to run out.
-            Err(error) if !claimed.is_empty() => {
-                tracing::warn!(environment = %id.environment, root = %root.root,
+        let most = rt.tuning.most();
+        let claim =
+            match db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease, most).await {
+                Ok(Some(claim)) => claim,
+                Ok(None) => continue,
+                // The roots claimed so far run: dropped, each would wait for its lease to run out.
+                Err(error) if !claimed.is_empty() => {
+                    tracing::warn!(environment = %id.environment, root = %root.root,
                     error = %format!("{error:#}"), "a library replay root could not be claimed");
-                break;
-            }
-            Err(error) => return Err(error),
-        };
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
         // A running row is claimable only once its worker stopped renewing the lease.
         if rows.iter().any(|r| {
             r.outcome.root == root.root

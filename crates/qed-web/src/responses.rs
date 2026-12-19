@@ -905,8 +905,8 @@ pub struct LibraryReplayRoot {
     /// ran out of memory then gets one attempt more.
     #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
     pub state: String,
-    /// Attempts used, of 3, and one more each time a root stuck for want of memory was given
-    /// another.
+    /// Attempts used, of 3. A root stuck for want of memory gets one more each time the most
+    /// memory an attempt may have rises above its last attempt's.
     pub attempts: i32,
     /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
     /// the cluster had no room for a step's retry with more memory. The first 40 use no attempt.

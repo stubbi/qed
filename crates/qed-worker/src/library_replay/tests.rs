@@ -233,12 +233,17 @@ async fn next(app: &App, rt: &Runtime) -> usize {
 }
 
 async fn states(pool: &sqlx::PgPool, rt: &Runtime) -> BTreeMap<String, String> {
-    db::roots(pool, &rt.identity.image_sha256, &rt.identity.kernels_sha256)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.outcome.root, r.outcome.state))
-        .collect()
+    db::roots(
+        pool,
+        &rt.identity.image_sha256,
+        &rt.identity.kernels_sha256,
+        rt.tuning.most(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| (r.outcome.root, r.outcome.state))
+    .collect()
 }
 
 #[tokio::test]
@@ -386,6 +391,7 @@ async fn a_kernel_that_exits_1_without_a_verdict_faults_its_root() {
         &pool,
         &rt.identity.image_sha256,
         &rt.identity.kernels_sha256,
+        rt.tuning.most(),
     )
     .await
     .unwrap();
@@ -430,6 +436,7 @@ async fn a_module_with_some_parts_faults_its_root_until_attempts_run_out() {
         &pool,
         &rt.identity.image_sha256,
         &rt.identity.kernels_sha256,
+        rt.tuning.most(),
     )
     .await
     .unwrap();
@@ -491,7 +498,7 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
         modules: &root.modules,
         mode: rt.mode.as_str(),
     };
-    db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+    db::claim(&pool, &row, run_id, &app.config.worker_id, 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -511,6 +518,7 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
         &pool,
         &rt.identity.image_sha256,
         &rt.identity.kernels_sha256,
+        rt.tuning.most(),
     )
     .await
     .unwrap();
@@ -557,7 +565,7 @@ async fn a_root_that_faults_for_good_lets_its_jobs_go_and_the_others_run() {
             modules: &root.modules,
             mode: rt.mode.as_str(),
         };
-        db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+        db::claim(&pool, &row, run_id, &app.config.worker_id, 60, u64::MAX)
             .await
             .unwrap()
             .unwrap();
@@ -689,7 +697,7 @@ async fn worker_restarts_during_a_root_do_not_end_the_replay() {
     for stopped in 0..db::MAX_ATTEMPTS {
         let worker = format!("stopped-{stopped}");
         assert!(
-            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60)
+            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60, u64::MAX)
                 .await
                 .unwrap()
                 .is_some()
@@ -1173,7 +1181,7 @@ async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
         mode: rt.mode.as_str(),
     };
     let run_id = Uuid::new_v4();
-    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -1429,9 +1437,79 @@ async fn a_root_stuck_for_memory_runs_again_when_an_attempt_may_have_more() {
     assert!(!rt.holds(&env));
 
     // A worker with the same memory runs nothing more.
-    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), ten).await;
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), ten.clone()).await;
     assert_eq!(run_all(&app, &rt).await, 0);
     assert_eq!(plan_row(&pool, &rt).await.0, "stuck");
+    let other = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (String, i32, i32, Option<i64>)>(
+            "select state, attempts, reopened, reopened_from_bytes from library_replays
+             where root = 'Other'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Once a worker whose attempts may have more gave `Other` one more attempt, a worker under
+    // the old setting does not use it up: with mixed settings that would give the root one
+    // attempt at the old memory after another.
+    let sha: String =
+        sqlx::query_scalar("select modules_sha256 from library_replays where root = 'Other'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let id = &rt.identity;
+    assert!(
+        db::reopen(
+            &pool,
+            &id.image_sha256,
+            &id.kernels_sha256,
+            "Other",
+            &sha,
+            10 << 30
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !db::reopen(
+            &pool,
+            &id.image_sha256,
+            &id.kernels_sha256,
+            "Other",
+            &sha,
+            10 << 30
+        )
+        .await
+        .unwrap(),
+        "a root with an attempt left is not given another"
+    );
+    assert_eq!(run_all(&app, &rt).await, 0);
+    assert_eq!(
+        other(pool.clone()).await,
+        ("fault".into(), 3, 1, Some(10 << 30))
+    );
+    assert_eq!(plan_row(&pool, &rt).await.0, "pending");
+
+    // A worker whose attempts may have 12 GiB runs it, at 12 GiB, which `Other` does not fit.
+    // That worker and the old one then leave it stuck: each rise gives one attempt.
+    let twelve = ReplayTuning {
+        memory: vec![10 << 30, 12 << 30],
+        runs: 1,
+    };
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), twelve).await;
+    assert_eq!(run_all(&app, &rt).await, 1);
+    assert_eq!(executor.asked.lock().unwrap().last(), Some(&(12 << 30)));
+    assert_eq!(
+        other(pool.clone()).await,
+        ("fault".into(), 4, 1, Some(10 << 30))
+    );
+    past_backoff(&pool).await;
+    assert_eq!(run_all(&app, &rt).await, 0);
+    assert_eq!(plan_row(&pool, &rt).await.0, "stuck");
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), ten).await;
+    assert_eq!(run_all(&app, &rt).await, 0);
+    assert_eq!(other(pool.clone()).await.2, 1);
 
     // A worker whose attempts may have 16 GiB gives `Other` one more attempt, at 16 GiB.
     let more = ReplayTuning {
@@ -1444,14 +1522,16 @@ async fn a_root_stuck_for_memory_runs_again_when_an_attempt_may_have_more() {
     assert_eq!(states(&pool, &rt).await["Other"], "pass");
     assert_eq!(plan_row(&pool, &rt).await.0, "sealed");
     assert!(named_set(&app, &env).await.is_some());
-    let (record, attempts, reopened): (serde_json::Value, i32, i32) = sqlx::query_as(
-        "select record, attempts, reopened from library_replays where root = 'Other'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!((attempts, reopened), (4, 1));
-    assert_eq!(record["attempt"], 4);
+    let (record, attempts, reopened, from): (serde_json::Value, i32, i32, Option<i64>) =
+        sqlx::query_as(
+            "select record, attempts, reopened, reopened_from_bytes from library_replays
+             where root = 'Other'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((attempts, reopened, from), (5, 2, Some(12 << 30)));
+    assert_eq!(record["attempt"], 5);
     assert_eq!(record["memory_bytes"], 16u64 << 30);
     assert_eq!(run_all(&app, &rt).await, 0);
 }
@@ -1616,6 +1696,7 @@ fn row(root: &Root, state: &str, attempts: i32, record: Option<serde_json::Value
         },
         attempts,
         reopened: 0,
+        reopened_from_bytes: None,
         interruptions: 0,
         claimable: state == "fault" && attempts < db::MAX_ATTEMPTS,
         live: state == "running",
@@ -1793,9 +1874,19 @@ fn a_survey_gives_a_root_stuck_for_memory_one_more_attempt_with_more() {
         assert!(s.to_reopen.is_empty(), "{how}");
         assert_eq!(s.stuck.len(), 1, "{how}");
     }
+    // A root given one more attempt that no worker of this memory may claim (`db::claim`) waits
+    // for one that may: it is neither given another nor stuck.
+    let mut given = row(&one, "fault", 3, Some(fault_record("memory", 28)));
+    given.reopened = 1;
+    given.reopened_from_bytes = Some(28 << 30);
+    given.claimable = false;
+    let s = survey(&raised, &[given], &none);
+    assert!(s.to_reopen.is_empty() && s.stuck.is_empty() && s.due.is_empty());
+    assert_eq!((s.left, s.runnable), (1, 0));
     // A reopened root that faults again at the most is stuck, with its four attempts.
     let mut again = row(&one, "fault", 4, Some(fault_record("memory", 28)));
     again.reopened = 1;
+    again.reopened_from_bytes = Some(20 << 30);
     let s = survey(&raised, &[again], &none);
     assert!(s.to_reopen.is_empty());
     assert_eq!(

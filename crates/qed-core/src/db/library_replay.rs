@@ -82,6 +82,9 @@ const CLAIM: &str = "insert into library_replays as r
        and ((r.state in ('waiting', 'fault') and r.attempts < $12 + r.reopened)
             or (r.state = 'running' and r.lease_expires_at < now()
                 and (r.interruptions < $13 or r.attempts < $12 + r.reopened)))
+       and (r.attempts + case when r.state = 'running' and r.interruptions < $13 then 0 else 1 end
+                <= $12
+            or r.reopened_from_bytes < $14)
      returning r.attempts, r.interruptions";
 
 /// A claimed root: the attempt it runs, and how many of its runs were cut off before this one.
@@ -94,13 +97,17 @@ pub struct Claim {
 /// Claim `root` for `worker` under `run_id`: a new row, or one that waits, faulted with attempts
 /// left, or whose worker stopped renewing its lease. A takeover keeps the stopped run's attempt
 /// while the root has interruptions left ([`MAX_INTERRUPTIONS`]), and uses one after that.
-/// Returns `None` when the root is not this worker's to run now.
+/// `most_memory` is the most an attempt of this worker may have: an attempt past
+/// [`MAX_ATTEMPTS`], given by [`reopen`], is claimed only when that is more than the memory of
+/// the attempt after which it was given. Returns `None` when the root is not this worker's to run
+/// now.
 pub async fn claim(
     pool: &PgPool,
     root: &Root<'_>,
     run_id: Uuid,
     worker: &str,
     lease_secs: i64,
+    most_memory: u64,
 ) -> anyhow::Result<Option<Claim>> {
     let claimed: Option<(i32, i32)> = sqlx::query_as(CLAIM)
         .bind(root.image_sha256)
@@ -116,6 +123,7 @@ pub async fn claim(
         .bind(lease_secs as f64)
         .bind(MAX_ATTEMPTS)
         .bind(MAX_INTERRUPTIONS)
+        .bind(i64::try_from(most_memory).unwrap_or(i64::MAX))
         .fetch_optional(pool)
         .await?;
     Ok(claimed.map(|(attempt, interruptions)| Claim {
@@ -348,6 +356,8 @@ pub struct RootRow {
     pub attempts: i32,
     /// Attempts the root got beyond [`MAX_ATTEMPTS`], one for each [`reopen`].
     pub reopened: i32,
+    /// The memory of the attempt after which [`reopen`] last gave the root one more.
+    pub reopened_from_bytes: Option<i64>,
     /// Runs of the root cut off without a record ([`MAX_INTERRUPTIONS`]).
     pub interruptions: i32,
     pub claimable: bool,
@@ -362,18 +372,24 @@ pub struct RootRow {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// The rows of the replay. `claimable` says whether [`claim`] would take the root now for a
+/// worker whose attempts may have up to `most_memory`.
 pub async fn roots(
     pool: &PgPool,
     image_sha256: &str,
     kernels_sha256: &str,
+    most_memory: u64,
 ) -> anyhow::Result<Vec<RootRow>> {
     let rows = sqlx::query(
         "select root, modules_sha256, modules, state, record_sha256, attempts, reopened,
-                interruptions,
+                reopened_from_bytes, interruptions,
                 run_after <= now()
                   and ((state in ('waiting', 'fault') and attempts < $3 + reopened)
                        or (state = 'running' and lease_expires_at < now()
-                           and (interruptions < $4 or attempts < $3 + reopened))) as claimable,
+                           and (interruptions < $4 or attempts < $3 + reopened)))
+                  and (attempts + case when state = 'running' and interruptions < $4 then 0
+                                       else 1 end <= $3
+                       or coalesce(reopened_from_bytes < $5, false)) as claimable,
                 state = 'running' and lease_expires_at >= now() as live,
                 room_waits, case when state = 'fault' then record end as fault_record,
                 created_at, finished_at
@@ -384,6 +400,7 @@ pub async fn roots(
     .bind(kernels_sha256)
     .bind(MAX_ATTEMPTS)
     .bind(MAX_INTERRUPTIONS)
+    .bind(i64::try_from(most_memory).unwrap_or(i64::MAX))
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -398,6 +415,7 @@ pub async fn roots(
                 },
                 attempts: r.try_get("attempts")?,
                 reopened: r.try_get("reopened")?,
+                reopened_from_bytes: r.try_get("reopened_from_bytes")?,
                 interruptions: r.try_get("interruptions")?,
                 claimable: r.try_get("claimable")?,
                 live: r.try_get("live")?,
@@ -441,10 +459,11 @@ pub async fn split(
 }
 
 /// Give the faulted root `(root, modules_sha256)`, which has no attempt left, one more, due now
-/// (ADR 0048, decision 4): the worker does so when the root faulted for want of memory with
+/// (ADR 0048, decision 11): the worker does so when the root faulted for want of memory with
 /// `memory_bytes`, the memory its last attempt had, and an attempt may now have more. The row
-/// stays a fault until the root is claimed, and keeps its record. A second call for the same
-/// fault changes nothing: the root has an attempt left. Returns whether this call gave it.
+/// stays a fault until the root is claimed, and keeps its record; only a worker whose attempts
+/// may have more than `memory_bytes` claims it ([`claim`]). A second call for the same fault
+/// changes nothing: the root has an attempt left. Returns whether this call gave it.
 pub async fn reopen(
     pool: &PgPool,
     image_sha256: &str,
@@ -454,7 +473,8 @@ pub async fn reopen(
     memory_bytes: u64,
 ) -> anyhow::Result<bool> {
     let r = sqlx::query(
-        "update library_replays set reopened = reopened + 1, run_after = now(), updated_at = now()
+        "update library_replays set reopened = reopened + 1, reopened_from_bytes = $6,
+                run_after = now(), updated_at = now()
          where image_sha256 = $1 and kernels_sha256 = $2 and root = $3 and modules_sha256 = $4
            and state = 'fault' and attempts >= $5 + reopened
            and (record->>'memory_bytes')::bigint = $6",
@@ -603,7 +623,7 @@ pub async fn seal(
             && template.modules_sha256 == crate::library_replay::modules_sha256(modules),
         "the replay set does not describe the image it covers"
     );
-    let rows = roots(pool, image_sha256, &template.kernels_sha256).await?;
+    let rows = roots(pool, image_sha256, &template.kernels_sha256, u64::MAX).await?;
     let outcomes: Vec<RootOutcome> = rows.into_iter().map(|r| r.outcome).collect();
     let Some(records) = cover(&outcomes, modules) else {
         return Ok(None);

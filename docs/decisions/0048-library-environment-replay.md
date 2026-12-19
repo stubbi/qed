@@ -342,10 +342,20 @@ Three facts follow.
     worker gives it one attempt more (`db::library_replay::reopen`, column `reopened`,
     `migrations/0443_library_replay_reopened.sql`). The attempt asks for the most, and runs with
     the same kernels, rules and modules under the same key. The row stays a fault until the root
-    is claimed, and keeps its record. A root that faults again is stuck again, with its attempts
-    counted (`faulted on each of its 4 attempts`), until the most rises again: one attempt per
-    rise, so the configuration cannot make a root run without end. A root of several targets is
-    split as before (decision 8), its halves first.
+    is claimed, and keeps its record. Only a worker whose attempts may have more than the attempt
+    that made the root stuck claims the extra attempt (`reopened_from_bytes`,
+    `db::library_replay::claim`), so a worker still under the old setting cannot use it up at the
+    old memory, which would let a new worker give it another, and so on. A root that faults again
+    is stuck again, with its attempts counted (`faulted on each of its 4 attempts`), until the
+    most rises again: one attempt per rise, so the configuration cannot make a root run without
+    end. A root of several targets is split as before (decision 8), its halves first.
+
+    Since each rise gives exactly one attempt, a rise is made only once whatever made the root
+    fault is fixed. For the roots below that means: the nodes' `vm.max_map_count` is raised on
+    every qed-lean node first, and the memory after; a rise before then spends the attempt on the
+    same fault. The rise needs no more than the root uses: `QED_LIBRARY_REPLAY_MEMORY`'s last
+    amount above 20 GiB, within `QED_RUN_MEMORY` and the LimitRange of `qed-verify`, which rise
+    with it.
 
     This changes no verdict. A fault is no verdict (decision 4), so running a faulted root again is
     what its first three attempts already did; a pass still needs exit 0 from both counted kernels
@@ -354,11 +364,12 @@ Three facts follow.
 
     The roots of 19 Dec 2026 that held `FormalConjectures.ErdosProblems.«231»` ended with exit code
     128 at 10, 16 and 20 GiB, each kernel after the same 163 to 213 s, and the cluster reported no
-    memory kill. A runner with the production runsc build and flags replayed `«184»..«246»`,
-    `«214»..«231»` and `«231»` alone with at most 7.8 GiB of anonymous and sentry memory (13.6 GiB
-    with page cache), under both kernels, when the host allows a process 1,048,576 memory maps
-    (`vm.max_map_count`). At the kernel's default of 65,530, the sandbox died near the end of
-    `«231»` on each try, while `qed-leanchecker` alone, without gVisor, passed with 56,549 maps:
+    memory kill. A runner with the production runsc build and flags, where the host allows a
+    process 1,048,576 memory maps (`vm.max_map_count`), replayed `«184»..«246»` under
+    qed-leanchecker, and `«214»..«231»` and `«231»` alone under both kernels, each with at most
+    7.8 GiB of anonymous and sentry memory (13.6 GiB with page cache). At the kernel's default of
+    65,530, the sandbox of qed-leanchecker died near the end of `«231»` on each try, alone and in
+    `«224»..«231»`, while qed-leanchecker without gVisor passed with 56,549 maps:
     runsc's sentry maps each file the sandbox maps again, and needed about 72,000. More memory does
     not lift that limit; the node's setting does (stubbi/cloud).
 
@@ -419,6 +430,12 @@ elaborates; no kernel check in QED reads it.
   publication that the seal decides again (`requeue_waiting`), on the old run. Which runs to
   repeat, and at what pace beside the queue, is a decision of its own. Holding the jobs (decision
   7) keeps most such runs from happening; for the rest the way is a resubmission.
+- A stuck root that is given one more attempt (decision 11) makes the replay pending again, and a
+  verify job in the image that no worker has claimed yet is held again from then on. The jobs
+  that ran while the replay was stuck ran without a set: their runs name none and stay unlisted
+  after the seal, and need a resubmission like any run recorded before the set. If no root ended
+  in the six hours before, the replay reads `stalled`, not `pending`, and holds nothing until the
+  reopened root ends with a record (decision 7).
 - Any change to a counted kernel binary, to `qed-modcheck`, to a counted kernel's descriptor or to
   the profile's name is a new replay of the whole image, and the queue in the image waits for it
   (decision 7). A run recorded meanwhile, such as the daily sample sweep's re-run of a listed
