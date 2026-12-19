@@ -36,8 +36,11 @@ pub struct Publication {
     pub requested_at: DateTime<Utc>,
     /// The SPDX identifier of the licence QED recognised at the repository's root.
     pub licence: Option<String>,
-    /// The theorem's page, while QED lists it: `/t/{project}/{name}`.
+    /// The theorem's page, while QED lists it: its project's address and its name
+    /// (`/leanprover-community/mathlib4/Nat.Prime.two_le`, [`crate::address::theorem_path`]).
     pub theorem: Option<String>,
+    /// The address of the theorem's project, while QED lists it (`leanprover-community/mathlib4`).
+    pub project_address: Option<String>,
     /// The public verification that carries the item's sealed private pass, once QED published it.
     pub verification_id: Option<Uuid>,
 }
@@ -55,7 +58,9 @@ struct Shown {
     source_state: String,
     job_state: Option<String>,
     verification_id: Option<Uuid>,
+    /// The theorem's name and its project's address.
     theorem: Option<String>,
+    theorem_address: Option<String>,
     theorem_status: Option<String>,
     theorem_public: Option<bool>,
     withdrawal_requested: Option<DateTime<Utc>>,
@@ -152,8 +157,11 @@ fn shown(r: Shown) -> Publication {
         licence: r.licence,
         theorem: r
             .theorem
+            .as_deref()
+            .zip(r.theorem_address.as_deref())
             .filter(|_| listed)
-            .map(|slug| format!("/t/{slug}")),
+            .map(|(name, address)| crate::address::theorem_path(address, name)),
+        project_address: r.theorem_address.filter(|_| listed),
         verification_id: r.verification_id,
     }
 }
@@ -172,13 +180,14 @@ pub(super) async fn for_batch(
                 (select j.state from publication_source_jobs sj join jobs j on j.id = sj.job_id
                  where sj.source_id = s.id order by sj.created_at desc, sj.job_id desc limit 1) as job_state,
                 bp.verification_id,
-                t.slug as theorem, t.status as theorem_status, t.visibility = 'public' as theorem_public,
+                t.name as theorem, tp.address as theorem_address, t.status as theorem_status, t.visibility = 'public' as theorem_public,
                 w.requested_at as withdrawal_requested, w.applied_at as withdrawal_applied
          from batch_publications bp
          join verification_batch_items i on i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
          join publication_sources s on s.id = bp.source_id
          left join candidates pc on pc.id = bp.candidate_id
          left join theorems t on t.project_id = pc.project_id and t.name = pc.payload->'spec'->>'target'
+         left join projects tp on tp.id = t.project_id
          left join publication_withdrawals w on w.batch_id = bp.batch_id and w.ordinal = bp.ordinal
          where bp.batch_id = $1
          order by i.client_key, bp.state <> 'source_refused' desc, bp.requested_at desc",

@@ -17,6 +17,8 @@ pub struct Proof {
     pub status: String,
     pub account: String,
     pub project: String,
+    /// The address of the release's project (`crate::address`).
+    pub address: String,
     pub verified_at: DateTime<Utc>,
 }
 
@@ -73,10 +75,13 @@ pub async fn search(
            select (select count(*) > $4 from exact) or (select count(*) > $4 from by_words) as capped
          )
          select summary.capped, p.id, p.score, p.release_id, p.name, p.status,
-                r.account, r.project, r.verified_at,
+                r.account, r.project, pr.address, r.verified_at,
                 r.results -> ((p.ordinal - 1)::integer) ->> 'statement' as statement
          from summary left join page p on true
          left join native_public_releases r on r.id = p.release_id
+         left join native_releases l on l.id = p.release_id
+         left join candidates c on c.id = l.candidate_id
+         left join projects pr on pr.id = c.project_id
          order by p.score desc, p.id",
     )
     .bind(parsed.all())

@@ -108,7 +108,7 @@ async fn a_witness_finds_its_files_and_how_to_register() {
         .await
         .expect("environment");
 
-    let page = a.get(&format!("/v/{vid}")).await;
+    let page = a.get(&format!("/runs/{vid}")).await;
     assert_eq!(page.status, StatusCode::OK);
     for name in ["spec.json", "environment.json"] {
         let link = format!("href=\"/api/v1/verifications/{vid}/files/{name}\" download");

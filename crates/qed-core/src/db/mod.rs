@@ -5,6 +5,8 @@
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
 pub mod accounts;
+#[cfg(test)]
+mod address_tests;
 pub mod avatars;
 pub mod backup;
 pub mod batch_publications;

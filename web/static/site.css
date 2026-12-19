@@ -367,8 +367,8 @@ body.home-page { background:#000; }
 #qed-profile .ds-hint { margin:0; color:var(--qa-muted); font-size:12px; }
 #qed-profile .ds-form button { align-self:flex-start; min-height:48px; padding:0 22px; }
 #qed-profile .pf-caption { margin:0; color:var(--qa-muted); font-size:13px; }
-#qed-profile .pf-next a { display:inline-flex; align-items:center; gap:12px; min-height:44px; margin-top:22px; padding:0 18px; border:1px solid var(--control); border-radius:2px; font-size:14px; text-decoration:none; }
-#qed-profile .pf-next a:hover { background:var(--qa-surface); }
+.qd .pf-next a { display:inline-flex; align-items:center; gap:12px; min-height:48px; margin-top:22px; padding:0 18px; border:1px solid var(--control); border-radius:2px; font-size:14px; text-decoration:none; }
+.qd .pf-next a:hover { background:var(--qa-surface); }
 #qed-profile :is(.pf-pname,.pf-next a,.pf-claim a,.xp-where a):focus-visible { outline:2px solid var(--qa-focus); outline-offset:3px; border-radius:2px; }
 @media (max-width:640px) {
   #qed-profile .pf-intro { padding-top:16px; padding-bottom:22px; }

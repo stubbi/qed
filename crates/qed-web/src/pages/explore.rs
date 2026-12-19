@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use qed_core::read::explore::{self, Facets, Filters, Order, Usage};
 use qed_core::read::query::Parsed;
 use qed_core::read::theorems::TheoremRow;
@@ -50,6 +50,8 @@ pub struct ExploreQuery {
     pub partial: Option<String>,
     /// `1` searches the query as typed, without correcting its spelling.
     pub verbatim: Option<String>,
+    /// A project's address: search only its results.
+    pub project: Option<String>,
 }
 
 /// The state of the page: what the reader asked for, read leniently from the query string.
@@ -60,6 +62,8 @@ struct Ask {
     sort: Option<Order>,
     /// Search the query as typed, without correcting it.
     verbatim: bool,
+    /// The address of the project searched, once it names a public one; its id is in `filters`.
+    project: Option<String>,
 }
 
 impl Ask {
@@ -95,10 +99,29 @@ impl Ask {
                     .as_deref()
                     .and_then(|s| s.parse().ok())
                     .filter(|d| explore::AGES.contains(d)),
+                project: None,
             },
             sort: p.sort.as_deref().and_then(Order::parse),
             verbatim: p.verbatim.as_deref() == Some("1"),
+            project: None,
         }
+    }
+
+    /// The project `p` names, when it is a public one.
+    async fn with_project(mut self, st: &Shared, p: &ExploreQuery) -> Result<Ask, sqlx::Error> {
+        let Some(address) = p
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        else {
+            return Ok(self);
+        };
+        if let Some(id) = qed_core::read::registry::project_at(&st.db, address).await? {
+            self.filters.project = Some(id);
+            self.project = Some(address.to_string());
+        }
+        Ok(self)
     }
 
     /// The order shown: the one asked for, else the best match for a query and the newest first
@@ -129,6 +152,9 @@ impl Ask {
         }
         if let Some(o) = self.sort {
             parts.push(format!("sort={}", o.as_str()));
+        }
+        if let Some(a) = &self.project {
+            parts.push(format!("project={}", util::q(a)));
         }
         if self.verbatim && !self.q.is_empty() {
             parts.push("verbatim=1".into());
@@ -218,8 +244,8 @@ pub struct Card {
     pub field: Option<(String, String)>,
     /// The repository's owner and its profile, when the repository is on GitHub.
     pub owner: Option<(String, String)>,
-    /// The repository's name and address.
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     /// Show the whole statement instead of its first lines.
     pub full: bool,
     pub module: Option<String>,
@@ -455,9 +481,12 @@ impl Card {
         };
         Card {
             owner: qed_core::read::owners::of(r.project_repo_url.as_deref()),
-            repo: super::repository(&r.project_name, r.project_repo_url.as_deref()),
+            repo: (
+                super::repository(&r.project_name, r.project_repo_url.as_deref()),
+                qed_core::address::project_path(&r.project_address),
+            ),
             full: false,
-            href: util::slug_path(&r.slug),
+            href: qed_core::address::theorem_path(&r.project_address, &r.name),
             name_html: marked(&r.name, terms, true),
             disproof: qed_core::read::is_disproof(r.polarity.as_deref()),
             exact,
@@ -485,7 +514,7 @@ impl Card {
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(|t| marked(&util::clip(t, 400), terms, false)),
+                .map(|t| marked(&util::clip(&util::doc_plain(t), 400), terms, false)),
             hypotheses_html: hypotheses.map(|h| marked(h, terms, false)),
             claim_html: marked(claim, terms, false),
             field,
@@ -793,7 +822,19 @@ async fn body(
             href: ask.with(|a| a.filters.since = None),
         });
     }
-    let clear_all = ask.with(|a| a.filters = Filters::default());
+    if let Some(a) = &ask.project {
+        chips.push(Chip {
+            label: format!("In {a}"),
+            href: ask.with(|x| {
+                x.project = None;
+                x.filters.project = None;
+            }),
+        });
+    }
+    let clear_all = ask.with(|a| {
+        a.filters = Filters::default();
+        a.project = None;
+    });
 
     let (native, native_more) =
         if !ask.q.is_empty() && after.is_none() && f.fields.is_empty() && !open_list {
@@ -818,11 +859,11 @@ async fn body(
                     .proofs
                     .into_iter()
                     .map(|p| NativeCard {
-                        href: crate::proof_graph::path(p.release_id, &p.name),
+                        href: crate::proof_graph::path(&p.address, p.release_id, &p.name),
                         name_html: marked(&p.name, &terms, true),
                         statement: util::clip(list_statement(&p.statement), 300),
                         project: format!("{} / {}", p.account, p.project),
-                        release: format!("/r/{}", p.release_id),
+                        release: crate::native::release_path(&p.address, p.release_id),
                         date: util::day(&p.verified_at),
                         date_iso: util::rfc3339(&p.verified_at),
                         conditional: p.status == "conditional",
@@ -983,7 +1024,14 @@ pub async fn get(
     Query(p): Query<ExploreQuery>,
 ) -> Response {
     let r: PageResult = async {
-        let ask = Ask::from(&p);
+        let ask = Ask::from(&p).with_project(&st, &p).await?;
+        // A project's results without words are its page.
+        if ask.q.is_empty()
+            && ask.filters.status.as_deref() != Some("open")
+            && let Some(a) = &ask.project
+        {
+            return Ok(Redirect::to(&qed_core::address::project_path(a)).into_response());
+        }
         let after = p.after.as_deref().filter(|a| !a.is_empty());
         let proofs = p.proofs.as_deref().filter(|a| !a.is_empty());
         let (body, page) = body(&st, &ask, after, proofs).await?;
@@ -1035,6 +1083,9 @@ pub async fn get(
         }
         if let Some(o) = ask.sort.filter(|o| *o != Order::Best) {
             keep.push(("sort".into(), o.as_str().to_string()));
+        }
+        if let Some(a) = &ask.project {
+            keep.push(("project".into(), a.clone()));
         }
         let page_view = ExplorePage {
             meta,

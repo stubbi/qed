@@ -1,4 +1,4 @@
-//! The theorem page: `/t/{project}/{Lean.Name}`.
+//! The theorem page: `/{address}/{Lean.Name}` (`qed_core::address::theorem_path`).
 
 use std::collections::HashMap;
 
@@ -17,6 +17,7 @@ use super::{
 use crate::render;
 use crate::state::Shared;
 use crate::util::{self, esc};
+use uuid::Uuid;
 
 pub struct RunRow {
     pub href: String,
@@ -90,8 +91,8 @@ pub struct TheoremPage {
     pub fixture: bool,
     /// The repository's owner and their page, when the repository is on GitHub.
     pub owner: Option<(String, String)>,
-    /// The repository's name and address.
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     pub verified_on: String,
     pub verified_iso: String,
     pub first_verified: String,
@@ -167,60 +168,120 @@ pub struct UnlistedPage {
     pub chrome: Chrome,
     pub name: String,
     pub owner: Option<(String, String)>,
-    pub repo: (String, Option<String>),
+    /// The repository's name and its project's page on QED.
+    pub repo: (String, String),
     pub status: String,
     pub run_href: Option<String>,
     pub run_date: Option<String>,
     pub reason: Option<String>,
 }
 
-pub async fn get(
+/// `/t/{project}/{name}`, the old address of a theorem page, and its `.md`: moves to the
+/// theorem's address (`qed_core::address::theorem_path`).
+pub async fn moved_from_slug(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    let path = util::theorem_path(&project, &name);
-    match inner(&st, &project, &name, &headers).await {
-        Ok(r) => r,
-        Err(e) => e.render(&st, &path),
+    let path = format!("/t/{}/{}", util::seg(&project), util::seg(&name));
+    let mut found = theorems::address_of_slug(&st.db, &format!("{project}/{name}"))
+        .await
+        .map(|f| f.map(|f| (f, false)));
+    if let (Ok(None), Some(stem)) = (&found, name.strip_suffix(".md")) {
+        found = theorems::address_of_slug(&st.db, &format!("{project}/{stem}"))
+            .await
+            .map(|f| f.map(|f| (f, true)));
+    }
+    match found {
+        Ok(Some(((address, name), md))) => {
+            let mut to = qed_core::address::theorem_path(&address, &name);
+            if md {
+                to.push_str(".md");
+            }
+            crate::moved(&to)
+        }
+        Ok(None) => match missing(&st, &project, &name).await {
+            Ok(e) | Err(e) => e.render(&st, &path),
+        },
+        Err(e) => PageError::Db(e).render(&st, &path),
     }
 }
 
-async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> PageResult {
+/// The page of theorem `name` in the project at `address`, and its Markdown at `{name}.md`.
+pub async fn at_address(
+    st: &Shared,
+    project_id: Uuid,
+    address: &str,
+    name: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let path = qed_core::address::theorem_path(address, name);
+    match inner(st, project_id, address, name, headers).await {
+        Ok(r) => r,
+        Err(e) => e.render(st, &path),
+    }
+}
+
+/// The theorem at a page path (`/{address}/{name}`, without `.md`), whatever its status, in
+/// any spelling of its owner and repository: for its picture and its badge.
+pub async fn at_path(st: &Shared, path: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
+    let Some(segments) = util::segments(path) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await? {
+        Some(qed_core::read::resolve::Resolved::Theorem {
+            project_id, name, ..
+        }) => theorems::detail_by_project(&st.db, project_id, &name).await,
+        _ => Ok(None),
+    }
+}
+
+/// The not-found page of a theorem QED does not have, with the names nearest to it.
+async fn missing(st: &Shared, project: &str, name: &str) -> Result<PageError, PageError> {
+    let filters = qed_core::read::search::Filters::default();
+    let typed: String = name
+        .chars()
+        .take(qed_core::read::search::QUERY_CHARS)
+        .collect();
+    let near = qed_core::read::search::search(&st.db, &typed, &filters, None, 3).await?;
+    let mut links: Vec<(String, String)> = near
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                format!("{} in {}", r.name, r.project_name),
+                qed_core::address::theorem_path(&r.project_address, &r.name),
+            )
+        })
+        .collect();
+    links.push((
+        format!("Search for {name}"),
+        format!("/explore?q={}", util::q(name)),
+    ));
+    Ok(PageError::not_found_near(
+        format!("QED has no theorem {name} in {project}"),
+        "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
+        links,
+    ))
+}
+
+async fn inner(
+    st: &Shared,
+    project_id: Uuid,
+    address: &str,
+    name: &str,
+    headers: &HeaderMap,
+) -> PageResult {
     let mut as_markdown = wants_markdown(headers);
-    let mut found = theorems::detail(&st.db, &format!("{project}/{name}")).await?;
+    let mut found = theorems::detail_by_project(&st.db, project_id, name).await?;
     if found.is_none()
         && let Some(stem) = name.strip_suffix(".md")
     {
-        found = theorems::detail(&st.db, &format!("{project}/{stem}")).await?;
+        found = theorems::detail_by_project(&st.db, project_id, stem).await?;
         as_markdown = found.is_some();
     }
     let Some(t) = found else {
-        let filters = qed_core::read::search::Filters::default();
-        let typed: String = name
-            .chars()
-            .take(qed_core::read::search::QUERY_CHARS)
-            .collect();
-        let near = qed_core::read::search::search(&st.db, &typed, &filters, None, 3).await?;
-        let mut links: Vec<(String, String)> = near
-            .rows
-            .iter()
-            .map(|r| {
-                (
-                    format!("{} in {}", r.name, r.project_name),
-                    util::slug_path(&r.slug),
-                )
-            })
-            .collect();
-        links.push((
-            format!("Search for {name}"),
-            format!("/explore?q={}", util::q(name)),
-        ));
-        return Err(PageError::not_found_near(
-            format!("QED has no theorem {name} in {project}"),
-            "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
-            links,
-        ));
+        return Err(missing(st, address, name).await?);
     };
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
@@ -244,7 +305,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
 }
 
 fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response {
-    let path = util::theorem_path(&t.project_slug, &t.name);
+    let path = qed_core::address::theorem_path(&t.project_address, &t.name);
     let status = match t.status.as_str() {
         "failed" => match (&t.last_verified_at, &t.finished_at) {
             (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
@@ -278,9 +339,12 @@ fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response 
         chrome: Chrome::new(st, "explore"),
         name: t.name.clone(),
         owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
+        repo: (
+            super::repository(&t.project_name, t.project_repo_url.as_deref()),
+            qed_core::address::project_path(&t.project_address),
+        ),
         status,
-        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        run_href: t.verification_id.map(qed_core::address::run_path),
         run_date: t.finished_at.as_ref().map(util::when),
         reason: t.verification_reason.clone(),
     };
@@ -292,7 +356,7 @@ fn link_view(l: &TheoremLink) -> LinkView {
     let conditional = l.status == "conditional";
     let at = l.first_verified_at.or(l.last_verified_at);
     LinkView {
-        href: util::slug_path(&l.slug),
+        href: qed_core::address::theorem_path(&l.project_address, &l.name),
         name_html: if disproof {
             format!("Disproof of {}", super::name_html(&l.name))
         } else {
@@ -319,13 +383,16 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         Some(c) => crate::api::published(st, c).await?,
         None => (Vec::new(), None),
     };
-    let path = util::theorem_path(&t.project_slug, &t.name);
+    let path = qed_core::address::theorem_path(&t.project_address, &t.name);
     let uses = t.uses.clone().unwrap_or_default();
     let dep_links = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let mut links: HashMap<String, String> = HashMap::new();
     for l in &dep_links {
         if l.name != t.name {
-            links.insert(l.name.clone(), util::slug_path(&l.slug));
+            links.insert(
+                l.name.clone(),
+                qed_core::address::theorem_path(&l.project_address, &l.name),
+            );
         }
     }
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
@@ -383,7 +450,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 };
             }
             RunRow {
-                href: format!("/v/{}", r.verification_id),
+                href: qed_core::address::run_path(r.verification_id),
                 date: util::when(&r.finished_at),
                 date_iso: util::rfc3339(&r.finished_at),
                 result: label.into(),
@@ -492,7 +559,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         (
             m.module,
             m.attestation_sha256.chars().take(12).collect(),
-            m.verification.map(|v| format!("/v/{v}")),
+            m.verification.map(qed_core::address::run_path),
         )
     })
     .collect();
@@ -628,12 +695,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
         heading, t.project_name, where_text, commit_short, verified_on, url
     );
-    let badge_path = format!(
-        "/badge/{}/{}.svg",
-        util::seg(&t.project_slug),
-        util::seg(&t.name)
-    );
-    let badge_url = st.cfg.url(&badge_path);
+    let badge_url = st.cfg.url(&format!("/badge{path}.svg"));
     let badge_alt = if disproof {
         "Disproof verified by QED"
     } else if conditional {
@@ -648,12 +710,12 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     let check = check_commands(st, t, &toolchain, pair);
     let title_text = t
         .title
-        .clone()
+        .as_deref()
+        .map(util::doc_plain)
         .or_else(|| t.docstring.as_deref().map(first_sentence));
     // The full docstring is shown below the statement only when it says more than the head's line.
     let doc_adds = t.docstring.as_deref().is_some_and(|d| {
-        let plain = d.replace('\n', " ").replace("**", "").replace('`', "");
-        !d.trim().is_empty() && title_text.as_deref() != Some(plain.trim())
+        !d.trim().is_empty() && title_text.as_deref() != Some(util::doc_plain(d).as_str())
     });
     let crumbs = vec![
         ("QED".to_string(), "/".to_string()),
@@ -675,11 +737,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     }
     let mut meta = Meta::new(st, &path, &heading, &description).in_context(&t.project_name);
     meta.og_type = "article";
-    meta.og_image = st.cfg.url(&format!(
-        "/og/t/{}/{}.png",
-        util::seg(&t.project_slug),
-        util::seg(&t.name)
-    ));
+    meta.og_image = st.cfg.url(&format!("/og{path}.png"));
     meta.og_image_alt = format!(
         "QED. {} in {}, verified on {}.",
         heading, t.project_name, verified_on
@@ -702,7 +760,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "dateModified": t.last_verified_at.as_ref().map(util::rfc3339),
                 "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
                 "about": module_field.as_ref().map(|f| serde_json::json!({"@type": "Thing", "name": f.0})),
-                "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&format!("/v/{v}"))})),
+                "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&qed_core::address::run_path(v))})),
                 "identifier": doi.as_ref().map(|d| format!("https://doi.org/{d}")),
                 "isAccessibleForFree": true
             },
@@ -743,7 +801,10 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         declined,
         fixture: t.fixture.unwrap_or(false),
         owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
-        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
+        repo: (
+            super::repository(&t.project_name, t.project_repo_url.as_deref()),
+            qed_core::address::project_path(&t.project_address),
+        ),
         verified_on,
         verified_iso: t
             .last_verified_at
@@ -777,7 +838,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .map(|c| util::short(c, 12))
             .unwrap_or_default(),
         commit,
-        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        run_href: t.verification_id.map(qed_core::address::run_path),
         runs: run_rows,
         module: t.module.clone(),
         module_field,
@@ -897,8 +958,7 @@ fn known_repo(pkg: &str) -> Option<String> {
 }
 
 fn first_sentence(doc: &str) -> String {
-    let d = doc.replace(['\n'], " ");
-    let d = d.replace("**", "").replace('`', "");
+    let d = util::doc_plain(doc);
     let end = d.find(". ").map(|i| i + 1).unwrap_or(d.len());
     util::clip(d[..end].trim(), 160)
 }
@@ -1131,12 +1191,22 @@ pub fn attr(s: &str) -> String {
 }
 
 /// The markdown form of a listed theorem's page, for MCP resources. `None` when not listed.
-pub async fn markdown_for(
-    st: &Shared,
-    project: &str,
-    name: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+/// The Markdown of the listed theorem whose page is at `path` (`/{address}/{name}`), or at the
+/// old `/t/{project}/{name}`, which MCP clients may still hold.
+pub async fn markdown_at(st: &Shared, path: &str) -> Result<Option<String>, sqlx::Error> {
+    let found = match path.strip_prefix("/t/") {
+        Some(old) => match old
+            .split_once('/')
+            .map(|(p, n)| (util::decode(p), util::decode(n)))
+        {
+            Some((Some(project), Some(name))) => {
+                theorems::detail(&st.db, &format!("{project}/{name}")).await?
+            }
+            _ => None,
+        },
+        None => at_path(st, path).await?,
+    };
+    let Some(t) = found else {
         return Ok(None);
     };
     if t.status != "verified" && t.status != "conditional" {

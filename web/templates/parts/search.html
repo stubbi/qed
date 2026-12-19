@@ -1,9 +1,10 @@
 {#- The one search field. site.js adds the suggestions to every input with data-suggest.
-    Set search_id, search_size ("main", "header" or "hero"), search_value and search_keep.
+    Set search_id, search_size ("main", "header" or "hero"), search_label, search_value and
+    search_keep.
     The copper home's HTML budget counts every byte here: tags are not indented. -#}
 {%- let hero = search_size == "hero" -%}
 <form class="{% if hero %}qs-search{% else %}sf sf-{{ search_size }}{% endif %}" action="/explore" method="get" role="search">
-{%- if hero %}<label class="qs-sr"{% else %}<label class="sr-only"{% endif %} for="{{ search_id }}">Search theorems</label><div class="{% if hero %}qs-input-wrap{% else %}sf-box{% endif %}"><input id="{{ search_id }}" name="q" type="search"{% if !search_value.is_empty() %} value="{{ search_value }}"{% endif %} placeholder="Search theorems" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" data-suggest
+{%- if hero %}<label class="qs-sr"{% else %}<label class="sr-only"{% endif %} for="{{ search_id }}">{{ search_label }}</label><div class="{% if hero %}qs-input-wrap{% else %}sf-box{% endif %}"><input id="{{ search_id }}" name="q" type="search"{% if !search_value.is_empty() %} value="{{ search_value }}"{% endif %} placeholder="{{ search_label }}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" data-suggest
 {%- if hero %}><span class="qs-example" aria-hidden="true"></span>
 {%- else %}><kbd class="sf-key" aria-hidden="true">/</kbd>{% endif %}</div>
 {%- for (k, v) in search_keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}

@@ -25,8 +25,8 @@ fn operation<'a>(doc: &'a Value, method: &str, path: &str) -> Option<(&'a Value,
                 .iter()
                 .zip(&got)
                 .all(|(w, g)| w.starts_with('{') || w == g);
-        // `{name}` takes the rest of a theorem path, dots and slashes included.
-        let rest = template.ends_with("{name}")
+        // `{name}` and `{path}` take the rest of a theorem path, dots and slashes included.
+        let rest = (template.ends_with("{name}") || template.ends_with("{path}"))
             && template.starts_with("/api/v1/theorems/")
             && got.len() >= want.len()
             && got[..want.len() - 1]
@@ -245,6 +245,12 @@ async fn answers_match_the_generated_schemas() {
     library_replays(&db.pool).await;
     let status: Value =
         serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert!(status["indexnow"]["queued"].is_i64(), "{status}");
+    assert!(status["indexnow"]["enabled"].is_boolean(), "{status}");
+    assert!(
+        status["indexnow"]["oldest_queued_seconds"].is_i64(),
+        "{status}"
+    );
     assert_eq!(
         status["library_replays"].as_array().map(Vec::len),
         Some(2),
@@ -282,6 +288,10 @@ async fn answers_match_the_generated_schemas() {
         get(&format!("/api/v1/theorems/{theorem}")),
         get(&format!("/api/v1/theorems/{unlisted}")),
         get("/api/v1/theorems/mathlib/Nat.no_such"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4/Nat.exists_infinite_primes"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4/Nat.no_such"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4"),
+        get("/api/v1/theorems/by-path/nobody/nothing/X"),
         get(&format!("/api/v1/verifications/{vid}")),
         get("/api/v1/verifications/not-a-uuid"),
         get(&format!("/api/v1/verifications/{vid}/files/no-such")),
@@ -660,6 +670,11 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
+        (
+            "get_theorem",
+            json!({"path": "/leanprover-community/mathlib4/Nat.exists_infinite_primes"}),
+        ),
+        ("get_theorem", json!({"project": project})),
         ("get_module", json!({"key": module_key})),
         (
             "resolve_package",
@@ -741,6 +756,24 @@ async fn answers_match_the_generated_schemas() {
                 );
             }
             "resolve_package" => assert_eq!(out["error"]["code"], "unavailable"),
+            // project without name: the error says what the tool takes.
+            "get_theorem" if args.get("name").is_none() && args.get("path").is_none() => {
+                assert_eq!(out["error"]["code"], "bad_request", "{out}");
+                assert!(
+                    out["error"]["next"]
+                        .as_str()
+                        .is_some_and(|n| n.contains("path")),
+                    "{out}"
+                );
+            }
+            "get_theorem" if args.get("path").is_some() => {
+                assert_ne!(res["isError"], true, "{tool} failed: {out}");
+                assert_eq!(out["name"], "Nat.exists_infinite_primes", "{out}");
+                assert_eq!(
+                    out["path"],
+                    "/leanprover-community/mathlib4/Nat.exists_infinite_primes"
+                );
+            }
             _ => assert_ne!(res["isError"], true, "{tool} failed: {out}"),
         }
     }
@@ -780,9 +813,13 @@ async fn answers_match_the_generated_schemas() {
         (
             "get_theorem",
             json!({"project": ["x"], "name": "y"}),
-            "project must be a string; it was an array.",
+            "project must be a string or null; it was an array.",
         ),
-        ("get_theorem", json!({"name": "y"}), "project is required."),
+        (
+            "get_theorem",
+            json!({"name": "y"}),
+            "get_theorem needs either path, or project and name together.",
+        ),
         (
             "search_theorems",
             json!({"status": "maybe"}),

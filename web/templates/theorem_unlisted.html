@@ -2,7 +2,7 @@
 {% block root %}qed-theorem{% endblock %}
 {% block main %}
     <header class="rc-head qa-gutter">
-      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}{% if let Some(u) = repo.1 %}<a href="{{ u }}">{{ repo.0 }}</a>{% else %}{{ repo.0 }}{% endif %} · Not listed</p>
+      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}<a href="{{ repo.1 }}">{{ repo.0 }}</a> · Not listed</p>
       <h1 class="rc-name">{{ name }}</h1>
       <p class="qa-lead">{{ status }}</p>
       {%- if let Some(r) = reason %}<p class="rc-note">The run recorded: {{ r }}</p>{% endif %}

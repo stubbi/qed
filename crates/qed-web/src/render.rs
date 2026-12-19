@@ -415,11 +415,13 @@ mod tests {
         let mut links = HashMap::new();
         links.insert(
             "Nat.Prime.two_le".to_string(),
-            "/t/mathlib/Nat.Prime.two_le".to_string(),
+            "/leanprover-community/mathlib4/Nat.Prime.two_le".to_string(),
         );
         let html = link_statement("theorem X : Nat.Prime.two_le ∧ a < b", &links, &[]);
         assert!(html.starts_with("<span class=\"kw\">theorem</span>"));
-        assert!(html.contains("<a href=\"/t/mathlib/Nat.Prime.two_le\">Nat.Prime.two_le</a>"));
+        assert!(html.contains(
+            "<a href=\"/leanprover-community/mathlib4/Nat.Prime.two_le\">Nat.Prime.two_le</a>"
+        ));
         assert!(html.contains("&lt;"));
         let short = link_statement("two_le", &links, &["Nat.Prime.two_le".to_string()]);
         assert!(short.contains("<a href="));

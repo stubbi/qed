@@ -57,7 +57,7 @@ enum Tok {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Term {
+pub(crate) enum Term {
     Atom(String),
     App(Box<Term>, Vec<Term>),
     Arrow(Box<Term>, Box<Term>),
@@ -76,15 +76,21 @@ enum Term {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Binder {
+pub(crate) struct Binder {
     /// `(`, `{`, `[`, `⦃`, or ` ` for a bare name.
-    open: char,
-    names: Vec<String>,
-    ty: Option<Term>,
+    pub(crate) open: char,
+    pub(crate) names: Vec<String>,
+    pub(crate) ty: Option<Term>,
 }
 
 /// `text` as QED's printer writes it, or `None` when it does not read as a term this knows.
 pub fn qed_form(text: &str) -> Option<String> {
+    Some(show(&parse(text)?, 0, true))
+}
+
+/// `text`, printed without notation and with full names, as a term, field notation on bound
+/// variables resolved; `None` when it does not read as a term this knows.
+pub(crate) fn parse(text: &str) -> Option<Term> {
     let toks = tokens(text)?;
     let mut p = Parser {
         toks: &toks,
@@ -95,8 +101,7 @@ pub fn qed_form(text: &str) -> Option<String> {
     if p.at != toks.len() {
         return None;
     }
-    let t = fields(t, &mut Vec::new());
-    Some(show(&t, 0, true))
+    Some(fields(t, &mut Vec::new()))
 }
 
 /// Bound variables in scope, innermost last, with the namespace of their type.

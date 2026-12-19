@@ -74,7 +74,10 @@ const MAX_BYTES: i64 = MAX_STATEMENT_BYTES as i64;
 /// Filters for a search.
 #[derive(Debug, Clone, Default)]
 pub struct Filters {
+    /// A project by its slug.
     pub project: Option<String>,
+    /// A project by its id.
+    pub project_id: Option<uuid::Uuid>,
     pub field: Option<Vec<String>>,
     pub status: Option<String>,
     /// First verified at or after this time.
@@ -204,6 +207,9 @@ fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
         )
         .push_bind(p.clone())
         .push(")");
+    }
+    if let Some(p) = filters.project_id {
+        b.push(" and t.project_id = ").push_bind(p);
     }
     if let Some(f) = &filters.field {
         b.push(" and t.fields && ").push_bind(f.clone());

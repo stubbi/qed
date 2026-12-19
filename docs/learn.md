@@ -214,7 +214,7 @@ alternative), the theorems it judged (`theorems`), the axioms of the file (`axio
 first message and the goal left. The sentence comes from a fixed table of how Lean's messages
 start (`crates/qed-web/src/lean_messages.rs`); a message outside it gets "Lean reported an error
 on line 3" and no guess. A registry trace's `verification` may be the address of a run page
-(`/v/{id}`) as well as its ID.
+(`/runs/{id}`) as well as its ID.
 
 The page shows every task shape. To see them all without adding tasks to the course, run a
 debug build with `QED_DEV_COURSE=crates/qed-web/tests/fixtures/course-shapes.json`; the browser
