@@ -3170,7 +3170,8 @@ fn a_reason_never_carries_a_signed_url() {
 }
 
 /// Runs nothing and lists what it is given. It refuses the run's volume, or each Job whose name
-/// ends with `refuse_jobs`, for lack of room, and records what it was asked to delete.
+/// ends with `refuse_jobs`, for lack of room (a quota's, or no node's with `no_node`), and records
+/// what it was asked to delete.
 #[derive(Default)]
 struct RoomCluster {
     listed: Vec<Labelled>,
@@ -3179,6 +3180,7 @@ struct RoomCluster {
     listings: std::sync::atomic::AtomicUsize,
     refuse_volume: bool,
     refuse_jobs: Option<&'static str>,
+    no_node: bool,
     oom_first_step: bool,
     successful_step_delay: Duration,
     jobs: Mutex<Vec<String>>,
@@ -3213,10 +3215,12 @@ impl Cluster for RoomCluster {
         if let Some(end) = self.refuse_jobs
             && name.ends_with(end)
         {
-            return Err(crate::room::NoRoom::new(
-                format!("the cluster refused {name}"),
-                Duration::ZERO,
-            )
+            let why = format!("the cluster refused {name}");
+            return Err(if self.no_node {
+                crate::room::NoRoom::for_no_node(why, Duration::ZERO)
+            } else {
+                crate::room::NoRoom::new(why, Duration::ZERO)
+            }
             .into());
         }
         if name.ends_with("-step") {
@@ -3442,18 +3446,20 @@ async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_e
     assert!(timings.attempts[1].job_elapsed_ms.is_some());
 }
 
-/// A retry with more than the step memory needs a node with that much free. Its refusal says how
-/// much, so that a library replay root counts it (ADR 0048); a retry within the step memory is
-/// refused as before.
+/// A retry with more than the step memory needs a node with that much free. When no node has it,
+/// its refusal says how much, so that a library replay root counts it (ADR 0048); a quota's
+/// refusal, and a retry within the step memory, are refused as before.
 #[tokio::test]
 async fn a_refused_retry_above_the_step_memory_says_how_much() {
-    for (retry_memory, memory, marked) in [
-        (Some(16 << 30), None, Some(16 << 30)),
-        (None, Some(2 << 30), None),
+    for (retry_memory, memory, no_node, marked) in [
+        (Some(16 << 30), None, true, Some(16 << 30)),
+        (Some(16 << 30), None, false, None),
+        (None, Some(2 << 30), true, None),
     ] {
         let (_root, _, _, exec, dir) = room_executor_with(
             RoomCluster {
                 refuse_jobs: Some("-0002-step"),
+                no_node,
                 oom_first_step: true,
                 ..Default::default()
             },
@@ -3470,7 +3476,8 @@ async fn a_refused_retry_above_the_step_memory_says_how_much() {
         };
         let error = watched.run(cmd, log).await.unwrap_err();
         let refusal = watched.refused().unwrap();
-        assert_eq!(refusal.retry_memory, marked);
+        assert_eq!(refusal.retry_memory, marked, "{no_node}");
+        assert_eq!(refusal.no_node, no_node);
         assert!(refusal.why.ends_with("-0002-step"), "{}", refusal.why);
         let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
         assert_eq!(timings.attempts.len(), 2);
