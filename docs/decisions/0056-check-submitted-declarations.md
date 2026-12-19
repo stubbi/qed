@@ -1,7 +1,8 @@
 # 0056: Check submitted declarations against the registry
 
-Status: accepted, 19 Dec 2026, by the owner (stubbi), with his answers to questions 1 to 7 of "For
-the owner". Revised the same day after review rounds 1 to 3 and for his decision on library images.
+Status: accepted, 19 Dec 2026, by the owner (stubbi), with the owner's answers to questions 1 to 7 of "For
+the owner". Revised the same day after review rounds 1 to 3 and for the owner's decision on library
+images.
 Touches verdict soundness and the trust boundary (decisions 1 to 8, 12 and 13), so a second
 reviewer reviewed it in every round, as AGENTS.md ("Architecture") requires.
 
@@ -59,15 +60,15 @@ re-check (decision 6).
 (lefttosolve.com). It must verify everything Left to Solve verified before: a cohort of 66,260
 Formal Conjectures pairs in environment `v4.33.1-fc-9097e2f9`. It must then handle Left to Solve's
 traffic "and even much faster than that (say 100x)", while staying "independent and bigger than
-that". The same day he set 3 hours as the target for checking all 66,260 pairs. Ten minutes would
-need about 150 cpx52 nodes under ADR 0055's single-use sandboxes (decision 10), so he accepted 3
-hours. On the same evening he said that Left to Solve will move off GitHub runners and send
+that". The same day the owner set 3 hours as the target for checking all 66,260 pairs. Ten minutes would
+need about 150 cpx52 nodes under ADR 0055's single-use sandboxes (decision 10), so the owner
+accepted 3 hours. On the same evening the owner said that Left to Solve will move off GitHub runners and send
 compiled exports to qedsquare.com, with QED feeding Left to Solve's profiles. That makes this path
 Left to Solve's main one.
 
 **The direction.** The owner's words, 19 Dec 2026: "we don't need compilation but only verification
 and once verified can add it to our registry again and use the registry as lookup for future
-verifications as well". Answering question 2 the same day, he added: "QED is a verification
+verifications as well". Answering question 2 the same day, the owner added: "QED is a verification
 service, not a compilation service and has always been so".
 
 **What a check costs today.** Measured on 19 Dec 2026:
@@ -954,7 +955,7 @@ refuses it. There is no mixed case of an entry that counts only in E beside one 
 ## For the owner
 
 The owner decided all seven questions on 19 Dec 2026 and accepted this record. Each question keeps
-the options and costs it stated, followed by his answer.
+the options and costs it stated, followed by the owner's answer.
 
 1. **Amend AGENTS.md principle 1. Decided on 19 Dec 2026.** This is the precondition of the whole
    record. Before, it read: "An entry is public only after a QED verification passed: a sandboxed
