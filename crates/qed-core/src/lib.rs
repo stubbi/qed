@@ -9,6 +9,7 @@ pub mod canonical;
 pub mod checks;
 #[cfg(feature = "db")]
 pub mod db;
+pub mod export_check;
 pub mod git;
 pub mod learn_rules;
 pub mod library_replay;
