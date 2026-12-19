@@ -103,6 +103,19 @@ pub fn settings(config: &Config, kube: Option<&JobSettings>) -> String {
         module_cache_secs: _,
         pisa_url: _,
         namespace: _,
+        // How many pair analyses run at once: when a run's analysis starts, not what it decides.
+        analyses_at_once: _,
+        // The lane holds runs for checks (scheduling); the memory a step of a small source run
+        // requests can end it in a fault, so it is in the key, as the Jobs' step memory is.
+        interactive:
+            crate::lane::Settings {
+                reserved: _,
+                step_memory: small_step_memory,
+            },
+        // Where a pair's exports are parsed, and the memory a child may use: a child that runs
+        // out of it ends the run in a fault.
+        analysis_in_child,
+        analysis_memory_bytes,
         // The environments themselves are in `environment`.
         registry_policy,
         environment_images,
@@ -168,7 +181,8 @@ pub fn settings(config: &Config, kube: Option<&JobSettings>) -> String {
          {comparator_derive_canary:?}|{warm_placement_canary:?}|{first_placement_spread:?}|\
          {pair_readers_prestage_canary:?}|{fast_terminal_poll_canary:?}|\
          {early_reader_seed_canary:?}|{}|{}|{default_environment:?}|{keep_exports_up_to:?}|\
-         {executor:?}|{sandbox:?}|{verify_image:?}|{runtime_class:?}|{jobs:?}",
+         {executor:?}|{sandbox:?}|{verify_image:?}|{runtime_class:?}|{jobs:?}|\
+         {small_step_memory:?}|{analysis_in_child:?}|{analysis_memory_bytes:?}",
         dependency_base_capture.is_some(),
         dependency_trial.is_some(),
     );

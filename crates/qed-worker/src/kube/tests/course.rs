@@ -91,6 +91,7 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
                 reference_sha256: reference_sha256.clone(),
                 executor: &sized,
                 blobs: &blobs,
+                analyzer: &qed_verify::pipeline::IN_PROCESS,
                 observer: &NoObserver,
                 work: s.dir.clone(),
                 run_id: "kube-course".into(),

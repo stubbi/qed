@@ -58,11 +58,20 @@ fn settings_bind_what_a_run_does_and_not_which_replica_runs_it() {
         &config(&[
             ("QED_WORKER_ID", "another"),
             ("DATABASE_URL", "postgresql://elsewhere/qed"),
+            ("QED_INTERACTIVE_RESERVED_RUNS", "2"),
+            ("QED_ANALYSES_AT_ONCE", "7"),
         ]),
         None,
     );
     assert_eq!(base, replica);
     assert_ne!(base, settings(&config(&[("QED_SANDBOX", "none")]), None));
+    for changed in [
+        ("QED_ANALYSIS", "in-process"),
+        ("QED_ANALYSIS_MEMORY_MIB", "512"),
+        ("QED_STEP_MEMORY_BY_ENVIRONMENT", "off"),
+    ] {
+        assert_ne!(base, settings(&config(&[changed]), None), "{changed:?}");
+    }
     assert_ne!(
         base,
         settings(&config(&[("QED_DEFAULT_ENVIRONMENT", "other")]), None)
