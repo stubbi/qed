@@ -1,0 +1,125 @@
+name: Bench small check latency
+
+# One-off measurement on this branch only (bench/small-check-latency): where the time of one
+# small QED check goes, natively (Docker runc) and under the pinned gVisor (runsc), and runsc
+# checkpoint and restore of a Lean process that already imported its environment. Not for main.
+on:
+  push:
+    branches: [bench/small-check-latency]
+
+permissions:
+  contents: read
+
+env:
+  # Production's pins on 19 Dec 2026 (stubbi/cloud deploy/apps/qed).
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:2d769da48d24010aa266464c0761ae69e55c98726f996d48e829c5bce662207b
+  ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  ENVID: v4.33.1-fc-9097e2f9
+  OMA_COMMIT: c5b018afd2a6c6baf681fa5e05026e7411676a27
+  OMA_PROOF: proofs/mo-288037.lean
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo mkdir -p /mnt/b/ckpt /mnt/b/rootfs /mnt/b/scratch && sudo chown -R "$(id -u)" /mnt/b
+          df -h / /mnt; free -g; nproc
+      - name: Install runsc and the timer
+        run: bash scripts/bench/small-check/setup.sh "$RUNNER_TEMP/out"
+      - name: Pull the verifier image
+        run: |
+          docker pull -q "$VERIFY"
+          c=$(docker create "$VERIFY" true)
+          docker export "$c" | sudo tar -x -C /mnt/b/rootfs
+          docker rm "$c"
+          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src "/mnt/b/rootfs/opt/env/$ENVID"
+      - name: Course check phases, native and runsc
+        timeout-minutes: 90
+        run: python3 scripts/bench/small-check/bench.py core --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/core" --reps 3
+      - name: Checkpoint and restore a warm core process
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: python3 scripts/bench/small-check/bench.py cr --label core --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/core" --parallel 4
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/bench/small-check/bench.py summary --out "$RUNNER_TEMP/out/core" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/out/machine.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: small-check-core
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+
+  fc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo mkdir -p /mnt/b/ckpt /mnt/b/rootfs /mnt/b/scratch /mnt/b/env && sudo chown -R "$(id -u)" /mnt/b
+          df -h / /mnt; free -g; nproc
+      - name: Install runsc and the timer
+        run: bash scripts/bench/small-check/setup.sh "$RUNNER_TEMP/out"
+      - name: Pull the verifier and the library
+        run: |
+          set -eux
+          docker pull -q "$VERIFY"
+          c=$(docker create "$VERIFY" true)
+          docker export "$c" | sudo tar -x -C /mnt/b/rootfs
+          docker rm "$c"
+          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src "/mnt/b/rootfs/opt/env/$ENVID"
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          cat "/mnt/b/env/$ENVID/library.json"
+          du -sh "/mnt/b/env/$ENVID"
+          df -h / /mnt
+      - name: Fetch the Formal Conjectures solution
+        run: |
+          set -eux
+          git init -q /mnt/b/oma
+          git -C /mnt/b/oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT"
+          git -C /mnt/b/oma update-ref refs/heads/bench FETCH_HEAD
+          git -C /mnt/b/oma symbolic-ref HEAD refs/heads/bench
+          git -C /mnt/b/oma show HEAD:lean-toolchain || true
+          proof="$OMA_PROOF"
+          if ! git -C /mnt/b/oma cat-file -e "HEAD:$proof"; then
+            proof=$(git -C /mnt/b/oma ls-tree -l HEAD proofs/ | awk '$5 ~ /\.lean$/ {print $4, $5}' | sort -n | head -1 | cut -d' ' -f2)
+          fi
+          mkdir -p "/mnt/b/oma/$(dirname "$proof")"
+          git -C /mnt/b/oma show "HEAD:$proof" > "/mnt/b/oma/$proof"
+          echo "PROOF=$proof" >> "$GITHUB_ENV"
+          wc -c "/mnt/b/oma/$proof"; head -40 "/mnt/b/oma/$proof"
+      - name: Formal Conjectures phases, native and runsc
+        timeout-minutes: 100
+        run: python3 scripts/bench/small-check/bench.py fc --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --reps 2
+      - name: Checkpoint and restore a process with Mathlib and FC imported
+        if: ${{ !cancelled() }}
+        timeout-minutes: 40
+        run: python3 scripts/bench/small-check/bench.py cr --label fc --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/bench/small-check/bench.py summary --out "$RUNNER_TEMP/out/fc" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/out/machine.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: small-check-fc
+          path: ${{ runner.temp }}/out
+          retention-days: 14
