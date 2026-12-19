@@ -74,11 +74,18 @@ pub struct Job {
     pub claimed: Option<std::time::Instant>,
 }
 
+/// The priority of a verify job that a person waits for at the screen: a course check, or a draft
+/// sent from the workspace, the API or the MCP server (`native::enqueue`). A priority below zero
+/// marks a job interactive. Batch work is queued at zero or more, from 50 for an operator's
+/// `submit-project` to 300 for a sweep job; the registry's at 100. `prioritize-batch` takes 0 to
+/// 1000. Interactive jobs are claimed first, except for one turn of batch work ([`BATCH_TURN`]).
+pub const INTERACTIVE_PRIORITY: i32 = -100;
+
 #[derive(Debug, Clone)]
 pub struct NewJob<'a> {
     pub kind: &'a str,
     pub payload: Value,
-    /// Lower runs first.
+    /// Lower runs first; below zero is [`INTERACTIVE_PRIORITY`]'s band.
     pub priority: i32,
     pub idempotency_key: Option<String>,
     pub run_after: Option<DateTime<Utc>>,
@@ -137,7 +144,7 @@ pub async fn enqueue_new(pool: &PgPool, job: NewJob<'_>) -> anyhow::Result<(Uuid
 
 /// Claim the next ready job of one of `kinds` and cost `classes` for `worker`, with a lease of
 /// `lease_secs`. Cheaper classes go first at equal priority, so one large project never holds up
-/// the small ones.
+/// the small ones. Interactive jobs go first ([`INTERACTIVE_PRIORITY`]).
 pub async fn claim(
     pool: &PgPool,
     worker: &str,
@@ -158,6 +165,23 @@ async fn lock_claim(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// Whether batch verify work goes before interactive work in this claim: no batch verify job
+/// runs, and the verify job that ended last was interactive (SQL, a boolean). Otherwise
+/// interactive jobs go first. A stream of interactive jobs then keeps batch work at no run for at
+/// most the one interactive job that ends next, and an interactive job waits for at most one
+/// batch job to end. Batch work that cannot be claimed leaves the slot to interactive work. The
+/// end is the job's, not its run's: a job can end without a run, and a fault retried is no end.
+/// The running verify jobs are few, and the last end is one backward read of `jobs_verify_ended`.
+pub const BATCH_TURN: &str = "select not exists (
+        select 1 from jobs where state = 'running' and kind = 'verify' and priority >= 0)
+    and coalesce((select priority < 0 from jobs
+                  where kind = 'verify' and state in ('done', 'failed') and finished_at is not null
+                  order by finished_at desc limit 1), false)";
+
+async fn batch_turn(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(BATCH_TURN).fetch_one(&mut **tx).await
 }
 
 // Choose the eligible queue before scanning it. When verify jobs cannot be claimed, the extra
@@ -183,14 +207,16 @@ macro_rules! claim_sql {
 
 const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
-/// A job that takes up a suspended run. It goes before every other job of its classes, within the
-/// same budget: it can be adopted only until `QED_ADOPT_SECS` after its worker stopped, and its
-/// run holds its volume and step Jobs until then (ADR 0053).
+const CLAIM_BATCH: &str = claim_sql!("and priority >= 0");
+/// A job that takes up a suspended run. It goes before every other job of its classes,
+/// interactive ones too, within the same budget: it can be adopted only until `QED_ADOPT_SECS`
+/// after its worker stopped, and its run holds its volume and step Jobs until then (ADR 0053).
 pub(crate) const CLAIM_RESUME: &str = claim_sql!("and resume_run is not null");
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
-/// run ([`claim_group`]). `None` sets no budget. Other kinds are claimed either way.
+/// run ([`claim_group`]). `None` sets no budget. Other kinds are claimed either way. On batch
+/// work's turn ([`BATCH_TURN`]) a batch job goes first, and an interactive one when there is none.
 pub async fn claim_within(
     pool: &PgPool,
     worker: &str,
@@ -216,7 +242,8 @@ pub async fn claim_within(
         }
         None => true,
     };
-    // A job that takes up a suspended run is a verify job, and goes first within the budget.
+    // A job that takes up a suspended run is a verify job, and goes first within the budget:
+    // before interactive work, and on batch work's turn too.
     if within
         && let Some(row) = sqlx::query(CLAIM_RESUME)
             .bind(worker)
@@ -229,18 +256,26 @@ pub async fn claim_within(
         tx.commit().await?;
         return claimed_job(Some(row), asked);
     }
-    let statement = if within {
-        CLAIM_ANY
+    let statements: &[&str] = if !within {
+        &[CLAIM_WITHOUT_VERIFY]
+    } else if kinds.iter().any(|k| k == "verify") && batch_turn(&mut tx).await? {
+        &[CLAIM_BATCH, CLAIM_ANY]
     } else {
-        CLAIM_WITHOUT_VERIFY
+        &[CLAIM_ANY]
     };
-    let row = sqlx::query(statement)
-        .bind(worker)
-        .bind(kinds)
-        .bind(lease_secs as f64)
-        .bind(classes)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let mut row = None;
+    for &statement in statements {
+        row = sqlx::query(statement)
+            .bind(worker)
+            .bind(kinds)
+            .bind(lease_secs as f64)
+            .bind(classes)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if row.is_some() {
+            break;
+        }
+    }
     tx.commit().await?;
     claimed_job(row, asked)
 }
@@ -1557,6 +1592,80 @@ mod tests {
         assert_eq!((resumed.id, resumed.resume_run), (id, Some(run)));
     }
 
+    /// A job that takes up a suspended run goes before a check a person waits for, by both claim
+    /// paths, and on batch work's turn too: its run holds its volume and step Jobs only until
+    /// `QED_ADOPT_SECS` after its worker stopped. The check goes next.
+    #[tokio::test]
+    async fn a_resumed_run_goes_before_interactive_work() {
+        for (elastic, batch_turn) in [(false, false), (false, true), (true, false), (true, true)] {
+            let Some(pool) = crate::db::testdb::pool().await else {
+                eprintln!("DATABASE_URL not set; skipped");
+                return;
+            };
+            let jobs = verify_jobs(&pool, &["resumes"]).await;
+            let (candidate, id) = jobs[0];
+            let run = Uuid::new_v4();
+            crate::db::runs::create_run(&pool, run, Some(candidate), Some(id), "pair", "qed", "e")
+                .await
+                .unwrap();
+            sqlx::query("update runs set state = 'suspended', suspended_at = now() where id = $1")
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update jobs set resume_run = $2, run_after = now(), cost_class = 'S' where id = $1",
+            )
+            .bind(id)
+            .bind(run)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut check = NewJob::new("verify", json!({"via": "native", "course": true}));
+            check.cost_class = "S";
+            check.priority = INTERACTIVE_PRIORITY;
+            let check = enqueue(&pool, check).await.unwrap();
+            if batch_turn {
+                // The verify job that ended last was interactive, and no batch job runs.
+                sqlx::query(
+                    "insert into jobs (kind, state, priority, finished_at)
+                     values ('verify', 'done', $1, now())",
+                )
+                .bind(INTERACTIVE_PRIORITY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let claim = || async {
+                if elastic {
+                    let classes = ElasticClasses::new(&std::collections::BTreeMap::from([
+                        ("S".into(), 1),
+                        ("M".into(), 6),
+                    ]))
+                    .unwrap();
+                    claim_elastic(&pool, "w", &["verify".into()], &classes, 60, Some(3))
+                        .await
+                        .unwrap()
+                        .map(|c| c.job)
+                } else {
+                    claim_within(&pool, "w", &["verify".into()], &["S".into()], 60, Some(3))
+                        .await
+                        .unwrap()
+                }
+            };
+            let first = claim().await.unwrap();
+            assert_eq!(
+                (first.id, first.resume_run),
+                (id, Some(run)),
+                "elastic {elastic}, batch turn {batch_turn}"
+            );
+            if !elastic {
+                // The S class has one slot in the elastic claim, which the resumed run holds.
+                assert_eq!(claim().await.unwrap().id, check);
+            }
+        }
+    }
+
     /// An expiry that uses an attempt does not resume the job's run: the next attempt is a run of
     /// its own (ADR 0025, decision 4).
     #[tokio::test]
@@ -2658,3 +2767,6 @@ mod tests {
 
 #[cfg(test)]
 mod elastic_tests;
+
+#[cfg(test)]
+mod interactive_tests;

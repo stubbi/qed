@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use anyhow::ensure;
 use sqlx::{PgPool, Postgres};
 
-use super::{Job, lock_claim};
+use super::{Job, batch_turn, lock_claim};
 
 /// Immutable positive class reservations for one elastic worker deployment.
 /// Omitted or zero classes remain parked. Only the S verify class can borrow.
@@ -70,13 +70,15 @@ pub struct ElasticClaim {
     pub borrowed: bool,
 }
 
-// One bounded index range per allowed class/kind. Do not sort or walk the
-// backlog of a class without a reservation. The skip-locked rows retain the
-// established queue's row lock semantics, including concurrent completion and
-// job updates. Keep priority ordering within each class. The oldest ready
-// class candidate comes first across classes, so a room smaller than the sum
-// of reservations cannot keep the older class behind new higher-priority
-// arrivals in another class. At most 4 * 3 candidate rows are locked per claim transaction.
+// One bounded index range per allowed class/kind and priority band ($5 to $6).
+// Do not sort or walk the backlog of a class without a reservation. The
+// skip-locked rows retain the established queue's row lock semantics, including
+// concurrent completion and job updates. Keep priority ordering within each
+// class. The oldest ready class candidate comes first across classes, so a room
+// smaller than the sum of reservations cannot keep the older class behind new
+// higher-priority arrivals in another class. Interactive jobs are a band of
+// their own, taken before or after batch work ([`super::BATCH_TURN`]). At most
+// 4 * 3 candidate rows are locked per take, and a claim makes at most four takes.
 const ELASTIC_CLAIM: &str = "
     update jobs set state = 'running', locked_by = $1, locked_at = statement_timestamp(),
                     lease_expires_at = statement_timestamp() + make_interval(secs => $3),
@@ -93,6 +95,7 @@ const ELASTIC_CLAIM: &str = "
                 from jobs j
                 where j.state = 'queued' and j.run_after <= statement_timestamp()
                   and j.cost_class = classes.cost_class and j.kind = kinds.kind
+                  and j.priority between $5 and $6
                 order by j.priority, j.run_after, j.id
                 for update skip locked
                 limit 1
@@ -110,22 +113,43 @@ const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_gro
         count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
      from jobs where state = 'running' group by cost_class";
 
+/// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
+/// batch work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Band {
+    Interactive,
+    Batch,
+}
+
+impl Band {
+    fn priorities(self) -> (i32, i32) {
+        match self {
+            Band::Interactive => (i32::MIN, -1),
+            Band::Batch => (0, i32::MAX),
+        }
+    }
+}
+
 async fn take(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     worker: &str,
     kinds: &[String],
     classes: &[String],
     lease_secs: i64,
+    band: Band,
     asked: std::time::Instant,
 ) -> anyhow::Result<Option<Job>> {
     if kinds.is_empty() || classes.is_empty() {
         return Ok(None);
     }
+    let (low, high) = band.priorities();
     let row = sqlx::query(ELASTIC_CLAIM)
         .bind(worker)
         .bind(kinds)
         .bind(lease_secs as f64)
         .bind(classes)
+        .bind(low)
+        .bind(high)
         .fetch_optional(&mut **tx)
         .await?;
     super::claimed_job(row, asked)
@@ -137,6 +161,9 @@ async fn take(
 /// of the configured total and the current global room budget, including an
 /// expired lease until the existing reaper releases it. Unbounded room still
 /// keeps the configured global cap. Other work only uses its reservation.
+/// Interactive verify jobs ([`super::INTERACTIVE_PRIORITY`]) go before batch
+/// work of every class, in the same way, except on batch work's turn
+/// ([`super::BATCH_TURN`]).
 /// Callers must separately limit their local task count to total_slots().
 pub async fn claim_elastic(
     pool: &PgPool,
@@ -187,7 +214,8 @@ pub async fn claim_elastic(
         .map(|(class, _)| class.clone())
         .collect();
     // A job that takes up a suspended run goes first, within its class's reservation and the room
-    // budget (ADR 0053): it is a verify job, which `eligible` names only within the budget.
+    // budget (ADR 0053): it is a verify job, which `eligible` names only within the budget. It
+    // goes before interactive work, and on batch work's turn too.
     let resumed = if reserved.is_empty() {
         None
     } else {
@@ -199,40 +227,75 @@ pub async fn claim_elastic(
             .fetch_optional(&mut *tx)
             .await?
     };
-    let claim = if let Some(job) = super::claimed_job(resumed, asked)? {
-        Some(ElasticClaim {
-            job,
-            borrowed: false,
-        })
-    } else if let Some(job) = take(&mut tx, worker, &eligible, &reserved, lease_secs, asked).await?
-    {
-        Some(ElasticClaim {
-            job,
-            borrowed: false,
-        })
-    } else if within_room
-        && classes.slots.contains_key("S")
-        && !reserved.iter().any(|c| c == "S")
-        && kinds.iter().any(|k| k == "verify")
-    {
-        take(
-            &mut tx,
-            worker,
-            &["verify".into()],
-            &["S".into()],
-            lease_secs,
-            asked,
-        )
-        .await?
-        .map(|job| ElasticClaim {
-            job,
-            borrowed: true,
-        })
-    } else {
-        None
-    };
+    let mut claim = super::claimed_job(resumed, asked)?.map(|job| ElasticClaim {
+        job,
+        borrowed: false,
+    });
+    if claim.is_none() {
+        let verify = within_room && kinds.iter().any(|k| k == "verify");
+        let borrow =
+            verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
+        let bands = if verify && batch_turn(&mut tx).await? {
+            [Band::Batch, Band::Interactive]
+        } else {
+            [Band::Interactive, Band::Batch]
+        };
+        let only_verify = ["verify".to_string()];
+        for band in bands {
+            // Only verify jobs are interactive.
+            let wanted: &[String] = match band {
+                Band::Interactive if verify => &only_verify,
+                Band::Interactive => &[],
+                Band::Batch => &eligible,
+            };
+            claim = take_or_borrow(
+                &mut tx, worker, wanted, &reserved, borrow, lease_secs, band, asked,
+            )
+            .await?;
+            if claim.is_some() {
+                break;
+            }
+        }
+    }
     tx.commit().await?;
     Ok(claim)
+}
+
+/// A job of `kinds` in `band` within the `reserved` classes, else, when `borrow`, a small
+/// verification in an idle slot.
+async fn take_or_borrow(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    worker: &str,
+    kinds: &[String],
+    reserved: &[String],
+    borrow: bool,
+    lease_secs: i64,
+    band: Band,
+    asked: std::time::Instant,
+) -> anyhow::Result<Option<ElasticClaim>> {
+    if let Some(job) = take(tx, worker, kinds, reserved, lease_secs, band, asked).await? {
+        return Ok(Some(ElasticClaim {
+            job,
+            borrowed: false,
+        }));
+    }
+    if !borrow {
+        return Ok(None);
+    }
+    let job = take(
+        tx,
+        worker,
+        &["verify".into()],
+        &["S".into()],
+        lease_secs,
+        band,
+        asked,
+    )
+    .await?;
+    Ok(job.map(|job| ElasticClaim {
+        job,
+        borrowed: true,
+    }))
 }
 
 #[cfg(test)]
@@ -241,7 +304,8 @@ mod tests {
     use serde_json::Value;
 
     // Test the exact claim statement against a large ready tie, parked backlog
-    // and a no-room non-verify claim on the production indexes.
+    // and a no-room non-verify claim on the production indexes. The interactive
+    // band reads only its own few jobs, before the batch backlog of each class.
     #[tokio::test]
     async fn elastic_claims_only_read_eligible_index_ranges() -> anyhow::Result<()> {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -264,12 +328,20 @@ mod tests {
             super::super::NewJob::new("sweep", serde_json::json!({})),
         )
         .await?;
+        sqlx::query(
+            "insert into jobs (kind, state, cost_class, priority)
+             select 'verify', 'queued', 'S', -100 from generate_series(1, 3)",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query("analyze jobs").execute(&pool).await?;
-        for (kinds, classes) in [
-            (&["sweep"][..], &["M", "L", "S"][..]),
-            (&["verify"][..], &["M", "L", "S"][..]),
+        for (kinds, classes, band) in [
+            (&["sweep"][..], &["M", "L", "S"][..], Band::Batch),
+            (&["verify"][..], &["M", "L", "S"][..], Band::Batch),
+            (&["verify"][..], &["M", "L", "S"][..], Band::Interactive),
         ] {
             let mut tx = pool.begin().await?;
+            let (low, high) = band.priorities();
             let plan: Value = sqlx::query_scalar(&format!(
                 "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
             ))
@@ -277,6 +349,8 @@ mod tests {
             .bind(kinds)
             .bind(60.0)
             .bind(classes)
+            .bind(low)
+            .bind(high)
             .fetch_one(&mut *tx)
             .await?;
             let root = &plan[0]["Plan"];
@@ -286,10 +360,12 @@ mod tests {
             let candidate_buffers = candidates["Shared Hit Blocks"].as_u64().unwrap()
                 + candidates["Shared Read Blocks"].as_u64().unwrap();
             eprintln!(
-                "elastic eligible index ranges {kinds:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
+                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
             );
+            // The interactive band may also be read along `jobs_ready`: either way, few blocks.
             assert!(
-                plan.to_string().contains("jobs_ready_class_kind_ordered"),
+                band == Band::Interactive
+                    || plan.to_string().contains("jobs_ready_class_kind_ordered"),
                 "{plan}"
             );
             assert!(

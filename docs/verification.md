@@ -1724,6 +1724,34 @@ first 20 times that uses no attempt ("When the worker stops"). Verify jobs are l
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
 
+### Interactive checks
+
+A person waits at the screen for some runs: a course check, and a draft sent from the
+workspace, the API or the MCP server. `native::enqueue` queues their verify jobs at
+`jobs::INTERACTIVE_PRIORITY` (-100). When the same draft is sent again before its verdict, any
+queued verify job of it becomes interactive, its own or one a sweep queued; a sweep that verifies
+a draft with its verdict again stays batch work. The fault sweep (`retry_faults`) queues a
+draft's next attempt as batch work: nobody is known to watch it, since a learner's check stays
+open until its page is read again, and a draft that always faults would otherwise take a slot
+ahead of new checks on every sweep. A priority below zero marks a job interactive. Batch work is queued at zero or more, from
+50 for an operator's `submit-project` to 300 for a sweep job; the registry's at 100.
+`prioritize-batch` takes 0 to 1000. Course checks were queued at 300 until 19 Dec 2026, behind
+every ready registry job. With about three runs at once and 25 batch runs an hour, a learner
+waited 2,070 s and more. Migration 0438 moved the ones still queued to -100.
+
+The elastic claim takes a ready interactive job before batch work of every class, and lends it an
+idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first
+within its own class. One rule keeps batch work going: when no batch verify job runs and the
+verify job that ended last was interactive, batch work goes first for that claim
+(`jobs::BATCH_TURN`, read along `jobs_verify_ended`). The job's end counts, not its run's: a job
+can end without a run, and a fault that is tried again is no end. A stream of checks therefore
+keeps batch work at no run for at most the one check that ends next, and a check waits for at most
+one batch job to end. With a room of one run, checks and batch work alternate. No slot is kept
+empty for checks: one idle slot of about three would cost the registry a third of its runs.
+The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
+batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
+against a room of one and of three runs.
+
 ### Elastic small jobs
 
 The optional `QED_ELASTIC_SMALL_CLASSES=on` uses the same class counts as reservations and
@@ -1731,15 +1759,16 @@ one task pool whose size is their sum (at most 4096 configured slots). It change
 path. A ready job within its positive class reservation comes before any borrowed slot.
 All running jobs of that class count against the reservation, including non-verify work.
 Inside each class the order is priority, ready time, then stable job ID. Across classes the
-oldest ready class candidate goes first. This keeps newer work in another class from
+oldest ready class candidate goes first. Interactive jobs are taken as a band of their own, before
+batch work ("Interactive checks"). This keeps newer work in another class from
 continually replacing older ready class candidates when the cluster has less room than the
 sum of reservations. Priority still governs work within a class.
 
 If no reservable job can be leased, a ready S verification may borrow an idle slot. No
 other class or job kind can borrow. Larger jobs reclaim the next available slots
 non-preemptively: a newly queued M or L job can wait for an already borrowed S
-verification to finish, but another S job cannot borrow ahead of it. The worker never
-cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
+verification to finish, but another S batch job cannot borrow ahead of it. An interactive one
+can. The worker never cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
 slot. All running verify jobs across workers, including unreleased expired leases, count
 against the smaller of configured total slots and the current room budget. When room
 is unread, there are no new verify leases; when room is unknown or unbounded, the

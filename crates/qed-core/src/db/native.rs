@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::db::jobs::INTERACTIVE_PRIORITY;
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +127,9 @@ pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Er
         .await
 }
 
+/// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
+/// screen, so its verify job is interactive (`jobs::INTERACTIVE_PRIORITY`), and so is any queued
+/// verify job of a draft sent again before its verdict.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
@@ -158,14 +162,29 @@ pub async fn enqueue(
     .await?;
 
     let key = format!("{project_id}/{}", revision.id());
-    if let Some(id) = sqlx::query_scalar(
-        "select id from candidates where source_id = 'native' and external_id = $1 and owner_id = $2",
+    if let Some((id, state)) = sqlx::query_as::<_, (Uuid, String)>(
+        "select id, state from candidates
+         where source_id = 'native' and external_id = $1 and owner_id = $2",
     )
     .bind(&key)
     .bind(owner.id)
     .fetch_optional(&mut *tx)
     .await?
     {
+        // Sent again before its verdict: whichever verify job the draft waits for is interactive
+        // now, its own or one a sweep queued after a fault (`retry_faults`). A draft with its
+        // verdict waits for nothing, so a sweep that verifies it again stays batch work.
+        if matches!(state.as_str(), "new" | "queued" | "running" | "fault") {
+            sqlx::query(
+                "update jobs set priority = $2, updated_at = now()
+                 where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1
+                   and priority > $2",
+            )
+            .bind(id.to_string())
+            .bind(INTERACTIVE_PRIORITY)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         return Ok((id, false));
     }
@@ -191,11 +210,12 @@ pub async fn enqueue(
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "insert into jobs (kind, payload, idempotency_key, cost_class)
-         values ('verify', $1, $2, 'S')",
+        "insert into jobs (kind, payload, idempotency_key, cost_class, priority)
+         values ('verify', $1, $2, 'S', $3)",
     )
     .bind(json!({"candidate":id,"via":"native"}))
     .bind(format!("verify:{id}:native"))
+    .bind(INTERACTIVE_PRIORITY)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
