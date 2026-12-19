@@ -282,17 +282,7 @@ pub(crate) async fn inspect<'a>(
             .values()
             .map(|(e, _, _)| e.toolchain.as_str())
             .collect();
-        let why = match toolchain {
-            Some(t) => format!(
-                "QED has no environment for {}; it checks {}",
-                t.trim(),
-                have.join(", ")
-            ),
-            None => format!(
-                "QED could not tell which Lean toolchain this needs; it checks {}",
-                have.join(", ")
-            ),
-        };
+        let why = unserved_reason(toolchain, &have);
         registry::skip_candidate_input(&app.pool, input, &why).await?;
         jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
@@ -1229,11 +1219,38 @@ pub(crate) async fn wait_for_room(
     Ok(())
 }
 
+/// Why a candidate was skipped for want of an environment. The worker has no public origin, so
+/// the link is the path on the site where the reason is shown.
+fn unserved_reason(toolchain: Option<&str>, have: &[&str]) -> String {
+    let have = have.join(", ");
+    match toolchain {
+        Some(t) => format!(
+            "QED has no environment for {}; it checks {have}. See /toolchains for how a release is added.",
+            t.trim()
+        ),
+        None => format!(
+            "QED could not tell which Lean toolchain this needs; it checks {have}. See /toolchains for how a release is added."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::room::NoRoom;
     use qed_verify::local::{Command, Outcome};
+
+    #[test]
+    fn the_skip_reason_names_the_releases_and_links_the_toolchains_page() {
+        let have = ["leanprover/lean4:v4.36.0", "leanprover/lean4:v4.37.0"];
+        assert_eq!(
+            unserved_reason(Some(" leanprover/lean4:v4.99.0 "), &have),
+            "QED has no environment for leanprover/lean4:v4.99.0; it checks leanprover/lean4:v4.36.0, leanprover/lean4:v4.37.0. See /toolchains for how a release is added."
+        );
+        assert!(
+            unserved_reason(None, &have).ends_with("See /toolchains for how a release is added.")
+        );
+    }
 
     /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's
     /// statement timer. The connection from such an attempt must not return to the pool.

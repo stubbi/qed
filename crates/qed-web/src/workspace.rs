@@ -14,7 +14,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::ApiError;
-use crate::native::api_error;
+use crate::native::{api_error, api_error_at};
 use crate::pages::{Chrome, Meta, PageError, html_status};
 use crate::ratelimit;
 use crate::state::{AppState, Shared};
@@ -335,7 +335,7 @@ pub(crate) async fn push(
         Ok(revision) => {
             native::enqueue(&state.db, &owner, form.project.trim(), &revision, "native")
                 .await
-                .map_err(api_error)
+                .map_err(|e| api_error_at(&state.cfg.origin, e))
         }
         Err(error) => Err(error),
     };

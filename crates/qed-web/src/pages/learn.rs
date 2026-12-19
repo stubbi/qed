@@ -1449,15 +1449,17 @@ pub async fn submit(
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,
-        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain)) => {
+        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain(_))) => {
             tracing::error!(toolchain = %c.toolchain, "learn: QED has no environment for the course's toolchain");
+            let (message, next) =
+                crate::native::unsupported_toolchain_copy(&c.toolchain, &st.cfg.origin);
             return fail(
                 &st,
                 &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                "QED cannot check this course's Lean version right now.",
-                "Try again later; the Lean playground works meanwhile.",
+                &message,
+                &next,
             );
         }
         Err(err) => {

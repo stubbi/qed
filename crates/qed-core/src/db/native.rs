@@ -17,7 +17,7 @@ pub enum Error {
     #[error("name must contain 2 to 39 lowercase letters, numbers or single hyphens")]
     InvalidName,
     #[error("QED has no environment for the pinned Lean release")]
-    UnsupportedToolchain,
+    UnsupportedToolchain(String),
     #[error("QED could not find that draft for this account")]
     DraftMissing,
     #[error("only the latest passing verification of this revision can be published")]
@@ -242,7 +242,9 @@ pub async fn enqueue_at(
         tx.rollback().await?;
         crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), via)
             .await?;
-        return Err(Error::UnsupportedToolchain);
+        return Err(Error::UnsupportedToolchain(
+            revision.toolchain().trim().to_string(),
+        ));
     }
 
     let id: Uuid = sqlx::query_scalar(
@@ -683,7 +685,7 @@ mod tests {
         let revision = Revision::new(unserved.into(), "theorem t : True := trivial".into(), None)?;
         for _ in 0..2 {
             let refused = enqueue(&pool, &owner, "proj", &revision, "native").await;
-            assert!(matches!(refused, Err(Error::UnsupportedToolchain)));
+            assert!(matches!(refused, Err(Error::UnsupportedToolchain(t)) if t == unserved));
         }
         let rows: Vec<(String, Option<Uuid>, String)> =
             sqlx::query_as("select toolchain, account_id, via from toolchain_demand")

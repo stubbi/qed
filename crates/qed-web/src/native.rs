@@ -75,6 +75,41 @@ fn unauthenticated() -> ApiError {
     error
 }
 
+/// `api_error` for a handler that knows the site's origin, so an unsupported toolchain links
+/// to the absolute `/toolchains` page.
+pub(crate) fn api_error_at(origin: &str, error: native::Error) -> ApiError {
+    match error {
+        native::Error::UnsupportedToolchain(toolchain) => {
+            let (message, next) = unsupported_toolchain_copy(&toolchain, origin);
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_toolchain",
+                message,
+                next,
+            )
+        }
+        other => api_error(other),
+    }
+}
+
+/// What to tell someone who pinned a Lean release QED does not check. Demand is recorded for a
+/// release or a release candidate only, so only those are promised a count.
+pub(crate) fn unsupported_toolchain_copy(toolchain: &str, origin: &str) -> (String, String) {
+    use qed_core::db::toolchains::{ToolchainKind, classify};
+    let (toolchain, kind) = classify(toolchain);
+    let message = match kind {
+        ToolchainKind::Unsupported(reason) => format!("QED does not check {toolchain}: {reason}."),
+        _ => format!(
+            "QED does not check {} yet. Your request counts toward adding it.",
+            crate::util::lean_version(&toolchain)
+        ),
+    };
+    let next = format!(
+        "See {origin}/toolchains for the releases QED checks and how many more accounts this one needs."
+    );
+    (message, next)
+}
+
 pub(crate) fn api_error(error: native::Error) -> ApiError {
     use native::Error::*;
     match error {
@@ -82,12 +117,15 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
             "The project name is invalid.",
             "Use 2 to 39 lowercase letters, numbers or single hyphens.",
         ),
-        UnsupportedToolchain => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unsupported_toolchain",
-            "QED has no environment for the pinned Lean release.",
-            "Choose a supported Lean release and save a new revision.",
-        ),
+        UnsupportedToolchain(toolchain) => {
+            let (message, next) = unsupported_toolchain_copy(&toolchain, "");
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_toolchain",
+                message,
+                next,
+            )
+        }
         DraftMissing => ApiError::not_found(
             "QED could not find this draft.",
             "Open a draft created by the current account.",
@@ -181,7 +219,7 @@ pub(crate) async fn push_reply(
     }
     let (id, created) = native::enqueue(&state.db, owner, project, revision, "native")
         .await
-        .map_err(api_error)?;
+        .map_err(|e| api_error_at(&state.cfg.origin, e))?;
     Ok((draft_reply(state, owner.id, id).await?, created))
 }
 
@@ -502,4 +540,42 @@ pub(crate) async fn download(
         HeaderValue::from_static(r#"attachment; filename="proof.qed.json""#),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsupported_toolchain_copy as copy;
+
+    const ORIGIN: &str = "https://qedsquare.com";
+    const NEXT: &str = "See https://qedsquare.com/toolchains for the releases QED checks and how many more accounts this one needs.";
+
+    #[test]
+    fn a_release_or_candidate_is_told_the_request_counts() {
+        let (m, n) = copy("leanprover/lean4:v4.99.0", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check Lean 4.99.0 yet. Your request counts toward adding it."
+        );
+        assert_eq!(n, NEXT);
+        let (m, _) = copy(" leanprover/lean4:v4.99.0-rc1 ", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check Lean 4.99.0-rc1 yet. Your request counts toward adding it."
+        );
+    }
+
+    #[test]
+    fn a_nightly_or_fork_is_not_promised_a_count() {
+        let (m, n) = copy("leanprover/lean4-nightly:nightly-2026-01-01", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check leanprover/lean4-nightly:nightly-2026-01-01: nightly toolchains are not served."
+        );
+        assert_eq!(n, NEXT);
+        let (m, _) = copy("someone/lean4:v4.1.0", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check someone/lean4:v4.1.0: only leanprover/lean4 releases are served."
+        );
+    }
 }
