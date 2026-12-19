@@ -293,20 +293,55 @@ async fn what_a_person_follows_is_announced() {
     )
     .await
     .unwrap();
-    let c: Uuid = sqlx::query_scalar(
-        "insert into candidates (source_id, external_id, kind, payload, state)
-         values ('s', 'x', 'build', '{}', 'queued') returning id",
+    let candidate = |name: &'static str, visibility: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "insert into candidates (source_id, external_id, kind, payload, state, visibility)
+                 values ('s', $1, 'build', '{}', 'queued', $2) returning id",
+            )
+            .bind(name)
+            .bind(visibility)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let c = candidate("x", "private").await;
+    let public = candidate("y", "public").await;
+    let mut l = listen(&pool, CHECK_CHANNEL).await;
+    // Its interactive verify job is claimed, and its state changes.
+    let job = enqueue(
+        &pool,
+        NewJob {
+            priority: INTERACTIVE_PRIORITY,
+            cost_class: "S",
+            ..NewJob::new("verify", json!({"candidate": c}))
+        },
     )
-    .fetch_one(&pool)
     .await
     .unwrap();
-    let mut l = listen(&pool, CHECK_CHANNEL).await;
+    assert!(heard(&mut l, c, Duration::from_millis(300)).await.is_none());
+    let claimed = claim_interactive(&pool, "w", 60, Some(1)).await.unwrap();
+    assert_eq!(claimed.map(|c| c.job.id), Some(job));
+    assert!(heard(&mut l, c, Duration::from_secs(5)).await.is_some());
     sqlx::query("update candidates set state = 'running' where id = $1")
         .bind(c)
         .execute(&pool)
         .await
         .unwrap();
     assert!(heard(&mut l, c, Duration::from_secs(5)).await.is_some());
+    // Batch work's candidates are public: nobody follows them at the screen.
+    sqlx::query("update candidates set state = 'running' where id = $1")
+        .bind(public)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        heard(&mut l, public, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
     // The same state again is no change.
     sqlx::query("update candidates set state = 'running', reason = 'x' where id = $1")
         .bind(c)

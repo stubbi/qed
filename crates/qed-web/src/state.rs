@@ -36,6 +36,9 @@ pub struct AppState {
     pub course: Arc<crate::course::Course>,
     /// How often a page that follows a live run asks for its steps.
     pub live_poll: Duration,
+    /// The checks and drafts the database announced as changed, for the streams that follow them
+    /// (`crate::live`).
+    pub changes: Arc<crate::live::Changes>,
     /// Sign-in with GitHub, when the App's credentials are configured.
     pub github: Option<Arc<dyn crate::identity::GitHub>>,
     /// Sign-in with an email code, when a mail service is configured.
@@ -115,6 +118,7 @@ impl AppState {
             dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             course: Arc::new(crate::course::Course::for_site()),
             live_poll: Duration::from_secs(5),
+            changes: Arc::default(),
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
