@@ -18,14 +18,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: c
+          # The kernel's default limit of memory maps per process, as on a node that sets none.
+          - group: e
+            map_count: '65530'
             cases: >-
-              runsc:lc:@214..231
-              runc:lc:@214..231
-          - group: d
+              runsc:lc:@224..231
+              runsc:lc:FormalConjectures.ErdosProblems.«231»
+              runc:lc:@224..231
+          # Ubuntu's, as on the runner.
+          - group: f
+            map_count: '1048576'
             cases: >-
-              runsc:l4:@214..231
-              runsc:lc:@184..246
+              runsc:lc:@224..231
+              runsc:lc:FormalConjectures.ErdosProblems.«231»
     env:
       VERIFY: ghcr.io/stubbi/qed-verify@sha256:bdc5b1190c2571bf497f44a31fdd1146b98eeacbab55659d9d89a9236f436009
       ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
@@ -98,6 +103,9 @@ jobs:
         env:
           CASES: ${{ matrix.cases }}
           CASE_SECONDS: '1800'
+          MAP_COUNT: ${{ matrix.map_count }}
         run: |
+          sudo sysctl -w "vm.max_map_count=$MAP_COUNT"
+          # Root reads the maps of the sandbox's processes.
           # shellcheck disable=SC2086 # one argument per case
-          python3 scripts/bench/replay-runsc/measure.py /mnt/b/out "$VERIFY" "/mnt/b/env/$ENVID" "$ENVID" $CASES
+          sudo -E python3 scripts/bench/replay-runsc/measure.py /mnt/b/out "$VERIFY" "/mnt/b/env/$ENVID" "$ENVID" $CASES

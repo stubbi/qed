@@ -102,6 +102,24 @@ def modules_of(env_dir, module):
             if first.encode() <= n.encode() <= last.encode()]
 
 
+def maps(cg):
+    """The most memory mappings any process of the cgroup has, and that process's name."""
+    most = (0, "")
+    try:
+        pids = (cg / "cgroup.procs").read_text().split()
+    except OSError:
+        return most
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/maps", "rb") as f:
+                n = sum(1 for _ in f)
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            continue
+        most = max(most, (n, name))
+    return most
+
+
 def run(out, image, env_dir, env_id, case, i):
     runtime, kernel, module = case.split(":", 2)
     modules = modules_of(env_dir, module)
@@ -134,6 +152,9 @@ def run(out, image, env_dir, env_id, case, i):
     peak = {}
     series = []
     last_print = -10.0
+    last_maps = -10.0
+    vmas = (0, "")
+    most_vmas = (0, "")
     timed_out = False
     while True:
         try:
@@ -141,6 +162,10 @@ def run(out, image, env_dir, env_id, case, i):
         except OSError:
             break
         t = time.monotonic() - t0
+        if t - last_maps >= 3:
+            last_maps = t
+            vmas = maps(cg)
+            most_vmas = max(most_vmas, vmas)
         for k, v in s.items():
             peak[k] = max(peak.get(k, 0), v)
         series.append({"t": round(t, 1), **s})
@@ -149,7 +174,7 @@ def run(out, image, env_dir, env_id, case, i):
             print(f"  {tag} t={t:6.0f}s demand={s['demand']/GIB:6.2f} anon={s.get('anon',0)/GIB:5.2f} "
                   f"shmem={s.get('shmem',0)/GIB:5.2f} swap={s['swap']/GIB:5.2f} "
                   f"file={s.get('file',0)/GIB:5.2f} kernel={s.get('kernel',0)/GIB:5.2f} "
-                  f"current={s['current']/GIB:5.2f}", flush=True)
+                  f"current={s['current']/GIB:5.2f} maps={vmas[0]} ({vmas[1]})", flush=True)
         if sh("docker", "inspect", "-f", "{{.State.Running}}", name) != "true":
             break
         if t > SECONDS:
@@ -167,7 +192,9 @@ def run(out, image, env_dir, env_id, case, i):
     r = {"case": case, "runtime": runtime, "kernel": kernel, "module": module,
          "modules": len(modules),
          "container_exit": int(code), "kernel_exit": kexit, "timed_out": timed_out,
-         "wall_s": round(wall, 1), "cgroup": str(cg),
+         "wall_s": round(wall, 1), "cgroup": str(cg), "max_maps": most_vmas[0],
+         "max_maps_process": most_vmas[1],
+         "max_map_count": int(Path("/proc/sys/vm/max_map_count").read_text()),
          "peak_gib": {k: round(v / GIB, 3) for k, v in sorted(peak.items())},
          "last_status": status[-1] if status else None, "log_tail": log}
     (out / f"series-{tag}.json").write_text(json.dumps(series))
@@ -188,21 +215,16 @@ def main():
             print(f"case {case} failed: {e}", flush=True)
             results.append({"case": case, "error": str(e)})
     (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
-    lines = ["| Case | Exit | Wall s | anon+shmem+swap GiB | anon | shmem | file | kernel | memory.peak | VmHWM (last) |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Case | Modules | Exit | Wall s | anon+shmem+swap GiB | anon | shmem | file | kernel | memory.peak | Most maps (process) | max_map_count |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in results:
         if "error" in r:
-            lines.append(f"| {r['case']} | error: {r['error'][:80]} | | | | | | | | |")
+            lines.append(f"| {r['case']} | | error: {r['error'][:80]} | | | | | | | | | |")
             continue
         p = r["peak_gib"]
-        hwm = ""
-        if r["last_status"]:
-            parts = r["last_status"].split()
-            if "VmHWM:" in parts:
-                hwm = parts[parts.index("VmHWM:") + 1]
-        lines.append(f"| {r['case']} | {r['kernel_exit']}/{r['container_exit']}{' timeout' if r['timed_out'] else ''} "
+        lines.append(f"| {r['case']} | {r['modules']} | {r['kernel_exit']}/{r['container_exit']}{' timeout' if r['timed_out'] else ''} "
                      f"| {r['wall_s']} | {p.get('demand')} | {p.get('anon')} | {p.get('shmem')} | {p.get('file')} "
-                     f"| {p.get('kernel')} | {p.get('peak')} | {hwm} kB |")
+                     f"| {p.get('kernel')} | {p.get('peak')} | {r['max_maps']} ({r['max_maps_process']}) | {r['max_map_count']} |")
     table = "\n".join(lines)
     print(table)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
