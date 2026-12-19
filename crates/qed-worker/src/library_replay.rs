@@ -480,7 +480,7 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
 /// The memory of `row`'s last attempt, and why the root gets one more attempt, or `None`: only a
 /// fault with no attempt left that the worker does not split, whose last attempt faulted for want
 /// of memory alone (out of memory, exit code 128, or no room in the cluster, never a time limit),
-/// with less memory than an attempt may have now (ADR 0048, decision 4). Each such attempt asks
+/// with less memory than an attempt may have now (ADR 0048, decision 11). Each such attempt asks
 /// for the most (`ReplayTuning::memory_for`), so a root that faults again is stuck until the most
 /// rises again.
 fn reopen_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option<(u64, String)> {

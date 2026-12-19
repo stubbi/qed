@@ -187,9 +187,9 @@ Three facts follow.
    fault.
 
    A fault is tried again after a backoff, three attempts in all, and then stays, unless it is
-   given one more for more memory (decision 11). A root the
-   cluster had no room for waits without using an attempt. A run of a root can also be cut off
-   without a record for a reason outside the root, an interruption:
+   given one more for more memory (decision 11). A root the cluster had no room for waits without
+   using an attempt. A run of a root can also be cut off without a record for a reason outside
+   the root, an interruption:
    - its worker is told to stop (a deploy, SIGTERM) and puts the root back;
    - its worker is killed, and the next takes the root over when the lease runs out, or, if the
      next replays the image under other kernels, puts the root back, so that the reaper frees
@@ -228,11 +228,12 @@ Three facts follow.
    restarts' cause to be fixed, and runs with `shared` roots of a few minutes (decision 6).
 
    A failed root stops the replay: no run in the image can list, no other root runs, and the job
-   loops leave it no room. A root that faulted on each of its three attempts and is not split
-   (decision 8), or given one more (decision 11), is stuck: no set can cover the plan without it under this key, so the held verify
-   jobs run without one (decision 7). Since 19 Dec 2026 the other roots still run, so that one
-   pass finds every root that does not pass instead of one per key; before, the replay ended
-   there. Its rows stay, and a later plan whose roots coincide (another `N` or mode) reuses them.
+   loops leave it no room. A root that faulted on each of its attempts, and is neither split
+   (decision 8) nor given one more (decision 11), is stuck: no set can cover the plan without it
+   under this key, so the held verify jobs run without one (decision 7). Since 19 Dec 2026 the
+   other roots still run, so that one pass finds every root that does not pass instead of one per
+   key; before, the replay ended there. Its rows stay, and a later plan whose roots coincide
+   (another `N` or mode) reuses them.
 
    Each wait for room since a root's last record doubles the one before, from a minute up to 15
    minutes (`db::library_replay::MAX_ROOM_WAIT_SECS`), and the record starts the waits again. A
