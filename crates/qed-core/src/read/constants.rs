@@ -513,7 +513,7 @@ fn group(rows: &[(String, String, i64)], listed: f64, mentions: &[Mention]) -> R
             .or_default()
             .push((n.as_str(), *c));
     }
-    let mut groups: Vec<(Vec<String>, f64, i64)> = Vec::new();
+    let mut candidates: Vec<Vec<(&str, i64)>> = Vec::new();
     for m in mentions {
         let mut found: Vec<(&str, i64)> = match m {
             Mention::Exact(names) => {
@@ -546,24 +546,35 @@ fn group(rows: &[(String, String, i64)], listed: f64, mentions: &[Mention]) -> R
         };
         found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         found.dedup();
-        let left = MAX_NAMES - groups.iter().map(|g| g.0.len()).sum::<usize>();
+        found.truncate(PER_MENTION);
+        if !found.is_empty() && !candidates.iter().any(|c| same_names(c, &found)) {
+            candidates.push(found);
+        }
+    }
+    // The budget of names goes to the rarest mentions first, so that common words a query starts
+    // with leave room for a rare constant it names later. A stable sort keeps ties in query order.
+    let named = |g: &[(&str, i64)]| g.iter().map(|x| x.1).sum::<i64>();
+    let weight = |named: i64| (1.0 + listed / named.max(1) as f64).ln();
+    candidates.sort_by(|a, b| weight(named(b)).total_cmp(&weight(named(a))));
+    let mut groups: Vec<(Vec<String>, f64, i64)> = Vec::new();
+    let mut left = MAX_NAMES;
+    for mut found in candidates {
         if left == 0 {
             break;
         }
-        found.truncate(PER_MENTION.min(left));
-        if found.is_empty() {
-            continue;
-        }
-        let named: i64 = found.iter().map(|x| x.1).sum();
+        found.truncate(left);
+        left -= found.len();
+        let n = named(&found);
         let mut names: Vec<String> = found.iter().map(|x| x.0.to_string()).collect();
         names.sort();
-        if groups.iter().any(|g| g.0 == names) {
-            continue;
-        }
-        let weight = (1.0 + listed / named.max(1) as f64).ln();
-        groups.push((names, weight, named));
+        groups.push((names, weight(n), n));
     }
     Resolved { groups }
+}
+
+/// Whether two groups stand for the same constants.
+fn same_names(a: &[(&str, i64)], b: &[(&str, i64)]) -> bool {
+    a.len() == b.len() && b.iter().all(|x| a.iter().any(|y| y.0 == x.0))
 }
 
 #[cfg(test)]
@@ -684,6 +695,25 @@ mod tests {
         let names: usize = r.groups.iter().map(|g| g.0.len()).sum();
         assert_eq!(names, MAX_NAMES);
         assert_eq!(r.groups.len(), MAX_NAMES / PER_MENTION);
+    }
+
+    #[test]
+    fn rare_constants_are_kept_before_common_words() {
+        // Ten common words, each the last part of 64 constants, then one rare constant.
+        let mut rows = vec![("Nat.Prime".to_string(), "prime".to_string(), 5)];
+        let mut words = Vec::new();
+        for w in 0..10 {
+            let word = format!("zq{}", ('a'..='z').nth(w).unwrap().to_string().repeat(2));
+            for c in 0..64 {
+                rows.push((format!("N{c}.{word}"), word.clone(), 1000 + c));
+            }
+            words.push(word);
+        }
+        let m = mentions(&format!("{} Nat.Prime", words.join(" ")));
+        let r = group(&rows, 100_000.0, &m);
+        assert_eq!(r.groups[0].0, ["Nat.Prime"], "{r:?}");
+        let names: usize = r.groups.iter().map(|g| g.0.len()).sum();
+        assert_eq!(names, MAX_NAMES);
     }
 
     #[test]
