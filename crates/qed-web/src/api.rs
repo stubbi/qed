@@ -1662,6 +1662,55 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
     })
 }
 
+/// Every Lean release QED serves or was asked for. Shared with MCP.
+pub async fn toolchains_json(st: &AppState) -> Result<r::ToolchainList, ApiError> {
+    use qed_core::read::toolchains::{self as tc, State};
+    let rows = tc::list(&st.db).await?;
+    Ok(r::ToolchainList {
+        toolchains: rows
+            .into_iter()
+            .map(|t| r::ToolchainItem {
+                toolchain: t.toolchain,
+                version: t.version,
+                state: match t.state {
+                    State::Serving => r::ToolchainState::Serving,
+                    State::Onboarding => r::ToolchainState::Onboarding,
+                    State::Requested => r::ToolchainState::Requested,
+                    State::Dormant => r::ToolchainState::Dormant,
+                    State::Unsupported => r::ToolchainState::Unsupported,
+                },
+                reason: t.reason,
+                kernel_profile: t.kernel_profile,
+                kernels: t
+                    .kernels
+                    .into_iter()
+                    .map(|k| r::KernelItem {
+                        name: k.name,
+                        version: k.version,
+                        family: k.family,
+                        counts: k.counts,
+                        own: k.own,
+                    })
+                    .collect(),
+                accounts_asking: t.accounts_asking,
+                accounts_needed: t.accounts_needed,
+                listed: t.listed,
+                last_run: t
+                    .last_run
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            })
+            .collect(),
+        wanted_at_accounts: tc::WANTED_AT_ACCOUNTS,
+        window_days: tc::WINDOW_DAYS,
+        min_account_age_days: tc::MIN_ACCOUNT_AGE_DAYS,
+    })
+}
+
+/// `GET /api/v1/toolchains`
+pub async fn list_toolchains(State(st): State<Shared>) -> ApiResult {
+    ok(toolchains_json(&st).await?)
+}
+
 /// `GET /api/v1/fields`
 pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     ok(fields_json(&st).await?)

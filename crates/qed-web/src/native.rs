@@ -18,6 +18,97 @@ use crate::state::{AppState, Shared};
 
 pub(crate) struct Owner(pub(crate) native::Account);
 
+/// A JSON body and its bytes. A body that does not parse is still read for the toolchains it
+/// pins, so a refused nightly or fork is recorded as demand (ADR 0052). The rejection is the one
+/// `Json` gives, so the reply does not change.
+pub(crate) struct JsonWithBytes<T> {
+    pub(crate) json: Result<Json<T>, JsonRejection>,
+    pub(crate) bytes: axum::body::Bytes,
+}
+
+impl<S, T> axum::extract::FromRequest<S> for JsonWithBytes<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::body::{Body, Bytes};
+        // The body limit and the content type are read from these again by `Json`.
+        let headers = req.headers().clone();
+        let extensions = req.extensions().clone();
+        let bytes = match Bytes::from_request(req, state).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(Self {
+                    json: Err(e.into()),
+                    bytes: Bytes::new(),
+                });
+            }
+        };
+        let mut again = axum::extract::Request::new(Body::from(bytes.clone()));
+        *again.headers_mut() = headers;
+        *again.extensions_mut() = extensions;
+        Ok(Self {
+            json: Json::from_request(again, state).await,
+            bytes,
+        })
+    }
+}
+
+/// At most this many toolchains of one refused body are recorded.
+const MAX_REFUSED_TOOLCHAINS: usize = 10;
+
+/// Record the toolchains of a refused body that QED would never serve, a nightly or a fork,
+/// read at `pointer` in the body or, with `items`, in each element of its `items`. Validation
+/// refuses those strings before any enqueue, so this is where their demand is kept. A lost ask
+/// is logged and the refusal stands.
+pub(crate) async fn record_refused_toolchains(
+    state: &AppState,
+    body: &[u8],
+    items: bool,
+    pointer: &str,
+    account: Uuid,
+    via: &str,
+) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let found: Vec<&Value> = if items {
+        value["items"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i.pointer(pointer)).collect())
+            .unwrap_or_default()
+    } else {
+        value.pointer(pointer).into_iter().collect()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for toolchain in found.into_iter().filter_map(Value::as_str) {
+        if seen.insert(toolchain.trim()) && seen.len() <= MAX_REFUSED_TOOLCHAINS {
+            record_refused_toolchain(state, toolchain, account, via).await;
+        }
+    }
+}
+
+/// Record `toolchain` as demand when it is one QED would never serve. `record_demand` keeps only
+/// strings with a toolchain's shape. Anything else is left to the path that refuses it.
+pub(crate) async fn record_refused_toolchain(
+    state: &AppState,
+    toolchain: &str,
+    account: Uuid,
+    via: &str,
+) {
+    use qed_core::db::toolchains::{ToolchainKind, classify, record_demand};
+    let (trimmed, kind) = classify(toolchain);
+    if !matches!(kind, ToolchainKind::Unsupported(_)) {
+        return;
+    }
+    if let Err(e) = record_demand(&state.db, &trimmed, Some(account), via).await {
+        tracing::warn!(error = %e, toolchain = %trimmed, "recording toolchain demand failed");
+    }
+}
+
 impl FromRequestParts<Shared> for Owner {
     type Rejection = ApiError;
 
@@ -75,6 +166,47 @@ fn unauthenticated() -> ApiError {
     error
 }
 
+/// `api_error` for a handler that knows the site's origin, so an unsupported toolchain links
+/// to the absolute `/toolchains` page.
+pub(crate) fn api_error_at(origin: &str, error: native::Error) -> ApiError {
+    match error {
+        native::Error::UnsupportedToolchain(toolchain) => {
+            let (message, next) = unsupported_toolchain_copy(&toolchain, origin);
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_toolchain",
+                message,
+                next,
+            )
+        }
+        other => api_error(other),
+    }
+}
+
+/// What to tell someone who pinned a Lean release QED does not check. The request is recorded
+/// either way, but it counts only from an account old enough, so the reply states the rule rather
+/// than promising a count. A nightly or a fork is never wanted, so it is told only where to look.
+pub(crate) fn unsupported_toolchain_copy(toolchain: &str, origin: &str) -> (String, String) {
+    use qed_core::db::toolchains::{ToolchainKind, classify};
+    use qed_core::read::toolchains::{MIN_ACCOUNT_AGE_DAYS, WANTED_AT_ACCOUNTS, WINDOW_DAYS};
+    let (toolchain, kind) = classify(toolchain);
+    let see = format!("See {origin}/toolchains for the releases QED checks.");
+    match kind {
+        ToolchainKind::Unsupported(reason) => {
+            (format!("QED does not check {toolchain}: {reason}."), see)
+        }
+        _ => (
+            format!(
+                "QED does not check {} yet. QED recorded your request.",
+                crate::util::lean_version(&toolchain)
+            ),
+            format!(
+                "{see} A release is wanted when {WANTED_AT_ACCOUNTS} accounts at least {MIN_ACCOUNT_AGE_DAYS} days old ask for it within {WINDOW_DAYS} days."
+            ),
+        ),
+    }
+}
+
 pub(crate) fn api_error(error: native::Error) -> ApiError {
     use native::Error::*;
     match error {
@@ -82,12 +214,15 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
             "The project name is invalid.",
             "Use 2 to 39 lowercase letters, numbers or single hyphens.",
         ),
-        UnsupportedToolchain => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unsupported_toolchain",
-            "QED has no environment for the pinned Lean release.",
-            "Choose a supported Lean release and save a new revision.",
-        ),
+        UnsupportedToolchain(toolchain) => {
+            let (message, next) = unsupported_toolchain_copy(&toolchain, "");
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_toolchain",
+                message,
+                next,
+            )
+        }
         DraftMissing => ApiError::not_found(
             "QED could not find this draft.",
             "Open a draft created by the current account.",
@@ -152,9 +287,23 @@ pub(crate) async fn push(
     State(state): State<Shared>,
     Owner(owner): Owner,
     Path(project): Path<String>,
-    body: Result<Json<Revision>, JsonRejection>,
+    body: JsonWithBytes<Revision>,
 ) -> Result<Response, ApiError> {
-    let Json(revision) = body.map_err(body_error)?;
+    let revision = match body.json {
+        Ok(Json(revision)) => revision,
+        Err(rejection) => {
+            // A refused body counts against the same hourly limit as an accepted one before
+            // anything is recorded.
+            let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
+            if !limit.allowed {
+                return Err(ApiError::limited(&limit, "draft uploads an hour"));
+            }
+            let (bytes, id) = (&body.bytes, owner.id);
+            record_refused_toolchains(&state, bytes, false, "/source/toolchain", id, "native")
+                .await;
+            return Err(body_error(rejection));
+        }
+    };
     let (body, created) = push_reply(&state, &owner, &project, &revision).await?;
     let status = if created {
         StatusCode::ACCEPTED
@@ -179,9 +328,9 @@ pub(crate) async fn push_reply(
     if !limit.allowed {
         return Err(ApiError::limited(&limit, "draft uploads an hour"));
     }
-    let (id, created) = native::enqueue(&state.db, owner, project, revision)
+    let (id, created) = native::enqueue(&state.db, owner, project, revision, "native")
         .await
-        .map_err(api_error)?;
+        .map_err(|e| api_error_at(&state.cfg.origin, e))?;
     Ok((draft_reply(state, owner.id, id).await?, created))
 }
 
@@ -502,4 +651,47 @@ pub(crate) async fn download(
         HeaderValue::from_static(r#"attachment; filename="proof.qed.json""#),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsupported_toolchain_copy as copy;
+
+    const ORIGIN: &str = "https://qedsquare.com";
+    const SEE: &str = "See https://qedsquare.com/toolchains for the releases QED checks.";
+
+    #[test]
+    fn a_release_or_candidate_is_told_the_request_is_recorded_and_the_rule() {
+        let (m, n) = copy("leanprover/lean4:v4.99.0", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check Lean 4.99.0 yet. QED recorded your request."
+        );
+        assert_eq!(
+            n,
+            format!(
+                "{SEE} A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+            )
+        );
+        let (m, _) = copy(" leanprover/lean4:v4.99.0-rc1 ", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check Lean 4.99.0-rc1 yet. QED recorded your request."
+        );
+    }
+
+    #[test]
+    fn a_nightly_or_fork_is_not_promised_a_count() {
+        let (m, n) = copy("leanprover/lean4-nightly:nightly-2026-01-01", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check leanprover/lean4-nightly:nightly-2026-01-01: nightly toolchains are not served."
+        );
+        assert_eq!(n, SEE);
+        let (m, _) = copy("someone/lean4:v4.1.0", ORIGIN);
+        assert_eq!(
+            m,
+            "QED does not check someone/lean4:v4.1.0: only leanprover/lean4 releases are served."
+        );
+    }
 }

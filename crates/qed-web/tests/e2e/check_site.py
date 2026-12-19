@@ -134,7 +134,7 @@ def production_pages(request):
         "home": "/", "revision": release, "theorem-connections": f"{release}/theorems/{proof}",
         "explore": "/explore", "search": f"/explore?q={proof}", "statement": "/search?mode=statement",
         "workspace-sign-in": "/workspace", "connect": "/connect", "about": "/about", "press": "/press",
-        "not-found": "/no/such/page",
+        "toolchains": "/toolchains", "not-found": "/no/such/page",
     }
 
 
@@ -158,8 +158,8 @@ else:
         "explore-search": "/explore?q=prime",
         "explore-filtered": "/explore?q=prime&field=mathematics/arithmetic&status=verified&sort=used",
         "explore-empty": "/explore?q=zzqqxxnothing", "run": run, "workspace-sign-in": "/workspace",
-        "connect": "/connect", "about": "/about", "press": "/press", "not-found": "/no/such/page",
-        "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
+        "connect": "/connect", "about": "/about", "press": "/press", "toolchains": "/toolchains",
+        "not-found": "/no/such/page", "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
         "theorem-pair": first("/lefttosolve2", "/t/"),
         "learn": "/learn/lean-4-from-scratch", "learn-episode": "/learn/lean-4-from-scratch/1.2",
         "learn-task": "/learn/lean-4-from-scratch/1.2/1",
