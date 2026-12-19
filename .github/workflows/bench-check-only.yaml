@@ -1,0 +1,44 @@
+# One-off measurement, no gate: what ADR 0056's check-only path will face (its Work step 1,
+# docs/measurements/check-only-work1.md). It reads Left to Solve's public repository, QED's public
+# API and production's verifier and library images, and changes nothing. It runs when dispatched,
+# and on a push to a branch other than main that changes its own files.
+name: Bench check-only
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: full, or discover (the API's and the repository's shapes only)
+        type: choice
+        options: [full, discover]
+        default: full
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/bench-check-only.yaml
+      - scripts/bench/check-only/**
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit of the 66,260-pair Left to Solve batch (ADR 0045).
+  OMA_COMMIT: 44812125158ab5f428fa97e5b8f7c693a711495a
+  MODE: ${{ inputs.mode || (contains(github.event.head_commit.message, '[discover]') && 'discover') || 'full' }}
+
+jobs:
+  discover:
+    if: ${{ inputs.mode == 'discover' || contains(github.event.head_commit.message, '[discover]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shapes of the API and the repository
+        run: python3 scripts/bench/check-only/bench.py discover --out "$RUNNER_TEMP/out" --commit "$OMA_COMMIT"
