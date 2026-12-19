@@ -327,8 +327,10 @@ section does not settle.
 
 ### Colour tokens
 
-The stylesheet defines each colour once, in `:root` or in the document shell `.qd`. Rules use the
-variable, never the value. The hero keeps its own scoped `--qs-*` values.
+Colours are custom properties of `:root` and of the document shell `.qd`. Rules use the variable,
+never the value. The hero keeps its own scoped `--qs-*` values. Older names in `:root` (`--paper`,
+`--ink-3`, `--line`, `--accent`) hold the same values as the shell's; new rules use the names below.
+The avatar discs and the activity grid are palettes of their own and may share a value with a token.
 
 | Token | Value | Use |
 | --- | --- | --- |
@@ -345,7 +347,7 @@ variable, never the value. The hero keeps its own scoped `--qs-*` values.
 | `--control` | `#69675f` | Borders of buttons and fields; 3:1 against the page |
 | `--light`, `--light-ink` | `#f3f0e8`, `#201d18` | Search fields, primary actions, chosen tags; hover `#fff` |
 | `--qa-focus` (accent) | `#e6c18e` | Focus ring, active tab, conditional status, error border |
-| `--good`, `--bad`, `--warn` | `#b5d6b2`, `#f1b5a9`, `#e6c18e` | Verdict words and marks only |
+| `--good`, `--bad`, `--warn` | `#b5d6b2`, `#f1b5a9`, `#e6c18e` | Verdict and result words and marks |
 | `--hl` | `rgba(230,193,142,.3)` | Marked query words, the targeted log line |
 
 ### Shape
@@ -387,7 +389,7 @@ inside the tab for tabs. Hover underlines text links, fills outlined controls wi
 | Kind | Pages | Head |
 | --- | --- | --- |
 | Display document | About, Connect your agent, Press | Label, title `clamp(40px, 5.3vw, 68px)`, lead 21 px; 86 px above and 89 px below, 55 and 45 px on phones |
-| Interior page | Workspace, statement search, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px on phones |
+| Interior page | Workspace, statement search, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
 | Record | Theorem, run, published proof, proof graph | Owner and repository as the label, the name in JetBrains Mono `clamp(22px, 3vw, 34px)`, the evidence line |
 | Identity column | Profiles, their lists, the signed-in home | No page title; the name in the side column at 26 px |
 | Course | Learn | As [Learn](#learn) records |
@@ -403,8 +405,11 @@ The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
   uses `--qa-surface`, a `--qa-rule` border and 3 px.
 - Tabs: 44 px tall, 14 px, weight 600; inactive in muted ink, the active one in ink with a 2 px
   accent underline, on a 1 px rule. Each tab has its own address.
-- Tags and pills: 12 px text, 1 px 8 px padding, 2 px radius, a `--control-line` border; a
-  claimed or chosen state is light.
+- Filter tags and chips are compact controls: 32 px, 13 px text, a `--control-line` border, 2 px
+  radius; a chosen tag is light.
+- Labels that only state a fact (**Claimed**, **Not claimed yet**, a course's facts) are 12 to
+  13 px text in a 2 px box with a `--control-line` border; **Claimed** is light. A fixture's label
+  takes the warning colour for its border and words.
 - Notices: an error or a step that needs attention is a 3 px box with a 1 px accent border; a
   note in the flow of a record has a 2 px accent bar on the left.
 - Disclosures fold secondary material under `details` with a plus sign that becomes a minus.

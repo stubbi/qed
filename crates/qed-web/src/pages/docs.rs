@@ -220,3 +220,13 @@ pub async fn page_markdown(
         None,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_modified_date_is_shown_as_a_date() {
+        // A typo in DOCS_MODIFIED would show the raw text and break the JSON-LD's date.
+        assert!(chrono::NaiveDate::parse_from_str(super::DOCS_MODIFIED, "%Y-%m-%d").is_ok());
+        assert_ne!(super::modified_text(), super::DOCS_MODIFIED);
+    }
+}

@@ -303,8 +303,8 @@ anything it does not settle.
   design.md wins until the user decides otherwise.
 - Sessions or agents that work on pages at the same time say which templates and selectors they
   own, and do not edit each other's until those merge.
-- `crates/qed-web/tests/design.rs` fails on a radius outside the set and on a raw token colour
-  outside the token definitions. Fix the rule, never the test.
+- `crates/qed-web/tests/design.rs` fails on a radius outside the set and on a token's value written
+  into a rule instead of its variable. Fix the rule, never the test. A new token joins its list.
 - Review every visual change against design.md at 390 and 1280 px, with the keyboard, beside one
   reference page. Report differences from the reference as findings.
 
