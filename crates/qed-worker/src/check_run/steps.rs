@@ -26,13 +26,15 @@ use super::seams::{KernelJob, KernelRun, Kernels, Read};
 
 /// How a counted kernel's export input runs as a one-shot command.
 pub trait ExportInput: Send + Sync {
-    /// The command of `kernel` for `read`'s canonical export under `request`, writing what it
+    /// The command of `kernel` for `read`'s canonical export under `request`, with `cpu` of CPU
+    /// (`qed-verify export-check --cpu-seconds` on `feat/kernel-export-input`), writing what it
     /// reads in `dir`, the step's own directory in the run's; or why there is none.
     fn command(
         &self,
         kernel: &KernelSpec,
         request: &Request,
         read: &Read,
+        cpu: Duration,
         dir: &Path,
     ) -> Result<Command, String>;
 }
@@ -47,6 +49,7 @@ impl ExportInput for NoExportInput {
         kernel: &KernelSpec,
         _: &Request,
         _: &Read,
+        _: Duration,
         _: &Path,
     ) -> Result<Command, String> {
         Err(format!(
@@ -71,7 +74,10 @@ impl StepKernels {
         let dir = job.work.join(format!("kernel-{}", kernel.name));
         let command = std::fs::create_dir_all(&dir)
             .map_err(|e| format!("could not make {}: {e}", dir.display()))
-            .and_then(|()| self.input.command(kernel, job.request, job.read, &dir));
+            .and_then(|()| {
+                let cpu = Duration::from_secs(job.limit.cpu_secs());
+                self.input.command(kernel, job.request, job.read, cpu, &dir)
+            });
         let mut cmd = match command {
             Ok(cmd) => cmd,
             Err(reason) => {
@@ -295,8 +301,10 @@ mod tests {
             k: &KernelSpec,
             _: &Request,
             read: &Read,
+            cpu: Duration,
             dir: &Path,
         ) -> Result<Command, String> {
+            assert_eq!(cpu, Duration::from_secs(30));
             if k.name == "missing" {
                 return Err("no export input".into());
             }
