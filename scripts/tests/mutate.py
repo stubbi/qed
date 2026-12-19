@@ -435,6 +435,21 @@ MUTATIONS = [
      "test_check_production"),
     ("the production check waits forever", PRODUCTION, "if ((age < LAG_MINUTES)); then", "if true; then",
      "test_check_production"),
+    ("the production check passes ready jobs that no run takes", PRODUCTION,
+     "select($ready > 0 and ($last == null or $now - $last > 7200))", "select(false)", "test_check_production"),
+    ("the production check passes a library replay with a failed root", PRODUCTION,
+     "if $failed > 0 then", "if false then", "test_check_production"),
+    ("the production check passes a library replay stuck on a fault", PRODUCTION,
+     'select(.state == "fault" and .attempts >= $attempts)', "select(false)", "test_check_production"),
+    ("the production check passes a library replay pending for days", PRODUCTION,
+     "elif $oldest != null and $now - ($oldest.started_at | at) > 86400 then", "elif false then",
+     "test_check_production"),
+    ("the production check passes a worker that keeps restarting", PRODUCTION,
+     "select($most > 4)", "select(false)", "test_check_production"),
+    ("the production check passes a status that does not answer", PRODUCTION,
+     'status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)" ||',
+     'status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)" || true ||',
+     "test_check_production"),
 ]
 
 

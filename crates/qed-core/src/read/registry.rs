@@ -132,9 +132,158 @@ pub struct QueueHealth {
     pub last_verification: Option<DateTime<Utc>>,
     pub verifications_last_day: i64,
     pub last_head_at: Option<DateTime<Utc>>,
+    /// Queued verify jobs of each cost class that has one, by when they can be claimed.
+    pub verify: Vec<VerifyClass>,
+    /// Runs of every visibility, by how they ended.
+    pub runs: Runs,
+    pub worker_starts: WorkerStarts,
 }
 
-/// Queue state: jobs by kind and state, the oldest queued job, the workers that hold jobs.
+/// The queued verify jobs of one cost class.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, Serialize)]
+pub struct VerifyClass {
+    pub cost_class: String,
+    /// Due now: their `run_after` has passed.
+    pub ready: i64,
+    /// Put back while the library replay of their environment is pending: a row in
+    /// `library_replay_holds` whose `until` is still the job's `run_after`.
+    pub held: i64,
+    /// Due later for another reason: the backoff after a fault, a failed attempt or a wait for room.
+    pub delayed: i64,
+    /// Since when the oldest ready job has been due: its `run_after`, or its creation if later, as
+    /// the worker's queue metrics count it.
+    pub oldest_ready_since: Option<DateTime<Utc>>,
+}
+
+/// Runs by how they ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RunCounts {
+    pub pass: i64,
+    pub fail: i64,
+    pub fault: i64,
+    /// Cut off without a result: the worker stopped, lost the job's lease or put the job back.
+    pub abandoned: i64,
+}
+
+/// Runs of every visibility. Counts and times only: a private run is never named.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Runs {
+    pub last_hour: RunCounts,
+    pub last_day: RunCounts,
+    /// Runs under way now.
+    pub running: i64,
+    /// When the last run of any visibility ended with a pass, a fail or a fault.
+    pub last_finished_at: Option<DateTime<Utc>>,
+}
+
+/// The most worker start times the status lists.
+pub const WORKER_STARTS_SHOWN: usize = 100;
+
+/// Worker processes that started, as far as the job queue shows. No table records a start, so
+/// each worker ID counts from its first claim that still names it: every worker process takes a
+/// new ID, and a job keeps the ID of the worker that completed it or runs it now. A claim put back,
+/// taken over or held again loses the ID, so a worker whose every claim went that way is missed,
+/// and the counts are a lower bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorkerStarts {
+    pub last_hour: i64,
+    pub last_day: i64,
+    /// The first claim of each worker counted in `last_day`, newest first, at most
+    /// [`WORKER_STARTS_SHOWN`].
+    pub first_seen: Vec<DateTime<Utc>>,
+}
+
+/// Queued verify jobs by cost class. A job is held while the hold set its `run_after`
+/// (`db::library_replay::hold_job`); a job claimed or put back since keeps the row but not the hold.
+const VERIFY_SQL: &str = "select j.cost_class,
+            count(*) filter (where j.run_after <= now()) as ready,
+            count(*) filter (where j.run_after > now() and h.job_id is not null) as held,
+            count(*) filter (where j.run_after > now() and h.job_id is null) as delayed,
+            min(greatest(j.created_at, j.run_after)) filter (where j.run_after <= now())
+                as oldest_ready_since
+     from jobs j
+     left join library_replay_holds h on h.job_id = j.id and h.until = j.run_after
+     where j.state = 'queued' and j.kind = 'verify'
+     group by j.cost_class order by j.cost_class";
+
+/// Runs that ended in the last day, by result, from `runs_finished`, with the runs under way and
+/// the end of the last run with a result. A publication has no run of its own, so nothing is
+/// counted twice.
+const RUNS_SQL: &str = "select
+            count(*) filter (where state = 'finished' and result = 'pass'
+                             and finished_at > now() - interval '1 hour') as pass_hour,
+            count(*) filter (where state = 'finished' and result = 'fail'
+                             and finished_at > now() - interval '1 hour') as fail_hour,
+            count(*) filter (where state = 'finished' and result = 'fault'
+                             and finished_at > now() - interval '1 hour') as fault_hour,
+            count(*) filter (where state = 'abandoned'
+                             and finished_at > now() - interval '1 hour') as abandoned_hour,
+            count(*) filter (where state = 'finished' and result = 'pass') as pass_day,
+            count(*) filter (where state = 'finished' and result = 'fail') as fail_day,
+            count(*) filter (where state = 'finished' and result = 'fault') as fault_day,
+            count(*) filter (where state = 'abandoned') as abandoned_day,
+            (select count(*) from runs where state = 'running') as running,
+            (select max(finished_at) from runs where state = 'finished') as last_finished_at
+     from runs where finished_at > now() - interval '1 day'";
+
+#[derive(FromRow)]
+struct RunRow {
+    pass_hour: i64,
+    fail_hour: i64,
+    fault_hour: i64,
+    abandoned_hour: i64,
+    pass_day: i64,
+    fail_day: i64,
+    fault_day: i64,
+    abandoned_day: i64,
+    running: i64,
+    last_finished_at: Option<DateTime<Utc>>,
+}
+
+/// Each worker ID seen in the last day: its first and last claim that still name it, and whether
+/// the first is within the last hour or day. One scan of `jobs` serves the list of workers and the
+/// starts.
+const WORKERS_SQL: &str = "select locked_by, first_seen, last_seen,
+            first_seen > now() - interval '1 hour' as started_last_hour,
+            first_seen > now() - interval '1 day' as started_last_day
+     from (select locked_by, min(locked_at) as first_seen, max(locked_at) as last_seen
+           from jobs where locked_by is not null and locked_at is not null
+           group by locked_by) w
+     where last_seen > now() - interval '1 day'
+     order by last_seen desc, locked_by";
+
+#[derive(FromRow)]
+struct SeenWorker {
+    locked_by: String,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    started_last_hour: bool,
+    started_last_day: bool,
+}
+
+/// The workers that held jobs in the last day, last claim first, at most 20, and the starts.
+fn workers_and_starts(seen: &[SeenWorker]) -> (Vec<(String, DateTime<Utc>)>, WorkerStarts) {
+    let workers = seen
+        .iter()
+        .take(20)
+        .map(|w| (w.locked_by.clone(), w.last_seen))
+        .collect();
+    let mut first_seen: Vec<DateTime<Utc>> = seen
+        .iter()
+        .filter(|w| w.started_last_day)
+        .map(|w| w.first_seen)
+        .collect();
+    first_seen.sort_unstable_by(|a, b| b.cmp(a));
+    let starts = WorkerStarts {
+        last_hour: seen.iter().filter(|w| w.started_last_hour).count() as i64,
+        last_day: first_seen.len() as i64,
+        first_seen: first_seen.into_iter().take(WORKER_STARTS_SHOWN).collect(),
+    };
+    (workers, starts)
+}
+
+/// Queue state: jobs by kind and state, the oldest queued job, the workers that hold jobs, the
+/// verify jobs by readiness, the runs by result and the worker starts.
 pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
     let jobs: Vec<(String, String, i64)> = sqlx::query_as(
         "select kind, state, count(*) from jobs group by kind, state order by kind, state",
@@ -145,13 +294,26 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
         sqlx::query_scalar("select min(run_after) from jobs where state = 'queued'")
             .fetch_one(pool)
             .await?;
-    let workers: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
-        "select locked_by, max(locked_at) from jobs
-         where locked_by is not null and locked_at > now() - interval '1 day'
-         group by locked_by order by 2 desc limit 20",
-    )
-    .fetch_all(pool)
-    .await?;
+    let seen: Vec<SeenWorker> = sqlx::query_as(WORKERS_SQL).fetch_all(pool).await?;
+    let (workers, worker_starts) = workers_and_starts(&seen);
+    let verify: Vec<VerifyClass> = sqlx::query_as(VERIFY_SQL).fetch_all(pool).await?;
+    let r: RunRow = sqlx::query_as(RUNS_SQL).fetch_one(pool).await?;
+    let runs = Runs {
+        last_hour: RunCounts {
+            pass: r.pass_hour,
+            fail: r.fail_hour,
+            fault: r.fault_hour,
+            abandoned: r.abandoned_hour,
+        },
+        last_day: RunCounts {
+            pass: r.pass_day,
+            fail: r.fail_day,
+            fault: r.fault_day,
+            abandoned: r.abandoned_day,
+        },
+        running: r.running,
+        last_finished_at: r.last_finished_at,
+    };
     let failed_last_day: i64 = sqlx::query_scalar(
         "select count(*) from jobs where state = 'failed' and updated_at > now() - interval '1 day'",
     )
@@ -186,5 +348,11 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
         last_verification,
         verifications_last_day,
         last_head_at,
+        verify,
+        runs,
+        worker_starts,
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -430,6 +430,27 @@ The theorem connections response preserves the original theorem and link statuse
 When `withdrawn` is true, a later check in the same environment withdrew the revision.
 The original graph and verification date remain available for reference.
 
+## Is QED working through its queue?
+
+`GET /api/v1/status` counts the work of every visibility, so a queue of private batches shows too.
+It gives counts and times only and names no private run.
+
+- `runs.last_hour` and `runs.last_day` count the runs that ended in that time by result: `pass`,
+  `fail`, `fault`, and `abandoned` for a run cut off without a result (its worker stopped, or lost
+  the job's lease). `runs.running` counts the runs under way, and `runs.last_finished_at` is when
+  the last run of any visibility ended with a result.
+- `queue.verify` counts the queued verify jobs: `ready` (due now), `held` (put back while the
+  library replay of their environment is pending) and `delayed` (in a backoff), in all and for
+  each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
+  been due.
+- `worker_starts` counts the worker processes that started in the last hour and day, with the
+  time of each in `first_seen`. No table records a start: a worker counts from its first claim
+  whose job still names it, so the counts are a lower bound.
+
+Ready jobs with no run ending for hours, many abandoned runs, or many worker starts mean that
+QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
+these fields every two hours.
+
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:

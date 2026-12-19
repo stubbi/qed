@@ -3,6 +3,14 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0436_runs_finished.sql (engine, 19 Dec 2026)
+
+- New index `runs_finished` on `runs (finished_at) include (state, result)` where `finished_at` is
+  set. `GET /api/v1/status` counts the runs of every visibility that ended in the last hour and
+  day by result, and reads when the last run ended with one (`qed_core::read::registry::RUNS_SQL`).
+  Without the index each call reads all of `runs`, which keeps every run. A test fails when the
+  counts scan the table. Reader: site.
+
 ## 0433_certificate_record.sql (site, 18 Dec 2026)
 
 New nullable column `certificates.record` (jsonb): how the work happened, computed from the

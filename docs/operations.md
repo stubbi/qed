@@ -346,6 +346,14 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 - **Jobs stuck in `running`.** Housekeeping releases expired leases every 15 seconds and marks the runs
   they left behind abandoned. A job stuck longer than its lease means no worker is running
   housekeeping.
+- **No run ends.** `GET /api/v1/status` counts runs of every visibility (`runs`), the queued verify
+  jobs by readiness and cost class (`queue.verify`) and the worker starts (`worker_starts`). Ready
+  jobs with no run ending in two hours fail the Production check. Many `abandoned` runs with
+  several worker starts an hour mean the worker restarts before its runs end: each restart
+  abandons the runs under way, and a worker that was killed (out of memory, a failed liveness
+  probe) also uses one attempt of each job it ran. Look at the worker pod's restarts and its last
+  state (`OOMKilled`, a failed liveness probe) and at its log before the restart. Ready jobs of one class with an old `oldest_ready_since` while others run point at that
+  class: parked in `QED_CLASSES`, or without room in the cluster.
 - **A library replay ends without a set.** `GET /api/v1/status` shows each replayed library image
   under `library_replays`: its roots by state under the current kernels, whether a set is sealed,
   and up to five roots that have not passed, with their attempts, interruptions and reasons
