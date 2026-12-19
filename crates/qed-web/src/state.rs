@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use qed_core::blob::BlobStore;
 use qed_core::read::registry::Counts;
+use qed_core::read::search;
 use sqlx::PgPool;
 
 use crate::assets::Assets;
@@ -227,8 +228,9 @@ impl AppState {
     }
 
     /// The searches `/explore` offers as popular this week, cached for ten minutes: at most four
-    /// that at least five visitors made and that still find a listed theorem. Empty when the
-    /// database does not answer, so the page falls back to its examples.
+    /// that at least five visitors made and that still find a verified theorem by their words as
+    /// typed, as Explore searches them (without the structural lane). Empty when the database does
+    /// not answer, so the page falls back to its examples.
     pub async fn popular_searches(&self) -> Vec<String> {
         if let Ok(guard) = self.popular.lock()
             && let Some((at, p)) = guard.as_ref()
@@ -240,10 +242,9 @@ impl AppState {
         match qed_core::read::explore::popular(&self.db, 5, 12).await {
             Ok(candidates) => {
                 for (q, _) in candidates {
-                    let none = qed_core::read::search::Filters::default();
-                    match qed_core::read::search::search_as(&self.db, &q, &none, None, 1, false)
-                        .await
-                    {
+                    let none = search::Filters::default();
+                    let lexical = search::Lanes::LEXICAL;
+                    match search::search_lanes(&self.db, &q, &none, None, 1, false, lexical).await {
                         Ok(r) if !r.partial && r.rows.iter().any(|t| t.status == "verified") => {
                             found.push(q)
                         }

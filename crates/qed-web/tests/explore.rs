@@ -208,10 +208,12 @@ async fn searches_are_counted_once_per_visitor_and_forgotten() {
             assert_eq!(r.status, StatusCode::NO_CONTENT);
         }
     }
-    // The same visitor again, a search without a result, a crawler: none of them counts.
+    // The same visitor again, a search without a result, one that Explore finds only with a
+    // corrected spelling, a crawler: none of them counts.
     for (q, ua) in [
         ("prime", browser),
         ("zzqqxxnothing", browser),
+        ("quadratc+reciprocity", browser),
         ("Nat.Prime.two_le", "Googlebot/2.1"),
     ] {
         a.req(
