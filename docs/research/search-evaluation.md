@@ -41,6 +41,9 @@ someone would paste: the Lean signature after the name, as Mathlib writes it, wi
 (`{p : ℕ} : Nat.Prime p → 2 ≤ p`). Any theorem whose printed type is the same counts as an
 answer. It is run through search and through `find_statement`.
 
+**Premises.** Theorems asked for the theorems their proofs cite, and a subset whose proof cites
+one theorem. `docs/research/premise-retrieval.md` describes them and their results.
+
 Each query falls in a dev or a test split by its hash. Tune on dev; report test and every query.
 
 ### Corpus
