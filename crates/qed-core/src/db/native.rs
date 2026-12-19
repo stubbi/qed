@@ -725,7 +725,10 @@ pub async fn sitemap_pages(
              union all
              select l.address, l.id, s.ordinal, s.name, l.published_at
              from latest l join native_proof_search s on s.release_id = l.id
+             -- The ends' ordinals bound the index scan of a project split over shards.
              where s.name <> ''
+               and s.ordinal >= case when l.address = $1 then $2 else 0 end
+               and ($3::text is null or l.address <> $3 or s.ordinal < $4)
          ) pages
          where (address, ordinal) >= ($1, $2)
            and ($3::text is null or (address, ordinal) < ($3, $4))
@@ -785,7 +788,8 @@ pub fn cut_sitemap(projects: &[(String, i64)], size: i64) -> Vec<(String, i64)> 
 /// Whether release `id` lists a theorem named `name`.
 pub async fn release_lists(pool: &PgPool, id: Uuid, name: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "select exists (select 1 from native_proof_search where release_id = $1 and name = $2)",
+        "select exists (select 1 from native_proof_search
+                        where md5(name) = md5($2) and name = $2 and release_id = $1)",
     )
     .bind(id)
     .bind(name)
