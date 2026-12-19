@@ -1832,6 +1832,15 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
   SHA-256 of its binary, and the number and SHA-256 of the image's modules (ADR 0048). It is left
   out otherwise, so earlier attestations keep their digests.
 
+- `export_check`, only in a check of a submitted export (subject kind `export`): the check's id,
+  where the request came from, the kernel time it asked for, every attempt of its counted kernels
+  (path, why, the CPU limit, how each kernel ended and its CPU), the advisory mode, when the
+  requester had the counted result, and for a known-declarations run the entries it reused. Such
+  a subject records the module, the export as submitted and QED's canonical form of it, the
+  imports, what the request asks, its namespace and visibility, and `library`: the image by
+  digest, its name table's SHA-256 and the basis `given` (ADR 0058). It is left out of every other
+  kind, so earlier attestations keep their digests.
+
 `seal()` refuses an attestation whose result does not follow from its steps, or whose
 `library_replay` is not well formed.
 
@@ -2139,6 +2148,70 @@ measurement used the same query and fixture with the new combined index removed 
 a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verify and
 26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
 they are not a production throughput result.
+
+## Checks of submitted exports
+
+QED verifies; it does not need to compile. A client compiles its module, writes Lean's export of
+the new declarations (`qed-export --delta`) and sends it with its source, which is shown and never
+read (ADR 0056). QED's reader resolves the export against the pinned library image's name table
+and the registry modules it imports, writes its canonical form, and QED's counted kernels check
+that, each in a sandbox of its own, used once. This is the run kind `export`
+(`crates/qed-worker/src/check_run.rs`, `crates/qed-core/src/db/export_checks.rs`). It is off until
+`QED_EXPORT_CHECKS` names an environment, and it names none by default.
+
+**Intake.** The REST, batch, MCP and CLI surfaces store the export and the source, check decision
+1's limits, and call `export_checks::create`, the one function that makes a check. It refuses,
+without a row, an environment the setting does not name (`export_checks_off`), one under an active
+`may_accept` defect record (`environment_defect`, naming the record and the fix or the compile
+path), and a batch item that asks for `kernel_time: "batch"` while its account's budget cannot hold
+one reservation (`kernel_budget`, with the date the budget renews).
+
+**In flight.** An account has at most 4 checks started at once, or what
+`qed-worker export-check-limits` sets for it. A request over the cap is `queued` for at most 60 s,
+first come first served, and starts when one of the account's checks ends, in the same
+transaction. One still queued at its deadline ends with `in_flight_cap`, which names the cap and
+points to the batch path. Every decision on an account's checks holds its advisory lock, so
+requests at once never pass the cap.
+
+**Paths and limits.** A request from REST, MCP or the CLI tries the lane: a warm slot that has the
+library loaded. A batch item, a check no slot can take at once, a check while slots are off, and
+a check whose lane attempt faulted run on the batch path as one-shot step pods, through the same
+executor as every other step. Each counted kernel has 30 s of CPU on every path, and so does each
+advisory step. A kernel that reaches 30 s ends the check as a fault with `kernel_time_limit`,
+unless the request asked for `kernel_time: "batch"`: it then runs once more on the batch path with
+the step limit of 1,800 s. Each attempt with the step limit reserves 2 x 1,770 s of the account's
+monthly kernel-CPU budget (0 hours unless the owner sets one) when it starts, only while what is
+left holds it, and settles with what each counted kernel used past 30 s. A reservation that a
+stopped worker left is charged in full by the next claim.
+
+**The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
+ends the check without a run. Otherwise the check opens a run of kind `export`. A run whose counted
+kernels did not all run is never a pass: a step `kernel:none` that faults stands for them. A
+private request that repeats an earlier one, by its canonical export, imports, target, expected
+names, namespace and visibility (`export_check::reuse`), is answered from #325's table without a
+run. A request whose new declarations are all registry entries already runs no kernel and names
+the entries and kernel results it reused. The run is sealed and recorded with its verification
+and log entry in the transaction that ends the check. Until the journal of decision 5 exists, the
+requester's answer is that end.
+
+**Fences.** Every write of a started check is made under its job's claim, which must still hold
+an unexpired lease; the worker renews it every third of the lease while the check runs. A worker
+whose lease ran out writes nothing, and the next claim starts the check again with a run of its
+own and abandons the earlier one.
+
+**Metrics.** `qed_export_check_seconds` (by path and outcome; its p95 is the latency of a check),
+`qed_export_check_finalize_seconds` (a generic slot's `finalizeImport` after its lease),
+`qed_export_checks_total`, `qed_export_check_fallbacks_total` (by why),
+`qed_export_check_queue_expired_total`, `qed_export_check_budget_short_total`,
+`qed_export_checks_queued`, `qed_export_check_counted_backlog_seconds`,
+`qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
+
+**Not yet in the build.** The delta reader, slots, the kernels' export input, registry entries,
+#325's table, closure exports for the advisory steps and the journal each come from their own
+work. The worker codes against a trait for each (`check_run::seams`), and until each lands
+production has none: no reader (every check faults), no slot (every check takes the batch path),
+no export input (every kernel step faults), no entries, no table, no advisory step, and the answer
+at the seal.
 
 ## Attacks
 

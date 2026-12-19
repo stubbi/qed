@@ -150,6 +150,7 @@ fn base_attestation(run: Uuid, sha: &str, b_sha: &str) -> Attestation {
             host: "fixture".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()
