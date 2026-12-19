@@ -1,0 +1,543 @@
+//! Intake's records for checks of submitted exports (ADR 0056, Work 7): the exports each account
+//! uploaded, the request a check is made from, the account's checks as it reads them, and the
+//! checks of verification batches.
+//!
+//! The check itself is `db::export_checks` (Work 6): [`export_checks::create`] applies the gate,
+//! the defect gate, the account's cap on checks in flight and the `queued` state with its 60 s
+//! deadline, and queues the check's job. Intake calls it once it has checked decision 1's limits on
+//! the export, the source and the registry closure.
+
+use chrono::{DateTime, Utc};
+use qed_source::check::{CheckRequest, CheckSpec, ExportSummary, Style, Target};
+use serde::Serialize;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::export_check::{self as kind, Import, Stored, Subject, Via};
+
+/// Record an export the account uploaded. Returns whether it is new for the account.
+pub async fn record_export(
+    pool: &PgPool,
+    owner: Uuid,
+    e: &ExportSummary,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "insert into check_exports(owner_id, sha256, bytes, lines, declarations, module, imports, format_version, lean_githash, depth)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing",
+    )
+    .bind(owner)
+    .bind(&e.sha256)
+    .bind(e.bytes as i64)
+    .bind(e.lines as i64)
+    .bind(e.declarations as i32)
+    .bind(&e.module)
+    .bind(&e.imports)
+    .bind(&e.format_version)
+    .bind(&e.lean_githash)
+    .bind(e.depth as i32)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// An export the account uploaded, as the intake scan found it.
+pub async fn export(
+    pool: &PgPool,
+    owner: Uuid,
+    sha256: &str,
+) -> Result<Option<ExportSummary>, sqlx::Error> {
+    let row = sqlx::query(
+        "select sha256, bytes, lines, declarations, module, imports, format_version, lean_githash, depth
+         from check_exports where owner_id = $1 and sha256 = $2",
+    )
+    .bind(owner)
+    .bind(sha256)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|r| -> Result<ExportSummary, sqlx::Error> {
+        Ok(ExportSummary {
+            sha256: r.try_get("sha256")?,
+            bytes: r.try_get::<i64, _>("bytes")? as u64,
+            lines: r.try_get::<i64, _>("lines")? as u64,
+            declarations: r.try_get::<i32, _>("declarations")? as u64,
+            module: r.try_get("module")?,
+            imports: r.try_get("imports")?,
+            format_version: r.try_get("format_version")?,
+            lean_githash: r.try_get("lean_githash")?,
+            depth: r.try_get::<i32, _>("depth")? as u32,
+        })
+    })
+    .transpose()
+}
+
+/// The request [`export_checks::create`](super::export_checks::create) takes, from what the client
+/// sent, the export it uploaded and the source intake stored.
+pub fn request(
+    owner: Uuid,
+    sent: &CheckRequest,
+    export: &ExportSummary,
+    source: Stored,
+    via: Via,
+) -> kind::Request {
+    let f = &sent.fields;
+    let subject = match &f.target {
+        Some(target) => Subject::Pair {
+            target: match target {
+                Target::Constant(name) => kind::Target::Library { name: name.clone() },
+                Target::Entry(hash) => kind::Target::Statement {
+                    entry_sha256: hash.clone(),
+                },
+            },
+            expected: f.expected_names.clone(),
+            style: f.style.unwrap_or(Style::Statement).as_str().into(),
+        },
+        None if !f.statements.is_empty() => Subject::Challenge {
+            statements: f.statements.clone(),
+        },
+        None => Subject::Module,
+    };
+    kind::Request {
+        owner,
+        candidate: None,
+        environment: sent.environment.clone(),
+        export: Stored {
+            sha256: export.sha256.clone(),
+            bytes: export.bytes,
+        },
+        source: Some(source),
+        module: f.module.clone(),
+        imports: f
+            .imports
+            .iter()
+            .map(|(module, hash)| Import {
+                module: module.clone(),
+                hash: hash.clone(),
+            })
+            .collect(),
+        subject,
+        namespace: f.namespace.clone(),
+        visibility: match f.visibility {
+            qed_source::check::Visibility::Private => kind::Visibility::Private,
+            qed_source::check::Visibility::Public => kind::Visibility::Public,
+        },
+        kernel_time: match f.kernel_time {
+            qed_source::check::KernelTime::Check => kind::KernelTime::Check,
+            qed_source::check::KernelTime::Batch => kind::KernelTime::Batch,
+        },
+        fresh: f.fresh,
+        via,
+    }
+}
+
+/// A check as the account that sent it reads it.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct Check {
+    pub id: Uuid,
+    pub environment: String,
+    /// `queued`: over the account's cap on checks in flight, waiting until `deadline` at most.
+    /// `started`: in flight. `ended`: `outcome` says how.
+    pub state: String,
+    /// `lane` (the interactive lane) or `batch` (the batch path), once known.
+    pub path: Option<String>,
+    /// `pass` or `fail`: the counted kernels' verdict on the export's declarations. QED did not
+    /// compile the source. `fault`, `refused`, `in_flight_cap`: no verdict, `code` says why.
+    /// `reused`: an earlier check of the same input answered it.
+    pub outcome: Option<String>,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    pub next_step: Option<String>,
+    /// Until when a queued check waits for a place; it then ends with `in_flight_cap`.
+    pub deadline: Option<DateTime<Utc>>,
+    pub run_id: Option<Uuid>,
+    /// The sealed verification, once the check ended with one: GET /api/v1/verifications/{id}.
+    pub verification_id: Option<Uuid>,
+    pub export_sha256: String,
+    pub source_sha256: Option<String>,
+    /// The Lean module name the client compiled the submission as.
+    pub module: String,
+    pub namespace: String,
+    pub visibility: String,
+    pub kernel_time: String,
+    /// `rest`, `batch`, `mcp` or `cli`: which surface sent it.
+    pub via: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+const COLUMNS: &str = "id, environment_id as environment, state, path, outcome, code, reason, \
+    next_step, deadline, run_id, verification_id, export_sha256, source_sha256, \
+    request->>'module' as module, request->>'namespace' as namespace, visibility, kernel_time, via, \
+    created_at, started_at, ended_at";
+
+/// The account's check `id`, or `None` when there is none or it is another account's: the same
+/// answer either way.
+pub async fn get(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Option<Check>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select {COLUMNS} from export_checks where owner_id = $1 and id = $2"
+    ))
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A page of the account's checks, newest first, after the check `after` if given.
+pub async fn list(
+    pool: &PgPool,
+    owner: Uuid,
+    state: Option<&str>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Check>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select {COLUMNS} from export_checks
+         where owner_id = $1 and ($2::text is null or state = $2)
+           and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1))
+         order by created_at desc, id desc limit $4"
+    ))
+    .bind(owner)
+    .bind(state)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// A check item of a verification batch, recorded with the batch in its transaction.
+pub struct BatchItem<'a> {
+    pub ordinal: i32,
+    pub key: &'a str,
+    pub environment: &'a str,
+    pub spec: &'a CheckSpec,
+}
+
+/// Record a batch's check items as pending, in `tx`, the batch's own transaction. Each must name
+/// an export its account uploaded; the first that does not is returned, and the caller rolls
+/// back.
+pub async fn record_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    batch: Uuid,
+    items: &[BatchItem<'_>],
+) -> Result<Option<String>, sqlx::Error> {
+    for item in items {
+        let uploaded: bool = sqlx::query_scalar(
+            "select exists(select 1 from check_exports where owner_id = $1 and sha256 = $2)",
+        )
+        .bind(owner)
+        .bind(&item.spec.export_sha256)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !uploaded {
+            return Ok(Some(item.key.to_string()));
+        }
+        sqlx::query(
+            "insert into verification_batch_checks(batch_id, ordinal, client_key, environment_id, request)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(batch)
+        .bind(item.ordinal)
+        .bind(item.key)
+        .bind(item.environment)
+        .bind(sqlx::types::Json(item.spec))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(None)
+}
+
+/// A batch check item that has no check yet.
+pub struct Pending {
+    pub ordinal: i32,
+    pub key: String,
+    pub request: CheckRequest,
+}
+
+/// How long a site process's claim on a batch check item holds. A claim older than this is a lost
+/// process's, and the next send of the batch takes the item over.
+pub const CLAIM_SECS: i64 = 120;
+
+/// Claim the account's batch check items that have no check and no refusal yet, and that no other
+/// process claimed in the last [`CLAIM_SECS`], in item order. Two sends of one batch request at
+/// once claim each item once, so each item gets one check.
+pub async fn claim(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pending>, sqlx::Error> {
+    let rows = sqlx::query(
+        "update verification_batch_checks c set claimed_at = now()
+         from verification_batches b
+         where b.id = c.batch_id and c.batch_id = $1 and b.owner_id = $2 and c.settled_at is null
+           and (c.claimed_at is null or c.claimed_at < now() - make_interval(secs => $3))
+         returning c.ordinal, c.client_key, c.environment_id, c.request",
+    )
+    .bind(batch)
+    .bind(owner)
+    .bind(CLAIM_SECS as f64)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let spec: sqlx::types::Json<CheckSpec> = r.try_get("request")?;
+        let environment: String = r.try_get("environment_id")?;
+        out.push(Pending {
+            ordinal: r.try_get("ordinal")?,
+            key: r.try_get("client_key")?,
+            request: spec.0.request(&environment),
+        });
+    }
+    out.sort_by_key(|p| p.ordinal);
+    Ok(out)
+}
+
+/// Whether a check of `owner` may bind names in `namespace` (ADR 0056, decision 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Namespace {
+    Owned,
+    /// The namespace names another account, or another account holds it.
+    NotOwned,
+    /// Not a namespace, with why.
+    Invalid(String),
+}
+
+/// A namespace belongs to the account its first part names, as the registry records it
+/// (`db::registry_entries`): the owner's handle must be that account, and no other account may hold
+/// the namespace already.
+pub async fn namespace(
+    pool: &PgPool,
+    owner: Uuid,
+    namespace: &str,
+) -> Result<Namespace, sqlx::Error> {
+    let account = match crate::registry_entries::namespace_account(namespace) {
+        Ok(a) => a,
+        Err(why) => return Ok(Namespace::Invalid(why)),
+    };
+    let owned: bool = sqlx::query_scalar(
+        "select exists (select 1 from identities where id = $1 and handle = 'qed:' || $2)
+            and not exists (select 1 from registry_namespaces where name = $3 and owner_id <> $1)",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(namespace)
+    .fetch_one(pool)
+    .await?;
+    Ok(if owned {
+        Namespace::Owned
+    } else {
+        Namespace::NotOwned
+    })
+}
+
+/// The bytes of the exports the account uploaded in the last day.
+pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
+    let bytes: i64 = sqlx::query_scalar(
+        "select coalesce(sum(bytes), 0)::bigint from check_exports
+         where owner_id = $1 and uploaded_at > now() - interval '1 day'",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    Ok(bytes.max(0) as u64)
+}
+
+/// How long an upload no check used, and a check request's idempotency key, are kept.
+pub const RETENTION_DAYS: i32 = 7;
+
+/// What the retention sweep removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    pub exports: u64,
+    pub requests: u64,
+}
+
+/// Remove uploads older than [`RETENTION_DAYS`] that no check and no pending batch item names, and
+/// idempotency keys older than that. The bytes stay in the blob store, which is addressed by
+/// content and shared with the rest of QED; the account must upload an export again to check it.
+pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
+    let exports = sqlx::query(
+        "delete from check_exports e
+         where e.uploaded_at < now() - make_interval(days => $1)
+           and not exists (select 1 from export_checks c
+                           where c.owner_id = e.owner_id and c.export_sha256 = e.sha256)
+           and not exists (select 1 from verification_batch_checks p
+                           join verification_batches b on b.id = p.batch_id
+                           where b.owner_id = e.owner_id and p.settled_at is null
+                             and p.request->>'export_sha256' = e.sha256)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let requests = sqlx::query(
+        "delete from check_requests where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(Swept { exports, requests })
+}
+
+/// What an `Idempotency-Key` on `POST /api/v1/checks` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keyed {
+    /// The key is new, or a lost request's: make the check, then [`keyed_made`] or
+    /// [`keyed_failed`].
+    Make,
+    /// The key made this check already.
+    Made(Uuid),
+    /// Another request with the key is making its check now.
+    InProgress,
+    /// The key was sent with another request.
+    Conflict,
+}
+
+/// How long a key with no check yet belongs to the request that sent it.
+pub const KEY_HELD_SECS: i64 = 60;
+
+/// Take `key` for a request whose body hashes to `request_sha256`.
+pub async fn keyed(
+    pool: &PgPool,
+    owner: Uuid,
+    key: &str,
+    request_sha256: &str,
+) -> Result<Keyed, sqlx::Error> {
+    let taken = sqlx::query(
+        "insert into check_requests(owner_id, key, request_sha256) values ($1, $2, $3)
+         on conflict (owner_id, key) do update set created_at = now()
+           where check_requests.check_id is null
+             and check_requests.request_sha256 = excluded.request_sha256
+             and check_requests.created_at < now() - make_interval(secs => $4)",
+    )
+    .bind(owner)
+    .bind(key)
+    .bind(request_sha256)
+    .bind(KEY_HELD_SECS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if taken == 1 {
+        return Ok(Keyed::Make);
+    }
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "select request_sha256, check_id from check_requests where owner_id = $1 and key = $2",
+    )
+    .bind(owner)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((sha, _)) if sha != request_sha256 => Keyed::Conflict,
+        Some((_, Some(id))) => Keyed::Made(id),
+        _ => Keyed::InProgress,
+    })
+}
+
+/// The check `key` made.
+pub async fn keyed_made(
+    pool: &PgPool,
+    owner: Uuid,
+    key: &str,
+    check: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update check_requests set check_id = $3 where owner_id = $1 and key = $2")
+        .bind(owner)
+        .bind(key)
+        .bind(check)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The request with `key` made no check: the key is free again.
+pub async fn keyed_failed(pool: &PgPool, owner: Uuid, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from check_requests where owner_id = $1 and key = $2 and check_id is null")
+        .bind(owner)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Record the check made for a pending batch item, or why none was made.
+pub async fn settle(
+    pool: &PgPool,
+    batch: Uuid,
+    ordinal: i32,
+    made: Result<Uuid, (&str, &str, &str)>,
+) -> Result<(), sqlx::Error> {
+    let (check, code, message, next) = match made {
+        Ok(id) => (Some(id), None, None, None),
+        Err((code, message, next)) => (None, Some(code), Some(message), Some(next)),
+    };
+    sqlx::query(
+        "update verification_batch_checks
+         set check_id = $3, code = $4, message = $5, next_step = $6, settled_at = now()
+         where batch_id = $1 and ordinal = $2 and settled_at is null",
+    )
+    .bind(batch)
+    .bind(ordinal)
+    .bind(check)
+    .bind(code)
+    .bind(message)
+    .bind(next)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A check item of a batch, as the batch's status shows it.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct BatchCheck {
+    pub key: String,
+    pub environment: String,
+    /// The check, once made. Read it at /api/v1/checks/{id}.
+    pub check: Option<Check>,
+    /// Why no check was made, such as `export_checks_off` or `environment_defect`.
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub next_step: Option<String>,
+    /// True while QED has not made the item's check yet: send the same batch request again.
+    pub pending: bool,
+}
+
+/// The check items of the account's batch, in item order.
+pub async fn of_batch(
+    pool: &PgPool,
+    owner: Uuid,
+    batch: Uuid,
+) -> Result<Vec<BatchCheck>, sqlx::Error> {
+    let rows = sqlx::query(
+        "select c.ordinal, c.client_key, c.environment_id, c.check_id, c.code, c.message, c.next_step, c.settled_at
+         from verification_batch_checks c join verification_batches b on b.id = c.batch_id
+         where c.batch_id = $1 and b.owner_id = $2 order by c.ordinal",
+    )
+    .bind(batch)
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    let ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<Option<Uuid>, _>("check_id").ok().flatten())
+        .collect();
+    let checks: Vec<Check> = sqlx::query_as(&format!(
+        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2)"
+    ))
+    .bind(owner)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: Option<Uuid> = r.try_get("check_id")?;
+        let settled: Option<DateTime<Utc>> = r.try_get("settled_at")?;
+        out.push(BatchCheck {
+            key: r.try_get("client_key")?,
+            environment: r.try_get("environment_id")?,
+            check: id.and_then(|id| checks.iter().find(|c| c.id == id).cloned()),
+            code: r.try_get("code")?,
+            message: r.try_get("message")?,
+            next_step: r.try_get("next_step")?,
+            pending: settled.is_none(),
+        });
+    }
+    Ok(out)
+}

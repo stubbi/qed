@@ -1,0 +1,495 @@
+//! Checks of submitted declarations: the run kind `export` (ADR 0056, decisions 1, 4, 5, 6, 10 and
+//! 12; docs/verification.md, "Checks of submitted exports").
+//!
+//! A client compiles its proof itself and sends Lean's export of what it compiled. QED builds
+//! nothing. Its reader resolves every name against the pinned library image and the registry, and
+//! its counted kernels check the new declarations, each in a sandbox of its own, used once. This
+//! module holds what the site and the worker share about such a check: the request the intake
+//! hands over ([`Request`]), the setting that turns the kind on per environment ([`Serving`],
+//! `QED_EXPORT_CHECKS`), the defect gate ([`defects`]), the kernel-time rules of decision 4
+//! ([`rules`]) and the account's budget arithmetic ([`budget`]). The database side is
+//! `db::export_checks`; the worker runs a check in `qed_worker::check_run`.
+//!
+//! Nothing here is on unless `QED_EXPORT_CHECKS` names an environment, and it names none until
+//! ADR 0056's Qualification gate passes (Work 10).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub mod budget;
+pub mod defects;
+pub mod reuse;
+pub mod rules;
+
+/// The kind of a run, a verification and a step plan of this path (`runs.kind`, `verifications.kind`).
+pub const RUN_KIND: &str = "export";
+
+/// The kind of the job that runs a check (`jobs.kind`). Only workers that serve this path claim
+/// it, so today's job loops never see one.
+pub const JOB_KIND: &str = "export_check";
+
+/// The CPU every kernel of a check gets, counted and advisory, in the lane and on the batch path,
+/// unless the request opted in under its account's budget (decision 4).
+pub const KERNEL_CPU_SECS: u64 = 30;
+
+/// The step limit: what a counted kernel may take on the batch path with the opt-in (decision 4).
+pub const STEP_LIMIT_SECS: u64 = 1800;
+
+/// How long a check over its account's cap waits as `queued` before it ends with
+/// [`Code::InFlightCap`] (decision 1, chosen there).
+pub const QUEUED_SECS: i64 = 60;
+
+/// The cap on an account's checks in flight when its row sets none (decision 10, owner question 7).
+pub const DEFAULT_IN_FLIGHT_CAP: i32 = 4;
+
+/// The setting that names the environments this path serves: `QED_EXPORT_CHECKS`, a list of
+/// environment ids separated by commas or white space. Unset or empty names none, which is the
+/// default until the Qualification gate passes (ADR 0056, Work 10). The site refuses every
+/// request of this kind in an environment it does not name, and the worker claims no check job
+/// while it names none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Serving {
+    environments: BTreeSet<String>,
+}
+
+impl Serving {
+    pub const VAR: &'static str = "QED_EXPORT_CHECKS";
+
+    /// The setting's value, as the process's environment gives it.
+    pub fn from_env() -> anyhow::Result<Serving> {
+        Serving::parse(std::env::var(Serving::VAR).ok().as_deref())
+    }
+
+    /// Parse the setting. An id must look like an environment id (`v4.33.1-fc-9097e2f9`), so that
+    /// a typo such as `true` or `all` is an error at start, not a path that serves nothing.
+    pub fn parse(value: Option<&str>) -> anyhow::Result<Serving> {
+        let mut environments = BTreeSet::new();
+        for id in value
+            .unwrap_or("")
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+        {
+            anyhow::ensure!(
+                is_environment_id(id),
+                "{} names {id:?}, which is no environment id: give ids such as v4.33.1-fc-9097e2f9, \
+                 separated by commas, or leave it empty to serve none",
+                Serving::VAR
+            );
+            environments.insert(id.to_string());
+        }
+        Ok(Serving { environments })
+    }
+
+    /// The setting for exactly these environments.
+    pub fn only<I: IntoIterator<Item = S>, S: Into<String>>(environments: I) -> Serving {
+        Serving {
+            environments: environments.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether this path serves `environment`.
+    pub fn serves(&self, environment: &str) -> bool {
+        self.environments.contains(environment)
+    }
+
+    /// True when it names no environment: the path is off.
+    pub fn is_off(&self) -> bool {
+        self.environments.is_empty()
+    }
+
+    pub fn environments(&self) -> impl Iterator<Item = &str> {
+        self.environments.iter().map(String::as_str)
+    }
+}
+
+/// `v<digits and dots>-<name parts>`: the shape of `environments.id`.
+fn is_environment_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('v') else {
+        return false;
+    };
+    let Some((version, tail)) = rest.split_once('-') else {
+        return false;
+    };
+    !version.is_empty()
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '+')
+}
+
+/// What a request asks for past the first 30 s of each counted kernel (decision 4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelTime {
+    /// 30 s of CPU per kernel, wherever the check runs. The default.
+    #[default]
+    Check,
+    /// The step limit on the batch path, charged past 30 s to the account's monthly kernel-CPU
+    /// budget (owner question 6).
+    Batch,
+}
+
+impl KernelTime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KernelTime::Check => "check",
+            KernelTime::Batch => "batch",
+        }
+    }
+}
+
+/// Which surface sent the request. Batch items run on the batch path from the start (decision 12);
+/// the others try the interactive lane first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    Rest,
+    Batch,
+    Mcp,
+    Cli,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Rest => "rest",
+            Via::Batch => "batch",
+            Via::Mcp => "mcp",
+            Via::Cli => "cli",
+        }
+    }
+}
+
+/// Where a check's kernels run (decisions 1 and 12). Every attestation of this kind names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Path {
+    /// ADR 0055's interactive lane: prestarted kernel slots, each used once.
+    Lane,
+    /// One-shot step pods at batch priority: batch items, checks that do not fit the lane, the
+    /// retry after a fault in the lane, and kernel time a request asked for.
+    Batch,
+}
+
+impl Path {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Path::Lane => "lane",
+            Path::Batch => "batch",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Path> {
+        match s {
+            "lane" => Some(Path::Lane),
+            "batch" => Some(Path::Batch),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    #[default]
+    Private,
+    Public,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Private => "private",
+            Visibility::Public => "public",
+        }
+    }
+}
+
+/// A file the intake stored before it made the check: its SHA-256 and length. The blob store holds
+/// it at `sha256/<hex>` (`blob::BlobStore`), where the worker reads it and checks both again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Stored {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// An import that is no module of the library image: the registry module it means, by hash, under
+/// the Lean module name the header imports (decision 1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Import {
+    pub module: String,
+    pub hash: String,
+}
+
+/// What a pair is checked against (decision 3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Target {
+    /// A constant of the pinned library image, such as a Formal Conjectures statement.
+    Library { name: String },
+    /// A statement entry the submitter may see, by its `entry_sha256`.
+    Statement { entry_sha256: String },
+}
+
+/// What a submission is (decision 1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Subject {
+    /// A solution checked against a target, as a pair spec has it today.
+    Pair {
+        target: Target,
+        /// The expected names in order, such as `OMA.solution` then `OMA.disproof`.
+        expected: Vec<String>,
+        style: String,
+    },
+    /// A challenge: the theorems whose value is `sorry` that become statement entries.
+    Challenge { statements: Vec<String> },
+    /// A free-standing theorem or module, stating only its own claims.
+    Module,
+}
+
+/// A request of this kind, as the intake hands it to `db::export_checks::create` after checking
+/// decision 1's limits on what it received: the export, the source and the closure's sizes. The
+/// export and the source are already in the blob store. The request is stored with the check, and
+/// the worker reads it back from there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// The account that sent it (`identities.id`): its cap, its budget and its scope.
+    pub owner: Uuid,
+    /// The draft or batch item's candidate, when the surface makes one.
+    pub candidate: Option<Uuid>,
+    pub environment: String,
+    /// Lean's text export of the new declarations, as `qed-export --delta` wrote it.
+    pub export: Stored,
+    /// The Lean source, for display only. No step compiles or reads it.
+    pub source: Option<Stored>,
+    /// The Lean module name the client compiled the submission as.
+    pub module: String,
+    pub imports: Vec<Import>,
+    pub subject: Subject,
+    /// Where its names bind (decision 6).
+    pub namespace: String,
+    pub visibility: Visibility,
+    pub kernel_time: KernelTime,
+    /// As in #325: take no reuse of either kind.
+    pub fresh: bool,
+    pub via: Via,
+}
+
+impl Request {
+    /// The path a check of this request tries first: the batch path for a batch item, the lane
+    /// otherwise (decision 1). The worker moves a check that a slot cannot take at once to the
+    /// batch path ([`rules::first`]).
+    pub fn first_path(&self) -> Path {
+        match self.via {
+            Via::Batch => Path::Batch,
+            Via::Rest | Via::Mcp | Via::Cli => Path::Lane,
+        }
+    }
+}
+
+/// The codes a request of this kind can end with besides a verdict, each with a message and a next
+/// step (AGENTS.md, "Errors carry context").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    /// `QED_EXPORT_CHECKS` does not name the environment. No run or entry is made.
+    ExportChecksOff,
+    /// An active `may_accept` defect record affects the environment's counted kernels, its
+    /// verifier's trusted side or its image (decision 5).
+    EnvironmentDefect,
+    /// The request opted in to more kernel time and its account's monthly budget cannot hold the
+    /// reservation (decision 4).
+    KernelBudget,
+    /// The check waited 60 s over its account's cap on checks in flight (decision 1).
+    InFlightCap,
+    /// A kernel reached its CPU limit: a fault, never a verdict (decision 4).
+    KernelTimeLimit,
+    /// The reader refused the submission at intake: no run is recorded (decision 2). The reader's
+    /// own code says why.
+    Refused,
+    /// The check could not reach a verdict for a reason of QED's own: a slot and its retry both
+    /// faulted, or the worker lost the check. A fault, never a verdict.
+    Fault,
+}
+
+impl Code {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::ExportChecksOff => "export_checks_off",
+            Code::EnvironmentDefect => "environment_defect",
+            Code::KernelBudget => "kernel_budget",
+            Code::InFlightCap => "in_flight_cap",
+            Code::KernelTimeLimit => "kernel_time_limit",
+            Code::Refused => "refused",
+            Code::Fault => "fault",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Code> {
+        Some(match s {
+            "export_checks_off" => Code::ExportChecksOff,
+            "environment_defect" => Code::EnvironmentDefect,
+            "kernel_budget" => Code::KernelBudget,
+            "in_flight_cap" => Code::InFlightCap,
+            "kernel_time_limit" => Code::KernelTimeLimit,
+            "refused" => Code::Refused,
+            "fault" => Code::Fault,
+            _ => return None,
+        })
+    }
+}
+
+/// A request that ends without a run: the code, a message for the reader and the next step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub code: Code,
+    pub message: String,
+    pub next_step: String,
+    /// For [`Code::KernelBudget`]: when the account's budget renews (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renews_at: Option<String>,
+    /// For [`Code::EnvironmentDefect`]: the defect record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defect: Option<String>,
+}
+
+impl Refusal {
+    pub fn off(environment: &str) -> Refusal {
+        Refusal {
+            code: Code::ExportChecksOff,
+            message: format!(
+                "QED does not check submitted exports in {environment} yet. It turns this on per \
+                 environment once its qualification passes."
+            ),
+            next_step: "Send the Lean source instead: QED compiles it and checks the result \
+                        (POST /api/v1/native/projects/{project}/drafts with the source)."
+                .into(),
+            renews_at: None,
+            defect: None,
+        }
+    }
+
+    pub fn in_flight_cap(cap: i32) -> Refusal {
+        Refusal {
+            code: Code::InFlightCap,
+            message: format!(
+                "This account already had {cap} checks in flight, its cap, and none ended within \
+                 {QUEUED_SECS} s."
+            ),
+            next_step: "Send the check again when one of yours ends, or send many checks as one \
+                        batch (POST /api/v1/verification-batches): batch items wait their turn \
+                        instead of ending."
+                .into(),
+            renews_at: None,
+            defect: None,
+        }
+    }
+
+    pub fn kernel_budget(left_secs: i64, renews_at: chrono::DateTime<chrono::Utc>) -> Refusal {
+        let renews = renews_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Refusal {
+            code: Code::KernelBudget,
+            message: format!(
+                "The request asked for more kernel time (kernel_time: \"batch\"). It starts only \
+                 when the account's monthly kernel-CPU budget can hold {} s for its two counted \
+                 kernels, and {} s are left.",
+                budget::RESERVATION_SECS,
+                left_secs.max(0)
+            ),
+            next_step: format!(
+                "Send it again without kernel_time: \"batch\", where each kernel gets {KERNEL_CPU_SECS} s \
+                 of CPU, or after the budget renews at {renews}."
+            ),
+            renews_at: Some(renews),
+            defect: None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setting_names_environments_and_nothing_by_default() {
+        assert!(Serving::parse(None).unwrap().is_off());
+        assert!(Serving::parse(Some("")).unwrap().is_off());
+        assert!(Serving::parse(Some(" , ")).unwrap().is_off());
+        let s = Serving::parse(Some("v4.33.1-fc-9097e2f9, v4.36.0-core")).unwrap();
+        assert!(s.serves("v4.33.1-fc-9097e2f9"));
+        assert!(s.serves("v4.36.0-core"));
+        assert!(!s.serves("v4.33.1-core"));
+        assert!(!s.is_off());
+        for wrong in ["true", "all", "*", "4.33.1-core", "v-core", "v4.33.1-"] {
+            assert!(Serving::parse(Some(wrong)).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_batch_item_starts_on_the_batch_path_and_others_in_the_lane() {
+        let mut r = sample_request();
+        assert_eq!(r.first_path(), Path::Lane);
+        r.via = Via::Batch;
+        assert_eq!(r.first_path(), Path::Batch);
+    }
+
+    #[test]
+    fn codes_read_back() {
+        for c in [
+            Code::ExportChecksOff,
+            Code::EnvironmentDefect,
+            Code::KernelBudget,
+            Code::InFlightCap,
+            Code::KernelTimeLimit,
+            Code::Refused,
+            Code::Fault,
+        ] {
+            assert_eq!(Code::parse(c.as_str()), Some(c));
+            assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());
+        }
+    }
+
+    #[test]
+    fn a_request_reads_back_from_its_stored_form() {
+        let r = sample_request();
+        let back: Request = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+    }
+
+    pub(crate) fn sample_request() -> Request {
+        Request {
+            owner: Uuid::nil(),
+            candidate: None,
+            environment: "v4.33.1-fc-9097e2f9".into(),
+            export: Stored {
+                sha256: "a".repeat(64),
+                bytes: 1200,
+            },
+            source: Some(Stored {
+                sha256: "b".repeat(64),
+                bytes: 300,
+            }),
+            module: "OMA.Solution".into(),
+            imports: vec![Import {
+                module: "OMA.Challenge".into(),
+                hash: "c".repeat(64),
+            }],
+            subject: Subject::Pair {
+                target: Target::Library {
+                    name: "Erdos.erdos_1".into(),
+                },
+                expected: vec!["OMA.solution".into(), "OMA.disproof".into()],
+                style: "proof_or_disproof".into(),
+            },
+            namespace: "lefttosolve/pr-1".into(),
+            visibility: Visibility::Private,
+            kernel_time: KernelTime::Check,
+            fresh: false,
+            via: Via::Rest,
+        }
+    }
+}

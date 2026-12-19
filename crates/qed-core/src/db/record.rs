@@ -464,6 +464,7 @@ pub async fn record_with_intent(
     let kind = match a.subject {
         Subject::Pair(_) => "pair",
         Subject::Project(_) | Subject::Source(_) => "project",
+        Subject::Export(_) => "export",
     };
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
@@ -586,8 +587,9 @@ pub async fn record_with_intent(
                     }
                 }
             }
-            // Native revisions are drafts until an owner publishes the passing run.
-            Subject::Source(_) => {}
+            // Native revisions are drafts until an owner publishes the passing run. A check of a
+            // submitted export lists through its registry entries (ADR 0056, decision 6).
+            Subject::Source(_) | Subject::Export(_) => {}
         }
     }
     // A run that a counted kernel or check rejected, of the same subject in the same environment as

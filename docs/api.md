@@ -30,6 +30,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
 | `GET /api/v1/accounts/{handle}` | A profile: a QED account (`kind: account`) or a GitHub owner with verified results (`github_owner`). The fields the owner wrote (`biography`, `affiliation`, `location`, `website`, `orcid`; their words, not a verdict), `followers`, `following`, the counts `verified`, `conditional` and `uses`, `last_checked`, `pinned` results (each in the shape of a theorem list's items, with `status`, `first_verified_at` and `last_verified_at`), `avatar_url`, `canonical_url`, `joined` (accounts) and `claimed_by` (the account that claimed a GitHub owner, which stays `github_owner`). `404` when there is no such account or owner |
 | `PUT /api/v1/account/profile` | Edit your own profile. Needs a QED access token. Send all five text fields (`biography` up to 160 characters, `affiliation` 100, `location` 60, `website` one https address, `orcid` with a correct check digit); an empty string clears one. `422` names the field and saves nothing. Answers with the saved profile. Access tokens have no scopes: any `qed_` token that can push drafts can also write the profile of its account |
+| `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet). `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
 | `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
@@ -137,9 +138,14 @@ qed submit --batch requests.json --json
 qed status --batch <batch-id> --json
 ```
 
-The operator issues a bounded credential with `qed-worker issue-verification-token`, an existing
-identity UUID, approved `--environment` IDs, and `--items-per-hour`, `--in-flight`,
-`--bytes-per-hour` limits. `--out` normally creates a new mode-0600 file. When running the command
+Only a granted account can send batches. The operator grants access with
+`qed-worker issue-verification-token`, an existing identity UUID and approved `--environment` IDs.
+The batch limits are the account's: `batch_items_per_hour`, `batch_bytes_per_hour` and
+`batch_items_in_flight` (`GET /api/v1/account/limits`), 100, 100 MiB and 10 by default. They apply
+to granted accounts only. Raising one is a separate step, `qed-worker limits set`
+(docs/operations.md, "Limits per account"); `--items-per-hour`, `--in-flight` and
+`--bytes-per-hour` on the grant set the same three, and a grant without them keeps what the account
+has. `--out` normally creates a new mode-0600 file. When running the command
 through a distroless worker's authenticated non-TTY exec connection, the operator may explicitly
 use `--out -` and redirect stdout into a new owner-only file on the client machine. Never pass
 `-t`, print the token, send it to an automation log, or overwrite an existing credential file.
@@ -205,6 +211,48 @@ Published revisions have a public source download and evidence link.
 | `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement or the account. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
 | `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
 | `GET /api/v1/native/releases/{id}/theorems/{name}` | Explore the exact Lean statement and the other published theorems in that revision that it uses or is used by. |
+
+## Checks of what you compiled
+
+QED verifies; it does not have to compile. A client that compiled its module itself sends the
+module's delta export (`lake env qed-export --delta Module`, `qed.delta-export/v1`,
+`docs/export-format.md`), and QED's counted kernels check the exact declarations in it
+(ADR 0056). Pages show the source as you sent it and never say that QED compiled it. Everything
+here is off unless QED takes checks in the environment: until then every request answers `403`
+`export_checks_off`, with the compile path above as its next step, and nothing is recorded.
+`qed push --check FILE.lean` does all of it from your Lake project.
+
+These endpoints take a QED access token (`qed_…`) or a verification client credential
+(`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
+not list `check_export` and `get_check`.
+
+Limits per account, in the database (`account_limits`), the same for every account until QED's
+owner raises one account's; `GET /api/v1/account/limits` shows yours:
+
+| Limit | Default |
+| --- | --- |
+| Check requests (`POST /api/v1/checks`, `check_export`): `check_requests_per_minute` | 600 a minute |
+| Every request with a token, reads and uploads included: `api_requests_per_minute` | 600 a minute, counted apart from check requests |
+| Upload bytes: `upload_bytes_per_day` | 1 GiB a day (`upload_budget`) |
+| Uploads at once | one per account, each within 120 s |
+
+A busy upload slot answers `429` `uploads_busy` with `Retry-After`; send it again then
+(`qed push --check` does). An upload that no check used is forgotten after 7 days.
+
+| Endpoint | Result |
+| --- | --- |
+| `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
+| `GET /api/v1/exports/{sha256}` | Whether this account uploaded the export, and what QED found in it. |
+| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The namespace's first part is your account's name, and no other account may hold it (`namespace_not_owned`). Send an `Idempotency-Key` header (1 to 128 visible characters, kept 7 days) to send a request again safely: the same key and request answer the check it made with `200`; another request with the key answers `idempotency_key_reused`, and one still being made `409` `check_in_progress`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap; one more is `queued` for at most 60 s, then ends with `in_flight_cap`. |
+| `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
+| `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. |
+| `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
+
+Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
+export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
+refused whole if any item is over a limit, binds names in another account's namespace, or names
+an export the client did not upload; the batch status lists each check under `checks`. Sending the
+same batch request again, even twice at once, makes each item's check once.
 
 ## Search and read
 
@@ -492,9 +540,15 @@ ratelimit-reset: 51
   when only one of those applies, else `null`. The log uses `after` and `next_after`.
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
-- Each client address can send 600 reads a minute and 120 witness runs an hour. Each account can
-  upload 20 drafts an hour. Rate-limited responses carry `RateLimit-Limit`, `RateLimit-Remaining`
-  and `RateLimit-Reset`. A 429 adds `Retry-After`. Each server process counts
-  on its own, so with two replicas a client can get up to twice a limit.
+- Each client address can send 600 reads a minute and 120 witness runs an hour. A request with a
+  current QED access token or verification credential counts against its account instead, whatever
+  its method: 600 API requests a minute, 300 MCP requests a minute and 20 new drafts an hour by
+  default, the same for every account. QED's operator may raise an account's limits;
+  `GET /api/v1/account/limits` shows yours and what you used. Rate-limited responses carry
+  `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, with the account's own limit when
+  the request had a credential. A 429 adds `Retry-After`. Each server process counts the limits a
+  minute on its own, so with two replicas a client can get up to twice one of those. New drafts and
+  batch items are counted from what QED stored, so those hold across replicas. Failed
+  authentications count against the address, 600 a minute.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 

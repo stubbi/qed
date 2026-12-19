@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 12] = [
+const EVIDENCE: [&str; 24] = [
     "verifications",
     "declarations",
     "statements",
@@ -26,10 +26,22 @@ const EVIDENCE: [&str; 12] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_module_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
+    "registry_run_imports",
 ];
 /// What the worker appends when it records a run or a publication, and the sets of a library's
 /// replay.
-const WORKER_APPENDS: [&str; 9] = [
+const WORKER_APPENDS: [&str; 21] = [
     "verifications",
     "declarations",
     "statements",
@@ -39,6 +51,18 @@ const WORKER_APPENDS: [&str; 9] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_module_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
+    "registry_run_imports",
 ];
 /// The rows of a library's replay: the worker writes and updates them, and never removes one
 /// (`migrations/0415_library_replays.sql`).
@@ -64,14 +88,17 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 36] = [
+const WEB_WRITES: [(&str, &[&str]); 40] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("avatars", &["insert", "update", "delete"]),
     ("candidates", &["insert", "update"]),
     ("certificates", &["insert", "update"]),
+    ("check_exports", &["insert", "delete"]),
+    ("check_requests", &["insert", "update", "delete"]),
     ("discussion_comments", &["insert"]),
     ("discussions", &["insert", "update"]),
+    ("export_checks", &["insert"]),
     ("follows", &["insert", "delete"]),
     ("identities", &["insert", "update"]),
     ("indexnow_queue", &["insert", "update", "delete"]),
@@ -100,6 +127,7 @@ const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("toolchain_demand", &["insert", "update"]),
     ("verification_batches", &["insert"]),
     ("verification_batch_items", &["insert"]),
+    ("verification_batch_checks", &["insert", "update"]),
     ("witness_runs", &["insert"]),
 ];
 

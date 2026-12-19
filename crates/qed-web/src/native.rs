@@ -13,7 +13,6 @@ use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::filters;
-use crate::ratelimit;
 use crate::state::{AppState, Shared};
 
 pub(crate) struct Owner(pub(crate) native::Account);
@@ -124,29 +123,32 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
+/// The account of a request's QED access token. Failed authentications are limited per address,
+/// so that tokens cannot be guessed. A request whose token is current counts against its
+/// account's limits instead (`crate::account_limits`), never against its address.
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: Option<&HeaderMap>,
     ip: &str,
 ) -> Result<native::Account, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
-    let limit = state
-        .limiter
-        .hit(ratelimit::READ, &format!("native-auth:{ip}"));
-    if !limit.allowed {
+    if !crate::account_limits::failures_allowed(&state.limiter, ip) {
         return Err(ApiError::limited(
-            &limit,
-            "authentication requests a minute",
+            &crate::account_limits::failures_decision(&state.limiter, ip),
+            "failed authentications a minute",
         ));
     }
-    native::authenticate(&state.db, token)
+    let found = native::authenticate(&state.db, token)
         .await
-        .map_err(api_error)?
-        .ok_or_else(unauthenticated)
+        .map_err(api_error)?;
+    found.ok_or_else(|| {
+        crate::account_limits::count_failure(&state.limiter, ip);
+        unauthenticated()
+    })
 }
 
 /// The token of an `Authorization: Bearer` header.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -155,7 +157,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(|(_, token)| token)
 }
 
-fn unauthenticated() -> ApiError {
+pub(crate) fn unauthenticated() -> ApiError {
     let mut error = ApiError::new(
         StatusCode::UNAUTHORIZED,
         "authentication_required",
@@ -294,10 +296,7 @@ pub(crate) async fn push(
         Err(rejection) => {
             // A refused body counts against the same hourly limit as an accepted one before
             // anything is recorded.
-            let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
-            if !limit.allowed {
-                return Err(ApiError::limited(&limit, "draft uploads an hour"));
-            }
+            crate::account_limits::draft(&state, owner.id).await?;
             let (bytes, id) = (&body.bytes, owner.id);
             record_refused_toolchains(&state, bytes, false, "/source/toolchain", id, "native")
                 .await;
@@ -324,10 +323,7 @@ pub(crate) async fn push_reply(
     project: &str,
     revision: &Revision,
 ) -> Result<(DraftReply, bool), ApiError> {
-    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
-    if !limit.allowed {
-        return Err(ApiError::limited(&limit, "draft uploads an hour"));
-    }
+    crate::account_limits::draft(state, owner.id).await?;
     let (id, created) = native::enqueue(&state.db, owner, project, revision, "native")
         .await
         .map_err(|e| api_error_at(&state.cfg.origin, e))?;

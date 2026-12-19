@@ -32,6 +32,9 @@ pub enum Error {
     /// An item has no publication to withdraw.
     #[error("item {0} has not been requested for publication")]
     NotPublished(String),
+    /// A check item names an export its client did not upload (ADR 0056, Work 7).
+    #[error("item {0} names an export this client did not upload")]
+    ExportNotUploaded(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -51,14 +54,24 @@ impl Error {
     }
 }
 
+/// A client's grant: who it is and where it may run. Its limits are its account's
+/// (`db::account_limits`).
 #[derive(Debug, sqlx::FromRow)]
 struct Client {
     owner_id: Uuid,
     environments: Vec<String>,
-    items_per_hour: i32,
-    in_flight: i32,
-    bytes_per_hour: i64,
 }
+
+/// Items and bytes of the batches the client `$1` sent in the last hour: what its hourly limits
+/// count, here and in `GET /api/v1/account/limits`.
+pub(crate) const RECENT: &str = "select coalesce(sum(item_count),0)::bigint, coalesce(sum(body_bytes),0)::bigint from verification_batches where owner_id = $1 and created_at >= now() - interval '1 hour'";
+
+/// The client `$1`'s batch items that are queued or running: what its limit in flight counts. Its
+/// batch checks of submitted exports that have not ended, or have no check yet, count too
+/// (ADR 0056).
+pub(crate) const ACTIVE: &str = "select (select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running'))
+    + (select count(*) from export_checks where owner_id = $1 and via = 'batch' and state <> 'ended')
+    + (select count(*) from verification_batch_checks c join verification_batches b on b.id = c.batch_id where b.owner_id = $1 and c.settled_at is null)";
 
 pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
@@ -72,6 +85,12 @@ pub(super) fn token_hash(token: &str) -> Result<String, Error> {
 
 pub async fn owner(pool: &PgPool, token: &str) -> Result<Uuid, Error> {
     sqlx::query_scalar("select c.owner_id from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
+        .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
+}
+
+/// The client a current credential belongs to, and the environments its grant names.
+pub async fn client(pool: &PgPool, token: &str) -> Result<(Uuid, Vec<String>), Error> {
+    sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
         .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
 }
 
@@ -115,6 +134,11 @@ fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Er
                 "pair",
                 "M",
             )
+        }
+        Input::Export(_) => {
+            return Err(
+                anyhow::anyhow!("a check item is recorded as a check, not a candidate").into(),
+            );
         }
         Input::Project {
             repository,
@@ -168,7 +192,12 @@ pub struct ItemStatus {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct BatchStatus {
     pub id: Uuid,
+    /// The items QED builds and checks: sources, pairs and projects.
     pub items: Vec<ItemStatus>,
+    /// The items that are checks of submitted exports (`kind: "export"`, ADR 0056), in item
+    /// order. Present only when the batch has some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<super::checks::BatchCheck>,
 }
 
 /// Serialize admission and operator changes per client across replicas without
@@ -226,7 +255,7 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     .await?
     .ok_or(Error::Unauthorized)?;
     client_lock(&mut tx, owner).await?;
-    let client: Client = sqlx::query_as("select c.owner_id, c.environments, c.items_per_hour, c.in_flight, c.bytes_per_hour from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.owner_id = $2 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
+    let client: Client = sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.owner_id = $2 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
         .bind(&token_sha256).bind(owner).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
     if let Some(row) = sqlx::query("select id, request_sha256 from verification_batches where owner_id = $1 and request_id = $2")
         .bind(client.owner_id).bind(request_id).fetch_optional(&mut *tx).await? {
@@ -236,14 +265,22 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         tx.commit().await?;
         return Ok((id, false));
     }
-    let (recent, recent_bytes): (i64, i64) = sqlx::query_as("select coalesce(sum(item_count),0)::bigint, coalesce(sum(body_bytes),0)::bigint from verification_batches where owner_id = $1 and created_at >= now() - interval '1 hour'")
-        .bind(client.owner_id).fetch_one(&mut *tx).await?;
-    let active: i64 = sqlx::query_scalar("select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running')")
-        .bind(client.owner_id).fetch_one(&mut *tx).await?;
+    let (recent, recent_bytes): (i64, i64) = sqlx::query_as(RECENT)
+        .bind(client.owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let active: i64 = sqlx::query_scalar(ACTIVE)
+        .bind(client.owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    // The account's limits (`account_limits`): counted from the rows above, so they hold across
+    // replicas, and read through the cache on the transaction's own connection.
+    let limits = crate::db::account_limits::effective_with(&mut *tx, client.owner_id).await?;
+    use crate::db::account_limits::Limit;
     let count = batch.items.len() as i64;
-    if recent + count > i64::from(client.items_per_hour)
-        || active + count > i64::from(client.in_flight)
-        || recent_bytes + bytes.len() as i64 > client.bytes_per_hour
+    if recent + count > limits.get(Limit::BatchItemsPerHour)
+        || active + count > limits.get(Limit::BatchItemsInFlight)
+        || recent_bytes + bytes.len() as i64 > limits.get(Limit::BatchBytesPerHour)
     {
         return Err(Error::Quota);
     }
@@ -295,7 +332,17 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         .bind(client.owner_id).bind(request_id).bind(digest).bind(count as i32).bind(bytes.len() as i64).fetch_one(&mut *tx).await?;
     sqlx::query("insert into sources(id,name,kind) values ('verification-requests','Private verification requests','submissions') on conflict (id) do nothing")
         .execute(&mut *tx).await?;
+    let mut checks = Vec::new();
     for (ordinal, item) in batch.items.iter().enumerate() {
+        if let Input::Export(spec) = &item.input {
+            checks.push(super::checks::BatchItem {
+                ordinal: ordinal as i32,
+                key: &item.key,
+                environment: &item.environment,
+                spec,
+            });
+            continue;
+        }
         let candidate = Uuid::new_v4();
         let (spec, kind, class) = spec(item, candidate)?;
         let expected = match &item.input {
@@ -334,6 +381,9 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into verification_batch_items(batch_id,ordinal,client_key,candidate_id,job_id,origin,contributors) values ($1,$2,$3,$4,$5,$6,$7)")
             .bind(id).bind(ordinal as i32).bind(&item.key).bind(candidate).bind(job).bind(origin).bind(serde_json::to_value(&item.contributors).map_err(anyhow::Error::from)?).execute(&mut *tx).await?;
     }
+    if let Some(key) = super::checks::record_batch(&mut tx, client.owner_id, id, &checks).await? {
+        return Err(Error::ExportNotUploaded(key));
+    }
     tx.commit().await?;
     Ok((id, true))
 }
@@ -362,7 +412,8 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
         where b.id = $1 and b.owner_id = $2 order by i.ordinal"))
         .bind(id).bind(owner).fetch_all(pool).await?;
-    if items.is_empty() {
+    let checks = super::checks::of_batch(pool, owner, id).await?;
+    if items.is_empty() && checks.is_empty() {
         return Err(Error::Missing);
     }
     let mut items = items;
@@ -370,7 +421,7 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
     for item in &mut items {
         item.publication = shown.remove(&item.key);
     }
-    Ok(BatchStatus { id, items })
+    Ok(BatchStatus { id, items, checks })
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
@@ -417,13 +468,26 @@ pub async fn evidence_for_attempt(
 }
 
 /// Operator-only grant. The environment names are explicitly selected by the operator;
-/// neither the public API nor a verification client can change this allocation.
+/// neither the public API nor a verification client can change this allocation. The grant is
+/// access; the batch limits are the account's (`db::account_limits`). A limit given here is set on
+/// the account as an override, and one left out keeps what the account has.
 pub struct Grant<'a> {
     pub owner: Uuid,
     pub environments: &'a [String],
-    pub items_per_hour: i32,
-    pub in_flight: i32,
-    pub bytes_per_hour: i64,
+    pub items_per_hour: Option<i64>,
+    pub in_flight: Option<i64>,
+    pub bytes_per_hour: Option<i64>,
+    /// Who issues the grant, kept with any limit it sets (`account_limit_changes`).
+    pub by: &'a str,
+}
+
+impl From<crate::db::account_limits::Error> for Error {
+    fn from(e: crate::db::account_limits::Error) -> Error {
+        match e {
+            crate::db::account_limits::Error::Database(e) => Error::Database(e),
+            other => Error::Invalid(anyhow::anyhow!(other)),
+        }
+    }
 }
 
 pub async fn issue(
@@ -431,6 +495,7 @@ pub async fn issue(
     grant: Grant<'_>,
     token_sha256: &str,
 ) -> Result<(Uuid, DateTime<Utc>), Error> {
+    use crate::db::account_limits::{self as limits, Change, Limit, Target};
     let mut tx = pool.begin().await?;
     client_lock(&mut tx, grant.owner).await?;
     for env in grant.environments {
@@ -443,9 +508,35 @@ pub async fn issue(
             return Err(Error::UnsupportedEnvironment);
         }
     }
+    let values: Vec<(Limit, i64)> = [
+        (Limit::BatchItemsPerHour, grant.items_per_hour),
+        (Limit::BatchItemsInFlight, grant.in_flight),
+        (Limit::BatchBytesPerHour, grant.bytes_per_hour),
+    ]
+    .into_iter()
+    .filter_map(|(l, v)| v.map(|v| (l, v)))
+    .collect();
+    if !values.is_empty() {
+        let change = Change {
+            values,
+            ..Change::default()
+        };
+        let target = Target::Account {
+            id: grant.owner,
+            handle: None,
+        };
+        limits::set_in(&mut tx, &target, &change, grant.by).await?;
+    }
+    // The grant's own limit columns are read by no current code. They get the account's limits,
+    // within their bounds, for a replica on older code during a rollout.
+    let current = limits::load(&mut *tx, grant.owner).await?;
+    let mirror = |l: Limit| current.get(l).clamp(1, l.max());
+    let narrow = |l: Limit| i32::try_from(mirror(l)).unwrap_or(i32::MAX);
     sqlx::query("insert into verification_clients(owner_id,environments,items_per_hour,in_flight,bytes_per_hour,enabled) values($1,$2,$3,$4,$5,true)
         on conflict(owner_id) do update set environments=excluded.environments,items_per_hour=excluded.items_per_hour,in_flight=excluded.in_flight,bytes_per_hour=excluded.bytes_per_hour,enabled=true")
-        .bind(grant.owner).bind(grant.environments).bind(grant.items_per_hour).bind(grant.in_flight).bind(grant.bytes_per_hour).execute(&mut *tx).await?;
+        .bind(grant.owner).bind(grant.environments)
+        .bind(narrow(Limit::BatchItemsPerHour)).bind(narrow(Limit::BatchItemsInFlight)).bind(mirror(Limit::BatchBytesPerHour))
+        .execute(&mut *tx).await?;
     let issued = sqlx::query_as("insert into verification_client_tokens(owner_id,token_sha256,expires_at) values($1,$2,clock_timestamp()+interval '30 days') returning id,expires_at")
         .bind(grant.owner).bind(token_sha256).fetch_one(&mut *tx).await?;
     tx.commit().await?;
@@ -527,9 +618,10 @@ mod tests {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 2,
-                in_flight: 1,
-                bytes_per_hour: 100000,
+                items_per_hour: Some(2),
+                in_flight: Some(1),
+                bytes_per_hour: Some(100000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -561,6 +653,11 @@ mod tests {
         assert_eq!(status(&web, &token, a.0).await.unwrap().items.len(), 1);
         for forbidden in [
             "update verification_clients set items_per_hour=10000",
+            // Nor raise an account's limits.
+            "update account_limits set batch_items_per_hour=100000",
+            "insert into account_limits(account_id) select id from identities",
+            "update limit_plans set batch_items_per_hour=100000",
+            "delete from account_limit_changes",
             "update verification_client_tokens set revoked_at=null",
             "delete from verification_batches",
             "update verification_batch_items set contributors='[]'",
@@ -609,9 +706,10 @@ mod tests {
                 Grant {
                     owner,
                     environments: &["test".into()],
-                    items_per_hour: 1,
-                    in_flight: 1,
-                    bytes_per_hour: 100000,
+                    items_per_hour: Some(1),
+                    in_flight: Some(1),
+                    bytes_per_hour: Some(100000),
+                    by: "test",
                 },
                 &crate::sha256_hex(token.as_bytes()),
             )
@@ -776,6 +874,110 @@ mod tests {
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
     }
 
+    /// The batch quota is the account's (`account_limits`), not the grant's old columns, and a
+    /// grant that gives no limit keeps what the account has.
+    #[tokio::test]
+    async fn the_batch_quota_is_the_accounts_limit() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('agent','qed:bench','Bench') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        use crate::db::account_limits::{self as limits, Change, Limit, Target};
+        limits::set(
+            &pool,
+            &Target::Account {
+                id: owner,
+                handle: None,
+            },
+            &Change {
+                values: vec![(Limit::BatchItemsPerHour, 1)],
+                ..Change::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "e".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: None,
+                in_flight: None,
+                bytes_per_hour: None,
+                by: "",
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        // The grant kept the account's limit, and its own column says the same for older code.
+        let mirrored: i32 =
+            sqlx::query_scalar("select items_per_hour from verification_clients where owner_id=$1")
+                .bind(owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(mirrored, 1);
+        assert_eq!(
+            limits::load(&pool, owner)
+                .await
+                .unwrap()
+                .get(Limit::BatchItemsPerHour),
+            1
+        );
+        // A column nothing reads any more does not raise it.
+        sqlx::query("update verification_clients set items_per_hour=10000 where owner_id=$1")
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        submit(&pool, &token, &batch()).await.unwrap();
+        let mut second = batch();
+        second.request_id = "3e5b7247-030f-435a-8b56-3641e59461b0".into();
+        second.items[0].key = "second".into();
+        assert!(matches!(
+            submit(&pool, &token, &second).await,
+            Err(Error::Quota)
+        ));
+        // A grant that sets a limit with nobody named refuses before anything changes.
+        assert!(matches!(
+            issue(
+                &pool,
+                Grant {
+                    owner,
+                    environments: &["test".into()],
+                    items_per_hour: Some(5),
+                    in_flight: None,
+                    bytes_per_hour: None,
+                    by: " ",
+                },
+                &crate::sha256_hex(format!("qedv_{}", "f".repeat(64)).as_bytes()),
+            )
+            .await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            limits::load(&pool, owner)
+                .await
+                .unwrap()
+                .get(Limit::BatchItemsPerHour),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_source_toolchain_is_counted_without_a_batch() {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -795,9 +997,10 @@ mod tests {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 5,
-                in_flight: 5,
-                bytes_per_hour: 100000,
+                items_per_hour: Some(5),
+                in_flight: Some(5),
+                bytes_per_hour: Some(100000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -885,9 +1088,10 @@ mod tests {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 10,
-                in_flight: 10,
-                bytes_per_hour: 1_000_000,
+                items_per_hour: Some(10),
+                in_flight: Some(10),
+                bytes_per_hour: Some(1_000_000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -941,9 +1145,10 @@ mod tests {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 10,
-                in_flight: 10,
-                bytes_per_hour: 1_000_000,
+                items_per_hour: Some(10),
+                in_flight: Some(10),
+                bytes_per_hour: Some(1_000_000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )

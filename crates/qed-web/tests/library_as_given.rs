@@ -98,6 +98,7 @@ fn run(input: &str, packages: BTreeMap<String, String>) -> Value {
             host: "test".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     };
     serde_json::to_value(a).unwrap()

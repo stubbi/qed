@@ -412,6 +412,14 @@ async fn answers_match_the_generated_schemas() {
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",
         ),
+        // Checks of submitted exports need a token and QED_EXPORT_CHECKS: tests/check_intake.rs
+        // calls each and compares its answers with these schemas.
+        ("put", "/api/v1/exports/{sha256}"),
+        ("get", "/api/v1/exports/{sha256}"),
+        ("post", "/api/v1/checks"),
+        ("get", "/api/v1/checks"),
+        ("get", "/api/v1/checks/{id}"),
+        ("get", "/api/v1/checks/{id}/events"),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
         ("get", "/api/v1/native/drafts/{id}/events"),
@@ -419,8 +427,9 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-        // Needs a token: the test calls it below.
+        // Need a token: the test calls them below.
         ("put", "/api/v1/account/profile"),
+        ("get", "/api/v1/account/limits"),
         ("get", "/api/v1/packages/resolve"),
         (
             "get",
@@ -524,6 +533,14 @@ async fn answers_match_the_generated_schemas() {
             .await
         }
     };
+    let limits = a.req("GET", "/api/v1/account/limits", &headers, None).await;
+    assert_eq!(limits.status, StatusCode::OK, "{}", limits.body);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 200, &limits.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let anon = a.req("GET", "/api/v1/account/limits", &[], None).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 401, &anon.body);
+    assert!(problems.is_empty(), "{problems:?}");
     let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);
@@ -712,6 +729,14 @@ async fn answers_match_the_generated_schemas() {
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
     ];
+    // Checks of submitted exports are off here (QED_EXPORT_CHECKS names no environment), so their
+    // tools are not listed; tests/check_intake.rs lists and calls them while on.
+    for name in qed_web::mcp::CHECK_TOOLS {
+        assert!(
+            tools.iter().all(|t| t["name"] != name),
+            "{name} is listed while checks are off"
+        );
+    }
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
         let n = t["name"].as_str().unwrap_or("");

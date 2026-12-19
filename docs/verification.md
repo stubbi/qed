@@ -56,6 +56,43 @@ It takes one fact from git without a hash: whether the commit is on a branch or 
 repository. Neither that nor anything else of the step decides a verdict. A published item's
 verdict is its private run's, whose sealed attestation the public verification carries.
 
+### Exports a client compiled
+
+A check of a submitted export (ADR 0056) moves the build to the client: the client compiles its
+module and runs `qed-export --delta`, and QED compiles nothing. The trust boundary moves with it.
+The export is untrusted bytes in every case, as an export from a sandboxed build step is; the
+exporter on the client is untrusted, as the client is. Nothing the client says decides a verdict:
+not its export's header, not the types its `extern` lines give, not its source.
+
+What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-web/src/checks.rs`):
+
+- it reads the body as it arrives, through `qed_source::check::Scanner`, and holds at most one line
+  (1 MiB, at most 65,536 JSON values, counted before the line is parsed) and four bytes per
+  expression; it stops at the first limit of decision 1 the bytes pass (16 MiB, 1 MiB a line,
+  20,000 new declarations, 256 imports, expressions nested deeper than 16,384 levels, JSON nested
+  deeper than 32 levels), before it reads further;
+- an account streams one upload at a time, within 120 s, and two at most stream in one site
+  process, the MCP tool's inline export included; an account uploads at most its bytes a day;
+- it refuses a body that starts like a compiled module (`olean`), and a request with any field it
+  does not know, so no compiled file reaches QED by this path;
+- it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
+  in the blob store under that hash;
+- it parses each line as JSON only to count and bound it. It resolves no name and trusts no type.
+
+A check (`POST /api/v1/checks`, a batch item of `kind: "export"`, the MCP tool `check_export`)
+names an export its own account uploaded, and every limit of decision 1 is applied before any work:
+the export with the registry closure of its imports, summed from the sizes each registry module
+recorded (`db::registry_entries::closure`). Its namespace must be its account's: the first part is
+the account's name, and no other account holds the namespace in the registry
+(`namespace_not_owned`), so a check cannot bind names where another account's do. The source is
+stored for display once the check is made, and never compiled or read by any step. The worker then reads the stored export again with QED's reader, resolves every
+name against the library's name table and the registry, and has the counted kernels check the
+declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
+submitted and say that QED checked the export, never that it compiled the source.
+
+Everything here is off unless `QED_EXPORT_CHECKS` names the environment; while it names none, every
+request of this kind answers `export_checks_off` and nothing is recorded.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -1279,6 +1316,89 @@ different import orders. QED's hashes therefore leave binder info out. The sha25
 is in the attestation, and exports are stored (content-addressed) up to `QED_KEEP_EXPORTS_UP_TO`
 bytes.
 
+## Registry entries
+
+ADR 0056, decision 6 (`qed_core::registry_entries`, `qed_core::db::registry_entries`,
+`migrations/0450_registry_entries.sql`). Off by default: the worker records nothing unless
+`QED_EXPORT_CHECKS` names the environment (a comma-separated list of environment ids), and every
+lookup finds nothing while the tables are empty.
+
+**Formats.** An entry (`qed.entry/v1`) is one Lean declaration that every counted kernel of its run
+accepted: a definition, theorem or opaque, or an inductive block with its constructors and
+recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of everything stored of it: the
+schema, environment, kind, universe levels, each constant's name, kind and type, value and
+statement hashes, the canonical form, the SHA-256 of its canonical lines, the library constants it
+names (module, name, `closure_sha256`, sorted by name), the keys of the entries it refers to (a
+sorted set), its `closure_sha256`, its axioms (a sorted set) and its statement and copy flags. An
+entry rests only on `propext`, `Classical.choice` and `Quot.sound`; a statement entry (a
+challenge's statement, value `sorry`) also on `sorryAx`, and is a target, never a dependency. A
+registry module (`qed.registry-module/v1`) is a run's entries as one module: environment, library
+image, Lean module name, the header's imports in order (`{"library": ...}` or
+`{"registry": <module_sha256>}`), and each entry's key and lines hash in order. Later submissions
+import it by that hash. Loading a closure computes every entry's key and every module's hash again
+from the stored rows, and a difference refuses the submission (`registry_entry_damaged`).
+
+**Sealed runs.** What the registry records of a run is read from its sealed attestation, which must
+hash to the digest it was sealed with, be the one the transparency log holds for the run, and
+agree with the verification row: the environment, the
+library image (`environment.images["environment"]`), the verifier, and each counted kernel step
+(`kind: kernel`, `counts: true`), whose outputs name the registry module it checked
+(`registry_module_sha256`), its binary (`binary_sha256`), its build (`kernel_build_sha256`) and its
+export parser (`parser`). Every counted step names the same module. A module is recorded only from
+a run that passed, whose counted kernels all accepted it and named its hash; a re-check only from a
+run whose kernels named the module's hash, in the module's scope. A re-check is an acceptance only
+when its run passed, and a rejection only when a counted kernel rejected; a run that failed
+otherwise records nothing. A run is the check of one module. A run of a module the scope holds
+already (the same file in another namespace) is recorded against it, with its check, its imports
+and its namespace's names, and a retry of a recorded run gets what it recorded.
+
+**Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
+the submission's own Lean module. A namespace binds each name, and each display name (the name
+without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
+namespace print alike and a public binding never changes what a private one resolves to. A name
+lookup reads the name's one binding on its key and checks its scope.
+
+**Scopes.** A public run makes public entries; a private run makes entries private to its
+requester. The scope comes from the sealed verification, never from the caller. A public run
+imports public modules only. A module is recorded once per scope, and so is an entry: a later run
+of the same scope that repeats an entry lists the stored one again, so an entry may be in many
+modules. Another account's identical private declaration is its own entry. Every read takes a
+scope, and a module or entry lookup probes each scope it may see on its own index key, so another
+owner's private module answers as a missing one does: same query, same response. A namespace
+(`<account>/<rest>`) belongs to the account its first part names and binds each Lean module name
+and each declaration name once, for good.
+
+**Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
+registry modules, 256 imports) hold for the export and its whole transitive registry closure
+together. Each module stores its closure as rows and its closure's sums when it is recorded, so
+the limit is read from stored sizes and nothing recurses through imports. When the sum of the
+imports' closure sums is within the limits, so is their union; otherwise one aggregate over at most
+256 x 256 member rows decides. A refusal (`closure_too_large`) names the sizes and the limits.
+
+**Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
+made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it (a `may_reject`
+record excuses no rejection until a record's scope predicate is read, ADR 0052 Work 4), (3) some
+acceptance of it in the chain rests on
+no binary, kernel build, verifier, image or environment that an active `may_accept` record names,
+where an acceptance is a check in which every counted kernel of its environment took part and
+accepted, (4) one such acceptance was made with `L`'s library image, or else the acceptance of the
+run that made it still holds and every library constant its entries name has the same
+`closure_sha256` in `L`'s image, which declares none of its names (an acceptance made with a third
+image never stands in for either), and (5) the trusted checks of decisions 2 to 4 under the current
+verifier passed in `L` with `L`'s image, once per verifier and image, from stored data. An entry
+counts where its module and
+every module of its closure count. Counting is computed when asked, never stored: a `may_accept`
+record takes back the modules it touches and everything whose closure holds one at once, and a
+withdrawal gives back what no other active record holds. `touched_by` names, in keyset pages, every
+run a record touches: the runs that recorded such a module and the runs whose registry imports hold
+one, which `registry_run_imports` records; relist and the listing of a run of the export kind ask
+`run_counting` of each. Only a defect record starts it: the runs a rejecting re-check or a change
+of counted kernels touches are found by ADR 0052 Work 8's triggers, which are not built yet; until
+then counting at intake still reads them live. A refusal is `entry_not_counted`, naming each
+module and why. Until ADR
+0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a record's
+scope predicate is not read, so a record takes back everything its identities touch.
+
 ## Hashes
 
 All hashes are SHA-256 over a tagged binary encoding of the export's expressions.
@@ -1564,6 +1684,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Submitted export (ADR 0056) | at intake, while it streams: 16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports; with its registry closure, 16 MiB, 20,000 declarations and 256 registry modules; the source 256 KiB; 2 uploads at once per site process | same |
 
 ## Re-verification
 
@@ -1751,6 +1872,15 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
   SHA-256 of its binary, and the number and SHA-256 of the image's modules (ADR 0048). It is left
   out otherwise, so earlier attestations keep their digests.
 
+- `export_check`, only in a check of a submitted export (subject kind `export`): the check's id,
+  where the request came from, the kernel time it asked for, every attempt of its counted kernels
+  (path, why, the CPU limit, how each kernel ended and its CPU), the advisory mode, when the
+  requester had the counted result, and for a known-declarations run the entries it reused. Such
+  a subject records the module, the export as submitted and QED's canonical form of it, the
+  imports, what the request asks, its namespace and visibility, and `library`: the image by
+  digest, its name table's SHA-256 and the basis `given` (ADR 0058). It is left out of every other
+  kind, so earlier attestations keep their digests.
+
 `seal()` refuses an attestation whose result does not follow from its steps, or whose
 `library_replay` is not well formed.
 
@@ -1902,10 +2032,12 @@ its learner's checks, not the owner's. Past the share a job waits behind everyon
 and still before all batch work. It is not queued as batch work: the elastic claim orders batch
 work across classes by ready time, so it would wait behind the older registry backlog. One sender
 can still hold back others' jobs past their share, which are first in, first out; that is the
-trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
-process, bound how fast a sender fills the bands: 20 drafts an hour per account
-(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
-60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+trade-off of two bands over fair queueing per sender. The site's rate limits bound how fast a
+sender fills the bands: an account's new drafts an hour, 20 by default and counted from their rows
+(`drafts_per_hour`, `crate::account_limits::draft`), its MCP requests a minute, 300 by default, or
+300 a minute per address without a token (`ratelimit::MCP`), and per address 60 course checks and
+20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`). An account's limits are in
+`account_limits` (docs/operations.md, "Limits per account").
 
 When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
 raised to the sender's band, its own or one a sweep queued; a course check also marks every
@@ -2058,6 +2190,70 @@ measurement used the same query and fixture with the new combined index removed 
 a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verify and
 26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
 they are not a production throughput result.
+
+## Checks of submitted exports
+
+QED verifies; it does not need to compile. A client compiles its module, writes Lean's export of
+the new declarations (`qed-export --delta`) and sends it with its source, which is shown and never
+read (ADR 0056). QED's reader resolves the export against the pinned library image's name table
+and the registry modules it imports, writes its canonical form, and QED's counted kernels check
+that, each in a sandbox of its own, used once. This is the run kind `export`
+(`crates/qed-worker/src/check_run.rs`, `crates/qed-core/src/db/export_checks.rs`). It is off until
+`QED_EXPORT_CHECKS` names an environment, and it names none by default.
+
+**Intake.** The REST, batch, MCP and CLI surfaces store the export and the source, check decision
+1's limits, and call `export_checks::create`, the one function that makes a check. It refuses,
+without a row, an environment the setting does not name (`export_checks_off`), one under an active
+`may_accept` defect record (`environment_defect`, naming the record and the fix or the compile
+path), and a batch item that asks for `kernel_time: "batch"` while its account's budget cannot hold
+one reservation (`kernel_budget`, with the date the budget renews).
+
+**In flight.** An account has at most 4 checks started at once, or what
+`qed-worker export-check-limits` sets for it. A request over the cap is `queued` for at most 60 s,
+first come first served, and starts when one of the account's checks ends, in the same
+transaction. One still queued at its deadline ends with `in_flight_cap`, which names the cap and
+points to the batch path. Every decision on an account's checks holds its advisory lock, so
+requests at once never pass the cap.
+
+**Paths and limits.** A request from REST, MCP or the CLI tries the lane: a warm slot that has the
+library loaded. A batch item, a check no slot can take at once, a check while slots are off, and
+a check whose lane attempt faulted run on the batch path as one-shot step pods, through the same
+executor as every other step. Each counted kernel has 30 s of CPU on every path, and so does each
+advisory step. A kernel that reaches 30 s ends the check as a fault with `kernel_time_limit`,
+unless the request asked for `kernel_time: "batch"`: it then runs once more on the batch path with
+the step limit of 1,800 s. Each attempt with the step limit reserves 2 x 1,770 s of the account's
+monthly kernel-CPU budget (0 hours unless the owner sets one) when it starts, only while what is
+left holds it, and settles with what each counted kernel used past 30 s. A reservation that a
+stopped worker left is charged in full by the next claim.
+
+**The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
+ends the check without a run. Otherwise the check opens a run of kind `export`. A run whose counted
+kernels did not all run is never a pass: a step `kernel:none` that faults stands for them. A
+private request that repeats an earlier one, by its canonical export, imports, target, expected
+names, namespace and visibility (`export_check::reuse`), is answered from #325's table without a
+run. A request whose new declarations are all registry entries already runs no kernel and names
+the entries and kernel results it reused. The run is sealed and recorded with its verification
+and log entry in the transaction that ends the check. Until the journal of decision 5 exists, the
+requester's answer is that end.
+
+**Fences.** Every write of a started check is made under its job's claim, which must still hold
+an unexpired lease; the worker renews it every third of the lease while the check runs. A worker
+whose lease ran out writes nothing, and the next claim starts the check again with a run of its
+own and abandons the earlier one.
+
+**Metrics.** `qed_export_check_seconds` (by path and outcome; its p95 is the latency of a check),
+`qed_export_check_finalize_seconds` (a generic slot's `finalizeImport` after its lease),
+`qed_export_checks_total`, `qed_export_check_fallbacks_total` (by why),
+`qed_export_check_queue_expired_total`, `qed_export_check_budget_short_total`,
+`qed_export_checks_queued`, `qed_export_check_counted_backlog_seconds`,
+`qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
+
+**Not yet in the build.** The delta reader, slots, the kernels' export input, registry entries,
+#325's table, closure exports for the advisory steps and the journal each come from their own
+work. The worker codes against a trait for each (`check_run::seams`), and until each lands
+production has none: no reader (every check faults), no slot (every check takes the batch path),
+no export input (every kernel step faults), no entries, no table, no advisory step, and the answer
+at the seal.
 
 ## Attacks
 

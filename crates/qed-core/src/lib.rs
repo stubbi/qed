@@ -9,6 +9,7 @@ pub mod blob;
 pub mod canonical;
 #[cfg(feature = "db")]
 pub mod db;
+pub mod export_check;
 pub mod git;
 pub mod learn_rules;
 pub mod library_replay;
@@ -21,6 +22,7 @@ pub mod package;
 pub mod project;
 pub mod publication;
 pub mod refusal;
+pub mod registry_entries;
 pub mod rekor;
 pub mod run;
 pub mod shutdown;
