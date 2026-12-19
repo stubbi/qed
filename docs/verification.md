@@ -1404,7 +1404,9 @@ lean4lean does ("Advisory where not built for T", ADR 0052, decision 3):
 
 - v4.35.0 counts QED's build of `c11cd43`, the last con-leche commit whose `lean-toolchain` is
   v4.35.0, built with v4.35.0's Lean by `lake build con-leche`, as Lean builds its own, with no
-  network after the fetch: con-leche requires no package. Upstream's CI passed on `d88e04e`, and
+  network after the fetch: con-leche requires no package. The build stops unless the binary has
+  the SHA-256 `2be093a3…` that `deploy/verify/keyed-binaries.sha256` names, as the smoke test
+  checks the image. Upstream's CI passed on `d88e04e`, and
   `c11cd43` changes only three test scripts after it. The con-leche v4.35.0 ships runs beside it as
   `con-leche-bundle`, advisory.
 - v4.37.1: no con-leche commit targets v4.37.1 (its master, `67bea99`, targets v4.37.0), so the
@@ -1413,7 +1415,11 @@ lean4lean does ("Advisory where not built for T", ADR 0052, decision 3):
   `442df7e`, the last commit on v4.36.0, with QED's lean4lean `d0d21c1` and nanoda advisory (below).
 
 The smoke test prints, for each con-leche and lean4lean binary, the commits it holds that name a
-Lean build, beside each toolchain's own commit (`lean --githash`).
+Lean build, beside each toolchain's own commit (`lean --githash`). In CI run 50523211546, QED's
+con-leche and lean4lean for v4.35.0 held `eb6cafb`, v4.35.0's own commit. The con-leche v4.37.1
+ships held `611c117`, v4.36.0's commit, so it was built with v4.36.0's Lean. The con-leche of
+v4.35.0 and of v4.36.0 held `470d5ce` and `3599050`, neither its toolchain's own commit, and the
+lean4lean v4.35.0 ships held `c155094` and named `nightly-2026-09-06`.
 
 **nanoda on v4.35.0.** nanoda 0.4.19, which v4.35.0 ships, runs as advisory (the owner's decision,
 19 Dec 2026). The qualification's replay of v4.35.0's own `Lean` ended it by SIGKILL at 14.4 GB, on
