@@ -930,10 +930,8 @@ impl Executor for UnleasedSlots {
         cmd: Command,
         log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
-        let kernel = cmd
-            .argv
-            .first()
-            .is_some_and(|a| a.contains("/tools/kernel-"));
+        // A kernel of several modules runs them in one shell script: its binary is an argument.
+        let kernel = cmd.argv.iter().any(|a| a.contains("/tools/kernel-"));
         let mut outcome = self.0.run(cmd, log).await?;
         if kernel {
             outcome.slot = Some(qed_verify::slot::Placement {

@@ -217,7 +217,6 @@ impl Settings {
         (u16::from_be_bytes([h[0], h[1]]) % 100) < u16::from(self.share)
     }
 
-    /// What one slot holds against the quotas.
     /// Whether a step that asks for `memory` bytes fits in a slot's memory. A step that names
     /// none (a counted kernel, at the executor's default) is tried; one that runs out ends as a
     /// budget fault and runs as a Job.
@@ -227,6 +226,7 @@ impl Settings {
         })
     }
 
+    /// What one slot holds against the quotas.
     fn need(&self) -> BTreeMap<String, i64> {
         let memory = crate::kube::spec::memory_bytes(&self.memory).unwrap_or(1 << 30) as i64;
         let cpu = crate::kube::cluster::amount("cpu", &self.cpu).unwrap_or(500);
