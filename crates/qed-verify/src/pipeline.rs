@@ -5720,8 +5720,8 @@ mod tests {
     /// Lean adds a partial `f._unsafe_rec` for every recursive definition. No kernel checks it,
     /// and nanoda panics on it, so every export kernel gets the export without it, and the step
     /// says how many it left out.
-    #[test]
-    fn every_kernel_checks_the_export_without_partial_and_unsafe_declarations() {
+    #[tokio::test]
+    async fn every_kernel_checks_the_export_without_partial_and_unsafe_declarations() {
         const RECURSIVE: &str = r#"{"in":5,"str":{"pre":0,"str":"f"}}
 {"in":6,"str":{"pre":5,"str":"_unsafe_rec"}}
 {"def":{"name":5,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[5]}}
@@ -5752,6 +5752,15 @@ mod tests {
             family: None,
             own: false,
         };
+        // As `prepare_kernels` does before any kernel's arguments are made.
+        input
+            .prepare(
+                &IN_PROCESS,
+                &BTreeSet::from([nanoda.standard_axioms_only]),
+                Limits::default(),
+                Duration::from_secs(60),
+            )
+            .await;
         let mut evidence = BTreeMap::new();
         let argv = input
             .arguments(
