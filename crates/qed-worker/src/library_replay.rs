@@ -123,6 +123,10 @@ pub struct Runtime {
     pub tuning: ReplayTuning,
     /// The roots `split` plans, before any is split into its halves.
     pub plan: Vec<Root>,
+    /// QED takes the image as given (ADR 0058): the replay is optional evidence. It holds no
+    /// verify job, keeps no room from the job loops, and claims a root only while no verify job
+    /// is ready.
+    pub given: bool,
     /// Verify jobs of the environment wait for the replay: roots are left, none failed or is
     /// stuck, no set is sealed, and a root ended within [`STALL`].
     pub pending: AtomicBool,
@@ -168,10 +172,12 @@ impl Runtime {
             return None;
         };
         let plan = split(&identity.modules, *modules_per_root);
+        let given = qed_core::library_basis::basis_of_digest(environment, &identity.image_sha256)
+            == qed_core::library_basis::Basis::Given;
         LazyLock::force(&STUCK);
         LazyLock::force(&PENDING_SECONDS);
         tracing::info!(%environment, roots = plan.len(), modules = identity.modules.len(),
-            mode = mode.as_str(), runs = tuning.runs, memory = ?tuning.memory,
+            mode = mode.as_str(), runs = tuning.runs, memory = ?tuning.memory, given,
             "library replay planned");
         Some(Arc::new(Runtime {
             identity: identity.clone(),
@@ -179,9 +185,11 @@ impl Runtime {
             modules_per_root: *modules_per_root,
             tuning: tuning.clone(),
             plan,
-            pending: AtomicBool::new(true),
-            // Until the loop first looks, as much room as it may use.
-            reserve: AtomicU32::new(tuning.runs),
+            given,
+            pending: AtomicBool::new(!given),
+            // Until the loop first looks, as much room as it may use; none for an image QED takes
+            // as given.
+            reserve: AtomicU32::new(if given { 0 } else { tuning.runs }),
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
@@ -216,6 +224,7 @@ impl Runtime {
             modules_per_root: 1,
             tuning: ReplayTuning::default(),
             plan: vec![],
+            given: false,
             pending: AtomicBool::new(true),
             reserve: AtomicU32::new(1),
             sealed: AtomicBool::new(false),
@@ -688,9 +697,14 @@ pub(crate) async fn claim_due(
     }
     let now = Utc::now();
     let state = state_of(&s, sealed, now);
-    let holding = state == "pending";
+    // A replay of an image QED takes as given holds no job and keeps no room (ADR 0058).
+    let holding = state == "pending" && !rt.given;
     let runs = rt.tuning.runs as usize;
-    let reserve = reserve_of(&s, sealed, now, runs);
+    let reserve = if rt.given {
+        0
+    } else {
+        reserve_of(&s, sealed, now, runs)
+    };
     rt.reserve.store(reserve as u32, Ordering::SeqCst);
     rt.pending.store(holding, Ordering::SeqCst);
 
@@ -743,6 +757,9 @@ pub(crate) async fn claim_due(
     }
 
     match state {
+        "failed" if !rows.is_empty() && rt.given => tracing::error!(environment = %id.environment,
+            "a root of the library replay failed; QED takes this image as given, so runs still \
+             list (ADR 0058), and no more roots run"),
         "failed" if !rows.is_empty() => tracing::error!(environment = %id.environment,
             "a root of the library replay failed; no run in this image lists, and no more roots run"),
         "stuck" => tracing::error!(environment = %id.environment, stuck = ?s.stuck,
@@ -764,6 +781,11 @@ pub(crate) async fn claim_due(
         }
     }
     if sealed || s.failed {
+        return Ok(vec![]);
+    }
+    // Where QED takes the image as given, the replay runs only in room the queue leaves free: it
+    // claims no root while a verify job is ready. A root that runs keeps its run until it ends.
+    if rt.given && qed_core::db::jobs::verify_ready(&app.pool).await? {
         return Ok(vec![]);
     }
     let busy = busy.max(rt.mine.lock().unwrap_or_else(|e| e.into_inner()).len());

@@ -121,6 +121,7 @@
         {%- if !subject_detail.is_empty() %}<dt>Commit</dt><dd><code>{{ subject_detail }}</code></dd>{% endif %}
         <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
         <dt>Environment</dt><dd><code>{{ environment }}</code></dd>
+        {%- if let Some(l) = library %}<dt>Library</dt><dd>{{ l }}</dd>{% endif %}
         <dt>Verifier</dt><dd>{{ verifier }}</dd>
         {%- for a in artifacts %}
         <dt>{{ a.0 }}</dt><dd><code>{{ a.1 }}</code>{% if let Some(h) = a.2 %} <a href="{{ h }}">JSON</a>{% endif %}</dd>

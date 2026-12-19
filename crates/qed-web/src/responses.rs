@@ -215,6 +215,32 @@ pub struct Environment {
     pub image_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<String>,
+    /// What the library the run took as given rests on. Absent when the run took no library's
+    /// compiled modules as given: an environment without a library, or kernels that check the
+    /// library declarations a run uses in the run itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<Library>,
+}
+
+/// What the compiled library under a run's own modules rests on (ADR 0021, ADR 0048, ADR 0058).
+/// The run's counted kernels replayed the run's own modules on top of it.
+#[derive(Serialize, JsonSchema)]
+pub struct Library {
+    /// `given`: QED takes this library image as given. Library constants rest on QED's own build
+    /// of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do
+    /// not check them again (ADR 0058). `replayed`: every counted kernel of the run also replayed
+    /// every module of the image, in a replay QED holds (ADR 0048). `none`: neither, so the run's
+    /// kernels count for nothing and its declarations are `unchecked` (ADR 0021).
+    #[schemars(extend("enum" = ["given", "replayed", "none"]))]
+    pub basis: &'static str,
+    /// The library image, pinned by digest, when it is taken as given.
+    pub image: Option<String>,
+    /// The decision that takes it as given, as a path in QED's repository.
+    pub decision: Option<String>,
+    /// The SHA-256 of the replay set the run names, when QED holds it.
+    pub replay_set_sha256: Option<String>,
+    /// What this means, in one or two sentences.
+    pub note: String,
 }
 
 /// A file of a pair in its repository.
@@ -679,7 +705,8 @@ pub struct VerifyQueue {
     /// class and the cluster has room for a run.
     pub ready: i64,
     /// Put back without using an attempt while QED's replay of the library of their environment
-    /// is pending (`library_replays`). They are due once the replay is sealed or ends.
+    /// is pending (`library_replays`). They are due once the replay is sealed or ends. A replay of
+    /// an image QED takes as given (`basis: given`) holds none.
     pub held: i64,
     /// Due later for another reason: the backoff after a fault or a failed attempt, or after the
     /// cluster had no room for the run.
@@ -776,8 +803,10 @@ pub struct Status {
     pub log_head: Option<LogHead>,
     pub fixtures: bool,
     /// QED's replay of each library image's own modules, root by root (ADR 0048), by environment.
-    /// A run in a library environment is listed only once a set of passing roots covers every
-    /// module of its image. Empty when no library image was replayed.
+    /// Where QED takes the image as given (`basis: given`, ADR 0058), the replay is optional
+    /// evidence: it holds no job, and a run lists without it. Elsewhere a run in a library
+    /// environment is listed only once a set of passing roots covers every module of its image.
+    /// Empty when no library image was replayed.
     pub library_replays: Vec<LibraryReplay>,
 }
 
@@ -790,6 +819,13 @@ pub struct LibraryReplay {
     /// The image's digest, 64 hexadecimal digits.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub image_sha256: String,
+    /// `given`: QED takes this image as given (ADR 0058). Runs on it count their kernels without
+    /// a replay, and the replay holds no verify job. `replayed`: a run on it lists only once a
+    /// set is sealed (ADR 0048).
+    #[schemars(extend("enum" = ["given", "replayed"]))]
+    pub basis: &'static str,
+    /// What `basis` means for this image's runs, in one or two sentences.
+    pub note: String,
     /// The key the image is replayed under now: the one whose newest root started last.
     pub current: LibraryReplayCurrent,
     /// Up to 3 keys before the current one, newest first.
@@ -822,7 +858,8 @@ pub struct LibraryReplayCurrent {
     /// What the worker that replays the image plans for this key; null until it wrote it.
     pub plan: Option<LibraryReplayPlan>,
     /// Verify jobs of the environment that wait for the replay now. They wait without using an
-    /// attempt while the plan is pending.
+    /// attempt while the plan is pending. Always 0 once the worker runs a replay of an image QED
+    /// takes as given (ADR 0058).
     pub held_jobs: i64,
 }
 

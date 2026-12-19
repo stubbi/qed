@@ -12,8 +12,13 @@
 //! - **incomplete**: it rests on `sorryAx` in any other way, such as through a lemma it uses that
 //!   is open. Never listed;
 //! - **unchecked**: fewer kernels accepted it than the rule needs, or its run took a library's
-//!   compiled modules as given without naming a passing replay of them, and so counts no kernel
-//!   ([`took_library_as_given`]). Never listed.
+//!   compiled modules as given with no basis QED accepts for them, and so counts no kernel
+//!   ([`library_without_basis`]). Never listed.
+//!
+//! A run in a library environment replays its own modules on top of the library's compiled
+//! modules (ADR 0021). Its kernels count when the library is one QED takes as given
+//! ([`library_given`], ADR 0058) or when the run names a sealed replay of it ([`names_library_replay`],
+//! ADR 0048). Either way the rule above applies unchanged to the run's own declarations.
 //!
 //! Only a passing run is judged; a run that did not pass lists nothing.
 
@@ -22,6 +27,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::attestation::Attestation;
+use crate::library_basis::{self, Basis};
 use crate::run::{StepKind, StepVerdict};
 
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -49,10 +55,10 @@ pub struct CountedKernel {
 }
 
 /// The counting kernels that accepted a passing run, read from its steps. None, when the run took
-/// a library's compiled modules as given and names no replay of them ([`took_library_as_given`]),
+/// a library's compiled modules as given with no basis QED accepts ([`library_without_basis`]),
 /// or is a marked private research dependency trial that has not been qualified for public listing.
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
-    if a.research_dependency.is_some() || took_library_as_given(a) {
+    if a.research_dependency.is_some() || library_without_basis(a) {
         return Vec::new();
     }
     a.steps
@@ -128,11 +134,24 @@ pub fn names_library_replay(a: &Attestation) -> bool {
             })
 }
 
+/// Whether the run's library image is one QED takes as given (ADR 0058): the run's environment
+/// record names the library it mounted as `given`, and the table of given images
+/// ([`library_basis::GIVEN`]) names that environment and image. The record alone is not enough:
+/// only the reviewed table decides what QED trusts.
+pub fn library_given(a: &Attestation) -> bool {
+    a.environment.library.as_ref().is_some_and(|l| {
+        l.valid()
+            && a.environment.images.get("environment") == Some(&l.image)
+            && library_basis::basis(&a.environment.id, &l.image) == Basis::Given
+    })
+}
+
 /// Whether the run's declarations count no kernel because the run took its library's compiled
-/// modules as given and names no replay of them ([`takes_library_modules`],
-/// [`names_library_replay`]). Such declarations are `unchecked` and never listed (ADR 0021).
-pub fn took_library_as_given(a: &Attestation) -> bool {
-    takes_library_modules(a) && !names_library_replay(a)
+/// modules as given ([`takes_library_modules`]) and the library has no basis QED accepts: QED
+/// does not take the image as given ([`library_given`]), and the run names no replay of it
+/// ([`names_library_replay`]). Such declarations are `unchecked` and never listed (ADR 0021).
+pub fn library_without_basis(a: &Attestation) -> bool {
+    takes_library_modules(a) && !library_given(a) && !names_library_replay(a)
 }
 
 /// The judgement on one declaration.
@@ -365,6 +384,124 @@ mod tests {
         let j = judge(&ax(&["sorryAx"]), &six());
         assert_eq!(j.status, "incomplete");
         assert!(!j.listed());
+    }
+
+    /// A v4.33.1 run in the library environment QED takes as given: both counted kernels replayed
+    /// the run's own modules (`input: module`) with `verdict` and `second`, on top of the image.
+    fn given_run(verdict: StepVerdict, second: StepVerdict) -> Attestation {
+        let image = crate::library_basis::tests::given_image();
+        let mut a = crate::attestation::tests::sample();
+        a.environment.id = "v4.33.1-fc-9097e2f9".into();
+        a.environment.kernel_profile = "v4.33-module-replay+v4.36-advisory".into();
+        a.environment.packages.insert(
+            "mathlib".into(),
+            "0df444a360eaa60ab8c11dca51a86af692955474".into(),
+        );
+        a.environment
+            .images
+            .insert("environment".into(), image.clone());
+        a.environment.library =
+            crate::library_basis::LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        let template = a.steps[0].clone();
+        let kernel = |name: &str, family: &str, own: bool, verdict: StepVerdict| {
+            let mut step = template.clone();
+            step.name = format!("kernel:{name}");
+            step.verdict = verdict;
+            step.outputs = BTreeMap::from([
+                ("input".to_string(), serde_json::json!("module")),
+                ("family".to_string(), serde_json::json!(family)),
+                ("own".to_string(), serde_json::json!(own)),
+            ]);
+            step
+        };
+        a.steps = vec![
+            kernel("lean-4.33.1", "lean", true, verdict),
+            kernel("lean4lean-4.33.1", "lean4lean", false, second),
+        ];
+        a.claim.result = crate::run::RunResult::of_steps(&a.steps);
+        a.seal().unwrap()
+    }
+
+    /// A run in an environment whose library QED takes as given counts its kernels without a
+    /// replay set, and is judged by the same rule as any run (ADR 0058).
+    #[test]
+    fn a_run_on_a_library_taken_as_given_lists_when_every_counted_kernel_accepts() {
+        let a = given_run(StepVerdict::Ok, StepVerdict::Ok);
+        assert!(a.library_replay.is_none(), "no replay set");
+        assert!(takes_library_modules(&a));
+        assert!(library_given(&a));
+        assert!(!library_without_basis(&a));
+        let counted = counted_kernels(&a);
+        assert_eq!(counted.len(), 2);
+        assert_eq!(judge(&ax(&["propext"]), &counted).status, "verified");
+        assert_eq!(judge(&ax(&["Demo.big"]), &counted).status, "conditional");
+        assert_eq!(judge(&ax(&["sorryAx"]), &counted).status, "incomplete");
+    }
+
+    /// The gate is the same: a counted kernel that rejects or faults fails the run, and a run
+    /// that did not pass lists nothing. Its accepting kernel alone is not enough either.
+    #[test]
+    fn a_run_on_a_library_taken_as_given_does_not_list_when_a_kernel_rejects_or_faults() {
+        for bad in [StepVerdict::Rejected, StepVerdict::Fault] {
+            for (first, second) in [(bad, StepVerdict::Ok), (StepVerdict::Ok, bad)] {
+                let a = given_run(first, second);
+                assert_ne!(
+                    a.claim.result,
+                    crate::run::RunResult::Pass,
+                    "{first:?} {second:?}"
+                );
+                let counted = counted_kernels(&a);
+                assert_eq!(counted.len(), 1, "only the kernel that accepted");
+                assert_eq!(judge(&[], &counted).status, "unchecked");
+            }
+        }
+    }
+
+    /// Only the table of given images decides: a record of another image, of another
+    /// environment, or of an image the run did not mount counts nothing, and neither does a run
+    /// without the record.
+    #[test]
+    fn a_library_is_given_only_as_the_table_names_it() {
+        let good = given_run(StepVerdict::Ok, StepVerdict::Ok);
+        let other = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+        for change in 0..4 {
+            let mut a = good.clone();
+            match change {
+                0 => a.environment.library = None,
+                1 => a.environment.id = "v4.33.1-fc-00000000".into(),
+                2 => {
+                    a.environment
+                        .images
+                        .insert("environment".into(), other.clone());
+                    if let Some(l) = a.environment.library.as_mut() {
+                        l.image = other.clone();
+                    }
+                }
+                _ => {
+                    a.environment
+                        .images
+                        .insert("environment".into(), other.clone());
+                }
+            }
+            assert!(!library_given(&a), "{:?}", a.environment);
+            assert!(library_without_basis(&a));
+            assert!(counted_kernels(&a).is_empty());
+        }
+    }
+
+    /// An environment QED does not take as given is judged exactly as before: its run counts no
+    /// kernel without a replay set (ADR 0021, ADR 0048).
+    #[test]
+    fn a_replayed_library_without_a_set_still_counts_no_kernel() {
+        let mut a = given_run(StepVerdict::Ok, StepVerdict::Ok);
+        let image = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+        a.environment.images.insert("environment".into(), image);
+        a.environment.library = None;
+        let a = a.seal().unwrap();
+        assert!(takes_library_modules(&a));
+        assert!(!library_given(&a));
+        assert!(library_without_basis(&a));
+        assert!(counted_kernels(&a).is_empty());
     }
 
     #[test]

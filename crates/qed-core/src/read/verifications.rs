@@ -70,12 +70,43 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
     .await
 }
 
-/// Whether the run took a library's compiled modules as given (ADR 0021,
-/// [`crate::listing::took_library_as_given`]), from its sealed attestation: it names no replay of
-/// its library image, or one QED does not hold (ADR 0048). Its declarations are then `unchecked`
-/// for that reason, which the page and the API say. False for a verification QED has no
-/// attestation of.
-pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+/// What the library a run took as given rests on, read from its sealed attestation (ADR 0021,
+/// ADR 0048, ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunLibrary {
+    /// The run took no library's compiled modules as given: a core environment, or kernels that
+    /// read exports or replay the whole closure. Also a verification QED has no attestation of.
+    None,
+    /// QED takes the library image as given and did not check its modules again (ADR 0058).
+    /// `replay_set_sha256` names the replay of the image the run also names, when QED holds it.
+    Given {
+        record: crate::library_basis::LibraryRecord,
+        replay_set_sha256: Option<String>,
+    },
+    /// The run names a replay of its library image by its own kernels that QED holds (ADR 0048).
+    Replayed { replay_set_sha256: String },
+    /// Neither: the run counts no kernel, and its declarations are `unchecked`
+    /// ([`crate::listing::library_without_basis`]).
+    WithoutBasis,
+}
+
+impl RunLibrary {
+    /// `given`, `replayed`, or `none` for a library without a basis; `None` when the run took no
+    /// library as given.
+    pub fn basis(&self) -> Option<&'static str> {
+        match self {
+            RunLibrary::None => None,
+            RunLibrary::Given { .. } => Some("given"),
+            RunLibrary::Replayed { .. } => Some("replayed"),
+            RunLibrary::WithoutBasis => Some("none"),
+        }
+    }
+}
+
+/// What the library run `id` took as given rests on ([`RunLibrary`]). A replay set counts only
+/// when the database holds it and no root of its replay failed, as when the run was recorded
+/// (`db::library_replay::set_holds`).
+pub async fn run_library(pool: &PgPool, id: Uuid) -> Result<RunLibrary, sqlx::Error> {
     let attestation: Option<serde_json::Value> =
         sqlx::query_scalar("select attestation from verifications where id = $1")
             .bind(id)
@@ -84,19 +115,31 @@ pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx
     let Some(a) =
         attestation.and_then(|a| serde_json::from_value::<crate::attestation::Attestation>(a).ok())
     else {
-        return Ok(false);
+        return Ok(RunLibrary::None);
     };
     if !crate::listing::takes_library_modules(&a) {
-        return Ok(false);
+        return Ok(RunLibrary::None);
     }
-    match &a.library_replay {
+    let replay_set_sha256 = match &a.library_replay {
         Some(r) if crate::listing::names_library_replay(&a) => {
-            Ok(!crate::db::library_replay::set_holds(pool, r)
+            crate::db::library_replay::set_holds(pool, r)
                 .await
-                .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?)
+                .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?
+                .then(|| r.set_sha256.clone())
         }
-        _ => Ok(true),
-    }
+        _ => None,
+    };
+    let given = crate::listing::library_given(&a)
+        .then(|| a.environment.library.clone())
+        .flatten();
+    Ok(match (given, replay_set_sha256) {
+        (Some(record), replay_set_sha256) => RunLibrary::Given {
+            record,
+            replay_set_sha256,
+        },
+        (None, Some(replay_set_sha256)) => RunLibrary::Replayed { replay_set_sha256 },
+        (None, None) => RunLibrary::WithoutBasis,
+    })
 }
 
 /// A module a run used instead of compiling it (ADR 0023): the module, and the attestation and

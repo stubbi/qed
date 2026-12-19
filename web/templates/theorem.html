@@ -30,6 +30,9 @@
           <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}{% if !m.detail.is_empty() %} · {{ m.detail }}{% endif %}</span></li>
         {%- endfor %}
         </ul>
+        {%- if let Some(l) = library_note %}
+        <p class="rc-caption">{{ l }}</p>
+        {%- endif %}
       </section>
 
       <section class="rc-sec" aria-labelledby="h-axioms">

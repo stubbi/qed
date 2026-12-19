@@ -99,6 +99,9 @@ pub struct TheoremPage {
     pub statement_text: String,
     pub doc_html: Option<String>,
     pub marks: Vec<Mark>,
+    /// What the run took as given under its own modules, when it took a library's compiled
+    /// modules as given (ADR 0058, ADR 0048).
+    pub library_note: Option<String>,
     pub strip_lg: String,
     /// "6 of 6 counted kernels accepted", with the advisory kernels that also ran.
     pub kernels_sentence: String,
@@ -224,13 +227,10 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     };
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
-        let library_as_given = match t.verification_id {
-            Some(v) if t.status == "unchecked" => {
-                qed_core::read::verifications::took_library_as_given(&st.db, v).await?
-            }
-            _ => false,
-        };
-        return Ok(unlisted(st, &t, library_as_given));
+        let library_without_basis = t.status == "unchecked"
+            && crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id, true).await?
+                == qed_core::read::verifications::RunLibrary::WithoutBasis;
+        return Ok(unlisted(st, &t, library_without_basis));
     }
     let page = build(st, &t).await?;
     if as_markdown {
@@ -243,7 +243,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     Ok(html(&page, None))
 }
 
-fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response {
+fn unlisted(st: &Shared, t: &TheoremDetail, library_without_basis: bool) -> Response {
     let path = util::theorem_path(&t.project_slug, &t.name);
     let status = match t.status.as_str() {
         "failed" => match (&t.last_verified_at, &t.finished_at) {
@@ -256,10 +256,7 @@ fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response 
         },
         "open" => "An open statement: its proof is sorry. Lean's kernels accept it with sorry, so the statement is well formed, but nothing proves it yet.".to_string(),
         "incomplete" => "Its proof uses sorry, so QED does not list it.".to_string(),
-        "unchecked" if library_as_given => {
-            "Its run checked only its own modules, on top of its library's compiled modules. The run names no replay of that library by the same kernels, so QED does not list it."
-                .to_string()
-        }
+        "unchecked" if library_without_basis => crate::library::UNCHECKED_PAGE.to_string(),
         "unchecked" => {
             "Fewer kernels accepted it than QED's listing rule needs, so QED does not list it."
                 .to_string()
@@ -315,6 +312,10 @@ fn link_view(l: &TheoremLink) -> LinkView {
 
 /// Build the page's view model. Shared with the markdown form.
 pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageError> {
+    let library =
+        crate::library::of_run(&st.db, t.packages.as_ref(), t.verification_id, false).await?;
+    let library_note =
+        crate::library::listed_note(t.environment_id.as_deref().unwrap_or_default(), &library);
     let (reported_credit, published_from) = match t.candidate_id {
         Some(c) => crate::api::published(st, c).await?,
         None => (Vec::new(), None),
@@ -762,6 +763,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         disproof,
         strip_lg: strip_html(&mk, true),
         marks: mk,
+        library_note,
         axioms,
         other_axioms,
         axiom_views,
@@ -1079,6 +1081,9 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
                 format!(" ({})", m.detail)
             }
         ));
+    }
+    if let Some(note) = &p.library_note {
+        md.push_str(&format!("\n{note}\n"));
     }
     md.push_str(&format!(
         "\n## Axioms\n\n{}\n\n",
