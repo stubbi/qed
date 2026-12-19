@@ -1188,14 +1188,8 @@ mod tests {
         };
         let jobs = verify_jobs(&pool, &["old", "a", "b", "c"]).await;
         let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
-        // `old` waits longest, so that a plain claim takes it first.
-        sqlx::query("update jobs set run_after = now() + interval '1 hour' where id <> $1")
-            .bind(jobs[0].1)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("update jobs set run_after = now() - interval '1 hour' where id = $1")
-            .bind(jobs[0].1)
+        // Each job is claimed once it is made ready.
+        sqlx::query("update jobs set run_after = now() + interval '1 hour'")
             .execute(&pool)
             .await
             .unwrap();
@@ -1242,6 +1236,12 @@ mod tests {
             runs.iter().all(|r| running.contains(&r.to_string())),
             "the reaper keeps them"
         );
+        // `old` has waited longest, so that a plain claim would take it first.
+        sqlx::query("update jobs set run_after = now() - interval '1 hour' where id = $1")
+            .bind(jobs[0].1)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // The jobs that resume are claimed before `old`.
         let a = claim(&pool, "w2", &kinds, &classes, 60)
@@ -1575,6 +1575,7 @@ mod tests {
                         .bind("w")
                         .bind("worker stopped")
                         .bind(&[] as &[Uuid])
+                        .bind(true)
                         .fetch_one(&pool)
                         .await?
                 }
@@ -1591,6 +1592,7 @@ mod tests {
                     sqlx::query_scalar(&explain(RELEASE_EXPIRED_SQL))
                         .bind(MAX_INTERRUPTIONS)
                         .bind(LEASE_RAN_OUT)
+                        .bind(true)
                         .fetch_one(&pool)
                         .await?
                 }
