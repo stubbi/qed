@@ -54,6 +54,11 @@ included: every constant of the module's compiled data. Each comes after everyth
 except members of its own inductive block, and except `partial` and `unsafe` definitions that
 mention each other.
 
+An `inductive` line holds the block's types in the order of `all`, their constructors type by type,
+and the module's recursors for them in the order of the module's compiled data, which is the order
+lean4export writes them in. The reader's closure hash of a block depends on the order of its
+members, so the delta export and the whole export must agree on it.
+
 **`extern` lines** stand for constants outside the module:
 
 ```json
