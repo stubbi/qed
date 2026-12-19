@@ -1343,6 +1343,30 @@ QED's lean4lean for v4.35.0 and the replay of `Lean`. The same CI job passes the
 and the project cases through every kernel and the comparator in each environment
 (`scripts/smoke-image.sh`), and runs the attack and statement corpora in each.
 
+**Measured on `Init` and `Lean`, one replay at a time.** CI run 50493876902 replayed the `Init` and
+`Lean` of v4.35.0 and v4.37.1 with every kernel of their environments, on a GitHub-hosted runner
+with 4 vCPUs and 16 GB, one replay at a time (`scripts/qualify-environments.sh`). Wall time, CPU time
+and peak memory:
+
+| Step | v4.35.0 `Init` | v4.35.0 `Lean` | v4.37.1 `Init` | v4.37.1 `Lean` |
+| --- | --- | --- | --- | --- |
+| export | 16 s, 15 s, 961 MiB | 40 s, 38 s, 2,416 MiB | 24 s, 16 s, 995 MiB | 53 s, 43 s, 2,478 MiB |
+| `leanchecker` | 57 s, 57 s, 744 MiB | 122 s, 122 s, 1,452 MiB | 55 s, 54 s, 735 MiB | 117 s, 117 s, 1,464 MiB |
+| `leanchecker-paranoid` | 68 s, 68 s, 768 MiB | 144 s, 144 s, 1,593 MiB | 61 s, 61 s, 779 MiB | 141 s, 141 s, 1,630 MiB |
+| `nanoda` | 19 s, 34 s, 410 MiB | killed at 14,427 MiB after 136 s | 21 s, 38 s, 489 MiB | 50 s, 88 s, 930 MiB |
+| lean4lean `b3ad4b3` | 82 s, 82 s, 732 MiB | 166 s, 159 s, 1,435 MiB | | |
+| `con-leche --jobs=2` | 34 s, 63 s, 476 MiB | 82 s, 123 s, 1,078 MiB | 18 s, 36 s, 451 MiB | 36 s, 72 s, 867 MiB |
+| `con-ron --jobs=2` | 17 s, 30 s, 599 MiB | 34 s, 58 s, 1,259 MiB | 11 s, 21 s, 407 MiB | 24 s, 42 s, 765 MiB |
+| shipped lean4lean, advisory | 77 s, 77 s, 669 MiB | 172 s, 172 s, 1,383 MiB | 95 s, 95 s, 669 MiB | 181 s, 181 s, 1,390 MiB |
+
+Every other kernel accepted. The kernels left out 522 and 3,039 partial declarations of v4.35.0's
+`Init` and `Lean`, and 531 and 3,304 of v4.37.1's; the con kernels also left out one declaration
+that rests on a non-standard axiom. nanoda 0.4.19, which v4.35.0 ships, was ended by SIGKILL on
+`Lean` at 14.4 GB, close to the runner's 16 GB, with no QED memory limit set. In an earlier run
+with v4.37.1's replay beside it, the same happened at 9.4 GB. nanoda 0.4.31 of v4.37.1 took 930 MiB on
+the same library. A counted kernel that faults on `Lean` fails the qualification, so `v4.35-six`
+does not qualify as it stands. The attack and statement corpora passed in both environments.
+
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
 The v4.36 kernels cannot give a sound verdict on a v4.33.1 export, measured on the full v4.33.1
