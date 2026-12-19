@@ -25,6 +25,9 @@ RELEASE = "scripts/release-images.sh"
 EXPORT_VERDICTS = "deploy/lean/export-input/export-verdicts.sh"
 LEANCHECKER_EXPORT = "deploy/lean/export-input/leanchecker/QedLeancheckerExport.lean"
 LEANCHECKER_FORM = "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean"
+LEAN4LEAN_EXPORT = "deploy/lean/export-input/lean4lean/QedLean4leanExport.lean"
+LEAN4LEAN_FORM = "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean"
+DIFFERENTIAL = "deploy/lean/export-input/differential.sh"
 REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
@@ -625,6 +628,34 @@ MUTATIONS = [
      '      unless (← strField o "safety") == "safe" do\n', '      unless true do\n', "test_export_input_wiring"),
     ("the export input reads a unit for another Lean", LEANCHECKER_FORM,
      "  unless lines[0]? == some metaLine do\n", "  unless true do\n", "test_export_input_wiring"),
+    ("the image does not build the second export input", "deploy/verify/Dockerfile",
+     "sh /src/deploy/lean/export-input/build.sh lean4lean", "true /src/deploy/lean/export-input/build.sh lean4lean",
+     "test_export_input_wiring"),
+    ("the second export input's build skips the differential test", "deploy/lean/export-input/build.sh",
+     '    sh "$here/differential.sh"', '    true "$here/differential.sh"', "test_export_input_wiring"),
+    ("the differential test passes readers that disagree", DIFFERENTIAL,
+     '      [ -z "$first" ] || [ "$first" = "$same" ] ||\n', "      true ||\n", "test_export_input_wiring"),
+    ("the differential test passes kernels that disagree", DIFFERENTIAL,
+     '        [ -z "$verdict" ] || [ "$verdict" = "$v" ] ||\n', "        true ||\n", "test_export_input_wiring"),
+    ("the second export input adds a name the environment holds", LEAN4LEAN_EXPORT,
+     "      if (env.find? ci.name).isSome then\n", "      if false then\n", "test_export_input_wiring"),
+    ("the second export input leaves out a copy whatever its proof", LEAN4LEAN_EXPORT,
+     "        if sameAsHeld it.constants[0]! prev then\n", "        if true then\n", "test_export_input_wiring"),
+    ("the second export input adds an entry's inductive block without the kernel", LEAN4LEAN_EXPORT,
+     "      | .block .. => env ← toKernel fuel env it.constants\n", "      | .block .. => pure ()\n",
+     "test_export_input_wiring"),
+    ("the second export input lets the kernel add a constant the unit does not declare", LEAN4LEAN_EXPORT,
+     "    unless expected.contains n do\n", "    unless true do\n", "test_export_input_wiring"),
+    ("the second export input does not write the unit back", LEAN4LEAN_EXPORT,
+     "  unless written == u.lines do\n", "  unless true do\n", "test_export_input_wiring"),
+    ("the second export input takes a pool for any closure", LEAN4LEAN_EXPORT,
+     "      unless sameSet closure (moduleNames s) do\n", "      unless true do\n", "test_export_input_wiring"),
+    ("the second export input reads an inductive block it has not checked", LEAN4LEAN_FORM,
+     '      lift "an inductive block" (wellFormedBlock ts cs rs)\n', "", "test_export_input_wiring"),
+    ("the second export input reads unsafe definitions", LEAN4LEAN_FORM,
+     '      unless (← lift "safety" o[4]!.text) == "safe" do\n', "      unless true do\n", "test_export_input_wiring"),
+    ("the second export input reads a unit for another Lean", LEAN4LEAN_FORM,
+     "  unless lines.size > 0 && lines[0]! == metaLine do\n", "  unless true do\n", "test_export_input_wiring"),
 ]
 
 

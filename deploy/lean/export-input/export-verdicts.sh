@@ -156,6 +156,7 @@ check ok "an inductive entry" QedOnIndB QedIndB
 check malformed "a recursive definition with its _unsafe_rec" QedTree
 check ok "a nested inductive type, its _unsafe_rec left out" QedTree \
   --leave-out QedTree.size._unsafe_rec --leave-out QedTree.sizes._unsafe_rec
+check ok "the same, every _unsafe_rec left out" QedTree --leave-out-unsafe-rec
 check ok "literals, let, projections, imax and quoted names" QedForms
 
 # Rule 3: a constructor or recursor line that differs from the one the kernel generates, new and as

@@ -670,7 +670,7 @@ mod tests {
             assert!(parsers.insert(e.parser.id()), "{} shares a parser", k.name);
             assert!(!e.argv.is_empty());
         }
-        assert!(named >= 1);
+        assert_eq!(named, 2, "both counted kernels of v4.33.1 read exports");
         let (_, library) = core.library_profile().unwrap();
         for (l, c) in library.iter().zip(&core.kernels) {
             assert_eq!(l.export_input, c.export_input);

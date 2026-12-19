@@ -60,7 +60,19 @@
    "note": "lean4lean, built for v4.33.1, replays the run's whole import closure into an empty environment",
    "toolchain_dir": "/opt/lean/v4.33.1",
    "family": "lean4lean",
-   "own": false
+   "own": false,
+   "export_input": {
+    "argv": [
+     "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export",
+     "--config:whnf=1000000000",
+     "--config:lazyDelta=1000000000"
+    ],
+    "parser": {
+     "source": "stubbi/qed",
+     "path": "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean",
+     "sha256": "ac5ea0a9050d827ba4d4cbe165b1d61fbac9aca670cc3696e817c20dc7b0caa2"
+    }
+   }
   },
   {
    "name": "lean-default-4.36",

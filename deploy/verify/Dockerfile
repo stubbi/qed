@@ -102,12 +102,17 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     sha256sum bin/*; \
     rm -rf .git
 
-# The export input of the counted kernel lean-4.33.1 (ADR 0056, decision 5): Lean's kernel behind a
-# reader of the canonical form, for checks of submitted exports. It is a binary of its own, so that
-# the keyed binaries (deploy/verify/keyed-binaries.sha256) do not change. The build stops unless it
-# gives every case of deploy/lean/export-input/export-verdicts.sh its verdict. Nothing runs it until
-# QED_EXPORT_CHECKS names an environment.
-RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh leanchecker /opt/qed-export-input/v4.33.1
+# The export inputs of the counted kernels (ADR 0056, decision 5), for checks of submitted exports.
+# qed-leanchecker-export is Lean's kernel behind a reader of the canonical form; qed-lean4lean-export
+# is lean4lean's kernel behind a reader of its own, which shares no code with the first (rule 2),
+# built in the lean4lean checkout above after qed-lean4lean, so qed-lean4lean does not change. Each
+# is a binary of its own, so the keyed binaries (deploy/verify/keyed-binaries.sha256) do not change.
+# The build stops unless each gives every case of deploy/lean/export-input/export-verdicts.sh its
+# verdict, the second the one the first gives, and unless the two readers agree on every mutant of
+# deploy/lean/export-input/differential.sh. Nothing runs them until QED_EXPORT_CHECKS names an
+# environment.
+RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh leanchecker /opt/qed-export-input/v4.33.1 && \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh lean4lean /opt/lean4lean/v4.33.1 /opt/qed-export-input/v4.33.1
 
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
@@ -154,6 +159,7 @@ COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-expor
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify

@@ -1491,12 +1491,15 @@ did not finish within a step's 30 minutes.
 
 A check of a submitted export (ADR 0056) gives each counted kernel the reader's canonical export and
 the entries of the registry modules it imports, through the kernel's export input: a binary of its
-own (`qed-leanchecker-export` for `lean-4.33.1`) with a parser that shares no code with any other.
+own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`)
+with a parser that shares no code with any other.
 It imports the exact library closure the export names, adds the entries, has the kernel check every
 new declaration, and fails unless its own writer writes the lines it read back byte for byte.
 `deploy/lean/export-input/README.md` gives the formats and the rules; `qed-verify export-check` is
 the one-shot step command. Each kernel process has 30 s of CPU from the moment it gets its input
-(`kernel_time_limit`, decision 4). Nothing runs it until `QED_EXPORT_CHECKS` names an environment.
+(`kernel_time_limit`, decision 4). The image build stops unless both export inputs give every case
+of `export-verdicts.sh` the module path's verdict and agree on every mutant of `differential.sh`.
+Nothing runs them until `QED_EXPORT_CHECKS` names an environment.
 
 ## Mathlib cache safety
 

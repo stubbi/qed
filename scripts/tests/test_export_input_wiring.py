@@ -1,7 +1,7 @@
-"""The image build builds the export input of the counted kernel lean-4.33.1 (ADR 0056, decision 5),
-gives it every case of deploy/lean/export-input/export-verdicts.sh (test_export_verdicts.py) and
-puts it in the verify image, and the export input keeps the guards of rules 1, 3 and 4 that those
-cases exercise.
+"""The image build builds the export inputs of the counted kernels lean-4.33.1 and lean4lean-4.33.1
+(ADR 0056, decision 5), gives them every case of deploy/lean/export-input/export-verdicts.sh
+(test_export_verdicts.py) and the mutants of differential.sh, and puts them in the verify image, and
+each export input keeps the guards of rules 1, 3 and 4 that those cases exercise.
 """
 
 import unittest
@@ -10,6 +10,7 @@ from support import ROOT
 
 HERE = ROOT / "deploy/lean/export-input"
 LEANCHECKER = HERE / "leanchecker"
+LEAN4LEAN = HERE / "lean4lean"
 
 
 class TheImageBuildRunsIt(unittest.TestCase):
@@ -23,7 +24,7 @@ class TheImageBuildRunsIt(unittest.TestCase):
         dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
         self.assertIn(
             'RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh leanchecker '
-            "/opt/qed-export-input/v4.33.1\n",
+            "/opt/qed-export-input/v4.33.1 && \\\n",
             dockerfile,
         )
         self.assertIn(
@@ -33,6 +34,47 @@ class TheImageBuildRunsIt(unittest.TestCase):
         )
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
         self.assertIn("test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker-export\n", smoke)
+
+    def test_the_build_checks_the_second_against_the_first(self):
+        build = (HERE / "build.sh").read_text()
+        self.assertIn(
+            '    sh "$here/export-verdicts.sh" "$other/bin/qed-canonical-dump" "$other/bin/qed-leanchecker-export" \\\n'
+            '      "$out/bin/qed-lean4lean-export"\n',
+            build,
+        )
+        self.assertIn(
+            '    sh "$here/differential.sh" "$other/bin/qed-canonical-dump" "$other/bin/qed-leanchecker-export" \\\n'
+            '      "$out/bin/qed-lean4lean-export"\n',
+            build,
+        )
+        differential = (HERE / "differential.sh").read_text()
+        self.assertIn("\nset -eu\n", differential)
+        self.assertIn('    cmp -s "$tmp/base.input" "$tmp/rewritten" || fail', differential)
+        self.assertIn('      [ -z "$first" ] || [ "$first" = "$same" ] ||\n', differential)
+        self.assertIn('        [ -z "$verdict" ] || [ "$verdict" = "$v" ] ||\n', differential)
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        self.assertIn(
+            '    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh lean4lean '
+            "/opt/lean4lean/v4.33.1 /opt/qed-export-input/v4.33.1\n",
+            dockerfile,
+        )
+        self.assertIn(
+            "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export "
+            "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export\n",
+            dockerfile,
+        )
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn("test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export\n", smoke)
+
+    def test_the_readers_share_no_code(self):
+        form = (LEAN4LEAN / "QedLean4leanForm.lean").read_text()
+        export = (LEAN4LEAN / "QedLean4leanExport.lean").read_text()
+        for text in (form, export):
+            self.assertNotIn("QedLeancheckerForm", text)
+            self.assertNotIn("Lean.Data.Json", text)
+            self.assertNotIn("import Lean.Json", text)
+        theirs = (LEANCHECKER / "QedLeancheckerForm.lean").read_text()
+        self.assertNotIn("QedLean4leanForm", theirs)
 
     def test_the_export_input_keeps_its_guards(self):
         export = (LEANCHECKER / "QedLeancheckerExport.lean").read_text()
@@ -50,6 +92,27 @@ class TheImageBuildRunsIt(unittest.TestCase):
             ("no unsafe definition", '      unless (← strField o "safety") == "safe" do\n', form),
             ("no mdata", '  if (j.getObjVal? "mdata").isOk then throw', form),
             ("the meta line", "  unless lines[0]? == some metaLine do\n", form),
+        ]:
+            with self.subTest(what):
+                self.assertIn(text, source)
+
+    def test_the_second_export_input_keeps_its_guards(self):
+        export = (LEAN4LEAN / "QedLean4leanExport.lean").read_text()
+        form = (LEAN4LEAN / "QedLean4leanForm.lean").read_text()
+        for what, text, source in [
+            ("rule 4: a name the environment holds", "      if (env.find? ci.name).isSome then\n", export),
+            ("a copy only where the theorem is the same", "        if sameAsHeld it.constants[0]! prev then\n", export),
+            ("the submission through the kernel", "    env ← toKernel fuel env (toAdd.foldl (fun acc it => acc ++ it.constants) #[])\n", export),
+            ("an entry's block through the kernel", "      | .block .. => env ← toKernel fuel env it.constants\n", export),
+            ("exactly the unit's constants", "    unless expected.contains n do\n", export),
+            ("no constant missing", "  unless after.size == expected.size do\n", export),
+            ("rule 1", "  unless written == u.lines do\n", export),
+            ("a pool's closure", "      unless sameSet closure (moduleNames s) do\n", export),
+            ("rule 3 needs the whole block", '      lift "an inductive block" (wellFormedBlock ts cs rs)\n', form),
+            ("no unsafe definition", '      unless (← lift "safety" o[4]!.text) == "safe" do\n', form),
+            ("no mdata", '    | .mdata .. => throw "metadata, which the canonical form leaves out"\n', form),
+            ("the meta line", "  unless lines.size > 0 && lines[0]! == metaLine do\n", form),
+            ("keys in byte order", "    unless prev < k do throw", form),
         ]:
             with self.subTest(what):
                 self.assertIn(text, source)

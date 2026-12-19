@@ -228,6 +228,16 @@ class ExportVerdicts(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(run(AGREEING, variant).returncode, 0, name)
 
+    def test_export_inputs_that_agree_on_a_wrong_exit_code_stop_it(self):
+        # The exit code of a failure and of a malformed input is checked on its own, not only
+        # against the other export input's.
+        for name, variant in [
+            ("exit 2 on a failure", EXITS_TWO_ON_A_FAILURE),
+            ("malformed as rejected", MALFORMED_AS_REJECTED),
+        ]:
+            with self.subTest(name):
+                self.assertNotEqual(run(variant, variant).returncode, 0, name)
+
     def test_export_inputs_may_differ_only_on_a_rejection(self):
         self.assertNotEqual(run(AGREEING, EXITS_TWO_ON_A_FAILURE).returncode, 0)
         result = run(AGREEING, EXITS_TWO_ON_A_REJECTION)

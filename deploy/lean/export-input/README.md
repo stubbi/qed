@@ -9,6 +9,12 @@ names an environment.
 | Kernel | Export input | Parser |
 | --- | --- | --- |
 | `lean-4.33.1` | `/opt/qed-export/v4.33.1/bin/qed-leanchecker-export` | `leanchecker/QedLeancheckerForm.lean` |
+| `lean4lean-4.33.1` | `/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export` | `lean4lean/QedLean4leanForm.lean` |
+
+The two parsers share no code, with each other or with the analysis child's reader. The first reads
+JSON with `Lean.Json` and writes with its own walk; the second has a byte-level JSON reader of its
+own that takes only the canonical spelling (keys in byte order, each once, no spaces, the escapes of
+`Lean.Json.compress` and nothing else), and a writer of its own.
 
 Each kernel's parser is named in the environment file (`export_input.parser`, with the SHA-256 of
 its source file), and a check's step outputs name it (`parser`). `qed_core::listing::enough` counts
@@ -17,6 +23,10 @@ their own, so the module kernels and their keyed binaries (`deploy/verify/keyed-
 do not change.
 
 ## What the kernel does
+
+Both export inputs do the same, each with its own kernel: Lean's (`Lean.Environment.replay`'s
+comparison of what the kernel generated) and lean4lean's (`Lean4Lean.Replay.replay`, with its
+fuel set by `--config:FIELD=N` as `qed-lean4lean` sets it).
 
 1. It imports exactly the closure of the input's `imports` from the pinned library image on
    `LEAN_PATH`, taken as given (ADR 0058), with `finalizeImport`.
@@ -43,6 +53,7 @@ slot imported. Standard output has `ready` once the kernel may be given its inpu
     qed-leanchecker-export --pool MODULE...    # a pool's slot: the closure is finalized first
     qed-leanchecker-export --generic MODULE... # a generic slot: module files read first
     qed-leanchecker-export --rewrite           # read each unit and write it back, no kernel
+    qed-lean4lean-export --config:whnf=1000000000 --config:lazyDelta=1000000000 [the same modes]
 
 ## The kernel input, `qed.kernel-input/v1`
 
@@ -100,6 +111,15 @@ module records; and the registry modules are exactly the closure, with no cycle.
 a kernel input, with the verdict the module path gives it, and the attack corpus of decision 5:
 forged constructors and recursors, new and as entries; names outside the closure; a `rfl` across an
 image change; unsafe declarations; malformed and non-canonical lines; and the slot modes. The image
-build runs it, so an export input that judges a case otherwise stops the build. `qed-canonical-dump`
-writes its kernel inputs from compiled fixtures with `qed-leanchecker-export`'s writer; it is test
-tooling and no verdict reads it.
+build runs it on each export input as it is built, and on both together once the second is, so an
+export input that judges a case otherwise, or otherwise than the other, stops the build.
+`qed-canonical-dump` writes its kernel inputs from compiled fixtures with `qed-leanchecker-export`'s
+writer; it is test tooling and no verdict reads it.
+
+`differential.sh` tests the two parsers against each other and against the canonical form. Every
+base input (four, from the fixtures) must come back byte for byte from each export input's
+`--rewrite`. Then `qed-canonical-dump --mutants` makes 150 mutants of each base's submission, one
+change each (a digit, a literal, a key, a binder kind, a spelling the canonical form does not have,
+a line removed, repeated or moved), and the two must agree on each: both write the mutant back as it
+is, or neither does. On every tenth mutant they must also agree on the kernel's verdict. The image
+build runs it after both export inputs are built.

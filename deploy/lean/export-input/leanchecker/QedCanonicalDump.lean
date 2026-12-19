@@ -16,7 +16,7 @@ program writes them from modules compiled from `deploy/lean/replay/fixtures` and
 writes them with code of its own.
 
     qed-canonical-dump SUBMISSION [ENTRY...] [--copy NAME]... [--leave-out NAME]...
-                       [--forge-rec NAME] [--forge-ctor NAME]
+                       [--leave-out-unsafe-rec] [--forge-rec NAME] [--forge-ctor NAME]
     qed-canonical-dump --mutants SEED COUNT DIR < INPUT
 
 The first form writes one kernel input to standard output. The submission is the module
@@ -24,7 +24,9 @@ The first form writes one kernel input to standard output. The submission is the
 The input's imports are the imports of those modules that are not entries, in order, each once.
 Every expression loses its metadata and every `let` is written as dependent, as `lean4export`
 writes them. `--copy` marks a theorem of an entry unit as a copy; `--leave-out` leaves a constant
-out, as the reader leaves out a theorem the closure holds the same (decision 2); `--forge-rec`
+out, as the reader leaves out a theorem the closure holds the same (decision 2), and
+`--leave-out-unsafe-rec` every `_unsafe_rec` definition, which Lean 4.33.1 adds next to each
+recursive definition and the kernel inputs leave out (README.md); `--forge-rec`
 swaps the right-hand sides of a recursor's first two rules, and `--forge-ctor` adds one to a
 constructor's field count, so that the line differs from the one the kernel generates (rule 3).
 
@@ -58,6 +60,7 @@ structure DumpOptions where
   leaveOut : Array Name := #[]
   forgeRec : Option Name := none
   forgeCtor : Option Name := none
+  leaveOutUnsafeRec : Bool := false
 
 def declsOf (o : DumpOptions) (consts : Array ConstantInfo) : Except String (Array Decl × Array Nat) := do
   let mut map : Std.HashMap Name ConstantInfo := {}
@@ -67,6 +70,7 @@ def declsOf (o : DumpOptions) (consts : Array ConstantInfo) : Except String (Arr
   let mut done : Std.HashSet Name := {}
   for ci in consts do
     if done.contains ci.name || o.leaveOut.contains ci.name then continue
+    if o.leaveOutUnsafeRec && ci.name.isStr && ci.name.getString! == "_unsafe_rec" then continue
     let c := { name := ci.name, levelParams := ci.levelParams, type := strip ci.type : ConstantVal }
     match ci with
     | .defnInfo v => out := out.push (.defn { v with toConstantVal := c, value := strip v.value })
@@ -184,6 +188,7 @@ def parseArgs : List String → DumpOptions → Array Name → IO (DumpOptions �
   | "--leave-out" :: n :: rest, o, ms => parseArgs rest { o with leaveOut := o.leaveOut.push n.toName } ms
   | "--forge-rec" :: n :: rest, o, ms => parseArgs rest { o with forgeRec := some n.toName } ms
   | "--forge-ctor" :: n :: rest, o, ms => parseArgs rest { o with forgeCtor := some n.toName } ms
+  | "--leave-out-unsafe-rec" :: rest, o, ms => parseArgs rest { o with leaveOutUnsafeRec := true } ms
   | m :: rest, o, ms =>
     if m.startsWith "-" then throw <| IO.userError s!"unknown option {m}"
     else parseArgs rest o (ms.push m.toName)
