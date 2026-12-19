@@ -332,15 +332,19 @@ for stubbi/qed#176 in the same release. Nothing stored changed: every run made b
 attestation and its status, and its kernel steps name the binaries that ran
 (`binary_sha256`, `version`, `from`). Two records are owed once step 4 exists:
 
-- `component` kernel, `affects` the lean4lean binary of `61ff34d` (`6ef5e1c9…fb82ca`), `effect`
+- `component` kernel, `affects` every lean4lean build of `61ff34d`: each `binary_sha256` stored for
+  a kernel step whose lean4lean `version` is `61ff34d`. QED built that commit from 2 Dec 2026
+  (cf31ba2f), and its replay patch changed on 7 and 8 Dec (2125eba2, b199db1d), so there is more
+  than one; `6ef5e1c9…fb82ca` is the last, keyed in `keyed-binaries.sha256` since 14 Dec. `effect`
   `may_accept`, `fixed_by` the `8a3735a` build, `source` lean4lean `ba5cc53` (a constructor field
   read as recursive in one check and not in another gave a recursor that proves `False`). On the
   two-kernel v4.33.1 profile it fails the listing rule, so each listed declaration in its scope
   becomes `rechecking` (decision 6). The scope predicate should be narrower than `all`, for
   example runs whose replayed modules declare an inductive type.
-- `component` kernel, `affects` the `qed-leanchecker` binary of v4.33.1 before 19 Dec 2026
-  (`de0c2636…0651eb`), `effect` `may_accept` (a redeclared theorem skipped unchecked,
-  stubbi/qed#176), scope module-replay runs. A run in a library environment lists only on a sealed
+- `component` kernel, `affects` every `qed-leanchecker` build of v4.33.1 before 19 Dec 2026: each
+  `binary_sha256` stored for its kernel steps before this change, `de0c2636…0651eb` the last.
+  `effect` `may_accept` (a redeclared theorem skipped unchecked, stubbi/qed#176), scope
+  module-replay runs. A run in a library environment lists only on a sealed
   replay of its image (ADR 0048), and the `61ff34d` lean4lean refused eight Mathlib modules of the
   pinned image, so no listing should fall in this scope; the record makes that checkable.
 

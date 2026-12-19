@@ -294,7 +294,8 @@ with the same name, universe parameters, type, value and `all` (compared as expr
 names included) is left out of the replay, because its imported copy was checked where it was
 declared; any other constant whose name the imports have fails the module with the kernel's
 message `(kernel) constant has already been declared`. The fixtures `QedDupT` (another proof),
-`QedDupS` (a proof where the import's is `sorry`) and `QedDupI` (the same theorem) in
+`QedDupS` (a proof where the import's is `sorry`), `QedDupA` (a theorem where the import has an
+axiom, which Lean's import would keep over the axiom) and `QedDupI` (the same theorem) in
 `deploy/lean/replay/same-verdicts.sh` hold the image build to it. A fresh kernel imports the run
 with Lean's import and replays everything into an empty environment, so it checks the copy the
 import keeps and needs no such rule.
@@ -1204,9 +1205,9 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   `ba5cc53` reads each constructor field of an inductive type from one normalization, where a
   field read as recursive in one check and not in another gave a recursor that proves `False`; and
   `8a3735a` bounds `Nat` numerals at 128 MB as Lean v4.33.1's kernel does (`LEAN_NAT_MAX_SIZE`,
-  lean4#14849), with its messages `the kernel refused …` (stubbi/qed#298). A run checked by the
-  `61ff34d` build names its binary's SHA-256 (`6ef5e1c9…`) in its kernel step, so a defect record
-  can select it (ADR 0052). lean4lean bounds its work with fuel
+  lean4#14849), with its messages `the kernel refused …` (stubbi/qed#298). A run checked by a
+  `61ff34d` build names that binary's SHA-256 in its kernel step (`6ef5e1c9…` for the last one),
+  so a defect record can select every such run (ADR 0052). lean4lean bounds its work with fuel
   (`Lean4Lean/FuelConfig.lean`): by default one `whnf` call unfolds at most 100,000 definitions at
   its head, and one lazy delta reduction takes at most 1,000 steps. Lean's kernel bounds neither
   when it replays a module. A `decide +kernel` search in continuation-passing style needs more of
