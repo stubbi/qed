@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::library_replay::{Mode, Root};
 
-/// The record of one root, `qed.library-replay/v2`. Its SHA-256 is that of its canonical JSON.
+/// The record of one root, `qed.library-replay/v3`. Its SHA-256 is that of its canonical JSON.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryReplayRecord {
@@ -41,6 +41,20 @@ pub struct LibraryReplayRecord {
     /// worker's replay loop sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruptions: Option<u32>,
+    /// The memory `check:modules` and each kernel step of this attempt asked for, in bytes (ADR
+    /// 0048, decision 2). The worker takes it from `QED_LIBRARY_REPLAY_MEMORY` by attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// The memory a step of this attempt asked for and the cluster had no room for, in bytes, when
+    /// the root had no interruption left to wait with (ADR 0048, decision 4). The worker sets it;
+    /// the attempt then ends as a fault for want of memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_memory_bytes: Option<u64>,
+    /// The steps the cluster had no room for, by name: the first refused and those refused after
+    /// it. Every other fault of the attempt is the step's own. The worker sets it with
+    /// `refused_memory_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_steps: Vec<String>,
 }
 
 /// One line of `qed-modcheck --report`: what Lean's reader found in a module's `.olean` parts.
@@ -61,11 +75,14 @@ const MAX_REPORT_BYTES: u64 = 16 << 20;
 
 /// Replay `root` of the library of `ctx.env`, whose kernels are bound by `kernels_sha256`
 /// (`ReplayKernels::sha256`). `ctx.allow_shared_module_replay` gives every target to one process
-/// (`Mode::Shared`); otherwise each target gets a process of its own.
+/// (`Mode::Shared`); otherwise each target gets a process of its own. `check:modules` and each
+/// kernel step ask for `memory_bytes`, the memory of the root's attempt; the Kubernetes executor
+/// bounds it by the run's memory and gives a step no less than the step memory.
 pub async fn run_library_root(
     ctx: &Context<'_>,
     root: &Root,
     kernels_sha256: &str,
+    memory_bytes: u64,
 ) -> anyhow::Result<LibraryReplayRecord> {
     let started = now();
     let image = ctx
@@ -123,10 +140,10 @@ pub async fn run_library_root(
     .await;
 
     // 2. The module check, as for a run's modules, with what each module holds.
-    let constants = check_and_count(&mut rec, ctx, root, &lp, &parts).await?;
+    let constants = check_and_count(&mut rec, ctx, root, &lp, &parts, memory_bytes).await?;
 
-    // 3. Every counted module kernel on the root's targets. Like the module check, each may run
-    // once more with 16 GiB after it used all of the step memory.
+    // 3. Every counted module kernel on the root's targets. Like the module check, each asks for
+    // the attempt's memory.
     if root.declares_nothing.is_none() {
         let axioms: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
         let mut prepared = prepare_kernels(
@@ -145,10 +162,18 @@ pub async fn run_library_root(
         )
         .await;
         for k in &mut prepared.commands {
-            k.cmd.retry_memory = Some(crate::library_replay::ROOT_RETRY_MEMORY_BYTES);
+            k.cmd.memory = Some(memory_bytes);
+            k.cmd.retry_memory = Some(memory_bytes);
             // The Kubernetes executor runs a step in the run directory one of its paths names,
-            // and a root's lean path is all the image's. The fallback keeps this mount.
+            // and a root's lean path is all the image's.
             k.cmd.ro.push(w.join("scratch"));
+            // A shared step that runs out of memory or time ends there, without ADR 0026's
+            // fallback to one process per target: the worker splits a root of several targets
+            // into halves that run in shared mode again (ADR 0048, decision 8). Within the 30
+            // minutes left of the step the fallback could not replay a root of 64 Formal
+            // Conjectures modules (25 to 30 s each under gVisor), and its rejection reads as a
+            // fault, since it is judged without its log.
+            k.fallback = None;
         }
         let replayed = dispatch_kernels_judged(&rec, prepared, classify_library_kernel).await;
         rec.record_all(replayed)?;
@@ -179,6 +204,9 @@ pub async fn run_library_root(
         steps,
         attempt: None,
         interruptions: None,
+        memory_bytes: Some(memory_bytes),
+        refused_memory_bytes: None,
+        refused_steps: vec![],
     })
 }
 
@@ -192,6 +220,7 @@ async fn check_and_count(
     root: &Root,
     lean_path: &str,
     parts: &BTreeMap<String, bool>,
+    memory_bytes: u64,
 ) -> anyhow::Result<Option<u64>> {
     let name = "check:modules";
     let idx = rec.next_idx();
@@ -234,7 +263,8 @@ async fn check_and_count(
     ];
     argv.extend(root.modules.iter().cloned());
     let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
-    c.retry_memory = Some(crate::library_replay::ROOT_RETRY_MEMORY_BYTES);
+    c.memory = Some(memory_bytes);
+    c.retry_memory = Some(memory_bytes);
     c.env = ctx.lean_env(lean_path);
     for p in lean_path.split(':') {
         c.ro.push(PathBuf::from(p));

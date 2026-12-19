@@ -1043,3 +1043,177 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
         ("waiting", 0, MAX_INTERRUPTIONS + 1)
     );
 }
+
+/// How long the root's wait for room lasts from now, in seconds, rounded.
+async fn room_wait(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "select round(extract(epoch from run_after - now()))::bigint from library_replays",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Each wait for room since a root's last record doubles the one before, up to fifteen minutes,
+/// whether or not it uses an interruption; the record starts the waits again from the shortest.
+#[tokio::test]
+async fn waits_for_room_double_up_to_a_bound_and_a_record_resets_them() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let mut waits = Vec::new();
+    for i in 0..8 {
+        run_after_now(&pool).await;
+        let run = Uuid::new_v4();
+        assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(1));
+        if i % 2 == 0 {
+            assert!(put_back(&pool, run, "w", "no room", 60).await.unwrap());
+        } else {
+            assert!(
+                put_back_interrupted(&pool, run, "w", "no room", 60)
+                    .await
+                    .unwrap()
+            );
+        }
+        waits.push(room_wait(&pool).await);
+    }
+    let bound = MAX_ROOM_WAIT_SECS;
+    assert_eq!(waits, [60, 120, 240, 480, bound, bound, bound, bound]);
+    let room_waits: i32 = sqlx::query_scalar("select room_waits from library_replays")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(room_waits, 8);
+    // A fault's record starts them again.
+    run_after_now(&pool).await;
+    let run = Uuid::new_v4();
+    assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(1));
+    let (sha, rec) = record("A", "fault");
+    assert!(
+        finish(&pool, run, "w", "fault", "f", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    assert_eq!(rows[0].room_waits, 0);
+    assert_eq!(rows[0].fault_record.as_ref(), Some(&rec));
+    run_after_now(&pool).await;
+    let run = Uuid::new_v4();
+    assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(2));
+    assert!(put_back(&pool, run, "w", "no room", 60).await.unwrap());
+    assert_eq!(room_wait(&pool).await, 60);
+    // A wait of 0 stays 0, as a stopping worker's put-back asks.
+    run_after_now(&pool).await;
+    let run = Uuid::new_v4();
+    assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(2));
+    assert!(put_back(&pool, run, "w", "no room", 0).await.unwrap());
+    assert_eq!(room_wait(&pool).await, 0);
+}
+
+/// A split names a faulted root and is written once; it needs the root's fault row, and the worker
+/// may not change or remove it. Each root keeps when its row was first written.
+#[tokio::test]
+async fn a_split_is_recorded_once_for_a_faulted_root() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A..B", &["A", "B"]);
+    let (image, kernels) = (image_sha(), kernels_sha());
+    let split_a = || {
+        split(
+            &pool,
+            &image,
+            &kernels,
+            "A..B",
+            &a.modules_sha256,
+            "out of memory",
+        )
+    };
+    assert!(!split_a().await.unwrap(), "no row yet");
+    let run = Uuid::new_v4();
+    assert_eq!(claim(&pool, &a.row(), run, "w", 60).await.unwrap(), Some(1));
+    assert!(!split_a().await.unwrap(), "running, not a fault");
+    let (sha, rec) = record("A..B", "fault");
+    assert!(
+        finish(&pool, run, "w", "fault", "f", &sha, &rec)
+            .await
+            .unwrap()
+    );
+    assert!(split_a().await.unwrap());
+    assert!(!split_a().await.unwrap(), "once");
+    let got = splits(&pool, &image, &kernels).await.unwrap();
+    assert_eq!(
+        got.into_iter().collect::<Vec<_>>(),
+        [("A..B".to_string(), a.modules_sha256.clone())]
+    );
+    assert!(
+        splits(&pool, &image, &"c".repeat(64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rows = roots(&pool, &image, &kernels).await.unwrap();
+    assert!(rows[0].created_at <= chrono::Utc::now());
+    assert!(rows[0].finished_at.is_some());
+    assert!(!rows[0].live);
+}
+
+/// The worker's plan for an image is one row per key, replaced on each write.
+#[tokio::test]
+async fn the_plan_of_a_replay_is_one_row_per_key() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let (image, kernels) = (image_sha(), kernels_sha());
+    let mut plan = Plan {
+        image_sha256: &image,
+        kernels_sha256: &kernels,
+        environment_id: ENV,
+        mode: "shared",
+        modules_per_root: 64,
+        runs: 1,
+        memory_bytes: vec![10 << 30, 16 << 30, 20 << 30],
+        modules: 4000,
+        roots: 70,
+        split: 0,
+        left_roots: 70,
+        stuck: serde_json::json!([]),
+        state: "pending",
+        started_at: None,
+        progress_at: None,
+    };
+    write_plan(&pool, &plan).await.unwrap();
+    plan.state = "stuck";
+    plan.split = 2;
+    plan.roots = 72;
+    plan.stuck = serde_json::json!([{"root": "X", "modules_sha256": "d", "why": "w"}]);
+    plan.started_at = Some(chrono::Utc::now());
+    write_plan(&pool, &plan).await.unwrap();
+    let rows: Vec<(String, i32, i32, Vec<i64>, Value)> =
+        sqlx::query_as("select state, roots, split, memory_bytes, stuck from library_replay_plans")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            "stuck".to_string(),
+            72,
+            2,
+            vec![10 << 30, 16 << 30, 20 << 30],
+            plan.stuck.clone()
+        )]
+    );
+    plan.state = "lost";
+    assert!(
+        write_plan(&pool, &plan).await.is_err(),
+        "a state the status does not know"
+    );
+}

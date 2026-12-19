@@ -294,8 +294,9 @@ later commits and submissions of the library's repository.
 In the module-replay profile a run re-checks its own declarations on top of the environment's
 compiled modules. The library replay checks those modules once per library image and kernel
 profile, root by root (ADR 0048, stubbi/qed#158). The worker runs it when `QED_LIBRARY_REPLAY`
-names the image; each root is a run of its own in the cluster, with the step pods, the step limit
-and the step memory of a run.
+names the image; each root is a run of its own in the cluster, with the step pods and the step
+limit of a run, and up to `QED_LIBRARY_REPLAY_RUNS` roots run at once (1 by default), each with a
+run's room held back from verify jobs.
 
 - **Roots.** The worker lists every `.olean` of the image's library directories from the mounted
   volume and names each module as Lean's `String.toName` reads it back, with `«»` around a part
@@ -305,7 +306,11 @@ and the step memory of a run.
   `N` modules (`qed_verify::library_replay::split`). The counted kernels take each name as a prefix
   (ADR 0022), so a root's targets are subtrees. A module with more than `N` modules under it is a
   root `=M` of its own, which checks that `M` declares nothing; the modules under it are split
-  further.
+  further. A root of several targets that runs out of memory or time with all an attempt may have
+  is split into two halves (`library_replay::halves`): its targets in order, cut where the two
+  sides hold the nearest to half of its modules, each named as a root is. The halves replace it in
+  the plan (`library_replay_splits`), and are split in turn. A root of one target cannot be split,
+  since no name replays part of a target's modules.
 - **Checks.** `check:library-parts`, trusted: each module's `.olean` is a regular file and it has
   no other part or all four (`.olean.server`, `.olean.private`, `.ir`, `.ir.sig`); anything else
   is a fault. The production library is built with the module system, so all its modules have five
@@ -317,25 +322,28 @@ and the step memory of a run.
   one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
   step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
-  The module check and each kernel step that use all of the step memory run once more with 16 GiB,
-  the most the namespace's LimitRange allows a container, within the run's memory, before the step
-  is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
-  time, and a step that fell back is judged without its log, so a rejection found there is a fault.
-  A step that ends with exit code 128, no signal, and no reason but `Error` runs again in the same
-  way: runsc 20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory
-  kill so. Its record says it ended with 128, never that it ran out of memory, and a last attempt
-  that ends so is a fault. `RULES` 4 makes this part of the key: under 3 root
-  `FormalConjectures.ErdosProblems.«184»..` faulted so on each of its three attempts (15 Dec 2026).
-- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the result,
-  the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of
+  The module check and each kernel step ask for the memory of the root's attempt
+  (`QED_LIBRARY_REPLAY_MEMORY`: 10, 16 and 20 GiB by default), bounded by the run's memory and at
+  least `QED_STEP_MEMORY_MIN`. A step that runs out of it is a fault, and so is one that ends with exit
+  code 128, no signal, and no reason but `Error`: runsc 20261012.0, which the cluster runs under the
+  systemd cgroup driver, reports a memory kill so. Its record says it ended with 128, never that it
+  ran out of memory. A `shared` kernel step does not fall back to one process per target (ADR
+  0026): a root of several targets is split instead. `RULES` 5 makes this part of the key: under 4
+  root `FormalConjectures.ErdosProblems.«184»..` ended with 128 at 16 GiB on each of its three
+  attempts, and its module `«231»` needs 13.2 GiB natively (19 Dec 2026).
+- **Records.** A root's record (`qed.library-replay/v3`) holds its modules, the steps, the result,
+  the attempt, the runs cut off before it and the memory its steps asked for, and goes to the blob
+  store under its SHA-256. A row of
   `library_replays` keys it by the image's digest, `kernels_sha256` (the SHA-256 of the profile's
   name, the toolchain, the SHA-256 of `qed-modcheck`, each counted module kernel with its command
   and the SHA-256 of its binary, and the version of QED's own rules that run and judge a root,
   `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is
-  final; a fault is tried again, three attempts in all; a wait for room uses no attempt. A run cut
+  final; a fault is tried again, three attempts in all; a wait for room uses no attempt, and each
+  wait since the root's last record doubles the one before, from a minute up to fifteen. A run cut
   off without a record for a reason outside the root is an interruption: a worker told to stop puts
   the root back; a killed worker's root is taken over when its lease runs out, or put back by a
-  worker that replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first
+  worker that replays other kernels; or the cluster had no room for a step's retry with more
+  memory. The first
   40 of a root use no attempt; after that a takeover or a refused retry uses one, so a root that
   itself stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under
   other kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet
@@ -348,8 +356,9 @@ and the step memory of a run.
   of time, memory or stack, and lean4lean's `deep recursion: <loop>` and
   `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
   message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
-  any line wins over a stop. A root that faulted on each of its attempts stops the replay too: no
-  set can cover the image, and the held verify jobs run without one. A root that failed wrongly
+  any line wins over a stop. A root that faulted on each of its attempts and is not split is stuck:
+  no set can cover the image under its key, and the held verify jobs run without one. The other
+  roots still run, so that one pass finds every root that does not pass. A root that failed wrongly
   keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
   a new replay under it (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
@@ -361,8 +370,9 @@ and the step memory of a run.
   database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
   A run recorded before the set existed names none and is not listed. A run that names no set QED
   holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
-  conditional or open theorem. While roots are left, the worker holds the verify jobs of the
-  image's environment until the replay ends, without using their attempts.
+  conditional or open theorem. While the replay is pending, the worker holds the verify jobs of
+  the image's environment without using their attempts: until a set is sealed, a root fails or is
+  stuck, or no root has ended for six hours. A stalled replay holds no job until a root ends again.
 
 A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
 replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared

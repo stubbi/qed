@@ -146,6 +146,57 @@ async fn library_replays(pool: &sqlx::PgPool) {
     .execute(pool)
     .await
     .expect("insert a library replay set");
+    // The fault's record with its steps, its split into halves, and the worker's plan with a
+    // stuck root, so that the evidence and the plan are checked against their schemas too.
+    let record = serde_json::json!({
+    "schema": "qed.library-replay/v3", "attempt": 1, "mode": "shared",
+    "memory_bytes": 10u64 << 30,
+    "modules": ["FormalConjectures.ErdosProblems.«1»", "FormalConjectures.ErdosProblems.«99»"],
+    "targets": ["FormalConjectures.ErdosProblems.«1»", "FormalConjectures.ErdosProblems.«99»"],
+    "steps": [
+        {"name": "check:modules", "verdict": "ok", "exit_code": 0, "wall_ms": 9000,
+         "peak_memory_bytes": 0, "outputs": {}},
+        {"name": "kernel:qed-lean4lean", "verdict": "fault", "exit_code": 137, "signal": 9,
+         "wall_ms": 300000, "peak_memory_bytes": 0, "reason": "out of memory",
+         "outputs": {"module_replay_mode": "shared", "out_of_memory_limit_bytes": 10u64 << 30,
+            "kubernetes_timing": {"attempts": [{"memory_limit_bytes": 10u64 << 30,
+                "job_exit_code": 137, "job_signal": 9, "job_out_of_memory": true,
+                "job_timed_out": false, "container_wall_ms": 290000}]}}}
+    ]});
+    sqlx::query(
+        "update library_replays set record = $1
+          where image_sha256 = repeat('b', 64) and state = 'fault'",
+    )
+    .bind(&record)
+    .execute(pool)
+    .await
+    .expect("give the fault its record");
+    sqlx::query(
+        "insert into library_replay_splits
+            (image_sha256, kernels_sha256, root, modules_sha256, reason)
+         select image_sha256, kernels_sha256, root, modules_sha256, 'ran out of memory'
+           from library_replays where image_sha256 = repeat('b', 64) and state = 'fault'",
+    )
+    .execute(pool)
+    .await
+    .expect("split the fault");
+    sqlx::query(
+        "insert into library_replay_plans
+            (image_sha256, kernels_sha256, environment_id, mode, modules_per_root, runs,
+             memory_bytes, modules, roots, split, left_roots, stuck, state, started_at,
+             progress_at)
+         values (repeat('b', 64), repeat('3', 64), 'v4.33.1-0df444a3', 'shared', 64, 2,
+                 array[10737418240, 17179869184, 21474836480]::bigint[], 200, 201, 1, 3,
+                 $1, 'stuck', now() - interval '40 minutes', now() - interval '29 minutes')",
+    )
+    .bind(serde_json::json!([{
+        "root": "FormalConjectures.ErdosProblems.«231»", "modules_sha256": "f".repeat(64),
+        "why": "faulted on each of its 3 attempts, the last with 20480 MiB; its one module \
+                cannot be split",
+    }]))
+    .execute(pool)
+    .await
+    .expect("write the replay's plan");
 }
 
 #[tokio::test]
@@ -198,6 +249,19 @@ async fn answers_match_the_generated_schemas() {
         status["library_replays"].as_array().map(Vec::len),
         Some(2),
         "the status shows both replays, so their schema is checked: {status}"
+    );
+    let unsealed = status["library_replays"]
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["current"]["plan"].is_object()))
+        .expect("the replay with a plan");
+    assert_eq!(unsealed["current"]["plan"]["stuck_count"], 1, "{status}");
+    assert!(
+        unsealed["current"]["not_passed"]
+            .as_array()
+            .is_some_and(|roots| roots
+                .iter()
+                .any(|r| r["evidence"]["steps"][1]["resource"] == "memory" && r["split"] == true)),
+        "the fault shows its evidence and its split, so their schema is checked: {status}"
     );
     // An account with a token, for the profile and the feed.
     let token = format!("qed_{}", "c".repeat(64));
