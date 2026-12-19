@@ -60,6 +60,22 @@ struct Client {
     bytes_per_hour: i64,
 }
 
+/// The client `$1`'s batch items that are queued or running: what its limit in flight counts. It
+/// starts from the batch jobs in flight (index `jobs_verification_batch_in_flight`, migration
+/// 0459), at most the in-flight limits of the granted accounts together, and looks up each one's
+/// item and batch by key. It never reads an account's finished items, so the read does not grow
+/// with its history. The lateral subquery with its limit cannot be flattened, so no plan joins
+/// the whole of `verification_batch_items` instead.
+pub(crate) const ACTIVE: &str = "select count(*) from jobs j
+    cross join lateral (
+        select b.owner_id from verification_batch_items i
+        join verification_batches b on b.id = i.batch_id
+        where i.job_id = j.id
+        limit 1
+    ) item
+    where j.state in ('queued', 'running') and j.payload->>'via' = 'verification-batch'
+      and item.owner_id = $1";
+
 pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
         .strip_prefix("qedv_")
@@ -238,8 +254,10 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     }
     let (recent, recent_bytes): (i64, i64) = sqlx::query_as("select coalesce(sum(item_count),0)::bigint, coalesce(sum(body_bytes),0)::bigint from verification_batches where owner_id = $1 and created_at >= now() - interval '1 hour'")
         .bind(client.owner_id).fetch_one(&mut *tx).await?;
-    let active: i64 = sqlx::query_scalar("select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running')")
-        .bind(client.owner_id).fetch_one(&mut *tx).await?;
+    let active: i64 = sqlx::query_scalar(ACTIVE)
+        .bind(client.owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let count = batch.items.len() as i64;
     if recent + count > i64::from(client.items_per_hour)
         || active + count > i64::from(client.in_flight)
@@ -495,6 +513,156 @@ pub async fn set_queued_priority(pool: &PgPool, batch: Uuid, priority: i32) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batches of `owner` whose `per_batch` items each have a job in `state`, as `submit` makes them.
+    async fn items(
+        pool: &PgPool,
+        owner: Uuid,
+        batches: i32,
+        per_batch: i32,
+        state: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "with b as (
+                 insert into verification_batches
+                     (owner_id, request_id, request_sha256, item_count, body_bytes, created_at)
+                 select $1, gen_random_uuid(), repeat('a', 64), $3, 1000, now() - interval '2 days'
+                 from generate_series(1, $2)
+                 returning id
+             ), slots as materialized (
+                 select b.id as batch_id, o as ordinal, gen_random_uuid() as candidate,
+                        gen_random_uuid() as job
+                 from b cross join generate_series(0, $3 - 1) o
+             ), c as (
+                 insert into candidates
+                     (id, source_id, external_id, kind, owner_id, state, visibility, cost_class)
+                 select candidate, 'verification-requests', candidate::text, 'pair', $1,
+                        case when $4 = 'done' then 'verified' else 'queued' end, 'private', 'S'
+                 from slots
+             ), j as (
+                 insert into jobs (id, kind, state, payload, cost_class, priority, locked_by,
+                                   lease_expires_at)
+                 select job, 'verify', $4,
+                        jsonb_build_object('candidate', candidate, 'via', 'verification-batch'),
+                        'S', 120,
+                        case when $4 = 'running' then 'w' end,
+                        case when $4 = 'running' then now() + interval '1 hour' end
+                 from slots
+             )
+             insert into verification_batch_items (batch_id, ordinal, client_key, candidate_id, job_id)
+             select batch_id, ordinal, 'k' || ordinal, candidate, job from slots",
+        )
+        .bind(owner)
+        .bind(batches)
+        .bind(per_batch)
+        .bind(state)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Shared blocks `ACTIVE` reads for `owner`, and its plan.
+    async fn active_blocks(pool: &PgPool, owner: Uuid) -> anyhow::Result<(u64, String)> {
+        let plan: Value =
+            sqlx::query_scalar(&format!("explain (analyze, buffers, format json) {ACTIVE}"))
+                .bind(owner)
+                .fetch_one(pool)
+                .await?;
+        let root = &plan[0]["Plan"];
+        let blocks = root["Shared Hit Blocks"].as_u64().unwrap_or(0)
+            + root["Shared Read Blocks"].as_u64().unwrap_or(0);
+        Ok((blocks, plan.to_string()))
+    }
+
+    /// The limit in flight counts an account's batch items whose jobs are queued or running. With
+    /// 100,000 finished items of its own and 100,000 queued jobs of other kinds, the count reads
+    /// only the batch jobs in flight: a benchmark of 66,260 items does not slow its own batches.
+    #[tokio::test]
+    async fn the_count_in_flight_does_not_read_an_accounts_history() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        sqlx::query("insert into sources(id,name,kind) values ('verification-requests','Private verification requests','submissions') on conflict (id) do nothing")
+            .execute(&pool)
+            .await?;
+        let mut owners = Vec::new();
+        for handle in ["qed:bench", "qed:run"] {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into identities(kind,handle,display_name) values ('person',$1,$1) returning id",
+            )
+            .bind(handle)
+            .fetch_one(&pool)
+            .await?;
+            sqlx::query(
+                "insert into verification_clients
+                     (owner_id, environments, items_per_hour, in_flight, bytes_per_hour, enabled)
+                 values ($1, array['test'], 10000, 10000, 1073741824, true)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+            owners.push(id);
+        }
+        let (bench, run) = (owners[0], owners[1]);
+        // In flight: 40 queued and 10 running items of the benchmark, 30 queued of the other.
+        items(&pool, bench, 1, 40, "queued").await?;
+        items(&pool, bench, 1, 10, "running").await?;
+        items(&pool, run, 1, 30, "queued").await?;
+        sqlx::query("analyze jobs, candidates, verification_batches, verification_batch_items")
+            .execute(&pool)
+            .await?;
+        let (before, _) = active_blocks(&pool, bench).await?;
+        // The history: 100,000 finished items of the benchmark, and a registry backlog of 100,000
+        // queued verify jobs that are no batch's.
+        items(&pool, bench, 1000, 100, "done").await?;
+        sqlx::query(
+            "insert into jobs (kind, state, cost_class, payload)
+             select 'verify', 'queued', 'S', jsonb_build_object('candidate', gen_random_uuid())
+             from generate_series(1, 100000)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("analyze jobs, candidates, verification_batches, verification_batch_items")
+            .execute(&pool)
+            .await?;
+
+        // The same answer as the statement it replaces, which joined the whole history.
+        let old = "select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running')";
+        for (owner, in_flight) in [(bench, 50), (run, 30)] {
+            let new: i64 = sqlx::query_scalar(ACTIVE)
+                .bind(owner)
+                .fetch_one(&pool)
+                .await?;
+            let was: i64 = sqlx::query_scalar(old).bind(owner).fetch_one(&pool).await?;
+            assert_eq!((new, was), (in_flight, in_flight));
+        }
+
+        let (after, plan) = active_blocks(&pool, bench).await?;
+        let old_plan: Value =
+            sqlx::query_scalar(&format!("explain (analyze, buffers, format json) {old}"))
+                .bind(bench)
+                .fetch_one(&pool)
+                .await?;
+        let old_blocks = old_plan[0]["Plan"]["Shared Hit Blocks"]
+            .as_u64()
+            .unwrap_or(0)
+            + old_plan[0]["Plan"]["Shared Read Blocks"]
+                .as_u64()
+                .unwrap_or(0);
+        eprintln!(
+            "batch items in flight: {before} shared blocks with 80 items in flight and no history, \
+             {after} with 100,000 finished items and 100,000 other queued jobs; \
+             the statement before 0459 read {old_blocks}"
+        );
+        assert!(plan.contains("jobs_verification_batch_in_flight"), "{plan}");
+        // 80 batch items in flight, a few index pages each: the history adds only index depth.
+        assert!(after < 2000, "{after} shared blocks: {plan}");
+        assert!(
+            after < before + 800,
+            "{before} -> {after} shared blocks: {plan}"
+        );
+        Ok(())
+    }
 
     fn batch() -> Batch {
         serde_json::from_value(json!({"schema":"qed.verification-batch/v1","request_id":"2e5b7247-030f-435a-8b56-3641e59461b0","items":[{
