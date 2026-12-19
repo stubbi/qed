@@ -95,6 +95,7 @@ for v in 4.35.0 4.36.0 4.37.1; do
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+test -x /opt/lean4lean/v4.35.0/bin/lean4lean
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 # Qualify the exact pinned readers on ordinary, freshly built compiled bytes. No

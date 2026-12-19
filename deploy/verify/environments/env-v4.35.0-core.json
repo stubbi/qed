@@ -67,14 +67,16 @@
    "name": "lean4lean",
    "input": "export",
    "argv": [
-    "/opt/lean/v4.35.0/bin/lean4lean",
+    "/opt/lean4lean/v4.35.0/bin/lean4lean",
+    "--config:whnf=1000000000",
+    "--config:lazyDelta=1000000000",
     "--import",
     "{export}"
    ],
-   "from": "leanprover/lean4:v4.35.0",
-   "version": "4.35.0",
+   "from": "digama0/lean4lean@b3ad4b3 with the export reader of 396a638 (arena-v4.35.0), built with v4.35.0",
+   "version": "b3ad4b3",
    "counts": true,
-   "note": "",
+   "note": "lean4lean, built for v4.35.0 at its last commit on that toolchain",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "lean4lean",
    "own": false
@@ -111,6 +113,22 @@
    "toolchain_dir": "/opt/lean/v4.35.0",
    "standard_axioms_only": true,
    "family": "con",
+   "own": false
+  },
+  {
+   "name": "lean4lean-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0, whose lean4lean is Kha/lean4lean lean4-bundle-4.35 (456abe5), built on nightly-2026-09-06",
+   "version": "456abe5",
+   "counts": false,
+   "note": "advisory: the lean4lean that Lean v4.35.0 ships is not built for v4.35.0 and lacks lean4lean's fixes ba5cc53 and 8a3735a",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "family": "lean4lean",
    "own": false
   }
  ],
