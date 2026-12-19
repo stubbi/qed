@@ -199,6 +199,27 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// A ready sandbox (ADR 0055): load the role's trusted state, then serve one framed request
+    /// from standard input and answer on standard output (what a slot pod runs; internal).
+    #[command(hide = true)]
+    Slot {
+        /// `kernel`, or `test`.
+        #[arg(long)]
+        role: String,
+        /// For a kernel slot: the kernel's name in the environment's profile.
+        #[arg(long)]
+        kernel: Option<String>,
+        /// For a kernel slot: the kernel's binary, which the slot reads before its lease.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// For a kernel slot: `one-shot` (the kernel's own binary on a self-contained export).
+        #[arg(long, default_value = "one-shot")]
+        mode: String,
+        /// The digest of the import closure the slot loaded before its lease, if any. A request
+        /// naming another closure, or none, is refused.
+        #[arg(long)]
+        closure: Option<String>,
+    },
     /// Prepare the exact comparator export in the Job scratch, then exec lake (internal).
     #[command(hide = true)]
     ComparatorDerive(ComparatorDeriveArgs),
@@ -362,6 +383,31 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
+    if let Cmd::Slot {
+        role,
+        kernel,
+        binary,
+        mode,
+        closure,
+    } = &cli.cmd
+    {
+        // Single-threaded but for its readers, without the runtime: one request, then exit.
+        let mode = match mode.as_str() {
+            "one-shot" => qed_verify::slot::KernelMode::OneShot,
+            "resident" => qed_verify::slot::KernelMode::Resident,
+            other => {
+                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot");
+                std::process::exit(qed_verify::slot::frame::FAULT_EXIT);
+            }
+        };
+        std::process::exit(qed_verify::slot::main(&qed_verify::slot::Args {
+            role: role.clone(),
+            kernel: kernel.clone(),
+            binary: binary.clone(),
+            mode,
+            closure: closure.clone(),
+        }));
+    }
     if let Cmd::ComparatorDerive(args) = &cli.cmd {
         // An ordinary anyhow main error uses exit 1, which the comparator classifier can
         // interpret as rejection. Only the comparator itself may exit that way.
@@ -375,7 +421,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) | Cmd::Slot { .. } => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {
@@ -581,6 +627,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 stage_codec_canary: false,
                 warm_placement_canary: false,
                 strict_dependency_readback: false,
+                slot: None,
                 hide: vec![],
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {

@@ -76,6 +76,12 @@ pub struct Config {
     pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
     /// The interactive lane and the step memory of small source runs (ADR 0055, `crate::lane`).
     pub interactive: crate::lane::Settings,
+    /// Slots, the ready sandboxes of ADR 0055 (`crate::slots`); off by default.
+    pub slots: crate::slots::Settings,
+    /// The most verify runs at once across workers, batch and interactive together, whatever room
+    /// the quotas leave (`QED_MAX_RUNS`, `crate::room::lease_of`). Slots are not runs and do not
+    /// count against it. `None`, the default, leaves the runs to the quotas as before.
+    pub max_runs: Option<u32>,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
@@ -873,6 +879,16 @@ impl Config {
             classes,
             elastic_classes,
             interactive: crate::lane::Settings::from_vars(&var)?,
+            // Slots need `QED_MAX_RUNS`: the worker refuses to start with one and not the other.
+            slots: {
+                let slots = crate::slots::Settings::from_vars(&var)?;
+                crate::slots::kept_runs(
+                    &slots,
+                    crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
+                )?;
+                slots
+            },
+            max_runs: crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1244,6 +1260,28 @@ mod tests {
         write(serde_json::json!({}));
         let loaded = Environments::load(&dir, false).unwrap();
         assert!(loaded.by_id[given.environment].0.images.is_empty());
+    }
+
+    #[test]
+    fn slots_need_the_run_cap() {
+        let config = |max_runs: Option<&str>| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_SLOT_ENVIRONMENTS" => Some("lean-4.29".into()),
+                "QED_SLOT_SHARE" => Some("1".into()),
+                "QED_MAX_RUNS" => max_runs.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let refused = config(None).expect_err("slots without QED_MAX_RUNS start");
+        assert!(
+            format!("{refused:#}").contains("QED_MAX_RUNS"),
+            "{refused:#}"
+        );
+        assert!(config(Some("")).is_err(), "an empty cap is an unset one");
+        let on = config(Some("4")).unwrap();
+        assert!(on.slots.on());
+        assert_eq!(on.max_runs, Some(4));
     }
 
     #[test]

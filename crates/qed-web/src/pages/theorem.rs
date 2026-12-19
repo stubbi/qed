@@ -1341,7 +1341,7 @@ const RUNS_SHOWN: usize = 50;
 const THREADS_SHOWN: usize = 20;
 
 /// A count read with one row more than `shown`: the number, or "{shown}+" when there are more.
-fn count_label(read: usize, shown: usize) -> String {
+pub(super) fn count_label(read: usize, shown: usize) -> String {
     if read > shown {
         format!("{shown}+")
     } else {

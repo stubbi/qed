@@ -534,6 +534,18 @@ pub(crate) async fn run_created(
         (None, Some(k)) => Some(k.fence(&dir, lease.fence(0))?),
         _ => None,
     };
+    // The claim its slot leases are made under, while the run's task lives (ADR 0055).
+    let _slot_claim = app.kube.as_ref().map(|k| {
+        k.slot_claim(
+            &dir,
+            qed_core::db::slot_leases::Claim {
+                job: job.id,
+                worker: app.config.worker_id.clone(),
+                locked_at: job.locked_at,
+                run: run_id,
+            },
+        )
+    });
     let work_dir = WorkDir::create(dir)?;
     let work = work_dir.path().to_path_buf();
     let observer = DbObserver::new(app.pool.clone(), run_id, lease.fence(0));
@@ -819,6 +831,20 @@ pub(crate) async fn record_run(
         jobs::lock_running(&mut tx, job.id, &app.config.worker_id, job.locked_at).await?,
         "the job's lease was lost before the result was recorded"
     );
+    // Every slot lease the record names is this claim's and ended, or nothing is recorded (ADR
+    // 0055; `slot_leases::record`).
+    let leases = crate::slots::leases_of(&att.steps)?;
+    qed_core::db::slot_leases::record(
+        &mut tx,
+        &qed_core::db::slot_leases::Claim {
+            job: job.id,
+            worker: app.config.worker_id.clone(),
+            locked_at: job.locked_at,
+            run: run_id,
+        },
+        &leases,
+    )
+    .await?;
     let rows = declaration_rows(out);
     let recorded = record::record_with_intent(
         &mut tx,

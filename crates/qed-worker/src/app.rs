@@ -124,6 +124,21 @@ impl App {
                         config.adopt_secs,
                     );
                 }
+                // Slots stay off unless both settings name some (docs/operations.md, "Slots").
+                if config.slots.on() {
+                    let client = kube::Client::try_default().await?;
+                    let slots = crate::slots::Slots::new(
+                        config.slots.clone(),
+                        crate::slots::PodSettings::of(&k.settings),
+                        Arc::new(crate::slots::KubeSlotCluster::new(
+                            client,
+                            &k.settings.namespace,
+                        )),
+                        Arc::new(crate::slots::PgLeases(pool.clone())),
+                        crate::slots::kept_runs(&config.slots, config.max_runs)?,
+                    );
+                    k = k.with_slots(Arc::new(slots));
+                }
                 let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
@@ -461,6 +476,9 @@ fn take_jobs_reading(
     crate::metrics::lease_budget(first.budget());
     crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots()).cloned() {
+        loops.spawn(slots.refill_loop(stop.clone()));
+    }
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(
             app.clone(),
@@ -633,6 +651,9 @@ async fn measure_room(
     }) {
         Ok(measured) => {
             crate::metrics::room_read(chrono::Utc::now().timestamp());
+            if let Some(slots) = k.slots() {
+                slots.note_room(measured.clone());
+            }
             reading.read(now, measured)
         }
         Err(error) => {
@@ -645,10 +666,8 @@ async fn measure_room(
         }
     };
     crate::metrics::room(measured.as_ref());
-    let lease = match &measured {
-        Some(r) => crate::room::Lease::Within(r.runs),
-        None => crate::room::Lease::Any,
-    };
+    // QED no longer replays a library (ADR 0058), so no run's room is reserved for one.
+    let lease = crate::room::lease_of(measured.as_ref(), app.config.max_runs, 0);
     crate::metrics::lease_budget(lease.budget());
     room.send_replace(lease);
     measured
@@ -838,6 +857,19 @@ pub(crate) async fn keep_house(
                 None => tracing::warn!("deleting the journals of ended runs took too long"),
             }
             keeper.progress();
+            // Slot leases of runs recorded or abandoned long since (ADR 0055).
+            match keeper
+                .bounded(qed_core::db::slot_leases::prune(
+                    &app.pool,
+                    chrono::Utc::now() - SLOT_LEASES_KEPT,
+                ))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => tracing::warn!(error = %e, "deleting old slot leases failed"),
+                None => tracing::warn!("deleting old slot leases took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
@@ -885,6 +917,10 @@ pub(crate) async fn keep_house(
     }
 }
 
+/// How long a slot lease is kept: far longer than any run, which records or abandons its leases
+/// with it.
+const SLOT_LEASES_KEPT: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
 /// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
 /// their runs left in the cluster, and then their work directories. With the default grace of
 /// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
@@ -926,6 +962,13 @@ pub async fn shut_down(
         .await;
     }
     release(app).await;
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots())
+        && tokio::time::timeout(CLEAN_WAIT, slots.clear())
+            .await
+            .is_err()
+    {
+        tracing::warn!("the slot pods were not all deleted at the stop");
+    }
     if serve {
         clean(app).await;
     }

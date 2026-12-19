@@ -251,6 +251,8 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         classes: BTreeMap::from([("M".to_string(), 1)]),
         elastic_classes: None,
         interactive: Default::default(),
+        slots: Default::default(),
+        max_runs: None,
         lease_secs,
         shutdown_grace_secs: 1,
         adopt_secs: 0,
@@ -970,4 +972,70 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         "its latest run names the basis, so SQL leaves it out"
     );
     assert_eq!(queued(second).await, 1);
+}
+
+/// [`AsJobs`], but every kernel step says a slot served it, under a lease `slot_leases` never made.
+struct UnleasedSlots(AsJobs);
+
+#[async_trait::async_trait]
+impl Executor for UnleasedSlots {
+    async fn run(
+        &self,
+        cmd: Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome> {
+        // A kernel of several modules runs them in one shell script: its binary is an argument.
+        let kernel = cmd.argv.iter().any(|a| a.contains("/tools/kernel-"));
+        let mut outcome = self.0.run(cmd, log).await?;
+        if kernel {
+            outcome.slot = Some(qed_verify::slot::Placement {
+                sandbox: "slot:gvisor-qed".into(),
+                role: "kernel".into(),
+                pool: "0123456789abcdef".into(),
+                pod: "qed-slot-unleased".into(),
+                lease: Uuid::new_v4(),
+                generation: 1,
+                ready_ms: 0,
+                attach_ms: 0,
+                exit_to_watch_ms: 0,
+            });
+        }
+        Ok(outcome)
+    }
+    fn sandbox(&self) -> String {
+        self.0.sandbox()
+    }
+    fn image(&self) -> String {
+        self.0.image()
+    }
+    fn host(&self) -> String {
+        self.0.host()
+    }
+}
+
+/// A run whose steps name a slot lease is recorded only with that lease recorded in the same
+/// transaction (`slot_leases::record` in `verify::record_run`): one that `slot_leases` does not
+/// hold, ended, for this claim, step and pod, leaves the run unrecorded.
+#[tokio::test]
+async fn a_run_naming_a_slot_lease_it_does_not_hold_is_not_recorded() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut h) = Harness::new(120, Duration::ZERO, 120).await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    h.app.executor = Arc::new(UnleasedSlots(AsJobs(LocalExecutor::new(Sandbox::None))));
+    let candidate = h.candidate("unleased").await;
+    let job = h.queue_and_claim(candidate).await;
+    let refused = qed_worker::verify::run(&h.app, &job)
+        .await
+        .expect_err("a record naming an unheld lease");
+    assert!(format!("{refused:#}").contains("no lease"), "{refused:#}");
+    assert_eq!(
+        h.count(
+            "select count(*) from verifications where candidate_id = $1",
+            candidate
+        )
+        .await,
+        0
+    );
 }
