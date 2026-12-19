@@ -1494,6 +1494,45 @@ mod tests {
         .unwrap()
     }
 
+    /// What job `job` shows of a wait for room while the loops run: the first look, at least
+    /// `settle` after the call, that shows a reason, so that the loops have had that long to lease
+    /// or count what they should not. A reading stays current for 2.5 reads of 100 ms; on a busy
+    /// machine a pass of the room loop can take longer, so one look after a fixed delay can fall in
+    /// a gap between readings. Gives up after `ROOM_WAIT_WITHIN` with the last state it saw.
+    async fn shown_after(pool: &sqlx::PgPool, job: uuid::Uuid, settle: Duration) -> jobs::Shown {
+        const ROOM_WAIT_WITHIN: Duration = Duration::from_secs(20);
+        let start = tokio::time::Instant::now();
+        loop {
+            let shown = jobs::room_wait_shown(pool, job).await.unwrap();
+            if let Some(s) = shown.as_ref().filter(|s| s.why.is_some())
+                && start.elapsed() >= settle
+            {
+                return s.clone();
+            }
+            if start.elapsed() >= ROOM_WAIT_WITHIN {
+                let readings: Vec<String> = sqlx::query_scalar(
+                    "select format('%s: full since %s, why %s, qed runs %s, read at %s, \
+                            fresh until %s', cost_class, full_since, why, qed_runs, read_at,
+                            fresh_until)
+                     from room_readings order by cost_class",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let now: String = sqlx::query_scalar("select now()::text")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let state = job_and_candidate(pool, job).await;
+                panic!(
+                    "job {job} showed no wait for room within {ROOM_WAIT_WITHIN:?}: last shown \
+                     {shown:?}; job and candidate {state:?}; room readings at {now}: {readings:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     const NO_ROOM: &str = "the quotas leave room for no run (persistentvolumeclaims: 1 of 1 left \
         behind, 1 needed per run)";
 
@@ -1523,8 +1562,7 @@ mod tests {
             .await
             .unwrap();
         let running = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        let shown = jobs::room_wait_shown(&pool, a).await.unwrap();
+        let shown = shown_after(&pool, a, Duration::from_millis(1000)).await;
         running.stop().await;
         for job in [a, b] {
             let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, job).await;
@@ -1534,7 +1572,7 @@ mod tests {
             );
             assert_eq!(candidate, "queued");
         }
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
@@ -1633,8 +1671,7 @@ mod tests {
             .await
             .unwrap();
         let loops = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        let shown = jobs::room_wait_shown(&pool, queued).await.unwrap();
+        let shown = shown_after(&pool, queued, Duration::from_millis(1000)).await;
         loops.stop().await;
         let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, queued).await;
         assert_eq!(
@@ -1642,7 +1679,7 @@ mod tests {
             ("queued", 0, "queued")
         );
         assert_eq!(waited, 6 * 3600 - 1, "time behind QED's own run is no wait");
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
@@ -1661,10 +1698,9 @@ mod tests {
         let app = quoted_app(&pool, root.path(), full());
         let (_, job) = crate::testing::pair(&pool, "a").await;
         let loops = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let shown = jobs::room_wait_shown(&pool, job).await.unwrap();
+        let shown = shown_after(&pool, job, Duration::from_millis(500)).await;
         loops.stop().await;
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
