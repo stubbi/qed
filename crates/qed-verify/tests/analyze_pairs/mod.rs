@@ -78,6 +78,8 @@ pub struct Case {
     pub style: PairStyle,
     pub target: &'static str,
     pub theorem_names: Vec<String>,
+    /// The largest export the run keeps in its blob store.
+    pub keep_exports_up_to: u64,
     pub result: RunResult,
 }
 
@@ -239,8 +241,7 @@ pub async fn run(
         run_id: "analyze-child".into(),
         runner: "qed".into(),
         operated_by: "qed".into(),
-        // As QED_KEEP_EXPORTS_UP_TO is by default.
-        keep_exports_up_to: 256 << 20,
+        keep_exports_up_to: case.keep_exports_up_to,
         limits: Default::default(),
         allow_shared_module_replay: false,
         replay_memory_canary: false,

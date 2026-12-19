@@ -20,6 +20,8 @@ fn cases() -> Vec<Case> {
         target: "QED.Statement.main",
         theorem_names: vec![],
         result,
+        // As QED_KEEP_EXPORTS_UP_TO is by default.
+        keep_exports_up_to: 256 << 20,
     };
     // `QED.helper` (name 6), unsafe, and `QED.loop` (name 7), partial: the export kernels check
     // the solution without them.
