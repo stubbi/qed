@@ -16,7 +16,7 @@ pub use frozen::{FrozenImportHashStats, FrozenImportHashes};
 
 pub const SCHEMA: &str = "qed.module-import-observation/v2";
 pub const LEAN4LEAN_SCHEMA: &str = "qed.lean4lean-module-import-observation/v2";
-pub const LEAN4LEAN_PIN: &str = "61ff34ddcc852e9cec61a73f3e688b6b2011b78e";
+pub const LEAN4LEAN_PIN: &str = "8a3735aa0b6674445a04ec48a75fdbdd3343020a";
 pub const LEAN_PIN: &str = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6";
 const MAX_REPORT: u64 = 16 << 20;
 const MAX_REGIONS: usize = 10240;

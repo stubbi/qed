@@ -5,7 +5,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 source=$1
 lean_pin=819816b2e0a3bf405af45ae5c7af2491d8f5bee6
-kernel_pin=61ff34ddcc852e9cec61a73f3e688b6b2011b78e
+kernel_pin=8a3735aa0b6674445a04ec48a75fdbdd3343020a
 [ "$(lean --githash)" = "$lean_pin" ] || { echo "observer needs pinned Lean v4.33.1" >&2; exit 2; }
 cd "$source"
 [ "$(git rev-parse HEAD)" = "$kernel_pin" ] || { echo "observer needs pinned Lean4Lean source" >&2; exit 2; }

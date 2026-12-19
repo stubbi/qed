@@ -25,7 +25,7 @@
     "--fresh",
     "{root}"
    ],
-   "from": "leanprover/lean4:v4.33.1, its LeanChecker.lean with QED's module lookup and one import for several modules",
+   "from": "leanprover/lean4:v4.33.1, its LeanChecker.lean with QED's module lookup, one import for several modules and the check of names a module's imports have",
    "version": "4.33.1",
    "counts": true,
    "note": "the toolchain's own kernel replays the run's whole import closure into an empty environment",
@@ -44,8 +44,8 @@
     "--fresh",
     "{root}"
    ],
-   "from": "digama0/lean4lean@61ff34d with QED's module lookup and one import for several modules, built with v4.33.1",
-   "version": "61ff34d",
+   "from": "digama0/lean4lean@8a3735a with QED's module lookup, one import for several modules and the check of names a module's imports have, built with v4.33.1",
+   "version": "8a3735a",
    "counts": true,
    "note": "lean4lean, built for v4.33.1, replays the run's whole import closure into an empty environment",
    "toolchain_dir": "/opt/lean/v4.33.1",
