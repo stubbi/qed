@@ -948,6 +948,8 @@ pub struct LibraryReplayEvidence {
     /// no interruption left to wait with: the attempt ended as a fault for want of memory. Null
     /// otherwise.
     pub refused_memory_bytes: Option<u64>,
+    /// The steps the cluster had no room for, by name; empty otherwise.
+    pub refused_steps: Vec<String>,
     /// Each step that ran, in order.
     pub steps: Vec<LibraryReplayStep>,
 }

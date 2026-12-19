@@ -728,7 +728,7 @@ impl qed_verify::pipeline::Executor for NoRoomForRetry {
         if cmd.argv.iter().any(|a| a.ends_with("kernel-a")) {
             return Err(crate::room::NoRoom {
                 retry_memory: cmd.retry_memory,
-                ..crate::room::NoRoom::new(
+                ..crate::room::NoRoom::for_no_node(
                     "no node took the step's pod in time",
                     std::time::Duration::ZERO,
                 )
@@ -815,7 +815,7 @@ impl qed_verify::pipeline::Executor for NoRoomForWhole {
         if cmd.argv.iter().any(|a| a.ends_with("/kernel-a")) && names("Other") && names("Pkg") {
             return Err(crate::room::NoRoom {
                 retry_memory: cmd.memory,
-                ..crate::room::NoRoom::new(
+                ..crate::room::NoRoom::for_no_node(
                     "no node took the step's pod in time",
                     std::time::Duration::ZERO,
                 )
@@ -900,6 +900,13 @@ async fn a_root_the_cluster_has_no_room_for_is_split_after_its_interruptions() {
             .await
             .unwrap();
     assert_eq!(record["refused_memory_bytes"], 10u64 << 30);
+    assert!(
+        record["refused_steps"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("kernel:kernel-a")),
+        "{record}"
+    );
     run_all(&app, &rt).await;
     let reason: String =
         sqlx::query_scalar("select reason from library_replay_splits where root = 'Other..Pkg'")
@@ -959,6 +966,85 @@ async fn a_root_this_worker_still_runs_is_not_claimed_again() {
     assert_ne!(again[0].root.root, held.root.root);
     drop(again);
     drop(held);
+}
+
+/// An executor whose kernel steps panic, as a bug on QED's side would.
+struct Panics {
+    local: LocalExecutor,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for Panics {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        if cmd.argv.iter().any(|a| a.ends_with("/kernel-a")) {
+            panic!("a bug in a kernel step");
+        }
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A panic in a root's task goes on up the replay loop, which the worker's supervision reads as a
+/// failed loop and stops on (`health::first_panic`). The root's lease is renewed no more, so the
+/// next worker takes the root over once the lease runs out.
+#[tokio::test]
+async fn a_panic_in_a_root_stops_the_loop_and_its_lease_runs_out() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Panics {
+        local: LocalExecutor::new(Sandbox::None),
+    });
+    let (mut app, rt) = app_with(&pool, t.path(), 3, executor).await;
+    // Renewed each second.
+    app.config.lease_secs = 3;
+    let app = Arc::new(app);
+    let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+    let replay = tokio::spawn(replay_loop(app.clone(), rt.clone(), stop_rx, cancel_rx));
+    let ended = tokio::time::timeout(Duration::from_secs(60), replay)
+        .await
+        .expect("the loop ends");
+    let panic = ended.expect_err("the loop panicked");
+    assert!(panic.is_panic());
+    assert_eq!(
+        crate::health::panic_message(&*panic.into_panic()),
+        "a bug in a kernel step"
+    );
+    let lease = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                "select max(lease_expires_at) from library_replays where state = 'running'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // A renewal sent as the task ended has landed by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = lease().await;
+    assert!(before.is_some(), "the root that panicked is still running");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(lease().await, before, "no one renews the lease");
 }
 
 /// A step's command, the memory it asks for, and the memory it may run with once more.
@@ -1540,6 +1626,7 @@ fn a_survey_splits_only_roots_that_ran_out_of_memory_or_time() {
     // A refused attempt at the most memory splits too: the cluster has no node for it.
     let mut refused = fault_record("other", 10);
     refused["refused_memory_bytes"] = (20u64 << 30).into();
+    refused["refused_steps"] = serde_json::json!(["kernel:kernel-a"]);
     refused["memory_bytes"] = (20u64 << 30).into();
     let s = survey_of(&rt, vec![row(&whole, "fault", 1, Some(refused))]);
     assert_eq!(s.to_split.len(), 1);
@@ -1611,6 +1698,46 @@ fn a_replay_in_which_no_root_ends_for_six_hours_has_stalled() {
     assert_eq!(state_of(&s, false, now), "failed");
     assert_eq!(state_of(&s, true, now), "sealed");
     assert_eq!(state_of(&Survey::default(), false, now), "pending");
+}
+
+/// The room the replay keeps: a run for each root that runs or could run, up to the runs at once;
+/// only the roots that run once no root ended for six hours, whether or not a root is stuck; none
+/// once sealed or failed.
+#[test]
+fn a_replay_that_ended_nothing_for_six_hours_keeps_room_only_for_its_running_roots() {
+    let now = chrono::Utc::now();
+    let ago = |h: i64| Some(now - chrono::Duration::hours(h));
+    let mut s = Survey {
+        left: 5,
+        runnable: 5,
+        live: 1,
+        started_at: ago(30),
+        progress_at: ago(1),
+        ..Default::default()
+    };
+    assert_eq!(reserve_of(&s, false, now, 3), 3);
+    s.stuck.push(serde_json::json!({"root": "A"}));
+    assert_eq!(state_of(&s, false, now), "stuck");
+    assert_eq!(reserve_of(&s, false, now, 3), 3, "the others still run");
+    s.progress_at = ago(7);
+    assert_eq!(state_of(&s, false, now), "stuck");
+    assert_eq!(
+        reserve_of(&s, false, now, 3),
+        1,
+        "stuck and idle: the running root only"
+    );
+    s.stuck.clear();
+    assert_eq!(state_of(&s, false, now), "stalled");
+    assert_eq!(reserve_of(&s, false, now, 3), 1);
+    s.floor = ago(2);
+    assert_eq!(
+        reserve_of(&s, false, now, 3),
+        3,
+        "a worker that began within six hours"
+    );
+    assert_eq!(reserve_of(&s, true, now, 3), 0);
+    s.failed = true;
+    assert_eq!(reserve_of(&s, false, now, 3), 0);
 }
 
 /// The two gauges are in the worker's registry once a replay is loaded.

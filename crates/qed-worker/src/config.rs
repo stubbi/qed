@@ -262,9 +262,10 @@ pub enum LibraryReplaySetting {
 /// How the worker runs a library replay's roots (ADR 0048, decisions 2 and 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayTuning {
-    /// `QED_LIBRARY_REPLAY_MEMORY`: the most a root's step may use on its first, second and third
-    /// attempt, in bytes. A step starts with the step memory and, after it used all of it, runs
-    /// once more with its attempt's amount. A list shorter than three repeats its last amount.
+    /// `QED_LIBRARY_REPLAY_MEMORY`: the memory each step of a root asks for on its first, second
+    /// and third attempt, in bytes. A step asks for its attempt's amount from the start and runs
+    /// once within the attempt; the next attempt asks for the next amount. A list shorter than
+    /// three repeats its last amount.
     pub memory: Vec<u64>,
     /// `QED_LIBRARY_REPLAY_RUNS`: roots that run at once, each as a run of its own that holds one
     /// run's room.

@@ -371,19 +371,24 @@ impl KubeCluster {
                         break p.metadata.name.unwrap_or_default();
                     }
                     if started.elapsed() > self.patience.placement
-                        && let Some(why) = no_node(&p).or_else(|| {
-                            spread
-                                .and_then(|rule| rule.blocked(&p))
-                                .map(|message| clip(message, 240))
-                        })
+                        && let Some((why, node)) =
+                            no_node(&p).map(|why| (why, true)).or_else(|| {
+                                spread
+                                    .and_then(|rule| rule.blocked(&p))
+                                    .map(|message| (clip(message, 240), false))
+                            })
                     {
-                        return Err(NoRoom::new(
-                            format!(
-                                "no node had room for the step's pod for {}: {why}",
-                                minutes(self.patience.placement)
-                            ),
-                            started.elapsed(),
-                        )
+                        let why = format!(
+                            "no node had room for the step's pod for {}: {why}",
+                            minutes(self.patience.placement)
+                        );
+                        // The scheduler found no node with what the pod asks for; a spread rule
+                        // that blocks it says nothing of its size.
+                        return Err(if node {
+                            NoRoom::for_no_node(why, started.elapsed())
+                        } else {
+                            NoRoom::new(why, started.elapsed())
+                        }
                         .into());
                     }
                     waiting = Some(p);
@@ -1786,6 +1791,7 @@ mod tests {
             why.starts_with("the cluster refused the step's pod for ") && why.ends_with(quota),
             "{why}"
         );
+        assert!(!refusal.no_node, "a quota's refusal is a wait for room");
 
         let policy = "Error creating: pods \"step-x\" is forbidden: ValidatingAdmissionPolicy \
             'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
@@ -1958,6 +1964,7 @@ mod tests {
             why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),
             "{why}"
         );
+        assert!(refusal.no_node, "the scheduler found no node for its size");
 
         let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
         let outcome = quick(api(tainted), Duration::from_millis(100))

@@ -143,9 +143,9 @@ struct FakeCluster {
     /// Programs, each with a count of the step Jobs naming it in their command that end with
     /// [`ended_with_128`] and no reason after they ran.
     ends_128: Mutex<Vec<(String, usize)>>,
-    /// The most memory a node has free: a step Job whose limit is above it is refused for room,
-    /// as when no node takes its pod in time.
-    no_room_above: Mutex<Option<u64>>,
+    /// The most memory a step Job may have: one whose limit is above it is refused for room, as
+    /// when no node had that much free (`true`) or a quota had no room (`false`).
+    no_room_above: Mutex<Option<(u64, bool)>>,
 }
 
 impl FakeCluster {
@@ -290,7 +290,7 @@ impl Cluster for FakeCluster {
         let j = Self::job_value(job);
         let pod = &j["spec"]["template"]["spec"];
         let free = *self.no_room_above.lock().unwrap();
-        if let Some(free) = free
+        if let Some((free, node)) = free
             && j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect"
             && spec::bytes(
                 pod["containers"][0]["resources"]["limits"]["memory"]
@@ -298,10 +298,18 @@ impl Cluster for FakeCluster {
                     .unwrap_or("0"),
             )? > free
         {
-            return Err(crate::room::NoRoom::new(
-                "no node took the step's pod in time",
-                Duration::from_secs(600),
-            )
+            let waited = Duration::from_secs(600);
+            return Err(if node {
+                crate::room::NoRoom::for_no_node(
+                    "no node had room for the step's pod for 10 minutes",
+                    waited,
+                )
+            } else {
+                crate::room::NoRoom::new(
+                    "the cluster refused the step's pod for 10 minutes: exceeded quota",
+                    waited,
+                )
+            }
             .into());
         }
         let claim = pod["volumes"]

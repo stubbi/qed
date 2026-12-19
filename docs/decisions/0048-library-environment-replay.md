@@ -188,10 +188,13 @@ Three facts follow.
      the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
    - the cluster has no room for a step's retry with more memory than it asked for, which the
      root would meet again on its next run. Since 19 Dec 2026 a root's step asks for its attempt's
-     memory from the start (decision 2). A refusal of a step that asks for more than the step
-     memory is such an interruption, since no node may ever have that much free; once the root's
-     interruptions are used, the attempt ends as a fault for want of memory, with
-     `refused_memory_bytes` in its record, and a root of several targets is split (decision 8).
+     memory from the start (decision 2). When no node has room for a step that asks for more than
+     the step memory, the wait is such an interruption, since no node may ever have that much
+     free; once the root's interruptions are used, the attempt ends as a fault for want of
+     memory, with `refused_memory_bytes` and the refused steps in its record, and a root of
+     several targets is split (decision 8). A quota's refusal stays a wait for room, whatever the
+     step asked for: a run that ends frees the quota. A crash beside a refusal is the step's own
+     fault, and the root is not split for it.
 
    Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
    (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
@@ -291,9 +294,13 @@ Three facts follow.
    more. The job loops leave the replay one run of room for each root that runs or could run now
    (no row yet, waiting for room, or a fault past its backoff), up to that many; none while every
    root left waits out a fault's backoff, and none once a set is sealed or a root failed. While
-   the replay has stalled (decision 7) only the roots that run hold room, so a root that waits for
-   a node with its memory free does not hold the queue's room for every environment. A root this
-   worker's task still runs is not claimed again by it, though its lease ran out. At one
+   no root ended for six hours (the stall clock of decision 7), stuck or not, only the roots that
+   run hold room, so a root that waits for a node with its memory free does not hold the queue's
+   room for every environment. A root this
+   worker's task still runs is not claimed again by it, though its lease ran out. A panic in a
+   root's task goes on up the replay loop, which stops the worker as a panic in any of its loops
+   does; the task's lease renewal ends with it, and the next worker takes the root over once the
+   lease runs out. At one
    root at a time the replay of the pinned image takes 16 to 38 hours; with `k` roots at once it
    takes about `1/k` of that, while `k` runs' room is held back from the queue. A `k` at or above
    the runs the namespace's ResourceQuota admits leaves verify jobs of other environments no room

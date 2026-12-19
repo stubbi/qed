@@ -50,6 +50,11 @@ pub struct LibraryReplayRecord {
     /// the attempt then ends as a fault for want of memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_memory_bytes: Option<u64>,
+    /// The steps the cluster had no room for, by name: the first refused and those refused after
+    /// it. Every other fault of the attempt is the step's own. The worker sets it with
+    /// `refused_memory_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_steps: Vec<String>,
 }
 
 /// One line of `qed-modcheck --report`: what Lean's reader found in a module's `.olean` parts.
@@ -201,6 +206,7 @@ pub async fn run_library_root(
         interruptions: None,
         memory_bytes: Some(memory_bytes),
         refused_memory_bytes: None,
+        refused_steps: vec![],
     })
 }
 

@@ -241,6 +241,8 @@ pub struct RootEvidence {
     /// The memory a step asked for that the cluster had no room for, once the root had no
     /// interruption left to wait with (`refused_memory_bytes`).
     pub refused_memory_bytes: Option<u64>,
+    /// The steps the cluster had no room for (`refused_steps`).
+    pub refused_steps: Vec<String>,
     /// The steps that ran, in order: every step but those skipped or not applicable.
     pub steps: Vec<StepEvidence>,
 }
@@ -329,27 +331,36 @@ impl RootEvidence {
             targets: count("targets"),
             memory_bytes: u64_of(record, "memory_bytes"),
             refused_memory_bytes: u64_of(record, "refused_memory_bytes"),
+            refused_steps: record
+                .get("refused_steps")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
             steps,
         })
     }
 
     /// Whether the attempt faulted only for want of memory or time: a step faulted, and every step
-    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit; or the
-    /// cluster had no room for the memory a step asked for (`refused_memory_bytes`), after which
-    /// every later step is refused too. Fewer modules in a step need less of both, so the worker
-    /// may split such a root (ADR 0048, decision 8). Any other fault, such as a kernel's exit 1
-    /// without a verdict, is not one, and neither is an attempt in which a step rejected.
+    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit, or was
+    /// a step the cluster had no room for at the memory it asked for (`refused_memory_bytes` and
+    /// `refused_steps`). Fewer modules in a step need less of both, so the worker may split such a
+    /// root (ADR 0048, decision 8). Any other fault, such as a kernel's exit 1 without a verdict,
+    /// is not one, also beside a refusal, and neither is an attempt in which a step rejected.
     pub fn resource_fault(&self) -> bool {
-        if self.refused_memory_bytes.is_some() {
-            return self.steps.iter().all(|s| s.verdict != "rejected");
-        }
+        let refused = |s: &StepEvidence| {
+            self.refused_memory_bytes.is_some() && self.refused_steps.contains(&s.name)
+        };
         let mut faults = self
             .steps
             .iter()
             .filter(|s| s.verdict == "fault")
             .peekable();
         faults.peek().is_some()
-            && faults.all(|s| s.resource.is_some())
+            && faults.all(|s| s.resource.is_some() || refused(s))
             && self.steps.iter().all(|s| s.verdict != "rejected")
     }
 }
@@ -532,6 +543,34 @@ pub(crate) mod tests {
             !RootEvidence::of(&root_record(vec![setup]))
                 .unwrap()
                 .resource_fault()
+        );
+        // Steps the cluster had no room for, at the memory the attempt asked for, are want of
+        // memory; a crash beside them is the step's own and is not.
+        let mut refused = step("kernel:lean4lean", "fault", None, &[]);
+        refused["reason"] =
+            serde_json::json!("the step could not be run: no node had room for the step's pod");
+        let with = |steps: Vec<Value>, names: &[&str]| {
+            let mut r = root_record(steps);
+            r["refused_memory_bytes"] = serde_json::json!(20u64 << 30);
+            r["refused_steps"] = serde_json::json!(names);
+            RootEvidence::of(&r).unwrap()
+        };
+        let ok = step("check:modules", "ok", Some(0), &[(10, Some(0))]);
+        let e = with(vec![ok.clone(), refused.clone()], &["kernel:lean4lean"]);
+        assert_eq!(e.refused_memory_bytes, Some(20 << 30));
+        assert!(e.resource_fault());
+        let crash = step("kernel:lean", "fault", Some(1), &[(20, Some(1))]);
+        assert!(
+            !with(vec![crash.clone(), refused.clone()], &["kernel:lean4lean"]).resource_fault(),
+            "a crash before the refusal is no want of memory"
+        );
+        assert!(
+            !with(vec![refused.clone(), crash], &["kernel:lean4lean"]).resource_fault(),
+            "nor beside it"
+        );
+        assert!(
+            !with(vec![ok, refused], &[]).resource_fault(),
+            "a refusal names its steps"
         );
         // A pass, or a fail, has no fault to split for.
         let ok = step("kernel:lean", "ok", Some(0), &[(10, Some(0))]);

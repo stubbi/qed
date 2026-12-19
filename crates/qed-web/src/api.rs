@@ -1836,6 +1836,7 @@ fn replay_evidence(e: &qed_core::library_replay::RootEvidence) -> r::LibraryRepl
         targets: e.targets,
         memory_bytes: e.memory_bytes,
         refused_memory_bytes: e.refused_memory_bytes,
+        refused_steps: e.refused_steps.clone(),
         steps: e
             .steps
             .iter()

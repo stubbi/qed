@@ -407,26 +407,29 @@ async fn each_step_of_a_library_root_asks_for_its_attempts_memory() {
 }
 
 /// A library root's step that asks for more than the step memory needs a node with that much
-/// free. When the cluster has none, the refusal says what the step asked for, so that the worker
-/// counts it as an interruption, bounded by `MAX_INTERRUPTIONS`, and then as a fault of its
-/// attempt (ADR 0048, decision 4). A step at the step memory waits for room as any step does.
+/// free. When no node has it, the refusal says what the step asked for, so that the worker counts
+/// it as an interruption, bounded by `MAX_INTERRUPTIONS`, and then as a fault of its attempt (ADR
+/// 0048, decision 4). A step at the step memory waits for room as any step does, and so does a
+/// step a quota refuses, whatever it asked for: a run that ends frees the quota.
 #[tokio::test]
 async fn a_refused_library_root_step_above_the_step_memory_says_what_it_asked() {
-    for (memory, said) in [
-        (20u64 << 30, Some(20u64 << 30)),
-        (16 << 30, Some(16 << 30)),
-        (10 << 30, None),
+    for (memory, node, said) in [
+        (20u64 << 30, true, Some(20u64 << 30)),
+        (16 << 30, true, Some(16 << 30)),
+        (10 << 30, true, None),
+        (20 << 30, false, None),
     ] {
         let setup = production_memory();
-        // No node has more than 8 GiB free.
-        *setup.cluster.no_room_above.lock().unwrap() = Some(8 << 30);
+        // No node, or no quota, has more than 8 GiB free.
+        *setup.cluster.no_room_above.lock().unwrap() = Some((8 << 30, node));
         let mut cmd = sh(&setup.dir, "true");
         cmd.memory = Some(memory);
         cmd.retry_memory = Some(memory);
         let (log, _rx) = tokio::sync::mpsc::channel(8);
         let error = setup.exec.run(cmd, log).await.unwrap_err();
         let refusal = crate::room::no_room(&error).expect("a refusal for room");
-        assert_eq!(refusal.retry_memory, said, "{memory}");
+        assert_eq!(refusal.retry_memory, said, "{memory} {node}");
+        assert_eq!(refusal.no_node, node);
         assert_eq!(memory_of_steps(&setup).len(), 1, "one Job, no second run");
     }
 }

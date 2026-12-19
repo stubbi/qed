@@ -126,11 +126,8 @@ pub struct Runtime {
     /// Verify jobs of the environment wait for the replay: roots are left, none failed or is
     /// stuck, no set is sealed, and a root ended within [`STALL`].
     pub pending: AtomicBool,
-    /// Runs of room the job loops leave to the replay's roots while it is pending, and once it no
-    /// longer holds jobs (stuck, stalled, failed or sealed). The loop sets both with
-    /// [`Runtime::pending`]; [`Runtime::reserved`] reads the one `pending` selects.
+    /// Runs of room the job loops leave to the replay's roots.
     reserve: AtomicU32,
-    reserve_released: AtomicU32,
     /// A set covers the image; nothing is left to seal.
     pub sealed: AtomicBool,
     /// The roots, by name and modules, that this worker's tasks run now. The loop does not claim
@@ -182,7 +179,6 @@ impl Runtime {
             pending: AtomicBool::new(true),
             // Until the loop first looks, as much room as it may use.
             reserve: AtomicU32::new(tuning.runs),
-            reserve_released: AtomicU32::new(tuning.runs),
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
@@ -190,8 +186,7 @@ impl Runtime {
     }
 
     /// A replay of `env`'s library image with roots left, for tests of what it holds. It keeps one
-    /// run of room while it is pending, and none once a test sets `pending` false, as when its
-    /// roots are done.
+    /// run of room until [`Runtime::roots_done`].
     #[cfg(test)]
     pub(crate) fn pending_for(env: &Environment) -> Arc<Runtime> {
         let image = env.images.get("environment").cloned().unwrap_or_default();
@@ -219,7 +214,6 @@ impl Runtime {
             plan: vec![],
             pending: AtomicBool::new(true),
             reserve: AtomicU32::new(1),
-            reserve_released: AtomicU32::new(0),
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
@@ -231,11 +225,14 @@ impl Runtime {
     /// while every root left waits out the backoff after a fault. While the replay has stalled,
     /// only the roots that run now hold room.
     pub fn reserved(&self) -> u32 {
-        if self.pending.load(Ordering::SeqCst) {
-            self.reserve.load(Ordering::SeqCst)
-        } else {
-            self.reserve_released.load(Ordering::SeqCst)
-        }
+        self.reserve.load(Ordering::SeqCst)
+    }
+
+    /// As the loop leaves a replay whose roots are done: it holds no job and keeps no room.
+    #[cfg(test)]
+    pub(crate) fn roots_done(&self) {
+        self.reserve.store(0, Ordering::SeqCst);
+        self.pending.store(false, Ordering::SeqCst);
     }
 
     /// Whether a verify job in `env` waits for this replay: `env` takes its compiled modules from
@@ -352,13 +349,31 @@ pub async fn replay_loop(
     }
 }
 
+/// What a root's task ended with. A panic goes on up the replay loop, which stops the worker as
+/// a panic in any of its loops does (`health::first_panic`): the root's row stays `running` until
+/// its lease runs out, and the next worker takes it over as an interruption. Logging the panic
+/// alone would leave the root claimed by a worker that never ends it.
 fn root_ended(ended: Result<anyhow::Result<()>, tokio::task::JoinError>) {
     match ended {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::warn!(error = %format!("{error:#}"), "a library replay root did not finish")
         }
+        Err(error) if error.is_panic() => {
+            tracing::error!("a library replay root's task panicked; the worker stops");
+            std::panic::resume_unwind(error.into_panic())
+        }
         Err(error) => tracing::error!(%error, "a library replay root's task ended"),
+    }
+}
+
+/// A task that is aborted when this is dropped: a root's lease renewal ends with the root's run,
+/// however that ends, a panic included.
+struct Renewal(tokio::task::JoinHandle<()>);
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -562,24 +577,41 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
     s
 }
 
+/// Whether no root of the plan ended for [`STALL`]: since the last record, the plan's first row,
+/// and this worker's start or last record.
+fn idle(s: &Survey, now: DateTime<Utc>) -> bool {
+    let stall = i64::try_from(STALL.as_secs()).unwrap_or(i64::MAX);
+    s.progress_at
+        .or(s.started_at)
+        .max(s.floor)
+        .is_some_and(|at| (now - at).num_seconds() > stall)
+}
+
 /// What the replay's state is: `sealed`, `failed`, `stuck`, `stalled` or `pending`.
 fn state_of(s: &Survey, sealed: bool, now: DateTime<Utc>) -> &'static str {
-    let stall = i64::try_from(STALL.as_secs()).unwrap_or(i64::MAX);
     if sealed {
         "sealed"
     } else if s.failed {
         "failed"
     } else if !s.stuck.is_empty() {
         "stuck"
-    } else if s
-        .progress_at
-        .or(s.started_at)
-        .max(s.floor)
-        .is_some_and(|at| (now - at).num_seconds() > stall)
-    {
+    } else if idle(s, now) {
         "stalled"
     } else {
         "pending"
+    }
+}
+
+/// Runs of room the replay keeps, of `runs` at most: one for each root that runs or could run
+/// now; none once sealed or failed. When no root ended for [`STALL`], stuck or not, as when a
+/// step's memory finds no node, only the roots that run keep room and the queue gets the rest.
+fn reserve_of(s: &Survey, sealed: bool, now: DateTime<Utc>, runs: usize) -> usize {
+    if sealed || s.failed {
+        0
+    } else if idle(s, now) {
+        s.live.min(runs)
+    } else {
+        s.runnable.min(runs)
     }
 }
 
@@ -628,17 +660,8 @@ pub(crate) async fn claim_due(
     let state = state_of(&s, sealed, now);
     let holding = state == "pending";
     let runs = rt.tuning.runs as usize;
-    let reserve = if sealed || s.failed {
-        0
-    } else if state == "stalled" {
-        // No root ended for six hours, as when a step's memory finds no node: the queue gets its
-        // room back, but for the roots that run now.
-        s.live.min(runs)
-    } else {
-        s.runnable.min(runs)
-    };
+    let reserve = reserve_of(&s, sealed, now, runs);
     rt.reserve.store(reserve as u32, Ordering::SeqCst);
-    rt.reserve_released.store(reserve as u32, Ordering::SeqCst);
     rt.pending.store(holding, Ordering::SeqCst);
 
     let states: Vec<(&str, i64)> = s.states.iter().map(|(k, v)| (*k, *v)).collect();
@@ -798,7 +821,6 @@ async fn seal(app: &App, rt: &Runtime) -> anyhow::Result<bool> {
     };
     app.blobs.put(qed_core::canonical::to_vec_of(&set)?).await?;
     rt.reserve.store(0, Ordering::SeqCst);
-    rt.reserve_released.store(0, Ordering::SeqCst);
     rt.pending.store(false, Ordering::SeqCst);
     rt.sealed.store(true, Ordering::SeqCst);
     tracing::info!(environment = %id.environment, set = %set.sha256()?, first,
@@ -836,7 +858,7 @@ async fn run_root(
     let work_dir =
         crate::verify::WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let lost = Arc::new(AtomicBool::new(false));
-    let hb = {
+    let renewal = Renewal({
         let pool = app.pool.clone();
         let worker = worker.clone();
         let lease = app.config.lease_secs;
@@ -856,7 +878,7 @@ async fn run_root(
                 }
             }
         })
-    };
+    });
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let ctx = Context {
         env,
@@ -885,7 +907,7 @@ async fn run_root(
         r = qed_verify::pipeline::run_library_root(&ctx, root, &id.kernels_sha256, memory) => Some(r),
         _ = cancel.changed() => None,
     };
-    hb.abort();
+    drop(renewal);
     app.executor.finish(work_dir.path()).await;
     let Some(ran) = ran else {
         db::put_back_stopped(&app.pool, run_id, &worker, "the worker stopped").await?;
@@ -907,7 +929,8 @@ async fn run_root(
             return Ok(());
         }
     }
-    let refused_memory = executor.refused().and_then(|r| r.retry_memory);
+    // A refusal with interruptions left returned above, so one here ends the attempt.
+    let refused = executor.refused().filter(|r| r.retry_memory.is_some());
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the library replay root's lease was lost; another worker has it");
     }
@@ -915,7 +938,18 @@ async fn run_root(
         Ok(mut record) => {
             record.attempt = u32::try_from(claim.attempt).ok();
             record.interruptions = u32::try_from(claim.interruptions).ok();
-            record.refused_memory_bytes = refused_memory;
+            if let Some(r) = &refused {
+                record.refused_memory_bytes = r.retry_memory;
+                // The steps the refusal ended: each says it could not be run, with the refusal.
+                record.refused_steps = record
+                    .steps
+                    .iter()
+                    .filter(|s| {
+                        s.verdict == qed_core::run::StepVerdict::Fault && s.reason.contains(&r.why)
+                    })
+                    .map(|s| s.name.clone())
+                    .collect();
+            }
             let state = match record.result {
                 RunResult::Pass => "pass",
                 RunResult::Fail => "fail",

@@ -467,8 +467,12 @@ limit, and starts with reason `killed`, mean the limit is too low.
   hours: the held jobs run without a set until one does. Look at the roots' `room_waits` and
   `qed_verify_run_slots`: a root whose steps ask for more memory than any node has free waits for
   room, each wait an interruption, and once its 40 are used the attempt is a fault with
-  `refused_memory_bytes` in its `evidence`, and a root of several targets is split. While the plan
-  is `stalled`, the replay holds room only for the roots that run. A high `interruptions` count points at worker restarts. The reason is cut at 400 characters and shows no URL; the
+  `refused_memory_bytes` and `refused_steps` in its `evidence`, and a root of several targets is
+  split. A quota's refusal is a plain wait for room and uses no interruption. While no root ended
+  for six hours, stuck or not, the replay holds room only for the roots that run. A panic in a
+  root's task stops the worker (`qed_worker_task_panics_total{task="loop"}`, and `/healthz`
+  answers 503); the next worker takes the root over once its lease runs out. A high
+  `interruptions` count points at worker restarts. The reason is cut at 400 characters and shows no URL; the
   root's full record is in the blob store under the row's `record_sha256`.
   `qed_library_replay_stuck{environment,root}` is 1 for each stuck root and
   `qed_library_replay_pending_seconds{environment}` counts the seconds since the replay began

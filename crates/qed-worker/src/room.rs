@@ -31,6 +31,10 @@ pub struct NoRoom {
     /// memory and asked for more to run again (`Command::retry_memory`). A library replay root
     /// counts such a refusal as an interruption (ADR 0048).
     pub retry_memory: Option<u64>,
+    /// No node had what the pod asks for: the scheduler said so (`Insufficient memory` and the
+    /// like). Only such a refusal may carry `retry_memory`. A quota's refusal, which a run that
+    /// ends frees, is a wait for room however much the step asked for.
+    pub no_node: bool,
 }
 
 impl NoRoom {
@@ -39,6 +43,15 @@ impl NoRoom {
             why: why.into(),
             waited,
             retry_memory: None,
+            no_node: false,
+        }
+    }
+
+    /// No node had room for the pod.
+    pub fn for_no_node(why: impl Into<String>, waited: Duration) -> Self {
+        Self {
+            no_node: true,
+            ..Self::new(why, waited)
         }
     }
 }
