@@ -740,6 +740,17 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     c.differ.len(),
                     c.missing.len()
                 );
+                if !c.differ.is_empty() {
+                    let lib = name_table::library_differences(&table, &w, 30)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    println!(
+                        "library constants whose table record differs from the whole export: {}",
+                        lib.len()
+                    );
+                    for x in lib {
+                        println!("    {x}");
+                    }
+                }
                 anyhow::ensure!(
                     c.differ.is_empty() && c.missing.is_empty(),
                     "the delta export does not hash as the whole export"

@@ -482,6 +482,65 @@ pub struct Comparison {
     pub missing: Vec<String>,
 }
 
+/// The library constants whose record in `table` does not hash as the whole export `whole` has
+/// them: closure, statement or axioms differ, or no record has the whole export's type. Those whose
+/// own mentions all agree come first, since a difference is theirs, not inherited. At most `max`.
+pub fn library_differences(
+    table: &Table,
+    whole: &Export,
+    max: usize,
+) -> Result<Vec<String>, String> {
+    let mut differ: HashMap<usize, Vec<&'static str>> = HashMap::new();
+    for (i, c) in whole.consts.iter().enumerate() {
+        let Some(line) = table.lookup(&c.name)? else {
+            continue;
+        };
+        let ty = hx(&whole.type_hash(c));
+        let Some(d) = line.decls.iter().find(|d| d.ty == ty) else {
+            differ.insert(i, vec!["type"]);
+            continue;
+        };
+        let mut what = Vec::new();
+        if d.closure != hx(&whole.closure_hash(i)) {
+            what.push("closure");
+        }
+        if d.statement != hx(&whole.statement_hash(i)) {
+            what.push("statement");
+        }
+        if d.axioms != whole.axioms(i) {
+            what.push("axioms");
+        }
+        if !what.is_empty() {
+            differ.insert(i, what);
+        }
+    }
+    let mut out: Vec<(usize, String)> = differ
+        .iter()
+        .map(|(&i, what)| {
+            let c = &whole.consts[i];
+            let inherited: Vec<&str> = whole
+                .refs(i)
+                .filter(|r| differ.contains_key(r))
+                .map(|r| whole.consts[r].name.as_str())
+                .collect();
+            let line = format!(
+                "{} ({}): {}{}",
+                c.name,
+                c.kind.as_str(),
+                what.join(", "),
+                if inherited.is_empty() {
+                    String::new()
+                } else {
+                    format!(", mentions {}", inherited.join(", "))
+                }
+            );
+            (inherited.len(), line)
+        })
+        .collect();
+    out.sort();
+    Ok(out.into_iter().take(max).map(|(_, l)| l).collect())
+}
+
 /// Compare every own declaration of the settled delta export `delta` with the declaration of the
 /// same name in `whole`, a whole export of the same module: closure, statement and type hashes and
 /// axioms must be equal.
@@ -854,6 +913,21 @@ mod tests {
         assert_eq!(
             c.differ,
             vec!["t2 (theorem): closure, statement, mentions T (extern), t1 (extern)".to_string()]
+        );
+        // The library constants behind it: T is another definition in that whole export, and
+        // ax and t1, which mention T, inherit the difference; T comes first.
+        assert!(
+            library_differences(&table, &whole(&whole_b()), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            library_differences(&table, &whole(&other), 10).unwrap(),
+            vec![
+                "T (def): closure".to_string(),
+                "ax (axiom): closure, statement, mentions T".to_string(),
+                "t1 (theorem): closure, statement, mentions T, ax".to_string()
+            ]
         );
         // An extern whose type is not the library's, and an import the table does not have.
         let wrong = module_b().replacen(
