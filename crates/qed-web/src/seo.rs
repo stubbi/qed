@@ -494,49 +494,48 @@ pub enum RoundFailed {
     Refused(Refused),
 }
 
-/// One round of [`send_changed_pages`]: send the theorem pages that changed since the last round
-/// and move the cursor once IndexNow took them. `Ok(None)` when another replica holds the round.
-pub async fn send_changed_round(
-    st: &Shared,
-    settle_secs: i64,
-) -> Result<Option<usize>, RoundFailed> {
-    let round = qed_core::db::indexnow::next(&st.db, 10_000, settle_secs)
+/// The most pages one round claims: IndexNow's limit for one request.
+const ROUND: i64 = 10_000;
+
+/// One round of [`send_changed_pages`]: claim the queued theorems, send the public pages among
+/// them, and mark the claim done. Answers how many pages were sent and how many rows were claimed.
+/// After a refusal the claim simply runs out, and the same rows go out in a later round.
+pub async fn send_changed_round(st: &Shared) -> Result<(usize, usize), RoundFailed> {
+    use qed_core::db::indexnow;
+    let claimed = indexnow::claim(&st.db, ROUND, indexnow::LEASE_SECS)
         .await
         .map_err(RoundFailed::Database)?;
-    let Some(round) = round else {
-        return Ok(None);
-    };
-    let urls: Vec<String> = round
-        .slugs
+    let urls: Vec<String> = claimed
         .iter()
-        .map(|s| st.cfg.url(&util::slug_path(s)))
+        .filter(|c| c.public)
+        .map(|c| st.cfg.url(&util::slug_path(&c.slug)))
         .collect();
     if !urls.is_empty() {
         submit(st, &urls).await.map_err(RoundFailed::Refused)?;
     }
-    round.sent().await.map_err(RoundFailed::Database)?;
-    Ok(Some(urls.len()))
+    indexnow::done(&st.db, &claimed)
+        .await
+        .map_err(RoundFailed::Database)?;
+    Ok((urls.len(), claimed.len()))
 }
 
-/// Tell IndexNow, once a minute, about theorem pages that were listed, changed status or were
-/// checked again (migration 0444). Runs only with a key and `QED_INDEXNOW_ENABLED`; one replica
-/// sends at a time. After a refusal it waits ten minutes, or as long as IndexNow asks.
+/// Tell IndexNow, once a minute, about theorem pages whose status or visibility changed (migration
+/// 0444). Runs only with a key and `QED_INDEXNOW_ENABLED`. Replicas may run it side by side: each
+/// claims its own rows. After a refusal it waits ten minutes, or as long as IndexNow asks.
 pub async fn send_changed_pages(st: Shared) {
     if st.cfg.indexnow_key.is_none() || !st.cfg.indexnow_enabled {
         tracing::info!("IndexNow is off: no key or QED_INDEXNOW_ENABLED unset");
         return;
     }
     loop {
-        let wait = match send_changed_round(&st, qed_core::db::indexnow::SETTLE_SECS).await {
-            // A full round may have more behind it.
-            Ok(Some(10_000)) => 1,
-            Ok(Some(n)) => {
-                if n > 0 {
-                    tracing::info!(pages = n, "IndexNow took the changed pages");
+        let wait = match send_changed_round(&st).await {
+            Ok((sent, claimed)) => {
+                if sent > 0 {
+                    tracing::info!(pages = sent, "IndexNow took the changed pages");
                 }
-                60
+                // A full round may have more behind it.
+                if claimed as i64 == ROUND { 1 } else { 60 }
             }
-            Ok(None) => 60,
             Err(RoundFailed::Refused(Refused::RateLimited { after, .. })) => {
                 tracing::warn!(after, "IndexNow asked QED to slow down");
                 after.max(60)

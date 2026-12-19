@@ -74,7 +74,7 @@ const WEB_WRITES: [(&str, &[&str]); 35] = [
     ("discussions", &["insert", "update"]),
     ("follows", &["insert", "delete"]),
     ("identities", &["insert", "update"]),
-    ("indexnow_cursor", &["update"]),
+    ("indexnow_queue", &["insert", "update", "delete"]),
     ("jobs", &["insert", "update"]),
     ("learner_answers", &["insert", "update"]),
     ("learner_checks", &["insert", "update"]),

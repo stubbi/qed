@@ -1,83 +1,105 @@
 //! The theorem pages IndexNow has not heard about yet (migration 0444).
 //!
-//! A round runs in one transaction: it takes a lock so that one replica sends at a time, reads
-//! the pages that changed after the cursor, and moves the cursor only when [`Round::sent`] is
-//! called. A round that is dropped, because the send failed or the process stopped, rolls back,
-//! and the same pages go out in the next round.
+//! Triggers queue a theorem when its status or visibility changes, or its project's visibility
+//! does. A sender claims queued rows for a lease, sends the public pages among them, then deletes
+//! the rows it claimed. Nothing is held open while it sends: a sender that stops leaves its rows
+//! to the next once the lease ends, and a change made meanwhile queues the row again with a newer
+//! time, which [`done`] leaves in place.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The lock that keeps a second replica from sending the same round. "QED_IDXN".
-const LOCK: i64 = 0x5145_445f_4944_584e;
+/// How long a claim keeps other senders off its rows. Longer than one send may take.
+pub const LEASE_SECS: i64 = 300;
 
-/// A page changed this long ago at the least before it is sent. A transaction that set its
-/// `changed_at` and commits later than that would otherwise fall behind the cursor.
-pub const SETTLE_SECS: i64 = 600;
-
-/// One round: the slugs to send, in the order of their change.
-pub struct Round {
-    tx: Transaction<'static, Postgres>,
-    /// Theorem slugs, `project/Lean.Name`.
-    pub slugs: Vec<String>,
-    last: Option<(DateTime<Utc>, Uuid)>,
+/// A queued theorem, claimed.
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub theorem_id: Uuid,
+    queued_at: DateTime<Utc>,
+    /// `project/Lean.Name`.
+    pub slug: String,
+    /// Its page may be shown to search engines: the theorem and its project are public, and it was
+    /// listed once. Only these are sent; a private theorem's name never leaves QED.
+    pub public: bool,
 }
 
-/// The next round of at most `limit` pages that changed more than `settle_secs` ago, or `None`
-/// when another replica holds the lock.
-pub async fn next(pool: &PgPool, limit: i64, settle_secs: i64) -> sqlx::Result<Option<Round>> {
-    let mut tx = pool.begin().await?;
-    let got: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock($1)")
-        .bind(LOCK)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !got {
-        return Ok(None);
-    }
-    let rows: Vec<(Uuid, DateTime<Utc>, String)> = sqlx::query_as(
-        "select t.id, t.changed_at, t.slug
-           from theorems t, indexnow_cursor c
-          where t.first_verified_at is not null
-            and (t.changed_at, t.id) > (c.changed_at, c.theorem_id)
-            and t.changed_at < now() - make_interval(secs => $2)
-          order by t.changed_at, t.id
-          limit $1",
+/// Claim at most `limit` queued theorems, oldest change first, for `lease_secs`.
+pub async fn claim(pool: &PgPool, limit: i64, lease_secs: i64) -> sqlx::Result<Vec<Claimed>> {
+    let rows: Vec<(Uuid, DateTime<Utc>, String, bool)> = sqlx::query_as(
+        "with c as (
+             select q.theorem_id from indexnow_queue q
+              where q.claimed_until is null or q.claimed_until < now()
+              order by q.queued_at
+              limit $1
+              for update skip locked
+         )
+         update indexnow_queue q
+            set claimed_until = now() + make_interval(secs => $2)
+           from c, theorems t, projects p
+          where q.theorem_id = c.theorem_id and t.id = q.theorem_id and p.id = t.project_id
+         returning q.theorem_id, q.queued_at, t.slug,
+                   t.visibility = 'public' and p.visibility = 'public'
+                       and t.first_verified_at is not null",
     )
     .bind(limit)
-    .bind(settle_secs as f64)
-    .fetch_all(&mut *tx)
+    .bind(lease_secs as f64)
+    .fetch_all(pool)
     .await?;
-    let last = rows.last().map(|(id, at, _)| (*at, *id));
-    Ok(Some(Round {
-        tx,
-        slugs: rows.into_iter().map(|(_, _, slug)| slug).collect(),
-        last,
-    }))
+    Ok(rows
+        .into_iter()
+        .map(|(theorem_id, queued_at, slug, public)| Claimed {
+            theorem_id,
+            queued_at,
+            slug,
+            public,
+        })
+        .collect())
 }
 
-impl Round {
-    /// IndexNow took the round: move the cursor past it.
-    pub async fn sent(mut self) -> sqlx::Result<()> {
-        if let Some((at, id)) = self.last {
-            sqlx::query("update indexnow_cursor set changed_at = $1, theorem_id = $2")
-                .bind(at)
-                .bind(id)
-                .execute(&mut *self.tx)
-                .await?;
-        }
-        self.tx.commit().await
-    }
+/// The claimed rows were handled: delete them, unless a newer change queued one again.
+pub async fn done(pool: &PgPool, claimed: &[Claimed]) -> sqlx::Result<()> {
+    let ids: Vec<Uuid> = claimed.iter().map(|c| c.theorem_id).collect();
+    let at: Vec<DateTime<Utc>> = claimed.iter().map(|c| c.queued_at).collect();
+    sqlx::query(
+        "delete from indexnow_queue q
+          using unnest($1::uuid[], $2::timestamptz[]) as d(theorem_id, queued_at)
+          where q.theorem_id = d.theorem_id and q.queued_at = d.queued_at",
+    )
+    .bind(&ids)
+    .bind(&at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// How many theorems wait, and how long the oldest has waited, in seconds.
+pub async fn backlog(pool: &PgPool) -> sqlx::Result<(i64, f64)> {
+    sqlx::query_as(
+        "select count(*), coalesce(extract(epoch from now() - min(queued_at))::float8, 0)
+           from indexnow_queue",
+    )
+    .fetch_one(pool)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A listed theorem goes out once; a change of status sends it again; a dropped round sends
-    /// the same pages again.
+    async fn slugs(pool: &PgPool) -> Vec<(String, bool)> {
+        let mut c = claim(pool, 100, LEASE_SECS).await.unwrap();
+        c.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let out = c.iter().map(|c| (c.slug.clone(), c.public)).collect();
+        done(pool, &c).await.unwrap();
+        out
+    }
+
+    /// Changes of status and visibility are queued, private pages are claimed but never public,
+    /// a re-check alone queues nothing, and a change during a round survives its `done`.
     #[tokio::test]
-    async fn each_change_goes_out_once() {
+    async fn changes_are_queued_and_private_pages_stay_private() {
         let Some(pool) = super::super::testdb::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -88,66 +110,83 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let project: Uuid = sqlx::query_scalar(
-            "insert into projects (slug, source_id, name)
-             values ('indexnow-test', 'native', 'indexnow-test') returning id",
+        let open: Uuid = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name) values ('open', 'native', 'open') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let shut: Uuid = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name, visibility)
+             values ('shut', 'native', 'shut', 'private') returning id",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "insert into theorems (project_id, name, slug, status, first_verified_at, last_verified_at)
-             values ($1, 'Listed.one', 'indexnow-test/Listed.one', 'verified', now(), now()),
-                    ($1, 'Never.listed', 'indexnow-test/Never.listed', 'failed', null, null)",
+            "insert into theorems (project_id, name, slug, status, first_verified_at, last_verified_at, visibility)
+             values ($1, 'A', 'open/A', 'verified', now(), now(), 'public'),
+                    ($1, 'Hidden', 'open/Hidden', 'verified', now(), now(), 'private'),
+                    ($1, 'Never', 'open/Never', 'failed', null, null, 'public'),
+                    ($2, 'B', 'shut/B', 'verified', now(), now(), 'public')",
         )
-        .bind(project)
+        .bind(open)
+        .bind(shut)
         .execute(&pool)
         .await
         .unwrap();
 
-        let round = next(&pool, 100, 0).await.unwrap().expect("the lock");
-        assert_eq!(round.slugs, vec!["indexnow-test/Listed.one".to_string()]);
-        drop(round);
-        let round = next(&pool, 100, 0).await.unwrap().expect("the lock");
-        assert_eq!(round.slugs, vec!["indexnow-test/Listed.one".to_string()]);
-        round.sent().await.unwrap();
-        let round = next(&pool, 100, 0).await.unwrap().expect("the lock");
-        assert!(round.slugs.is_empty(), "{:?}", round.slugs);
-        round.sent().await.unwrap();
+        assert_eq!(
+            slugs(&pool).await,
+            vec![
+                ("open/A".into(), true),
+                ("open/Hidden".into(), false),
+                ("open/Never".into(), false),
+                ("shut/B".into(), false),
+            ]
+        );
+        assert!(slugs(&pool).await.is_empty(), "handled rows are gone");
 
-        sqlx::query(
-            "update theorems set title = 'new words' where slug = 'indexnow-test/Listed.one'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let round = next(&pool, 100, 0).await.unwrap().expect("the lock");
-        assert!(round.slugs.is_empty(), "a title alone is no change");
-        round.sent().await.unwrap();
-
-        sqlx::query(
-            "update theorems set status = 'conditional' where slug = 'indexnow-test/Listed.one'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let round = next(&pool, 100, 0).await.unwrap().expect("the lock");
-        assert_eq!(round.slugs, vec!["indexnow-test/Listed.one".to_string()]);
-        let held = next(&pool, 100, 0).await.unwrap();
-        assert!(held.is_none(), "a second sender waits for the first");
-        round.sent().await.unwrap();
-
-        // Pages that changed within the settling time wait.
-        sqlx::query(
-            "update theorems set status = 'verified' where slug = 'indexnow-test/Listed.one'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let round = next(&pool, 100, SETTLE_SECS)
+        // A re-check moves the date only: nothing to tell.
+        sqlx::query("update theorems set last_verified_at = now() + interval '1 day'")
+            .execute(&pool)
             .await
-            .unwrap()
-            .expect("the lock");
-        assert!(round.slugs.is_empty());
+            .unwrap();
+        assert!(slugs(&pool).await.is_empty());
+
+        // The private project turns public: its theorems' pages appear.
+        sqlx::query("update projects set visibility = 'public' where id = $1")
+            .bind(shut)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slugs(&pool).await, vec![("shut/B".into(), true)]);
+
+        // A claimed row is not claimed twice while its lease runs.
+        sqlx::query("update theorems set status = 'conditional' where slug = 'open/A'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = claim(&pool, 100, LEASE_SECS).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(claim(&pool, 100, LEASE_SECS).await.unwrap().is_empty());
+
+        // A change during the round queues the row again, and the round's `done` keeps it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        sqlx::query("update theorems set status = 'verified' where slug = 'open/A'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        done(&pool, &first).await.unwrap();
+        assert_eq!(slugs(&pool).await, vec![("open/A".into(), true)]);
+
+        // A sender that never finished leaves its rows to the next once the lease ends.
+        sqlx::query("update theorems set status = 'conditional' where slug = 'open/A'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool, 100, 0).await.unwrap().len(), 1);
+        assert_eq!(slugs(&pool).await, vec![("open/A".into(), true)]);
+        assert_eq!(backlog(&pool).await.unwrap().0, 0);
     }
 }

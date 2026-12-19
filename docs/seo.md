@@ -67,14 +67,20 @@ pages answer `Accept: text/markdown` and `.md`.
 ## IndexNow
 
 The key is `QED_INDEXNOW_KEY`, or 32 hex digits derived from `QED_SECRET`, and its file is served at
-`/{key}.txt`. With `QED_INDEXNOW_ENABLED=1`, qed-web sends the theorem pages that were listed,
-changed status or were checked again to `api.indexnow.org` once a minute
-(`seo::send_changed_pages`). A trigger sets `theorems.changed_at` when the status or the last
-verification changes, and `indexnow_cursor` holds the last page sent (migration 0444). A page waits
-ten minutes after its change, so a transaction that commits late is not passed by the cursor. One
-replica sends at a time, under an advisory lock. The cursor moves only once IndexNow took the round:
-after a refusal the same pages go again ten minutes later, or after `Retry-After` on a 429. The
-first round after the migration sends every page that was ever listed.
+`/{key}.txt`. With `QED_INDEXNOW_ENABLED=1`, qed-web tells IndexNow once a minute about theorem
+pages whose status or visibility changed (`seo::send_changed_pages`, migration 0444):
+
+- Triggers on `theorems` (status, visibility) and `projects` (visibility) queue the theorem in
+  `indexnow_queue`. A row appears when its change commits, however long the transaction ran.
+- A round claims up to 10,000 rows for five minutes, sends the pages whose theorem and project are
+  public and that were listed once, and deletes the rows it claimed. A private theorem's address is
+  never sent.
+- When IndexNow refuses, the rows stay; the next round after the claim runs out sends them, after
+  `Retry-After` on a 429 and ten minutes otherwise. A change during a round queues its row again
+  with a newer time, and the round leaves it.
+- A re-check that changes only the date queues nothing. Pages listed before the migration were not
+  queued; the sitemaps carry them.
+- `/metrics` shows `qed_indexnow_queued` and `qed_indexnow_oldest_seconds`.
 
 `POST /internal/indexnow` with `Authorization: Bearer $QED_INTERNAL_TOKEN` and
 `{"theorems": ["mathlib/Nat.Prime.two_le"]}` or `{"urls": ["/p/mathlib"]}` sends pages by hand.

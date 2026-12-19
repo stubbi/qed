@@ -1,37 +1,52 @@
 -- IndexNow (AGENTS.md, Search and agents): qed-web tells search engines about theorem pages whose
--- status or last verification changed. `changed_at` moves with either; `indexnow_cursor` holds the
--- last page sent, so a restart resumes where the sender stopped.
-alter table theorems add column changed_at timestamptz;
+-- status or visibility changed. Triggers queue the theorem; the sender claims queued rows for a
+-- while, sends the public pages among them and deletes what it handled (docs/seo.md, IndexNow).
+-- A row is queued when its change commits, however long the transaction ran. The theorems table
+-- gains no column, so this migration rewrites no row.
+create table indexnow_queue (
+    theorem_id    uuid primary key references theorems(id) on delete cascade,
+    queued_at     timestamptz not null default now(),
+    claimed_until timestamptz
+);
+create index indexnow_queue_ready on indexnow_queue (queued_at);
 
-create function theorems_changed_at() returns trigger
+-- A change of status or visibility queues the theorem again and frees a claim on it, so that a
+-- round in flight cannot delete the newer change.
+create function indexnow_queue_theorem() returns trigger
 language plpgsql as $$
 begin
     if tg_op = 'INSERT'
         or new.status is distinct from old.status
-        or new.last_verified_at is distinct from old.last_verified_at then
-        new.changed_at := clock_timestamp();
+        or new.visibility is distinct from old.visibility then
+        insert into indexnow_queue (theorem_id) values (new.id)
+            on conflict (theorem_id) do update
+            set queued_at = excluded.queued_at, claimed_until = null;
     end if;
-    return new;
+    return null;
 end
 $$;
 
-create trigger theorems_changed_at
-    before insert or update on theorems
-    for each row execute function theorems_changed_at();
+create trigger theorems_indexnow
+    after insert or update of status, visibility on theorems
+    for each row execute function indexnow_queue_theorem();
 
--- Pages that were listed once. The first round sends all of them.
-update theorems set changed_at = coalesce(last_verified_at, first_verified_at)
-    where first_verified_at is not null;
+-- A project that turns public or private changes the page of each of its theorems.
+create function indexnow_queue_project() returns trigger
+language plpgsql as $$
+begin
+    insert into indexnow_queue (theorem_id)
+        select t.id from theorems t where t.project_id = new.id
+        on conflict (theorem_id) do update
+        set queued_at = excluded.queued_at, claimed_until = null;
+    return null;
+end
+$$;
 
-create index theorems_changed on theorems (changed_at, id) where first_verified_at is not null;
+create trigger projects_indexnow
+    after update of visibility on projects
+    for each row when (new.visibility is distinct from old.visibility)
+    execute function indexnow_queue_project();
 
-create table indexnow_cursor (
-    one        boolean primary key default true check (one),
-    changed_at timestamptz not null,
-    theorem_id uuid not null
-);
-insert into indexnow_cursor (changed_at, theorem_id)
-    values ('-infinity', '00000000-0000-0000-0000-000000000000');
-
--- qed-web sends the rounds (crates/qed-web/src/seo.rs, `send_changed_pages`).
-grant update on indexnow_cursor to qed_web_access;
+-- qed-web claims and deletes rows (crates/qed-web/src/seo.rs, `send_changed_pages`), and queues
+-- them through the triggers when it changes a project's or a theorem's visibility.
+grant insert, update, delete on indexnow_queue to qed_web_access;

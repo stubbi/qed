@@ -112,6 +112,13 @@ pub async fn metrics(State(st): State<Shared>) -> Response {
             c.counted_at.map(|t| (chrono::Utc::now() - t).num_seconds().max(0)).unwrap_or(-1)
         ));
     }
+    if st.cfg.indexnow_enabled
+        && let Ok((waiting, age)) = qed_core::db::indexnow::backlog(&st.db).await
+    {
+        body.push_str(&format!(
+            "# HELP qed_indexnow_queued Theorem pages waiting to be sent to IndexNow.\n# TYPE qed_indexnow_queued gauge\nqed_indexnow_queued {waiting}\n# HELP qed_indexnow_oldest_seconds Seconds the oldest page has waited for IndexNow.\n# TYPE qed_indexnow_oldest_seconds gauge\nqed_indexnow_oldest_seconds {age:.0}\n"
+        ));
+    }
     (
         [(
             header::CONTENT_TYPE,

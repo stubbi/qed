@@ -1,25 +1,29 @@
-//! IndexNow (AGENTS.md, Search and agents; migration 0444): each listed theorem page goes to
-//! IndexNow once, and again only when its status or verification changes.
+//! IndexNow (AGENTS.md, Search and agents; migration 0444): a theorem page goes to IndexNow when
+//! its status or visibility changes, and a private page never does.
 
 mod common;
 
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::http::StatusCode;
 use axum::routing::post;
-use qed_web::seo::send_changed_round;
+use qed_web::seo::{RoundFailed, send_changed_round};
 
-/// A stand-in for the IndexNow endpoint that keeps every body it was sent.
-async fn fake_indexnow() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+/// A stand-in for the IndexNow endpoint that keeps every body it was sent and answers `answer`.
+async fn fake_indexnow(
+    answer: Arc<Mutex<StatusCode>>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let got = Arc::new(Mutex::new(Vec::new()));
     let keep = got.clone();
     let app = Router::new().route(
         "/IndexNow",
         post(move |axum::Json(b): axum::Json<serde_json::Value>| {
             let keep = keep.clone();
+            let answer = answer.clone();
             async move {
                 keep.lock().expect("lock").push(b);
-                axum::http::StatusCode::OK
+                *answer.lock().expect("lock")
             }
         }),
     );
@@ -34,13 +38,19 @@ async fn fake_indexnow() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
 }
 
 #[tokio::test]
-async fn a_listing_is_sent_once_and_a_change_again() {
+async fn changed_public_pages_are_sent_and_private_ones_never() {
     let Some(db) = common::fresh_db().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
     };
     common::seed(&db.pool).await;
-    let (endpoint, got) = fake_indexnow().await;
+    // The seed queued every fixture; start from an empty queue.
+    sqlx::query("delete from indexnow_queue")
+        .execute(&db.pool)
+        .await
+        .expect("empty the queue");
+    let answer = Arc::new(Mutex::new(StatusCode::OK));
+    let (endpoint, got) = fake_indexnow(answer.clone()).await;
     let mut cfg = qed_web::config::Config::for_tests("unused");
     cfg.indexnow_enabled = true;
     cfg.indexnow_endpoint = endpoint;
@@ -49,38 +59,12 @@ async fn a_listing_is_sent_once_and_a_change_again() {
         cfg,
     ));
 
-    let listed: i64 =
-        sqlx::query_scalar("select count(*) from theorems where first_verified_at is not null")
-            .fetch_one(&db.pool)
-            .await
-            .expect("count");
-    assert!(listed > 0, "the fixtures list theorems");
-    let sent = send_changed_round(&st, 0).await.expect("round");
-    assert_eq!(sent, Some(listed as usize));
-    {
-        let got = got.lock().expect("lock");
-        assert_eq!(got.len(), 1, "one request for the first round");
-        let b = &got[0];
-        assert_eq!(b["host"], "qedsquare.com");
-        assert_eq!(b["key"], "0123456789abcdef0123456789abcdef");
-        assert_eq!(
-            b["keyLocation"],
-            "https://qedsquare.com/0123456789abcdef0123456789abcdef.txt"
-        );
-        let urls = b["urlList"].as_array().expect("urlList");
-        assert_eq!(urls.len() as i64, listed);
-        assert!(
-            urls.iter()
-                .any(|u| u == "https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes"),
-            "{urls:?}"
-        );
-    }
-
     // Nothing changed: no request.
-    assert_eq!(send_changed_round(&st, 0).await.expect("round"), Some(0));
-    assert_eq!(got.lock().expect("lock").len(), 1);
+    assert_eq!(send_changed_round(&st).await.expect("round"), (0, 0));
+    assert!(got.lock().expect("lock").is_empty());
 
-    // A status change sends that page alone.
+    // A status change sends that page alone, with this site's host and key.
+    let page = "https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes";
     sqlx::query(
         "update theorems set status = 'conditional'
           where slug = 'mathlib/Nat.exists_infinite_primes'",
@@ -88,11 +72,50 @@ async fn a_listing_is_sent_once_and_a_change_again() {
     .execute(&db.pool)
     .await
     .expect("update");
-    assert_eq!(send_changed_round(&st, 0).await.expect("round"), Some(1));
+    assert_eq!(send_changed_round(&st).await.expect("round"), (1, 1));
+    {
+        let got = got.lock().expect("lock");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["host"], "qedsquare.com");
+        assert_eq!(got[0]["key"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            got[0]["keyLocation"],
+            "https://qedsquare.com/0123456789abcdef0123456789abcdef.txt"
+        );
+        assert_eq!(got[0]["urlList"], serde_json::json!([page]));
+    }
+
+    // A theorem that turns private is handled without a request: its name stays in QED.
+    sqlx::query(
+        "update theorems set visibility = 'private'
+          where slug = 'mathlib/Nat.exists_infinite_primes'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("update");
+    assert_eq!(send_changed_round(&st).await.expect("round"), (0, 1));
+    assert_eq!(got.lock().expect("lock").len(), 1);
+
+    // When IndexNow refuses, the page stays queued and goes out once the claim has run out.
+    sqlx::query(
+        "update theorems set visibility = 'public'
+          where slug = 'mathlib/Nat.exists_infinite_primes'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("update");
+    *answer.lock().expect("lock") = StatusCode::INTERNAL_SERVER_ERROR;
+    assert!(matches!(
+        send_changed_round(&st).await,
+        Err(RoundFailed::Refused(_))
+    ));
+    sqlx::query("update indexnow_queue set claimed_until = now() - interval '1 second'")
+        .execute(&db.pool)
+        .await
+        .expect("end the claim");
+    *answer.lock().expect("lock") = StatusCode::OK;
+    assert_eq!(send_changed_round(&st).await.expect("round"), (1, 1));
     let got = got.lock().expect("lock");
-    assert_eq!(got.len(), 2);
-    assert_eq!(
-        got[1]["urlList"],
-        serde_json::json!(["https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes"])
-    );
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[2]["urlList"], serde_json::json!([page]));
 }
