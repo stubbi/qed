@@ -17,6 +17,6 @@ private def finalize (s : ImportState) (imports : Array Import) (target : Name) 
 -- existing isolated process; it does not replay or free any imported region.
 unsafe def main (args : List String) : IO UInt32 :=
   QedViewObservation.run args (some {
-    commit := "61ff34ddcc852e9cec61a73f3e688b6b2011b78e"
+    commit := "8a3735aa0b6674445a04ec48a75fdbdd3343020a"
     finalize
   })

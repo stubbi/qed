@@ -71,15 +71,17 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: scripts/free-runner-disk.sh
 
-      - name: Install pinned build and signing tools
-        if: steps.gate.outputs.publish == 'true'
-        run: scripts/install-ci-tools.sh buildx cosign syft
-
+      # Before buildx: BuildKit and the Dockerfile frontend are copies in ghcr.io/stubbi/qed-mirror
+      # (scripts/ci/mirrored-images.txt), pulled with this job's token.
       - name: Log in to ghcr.io
         if: steps.gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      - name: Install pinned build and signing tools
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh buildx cosign syft
 
       - name: Build or repack, qualify and sign the library
         if: steps.gate.outputs.publish == 'true'

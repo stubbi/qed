@@ -6,7 +6,7 @@
 #   sh deploy/lean/replay/same-verdicts.sh <upstream checker> <checker with QedModules.Imports>
 #
 # Run with the toolchain's `lean` on PATH. It compiles the modules in fixtures/ (QedX and QedY into
-# a library directory, the rest into a run directory), rewrites four of them with Forge.lean, and
+# a library directory, the rest into a run directory), rewrites eight of them with Forge.lean, and
 # for each case below runs, with the modules in the order given and, for several, in the reverse
 # order:
 # - upstream, one process per module, one after another, stopping at the first that fails (the
@@ -18,8 +18,14 @@
 # The exit codes must be the same, and must say what the case expects: `ok` (0) or `fails` (not 0,
 # and both outputs name the constant or module that fails), or `same` (the two programs disagree
 # on it, so only the comparison counts). A case that passes must replay the same modules in both,
-# and lean4lean's count of checked declarations must be the sum of the per-module counts. The
-# image build runs this, so a checker that judges a run otherwise stops the build.
+# and lean4lean's count of checked declarations must be the sum of the per-module counts.
+# Two expectations depart from upstream, for a module that declares a name its imports have
+# (QedModules.lean, stubbi/qed#176), which upstream leanchecker skips unchecked when it is a
+# theorem with the same statement and upstream lean4lean always refuses: `refused` (ours exits
+# with 1 and prints the kernel's error for that name, `already been declared '<name>'`) and `kept`
+# (the theorem is the imported one, proof and all, and ours exits 0 and replays every module),
+# whatever upstream does. The image build runs this, so a
+# checker that judges a run otherwise stops the build.
 set -eu
 upstream=$1
 ours=$2
@@ -31,7 +37,8 @@ mkdir -p "$tmp/lib" "$tmp/run"
 export LEAN_PATH="$tmp/lib:$tmp/run"
 for m in lib/QedX lib/QedY run/QedR run/QedC1 run/QedC2 run/QedC3 run/QedC4 run/QedC5 run/QedC6 \
   run/QedD0 run/QedD1 run/QedD2 run/QedD3 run/QedU1 run/QedU2 run/QedU3 run/QedK1 run/QedK2 \
-  run/QedL1 run/QedT1 run/QedT2 run/QedOnT2 run/QedBad run/QedOnBad run/QedO1 run/QedP0; do
+  run/QedL1 run/QedT1 run/QedT2 run/QedOnT2 run/QedBad run/QedOnBad run/QedO1 run/QedP0 \
+  run/QedS0 run/QedDupT run/QedDupS run/QedDupI run/QedA0 run/QedDupA; do
   lean -R "$here/fixtures" -o "$tmp/$m.olean" "$here/fixtures/${m#*/}.lean"
 done
 forge() {
@@ -42,6 +49,14 @@ forge value QedBad QedBad.t False
 forge value QedT1 QedTwice.same False
 forge value QedO1 QedO1.w Lean.Json
 forge import QedR QedY
+# Each Dup module declares a name of the module it is made to import: a theorem with another
+# proof, which does not check, with a proof where the import's is `sorry`, with the same proof, and
+# a theorem where the import has an axiom.
+forge import QedDupT QedT2
+forge value QedDupT QedTwice.same False
+forge import QedDupS QedS0
+forge import QedDupI QedT2
+forge import QedDupA QedA0
 
 run() {
   out=$("$@" 2>&1) && status=0 || status=$?
@@ -85,6 +100,20 @@ compare() {
     fi
   done
   new=$(run "$ours" -v "$@") && new_status=0 || new_status=$?
+  case "$want" in
+    refused | kept)
+      if [ "$want" = refused ]; then
+        [ "$new_status" -eq 1 ] || fail "ours did not refuse it"
+        printf '%s\n' "$new" | grep -qF "already been declared '$what'" ||
+          fail "ours did not name $what"
+      else
+        [ "$new_status" -eq 0 ] || fail "ours did not keep it"
+        [ "$(modules "$new" | wc -l)" -eq "$#" ] || fail "a module was not replayed"
+      fi
+      echo "same-verdicts: $*: exit $new_status, upstream exit $old_status"
+      return
+      ;;
+  esac
   [ "$old_status" -eq "$new_status" ] || fail "the exit codes differ"
   case "$want" in
     ok)
@@ -121,4 +150,11 @@ check fails QedTwice.same QedT1 QedOnT2
 check fails QedO1.w QedO1 QedU3
 check fails QedDup.x QedR
 check fails QedDup.x QedC1 QedR
+check refused QedTwice.same QedDupT
+check refused QedTwice.same QedT2 QedDupT
+check refused QedSorry.t QedDupS
+check refused QedAx.t QedDupA
+check refused QedAx.t QedA0 QedDupA
+check kept "a theorem the imports have the same" QedDupI
+check kept "a theorem the imports have the same, with the module it imports" QedT2 QedDupI
 check same "no imports" QedP0 QedC1

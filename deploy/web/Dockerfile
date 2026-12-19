@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# syntax=ghcr.io/stubbi/qed-mirror/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # qed-web: the site, /api/v1 and /mcp. Built from the repository root by scripts/build-image.sh:
 #
@@ -7,10 +7,11 @@
 # The binary reports QED_COMMIT and QED_TAG (`qed-web --version`, GET /api/v1/version); the build
 # stops without them. The image holds the binary, glibc, libgcc and CA certificates: no shell and no
 # package manager. It runs as uid 65532 and needs no writable path besides /tmp, so the root
-# filesystem can be read-only. Base images are pinned by the digest of their multi-platform index;
-# move a pin in a commit of its own.
+# filesystem can be read-only. Base images are pinned by the digest of their multi-platform index
+# and pulled from their byte-for-byte copies in ghcr.io/stubbi/qed-mirror; move a pin in a commit
+# of its own, here and in scripts/ci/mirrored-images.txt.
 
-FROM public.ecr.aws/docker/library/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS chef
+FROM ghcr.io/stubbi/qed-mirror/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS chef
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # Cargo verifies registry checksums; the version and its dependency lock are fixed.
 RUN cargo install --locked --version 0.1.78 cargo-chef
@@ -36,7 +37,7 @@ RUN [[ "${QED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "set QED_COMMIT to the ful
     cargo build --locked --release --bin qed-web; \
     install -D -m 0555 target/release/qed-web /out/qed-web
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+FROM ghcr.io/stubbi/qed-mirror/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 COPY --from=build /out/qed-web /usr/local/bin/qed-web
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/qed-web"]

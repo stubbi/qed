@@ -36,7 +36,9 @@ qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          give the queued jobs of one verification batch another
                                          priority; lower runs first, and batch items queue at 120.
                                          Jobs that started keep theirs. For a qualification cohort
-                                         (ADR 0047); in production, run it in the qed-worker pod
+                                         (ADR 0047); in production, run it in the qed-worker pod.
+                                         Below zero is for checks a person waits for
+                                         (docs/verification.md, "Interactive checks")
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
@@ -147,7 +149,9 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_PAIR_GROUP_SETTLE_MS` | `2000` | Quiet time after which a group's waiting batches start, at most the window |
 | `QED_PAIR_GROUP_STEP_SECS` | `600` | A member command's limit in a batch pod, 60 to 1800; a member's limit is the lesser of this and its own. A member that reaches it before its own runs its pair again alone with the full limits. A batch pod may take the sum of its members' limits, 15 s each beyond them and 300 s for its start |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
-| `QED_LIBRARY_REPLAY` | `off` | Kubernetes-only replay of one admitted library image's own modules (ADR 0048): `<environment-id>:<library-image-sha256>:<per-module\|shared>:<modules-per-root>`. The image must be the one `QED_ENVIRONMENT_IMAGES` pins and its verifier must declare `module_check_parts`; otherwise the worker logs an error and replays nothing. While roots are left the job loops lease one run fewer, and verify jobs of that environment wait for the replay without using an attempt until a set is sealed or the replay ends. Runs name the sealed set whether or not the setting is on. |
+| `QED_LIBRARY_REPLAY` | `off` | Kubernetes-only replay of one admitted library image's own modules (ADR 0048): `<environment-id>:<library-image-sha256>:<per-module\|shared>:<modules-per-root>`. The image must be the one `QED_ENVIRONMENT_IMAGES` pins and its verifier must declare `module_check_parts`; otherwise the worker logs an error and replays nothing. While roots can run the job loops lease one run fewer for each root that runs or could run, up to `QED_LIBRARY_REPLAY_RUNS`, and verify jobs of that environment wait for the replay without using an attempt while it is pending: until a set is sealed, a root fails or is stuck, or no root ended for six hours. Runs name the sealed set whether or not the setting is on. |
+| `QED_LIBRARY_REPLAY_MEMORY` | `10Gi,16Gi,20Gi` | The memory a library replay root's module check and kernel steps ask for on its first, second and third attempt (ADR 0048, decision 2): one to three Kubernetes quantities, none below the one before; a shorter list repeats its last. Each is bounded by `QED_RUN_MEMORY` and at least `QED_STEP_MEMORY_MIN`; the worker does not start with an amount above `QED_RUN_MEMORY`. The LimitRange of `qed-verify` must allow the largest. |
+| `QED_LIBRARY_REPLAY_RUNS` | `1` | Library replay roots that run at once, 1 to 32, each a run of its own that holds one run's room (ADR 0048, decision 9). The job loops lease that many runs fewer while roots can run, so keep it below the runs the `qed-verify` ResourceQuota admits, or raise the quota with it: verify jobs of other environments keep the rest. |
 | `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay in the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with a 10Gi full limit. Any unsuccessful 5Gi attempt runs again in full at 10Gi, and only that result decides the check. Leave unset outside reviewed production qualification (ADRs 0026, 0047). |
 | `QED_RUN_STEPS` | `1` | Steps of one run at once, where their inputs are ready (ADR 0024). A run then holds up to this many pods |
 | `QED_RUN_MEMORY` | `QED_STEP_MEMORY` | What the steps of one run that run at once request together. At least `QED_STEP_MEMORY`, which the worker checks at start; at most what one node of the pool has free, since the steps share the run's volume and so its node |
@@ -449,14 +453,34 @@ limit, and starts with reason `killed`, mean the limit is too low.
   worker pins no more, and nothing in the status tells an idle pinned image from a retired one.
   The next step, once stubbi/qed#313 lands, reads its `library_replay_plans` row, which the worker
   writes on every pass, and judges only a plan updated in the last 10 minutes.
-- **A library replay ends without a set.** `GET /api/v1/status` shows each replayed library image
-  under `library_replays`: its roots by state under the current kernels, whether a set is sealed,
-  and up to five roots that have not passed, with their attempts, interruptions and reasons
-  (ADR 0048). A `fail` is final and stops the replay; its way back is a new key. A `fault` with 3
-  attempts stays and ends the replay as well. A high `interruptions` count points at worker
-  restarts, or at a cluster without room for a step's 16 GiB retry. The reason there is cut at
-  400 characters and shows no URL; the root's full record is in the blob store under the row's
-  `record_sha256`.
+- **A library replay ends without a set, or takes long.** `GET /api/v1/status` shows each
+  replayed library image under `library_replays`: its roots by state under the current kernels,
+  whether a set is sealed, the worker's `plan` (its `state`, roots planned, split and left, runs at
+  once, the memory of each attempt, stuck roots with why, when it started and when a root last
+  ended), the verify jobs held for it, and up to ten roots that have not passed, fails and faults
+  first, with their attempts, interruptions, reasons, waits for room and the `evidence` of their
+  last record: each step's verdict, exit code, what ended a fault (`memory`, `exit_128`, `time`),
+  and the memory limit of each run in the cluster (ADR 0048). A `fail` is final and stops the
+  replay; its way back is a new key. A root of several targets that runs out of memory or time is
+  split into halves (`split: true`); a root that cannot be split and faulted on its 3 attempts is
+  `stuck`, with why, and no set can be sealed under this key. Its way back is a new key too; where
+  it ran out of memory, raise the last amount of `QED_LIBRARY_REPLAY_MEMORY`, `QED_RUN_MEMORY` and
+  the LimitRange of `qed-verify` before that. The plan is `stalled` when no root ended for six
+  hours, across worker restarts and releases: the held jobs run without a set until one does. A
+  worker that starts after no worker wrote the plan for ten minutes gives the replay six hours
+  from its start. Look at the roots' `room_waits` and
+  `qed_verify_run_slots`: a root whose steps ask for more memory than any node has free waits for
+  room, each wait an interruption, and once its 40 are used the attempt is a fault with
+  `refused_memory_bytes` and `refused_steps` in its `evidence`, and a root of several targets is
+  split. A quota's refusal is a plain wait for room and uses no interruption. While no root ended
+  for six hours, stuck or not, the replay holds room only for the roots that run. A panic in a
+  root's task stops the worker (`qed_worker_task_panics_total{task="loop"}`, and `/healthz`
+  answers 503); the next worker takes the root over once its lease runs out. A high
+  `interruptions` count points at worker restarts. The reason is cut at 400 characters and shows no URL; the
+  root's full record is in the blob store under the row's `record_sha256`.
+  `qed_library_replay_stuck{environment,root}` is 1 for each stuck root and
+  `qed_library_replay_pending_seconds{environment}` counts the seconds since the replay began
+  while no set is sealed.
 - **Jobs waiting for room.** A batch item `queued` with `waiting_for_room_since` and a candidate
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
@@ -479,8 +503,9 @@ limit, and starts with reason `killed`, mean the limit is too low.
   of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
   has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). A
-  library replay root's module check and kernel steps run once more with 16 GiB, bounded by
-  `QED_RUN_MEMORY`, so their limit in the reason is that (ADR 0048). Where that keeps happening, set
+  library replay root's module check and kernel steps ask for the memory of the root's attempt
+  (`QED_LIBRARY_REPLAY_MEMORY`), bounded by `QED_RUN_MEMORY`, so their limit in the reason is that
+  (ADR 0048). Where that keeps happening, set
   `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at `QED_STEP_MEMORY` runs out, raise
   `QED_STEP_MEMORY` toward the namespace's LimitRange, and `QED_RUN_MEMORY` with it. A time limit
   means the class is wrong for the job. A reason that ends with "128 is the container runtime's

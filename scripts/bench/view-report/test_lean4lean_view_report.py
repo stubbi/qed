@@ -10,7 +10,7 @@ import unittest
 import test_view_report as lean_tests
 
 LEAN4LEAN = os.environ.get("QED_RESEARCH_LEAN4LEAN_SOURCE")
-PIN = "61ff34ddcc852e9cec61a73f3e688b6b2011b78e"
+PIN = "8a3735aa0b6674445a04ec48a75fdbdd3343020a"
 
 
 @unittest.skipUnless(lean_tests.LEAN_ROOT and LEAN4LEAN, "provide pinned Lean and Lean4Lean")

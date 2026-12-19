@@ -5,6 +5,29 @@ import unittest
 
 from support import REQUIRED_JOBS, Scratch, jobs, workflow_run
 
+# The steps of CI's rust job, in order, with GitHub's own around the job's (run 50476421347).
+STEPS = ["Set up job", "Initialize containers", "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+         "Install Rust", "Test", "Test the pipeline", "Report disk usage", "Stop containers", "Complete job"]
+ALWAYS = {"Report disk usage", "Stop containers", "Complete job"}
+
+
+def ci_job(name, conclusion=None, failed_step=None, always_failed=None):
+    """A job of a CI run with its steps. The step `failed_step` failed and the job with it; the
+    steps after it were skipped, but for those that run whatever happened before."""
+    steps, failed = [], False
+    for step in STEPS:
+        if step == failed_step:
+            result, failed = "failure", True
+        elif step == always_failed:
+            result = "failure"
+        elif failed and step not in ALWAYS:
+            result = "skipped"
+        else:
+            result = "success"
+        steps.append({"name": step, "status": "completed", "conclusion": result})
+    conclusion = conclusion or ("failure" if failed_step or always_failed else "success")
+    return {"name": name, "conclusion": conclusion, "steps": steps}
+
 HEAD = "1" * 40
 MERGED_AT = "2026-12-02T10:00:00Z"
 DEPLOY_PATHS = "\n".join(
@@ -294,6 +317,103 @@ class Gate(unittest.TestCase):
         self.s.state["runs"].append(self.push_ci())
         self.s.state["jobs"]["5"] = jobs({"image (worker)": "skipped"})
         self.assertRefuses(self.gate())
+
+    # CI that failed in GitHub's set-up of a job tested nothing: infrastructure, rerun once.
+
+    def failed_push_ci(self, failed_jobs, attempt=1, conclusion="failure"):
+        self.without_push_ci()
+        self.s.state["runs"].append({**self.push_ci(conclusion=conclusion), "run_attempt": attempt})
+        self.s.state["jobs"]["5"] = [
+            failed_jobs.get(name, ci_job(name)) for name in REQUIRED_JOBS
+        ] + [ci_job("tested 0000000", conclusion="skipped")]
+
+    def rerun(self):
+        return [line for line in self.s.output.read_text().splitlines() if line.startswith("rerun=")]
+
+    def test_a_set_up_failure_asks_for_one_rerun_and_publishes_nothing(self):
+        self.failed_push_ci({"rust": ci_job("rust", failed_step="Initialize containers")})
+        for event in ("workflow_run", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.event = event
+                result = self.gate(RERUN_SETUP_FAILURES="true")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.s.output.read_text(), "rerun=5\npublish=false\n")
+                summary = self.s.summary.read_text()
+                self.assertIn("rust (Initialize containers)", summary)
+                self.assertIn("infrastructure", summary)
+                self.assertNotIn("revert", summary + result.stdout + result.stderr)
+
+    def test_a_job_that_never_got_a_step_failed_in_set_up(self):
+        self.failed_push_ci({"image (verify)": {"name": "image (verify)", "conclusion": "failure", "steps": []}})
+        result = self.gate(RERUN_SETUP_FAILURES="true")
+        self.assertEqual(self.rerun(), ["rerun=5"], result.stderr)
+        self.assertIn("image (verify) (before its first step)", self.s.summary.read_text())
+
+    def test_a_failed_set_up_step_is_one_of_githubs(self):
+        self.failed_push_ci({"pipeline": ci_job("pipeline", failed_step="Set up job")})
+        result = self.gate(RERUN_SETUP_FAILURES="true")
+        self.assertEqual(self.rerun(), ["rerun=5"], result.stderr)
+
+    def test_without_the_rerun_job_a_set_up_failure_fails_and_says_how_to_rerun(self):
+        self.failed_push_ci({"rust": ci_job("rust", failed_step="Initialize containers")})
+        result = self.gate()
+        self.assertRefuses(result)
+        self.assertEqual(self.rerun(), [])
+        self.assertIn("infrastructure", result.stderr)
+        self.assertIn("`gh run rerun 5 --failed -R stubbi/qed`", result.stderr)
+        self.assertNotIn("revert", result.stderr)
+
+    def test_a_set_up_failure_after_a_rerun_is_not_rerun_again(self):
+        self.failed_push_ci({"rust": ci_job("rust", failed_step="Initialize containers")}, attempt=2)
+        result = self.gate(RERUN_SETUP_FAILURES="true")
+        self.assertRefuses(result)
+        self.assertEqual(self.rerun(), [])
+        self.assertIn("again on attempt 2", result.stderr)
+        self.assertIn("`gh run rerun 5 --failed -R stubbi/qed`", result.stderr)
+
+    def test_a_failed_step_of_the_jobs_own_is_a_failure_of_main(self):
+        cases = {
+            "a test": {"rust": ci_job("rust", failed_step="Test")},
+            "a step after GitHub's that runs always": {
+                "rust": ci_job("rust", failed_step="Initialize containers", always_failed="Report disk usage")
+            },
+            "a set-up failure beside a test failure": {
+                "rust": ci_job("rust", failed_step="Initialize containers"),
+                "pipeline": ci_job("pipeline", failed_step="Test the pipeline"),
+            },
+            "a set-up failure beside a cancelled job": {
+                "rust": ci_job("rust", failed_step="Initialize containers"),
+                "image (verify)": ci_job("image (verify)", conclusion="cancelled"),
+            },
+            "a job that timed out": {"image (verify)": ci_job("image (verify)", conclusion="timed_out")},
+            "a failure with no failed step": {"rust": ci_job("rust", conclusion="failure")},
+        }
+        for case, failed in cases.items():
+            with self.subTest(case=case):
+                self.failed_push_ci(failed)
+                result = self.gate(RERUN_SETUP_FAILURES="true")
+                self.assertRefuses(result)
+                self.assertEqual(self.rerun(), [])
+                self.assertIn("a revert is the fastest", result.stderr)
+
+    def test_only_a_failed_run_counts_as_a_set_up_failure(self):
+        for conclusion in ("timed_out", "startup_failure", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                self.failed_push_ci({"rust": ci_job("rust", failed_step="Initialize containers")},
+                                    conclusion=conclusion)
+                result = self.gate(RERUN_SETUP_FAILURES="true")
+                self.assertRefuses(result)
+                self.assertEqual(self.rerun(), [])
+
+    def test_a_set_up_failure_in_a_pull_requests_ci_still_refuses(self):
+        # The pull request's own CI must have passed; only CI on main is rerun.
+        self.s.state["jobs"]["1"] = [
+            ci_job("rust", failed_step="Initialize containers") if name == "rust" else ci_job(name)
+            for name in REQUIRED_JOBS
+        ]
+        result = self.gate(RERUN_SETUP_FAILURES="true")
+        self.assertRefuses(result)
+        self.assertEqual(self.rerun(), [])
 
     # What was handed off already.
 

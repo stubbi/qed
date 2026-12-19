@@ -99,8 +99,10 @@ pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
 /// Queue one more attempt for each candidate whose last run ended in a fault and that no verify
 /// job is still working on, at most `limit`, the longest waiting first. A fault says the
 /// infrastructure failed, so once it is fixed the candidate gets its verdict without anyone
-/// asking. One attempt per sweep, so a fault that persists costs one run every six hours. Returns
-/// how many were queued.
+/// asking. One attempt per sweep, so a fault that persists costs one run every six hours. The
+/// attempt is batch work, whoever sent the candidate: nobody is known to watch it, and a draft that
+/// always faults would otherwise take a slot ahead of new checks on every sweep. Someone who sends
+/// the draft again makes the attempt interactive (`native::enqueue`). Returns how many were queued.
 pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "select id from candidates where source_id <> 'verification-requests' and state = 'fault' order by updated_at limit $1",

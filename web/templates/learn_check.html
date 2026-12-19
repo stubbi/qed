@@ -6,7 +6,7 @@
     <p class="lr-label">Task {{ task }}</p>
     <h1>{{ title }}</h1>
     {%- if state != "done" %}
-    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> {% if state == "queued" %}Your code waits for a sandbox.{% else %}QED is checking your code.{% endif %} A check takes a minute or two.</p>
+    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> {% if state == "queued" %}Your code waits for a sandbox.{% if !ahead.is_empty() %} {{ ahead }}{% endif %}{% else %}QED is checking your code.{% endif %}</p>
     {%- if !steps.is_empty() %}
     <ol class="lr-steps">{% for s in steps %}<li><span>{{ s.0 }}</span> <span class="lr-code">{{ s.1 }}</span></li>{% endfor %}</ol>
     {%- endif %}
