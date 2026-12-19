@@ -1056,6 +1056,37 @@ async fn a_root_put_back_by_a_stop_keeps_its_run_within_the_window() {
     assert_eq!((fourth.run_id, fourth.resumes), (fresh, 0));
 }
 
+/// A root whose lease ran out, taken over on an attempt of its own once its interruptions are
+/// used, runs under a run of its own: another attempt is not the same run (ADR 0025, decision 4).
+#[tokio::test]
+async fn a_takeover_that_uses_an_attempt_runs_under_a_run_of_its_own() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let run = Uuid::new_v4();
+    super::claim(&pool, &a.row(), run, "w", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "update library_replays set lease_expires_at = now() - interval '1 second',
+                interruptions = $1",
+    )
+    .bind(super::MAX_INTERRUPTIONS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fresh = Uuid::new_v4();
+    let again = super::claim(&pool, &a.row(), fresh, "w2", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((again.run_id, again.resumes), (fresh, 0));
+}
+
 /// A worker told to stop puts its root back (`run_root`'s `cancel`). That run was cut off without
 /// a record, so it counts as an interruption, and it uses no attempt. From the round-2 security
 /// review of stubbi/qed#279.

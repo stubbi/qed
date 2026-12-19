@@ -94,6 +94,9 @@ struct Run {
     batch_pod_lost: Mutex<Option<batch::LostPod>>,
     /// What the run kept of the worker that ran it before, when this worker took it up (ADR 0053).
     adoption: Option<adopt::Adoption>,
+    /// The fence of the task the run was made for: once it no longer holds, the run changes
+    /// nothing (ADR 0053, decision 10).
+    fence: Option<Fence>,
 }
 
 /// What the executor knows of one run's volume.
@@ -347,7 +350,9 @@ impl KubeExecutor {
             .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?
             .to_ascii_lowercase();
         let run = claim.trim_start_matches("qed-run-").to_string();
-        self.fenced(&run)?;
+        if let Some(f) = self.fence_of(&run) {
+            f.check(&run)?;
+        }
         self.cluster
             .create_volume(&spec::volume(&self.settings, &claim, &run)?)
             .await?;
@@ -365,6 +370,12 @@ impl KubeExecutor {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(dir);
+                    // A run taken up keeps the fence of the task that adopted it; any other, the
+                    // fence of its task, the only one with its directory.
+                    let fence = match &pending {
+                        Some(p) => p.fence.clone(),
+                        None => self.fence_of(&run),
+                    };
                     let v = Arc::new(Run {
                         id: run,
                         claim,
@@ -395,6 +406,7 @@ impl KubeExecutor {
                         adoption: pending.map(|p| adopt::Adoption {
                             orphans: Mutex::new(p.orphans),
                         }),
+                        fence,
                     });
                     runs.insert(dir.to_path_buf(), v.clone());
                     self.assignments.register(&v.id);
@@ -605,7 +617,7 @@ impl KubeExecutor {
         let observed_from = Instant::now();
         let mut assignment = self.assignments.begin(&run.id);
         let mut observed = AssignmentOverlapTiming::default();
-        self.fenced(&run.id)?;
+        run.fenced()?;
         // A step Job with an identity stays until its attempt is journaled (ADR 0053).
         let keep = job
             .metadata
@@ -1851,7 +1863,7 @@ impl KubeExecutor {
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
     ) -> anyhow::Result<Outcome> {
-        self.fenced(&run.id)?;
+        run.fenced()?;
         let start = Instant::now();
         let ran = self
             .cluster
@@ -1919,7 +1931,7 @@ impl KubeExecutor {
 
     /// Delete a kept step Job, while this worker may.
     async fn forget_job(&self, run: &Run, name: &str) -> anyhow::Result<()> {
-        self.fenced(&run.id)?;
+        run.fenced()?;
         self.cluster.delete_job(name).await
     }
 
@@ -2292,45 +2304,44 @@ impl Executor for KubeExecutor {
     }
 
     async fn finish(&self, work: &Path) {
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(work);
-        let vol = self
-            .runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(work);
+        // What the run's task made goes at once, with the fence it was made under; a fence a later
+        // task registered for the run stays that task's.
+        let (vol, pending) = {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+            let vol = runs.remove(work);
+            let pending = pending.remove(work);
+            let made_under = match (&vol, &pending) {
+                (Some(v), _) => Some(v.fence.clone()),
+                (None, Some(p)) => Some(p.fence.clone()),
+                (None, None) => None,
+            };
+            if let Some(id) = adopt::run_of(work)
+                && made_under
+                    .is_none_or(|m| m.is_none_or(|m| fences.get(&id).is_some_and(|f| f.same(&m))))
+            {
+                fences.remove(&id);
+            }
+            (vol, pending)
+        };
         let Some(vol) = vol else {
             // A run taken up that ended before its first step: the step Jobs it adopted go, and
             // its volume is the reaper's.
-            if let Some(id) = adopt::run_of(work) {
-                let fence = self
-                    .fences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                if let Some(p) = pending
-                    && fence.is_none_or(|f| f.holds())
-                {
-                    for o in p.orphans {
-                        crate::metrics::step_adopted("orphan");
-                        if let Err(e) = self.cluster.delete_job(&o.name).await {
-                            tracing::warn!(job = %o.name, error = %e, "an adopted Job stays until the reaper removes it");
-                        }
+            if let Some(p) = pending
+                && p.fence.as_ref().is_none_or(|f| f.holds())
+            {
+                for o in p.orphans {
+                    crate::metrics::step_adopted("orphan");
+                    if let Err(e) = self.cluster.delete_job(&o.name).await {
+                        tracing::warn!(job = %o.name, error = %e, "an adopted Job stays until the reaper removes it");
                     }
                 }
             }
             return;
         };
         // A worker whose lease may have run out leaves the run to the one that took it up.
-        let fenced = self.fenced(&vol.id);
-        self.fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&vol.id);
-        if let Err(e) = fenced {
+        if let Err(e) = vol.fenced() {
             tracing::warn!(run = %vol.id, error = %e, "the run's Jobs and volume are left to the reaper");
             return;
         }

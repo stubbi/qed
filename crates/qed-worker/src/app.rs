@@ -353,7 +353,15 @@ async fn finish_job(
     if let Err(error) = result {
         let error = format!("{error:#}");
         tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
-        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+        if let Err(error) = jobs::fail(
+            &app.pool,
+            job.id,
+            &app.config.worker_id,
+            job.locked_at,
+            &error,
+        )
+        .await
+        {
             tracing::error!(%error, "recording a job failure failed");
         }
     }
@@ -1845,7 +1853,7 @@ mod tests {
         );
         assert!(crate::metrics::task_panics("job") > panics);
         assert!(
-            !jobs::heartbeat(&pool, id, &app.config.worker_id, 120)
+            !jobs::heartbeat(&pool, id, &app.config.worker_id, None, 120)
                 .await
                 .unwrap(),
             "the lease is not renewed"

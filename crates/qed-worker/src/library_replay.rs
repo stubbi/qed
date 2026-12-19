@@ -389,6 +389,8 @@ pub(crate) struct Claimed {
     root: Root,
     run_id: Uuid,
     claim: db::Claim,
+    /// When this worker asked for the claim: the lease runs from no earlier.
+    asked: std::time::Instant,
     _mine: Mine,
 }
 
@@ -794,6 +796,7 @@ pub(crate) async fn claim_due(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
+        let asked = std::time::Instant::now();
         let claim = match db::claim(
             &app.pool,
             &row,
@@ -837,6 +840,7 @@ pub(crate) async fn claim_due(
             root,
             run_id,
             claim,
+            asked,
             _mine: Mine {
                 set: rt.mine.clone(),
                 key,
@@ -874,7 +878,7 @@ pub(crate) async fn run_claimed(
     c: Claimed,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    run_root(app, rt, &c.root, c.run_id, c.claim, cancel).await
+    run_root(app, rt, &c.root, c.run_id, c.claim, c.asked, cancel).await
 }
 
 /// Run one claimed root and write its row: its record, a wait for room, or nothing when the lease
@@ -885,6 +889,7 @@ async fn run_root(
     root: &Root,
     run_id: Uuid,
     claim: db::Claim,
+    asked: std::time::Instant,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let id = &rt.identity;
@@ -897,9 +902,10 @@ async fn run_root(
     let work_dir =
         crate::verify::WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let lost = Arc::new(AtomicBool::new(false));
-    let fence = crate::kube::Fence::new(app.config.lease_secs);
+    let fence = crate::kube::Fence::since(app.config.lease_secs, asked);
+    // A root is this worker's once at a time (`Runtime::mine`), so no other task fences its run.
     if let Some(k) = &app.kube {
-        k.fence(work_dir.path(), fence.clone());
+        k.fence(work_dir.path(), fence.clone())?;
     }
     let renewal = Renewal({
         let pool = app.pool.clone();
@@ -934,6 +940,7 @@ async fn run_root(
             .adopt(
                 work_dir.path(),
                 u32::try_from(claim.resumes).unwrap_or(u32::MAX),
+                &fence,
             )
             .await
         {

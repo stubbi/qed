@@ -240,7 +240,7 @@ async fn elastic_never_borrows_for_larger_or_other_job_kinds_and_fences_lease_re
         retry.job.attempts, 1,
         "a lease that ran out is an interruption and used no attempt"
     );
-    assert!(!heartbeat(&pool, small, "old", 60).await.unwrap());
+    assert!(!heartbeat(&pool, small, "old", None, 60).await.unwrap());
     assert!(!complete(&pool, small, "old").await.unwrap());
     assert!(complete(&pool, small, "new").await.unwrap());
 }
@@ -345,4 +345,38 @@ async fn elastic_lease_starts_after_waiting_for_the_claim_lock() {
         original_lease_age,
         "lease must begin when claimed, not when waiting for the lock"
     );
+}
+
+/// A job that takes up a suspended run goes first, but only within the room budget: it runs a
+/// verification as any other does (ADR 0053).
+#[tokio::test]
+async fn elastic_resume_claims_wait_for_the_room_budget() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let busy = add(&pool, "M", "verify", 0).await;
+    let first = claim_elastic(&pool, "w1", &kinds(), &policy(), 60, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.job.id, busy);
+    let resumes = add(&pool, "M", "verify", 0).await;
+    sqlx::query("update jobs set resume_run = gen_random_uuid() where id = $1")
+        .bind(resumes)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        claim_elastic(&pool, "w2", &kinds(), &policy(), 60, Some(1))
+            .await
+            .unwrap()
+            .is_none(),
+        "the room is used"
+    );
+    let next = claim_elastic(&pool, "w2", &kinds(), &policy(), 60, Some(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.job.id, resumes);
+    assert!(next.job.resume_run.is_some() && next.job.locked_at.is_some());
 }

@@ -97,12 +97,20 @@ impl Journal for MemoryJournal {
     }
 }
 
-/// While the worker may still change a run's Jobs and volume: until three quarters of the lease
-/// after its last renewal, by the worker's own clock. A worker whose lease ran out makes no Job,
-/// copy or deletion, so that the next worker, which may have taken the run up, is alone on its
-/// volume (ADR 0053, decision 10).
+/// While the worker may still change a run's Jobs and volume: until shortly before the lease could
+/// have run out, counted on the worker's own clock from when it asked for the claim or the last
+/// renewal that succeeded. The database counts the lease from when the request reached it, which
+/// is later. A worker whose lease may have run out makes no Job, copy or deletion, so that the
+/// next worker, which may have taken the run up, is alone on its volume (ADR 0053, decision 10).
 #[derive(Clone)]
 pub struct Fence(Arc<FenceState>);
+
+/// How long before its lease could run out a fence ends: ten seconds, or a quarter of a shorter
+/// lease. A deletion or copy asked for just before the end has that long to take effect before
+/// the next worker could even find the job ready.
+fn fence_slack(lease: Duration) -> Duration {
+    (lease / 4).min(Duration::from_secs(10))
+}
 
 struct FenceState {
     until: Mutex<Instant>,
@@ -111,11 +119,17 @@ struct FenceState {
 }
 
 impl Fence {
-    /// A fence for a lease of `lease_secs` that was renewed just now.
+    /// A fence for a lease of `lease_secs` that was granted just now.
     pub fn new(lease_secs: i64) -> Fence {
-        let margin = Duration::from_secs(u64::try_from(lease_secs).unwrap_or(0) * 3 / 4);
+        Fence::since(lease_secs, Instant::now())
+    }
+
+    /// A fence for a lease of `lease_secs` granted by a request sent at `asked`.
+    pub fn since(lease_secs: i64, asked: Instant) -> Fence {
+        let lease = Duration::from_secs(u64::try_from(lease_secs).unwrap_or(0));
+        let margin = lease - fence_slack(lease);
         Fence(Arc::new(FenceState {
-            until: Mutex::new(Instant::now() + margin),
+            until: Mutex::new(asked + margin),
             margin,
             revoked: AtomicBool::new(false),
         }))
@@ -132,6 +146,21 @@ impl Fence {
         self.0.revoked.store(true, Ordering::SeqCst);
     }
 
+    /// Whether `other` is this fence.
+    pub fn same(&self, other: &Fence) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Fails once the fence no longer holds, for `run`.
+    pub(super) fn check(&self, run: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.holds(),
+            "the lease of run {run} may have run out; another worker may have taken it up"
+        );
+        Ok(())
+    }
+
+    /// Whether the worker may still change the run.
     pub fn holds(&self) -> bool {
         !self.0.revoked.load(Ordering::SeqCst)
             && Instant::now() < *self.0.until.lock().unwrap_or_else(|e| e.into_inner())
@@ -312,6 +341,8 @@ impl Orphan {
 pub(super) struct Pending {
     pub generation: u32,
     pub orphans: Vec<Orphan>,
+    /// The fence of the task that adopted the run.
+    pub fence: Option<Fence>,
 }
 
 /// What a run taken up keeps of its earlier worker (ADR 0053).
@@ -344,6 +375,14 @@ pub struct Adopted {
 }
 
 impl Run {
+    /// Fails once the fence the run was made under no longer holds.
+    pub(super) fn fenced(&self) -> anyhow::Result<()> {
+        match &self.fence {
+            Some(f) => f.check(&self.id),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn resumed(&self) -> bool {
         self.adoption.is_some()
     }
@@ -388,13 +427,46 @@ impl KubeExecutor {
     }
 
     /// Make the run in `dir` fenced by `fence`: once it no longer holds, the executor makes no Job
-    /// or copy for the run and deletes nothing of it.
-    pub fn fence(&self, dir: &Path, fence: Fence) {
-        if let Some(id) = run_of(dir) {
-            self.fences
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, fence);
+    /// or copy for the run and deletes nothing of it. Fails when the run is another task's of this
+    /// worker, under a fence of its own: one whose claim's lease ran out and that has not stopped
+    /// yet (ADR 0053, decision 10). Each run and each adoption keeps the fence it was made under,
+    /// so a later fence of the same run never fences the task before it.
+    pub fn fence(&self, dir: &Path, fence: Fence) -> anyhow::Result<()> {
+        let Some(id) = run_of(dir) else {
+            return Ok(());
+        };
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        let held = runs
+            .get(dir)
+            .map(|r| r.fence.clone())
+            .or_else(|| pending.get(dir).map(|p| p.fence.clone()));
+        if let Some(held) = held {
+            anyhow::ensure!(
+                held.is_some_and(|h| h.same(&fence)),
+                "the run in {} is another task's",
+                dir.display()
+            );
+        }
+        fences.insert(id, fence);
+        Ok(())
+    }
+
+    /// Fence the run in `dir` no more by `fence`, when no run or adoption of it was made: the task
+    /// leaves it.
+    pub fn unfence(&self, dir: &Path, fence: &Fence) {
+        let Some(id) = run_of(dir) else {
+            return;
+        };
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        if !runs.contains_key(dir)
+            && !pending.contains_key(dir)
+            && fences.get(&id).is_some_and(|f| f.same(fence))
+        {
+            fences.remove(&id);
         }
     }
 
@@ -410,15 +482,13 @@ impl KubeExecutor {
         }
     }
 
-    /// Fails once the fence of `run` no longer holds.
-    pub(super) fn fenced(&self, run: &str) -> anyhow::Result<()> {
-        let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-        match fences.get(run) {
-            Some(f) if !f.holds() => anyhow::bail!(
-                "the lease of run {run} may have run out; another worker may have taken it up"
-            ),
-            _ => Ok(()),
-        }
+    /// The fence of `run` as it is registered now.
+    pub(super) fn fence_of(&self, run: &str) -> Option<Fence> {
+        self.fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run)
+            .cloned()
     }
 
     /// Take up the run in `dir`, of the `generation`th worker to run it, before its first step:
@@ -426,43 +496,81 @@ impl KubeExecutor {
     /// to be followed by the steps they match, and delete the run's other Jobs and wait until
     /// they are gone. Its steps then treat what the volume holds as unknown until they copy it
     /// (ADR 0053, decisions 3 and 7). An error leaves the run to be abandoned.
-    pub async fn adopt(&self, dir: &Path, generation: u32) -> anyhow::Result<Adopted> {
+    /// The run must be fenced by `fence` ([`Self::fence`]), the fence of the task that adopts
+    /// it, which the run keeps.
+    pub async fn adopt(
+        &self,
+        dir: &Path,
+        generation: u32,
+        fence: &Fence,
+    ) -> anyhow::Result<Adopted> {
         anyhow::ensure!(self.journal.is_some(), "this executor keeps no journal");
         let run = run_of(dir)
             .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?;
-        self.fenced(&run)?;
-        anyhow::ensure!(
-            !self
-                .runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(dir),
-            "the run in {} has started already",
-            dir.display()
-        );
-        let mut adopted = Adopted::default();
-        let mut orphans = Vec::new();
-        for job in self.cluster.jobs_of_run(&run).await? {
-            match Orphan::of(&job) {
-                Some(o) => orphans.push(o),
-                None => {
-                    self.cluster.remove_job(&job.name).await?;
-                    adopted.removed += 1;
-                }
-            }
-        }
-        adopted.kept = orphans.len();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        // One task of this worker at a time takes up a run. Another task that still has it, whose
+        // claim's lease ran out, stops once it finds out; until then this one leaves the run.
+        {
+            let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                !runs.contains_key(dir) && !pending.contains_key(dir),
+                "the run in {} is another task's",
+                dir.display()
+            );
+            anyhow::ensure!(
+                fences.get(&run).is_some_and(|f| f.same(fence)),
+                "the run in {} is fenced by another task",
+                dir.display()
+            );
+            fence.check(&run)?;
+            pending.insert(
                 dir.to_path_buf(),
                 Pending {
                     generation,
-                    orphans,
+                    orphans: Vec::new(),
+                    fence: Some(fence.clone()),
                 },
             );
-        Ok(adopted)
+        }
+        let found = self.adopt_listed(&run, fence).await;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match found {
+            Ok((orphans, removed)) => {
+                let adopted = Adopted {
+                    kept: orphans.len(),
+                    removed,
+                };
+                if let Some(p) = pending.get_mut(dir) {
+                    p.orphans = orphans;
+                }
+                Ok(adopted)
+            }
+            Err(e) => {
+                pending.remove(dir);
+                Err(e)
+            }
+        }
+    }
+
+    /// The orphans among the Jobs labelled with `run`, after deleting the others and waiting until
+    /// they are gone, and how many were deleted, while `fence` holds.
+    async fn adopt_listed(&self, run: &str, fence: &Fence) -> anyhow::Result<(Vec<Orphan>, usize)> {
+        let mut removed = 0;
+        let mut orphans = Vec::new();
+        for job in self.cluster.jobs_of_run(run).await? {
+            match Orphan::of(&job) {
+                Some(o) => orphans.push(o),
+                None => {
+                    fence.check(run)?;
+                    self.cluster.remove_job(&job.name).await?;
+                    removed += 1;
+                }
+            }
+        }
+        // An adoption that outlived the lease fails: the run may be another worker's by now.
+        fence.check(run)?;
+        Ok((orphans, removed))
     }
 
     /// Hold the run's memory and placement for the orphans that still run, and delete those for
@@ -506,7 +614,7 @@ impl KubeExecutor {
 
     /// Delete an orphan no step takes up, and give back what it held once it is gone.
     pub(super) async fn drop_orphan(&self, run: &Run, mut o: Orphan) -> anyhow::Result<()> {
-        self.fenced(&run.id)?;
+        run.fenced()?;
         let removed = self.cluster.remove_job(&o.name).await;
         if removed.is_ok() {
             run.release(&mut o);

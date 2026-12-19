@@ -506,9 +506,17 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
         run_id,
         resumes: 0,
     };
-    run_root(&app, &rt, root, run_id, claim, cancel)
-        .await
-        .unwrap();
+    run_root(
+        &app,
+        &rt,
+        root,
+        run_id,
+        claim,
+        std::time::Instant::now(),
+        cancel,
+    )
+    .await
+    .unwrap();
     let rows = db::roots(
         &pool,
         &rt.identity.image_sha256,
@@ -1181,9 +1189,17 @@ async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
         .unwrap();
     let (stop, cancel) = tokio::sync::watch::channel(false);
     stop.send(true).unwrap();
-    run_root(&app, &rt, root, run_id, claim, cancel)
-        .await
-        .unwrap();
+    run_root(
+        &app,
+        &rt,
+        root,
+        run_id,
+        claim,
+        std::time::Instant::now(),
+        cancel,
+    )
+    .await
+    .unwrap();
     let state: String = sqlx::query_scalar("select state from library_replays where root = $1")
         .bind(&root.root)
         .fetch_one(&pool)

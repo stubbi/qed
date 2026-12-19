@@ -103,7 +103,10 @@ async fn a_journaled_attempt_stands_only_for_the_same_inputs() {
     // The worker stops; the next one takes the run up.
     fresh_directory(&setup);
     let next = worker(&setup, &journal, |_| {});
-    assert_eq!(next.adopt(&setup.dir, 1).await.unwrap(), Adopted::default());
+    assert_eq!(
+        take_up(&next, &setup.dir, 1).await.unwrap(),
+        Adopted::default()
+    );
     let before = crate::metrics::steps_adopted("journal");
     let (again, log) = run(&next, sh(&setup.dir, "true")).await;
     assert!(again.ok(), "{again:?}");
@@ -128,7 +131,7 @@ async fn a_journaled_attempt_stands_only_for_the_same_inputs() {
     )
     .unwrap();
     let third = worker(&setup, &journal, |_| {});
-    third.adopt(&setup.dir, 2).await.unwrap();
+    take_up(&third, &setup.dir, 2).await.unwrap();
     let (changed, _) = run(&third, sh(&setup.dir, "true")).await;
     assert!(changed.ok(), "{changed:?}");
     assert_eq!(adopted_from(&changed), None);
@@ -145,12 +148,12 @@ async fn a_journaled_attempt_stands_only_for_the_same_job() {
     let next = worker(&setup, &journal, |s| {
         s.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "e".repeat(64));
     });
-    next.adopt(&setup.dir, 1).await.unwrap();
+    take_up(&next, &setup.dir, 1).await.unwrap();
     let (again, _) = run(&next, sh(&setup.dir, "true")).await;
     assert_eq!(adopted_from(&again), None, "another image");
     fresh_directory(&setup);
     let third = worker(&setup, &journal, |_| {});
-    third.adopt(&setup.dir, 2).await.unwrap();
+    take_up(&third, &setup.dir, 2).await.unwrap();
     let (other, _) = run(&third, sh(&setup.dir, "true ")).await;
     assert_eq!(adopted_from(&other), None, "another command");
     assert_eq!(step_jobs(&setup).len(), 3);
@@ -175,7 +178,7 @@ async fn a_journal_entry_whose_files_changed_is_not_used() {
         }
         fresh_directory(&setup);
         let next = worker(&setup, &journal, |_| {});
-        next.adopt(&setup.dir, 1).await.unwrap();
+        take_up(&next, &setup.dir, 1).await.unwrap();
         let (again, _) = run(&next, sh(&setup.dir, "true")).await;
         assert!(again.ok(), "{tamper}: {again:?}");
         assert_eq!(adopted_from(&again), None, "{tamper}");
@@ -200,7 +203,7 @@ async fn a_step_job_that_outlives_its_worker_is_followed() {
     // The worker stopped while its step ran.
     fresh_directory(&setup);
     let next = worker(&setup, &journal, |_| {});
-    let adopted = next.adopt(&setup.dir, 1).await.unwrap();
+    let adopted = take_up(&next, &setup.dir, 1).await.unwrap();
     assert_eq!(
         adopted,
         Adopted {
@@ -244,7 +247,7 @@ async fn a_followed_step_job_that_failed_runs_again() {
     }
     fresh_directory(&setup);
     let next = worker(&setup, &journal, |_| {});
-    assert_eq!(next.adopt(&setup.dir, 1).await.unwrap().kept, 1);
+    assert_eq!(take_up(&next, &setup.dir, 1).await.unwrap().kept, 1);
     setup.cluster.held.send_replace(vec![]);
     let (out, _) = run(&next, sh(&setup.dir, "true")).await;
     assert_eq!(out.exit_code, Some(1));
@@ -272,7 +275,7 @@ async fn a_step_job_for_other_inputs_is_deleted_before_the_step_runs() {
     )
     .unwrap();
     let next = worker(&setup, &journal, |_| {});
-    assert_eq!(next.adopt(&setup.dir, 1).await.unwrap().kept, 1);
+    assert_eq!(take_up(&next, &setup.dir, 1).await.unwrap().kept, 1);
     setup.cluster.held.send_replace(vec![]);
     let (out, _) = run(&next, sh(&setup.dir, "true")).await;
     assert!(out.ok(), "{out:?}");
@@ -296,7 +299,7 @@ async fn what_no_step_takes_up_is_deleted() {
     }
     let left = step_jobs(&setup);
     let next = worker(&setup, &journal, |_| {});
-    assert_eq!(next.adopt(&setup.dir, 1).await.unwrap().kept, 1);
+    assert_eq!(take_up(&next, &setup.dir, 1).await.unwrap().kept, 1);
     // The run ends before any step: its Jobs go.
     next.finish(&setup.dir).await;
     assert!(setup.cluster.kept.lock().unwrap().is_empty());
@@ -309,7 +312,7 @@ async fn what_no_step_takes_up_is_deleted() {
 async fn a_worker_whose_lease_may_have_run_out_leaves_the_run_alone() {
     let (setup, _journal) = adopting(writes_its_module);
     let fence = Fence::new(120);
-    setup.exec.fence(&setup.dir, fence.clone());
+    setup.exec.fence(&setup.dir, fence.clone()).unwrap();
     let (ok, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
     assert!(ok.ok(), "{ok:?}");
     fence.revoke();
@@ -328,6 +331,117 @@ async fn a_worker_whose_lease_may_have_run_out_leaves_the_run_alone() {
             .any(|d| d.starts_with("qed-run-")),
         "the volume stays"
     );
-    // A fence that was not renewed for three quarters of the lease does not hold either.
+    // A fence that was not renewed within the lease, less its slack, does not hold either.
     assert!(!Fence::new(0).holds());
+}
+
+/// A fence ends ten seconds before the lease could, or a quarter of a lease shorter than forty
+/// seconds, counted from when the claim was asked for.
+#[test]
+fn a_fence_ends_shortly_before_its_lease() {
+    let ago = |d: Duration| {
+        Instant::now()
+            .checked_sub(d)
+            .expect("the clock ran that long")
+    };
+    assert!(
+        Fence::since(120, ago(Duration::from_secs(109))).holds(),
+        "within 110 s"
+    );
+    let late = Fence::since(120, ago(Duration::from_secs(111)));
+    assert!(!late.holds(), "past 110 s");
+    late.renewed(Instant::now());
+    assert!(late.holds(), "a renewal counts from when it was sent");
+    assert!(
+        !Fence::since(2, ago(Duration::from_millis(1600))).holds(),
+        "a quarter of two seconds"
+    );
+}
+
+/// A run's step Job left without an identity, as a copy would be: the next worker deletes it.
+fn without_identity(setup: &Setup) {
+    for k in setup.cluster.kept.lock().unwrap().values_mut() {
+        k.job
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .remove("qed.so/identity");
+    }
+}
+
+/// A lease that runs out while the run is adopted, as a deletion waits: the adoption fails, so the
+/// run is abandoned and nothing of it runs on, and the run is free for the next claim to take up.
+#[tokio::test]
+async fn a_lease_that_runs_out_during_adoption_fails_it() {
+    let (setup, journal) = adopting(writes_its_module);
+    setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+    tokio::select! {
+        r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+        () = running(&setup, 1) => {}
+    }
+    without_identity(&setup);
+    fresh_directory(&setup);
+    let next = worker(&setup, &journal, |_| {});
+    // The claim's lease of two seconds runs out while the deletion takes three.
+    *setup.cluster.remove_takes.lock().unwrap() = Duration::from_secs(3);
+    let short = Fence::new(2);
+    next.fence(&setup.dir, short.clone()).unwrap();
+    let failed = next.adopt(&setup.dir, 1, &short).await;
+    assert!(
+        format!("{:#}", failed.unwrap_err()).contains("may have run out"),
+        "the adoption outlived its lease"
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    assert!(next.run(sh(&setup.dir, "true"), tx).await.is_err());
+    next.unfence(&setup.dir, &short);
+    // The next claim of the job, by this worker, takes the run up as it is now.
+    *setup.cluster.remove_takes.lock().unwrap() = Duration::ZERO;
+    let adopted = take_up(&next, &setup.dir, 2).await.unwrap();
+    assert_eq!(adopted, Adopted::default(), "the copy is gone");
+}
+
+/// While a task of this worker has a run, under a claim whose lease ran out, a later claim of the
+/// same job on this worker cannot take the run up or fence it: the task before it keeps its own
+/// fence, which no longer holds, and changes nothing more. Once that task left the run, the later
+/// claim takes it up.
+#[tokio::test]
+async fn a_later_claim_on_the_same_worker_waits_for_the_task_before_it() {
+    let (setup, journal) = adopting(writes_its_module);
+    setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+    tokio::select! {
+        r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+        () = running(&setup, 1) => {}
+    }
+    let left = step_jobs(&setup);
+    fresh_directory(&setup);
+    let next = worker(&setup, &journal, |_| {});
+    let first = Fence::new(120);
+    next.fence(&setup.dir, first.clone()).unwrap();
+    assert_eq!(next.adopt(&setup.dir, 1, &first).await.unwrap().kept, 1);
+    // Its lease runs out; the job is claimed again by this worker.
+    first.revoke();
+    let later = Fence::new(120);
+    let refused = next.fence(&setup.dir, later.clone());
+    assert!(
+        format!("{:#}", refused.unwrap_err()).contains("another task's"),
+        "the run is the first task's"
+    );
+    assert!(next.adopt(&setup.dir, 2, &later).await.is_err());
+    // The first task still sees its own fence, which no longer holds.
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    assert!(next.run(sh(&setup.dir, "true"), tx).await.is_err());
+    next.finish(&setup.dir).await;
+    assert!(
+        !setup.cluster.deleted.lock().unwrap().contains(&left[0]),
+        "its orphan stays for the claim that takes the run up"
+    );
+    // Then the later claim takes the run up, with the Job the stopped worker left.
+    fresh_directory(&setup);
+    next.fence(&setup.dir, later.clone()).unwrap();
+    assert_eq!(next.adopt(&setup.dir, 2, &later).await.unwrap().kept, 1);
+    setup.cluster.held.send_replace(vec![]);
+    let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(adopted_from(&out), Some(AdoptedFrom::Job));
+    next.finish(&setup.dir).await;
 }

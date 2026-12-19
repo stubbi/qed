@@ -103,7 +103,7 @@ const ELASTIC_CLAIM: &str = "
         order by reserved.run_after, reserved.priority, reserved.id
         limit 1
     )
-    returning id, kind, payload, attempts, max_attempts, resume_run";
+    returning id, kind, payload, attempts, max_attempts, resume_run, locked_at";
 
 /// Running runs per class: the members of a pair group are one run.
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
@@ -116,6 +116,7 @@ async fn take(
     kinds: &[String],
     classes: &[String],
     lease_secs: i64,
+    asked: std::time::Instant,
 ) -> anyhow::Result<Option<Job>> {
     if kinds.is_empty() || classes.is_empty() {
         return Ok(None);
@@ -127,7 +128,7 @@ async fn take(
         .bind(classes)
         .fetch_optional(&mut **tx)
         .await?;
-    super::claimed_job(row)
+    super::claimed_job(row, asked)
 }
 
 /// Claim ready work within its reservation before lending any idle slots to a
@@ -160,6 +161,7 @@ pub async fn claim_elastic(
     if classes.slots.is_empty() || kinds.is_empty() {
         return Ok(None);
     }
+    let asked = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
     let active: Vec<(String, i64, i64)> =
@@ -184,25 +186,26 @@ pub async fn claim_elastic(
         })
         .map(|(class, _)| class.clone())
         .collect();
-    // A job that takes up a suspended run goes first, within its class's reservation and no room
-    // budget: the run's pods hold their room already (ADR 0053).
+    // A job that takes up a suspended run goes first, within its class's reservation and the room
+    // budget (ADR 0053): it is a verify job, which `eligible` names only within the budget.
     let resumed = if reserved.is_empty() {
         None
     } else {
         sqlx::query(super::CLAIM_RESUME)
             .bind(worker)
-            .bind(kinds)
+            .bind(&eligible)
             .bind(lease_secs as f64)
             .bind(&reserved)
             .fetch_optional(&mut *tx)
             .await?
     };
-    let claim = if let Some(job) = super::claimed_job(resumed)? {
+    let claim = if let Some(job) = super::claimed_job(resumed, asked)? {
         Some(ElasticClaim {
             job,
             borrowed: false,
         })
-    } else if let Some(job) = take(&mut tx, worker, &eligible, &reserved, lease_secs).await? {
+    } else if let Some(job) = take(&mut tx, worker, &eligible, &reserved, lease_secs, asked).await?
+    {
         Some(ElasticClaim {
             job,
             borrowed: false,
@@ -218,6 +221,7 @@ pub async fn claim_elastic(
             &["verify".into()],
             &["S".into()],
             lease_secs,
+            asked,
         )
         .await?
         .map(|job| ElasticClaim {

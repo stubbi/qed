@@ -88,7 +88,7 @@ const FOLLOWERS: &str = concat!(
      where id = any(array(",
     follower_ids!("$4", "$5", "$6", "$7", "$8"),
     "))
-     returning id, kind, payload, attempts, max_attempts, resume_run"
+     returning id, kind, payload, attempts, max_attempts, resume_run, locked_at"
 );
 
 #[cfg(test)]
@@ -128,6 +128,7 @@ pub async fn claim_group(
     limit: i64,
     lease_secs: i64,
 ) -> anyhow::Result<Vec<Job>> {
+    let asked = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
     let held = sqlx::query(
@@ -157,7 +158,7 @@ pub async fn claim_group(
     tx.commit().await?;
     let mut followers = Vec::with_capacity(rows.len());
     for row in rows {
-        followers.extend(claimed_job(Some(row))?);
+        followers.extend(claimed_job(Some(row), asked)?);
     }
     Ok(followers)
 }

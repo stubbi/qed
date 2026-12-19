@@ -664,7 +664,7 @@ async fn a_library_root_whose_worker_is_killed_ends_as_if_it_was_not() {
         for (generation, at) in kills.iter().enumerate() {
             let exec = worker();
             if generation > 0 {
-                exec.adopt(&setup.dir, generation as u32).await.unwrap();
+                take_up(&exec, &setup.dir, generation as u32).await.unwrap();
             }
             setup
                 .cluster
@@ -684,7 +684,9 @@ async fn a_library_root_whose_worker_is_killed_ends_as_if_it_was_not() {
             std::fs::create_dir_all(&setup.dir).unwrap();
         }
         let last = worker();
-        let adopted = last.adopt(&setup.dir, kills.len() as u32).await.unwrap();
+        let adopted = take_up(&last, &setup.dir, kills.len() as u32)
+            .await
+            .unwrap();
         assert!(adopted.kept >= 1, "{kills:?}: {adopted:?}");
         setup.cluster.held.send_replace(vec![]);
         let ctx = root_context(&last, &setup, &env, &reference, &blobs);

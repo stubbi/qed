@@ -71,12 +71,15 @@ const CLAIM: &str = "insert into library_replays as r
         interruptions = r.interruptions + case when r.state = 'running' then 1 else 0 end,
         -- A root a stopped worker left keeps its run id, and the claimant adopts its Jobs (ADR
         -- 0053): one put back by a stop until `adopt_until`, or one whose lease ran out less than
-        -- `$14` seconds ago.
+        -- `$14` seconds ago and whose takeover uses no attempt. Another attempt is a run of its
+        -- own.
         run_id = case when (r.state = 'waiting' and r.adopt_until > now())
-                        or (r.state = 'running' and r.lease_expires_at > now() - make_interval(secs => $14))
+                        or (r.state = 'running' and r.interruptions < $13
+                            and r.lease_expires_at > now() - make_interval(secs => $14))
                       then r.run_id else excluded.run_id end,
         resumes = case when (r.state = 'waiting' and r.adopt_until > now())
-                         or (r.state = 'running' and r.lease_expires_at > now() - make_interval(secs => $14))
+                         or (r.state = 'running' and r.interruptions < $13
+                             and r.lease_expires_at > now() - make_interval(secs => $14))
                        then r.resumes + 1 else 0 end,
         adopt_until = null,
         worker = excluded.worker, lease_expires_at = excluded.lease_expires_at,

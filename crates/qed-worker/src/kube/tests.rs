@@ -153,6 +153,8 @@ struct FakeCluster {
     /// The most memory a step Job may have: one whose limit is above it is refused for room, as
     /// when no node had that much free (`true`) or a quota had no room (`false`).
     no_room_above: Mutex<Option<(u64, bool)>>,
+    /// How long deleting a Job and waiting until it is gone takes.
+    remove_takes: Mutex<Duration>,
 }
 
 /// A kept step Job: its spec and, once it ended, its exit code and log.
@@ -502,6 +504,8 @@ impl Cluster for FakeCluster {
             .collect())
     }
     async fn remove_job(&self, name: &str) -> anyhow::Result<()> {
+        let takes = *self.remove_takes.lock().unwrap();
+        tokio::time::sleep(takes).await;
         self.delete_job(name).await
     }
     async fn job_ended(&self, name: &str) -> anyhow::Result<bool> {
@@ -567,6 +571,7 @@ fn setup_with(
         kept: Mutex::default(),
         held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -618,6 +623,7 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         kept: Mutex::default(),
         held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -647,6 +653,14 @@ fn ended_with_128(reason: Option<&str>) -> Outcome {
     ))
     .unwrap();
     cluster::outcome_of(&pod, 0, true)
+}
+
+/// Take up the run in `dir` as the `generation`th worker to run it, under the fence of a lease
+/// claimed just now.
+async fn take_up(exec: &KubeExecutor, dir: &Path, generation: u32) -> anyhow::Result<Adopted> {
+    let fence = Fence::new(120);
+    exec.fence(dir, fence.clone())?;
+    exec.adopt(dir, generation, &fence).await
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -3112,6 +3126,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         kept: Mutex::default(),
         held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {

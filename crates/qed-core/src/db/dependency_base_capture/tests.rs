@@ -164,7 +164,7 @@ impl Fixture {
         pair.external_id = anchor.input.id.to_string();
         let a = a.seal()?;
         let mut tx = pool.begin().await?;
-        assert!(jobs::lock_running(&mut tx, anchor.job, "capture-worker").await?);
+        assert!(jobs::lock_running(&mut tx, anchor.job, "capture-worker", None).await?);
         let recorded =
             record::record(&mut tx, anchor.run, Some(anchor.input), None, &a, &[], &[]).await?;
         assert!(jobs::complete(&mut *tx, anchor.job, "capture-worker").await?);

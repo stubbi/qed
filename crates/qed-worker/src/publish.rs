@@ -55,7 +55,7 @@ where
     // Renew the lease until the job is done: the check, its record, and the decisions of every
     // item, which take a transaction per page. Every way out of this function stops the renewal,
     // a panic included.
-    let lease = Leases::renew(app, &[job.id]);
+    let lease = Leases::renew(app, &[job]);
     // Every job asks, whatever the source's state: `begin_check` is what queues again a source
     // refused for what GitHub showed, and what takes up again an item asked for again since its
     // refusal. A source that is not queued answers `Settled`.

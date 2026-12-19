@@ -365,6 +365,31 @@ pub async fn abandon(pool: &PgPool, run: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Abandon the running run `run` of `job` while the job is still running under the claim of
+/// `locked_at` (`jobs::Job::locked_at`; `None` abandons it as [`abandon`] does). A run taken up
+/// (ADR 0053) may be another claim's by now: one whose lease ran out leaves it as it is, to the
+/// claim that has it or to the lease reaper.
+pub async fn abandon_claimed(
+    pool: &PgPool,
+    run: Uuid,
+    job: Uuid,
+    locked_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "update runs set state = 'abandoned', finished_at = now(), updated_at = now()
+         where id = $1 and state = 'running'
+           and ($3::timestamptz is null
+                or exists (select 1 from jobs j where j.id = $2 and j.state = 'running'
+                             and j.locked_at = $3))",
+    )
+    .bind(run)
+    .bind(job)
+    .bind(locked_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Live log text of a step, from `after` (exclusive), for the site.
 pub async fn live_log(
     pool: &PgPool,

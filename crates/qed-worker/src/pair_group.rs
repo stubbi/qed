@@ -124,7 +124,7 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
         return Ok(());
     };
     let pair = group_pair(app, &inspected).await;
-    let Some(prepared) = verify::create(app, lead, inspected).await? else {
+    let Some(prepared) = verify::create(app, lead, inspected, None).await? else {
         return Ok(());
     };
     let Some(pair) = pair else {
@@ -185,7 +185,7 @@ async fn follower(app: &App, job: jobs::Job, group: Uuid) -> Option<Member<'_>> 
         put_back(app, &job, group, "it cannot run in a pair group").await;
         return None;
     };
-    match verify::create(app, &job, inspected).await {
+    match verify::create(app, &job, inspected, None).await {
         Ok(Some(prepared)) => Some(Member {
             job,
             prepared,
@@ -201,9 +201,10 @@ async fn follower(app: &App, job: jobs::Job, group: Uuid) -> Option<Member<'_>> 
 
 /// Run a prepared job alone, as `verify::run_alone` does.
 async fn alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
-    let r = Box::pin(verify::run_created(app, job, p)).await;
+    let lease = verify::Leases::renew(app, &[job]);
+    let r = Box::pin(verify::run_created(app, job, p, &lease)).await;
     if r.is_err() {
-        runs::abandon(&app.pool, p.run_id).await?;
+        p.abandon(app, job).await?;
     }
     r
 }
@@ -396,7 +397,8 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
         }
     };
     let ids: Vec<Uuid> = members.iter().map(|m| m.job.id).collect();
-    let leases = Leases::renew(app, &ids);
+    let held: Vec<&jobs::Job> = members.iter().map(|m| &m.job).collect();
+    let leases = Leases::renew(app, &held);
     let s = &app.config.pair_groups;
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let sending = SendBack::new(ids, &app.sent_alone);
@@ -577,7 +579,15 @@ async fn fail(app: &App, job: &jobs::Job, run: Option<Uuid>, error: &anyhow::Err
     {
         tracing::error!(error = %e, "abandoning a member's run failed");
     }
-    if let Err(e) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+    if let Err(e) = jobs::fail(
+        &app.pool,
+        job.id,
+        &app.config.worker_id,
+        job.locked_at,
+        &error,
+    )
+    .await
+    {
         tracing::error!(error = %e, "recording a member's failure failed");
     }
 }
