@@ -177,16 +177,8 @@ pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn Transp
 }
 
 enum ClaimPolicy {
-    Fixed {
-        class: String,
-        slots: usize,
-    },
+    Fixed { class: String, slots: usize },
     Elastic(jobs::ElasticClasses),
-    /// The interactive lane (`crate::lane`): only the checks a person waits for, within the lane's
-    /// room, woken by the worker's listener.
-    Interactive {
-        slots: usize,
-    },
 }
 
 /// Take and run jobs within the configured local slot count and the latest
@@ -201,17 +193,13 @@ async fn job_loop(
     wake: Option<Arc<tokio::sync::Notify>>,
 ) {
     let slots = match &policy {
-        ClaimPolicy::Fixed { slots, .. } | ClaimPolicy::Interactive { slots } => *slots,
+        ClaimPolicy::Fixed { slots, .. } => *slots,
         ClaimPolicy::Elastic(classes) => classes.total_slots(),
     };
     let name = match &policy {
         ClaimPolicy::Fixed { class, .. } => format!("jobs-{class}"),
         ClaimPolicy::Elastic(_) => "jobs-elastic".to_string(),
-        ClaimPolicy::Interactive { .. } => "jobs-interactive".to_string(),
     };
-    // With the lane on, the batch loops take only batch work, within what the room leaves after
-    // the lane's runs (`lane::split`).
-    let lane_runs = app.config.interactive.runs;
     let mut running = JoinSet::new();
     let kinds = vec![
         "verify".to_string(),
@@ -238,70 +226,33 @@ async fn job_loop(
         if *stop.borrow() {
             break;
         }
-        let lease = *room.borrow();
-        let (batch_budget, lane_budget) = crate::lane::split(lease, lane_runs);
-        let budget = if lane_runs > 0 {
-            batch_budget
-        } else {
-            lease.budget()
-        };
+        // Room held for checks is never batch work's (`lane::split`).
+        let (budget, for_checks) =
+            crate::lane::split(*room.borrow(), app.config.interactive.reserved);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
-            ClaimPolicy::Fixed { class, .. } if lane_runs > 0 => jobs::claim_batch_within(
+            ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 std::slice::from_ref(class),
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|job| job.map(|job| (job, false))),
-            ClaimPolicy::Fixed { class, .. } => jobs::claim_within(
-                &app.pool,
-                &app.config.worker_id,
-                &kinds,
-                std::slice::from_ref(class),
-                app.config.lease_secs,
-                budget,
-            )
-            .await
-            .map(|job| job.map(|job| (job, false))),
-            ClaimPolicy::Elastic(classes) if lane_runs > 0 => jobs::claim_elastic_batch(
+            ClaimPolicy::Elastic(classes) => jobs::claim_elastic_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 classes,
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
-            ClaimPolicy::Elastic(classes) => jobs::claim_elastic(
-                &app.pool,
-                &app.config.worker_id,
-                &kinds,
-                classes,
-                app.config.lease_secs,
-                budget,
-            )
-            .await
-            .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
-            ClaimPolicy::Interactive { .. } => jobs::claim_interactive(
-                &app.pool,
-                &app.config.worker_id,
-                app.config.lease_secs,
-                lane_budget,
-            )
-            .await
-            .map(|claim| {
-                claim.map(|claim| {
-                    crate::lane::claimed(claim.waited_ms);
-                    tracing::debug!(job = %claim.job.id, waited_ms = claim.waited_ms,
-                        "the interactive lane claimed a check");
-                    (claim.job, false)
-                })
-            }),
         };
         let delay = match claimed {
             Ok(Some((job, borrowed))) => {
@@ -325,7 +276,7 @@ async fn job_loop(
                 std::future::pending::<()>().await;
             }
         };
-        // The lane wakes when a check is queued; the delay is its fallback.
+        // A new check wakes the loop; the delay is the fallback.
         let woken = async {
             match &wake {
                 Some(wake) => wake.notified().await,
@@ -337,7 +288,7 @@ async fn job_loop(
             _ = stop.changed() => break,
             _ = room_changed => {}
             _ = woken => {}
-            Some(result) = running.join_next(), if !matches!(policy, ClaimPolicy::Fixed { .. }) && !running.is_empty() => report_job_exit(result),
+            Some(result) = running.join_next(), if matches!(policy, ClaimPolicy::Elastic(_)) && !running.is_empty() => report_job_exit(result),
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -480,6 +431,13 @@ fn take_jobs_reading(
             stop.clone(),
         ));
     }
+    // Each job loop claims verify jobs, so a new check wakes each (ADR 0055, decision 1).
+    let mut wakes = vec![];
+    let mut wake = || {
+        let w = Arc::new(tokio::sync::Notify::new());
+        wakes.push(w.clone());
+        Some(w)
+    };
     if let Some(classes) = &app.config.elastic_classes {
         if classes.total_slots() > 0 {
             loops.spawn(job_loop(
@@ -488,7 +446,7 @@ fn take_jobs_reading(
                 stop.clone(),
                 cancel.clone(),
                 rooms.clone(),
-                None,
+                wake(),
             ));
         }
     } else {
@@ -503,32 +461,15 @@ fn take_jobs_reading(
                     stop.clone(),
                     cancel.clone(),
                     rooms.clone(),
-                    None,
+                    wake(),
                 ));
             }
         }
     }
-    // The interactive lane: one loop with the lane's runs as its slots, and one listener that
-    // wakes it (ADR 0055, decision 1).
-    let lane_runs = app.config.interactive.runs;
-    if lane_runs > 0 {
+    // One listener per worker wakes them.
+    if !wakes.is_empty() {
         crate::lane::describe_metrics();
-        let wake = Arc::new(tokio::sync::Notify::new());
-        loops.spawn(crate::lane::listen(
-            app.pool.clone(),
-            wake.clone(),
-            stop.clone(),
-        ));
-        loops.spawn(job_loop(
-            app.clone(),
-            ClaimPolicy::Interactive {
-                slots: lane_runs as usize,
-            },
-            stop.clone(),
-            cancel.clone(),
-            rooms.clone(),
-            Some(wake),
-        ));
+        loops.spawn(crate::lane::listen(app.pool.clone(), wakes, stop.clone()));
     }
     if let Some(rt) = &app.library_replay {
         loops.spawn(crate::library_replay::replay_loop(
@@ -540,7 +481,7 @@ fn take_jobs_reading(
     }
     loops.spawn(release_other_holds(app.clone()));
     tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(),
-        interactive_runs = lane_runs, "taking jobs");
+        reserved_for_checks = app.config.interactive.reserved, "taking jobs");
     loops
 }
 
@@ -1454,15 +1395,16 @@ mod tests {
         assert!(attempts.iter().all(|n| *n == 0));
     }
 
-    /// A worker on a quota of `runs` volumes whose steps never finish, with `lane` interactive runs,
-    /// `batch` queued batch pairs (class M, a slot each) and a slot for class S. Waits until the
-    /// batch loops fill the room the lane leaves them.
+    /// A worker with the elastic claim of production on a quota of `runs` volumes whose steps never
+    /// finish, `held` runs held for checks, `batch` queued batch pairs (class M) and `classes`.
+    /// Waits until batch work fills what the room leaves it.
     async fn lane_fixture(
         pool: &sqlx::PgPool,
         root: &Path,
         runs: i64,
-        lane: u32,
+        held: u32,
         batch: usize,
+        classes: &str,
     ) -> (
         Arc<App>,
         JoinSet<()>,
@@ -1480,9 +1422,10 @@ mod tests {
             root,
             Arc::new(Stuck),
             Some(Arc::new(kube.unwrap())),
-            &format!("M={batch},S=1"),
+            classes,
         );
-        app.config.interactive.runs = lane;
+        app.config.elastic_classes = Some(jobs::ElasticClasses::new(&app.config.classes).unwrap());
+        app.config.interactive.reserved = held;
         let app = Arc::new(app);
         for n in 0..batch {
             crate::testing::pair(pool, &format!("batch:{n}")).await;
@@ -1490,14 +1433,16 @@ mod tests {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let loops = take_jobs(&app, stopped, cancelled);
-        let batch_room = (runs - i64::from(lane)).min(batch as i64);
+        let batch_room = (runs - i64::from(held)).min(batch as i64);
         tokio::time::timeout(Duration::from_secs(10), async {
             while running_in(pool, "priority >= 0").await < batch_room {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the batch loop fills its room");
+        .expect("batch work fills its part of the room");
+        // The listener has started; 200 ms let it LISTEN before the first check.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         (app, loops, stop, cancel)
     }
 
@@ -1543,65 +1488,82 @@ mod tests {
             .unwrap();
     }
 
-    /// ADR 0055, decision 1. Before: a check goes first in the queue (#319), but the loops look
-    /// every 2 s, and once batch runs that take hours fill the room, a check waits for one of them
-    /// to end.
-    #[tokio::test]
-    async fn without_the_lane_a_check_waits_for_the_poll_and_for_batch_work() {
-        let Some(pool) = crate::testing::pool().await else {
-            eprintln!("DATABASE_URL not set; skipped");
-            return;
-        };
-        let root = tempfile::Builder::new()
-            .prefix("qed-lane-")
-            .tempdir_in("/var/tmp")
-            .unwrap();
-        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 5, 0, 4).await;
-        let waited = claimed_after(&pool, "check:0", Duration::from_secs(3)).await;
-        eprintln!("lane off, room for one more run: check claimed after {waited:?}");
-        assert!(waited.is_some(), "the S loop claims it on its next look");
-        let waited = claimed_after(&pool, "check:1", Duration::from_secs(3)).await;
-        eprintln!("lane off, room full of batch runs: check claimed after {waited:?}");
-        assert_eq!(waited, None, "no run ended, so no check may start");
-        stop_fixture(&pool, &app, loops, stop, cancel).await;
-    }
-
-    /// ADR 0055, decision 1. After: the lane keeps its runs while batch work fills the rest, and
-    /// its listener wakes it for each check, well before the 2 s poll would.
-    #[tokio::test]
-    async fn the_lane_claims_a_check_within_milliseconds_while_batch_work_fills_its_room() {
-        let Some(pool) = crate::testing::pool().await else {
-            eprintln!("DATABASE_URL not set; skipped");
-            return;
-        };
-        let root = tempfile::Builder::new()
-            .prefix("qed-lane-")
-            .tempdir_in("/var/tmp")
-            .unwrap();
-        let lane = 6;
-        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 10, lane, 8).await;
-        // The listener has started; a wait of 200 ms lets it LISTEN before the first check.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    /// Checks queued one by one, away from the 2 s poll's phase, and how long each waited for its
+    /// claim; the median.
+    async fn checks_claimed(pool: &sqlx::PgPool, n: usize) -> (Vec<Duration>, Duration) {
         let mut waits = vec![];
-        for n in 0..lane {
-            let waited = claimed_after(&pool, &format!("check:{n}"), Duration::from_secs(5))
+        for i in 0..n {
+            let waited = claimed_after(pool, &format!("check:{i}"), Duration::from_secs(5))
                 .await
-                .expect("the lane claims a check while it has room");
+                .expect("a free run takes a check");
             waits.push(waited);
-            // Away from the 2 s poll's phase, so that the poll does not claim them in a row.
             tokio::time::sleep(Duration::from_millis(330)).await;
         }
         let mut sorted = waits.clone();
         sorted.sort();
         let median = sorted[sorted.len() / 2];
-        eprintln!(
-            "lane on, room full of batch runs: checks claimed after {:?} (median {median:?})",
-            waits
-        );
+        (waits, median)
+    }
+
+    /// ADR 0055, decision 1, with no room held (the default): checks borrow the slots batch work
+    /// leaves, as #319 decided, and the listener wakes the loop for each, well before the 2 s poll
+    /// that claimed them before. Once the room is full, a check waits for a run to end.
+    #[tokio::test]
+    async fn a_free_run_takes_a_check_within_milliseconds() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        // Batch work's class reservation of 4 leaves 6 of the 10 runs free.
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6").await;
+        let (waits, median) = checks_claimed(&pool, 6).await;
+        eprintln!("no room held, free runs: checks claimed after {waits:?} (median {median:?})");
         assert!(median < Duration::from_millis(300), "{waits:?}");
         assert_eq!(running_in(&pool, "priority >= 0").await, 4);
-        assert_eq!(running_in(&pool, "priority < 0").await, i64::from(lane));
-        // A full lane waits for its own runs, not for batch room.
+        assert_eq!(running_in(&pool, "priority < 0").await, 6);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None,
+            "no run ended"
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// With room held for checks, batch work fills only the rest, and a check takes a held run at
+    /// once. Without, batch work fills the room and a check waits for a batch run to end: no slot
+    /// is kept empty for checks (#319).
+    #[tokio::test]
+    async fn held_room_takes_a_check_while_batch_work_fills_the_rest() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2").await;
+        let waited = claimed_after(&pool, "check:unheld", Duration::from_secs(3)).await;
+        eprintln!("no room held, batch work fills the room: check claimed after {waited:?}");
+        assert_eq!(waited, None, "no batch run ended");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 5);
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let pool = crate::testing::pool().await.unwrap();
+        let (app, loops, stop, cancel) = lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2").await;
+        let (waits, median) = checks_claimed(&pool, 2).await;
+        eprintln!("2 of 5 runs held: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 3);
+        assert_eq!(running_in(&pool, "priority < 0").await, 2);
         assert_eq!(
             claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
             None

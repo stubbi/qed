@@ -1,5 +1,5 @@
-//! The interactive lane against production's shape: about 7,900 queued batch jobs, a room of three
-//! runs that batch work fills, and checks that arrive meanwhile.
+//! Checks against production's shape: about 7,900 queued batch jobs, a room of three runs that
+//! batch work fills, and checks that arrive meanwhile; with room held for checks and without.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -11,13 +11,18 @@ use uuid::Uuid;
 
 use super::*;
 use crate::db::jobs::{
-    ElasticClasses, INTERACTIVE_PRIORITY, NewJob, claim_elastic_batch, complete, enqueue,
+    ElasticClasses, INTERACTIVE_PRIORITY, Job, NewJob, claim_elastic_reserving,
+    claim_within_reserving, complete, enqueue,
 };
 
 fn kinds() -> Vec<String> {
     ["verify", "sweep", "ingest", "publish"]
         .map(String::from)
         .to_vec()
+}
+
+fn classes() -> Vec<String> {
+    ["S", "M", "L"].map(String::from).to_vec()
 }
 
 fn production() -> ElasticClasses {
@@ -52,106 +57,87 @@ async fn check(pool: &PgPool) -> Uuid {
     enqueue(pool, job).await.unwrap()
 }
 
-async fn state(pool: &PgPool, id: Uuid) -> String {
-    sqlx::query_scalar("select state from jobs where id = $1")
-        .bind(id)
-        .fetch_one(pool)
+/// A claim of every class within a room of `room` runs, `held` of them for checks.
+async fn claim(pool: &PgPool, room: i64, held: i64) -> Option<Job> {
+    claim_within_reserving(pool, "w", &kinds(), &classes(), 60, Some(room), held)
         .await
         .unwrap()
 }
 
-/// With batch work filling its room and 7,900 batch jobs queued, a check is claimed by the lane at
-/// once; no batch claim ever takes a check, and the lane never takes batch work. Each side counts
-/// only its own runs against its own room.
+fn is_check(job: &Option<Job>) -> bool {
+    job.as_ref().is_some_and(|j| j.payload.get("via").is_some())
+}
+
+/// Room held for checks is never batch work's; a check still borrows a slot batch work leaves, by
+/// the rules of #319; and zero holds nothing.
 #[tokio::test]
-async fn the_lane_and_batch_work_never_take_each_others_room() {
+async fn room_held_for_checks_is_never_taken_by_batch_work() {
     let Some(pool) = crate::db::testdb::pool().await else {
         return;
     };
     backlog(&pool, "M", 7_000).await;
     backlog(&pool, "S", 900).await;
-    // Batch work fills a batch room of 3.
-    for _ in 0..3 {
-        let job = claim_batch_within(&pool, "w", &kinds(), &["M".into()], 60, Some(3))
-            .await
-            .unwrap()
-            .expect("batch work is claimed within its room");
-        assert!(job.payload.get("via").is_none());
+    // A room of 3 with 1 held: batch work takes 2.
+    let mut batch = vec![];
+    for _ in 0..2 {
+        let job = claim(&pool, 3, 1).await;
+        assert!(job.is_some() && !is_check(&job), "{job:?}");
+        batch.push(job.unwrap().id);
     }
-    assert!(
-        claim_batch_within(&pool, "w", &kinds(), &["M".into()], 60, Some(3))
-            .await
-            .unwrap()
-            .is_none(),
-        "the batch room is full"
-    );
-    let first = check(&pool).await;
-    let second = check(&pool).await;
-    // A batch claim never takes a check, not even with room and no batch work of its class.
-    assert!(
-        claim_batch_within(&pool, "w", &kinds(), &["L".into()], 60, Some(10))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let elastic = claim_elastic_batch(&pool, "w", &kinds(), &production(), 60, Some(10))
-        .await
-        .unwrap()
-        .expect("the elastic batch claim takes batch work");
-    assert!(
-        elastic.job.payload.get("via").is_none(),
-        "{:?}",
-        elastic.job
-    );
-    assert_eq!(state(&pool, first).await, "queued");
-    // The lane takes the oldest check though batch work fills its room, and only within its own.
-    let taken = claim_interactive(&pool, "lane", 60, Some(1))
-        .await
-        .unwrap()
-        .expect("the lane takes a check");
-    assert_eq!(taken.job.id, first);
-    assert!(
-        taken.waited_ms >= 0 && taken.waited_ms < 60_000,
-        "{taken:?}"
-    );
-    assert!(
-        claim_interactive(&pool, "lane", 60, Some(1))
-            .await
-            .unwrap()
-            .is_none(),
-        "the lane's room of 1 is full"
-    );
-    // A running check holds no batch room: batch work still has its 3 runs plus the elastic one.
-    let batch_running: i64 = sqlx::query_scalar(BATCH_RUNNING)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(batch_running, 4);
-    let lane_running: i64 = sqlx::query_scalar(LANE_RUNNING)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(lane_running, 1);
-    assert!(complete(&pool, first, "lane").await.unwrap());
-    let next = claim_interactive(&pool, "lane", 60, Some(1))
-        .await
-        .unwrap()
-        .expect("the next check takes the freed place");
-    assert_eq!(next.job.id, second);
-    // With nothing interactive queued, the lane takes nothing, whatever batch work waits.
-    assert!(complete(&pool, second, "lane").await.unwrap());
-    assert!(
-        claim_interactive(&pool, "lane", 60, Some(5))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(claim(&pool, 3, 1).await.is_none(), "the third run is held");
+    // Holding none, the same claim lends it to batch work, as #319 does.
+    let lent = claim(&pool, 3, 0).await;
+    assert!(lent.is_some() && !is_check(&lent), "{lent:?}");
+    assert!(complete(&pool, lent.unwrap().id, "w").await.unwrap());
+    // A check takes the held run though batch work waits, and the room is then full.
+    let (first, second) = (check(&pool).await, check(&pool).await);
+    assert_eq!(claim(&pool, 3, 1).await.map(|j| j.id), Some(first));
+    assert!(claim(&pool, 3, 1).await.is_none(), "the room is full");
+    // A batch run ends: the next check borrows its slot first, as without held room.
+    assert!(complete(&pool, batch[0], "w").await.unwrap());
+    assert_eq!(claim(&pool, 3, 1).await.map(|j| j.id), Some(second));
+    // A check ends: with no check waiting, batch work takes the slot within its part.
+    assert!(complete(&pool, first, "w").await.unwrap());
+    let next = claim(&pool, 3, 1).await;
+    assert!(next.is_some() && !is_check(&next), "{next:?}");
+    assert!(claim(&pool, 3, 1).await.is_none());
 }
 
-/// The lane's claim and its count read only the few interactive jobs, never the batch backlog or
-/// the jobs that ended.
+/// The elastic claim, which production runs, holds room for checks the same way.
 #[tokio::test]
-async fn the_lanes_claim_reads_no_backlog() -> anyhow::Result<()> {
+async fn the_elastic_claim_holds_room_for_checks_too() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    backlog(&pool, "M", 7_000).await;
+    backlog(&pool, "S", 900).await;
+    let elastic = |held: i64| {
+        let pool = pool.clone();
+        async move {
+            claim_elastic_reserving(&pool, "w", &kinds(), &production(), 60, Some(3), held)
+                .await
+                .unwrap()
+                .map(|c| c.job)
+        }
+    };
+    for _ in 0..2 {
+        let job = elastic(1).await;
+        assert!(job.is_some() && !is_check(&job), "{job:?}");
+    }
+    assert!(elastic(1).await.is_none(), "the third run is held");
+    let first = check(&pool).await;
+    assert_eq!(elastic(1).await.map(|j| j.id), Some(first));
+    assert!(elastic(1).await.is_none(), "the room is full");
+    assert!(complete(&pool, first, "w").await.unwrap());
+    // Holding none, batch work takes the third run, as #319 does.
+    let lent = elastic(0).await;
+    assert!(lent.is_some() && !is_check(&lent), "{lent:?}");
+}
+
+/// The claim of a check alone, which runs while the rest of the room is held, reads only the few
+/// interactive jobs, never the batch backlog or the checks that ended.
+#[tokio::test]
+async fn the_claim_of_a_check_alone_reads_no_backlog() -> anyhow::Result<()> {
     let Some(pool) = crate::db::testdb::pool().await else {
         return Ok(());
     };
@@ -167,25 +153,23 @@ async fn the_lanes_claim_reads_no_backlog() -> anyhow::Result<()> {
         check(&pool).await;
     }
     sqlx::query("analyze jobs").execute(&pool).await?;
-    for (name, sql, binds) in [
-        ("claim", CLAIM_INTERACTIVE, true),
-        ("lane count", LANE_RUNNING, false),
-        ("batch count", BATCH_RUNNING, false),
-    ] {
-        let mut tx = pool.begin().await?;
-        let explain = format!("explain (analyze, buffers, format json) {sql}");
-        let mut q = sqlx::query_scalar::<_, Value>(&explain);
-        if binds {
-            q = q.bind("w").bind(60.0);
-        }
-        let plan = q.fetch_one(&mut *tx).await?;
-        let root = &plan[0]["Plan"];
-        let buffers = root["Shared Hit Blocks"].as_u64().unwrap_or(0)
-            + root["Shared Read Blocks"].as_u64().unwrap_or(0);
-        eprintln!("lane {name}: {buffers} shared blocks");
-        assert!(buffers < 100, "{name}: {buffers} blocks: {plan}");
-        tx.rollback().await?;
-    }
+    let mut tx = pool.begin().await?;
+    let plan: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, buffers, format json) {}",
+        super::super::CLAIM_INTERACTIVE
+    ))
+    .bind("w")
+    .bind(kinds())
+    .bind(60.0)
+    .bind(classes())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    let root = &plan[0]["Plan"];
+    let buffers = root["Shared Hit Blocks"].as_u64().unwrap_or(0)
+        + root["Shared Read Blocks"].as_u64().unwrap_or(0);
+    eprintln!("claim of a check alone: {buffers} shared blocks");
+    assert!(buffers < 100, "{buffers} blocks: {plan}");
     Ok(())
 }
 
@@ -216,7 +200,7 @@ async fn heard(l: &mut PgListener, id: Uuid, within: Duration) -> Option<Duratio
 /// that raises a draft's batch job, a retry that queues it again. A lease's renewal, batch work and
 /// a job that is not queued announce nothing.
 #[tokio::test]
-async fn a_queued_check_is_announced_to_the_lane() {
+async fn a_queued_check_is_announced() {
     let Some(pool) = crate::db::testdb::pool().await else {
         return;
     };
@@ -225,7 +209,7 @@ async fn a_queued_check_is_announced_to_the_lane() {
     let latency = heard(&mut l, id, Duration::from_secs(5))
         .await
         .expect("a new check is announced");
-    eprintln!("lane notification after commit: {latency:?}");
+    eprintln!("notification after commit: {latency:?}");
     // Batch work, and a check raised from it as a resend does.
     let batch = enqueue(&pool, NewJob::new("verify", json!({"via": "native"})))
         .await
@@ -243,11 +227,11 @@ async fn a_queued_check_is_announced_to_the_lane() {
         .unwrap();
     assert!(heard(&mut l, batch, Duration::from_secs(5)).await.is_some());
     // Claimed, renewed and ended: nothing; queued again after a fault: announced.
-    let job = claim_interactive(&pool, "w", 60, None)
+    // Class S: the raised job is class M, and #319's order puts M first at equal priority.
+    let job = claim_within_reserving(&pool, "w", &kinds(), &["S".into()], 60, Some(1), 1)
         .await
         .unwrap()
-        .unwrap()
-        .job;
+        .unwrap();
     assert_eq!(job.id, id);
     assert!(
         crate::db::jobs::heartbeat(&pool, id, "w", 60)
@@ -322,8 +306,8 @@ async fn what_a_person_follows_is_announced() {
     .await
     .unwrap();
     assert!(heard(&mut l, c, Duration::from_millis(300)).await.is_none());
-    let claimed = claim_interactive(&pool, "w", 60, Some(1)).await.unwrap();
-    assert_eq!(claimed.map(|c| c.job.id), Some(job));
+    let claimed = claim(&pool, 1, 1).await;
+    assert_eq!(claimed.map(|c| c.id), Some(job));
     assert!(heard(&mut l, c, Duration::from_secs(5)).await.is_some());
     sqlx::query("update candidates set state = 'running' where id = $1")
         .bind(c)
@@ -369,9 +353,10 @@ async fn what_a_person_follows_is_announced() {
     assert!(heard(&mut l, c, Duration::from_secs(5)).await.is_some());
 }
 
-/// From the commit of a check to the lane's claim of it, with the lane's one listener: what a
-/// person waits before the run starts, when the lane has room. Before the lane, the same check
-/// waited for a batch run to end (`interactive_tests`) and for the next poll, up to 2 s.
+/// From the commit of a check to its claim, woken by the one listener a worker holds: what a
+/// person waits before the run starts, when a run is free for the check. Before, the same check
+/// waited for the next poll, up to 2 s, and with no room held, for a batch run to end once batch
+/// work filled the room (`interactive_tests`).
 #[tokio::test]
 async fn a_check_is_claimed_within_milliseconds_of_its_commit() {
     let Some(pool) = crate::db::testdb::pool().await else {
@@ -385,18 +370,16 @@ async fn a_check_is_claimed_within_milliseconds_of_its_commit() {
         let id = check(&pool).await;
         let committed = started.elapsed();
         assert!(heard(&mut l, id, Duration::from_secs(5)).await.is_some());
-        let claim = claim_interactive(&pool, "w", 60, Some(1))
-            .await
-            .unwrap()
-            .expect("the lane has room");
-        assert_eq!(claim.job.id, id);
+        // One run, held for checks: batch work's turn cannot take it.
+        let claim = claim(&pool, 1, 1).await.expect("the held run is free");
+        assert_eq!(claim.id, id);
         took.push(started.elapsed().saturating_sub(committed));
         assert!(complete(&pool, id, "w").await.unwrap());
     }
     took.sort();
     let (p50, p95) = (took[took.len() / 2], took[took.len() * 95 / 100]);
     eprintln!(
-        "lane: commit to claim p50 {p50:?}, p95 {p95:?}, max {:?}",
+        "commit to claim p50 {p50:?}, p95 {p95:?}, max {:?}",
         took[took.len() - 1]
     );
     assert!(p50 < Duration::from_millis(500), "{took:?}");
