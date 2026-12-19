@@ -36,6 +36,10 @@ pub(crate) struct FakeSlots {
     pub wrong_exit: AtomicBool,
     /// Refuse every attach.
     pub no_attach: AtomicBool,
+    /// Never schedule a pod: it stays Pending.
+    pub unscheduled: AtomicBool,
+    /// Slot pods another worker process left, listed with the fake's own.
+    pub left: Mutex<Vec<SlotPod>>,
 }
 
 impl FakeSlots {
@@ -93,7 +97,11 @@ impl SlotCluster for FakeSlots {
         Ok(())
     }
 
-    async fn running(&self, _: &str, _: Duration) -> anyhow::Result<()> {
+    async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
+        if self.unscheduled.load(Ordering::SeqCst) {
+            tokio::time::sleep(within).await;
+            anyhow::bail!("pod {name} is still Pending after {} s", within.as_secs());
+        }
         Ok(())
     }
 
@@ -165,6 +173,7 @@ impl SlotCluster for FakeSlots {
 
     async fn delete(&self, name: &str) -> anyhow::Result<()> {
         self.pods.lock().unwrap().remove(name);
+        self.left.lock().unwrap().retain(|p| p.name != name);
         self.deleted.lock().unwrap().push(name.to_string());
         Ok(())
     }
@@ -189,6 +198,7 @@ impl SlotCluster for FakeSlots {
                 phase: "Running".into(),
                 age_secs: 1,
             })
+            .chain(self.left.lock().unwrap().iter().cloned())
             .collect())
     }
 
@@ -627,6 +637,7 @@ fn settings_are_off_by_default_and_checked() {
     assert!((120..=280).contains(&picked), "{picked}");
     assert_eq!(some.chosen("other", "r1"), some.chosen("other", "r1"));
     assert!(Settings::from_vars(&vars("101")).is_err());
+    assert_eq!(s.pending_secs, 120);
     let bad_memory = |k: &str| (k == "QED_SLOT_MEMORY").then(|| "lots".to_string());
     assert!(Settings::from_vars(&bad_memory).is_err());
     // The admission policy admits a slot pod's deadline up to 3600 s.
@@ -681,6 +692,8 @@ fn a_slot_pod_is_what_the_admission_policy_admits() {
             .is_none_or(|v| v.as_array().unwrap().is_empty())
     );
     let c = &s["containers"][0];
+    // A container restart would give a used slot a fresh standard input.
+    assert!(c.get("restartPolicy").is_none() && c.get("restartPolicyRules").is_none());
     assert_eq!(c["stdin"], true);
     assert_eq!(c["stdinOnce"], true);
     assert_eq!(c["tty"], false);
@@ -837,4 +850,72 @@ async fn slots_leave_room_for_the_capped_runs() {
     slots.refill_once().await.unwrap();
     assert_eq!(slots.ready_in(&spec), 0);
     assert_eq!(cluster.deleted().len(), 1);
+}
+
+/// A slot pod that is not running within `QED_SLOT_PENDING_SECS` of its creation is deleted, and
+/// the next refill makes another: its `activeDeadlineSeconds` would never end it, since it counts
+/// from the pod's start.
+#[tokio::test]
+async fn a_slot_that_stays_pending_is_deleted_and_made_again() {
+    let cluster = Arc::new(FakeSlots::default());
+    cluster.unscheduled.store(true, Ordering::SeqCst);
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = Arc::new(Slots::new(
+        Settings {
+            pending_secs: 1,
+            ..settings()
+        },
+        pod_settings(),
+        cluster.clone(),
+        leases,
+        BTreeMap::new(),
+    ));
+    let p = plan("true");
+    let spec = slots.pool_of(&p);
+    assert!(slots.take(&spec).is_none(), "the pool is in use");
+    slots.refill_once().await.unwrap();
+    let first = loop {
+        if let Some(pod) = cluster.made().first() {
+            break pod.metadata.name.clone().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        cluster.deleted(),
+        vec![first.clone()],
+        "deleted once Pending too long"
+    );
+    assert_eq!(slots.ready_in(&spec), 0);
+    // Scheduled again: the refill makes another, which becomes ready.
+    cluster.unscheduled.store(false, Ordering::SeqCst);
+    warm(&slots, &p).await;
+    assert_eq!(cluster.made().len(), 2);
+    assert_ne!(
+        cluster.made()[1].metadata.name.as_deref(),
+        Some(first.as_str())
+    );
+}
+
+/// The refill deletes any slot pod Pending past the bound, also one another worker process left;
+/// one that is younger, or running, stays.
+#[tokio::test]
+async fn the_refill_deletes_pods_pending_past_the_bound() {
+    let cluster = Arc::new(FakeSlots::default());
+    let left = |name: &str, phase: &str, age_secs| SlotPod {
+        name: name.into(),
+        owner: Some("gone".into()),
+        phase: phase.into(),
+        age_secs,
+    };
+    *cluster.left.lock().unwrap() = vec![
+        left("qed-slot-pending-long", "Pending", 121),
+        left("qed-slot-pending-new", "Pending", 30),
+        left("qed-slot-running", "Running", 200),
+    ];
+    let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
+    assert_eq!(slots.settings.pending_secs, 120);
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.deleted(), vec!["qed-slot-pending-long".to_string()]);
 }

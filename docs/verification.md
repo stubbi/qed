@@ -1063,7 +1063,10 @@ is used, within the room the quotas leave for runs. Without `QED_MAX_RUNS` a slo
 the quotas leave room for it and for one run more. With it, a slot is made only where the last
 reading of the room (`room::room`, slots counted as left behind) still holds that many runs with
 the slot and those made since. A ready slot goes each round while a reading holds fewer, and none
-is made before the first reading.
+is made before the first reading. A slot pod not running within `QED_SLOT_PENDING_SECS` (120 s) of
+its creation is deleted and made again: its `activeDeadlineSeconds` counts from its start, so it
+would never end a pod that is not scheduled. The slot container has no `restartPolicy` of its own:
+a restarted container would give a used slot a fresh standard input.
 
 **The record.** A step a slot served has `sandbox: "slot:gvisor-qed"` and `outputs.slot` with the
 pool, the pod, the lease and its generation, and the times to ready, of the round trip and from exit

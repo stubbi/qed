@@ -93,6 +93,10 @@ pub struct Settings {
     /// `QED_SLOT_IDLE_SECS`: a pool no step asked for in this long keeps no ready slot. 900 by
     /// default.
     pub idle_secs: u64,
+    /// `QED_SLOT_PENDING_SECS`: a slot pod not running this long after its creation is deleted,
+    /// and the refill makes another. `activeDeadlineSeconds` counts from the pod's start only, so
+    /// it never ends a pod that is not scheduled. 120 by default, 10 to 600.
+    pub pending_secs: u64,
 }
 
 impl Default for Settings {
@@ -108,6 +112,7 @@ impl Default for Settings {
             cpu_secs: 30,
             max_age_secs: 600,
             idle_secs: 900,
+            pending_secs: 120,
         }
     }
 }
@@ -146,6 +151,7 @@ impl Settings {
             cpu_secs: number("QED_SLOT_CPU_SECS", d.cpu_secs, 3600)?.max(1),
             max_age_secs: number("QED_SLOT_MAX_AGE_SECS", d.max_age_secs, 86_400)?.max(60),
             idle_secs: number("QED_SLOT_IDLE_SECS", d.idle_secs, 86_400)?,
+            pending_secs: number("QED_SLOT_PENDING_SECS", d.pending_secs, 600)?.max(10),
         };
         anyhow::ensure!(
             settings.deadline_secs() <= MAX_DEADLINE_SECS,
@@ -938,7 +944,10 @@ impl Slots {
             let foreign = p.owner.as_deref() != Some(self.owner.as_str());
             // This process deletes its own slots once it read their end; what it could not delete
             // goes once no step can still be reading it.
-            if (foreign && (ended || p.age_secs > stale_secs))
+            // A pod not running by then may never be: its deadline counts from its start only.
+            let unstarted = p.phase == "Pending" && p.age_secs > self.settings.pending_secs;
+            if unstarted
+                || (foreign && (ended || p.age_secs > stale_secs))
                 || (!foreign && p.age_secs > stale_secs + DEADLINE_MARGIN_SECS)
             {
                 gone.push(p.name.clone());
@@ -1064,7 +1073,9 @@ impl Slots {
             let ready = async {
                 let pod = pod(&me.settings, &me.pods, &spec, &name, &me.owner)?;
                 me.cluster.create(&pod).await?;
-                me.cluster.running(&name, Duration::from_secs(300)).await
+                me.cluster
+                    .running(&name, Duration::from_secs(me.settings.pending_secs))
+                    .await
             }
             .await;
             let role = spec.role_kind().unwrap_or(RoleKind::Test);
