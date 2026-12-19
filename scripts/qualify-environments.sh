@@ -58,7 +58,8 @@ LEAN4LEAN_V4_35_0_COMMIT v4.35.0-core
 LEAN4LEAN_V4_35_0_READER_BASE v4.35.0-core
 LEAN4LEAN_V4_35_0_READER_SHA256 v4.35.0-core
 LEAN4LEAN_V4_35_0_SHA256 v4.35.0-core
-CON_LECHE_V4_35_0_COMMIT v4.35.0-core"
+CON_LECHE_V4_35_0_COMMIT v4.35.0-core
+CON_LECHE_V4_35_0_SHA256 v4.35.0-core"
 dockerfile=deploy/verify/Dockerfile
 # The value of the pin $1 in the Dockerfile at commit $2, empty when it has none.
 pin() { git show "$2:$dockerfile" 2>/dev/null | sed -n "s/^ARG $1=//p"; }

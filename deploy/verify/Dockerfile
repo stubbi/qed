@@ -143,19 +143,20 @@ RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build lean4lean; \
 # that Lean v4.35.0 ships is c11cd43's ancestor 67f0463, written for v4.35.0-rc3, and v4.37.1's is
 # b399852, written for v4.36.0; both are advisory there (docs/verification.md, "Kernels per
 # toolchain"). con-leche requires no package, so the build runs without a network after the
-# fetch, and prints the binary's SHA-256.
+# fetch, and stops unless the binary has the SHA-256 measured when a pin moved
+# (deploy/verify/keyed-binaries.sha256 names it too). The source is removed after the build.
 ARG CON_LECHE_V4_35_0_COMMIT=c11cd433a330e1e397172454553b684d471e725d
-WORKDIR /opt/con-leche/v4.35.0
-RUN git clone --quiet https://github.com/leanprover/con-leche /src/con-leche; \
-    cd /src/con-leche; \
+ARG CON_LECHE_V4_35_0_SHA256=2be093a3cc3f821a618376eedee603e4c8d57abad2744a3f4ede3bd4239be2ad
+WORKDIR /src/con-leche
+RUN git clone --quiet https://github.com/leanprover/con-leche .; \
     git checkout --quiet "${CON_LECHE_V4_35_0_COMMIT}"; \
     test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0; \
     test "$(tr -d ' \n' < lake-manifest.json | grep -o '"packages":\[[^]]*\]')" = '"packages":[]'
-RUN --network=none cd /src/con-leche; \
-    PATH="/opt/lean/v4.35.0/bin:$PATH" lake build con-leche; \
+RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build con-leche; \
     install -D -m 0755 .lake/build/bin/con-leche /opt/con-leche/v4.35.0/bin/con-leche; \
-    sha256sum /opt/con-leche/v4.35.0/bin/con-leche; \
+    echo "${CON_LECHE_V4_35_0_SHA256}  /opt/con-leche/v4.35.0/bin/con-leche" | sha256sum -c -; \
     rm -rf /src/con-leche
+WORKDIR /opt/con-leche/v4.35.0
 
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
