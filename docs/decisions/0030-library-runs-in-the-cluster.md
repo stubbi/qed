@@ -2,8 +2,8 @@
 
 Status: proposed, 7 Dec 2026; revised for #181. Runs the builds whose records ADR 0028 decides;
 ADR 0031 resolves the dependencies and delivers their files to steps and users. Builds on ADR
-0015, 0024, 0025 (decision 1) and ADR 0029 (#167, cited at 9befddb until it merges). The order of
-work is #175. No new infrastructure budget is authorized here.
+0015, 0024, 0025 (decision 1) and ADR 0029 (`docs/decisions/0029-waiting-for-room.md`, #167).
+The order of work is #175. No new infrastructure budget is authorized here.
 
 ## Context
 
@@ -104,6 +104,9 @@ work is #175. No new infrastructure budget is authorized here.
      first. Pods use the owner's login until cloud #279 merges.
    - stubbi/cloud guarantees changed, each named in its pull request: `docs/guarantees.md` lines 48
      (QED's holds), 53 (the step Jobs' class), 56 (each component's Secrets), 58 (the logins).
+   - Until the library worker exists, ADR 0048's root replay of the pinned library image runs in
+     `qed-worker serve`, beside user runs (#270; stubbi/qed#313 lets several roots run at once).
+     Each root is a run in `qed-verify` and takes one run's room from the job loops.
 3. **Namespace and classes.** Library Jobs run in `qed-library`, with its own quota, LimitRange,
    default-deny policies, and egress for `fetch:source`, a reviewed profile's `fetch:inputs`,
    `collect`, `seal` and `check:uploads` only. Each fetch profile has an allowlist. Build, replay,
