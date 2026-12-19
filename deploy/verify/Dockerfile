@@ -63,9 +63,10 @@ RUN for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}"; do \
       rm /tmp/lean.tar.zst; \
     done
 COPY deploy/lean /src/deploy/lean
-# lean4export at v4.33.0 for toolchains before v4.36; lean4lean at the last commit on v4.33.1.
+# lean4export at v4.33.0 for toolchains before v4.36; lean4lean at the last commit for v4.33, with
+# its fixes to inductive types (ba5cc53) and to the size of Nat numerals (8a3735a, stubbi/qed#298).
 ARG LEAN4EXPORT_COMMIT=15f6055e299ad5b89345e533cc2192f4cc00f659
-ARG LEAN4LEAN_COMMIT=61ff34ddcc852e9cec61a73f3e688b6b2011b78e
+ARG LEAN4LEAN_COMMIT=8a3735aa0b6674445a04ec48a75fdbdd3343020a
 RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export; \
     git -C /src/lean4export checkout --quiet "${LEAN4EXPORT_COMMIT}"; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
@@ -75,12 +76,13 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
 # It is not a kernel, and no environment descriptor selects it.
 RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-view-report.sh /opt/qed-view-report/v4.33.1; \
     sha256sum /opt/qed-view-report/v4.33.1/bin/qed-view-report
-# qed-lean4lean is lean4lean's Main.lean with QED's module lookup and one import for several modules
-# (deploy/lean/replay). Its replay is a copy of replayFromImports from Lean4Lean/Replay.lean, so the
-# build first checks that this file is the one the copy was made from. The build stops unless
-# qed-lean4lean replays the modules lean4lean does and gives every run the verdict lean4lean gives
-# with a process per module (docs/decisions/0022-module-lookup-without-a-scan.md,
-# 0026-kernel-replay-imports-once.md).
+# qed-lean4lean is lean4lean's Main.lean with QED's module lookup, one import for several modules
+# and the rule for a name a module's imports have (deploy/lean/replay). Its replay is a copy of
+# replayFromImports from Lean4Lean/Replay.lean, so the build first checks that this file is the one
+# the copy was made from. The build stops unless qed-lean4lean replays the modules lean4lean does
+# and gives every run the verdict lean4lean gives with a process per module, except where that rule
+# departs from it (docs/decisions/0022-module-lookup-without-a-scan.md,
+# 0026-kernel-replay-imports-once.md, deploy/lean/replay/same-verdicts.sh).
 WORKDIR /opt/lean4lean/v4.33.1
 RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
