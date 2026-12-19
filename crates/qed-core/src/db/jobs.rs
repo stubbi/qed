@@ -1908,6 +1908,7 @@ mod tests {
                         .bind(job)
                         .bind("w")
                         .bind("the store did not answer")
+                        .bind(None::<DateTime<Utc>>)
                         .fetch_one(&pool)
                         .await?
                 }
