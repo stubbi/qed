@@ -14,6 +14,10 @@ on:
         type: choice
         options: [full, smoke]
         default: full
+      start:
+        description: the first sample index to measure
+        type: string
+        default: '0'
   push:
     branches-ignore: [main]
     paths:
@@ -35,6 +39,11 @@ env:
   # The commit of the 66,260-pair Left to Solve batch (ADR 0045).
   OMA_COMMIT: 44812125158ab5f428fa97e5b8f7c693a711495a
   MODE: ${{ inputs.mode || (contains(github.event.head_commit.message, '[smoke]') && 'smoke') || 'full' }}
+  # On a push, skip the 100 sample pairs that run 50543049871 measured: it lost its runner before
+  # the upload, and its log holds their kernel times and delta sizes. ALSO lists the pairs below
+  # START that it did not finish.
+  START: ${{ github.event_name == 'workflow_dispatch' && inputs.start || '116' }}
+  ALSO: ${{ github.event_name != 'workflow_dispatch' && '67,71,75,79,83,87,91,95,99,103,107,108,111,112,114,115' || '' }}
 
 jobs:
   # The whole cohort from the repository: pairs, import sets and the sample's sources. No Lean.
@@ -55,13 +64,13 @@ jobs:
       - id: plan
         name: Plan the shards
         run: |
-          # One shard: pulling the library costs a runner about 14 minutes, so one runner that
-          # builds for 65 minutes measures the most pairs within about two hours of runner time.
+          # One shard: pulling the library costs a runner 8 to 12 minutes, so one runner that
+          # builds for 45 minutes measures the most pairs within about two hours of runner time.
           echo 'shards=[0]' >> "$GITHUB_OUTPUT"
           if [[ "$MODE" == smoke ]]; then
             echo 'want=24' >> "$GITHUB_OUTPUT"; echo 'minutes=8' >> "$GITHUB_OUTPUT"
           else
-            echo 'want=1000' >> "$GITHUB_OUTPUT"; echo 'minutes=65' >> "$GITHUB_OUTPUT"
+            echo 'want=1000' >> "$GITHUB_OUTPUT"; echo 'minutes=45' >> "$GITHUB_OUTPUT"
           fi
       - name: What QED's public API shows of its runs
         run: python3 scripts/bench/check-only/bench.py discover --out "$RUNNER_TEMP/cohort"
@@ -84,7 +93,7 @@ jobs:
   pairs:
     needs: cohort
     runs-on: ubuntu-24.04
-    timeout-minutes: 135
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -120,12 +129,26 @@ jobs:
         run: |
           python3 scripts/bench/check-only/bench.py graph --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work
-      - name: Build, export and check the pairs
-        timeout-minutes: 75
+      - name: Keep the runner's own processes out of the kernel's OOM choice
         run: |
+          # Run 50543049871 lost its runner mid-step ("received a shutdown signal").
+          for pid in $(pgrep -f 'Runner\.(Listener|Worker)'); do sudo choom -n -1000 -p "$pid" || true; done
+      - name: Build, export and check the pairs
+        timeout-minutes: 55
+        run: |
+          ( while sleep 120; do
+              echo "host: $(free -m | awk 'NR==2 {print $3 " MiB used, " $7 " MiB available"}'), $(df -h /mnt | awk 'NR==2 {print $4}') free on /mnt"
+            done ) &
           python3 scripts/bench/check-only/bench.py pairs --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work --shard "$SHARD" \
-            --shards "$(jq length <<< "$SHARDS")" --want "$WANT" --minutes "$MINUTES" --parallel 4
+            --shards "$(jq length <<< "$SHARDS")" --want "$WANT" --minutes "$MINUTES" --start "$START" \
+            --also "$ALSO" --parallel 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: pairs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
       - name: Counted kernels under gVisor, with memory
         if: ${{ !cancelled() }}
         timeout-minutes: 35
@@ -137,8 +160,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: pairs-${{ matrix.shard }}
-          path: ${{ runner.temp }}/out
+          name: runsc-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/runsc-*.jsonl
           retention-days: 30
 
   summary:
@@ -164,10 +187,15 @@ jobs:
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           id="$(grep -o '\[summary-of=[0-9]*\]' <<< "$MESSAGE" | grep -o '[0-9][0-9]*')"
-          gh run download "$id" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/data" -n cohort -n pairs-0
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/data"
+      - name: The log of run 50543049871's pairs job, whose runner was lost before its upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/jobs/155958691777/logs" > "$RUNNER_TEMP/lost.log" || true
       - name: Summary
         run: |
-          python3 scripts/bench/check-only/bench.py summary --data "$RUNNER_TEMP/data" --out "$RUNNER_TEMP/results"
+          python3 scripts/bench/check-only/bench.py summary --data "$RUNNER_TEMP/data" --out "$RUNNER_TEMP/results" \
+            --lost-log "$RUNNER_TEMP/lost.log"
           { echo '```json'; cat "$RUNNER_TEMP/results/results.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

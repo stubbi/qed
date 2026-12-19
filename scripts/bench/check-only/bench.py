@@ -16,12 +16,17 @@ production's verifier and library images. It changes nothing.
   bench.py summary  --data DIR --out DIR
 """
 import argparse
+import array
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
+import resource
+import select
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -48,6 +53,9 @@ CORE_PREFIXES = {"Init", "Std", "Lean", "Lake"}
 # Wall-time limits in the bench, so one pathological pair cannot take a shard's budget.
 BUILD_LIMIT = 420
 KERNEL_LIMIT = 300
+BOX_MEMORY = "8g"
+DELTA_LIMIT = 600
+DELTA_MEMORY = 6 << 30
 
 
 def log(*a):
@@ -444,7 +452,9 @@ class Box:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         mounts = [(Path(env_dir), f"/opt/env/{Path(env_dir).name}", "ro"), (self.work, "/work", "rw"),
                   (Path(os.environ["RUNNER_TEMP"]) / "timer", "/qed-timer", "ro")]
-        subprocess.run(docker_args("runc", image, name=name, mounts=mounts, detach=True) +
+        # A cap per worker, so a pair that needs more memory fails alone instead of the runner.
+        subprocess.run(docker_args("runc", image, name=name, mounts=mounts, detach=True,
+                                   memory=BOX_MEMORY) +
                        ["-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"],
                        check=True, capture_output=True)
         self.n = 0
@@ -538,6 +548,8 @@ def graph(args):
         "graph_record": rec, "closure_of_set": closure_of, "size_of_set": size_of,
         "missing_of_set": missing_of}))
     log(f"modules in graph {len(names)}, missing {len(missing)}")
+    # Logged as well as uploaded: a runner lost before the upload keeps this in its log.
+    log(json.dumps(closure_summary(json.loads((out / "closures.json").read_text()), s), indent=1))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -620,6 +632,40 @@ DECL_KINDS = ("axiom", "def", "thm", "opaque", "quot", "inductive")
 INDEX_KEY = re.compile(rb'"(in|il|ie)":(\d+)')
 
 
+class Lines:
+    """The lines of a file by number, from a memory map and an array of offsets: a closure export
+    can pass 500 MB, and holding its lines as objects took a worker past the runner's memory."""
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        size = os.fstat(self.f.fileno()).st_size
+        self.m = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ) if size else b""
+        self.starts = array.array("q", [0])
+        pos = self.m.find(b"\n")
+        while pos != -1:
+            self.starts.append(pos + 1)
+            pos = self.m.find(b"\n", pos + 1)
+        self.size = size
+        self.nonempty = sum(1 for i in range(len(self)) if self.end(i) > self.starts[i])
+
+    def __len__(self):
+        return len(self.starts)
+
+    def end(self, i):
+        return self.starts[i + 1] - 1 if i + 1 < len(self.starts) else self.size
+
+    def __getitem__(self, i):
+        return self.m[self.starts[i]:self.end(i)]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    def close(self):
+        if isinstance(self.m, mmap.mmap):
+            self.m.close()
+        self.f.close()
+
+
 class Lazy:
     """Objects of an export by index, parsed from their line when first asked for."""
 
@@ -644,7 +690,7 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
     also holds. Constants that those types mention are named, not declared."""
     # Index the lines and parse only what a delta reaches: a closure export has hundreds of
     # thousands of lines, and four workers that parsed all of them would not fit the runner.
-    lines = export_path.read_bytes().split(b"\n")
+    lines = Lines(export_path)
     names, levels, exprs = Lazy(lines), Lazy(lines), Lazy(lines)
     by_kind = {b"in": names.at, b"il": levels.at, b"ie": exprs.at}
     const_decl, const_type, const_lps, meta = {}, {}, {}, None
@@ -790,7 +836,8 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
             "expression_bytes": sum(len(x.encode()) + 1 for x in expr_lines),
             "depth": max((depth[x] for x in own_roots if x in depth), default=0),
         }
-    closure = {"bytes": export_path.stat().st_size, "lines": sum(1 for b in lines if b)}
+    closure = {"bytes": export_path.stat().st_size, "lines": lines.nonempty}
+    lines.close()
     return results, closure
 
 
@@ -808,7 +855,10 @@ def pairs(args):
     sample = json.loads((data / "sample.json").read_text())
     lib = Path(args.env_dir) / "lib" / "lean"
     chosen, skipped = [], {}
-    for i, pr in enumerate(sample["pairs"]):
+    also = {int(x) for x in args.also.split(",") if x}
+    order = sorted(also) + [i for i in range(len(sample["pairs"])) if i >= args.start]
+    for i in order:
+        pr = sample["pairs"][i]
         if i % args.shards != args.shard:
             continue
         missing = [m for m in pr["lib_all"] if not library_present(lib, m)]
@@ -908,8 +958,8 @@ def worker(args):
         try:
             keep = ({"QedSubmission": Path(args.out) / f"delta-{pr['i']}.ndjson"}
                     if kept < 2 else None)
-            stats, closure = delta_stats(pdir / "export.ndjson", pdir / "describe.jsonl",
-                                         ["QedSubmission", *pr["challenge"]], hdr, keep)
+            stats, closure = guarded(delta_stats, pdir / "export.ndjson", pdir / "describe.jsonl",
+                                     ["QedSubmission", *pr["challenge"]], hdr, keep)
             kept += 1 if keep else 0
         except Exception as e:  # a bench: record what broke and go on
             rec["status"] = f"delta failed: {e!r}"[:300]
@@ -934,20 +984,60 @@ def worker(args):
         rec["status"] = "ok"
         rec["seconds"] = round(time.monotonic() - t0, 2)
         append(res_file, rec)
-        log(json.dumps({"i": pr["i"], "s": rec["seconds"], "delta": rec["delta"].get("bytes"),
-                        "decls": rec["delta"].get("declarations"),
-                        "k": [v["cpu_s"] for v in rec["kernels"].values()]}))
+        # The whole record in the log too: run 50543049871 lost its runner before the upload.
+        log("record " + json.dumps(rec, separators=(",", ":")))
     box.close()
+
+
+def guarded(fn, *a, timeout=DELTA_LIMIT, memory=DELTA_MEMORY):
+    """fn(*a) in a forked child with an address-space cap and a time limit, so that one large
+    export fails alone instead of taking the runner's memory (run 50543049871 lost its runner)."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            if sys.platform == "linux":
+                resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+            out = json.dumps(["ok", fn(*a)])
+        except BaseException as e:  # noqa: BLE001 - reported to the parent
+            out = json.dumps(["error", repr(e)[:300]])
+        with os.fdopen(w, "w") as f:
+            f.write(out)
+        os._exit(0)
+    os.close(w)
+    chunks, end = [], time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        ready = select.select([r], [], [], max(left, 0))[0] if left > 0 else []
+        if not ready:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(r)
+            raise TimeoutError(f"over {timeout} s")
+        b = os.read(r, 1 << 20)
+        if not b:
+            break
+        chunks.append(b)
+    os.close(r)
+    os.waitpid(pid, 0)
+    if not chunks:
+        raise RuntimeError("the child ended without a result")
+    status, value = json.loads(b"".join(chunks))
+    if status != "ok":
+        raise RuntimeError(value)
+    return value
 
 
 def append(path, rec):
     with path.open("a") as f:
         f.write(json.dumps(rec) + "\n")
     if rec.get("status") not in (None, "ok"):
-        log(json.dumps({"i": rec.get("i"), "proof": rec.get("proof"), "status": rec["status"],
-                        "tail": (rec.get("tail") or "")[-700:],
-                        "builds": [b for b in rec.get("builds", []) if b.get("exit")],
-                        "export": rec.get("export")}))
+        log("failed " + json.dumps({"i": rec.get("i"), "proof": rec.get("proof"),
+                                    "status": rec["status"], "tail": (rec.get("tail") or "")[-400:],
+                                    "builds": [b for b in rec.get("builds", []) if b.get("exit")],
+                                    "solution_build": rec.get("solution_build"),
+                                    "export": rec.get("export")}))
 
 
 def runsc_kernels(args):
@@ -960,10 +1050,11 @@ def runsc_kernels(args):
         recs += [json.loads(x) for x in f.read_text().splitlines()]
     ok = [r for r in recs if r.get("status") == "ok"]
     ok.sort(key=lambda r: r["i"])
-    # The first pairs of the sample, then the two largest deltas and the two slowest checks.
-    pick = ok[:args.pairs]
+    # The two slowest checks first, then the first pairs of the sample and the two largest deltas.
     slow = lambda r: -max((r.get("kernels", {}).get(x, {}).get("cpu_s") or 0) for x in KERNELS)  # noqa: E731
-    for r in [*sorted(ok, key=lambda r: -r["delta"].get("bytes", 0))[:2], *sorted(ok, key=slow)[:2]]:
+    pick = []
+    for r in [*sorted(ok, key=slow)[:2], *ok[:args.pairs],
+              *sorted(ok, key=lambda r: -r["delta"].get("bytes", 0))[:2]]:
         if r not in pick:
             pick.append(r)
     sample = json.loads((Path(args.data) / "sample.json").read_text())
@@ -1060,6 +1151,64 @@ def sandboxed(args, work, eid, env, runtime, argv):
 # The summary
 
 
+def closure_summary(cl, sets):
+    """Distinct import closures of the cohort's checks, and how many checks the largest pools
+    serve."""
+    cof, sof, mof = cl["closure_of_set"], cl["size_of_set"], cl["missing_of_set"]
+
+    def closures(uses):
+        ok = [u for u in uses if not mof[u]]
+        counts = {}
+        for u in ok:
+            counts[cof[u]] = counts.get(cof[u], 0) + 1
+        top = sorted(counts.values(), reverse=True)
+        cover = {n: round(sum(top[:n]) / len(ok), 4) for n in (1, 10, 100, 1000, 10000) if ok}
+        return {"checks": len(uses), "checks_whose_set_the_image_has": len(ok),
+                "distinct_closures": len(counts), "share_covered_by_top_n": cover,
+                "closure_modules": dist([sof[u] for u in ok]),
+                "singletons": sum(1 for c in top if c == 1)}
+    ps, cs = sets["pair_set"], list(sets["challenge_set"].values())
+    missing = sorted({m for x in mof for m in x})
+    return {"modules_in_graph": cl["modules_in_graph"], "missing_modules": len(cl["missing"]),
+            "missing_named_by_sets": len(missing), "missing_examples": missing[:25],
+            "pairs": closures(ps), "challenge_modules": closures(cs), "both": closures(ps + cs)}
+
+
+def with_lost_log(path, ok):
+    """This run's pairs together with those of run 50543049871, whose runner was lost before its
+    upload: its log has, for each pair it finished, the delta's bytes and declarations and each
+    counted kernel's CPU, and a line for each pair that failed."""
+    rows, failed = [], 0
+    for line in path.read_text(errors="replace").splitlines():
+        line = line[line.find("{"):] if "{" in line else ""
+        if not line.startswith('{"i"'):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if "k" in d:
+            rows.append({"bytes": d["delta"], "declarations": d["decls"], "cpu": d["k"]})
+        elif "status" in d:
+            failed += 1
+    rows += [{"bytes": r["delta"].get("bytes"), "declarations": r["delta"].get("declarations"),
+              "cpu": [r["kernels"].get(k, {}).get("cpu_s") for k in KERNELS]} for r in ok]
+    names = list(KERNELS)
+    worst = [max(c or 0 for c in r["cpu"]) for r in rows]
+    res = {"pairs": len(rows), "lost_run_pairs": len(rows) - len(ok), "lost_run_failed": failed,
+           "bytes": dist([r["bytes"] for r in rows]),
+           "declarations": dist([r["declarations"] for r in rows])}
+    for j, k in enumerate(names):
+        c = [r["cpu"][j] for r in rows]
+        res[k] = {"cpu_s": dist(c), "over_30s": sum(1 for x in c if (x or 0) > 30),
+                  "over_17_6s": sum(1 for x in c if (x or 0) > 30 / 1.7)}
+    res["pairs_with_a_counted_kernel_over"] = {
+        "30s": sum(1 for x in worst if x > 30), "17_6s": sum(1 for x in worst if x > 30 / 1.7),
+        "share_30s": wilson(sum(1 for x in worst if x > 30), len(worst)),
+        "share_17_6s": wilson(sum(1 for x in worst if x > 30 / 1.7), len(worst))}
+    return res
+
+
 def summary(args):
     data, out = Path(args.data), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1071,35 +1220,17 @@ def summary(args):
         if p.exists():
             res[f[:-5]] = json.loads(p.read_text())
     cl = None
-    for p in data.glob("pairs-*/closures.json"):
+    for p in data.glob("*/closures.json"):
         cl = json.loads(p.read_text())
     if cl:
-        ps = sets["pair_set"]
-        cs = list(sets["challenge_set"].values())
-        cof, sof, mof = cl["closure_of_set"], cl["size_of_set"], cl["missing_of_set"]
-
-        def closures(uses):
-            ok = [u for u in uses if not mof[u]]
-            counts = {}
-            for u in ok:
-                counts[cof[u]] = counts.get(cof[u], 0) + 1
-            top = sorted(counts.values(), reverse=True)
-            cover = {n: round(sum(top[:n]) / len(ok), 4) for n in (1, 10, 100, 1000, 10000) if ok}
-            return {"checks": len(uses), "checks_whose_set_the_image_has": len(ok),
-                    "distinct_closures": len(counts), "share_covered_by_top_n": cover,
-                    "closure_modules": dist([sof[u] for u in ok]),
-                    "singletons": sum(1 for c in top if c == 1)}
-        res["import_sets"] = {
-            "modules_in_graph": cl["modules_in_graph"],
-            "pairs": closures(ps), "challenge_modules": closures(cs), "both": closures(ps + cs),
-            "distinct_direct_sets": co["distinct_direct_import_sets"],
-        }
+        res["import_sets"] = {**closure_summary(cl, sets),
+                              "distinct_direct_sets": co["distinct_direct_import_sets"]}
     recs, runsc, shards = [], [], []
-    for p in sorted(data.glob("pairs-*/pairs-*.jsonl")):
+    for p in sorted(data.glob("*/pairs-*.jsonl")):
         recs += [json.loads(x) for x in p.read_text().splitlines()]
-    for p in sorted(data.glob("pairs-*/runsc-*.jsonl")):
+    for p in sorted(data.glob("*/runsc-*.jsonl")):
         runsc += [json.loads(x) for x in p.read_text().splitlines()]
-    for p in sorted(data.glob("pairs-*/shard-*.json")):
+    for p in sorted(data.glob("*/shard-*.json")):
         shards.append(json.loads(p.read_text()))
     ok = [r for r in recs if r.get("status") == "ok"]
     statuses = {}
@@ -1186,6 +1317,8 @@ def summary(args):
                 d["memory_anon_kib"].append(full.get("memory_anon_kib"))
     res["kernels_sandboxed_subset"] = {"pairs": len(runsc),
                                        **{k: {kk: dist(vv) for kk, vv in v.items()} for k, v in rs.items()}}
+    if args.lost_log and Path(args.lost_log).exists():
+        res["with_run_50543049871"] = with_lost_log(Path(args.lost_log), ok)
     (out / "results.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
 
@@ -1211,6 +1344,9 @@ def main():
         p.add_argument("--chunk")
         p.add_argument("--k", type=int, default=0)
         p.add_argument("--minutes", type=float, default=40)
+        p.add_argument("--start", type=int, default=0)
+        p.add_argument("--also", default="")
+        p.add_argument("--lost-log")
         p.add_argument("--deadline", type=float, default=0)
         p.add_argument("--reps", type=int, default=1)
     args = ap.parse_args()
