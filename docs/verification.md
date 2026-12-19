@@ -693,7 +693,9 @@ with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation 
 dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
 ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit,
 `QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
-and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
+and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024), and the steps of a
+standalone source that imports nothing, which request what its environment measured ("Step memory
+by environment"). A container the
 kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
 that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. So
 does a step whose container ended with exit code 128, no signal, and no reason but `Error`, and a
@@ -775,6 +777,26 @@ volumes of runs that are not running, however new (`KubeExecutor::reap`). It lis
 reads which runs are running: a run is recorded before its volume and Jobs are made, so a listed
 object whose run is not running then belongs to a run that ended. The staging bucket expires
 `tmp/` after seven days.
+
+### Step memory by environment
+
+ADR 0055, "Capacity". A standalone source whose header imports no module, in an environment without
+packages, needs far less than `QED_STEP_MEMORY`: its build, its export of the closure of `Init` and
+each kernel of that export. The steps of such a run request what its environment measured
+(`crates/qed-worker/src/step_memory.rs`, `QED_STEP_MEMORY_BY_ENVIRONMENT`), at least
+`QED_STEP_MEMORY_MIN`. Any other run, and any environment the table does not name, keeps
+`QED_STEP_MEMORY`. A step whose command sets its own memory keeps it: a library replay root's
+attempt, the counted replay canary and its full retry, a measured need.
+
+The request is the limit, so a node is never promised more than it has. A step that needs more is
+ended by the limit, runs once more at `QED_STEP_MEMORY`, and faults if that ends the same way. The
+table changes how long a check takes, never what it decides. With 2 GiB a step, the six counted
+kernels of a course check fit one wave of a 20 GiB run instead of three waves of two.
+
+The fake cluster measures the table (`crates/qed-worker/src/kube/tests/course.rs`): each step of a
+course check runs under the pinned runsc in a cgroup whose `memory.max` is its pod's limit, and the
+test records the cgroup's peak, which counts the sandbox's sentry and gofer as the pod's cgroup
+does. STEP_MEMORY_MEASURED
 
 ### Waiting for room
 
@@ -1803,7 +1825,54 @@ empty for checks: one idle slot of about three would cost the registry a third o
 The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
 batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
 against a room of one and of three runs. Tests in `db/native.rs` and `qed-web/tests/learn.rs`
-check that one owner's or one learner's many jobs wait behind another sender's first.
+check that one owner's or one learner's many jobs wait behind another sender's first. With
+`QED_INTERACTIVE_RUNS` above zero the batch claims no longer take interactive jobs, and the turn
+of batch work is moot: the jobs move to a lane with room of its own ("The interactive lane").
+
+### The interactive lane
+
+ADR 0055, decision 1. With `QED_INTERACTIVE_RUNS` above zero, the interactive band has room and a
+claim of its own (`crates/qed-worker/src/lane.rs`, `crates/qed-core/src/db/jobs/lane.rs`). Course
+checks and drafts are the band's jobs, so they move to the lane with the setting. Zero, the default,
+leaves the rules of "Interactive checks" as they are.
+
+**Room.** The room loop reads the runs the quotas leave, less the run a library replay keeps. The
+lane leases the first `QED_INTERACTIVE_RUNS` of them and the batch loops lease the rest
+(`lane::split`). Before the first reading neither leases; with no limit read, the lane keeps its own
+runs and batch work has no limit. Each side counts only its own running verify jobs: the lane those
+below priority 0 under the lock `qed:claim-interactive` (`jobs::LANE_RUNNING`), batch work the rest
+under `qed:claim-verify` (`jobs::BATCH_RUNNING`, and `RUNNING_BATCH_COUNTS` for the elastic claim).
+A batch claim never takes an interactive job, and the lane never takes batch work. A lane run is a
+run like any other: the same steps, sandboxes, kernels and verdict rule, and the same need in
+`room::Room`. Its room stays empty while no check waits. That is the price of a check that never
+waits for a batch run to end.
+
+**Claim.** One more job loop takes only interactive verify jobs in claim order, each sender's share
+at -100 first, then the jobs past a share at -50, the oldest first within each, along the partial
+index `jobs_interactive_ready` (migration 0441). Its claim reads no batch row: 76
+shared blocks with 100,000 queued batch jobs and 100,000 ended checks, 3 for `LANE_RUNNING` and 4
+for `BATCH_RUNNING` (`lane_tests.rs`). A trigger notifies `qed_interactive_job` with the job's id
+when a write makes an interactive verify job queued: a new check, a raise of a draft's batch job, a
+retry. One listener per worker holds one connection of the worker's pool and wakes the loop
+(`lane::listen`). The loop still looks every 2 s, so a lost notification or connection costs at
+most 2 s. A claim records how long the job was ready (`qed_interactive_claim_wait_seconds`).
+
+**Results.** A second trigger notifies `qed_check` with a candidate's id when the state of a private
+candidate, of its interactive verify job, or of a step of its private run changes. The site holds one
+listener per process (`crates/qed-web/src/live.rs`). `GET /learn/{course}/checks/{id}/events` and
+`GET /api/v1/native/drafts/{id}/events` send the check or the draft as server-sent events: what the
+JSON answers, at once and again when it changes, until the verdict, for 30 minutes at most. Each
+stream reads the check with the JSON's query and privacy when its candidates are announced, every 2
+s while it is queued and every 5 s otherwise. A stranger gets the JSON's 404, and responses are
+`private, no-store`. The learn page follows a check this way and asks every few seconds where it
+cannot.
+
+**Measured.** In CI on Postgres 18 with 7,900 queued batch jobs, the lane's claim followed the
+check's commit by a median of 1.1 ms and at most 28 ms over 20 checks (`lane_tests.rs`). The
+worker's own loop, with batch runs filling the rest of the room, claimed each of six checks in
+LANE_WORKER_MEDIAN; without the lane, a check waited up to the 2 s poll, and once batch runs filled
+the room it was not claimed at all (`app.rs`, the lane tests). A draft's stream announced a change
+LANE_SSE after its commit (`crates/qed-web/tests/live_check.rs`).
 
 ### Elastic small jobs
 
