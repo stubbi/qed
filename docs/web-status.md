@@ -146,7 +146,7 @@ Dev server, debug build, fixture database (402 theorems):
 
 | Page | Brotli | Raw | Time |
 | --- | --- | --- | --- |
-| `/t/mathlib/Nat.exists_infinite_primes` | 6,142 B | 22,114 B | 22 ms |
+| `/leanprover-community/mathlib4/Nat.exists_infinite_primes` | 6,142 B | 22,114 B | 22 ms |
 | `/` | 5,010 B | 19,526 B | 8 ms |
 | `/p/mathlib` | 7,139 B | 51,063 B | 20 ms |
 | `/search?q=prime` | 4,924 B | 28,893 B | 16 ms |

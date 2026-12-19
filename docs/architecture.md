@@ -10,9 +10,9 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 | Project | A Lean project: a git repository, or a directory of one (ADR 0009), with a `lean-toolchain` and a Lake manifest. Internal; its slug is the first part of a theorem's address | |
 | Build | A project at one commit, built in one environment. Internal | |
 | Declaration | One theorem, lemma or definition in a build, with its exact type, axioms and source position | |
-| Theorem | The stable page for a named result in a project, across builds | `/t/{project}/{Lean.Name}` |
-| Pair | A challenge (a statement file) and a solution (a proof file) checked against it | `/t/{project}/{Lean.Name}` too |
-| Verification | One run of the verifier on a build or a pair, with every kernel's verdict | `/v/{id}` |
+| Theorem | The stable page for a named result in a project, across builds | `/{owner}/{repo}/{Lean.Name}` |
+| Pair | A challenge (a statement file) and a solution (a proof file) checked against it | `/{owner}/{repo}/{Lean.Name}` too |
+| Verification | One run of the verifier on a build or a pair, with every kernel's verdict | `/runs/{id}` |
 | Log entry | The sealed attestation of a verification, chained to the one before | `/api/v1/log/entries/{seq}` |
 
 A theorem is listed when its latest verification passed. A failed QED re-check of the same commit

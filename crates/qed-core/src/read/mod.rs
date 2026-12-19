@@ -22,6 +22,7 @@ pub mod native_search;
 pub mod owners;
 pub mod query;
 pub mod registry;
+pub mod resolve;
 pub mod runs;
 pub mod search;
 pub mod shapes;

@@ -28,7 +28,7 @@
           <button type="submit" aria-pressed="false">Follow</button>
         </form>
         {%- endif %}
-        <p class="pf-counts"><a href="{{ side.page }}/followers"><b>{{ side.followers }}</b> {% if side.followers == 1 %}follower{% else %}followers{% endif %}</a>{% if let Some(n) = side.following %} <span aria-hidden="true">·</span> <a href="{{ side.page }}/following"><b>{{ n }}</b> following</a>{% endif %}</p>
+        <p class="pf-counts"><a href="{{ side.page }}?tab=followers"><b>{{ side.followers }}</b> {% if side.followers == 1 %}follower{% else %}followers{% endif %}</a>{% if let Some(n) = side.following %} <span aria-hidden="true">·</span> <a href="{{ side.page }}?tab=following"><b>{{ n }}</b> following</a>{% endif %}</p>
         {%- if !side.facts.is_empty() %}
         <dl class="pf-facts">
           {%- for f in side.facts %}

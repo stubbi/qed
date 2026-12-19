@@ -242,8 +242,8 @@ fn proof_name(name: &str) -> (String, String) {
 /// A draft that restates a listed result's statement with `sorry`, for proving it again. A
 /// verified proof of the same statement joins the result's other proofs.
 async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
-    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
-        "select t.name, d.type_text, b.toolchain from theorems t
+    let row: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "select p.address, t.name, d.type_text, b.toolchain from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
          left join verifications v on v.id = t.latest_verification_id
@@ -254,7 +254,7 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
     .fetch_optional(&state.db)
     .await
     .ok()??;
-    let (name, statement, toolchain) = row;
+    let (address, name, statement, toolchain) = row;
     let statement = crate::pages::list_statement(statement.as_deref()?).to_string();
     let (theorem, plain) = proof_name(&name);
     let mut project: String = plain
@@ -277,8 +277,10 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
         project,
         toolchain: toolchain.unwrap_or_default(),
         lean: format!(
-            "-- Forked from {}/t/{slug}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {theorem} : {statement} := by\n  sorry\n",
-            state.cfg.origin,
+            "-- Forked from {}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {theorem} : {statement} := by\n  sorry\n",
+            state
+                .cfg
+                .url(&qed_core::address::theorem_path(&address, &name)),
         ),
         ..SourceForm::default()
     })
@@ -407,6 +409,8 @@ struct DraftView {
     draft: native::Draft,
     steps: Vec<Step>,
     theorems: Vec<native::ReleasedTheorem>,
+    /// The page of the draft's published release.
+    release: Option<String>,
     error: Option<String>,
 }
 
@@ -437,6 +441,12 @@ async fn draft_view(
     } else {
         Vec::new()
     };
+    let release = match draft.release_id {
+        Some(release) => native::release_address(&state.db, release)
+            .await?
+            .map(|address| crate::native::release_path(&address, release)),
+        None => None,
+    };
     let path = format!("{PATH}/drafts/{id}");
     let status = error.as_ref().map_or(StatusCode::OK, |e| e.status);
     let page = DraftView {
@@ -452,6 +462,7 @@ async fn draft_view(
         draft,
         steps,
         theorems,
+        release,
         error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
     };
     Ok(private(html_status(&page, Some("noindex, follow"), status)))
@@ -489,8 +500,18 @@ pub(crate) async fn publish(
         Ok(None) => return private(Redirect::to(SIGN_IN).into_response()),
         Err(error) => return browser_error(&state, &path, error),
     };
-    match native::publish(&state.db, owner.id, id, form.verification_id).await {
-        Ok(release) => private(Redirect::to(&format!("/r/{release}")).into_response()),
+    let published = match native::publish(&state.db, owner.id, id, form.verification_id).await {
+        Ok(release) => native::release_address(&state.db, release)
+            .await
+            .map(|address| (release, address))
+            .map_err(native::Error::from),
+        Err(error) => Err(error),
+    };
+    match published {
+        Ok((release, Some(address))) => {
+            private(Redirect::to(&crate::native::release_path(&address, release)).into_response())
+        }
+        Ok((_, None)) => browser_error(&state, &path, api_error(native::Error::InvalidEvidence)),
         Err(error) => match draft_view(&state, &headers, id, Some(api_error(error))).await {
             Ok(response) => response,
             Err(error) => browser_error(&state, &path, error),

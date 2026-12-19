@@ -641,6 +641,41 @@ pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> 
     .map_err(Error::from)
 }
 
+/// The address of the project a public release belongs to (`crate::address`).
+pub async fn release_address(pool: &PgPool, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select p.address from native_public_releases l
+         join native_releases r on r.id = l.id
+         join candidates c on c.id = r.candidate_id
+         join projects p on p.id = c.project_id
+         where l.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The public release the page of the QED project at `address` shows: `release` when it is one
+/// of the project's, or else nothing; without `release`, the latest.
+pub async fn release_at(
+    pool: &PgPool,
+    address: &str,
+    release: Option<Uuid>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select l.id from projects p
+         join candidates c on c.project_id = p.id
+         join native_releases r on r.candidate_id = c.id
+         join native_public_releases l on l.id = r.id
+         where p.address = $1 and p.source_id = 'native' and ($2::uuid is null or l.id = $2)
+         order by l.published_at desc, l.id desc limit 1",
+    )
+    .bind(address)
+    .bind(release)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn browser_account(
     pool: &PgPool,
     session_sha256: &str,

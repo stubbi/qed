@@ -202,7 +202,7 @@ async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64
             "- [{}]({}{}) ({}, verified {}){}\n",
             crate::render::record_title(&r.name, r.polarity.as_deref()),
             st.cfg.origin,
-            util::slug_path(&r.slug),
+            qed_core::address::theorem_path(&r.project_address, &r.name),
             r.project_name,
             util::day_opt(&r.first_verified_at),
             if r.status == "conditional" {

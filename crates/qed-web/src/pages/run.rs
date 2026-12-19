@@ -1,5 +1,7 @@
-//! `/v/{id}`: one verification run, shown like a CI run: a header with the result, an ordered
+//! `/runs/{id}`: one verification run, shown like a CI run: a header with the result, an ordered
 //! list of steps with their logs, the artifacts, independent witness runs, and how to reproduce.
+//! A run's address is the first 8 hex digits of its id, or more when other runs share them
+//! (`qed_core::address::run_path_among`). The old address `/v/{id}` moves here.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -10,9 +12,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{self, Stream};
+use qed_core::address::{RUN_DIGITS, run_path, run_path_among, run_prefix};
 use qed_core::read::log::Head;
 use qed_core::read::runs::{self, Step, StepStatus};
-use qed_core::read::verifications::{self, Verification};
+use qed_core::read::verifications::{self, RunMatch, Verification};
 use uuid::Uuid;
 
 use super::{Chrome, Mark, Meta, PageError, PageResult, html, marks, strip_html};
@@ -69,6 +72,8 @@ pub struct RunPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub id: String,
+    /// The page's own path, which its live updates, logs and record are under.
+    pub path: String,
     pub short_id: String,
     pub result: &'static str,
     pub result_class: &'static str,
@@ -103,42 +108,123 @@ pub struct RunPage {
     pub files: Vec<(String, String, &'static str)>,
 }
 
-pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    let path = format!("/v/{}", util::seg(&id));
-    let r: PageResult = async {
-        // A run that has been sealed since its address was handed out moves to its verification.
-        if let Ok(uuid) = Uuid::parse_str(&id)
-            && verifications::get(&st.db, uuid).await?.is_none()
-            && let Some(sealed) = verifications::of_run(&st.db, uuid).await?
-        {
-            let mut r = StatusCode::SEE_OTHER.into_response();
-            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("/v/{sealed}")) {
-                r.headers_mut().insert(header::LOCATION, v);
+/// What a run address names.
+enum Named {
+    /// One run, with the path of its page: the shortest address that names it alone.
+    Run { id: Uuid, path: String },
+    /// A run of the engine that has been sealed since its address was handed out: its
+    /// verification.
+    Sealed(Uuid),
+}
+
+/// The run that the address `/runs/{prefix}{rest}` names. Several runs with ids that start with
+/// `prefix` give a 300 that links `rest` under each one's own address.
+async fn named(st: &AppState, prefix: &str, rest: &str) -> Result<Named, PageError> {
+    let not_found = || {
+        PageError::not_found(
+            format!("QED has no run {prefix}"),
+            "A run's address is /runs/ and the first 8 or more hex digits of its id. Theorem and project pages link to their runs.",
+        )
+    };
+    let Some(hex) = run_prefix(prefix) else {
+        return Err(not_found());
+    };
+    let alike = verifications::with_prefix(&st.db, &hex[..RUN_DIGITS]).await?;
+    let ids: Vec<Uuid> = alike.iter().map(|m| m.id).collect();
+    let matching: Vec<&RunMatch> = alike
+        .iter()
+        .filter(|m| m.id.simple().to_string().starts_with(&hex))
+        .collect();
+    match matching.as_slice() {
+        [] => Err(not_found()),
+        [one] => Ok(match one.sealed_as {
+            Some(v) if v != one.id => Named::Sealed(v),
+            _ => Named::Run {
+                id: one.id,
+                path: run_path_among(one.id, &ids),
+            },
+        }),
+        many => Err(PageError::Ambiguous {
+            what: format!("{} runs have an id that starts with {hex}", many.len()),
+            hint: "Each address below names one of them, with its result, its project and when it started.".into(),
+            links: many
+                .iter()
+                .map(|m| {
+                    let (result, _) = result_word(&m.result);
+                    let mut label = format!("Run {}: {result}", m.id);
+                    if let Some(p) = &m.project_name {
+                        label.push_str(&format!(", {p}"));
+                    }
+                    label.push_str(&format!(", started {}", util::when(&m.started_at)));
+                    (label, format!("{}{rest}", run_path_among(m.id, &ids)))
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// A redirect to the page of the verification a run was sealed as, with `rest` after its address.
+fn to_sealed(verification: Uuid, rest: &str) -> Response {
+    let mut r = StatusCode::SEE_OTHER.into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!("{}{rest}", run_path(verification))) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r
+}
+
+/// `/v/{id}` and what follows it: the old address of a run moves to `/runs/{id}` and the same.
+/// The move is permanent and clients keep it, so it goes to the shortest address no other run
+/// shares, and to every digit when the runs cannot be read.
+pub async fn moved(State(st): State<Shared>, uri: axum::http::Uri) -> Response {
+    let mut parts = uri.path().splitn(4, '/').skip(2);
+    let id = parts.next().unwrap_or("");
+    let rest = parts.next().map(|r| format!("/{r}")).unwrap_or_default();
+    let to = match Uuid::parse_str(id) {
+        Ok(id) => {
+            let hex = id.simple().to_string();
+            match verifications::with_prefix(&st.db, &hex[..RUN_DIGITS]).await {
+                Ok(alike) => {
+                    let ids: Vec<Uuid> = alike.iter().map(|m| m.id).collect();
+                    run_path_among(id, &ids)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "reading the runs that share an address");
+                    format!("/runs/{hex}")
+                }
             }
-            return Ok(r);
         }
-        let v = load(&st, &id).await?;
-        let page = build(&st, &v).await?;
+        Err(_) => format!("/runs/{id}"),
+    };
+    crate::moved(&format!("{to}{rest}"))
+}
+
+/// `/runs/{id}`: the run's page.
+pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    let asked = format!("/runs/{}", util::seg(&id));
+    let r: PageResult = async {
+        let (uuid, path) = match named(&st, &id, "").await? {
+            Named::Sealed(v) => return Ok(to_sealed(v, "")),
+            Named::Run { id, path } => (id, path),
+        };
+        let v = load(&st, uuid).await?;
+        let page = build(&st, &v, &path).await?;
         Ok(html(&page, Some("noindex, follow")))
     }
     .await;
-    r.unwrap_or_else(|e| e.render(&st, &path))
+    r.unwrap_or_else(|e| e.render(&st, &asked))
 }
 
 /// A verification, or a run that is not sealed yet, by id.
-async fn load(st: &AppState, id: &str) -> Result<Verification, PageError> {
-    let uuid = Uuid::parse_str(id).map_err(|_| {
-        PageError::not_found(format!("{id} is not a verification id"), "Verification ids look like 6f1c2a9e-4b7d-4c1e-9a55-0d2f3b8e7a11. Theorem pages link to theirs.")
-    })?;
-    if let Some(v) = verifications::get(&st.db, uuid).await? {
+async fn load(st: &AppState, id: Uuid) -> Result<Verification, PageError> {
+    if let Some(v) = verifications::get(&st.db, id).await? {
         return Ok(v);
     }
-    verifications::unsealed_run(&st.db, uuid)
+    verifications::unsealed_run(&st.db, id)
         .await?
         .ok_or_else(|| {
             PageError::not_found(
-                "QED has no verification with this id",
-                "The id may be mistyped. Theorem pages link to their runs.",
+                "QED has no run with this id",
+                "The id may be mistyped. Theorem and project pages link to their runs.",
             )
         })
 }
@@ -164,7 +250,7 @@ pub fn head_valid(st: &AppState, h: &Head) -> Option<bool> {
     Some(vk.verify_strict(h.message().as_bytes(), &sig).is_ok())
 }
 
-fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
+fn step_view(s: &Step, log: Option<runs::StepLog>, path: &str) -> StepView {
     let (log_html, lines, cut) = match &log {
         Some(l) => {
             let all: Vec<&str> = l.text.lines().collect();
@@ -215,19 +301,18 @@ fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
             s.status,
             StepStatus::Failed | StepStatus::Fault | StepStatus::Running
         ),
-        download: format!("/v/{vid}/steps/{}/log.txt", s.index),
-        reused: s
-            .reused_from()
-            .map(|(sha, v)| (sha, v.map(|v| format!("/v/{v}")))),
+        download: format!("{path}/steps/{}/log.txt", s.index),
+        reused: s.reused_from().map(|(sha, v)| (sha, v.map(run_path))),
     }
 }
 
-pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError> {
+/// The page of run `v` at `path`.
+pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPage, PageError> {
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let mut views = Vec::new();
     for s in &steps {
         let log = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await?;
-        views.push(step_view(s, log, &v.id));
+        views.push(step_view(s, log, path));
     }
     let (result, result_class) = result_word(&v.result);
     let mk = marks(&v.kernels);
@@ -309,7 +394,7 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     artifacts.push((
         "attestation sha256".into(),
         v.attestation_sha256.clone(),
-        Some(format!("/v/{}/attestation.json", v.id)),
+        Some(format!("{path}/attestation.json")),
     ));
     let produced = verifications::theorems(&st.db, v.id, 40).await?;
     let theorems: Vec<(String, Option<String>, String)> = produced
@@ -320,7 +405,9 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
             (
                 p.name.clone(),
                 if listed {
-                    p.slug.as_deref().map(util::slug_path)
+                    p.project_address
+                        .as_deref()
+                        .map(|a| qed_core::address::theorem_path(a, &p.name))
                 } else {
                     None
                 },
@@ -351,10 +438,9 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     let short_id = util::short(&v.id.to_string(), 8);
     let attestation_json = serde_json::to_string_pretty(&v.attestation).unwrap_or_default();
     let reproduce = reproduce(st, v);
-    let path = format!("/v/{}", v.id);
     let mut meta = Meta::new(
         st,
-        &path,
+        path,
         &format!("Run {short_id}: {result}, {subject}"),
         &format!(
             "QED verification run {}: {} on {}. {} steps, finished {}.",
@@ -371,6 +457,7 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         meta,
         chrome: Chrome::new(st, "explore"),
         id: v.id.to_string(),
+        path: path.to_string(),
         short_id,
         result,
         result_class,
@@ -449,13 +536,18 @@ fn reproduce(st: &AppState, v: &Verification) -> String {
     }
 }
 
-/// `/v/{id}/steps/{n}/log.txt`: one step's log as plain text.
+/// `/runs/{id}/steps/{n}/log.txt`: one step's log as plain text.
 pub async fn step_log_txt(
     State(st): State<Shared>,
     Path((id, n)): Path<(String, usize)>,
 ) -> Response {
+    let rest = format!("/steps/{n}/log.txt");
     let r: Result<Response, PageError> = async {
-        let v = load(&st, &id).await?;
+        let uuid = match named(&st, &id, &rest).await? {
+            Named::Sealed(v) => return Ok(to_sealed(v, &rest)),
+            Named::Run { id, .. } => id,
+        };
+        let v = load(&st, uuid).await?;
         let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
         let Some(s) = steps.iter().find(|s| s.index == n) else {
             return Err(PageError::not_found(
@@ -500,12 +592,18 @@ pub async fn step_log_txt(
             .into_response())
     }
     .await;
-    r.unwrap_or_else(|e| e.render(&st, &format!("/v/{id}")))
+    r.unwrap_or_else(|e| e.render(&st, &format!("/runs/{}{rest}", util::seg(&id))))
 }
 
-/// `/v/{id}/attestation.json`: the sealed record, exactly as stored.
+/// `/runs/{id}/attestation.json`: the sealed record, exactly as stored.
 pub async fn attestation_json(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    match load(&st, &id).await {
+    let rest = "/attestation.json";
+    let found = match named(&st, &id, rest).await {
+        Ok(Named::Sealed(v)) => return to_sealed(v, rest),
+        Ok(Named::Run { id, .. }) => load(&st, id).await,
+        Err(e) => Err(e),
+    };
+    match found {
         Ok(v) => (
             [
                 (header::CONTENT_TYPE, "application/json"),
@@ -515,18 +613,24 @@ pub async fn attestation_json(State(st): State<Shared>, Path(id): Path<String>) 
             serde_json::to_string_pretty(&v.attestation).unwrap_or_default(),
         )
             .into_response(),
-        Err(e) => e.render(&st, &format!("/v/{id}")),
+        Err(e) => e.render(&st, &format!("/runs/{}{rest}", util::seg(&id))),
     }
 }
 
-/// `/v/{id}/events`: server-sent events while a run is in progress. Each `steps` event carries
+/// `/runs/{id}/events`: server-sent events while a run is in progress. Each `steps` event carries
 /// every step that has started so far. The stream ends with `done` once the run is no longer
 /// running: recorded (its verification's address in `url`) or abandoned. All steps can be done
 /// while the run is not: between steps, and between sealing and recording. Without JavaScript
 /// the page offers a link to reload it.
 pub async fn events(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    let Ok(uuid) = Uuid::parse_str(&id) else {
-        return (StatusCode::NOT_FOUND, "no such run").into_response();
+    let uuid = match named(&st, &id, "/events").await {
+        Ok(Named::Run { id, .. }) => id,
+        // The stream of a sealed run ends at once with its verification's address.
+        Ok(Named::Sealed(v)) => v,
+        Err(PageError::NotFound { .. }) => {
+            return (StatusCode::NOT_FOUND, "no such run").into_response();
+        }
+        Err(e) => return e.render(&st, &format!("/runs/{}/events", util::seg(&id))),
     };
     let stream = event_stream(st, uuid);
     Sse::new(stream)
@@ -550,12 +654,12 @@ pub async fn live_update(db: &sqlx::PgPool, id: Uuid) -> Result<LiveUpdate, sqlx
     let Some(run) = runs::run(db, id).await? else {
         // A verification's own id, or a run that is private or unknown.
         return Ok(match verifications::get(db, id).await? {
-            Some(v) => done(serde_json::json!({"result": v.result, "url": format!("/v/{}", v.id)})),
+            Some(v) => done(serde_json::json!({"result": v.result, "url": run_path(v.id)})),
             None => done(serde_json::json!({})),
         });
     };
     if run.state != "running" && run.state != "suspended" {
-        let url = format!("/v/{}", run.verification_id.unwrap_or(run.id));
+        let url = run_path(run.verification_id.unwrap_or(run.id));
         let result = run.result.unwrap_or_else(|| "fault".into());
         return Ok(done(serde_json::json!({"result": result, "url": url})));
     }
