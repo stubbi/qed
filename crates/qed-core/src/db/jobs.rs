@@ -2115,6 +2115,33 @@ mod tests {
         Ok(())
     }
 
+    /// `jobs` held 366,260 rows in production. A check added with its column, or without
+    /// `not valid`, scans the table under the `alter`'s lock, and every claim waits for it.
+    #[test]
+    fn the_interruptions_migration_adds_its_check_without_a_scan() {
+        let sql = include_str!("../../../../migrations/0434_job_interruptions.sql");
+        let code = sql
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let checks = |s: &str| s.split_whitespace().any(|w| w == "check" || w == "check(");
+        let mut added = 0;
+        for statement in code.split(';').map(str::trim) {
+            if !statement.starts_with("alter table") {
+                continue;
+            }
+            if statement.contains("add column") {
+                assert!(!checks(statement), "{statement}");
+            }
+            if statement.contains("add constraint") && checks(statement) {
+                assert!(statement.ends_with("not valid"), "{statement}");
+                added += 1;
+            }
+        }
+        assert_eq!(added, 1, "the check on interruptions");
+    }
+
     #[test]
     fn spans_read_as_words() {
         assert_eq!(span(21_600), "6 hours");
