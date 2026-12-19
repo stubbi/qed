@@ -18,6 +18,8 @@ pub(super) struct Observed {
     pub(super) api_wait_until_non_pending_ms: Option<u64>,
     pub(super) log_follow_elapsed_ms: Option<u64>,
     pub(super) terminal_status_poll_elapsed_ms: Option<u64>,
+    /// How the step's container ended, as its pod's status said ([`super::cluster::ended_status`]).
+    pub(super) ended: Option<k8s_openapi::api::core::v1::PodStatus>,
 }
 
 impl Observed {

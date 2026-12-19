@@ -77,10 +77,16 @@ pub struct Config {
     /// Reserved class counts plus an opt-in small verify borrower of idle slots.
     /// The exact same reservations must be configured on every claiming worker.
     pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
+    /// The interactive lane and the step memory of small source runs (ADR 0055, `crate::lane`).
+    pub interactive: crate::lane::Settings,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
     pub shutdown_grace_secs: u64,
+    /// How long after its worker stopped a run may be taken up by the next worker, which adopts the
+    /// step Jobs it left in the cluster (`QED_ADOPT_SECS`, 1,800 by default; ADR 0053). 0 abandons
+    /// the runs of a stopped worker, as before. Only the Kubernetes executor adopts.
+    pub adopt_secs: i64,
     /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
     /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
@@ -92,6 +98,13 @@ pub struct Config {
     /// `/metrics` and `/healthz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
+    /// Whether a pair's exports are parsed in a child process of this binary (`QED_ANALYSIS`:
+    /// `child`, the default, or `in-process`).
+    pub analysis_in_child: bool,
+    /// The address space of each analysis child (`QED_ANALYSIS_MEMORY_MIB`).
+    pub analysis_memory_bytes: u64,
+    /// Analysis children at once (`QED_ANALYSES_AT_ONCE`).
+    pub analyses_at_once: usize,
     /// Seconds a run may spend storing and recording its compiled modules once its verdict is
     /// recorded (ADR 0023).
     pub module_cache_secs: u64,
@@ -1021,6 +1034,7 @@ impl Config {
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
             classes,
             elastic_classes,
+            interactive: crate::lane::Settings::from_vars(&var)?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1029,6 +1043,16 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            adopt_secs: match var("QED_ADOPT_SECS")
+                .map(|s| s.parse::<i64>())
+                .transpose()?
+            {
+                Some(secs) if !(0..=24 * 3600).contains(&secs) => {
+                    anyhow::bail!("QED_ADOPT_SECS is {secs}; use 0 to 86400 seconds")
+                }
+                Some(secs) => secs,
+                None => 1800,
+            },
             room_wait_secs: var("QED_ROOM_WAIT_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1041,6 +1065,33 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
+            analysis_in_child: match var("QED_ANALYSIS").as_deref() {
+                None | Some("child") => true,
+                Some("in-process") => false,
+                Some(other) => {
+                    anyhow::bail!("QED_ANALYSIS must be child or in-process, not {other:?}")
+                }
+            },
+            analysis_memory_bytes: match var("QED_ANALYSIS_MEMORY_MIB") {
+                None => qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+                Some(s) => {
+                    let mib: u64 = s.parse()?;
+                    // The binary's own mappings take about 100 MiB of address space.
+                    anyhow::ensure!(
+                        (256..=1 << 20).contains(&mib),
+                        "QED_ANALYSIS_MEMORY_MIB must be from 256 to 1048576, not {mib}"
+                    );
+                    mib << 20
+                }
+            },
+            analyses_at_once: match var("QED_ANALYSES_AT_ONCE") {
+                None => qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
+                Some(s) => {
+                    let n: usize = s.parse()?;
+                    anyhow::ensure!(n >= 1, "QED_ANALYSES_AT_ONCE must be at least 1");
+                    n
+                }
+            },
             module_cache_secs: var("QED_MODULE_CACHE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

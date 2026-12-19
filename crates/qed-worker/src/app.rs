@@ -36,9 +36,22 @@ pub struct App {
     pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
     /// Members of pair groups sent to run alone and not yet back in the queue (ADR 0046).
     pub sent_alone: crate::pair_group::SentAlone,
+    /// Where a pair's exports are parsed: children of this binary, so that what a parse used goes
+    /// back to the operating system (`QED_ANALYSIS`).
+    pub analyzer: qed_verify::pipeline::Analyzer,
 }
 
 impl App {
+    /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
+    /// 0053); 0 when this worker does not adopt step Jobs, which only the Kubernetes executor does.
+    pub fn adopt_secs(&self) -> i64 {
+        if self.kube.is_some() {
+            self.config.adopt_secs
+        } else {
+            0
+        }
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<App> {
         let kube_executor = config.executor == "kube";
         let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
@@ -109,7 +122,14 @@ impl App {
                 Arc::new(LocalExecutor::new(sandbox))
             }
             "kube" => {
-                let k = Arc::new(crate::kube::KubeExecutor::new(&config).await?);
+                let mut k = crate::kube::KubeExecutor::new(&config).await?;
+                if config.adopt_secs > 0 {
+                    k = k.with_journal(
+                        Arc::new(crate::kube::PgJournal(pool.clone())),
+                        config.adopt_secs,
+                    );
+                }
+                let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
             }
@@ -137,6 +157,14 @@ impl App {
         let library_identities = crate::library_replay::identities(&environments);
         let library_replay =
             crate::library_replay::Runtime::load(&config.library_replay, &library_identities);
+        let analyzer = if config.analysis_in_child {
+            qed_verify::pipeline::Analyzer::this_binary(
+                config.analysis_memory_bytes,
+                config.analyses_at_once,
+            )
+        } else {
+            qed_verify::pipeline::Analyzer::in_process()
+        };
         Ok(App {
             pool,
             config,
@@ -150,6 +178,7 @@ impl App {
             library_identities,
             library_replay,
             sent_alone: Default::default(),
+            analyzer,
         })
     }
 }
@@ -190,6 +219,7 @@ async fn job_loop(
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 ) {
     let slots = match &policy {
         ClaimPolicy::Fixed { slots, .. } => *slots,
@@ -225,26 +255,30 @@ async fn job_loop(
         if *stop.borrow() {
             break;
         }
-        let budget = room.borrow().budget();
+        // Room held for checks is never batch work's (`lane::split`).
+        let (budget, for_checks) =
+            crate::lane::split(*room.borrow(), app.config.interactive.reserved);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
-            ClaimPolicy::Fixed { class, .. } => jobs::claim_within(
+            ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 std::slice::from_ref(class),
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|job| job.map(|job| (job, false))),
-            ClaimPolicy::Elastic(classes) => jobs::claim_elastic(
+            ClaimPolicy::Elastic(classes) => jobs::claim_elastic_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 classes,
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
@@ -271,10 +305,18 @@ async fn job_loop(
                 std::future::pending::<()>().await;
             }
         };
+        // A new check wakes the loop; the delay is the fallback.
+        let woken = async {
+            match &wake {
+                Some(wake) => wake.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = room_changed => {}
+            _ = woken => {}
             Some(result) = running.join_next(), if matches!(policy, ClaimPolicy::Elastic(_)) && !running.is_empty() => report_job_exit(result),
             _ = tokio::time::sleep(delay) => {}
         }
@@ -336,7 +378,15 @@ async fn finish_job(
     if let Err(error) = result {
         let error = format!("{error:#}");
         tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
-        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+        if let Err(error) = jobs::fail(
+            &app.pool,
+            job.id,
+            &app.config.worker_id,
+            job.locked_at,
+            &error,
+        )
+        .await
+        {
             tracing::error!(%error, "recording a job failure failed");
         }
     }
@@ -359,10 +409,22 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
 }
 
 /// Put back every job this worker holds, without using their attempts (`jobs::release_held`). A
-/// member that a pair group sent to run alone goes back with its mark (ADR 0046).
+/// member that a pair group sent to run alone goes back with its mark (ADR 0046). When the worker
+/// adopts, the runs of the jobs are suspended for the next worker to take up (ADR 0053), and this
+/// worker changes nothing of theirs in the cluster from here on.
 pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
     let alone = app.sent_alone.held();
-    jobs::release_held(&app.pool, &app.config.worker_id, why, &alone).await
+    if let Some(k) = &app.kube {
+        k.revoke_fences();
+    }
+    jobs::release_held(
+        &app.pool,
+        &app.config.worker_id,
+        why,
+        &alone,
+        app.adopt_secs() > 0,
+    )
+    .await
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
@@ -407,6 +469,7 @@ fn take_jobs_reading(
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
+    crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(
@@ -418,6 +481,13 @@ fn take_jobs_reading(
             stop.clone(),
         ));
     }
+    // Each job loop claims verify jobs, so a new check wakes each (ADR 0055, decision 1).
+    let mut wakes = vec![];
+    let mut wake = || {
+        let w = Arc::new(tokio::sync::Notify::new());
+        wakes.push(w.clone());
+        Some(w)
+    };
     if let Some(classes) = &app.config.elastic_classes {
         if classes.total_slots() > 0 {
             loops.spawn(job_loop(
@@ -426,6 +496,7 @@ fn take_jobs_reading(
                 stop.clone(),
                 cancel.clone(),
                 rooms.clone(),
+                wake(),
             ));
         }
     } else {
@@ -440,9 +511,15 @@ fn take_jobs_reading(
                     stop.clone(),
                     cancel.clone(),
                     rooms.clone(),
+                    wake(),
                 ));
             }
         }
+    }
+    // One listener per worker wakes them.
+    if !wakes.is_empty() {
+        crate::lane::describe_metrics();
+        loops.spawn(crate::lane::listen(app.pool.clone(), wakes, stop.clone()));
     }
     if let Some(rt) = &app.library_replay {
         loops.spawn(crate::library_replay::replay_loop(
@@ -453,7 +530,8 @@ fn take_jobs_reading(
         ));
     }
     loops.spawn(release_other_holds(app.clone()));
-    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
+    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(),
+        reserved_for_checks = app.config.interactive.reserved, "taking jobs");
     loops
 }
 
@@ -734,7 +812,10 @@ pub(crate) async fn keep_house(
             break;
         }
         keeper.progress();
-        match keeper.bounded(jobs::release_expired(&app.pool)).await {
+        match keeper
+            .bounded(jobs::release_expired(&app.pool, app.adopt_secs() > 0))
+            .await
+        {
             Some(Ok(n)) if n > 0 => {
                 tracing::info!(released = n, "released jobs whose lease ran out")
             }
@@ -777,6 +858,35 @@ pub(crate) async fn keep_house(
         }
         if last_reap.elapsed() >= REAP_INTERVAL {
             last_reap = std::time::Instant::now();
+            // Suspended runs nobody can take up any more go to the reaper (ADR 0053).
+            match keeper
+                .bounded(qed_core::db::runs::expire_suspended(
+                    &app.pool,
+                    app.adopt_secs(),
+                ))
+                .await
+            {
+                Some(Ok(n)) if n > 0 => {
+                    tracing::info!(abandoned = n, "abandoned suspended runs nobody took up");
+                    crate::metrics::runs_taken_up("expired", n);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "abandoning expired suspended runs failed")
+                }
+                None => tracing::warn!("abandoning expired suspended runs took too long"),
+            }
+            match keeper
+                .bounded(qed_core::db::runs::forget_journals(&app.pool))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "deleting the journals of ended runs failed")
+                }
+                None => tracing::warn!("deleting the journals of ended runs took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
@@ -807,9 +917,9 @@ pub(crate) async fn keep_house(
             if serve {
                 match keeper.bounded(clean_work_root(&app, started)).await {
                     Some(Ok(Some(left))) => left.log("an earlier worker"),
-                    Some(Ok(None)) => tracing::info!(
-                        "the last removal of what earlier workers left in the work root still runs"
-                    ),
+                    Some(Ok(None)) => {
+                        still_cleaning(&app.config.work_root);
+                    }
                     Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"),
                         "removing what earlier workers left in the work root failed"),
                     None => tracing::warn!(
@@ -973,9 +1083,31 @@ pub async fn clean_work_root(
     ))
 }
 
-/// The work roots a removal runs in now.
-static CLEANING: std::sync::LazyLock<std::sync::Mutex<HashSet<std::path::PathBuf>>> =
-    std::sync::LazyLock::new(Default::default);
+/// How long a removal in the work root runs before housekeeping logs at warn that it still runs.
+/// Until it ends no other removal starts, and the volume fills.
+const CLEANING_TOO_LONG: Duration = Duration::from_secs(600);
+
+/// Housekeeping found the last removal in `root` still running: logged at info, and at warn with
+/// its age once it has run longer than [`CLEANING_TOO_LONG`]. Returns whether it warned.
+fn still_cleaning(root: &Path) -> bool {
+    let age = Cleaning::age(root).unwrap_or_default();
+    let too_long = age > CLEANING_TOO_LONG;
+    if too_long {
+        tracing::warn!(
+            seconds = age.as_secs(),
+            "the removal of what earlier workers left in the work root does not end; nothing \
+             else is removed there until it does"
+        );
+    } else {
+        tracing::info!("the last removal of what earlier workers left in the work root still runs");
+    }
+    too_long
+}
+
+/// The work roots a removal runs in now, with when it started.
+static CLEANING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A removal under way in a work root; it ends when dropped.
 struct Cleaning(std::path::PathBuf);
@@ -984,9 +1116,17 @@ impl Cleaning {
     /// `None` while another removal runs in `root`.
     fn start(root: &Path) -> Option<Cleaning> {
         let mut roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
-        roots
-            .insert(root.to_path_buf())
-            .then(|| Cleaning(root.to_path_buf()))
+        if roots.contains_key(root) {
+            return None;
+        }
+        roots.insert(root.to_path_buf(), std::time::Instant::now());
+        Some(Cleaning(root.to_path_buf()))
+    }
+
+    /// How long the removal in `root` has run; `None` when none runs.
+    fn age(root: &Path) -> Option<Duration> {
+        let roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        roots.get(root).map(|started| started.elapsed())
     }
 }
 
@@ -1354,7 +1494,7 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(
-            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[])
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[], false)
                 .await
                 .unwrap(),
             4
@@ -1365,6 +1505,242 @@ mod tests {
             .await
             .unwrap();
         assert!(attempts.iter().all(|n| *n == 0));
+    }
+
+    /// A worker with the elastic claim of production on a quota of `runs` volumes whose steps never
+    /// finish, `held` runs held for checks, `batch` queued batch pairs (class M) and `classes`.
+    /// Waits until batch work runs `fills` runs.
+    async fn lane_fixture(
+        pool: &sqlx::PgPool,
+        root: &Path,
+        runs: i64,
+        held: u32,
+        batch: usize,
+        classes: &str,
+        fills: i64,
+    ) -> (
+        Arc<App>,
+        JoinSet<()>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let quota = Quota {
+            hard: [("persistentvolumeclaims".into(), runs)].into(),
+            used: [("persistentvolumeclaims".into(), 0)].into(),
+        };
+        let settings = crate::kube::spec::test_settings(&root.join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        let mut app = crate::testing::app(
+            pool,
+            root,
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            classes,
+        );
+        app.config.elastic_classes = Some(jobs::ElasticClasses::new(&app.config.classes).unwrap());
+        app.config.interactive.reserved = held;
+        let app = Arc::new(app);
+        for n in 0..batch {
+            crate::testing::pair(pool, &format!("batch:{n}")).await;
+        }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let loops = take_jobs(&app, stopped, cancelled);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running_in(pool, "priority >= 0").await < fills {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("batch work fills its part of the room");
+        // The listener has started; 200 ms let it LISTEN before the first check.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (app, loops, stop, cancel)
+    }
+
+    async fn running_in(pool: &sqlx::PgPool, band: &str) -> i64 {
+        sqlx::query_scalar(&format!(
+            "select count(*) from jobs where kind='verify' and state='running' and {band}"
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// How long a check queued now waits for a claim, up to `within`.
+    async fn claimed_after(pool: &sqlx::PgPool, name: &str, within: Duration) -> Option<Duration> {
+        let queued = std::time::Instant::now();
+        let (_, job) = crate::testing::check(pool, name).await;
+        while queued.elapsed() < within {
+            let state: String = sqlx::query_scalar("select state from jobs where id=$1")
+                .bind(job)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if state == "running" {
+                return Some(queued.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
+
+    async fn stop_fixture(
+        pool: &sqlx::PgPool,
+        app: &App,
+        mut loops: JoinSet<()>,
+        stop: tokio::sync::watch::Sender<bool>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    ) {
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        jobs::release_held(pool, &app.config.worker_id, "fixture stopped", &[], false)
+            .await
+            .unwrap();
+    }
+
+    /// Checks queued one by one, away from the 2 s poll's phase, and how long each waited for its
+    /// claim; the median.
+    async fn checks_claimed(pool: &sqlx::PgPool, n: usize) -> (Vec<Duration>, Duration) {
+        let mut waits = vec![];
+        for i in 0..n {
+            let waited = claimed_after(pool, &format!("check:{i}"), Duration::from_secs(5))
+                .await
+                .expect("a free run takes a check");
+            waits.push(waited);
+            tokio::time::sleep(Duration::from_millis(330)).await;
+        }
+        let mut sorted = waits.clone();
+        sorted.sort();
+        let median = sorted[sorted.len() / 2];
+        (waits, median)
+    }
+
+    /// ADR 0055, decision 1, with no room held (the default): checks borrow the slots batch work
+    /// leaves, as #319 decided, and the listener wakes the loop for each, well before the 2 s poll
+    /// that claimed them before. Once the room is full, a check waits for a run to end.
+    #[tokio::test]
+    async fn a_free_run_takes_a_check_within_milliseconds() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        // Batch work's class reservation of 4 leaves 6 of the 10 runs free.
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let (waits, median) = checks_claimed(&pool, 6).await;
+        eprintln!("no room held, free runs: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 4);
+        assert_eq!(running_in(&pool, "priority < 0").await, 6);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None,
+            "no run ended"
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// The backend of this test's interactive listener other than `not`, within 10 s.
+    async fn listener_backend(pool: &sqlx::PgPool, not: Option<i32>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity
+                     where application_name = current_setting('application_name')
+                       and query ilike 'listen%' and pid <> pg_backend_pid()
+                       and pid is distinct from $1
+                     order by backend_start desc limit 1",
+                )
+                .bind(not)
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker listens")
+    }
+
+    /// The listener's connection ended by the server, as a failover or a restart of Postgres ends
+    /// it: the listener connects again, and a check is claimed within milliseconds once more.
+    #[tokio::test]
+    async fn after_its_connection_is_ended_the_listener_wakes_the_loops_again() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let first = listener_backend(&pool, None).await;
+        let ended: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(ended);
+        let ended_at = std::time::Instant::now();
+        let second = listener_backend(&pool, Some(first)).await;
+        eprintln!(
+            "listener backend {first} ended; {second} listens {:?} later",
+            ended_at.elapsed()
+        );
+        let (waits, median) = checks_claimed(&pool, 3).await;
+        eprintln!("after the listener connected again: checks claimed after {waits:?}");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// With room held for checks, batch work fills only the rest, and a check takes a held run at
+    /// once. Without, batch work fills the room and a check waits for a batch run to end: no slot
+    /// is kept empty for checks (#319).
+    #[tokio::test]
+    async fn held_room_takes_a_check_while_batch_work_fills_the_rest() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2", 5).await;
+        let waited = claimed_after(&pool, "check:unheld", Duration::from_secs(3)).await;
+        eprintln!("no room held, batch work fills the room: check claimed after {waited:?}");
+        assert_eq!(waited, None, "no batch run ended");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 5);
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let pool = crate::testing::pool().await.unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2", 3).await;
+        let (waits, median) = checks_claimed(&pool, 2).await;
+        eprintln!("2 of 5 runs held: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 3);
+        assert_eq!(running_in(&pool, "priority < 0").await, 2);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
     }
 
     /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
@@ -1494,6 +1870,45 @@ mod tests {
         .unwrap()
     }
 
+    /// What job `job` shows of a wait for room while the loops run: the first look, at least
+    /// `settle` after the call, that shows a reason, so that the loops have had that long to lease
+    /// or count what they should not. A reading stays current for 2.5 reads of 100 ms; on a busy
+    /// machine a pass of the room loop can take longer, so one look after a fixed delay can fall in
+    /// a gap between readings. Gives up after `ROOM_WAIT_WITHIN` with the last state it saw.
+    async fn shown_after(pool: &sqlx::PgPool, job: uuid::Uuid, settle: Duration) -> jobs::Shown {
+        const ROOM_WAIT_WITHIN: Duration = Duration::from_secs(20);
+        let start = tokio::time::Instant::now();
+        loop {
+            let shown = jobs::room_wait_shown(pool, job).await.unwrap();
+            if let Some(s) = shown.as_ref().filter(|s| s.why.is_some())
+                && start.elapsed() >= settle
+            {
+                return s.clone();
+            }
+            if start.elapsed() >= ROOM_WAIT_WITHIN {
+                let readings: Vec<String> = sqlx::query_scalar(
+                    "select format('%s: full since %s, why %s, qed runs %s, read at %s, \
+                            fresh until %s', cost_class, full_since, why, qed_runs, read_at,
+                            fresh_until)
+                     from room_readings order by cost_class",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let now: String = sqlx::query_scalar("select now()::text")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let state = job_and_candidate(pool, job).await;
+                panic!(
+                    "job {job} showed no wait for room within {ROOM_WAIT_WITHIN:?}: last shown \
+                     {shown:?}; job and candidate {state:?}; room readings at {now}: {readings:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     const NO_ROOM: &str = "the quotas leave room for no run (persistentvolumeclaims: 1 of 1 left \
         behind, 1 needed per run)";
 
@@ -1523,8 +1938,7 @@ mod tests {
             .await
             .unwrap();
         let running = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        let shown = jobs::room_wait_shown(&pool, a).await.unwrap();
+        let shown = shown_after(&pool, a, Duration::from_millis(1000)).await;
         running.stop().await;
         for job in [a, b] {
             let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, job).await;
@@ -1534,7 +1948,7 @@ mod tests {
             );
             assert_eq!(candidate, "queued");
         }
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
@@ -1633,8 +2047,7 @@ mod tests {
             .await
             .unwrap();
         let loops = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        let shown = jobs::room_wait_shown(&pool, queued).await.unwrap();
+        let shown = shown_after(&pool, queued, Duration::from_millis(1000)).await;
         loops.stop().await;
         let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, queued).await;
         assert_eq!(
@@ -1642,7 +2055,7 @@ mod tests {
             ("queued", 0, "queued")
         );
         assert_eq!(waited, 6 * 3600 - 1, "time behind QED's own run is no wait");
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
@@ -1661,10 +2074,9 @@ mod tests {
         let app = quoted_app(&pool, root.path(), full());
         let (_, job) = crate::testing::pair(&pool, "a").await;
         let loops = Running::start(&app);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let shown = jobs::room_wait_shown(&pool, job).await.unwrap();
+        let shown = shown_after(&pool, job, Duration::from_millis(500)).await;
         loops.stop().await;
-        let why = shown.and_then(|s| s.why);
+        let why = shown.why;
         assert_eq!(
             why,
             Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
@@ -1765,6 +2177,53 @@ mod tests {
         assert!(!work.join(format!("qed-run-{ended}")).exists());
     }
 
+    /// While a removal runs in the work root, as one housekeeping stopped waiting for does in its
+    /// thread, another removes nothing and returns `None`; the shutdown's clean then skips the
+    /// work root. Once the first ends, the next removes what is left.
+    #[tokio::test]
+    async fn cleaning_the_work_root_skips_while_a_removal_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        let ended: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'abandoned')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let work = &app.config.work_root;
+        std::fs::create_dir_all(work.join(format!("qed-run-{ended}/src"))).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+
+        let running = Cleaning::start(work).expect("no removal runs in a new work root");
+        assert!(Cleaning::start(work).is_none());
+        assert!(Cleaning::age(work).is_some());
+        assert_eq!(clean_work_root(&app, later).await.unwrap(), None);
+        assert!(work.join(format!("qed-run-{ended}/src")).exists());
+        // Housekeeping logs the removal at info, and at warn once it has run too long.
+        assert!(!still_cleaning(work));
+        if let Some(long_ago) =
+            std::time::Instant::now().checked_sub(CLEANING_TOO_LONG + Duration::from_secs(1))
+        {
+            CLEANING
+                .lock()
+                .unwrap()
+                .insert(work.to_path_buf(), long_ago);
+            assert!(still_cleaning(work));
+        }
+
+        drop(running);
+        assert_eq!(Cleaning::age(work), None);
+        let left = clean_work_root(&app, later).await.unwrap().unwrap();
+        assert_eq!(left.removed, 1);
+        assert!(!work.join(format!("qed-run-{ended}")).exists());
+        assert_eq!(Cleaning::age(work), None, "the removal ended");
+    }
+
     /// A job whose task panics goes back to the queue with what the panic said and uses its
     /// attempt, so that its lease ends now and its heartbeat stops; a job that always panics ends
     /// after its last attempt.
@@ -1804,7 +2263,7 @@ mod tests {
         );
         assert!(crate::metrics::task_panics("job") > panics);
         assert!(
-            !jobs::heartbeat(&pool, id, &app.config.worker_id, 120)
+            !jobs::heartbeat(&pool, id, &app.config.worker_id, None, 120)
                 .await
                 .unwrap(),
             "the lease is not renewed"
@@ -1923,7 +2382,7 @@ mod tests {
         let _ = cancel.send(true);
         house.abort();
         while loops.join_next().await.is_some() {}
-        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[])
+        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[], false)
             .await
             .unwrap();
         assert!(stamped.is_ok(), "housekeeping stamped no progress");
@@ -2037,13 +2496,6 @@ mod tests {
         assert!(health.check().healthy);
     }
 
-    static SIGNING_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
-        SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        futures::FutureExt::boxed(std::future::pending())
-    }
-
     fn signing_panics(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
         futures::FutureExt::boxed(async { panic!("the signing pass broke") })
     }
@@ -2052,6 +2504,14 @@ mod tests {
     /// pass starts beside it, though one is due on every pass.
     #[tokio::test]
     async fn a_hung_signing_pass_does_not_hold_housekeeping() {
+        // `Keeper::sign` is a function pointer, which captures nothing, so the count is a static
+        // that only this test sees.
+        static SIGNING_PASSES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+            SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(std::future::pending())
+        }
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;

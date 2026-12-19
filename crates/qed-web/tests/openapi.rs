@@ -403,6 +403,7 @@ async fn answers_match_the_generated_schemas() {
         ),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
+        ("get", "/api/v1/native/drafts/{id}/events"),
         ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),

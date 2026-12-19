@@ -855,7 +855,7 @@ async fn every_member_keeps_its_lease_until_its_record_is_written() {
         let pool = s.pool.clone();
         tokio::spawn(async move {
             loop {
-                jobs::release_expired(&pool).await.unwrap();
+                jobs::release_expired(&pool, false).await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         })
@@ -896,7 +896,7 @@ async fn a_run_alone_keeps_its_lease_until_its_record_is_written() {
         let pool = s.pool.clone();
         tokio::spawn(async move {
             loop {
-                jobs::release_expired(&pool).await.unwrap();
+                jobs::release_expired(&pool, false).await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         })

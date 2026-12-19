@@ -170,6 +170,7 @@ async fn run(case: Case) -> Result<RunOutput> {
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         library_replay: None,
+        analyzer: &pipeline::IN_PROCESS,
         modules: None,
     };
     let spec = ProjectSpec {

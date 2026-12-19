@@ -2,8 +2,9 @@
 //! once the steps it reads from have finished; here a step waits for its share of the run's
 //! memory, then until no other step of the run writes what it reads or writes, or reads what it
 //! writes. A step's copy onto the volume also waits while a step that already has its inputs reads
-//! a path the copy would change. And while a pod of the run is live, every other pod of the run
-//! must go to its node: the run's ReadWriteOnce volume is attached there.
+//! a path the copy would change, and while a step Job a stopped worker left reads or writes it
+//! (ADR 0053). And while a pod of the run is live, every other pod of the run must go to its node:
+//! the run's ReadWriteOnce volume is attached there.
 
 use std::sync::Mutex;
 
@@ -22,6 +23,21 @@ pub(super) struct Steps {
 struct Held {
     next: u64,
     claims: Vec<Claim>,
+    holds: Vec<Hold>,
+}
+
+/// The paths a step Job a stopped worker left uses on the volume, until a step follows it to its
+/// end or it is deleted (ADR 0053, decision 8). No step's claim waits for it; a copy onto the
+/// volume does.
+struct Hold {
+    id: u64,
+    /// Read while its pod runs.
+    reads: Vec<String>,
+    /// Written while its pod runs, and its outputs on the volume until a step copies them back.
+    writes: Vec<String>,
+    job: String,
+    /// Its Job's UID: a Job of the same name made since is another.
+    uid: String,
 }
 
 /// The paths of the volume, relative to it, that one step reads and writes.
@@ -40,7 +56,7 @@ pub(super) fn overlaps(a: &str, b: &str) -> bool {
     a == b || under(a, b) || under(b, a)
 }
 
-fn any_overlap(a: &[String], b: &[String]) -> bool {
+pub(super) fn any_overlap(a: &[String], b: &[String]) -> bool {
     a.iter().any(|x| b.iter().any(|y| overlaps(x, y)))
 }
 
@@ -58,14 +74,38 @@ impl Steps {
         }
     }
 
+    fn mib_of(&self, bytes: u64) -> u32 {
+        u32::try_from(bytes.div_ceil(1 << 20))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.mib)
+    }
+
     /// Wait until the run has `bytes` of memory free and take it. A step that asks for more than
     /// the run has takes all of it, and so runs alone.
     pub(super) async fn memory(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
-        let mib = u32::try_from(bytes.div_ceil(1 << 20))
-            .unwrap_or(u32::MAX)
-            .clamp(1, self.mib);
         // The semaphore is never closed.
-        self.memory.acquire_many(mib).await.ok()
+        self.memory.acquire_many(self.mib_of(bytes)).await.ok()
+    }
+
+    /// [`Steps::memory`] when the run has `bytes` free now.
+    pub(super) fn try_memory(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
+        self.memory.try_acquire_many(self.mib_of(bytes)).ok()
+    }
+
+    /// Take `bytes` of the run's memory, if it is free now, for a pod no step of this worker
+    /// started: a step Job a stopped worker left running (ADR 0053). Returns the MiB to give back
+    /// with [`Steps::give_back`].
+    pub(super) fn hold(&self, bytes: u64) -> Option<u32> {
+        let mib = self.mib_of(bytes);
+        self.memory.try_acquire_many(mib).ok().map(|p| {
+            p.forget();
+            mib
+        })
+    }
+
+    /// Give back memory taken with [`Steps::hold`].
+    pub(super) fn give_back(&self, mib: u32) {
+        self.memory.add_permits(mib as usize);
     }
 
     /// Wait until no step of the run writes what this one reads or writes, or reads what it
@@ -104,12 +144,94 @@ impl Steps {
         self.released.notified()
     }
 
-    /// Whether a step other than `claimed` whose inputs are on the volume reads one of `paths`.
+    /// Whether a step other than `claimed` whose inputs are on the volume reads one of `paths`,
+    /// or a step Job a stopped worker left uses one ([`Steps::hold_paths`]).
     pub(super) fn read_while_running(&self, paths: &[String], claimed: &Claimed<'_>) -> bool {
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.claims
             .iter()
             .any(|c| c.id != claimed.id && c.staged && any_overlap(paths, &c.reads))
+            || held
+                .holds
+                .iter()
+                .any(|h| any_overlap(paths, &h.reads) || any_overlap(paths, &h.writes))
+    }
+
+    /// Whether a step Job a stopped worker left uses one of `paths`.
+    pub(super) fn held_by_orphans(&self, paths: &[String]) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .any(|h| any_overlap(paths, &h.reads) || any_overlap(paths, &h.writes))
+    }
+
+    /// Hold the paths the step Job `job` of UID `uid` a stopped worker left reads and writes,
+    /// until [`Steps::let_go`]: no copy onto the volume changes them meanwhile.
+    pub(super) fn hold_paths(
+        &self,
+        job: &str,
+        uid: &str,
+        reads: Vec<String>,
+        writes: Vec<String>,
+    ) -> u64 {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.next += 1;
+        let id = held.next;
+        held.holds.push(Hold {
+            id,
+            reads,
+            writes,
+            job: job.into(),
+            uid: uid.into(),
+        });
+        id
+    }
+
+    /// The held Job's pod ended: it reads nothing more, and its outputs stay held.
+    pub(super) fn ended(&self, hold: u64) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.holds.iter_mut().find(|h| h.id == hold) {
+            h.reads.clear();
+        }
+        drop(held);
+        self.released.notify_waiters();
+    }
+
+    /// The holds, with their Jobs and those Jobs' UIDs, of step Jobs whose pods may still read.
+    pub(super) fn reading_holds(&self) -> Vec<(u64, String, String)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .filter(|h| !h.reads.is_empty())
+            .map(|h| (h.id, h.job.clone(), h.uid.clone()))
+            .collect()
+    }
+
+    /// Let go of a hold.
+    pub(super) fn let_go(&self, hold: u64) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds.retain(|h| h.id != hold);
+        drop(held);
+        self.released.notify_waiters();
+    }
+
+    /// The holds, with their Jobs and those Jobs' UIDs, of the step Jobs a step that reads `reads`
+    /// and writes `writes` would change what they read or write, or read what they write.
+    pub(super) fn conflicting_holds(
+        &self,
+        reads: &[String],
+        writes: &[String],
+    ) -> Vec<(u64, String, String)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .filter(|h| {
+                any_overlap(&h.writes, reads)
+                    || any_overlap(&h.writes, writes)
+                    || any_overlap(&h.reads, writes)
+            })
+            .map(|h| (h.id, h.job.clone(), h.uid.clone()))
+            .collect()
     }
 }
 
@@ -186,6 +308,34 @@ impl Placement {
         }
     }
 
+    /// Count a live pod of the run that is placed on `node` and that no step of this worker started:
+    /// a step Job a stopped worker left running (ADR 0053). Returns false, counting nothing, when
+    /// the run's live pods are on another node. [`Placement::leave`] ends it.
+    pub(super) fn hold(&self, node: &str) -> bool {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        match &live.node {
+            Some(n) if n != node => return false,
+            None if live.pods > 0 => return false,
+            _ => {}
+        }
+        live.pods += 1;
+        live.node = Some(node.to_string());
+        drop(live);
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// A pod counted with [`Placement::hold`] ended.
+    pub(super) fn leave(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.pods = live.pods.saturating_sub(1);
+        if live.pods == 0 {
+            live.node = None;
+        }
+        drop(live);
+        self.changed.notify_waiters();
+    }
+
     /// A live pod of the run was placed on `node`.
     pub(super) fn placed(&self, node: &str) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,17 +354,7 @@ pub(super) struct Entered<'a> {
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        let mut live = self
-            .placement
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        live.pods = live.pods.saturating_sub(1);
-        if live.pods == 0 {
-            live.node = None;
-        }
-        drop(live);
-        self.placement.changed.notify_waiters();
+        self.placement.leave();
     }
 }
 

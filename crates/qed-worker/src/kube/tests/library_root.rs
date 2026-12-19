@@ -4,6 +4,7 @@
 //! lean path is all the image's, and faulted with "the step names no path under
 //! /var/lib/qed/work".
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use qed_core::blob::LocalBlobStore;
@@ -221,6 +222,7 @@ async fn replay_on(
         pair_readers_prestage_canary: false,
         modules: None,
         library_replay: None,
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
     };
     let record = run_library_root(&ctx, &the_root(), &"0".repeat(64), memory)
         .await
@@ -454,6 +456,9 @@ fn memory_of_steps(setup: &Setup) -> Vec<String> {
         .collect()
 }
 
+/// The memory the kill test's roots ask for: the attempt's own, as at their first attempt.
+const ROOT_MEMORY: u64 = 10 << 30;
+
 /// A root's kernel step that ends with 128 at its attempt's memory is a fault, never a fail, and
 /// nothing says it ran out of memory. It ran once, also at less than the step memory: the next
 /// attempt asks for more, and the worker reads exit code 128 as a possible memory kill
@@ -501,4 +506,219 @@ async fn exit_128_of_a_library_root_kernel_without_a_retry_is_a_fault() {
         step.reason,
         "the kernel exited with 128, which is no verdict"
     );
+}
+
+/// The step Jobs (not copies) made on the cluster, by name.
+fn step_job_names(setup: &Setup) -> Vec<String> {
+    setup
+        .cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|j| j.metadata.name.clone().unwrap())
+        .filter(|n| n.ends_with("-step"))
+        .collect()
+}
+
+/// What a record says of each step, without when it ran and for how long.
+fn verdicts(record: &LibraryReplayRecord) -> Vec<Value> {
+    record
+        .steps
+        .iter()
+        .map(|s| {
+            let mut outputs = s.outputs.clone();
+            outputs.remove("kubernetes_timing");
+            serde_json::json!([
+                s.name,
+                s.command,
+                s.image,
+                s.exit_code,
+                s.signal,
+                s.verdict,
+                s.reason,
+                s.log,
+                outputs
+            ])
+        })
+        .collect()
+}
+
+/// Start the root on `exec` until `stop`, and drop it there, as a worker that is killed.
+async fn killed_at(
+    exec: &KubeExecutor,
+    setup: &Setup,
+    env: &Environment,
+    reference: &Reference,
+    blobs: &LocalBlobStore,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let ctx = root_context(exec, setup, env, reference, blobs);
+    let (root, kernels) = (the_root(), "0".repeat(64));
+    tokio::select! {
+        r = run_library_root(&ctx, &root, &kernels, ROOT_MEMORY) => {
+            panic!("the root ended before its worker stopped: {:?}", r.map(|r| r.reason))
+        }
+        () = stop => {}
+    }
+}
+
+fn root_context<'a>(
+    exec: &'a KubeExecutor,
+    setup: &Setup,
+    env: &'a Environment,
+    reference: &'a Reference,
+    blobs: &'a LocalBlobStore,
+) -> Context<'a> {
+    Context {
+        env,
+        reference,
+        reference_sha256: "r".into(),
+        executor: exec,
+        blobs,
+        observer: &NoObserver,
+        work: setup.dir.clone(),
+        run_id: "0f6b1d2e".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
+        modules: None,
+        library_replay: None,
+    }
+}
+
+/// Wait until a kept step Job of a program in `programs` runs.
+async fn one_runs(setup: &Setup, programs: &[&str]) {
+    for _ in 0..1000 {
+        let live = setup.cluster.kept.lock().unwrap().values().any(|k| {
+            k.ended.borrow().is_none()
+                && serde_json::to_value(&k.job).unwrap()["spec"]["template"]["spec"]["containers"]
+                    [0]["command"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| programs.iter().any(|p| a.as_str().unwrap().ends_with(p)))
+        });
+        if live {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no step Job of {programs:?} ran");
+}
+
+/// The worker is killed while a library root runs, once or twice, at the points aqora-io/pisa's
+/// `scripts/k8s_scale.py` scales its workers down: while the first step runs, and while the
+/// kernels run. Each next worker takes the run up (ADR 0053). The root's record is the one of a
+/// run nobody stopped, step for step, and no step Job is made twice: each attempt is followed or
+/// read from the journal.
+#[tokio::test]
+async fn a_library_root_whose_worker_is_killed_ends_as_if_it_was_not() {
+    let t = tempfile::tempdir().unwrap();
+    let env = environment(t.path(), false);
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: "819816b".into(),
+        export_sha256: String::new(),
+        constants: BTreeMap::new(),
+    };
+    let blobs = LocalBlobStore::new(t.path().join("blobs"));
+    let plain = setup_simulated(reports_the_library);
+    let baseline = run_library_root(
+        &root_context(&plain.exec, &plain, &env, &reference, &blobs),
+        &the_root(),
+        &"0".repeat(64),
+        ROOT_MEMORY,
+    )
+    .await
+    .unwrap();
+    passed(&baseline);
+    let jobs = step_job_names(&plain).len();
+    assert_eq!(jobs, 1 + KERNELS.len());
+    let check = ["/tools/qed-modcheck"];
+    let kernels = ["/tools/kernel-a", "/tools/kernel-b"];
+    for kills in [
+        vec![&check[..]],
+        vec![&kernels[..]],
+        vec![&check[..], &kernels[..]],
+    ] {
+        let setup = setup_simulated(reports_the_library);
+        let journal = Arc::new(MemoryJournal::default());
+        let worker = || {
+            let mut settings = spec::test_settings(setup.dir.parent().unwrap());
+            settings.max_output_bytes = 1 << 20;
+            settings.chunk_bytes = 1 << 16;
+            KubeExecutor::with(setup.cluster.clone(), setup.staging.clone(), settings)
+                .unwrap()
+                .with_journal(journal.clone(), 1800)
+        };
+        let (journal_hits, followed) = (
+            crate::metrics::steps_adopted("journal"),
+            crate::metrics::steps_adopted("job"),
+        );
+        for (generation, at) in kills.iter().enumerate() {
+            let exec = worker();
+            if generation > 0 {
+                take_up(&exec, &setup.dir, generation as u32).await.unwrap();
+            }
+            setup
+                .cluster
+                .held
+                .send_replace(at.iter().map(|p| p.to_string()).collect());
+            killed_at(
+                &exec,
+                &setup,
+                &env,
+                &reference,
+                &blobs,
+                one_runs(&setup, at),
+            )
+            .await;
+            // The next worker's pod starts with an empty run directory.
+            std::fs::remove_dir_all(&setup.dir).unwrap();
+            std::fs::create_dir_all(&setup.dir).unwrap();
+        }
+        let last = worker();
+        let adopted = take_up(&last, &setup.dir, kills.len() as u32)
+            .await
+            .unwrap();
+        assert!(adopted.kept >= 1, "{kills:?}: {adopted:?}");
+        setup.cluster.held.send_replace(vec![]);
+        let ctx = root_context(&last, &setup, &env, &reference, &blobs);
+        let record = run_library_root(&ctx, &the_root(), &"0".repeat(64), ROOT_MEMORY)
+            .await
+            .unwrap();
+        passed(&record);
+        assert_eq!(verdicts(&record), verdicts(&baseline), "{kills:?}");
+        assert_eq!(record.result, baseline.result);
+        let made = step_job_names(&setup);
+        let mut once = made.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(
+            (made.len(), once.len()),
+            (jobs, jobs),
+            "{kills:?}: {made:?}"
+        );
+        assert!(
+            crate::metrics::steps_adopted("job") > followed,
+            "{kills:?}: a Job that ran on was followed"
+        );
+        if kills.last() == Some(&&kernels[..]) {
+            assert!(
+                crate::metrics::steps_adopted("journal") > journal_hits,
+                "{kills:?}: the first step was read from the journal"
+            );
+        }
+        last.finish(&setup.dir).await;
+        assert!(setup.cluster.kept.lock().unwrap().is_empty(), "{kills:?}");
+    }
 }

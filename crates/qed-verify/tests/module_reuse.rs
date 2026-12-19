@@ -280,6 +280,7 @@ fi"#
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
             library_replay: None,
+            analyzer: &pipeline::IN_PROCESS,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

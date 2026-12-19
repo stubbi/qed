@@ -112,6 +112,10 @@ Follow the private draft with `qed status`, then use `qed publish` with the exac
 verification ID. MCP clients can send the QED access token in the HTTP Authorization
 header and use `push_native_draft`, `get_native_draft`, `get_native_run` and
 `publish_native_draft`. The REST API is documented at https://qedsquare.com/connect.md.
+Over HTTP, `GET /api/v1/native/drafts/{id}/events` sends the draft's status as server-sent events
+when it changes, so there is no need to poll; it ends when the draft has its verdict. An account
+follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
+`GET /api/v1/native/drafts/{id}`.
 
 Each client address can send 300 MCP requests a minute. A refused call returns `isError` with
 code `rate_limited`.

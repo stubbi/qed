@@ -252,14 +252,19 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         work_root,
         classes: BTreeMap::from([("M".to_string(), 1)]),
         elastic_classes: None,
+        interactive: Default::default(),
         lease_secs,
         shutdown_grace_secs: 1,
+        adopt_secs: 0,
         room_wait_secs: 21_600,
         head_interval_secs: 3_600,
         fast_signing_cadence: false,
         http_addr: None,
         metrics_addr: None,
         keep_exports_up_to: 0,
+        analysis_in_child: true,
+        analysis_memory_bytes: qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+        analyses_at_once: qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
         module_cache_secs,
         pisa_url: None,
         namespace: "qed".into(),
@@ -308,6 +313,12 @@ impl Harness {
             registry_packages: None,
             library_identities: Default::default(),
             library_replay: None,
+            // The worker's own binary parses each pair's exports, as in production.
+            analyzer: qed_verify::pipeline::Analyzer::child(
+                env!("CARGO_BIN_EXE_qed-worker").into(),
+                qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+                qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
+            ),
             sent_alone: Default::default(),
             pool: pool.clone(),
             config: config(
@@ -441,7 +452,7 @@ async fn a_slow_module_cache_never_costs_a_completed_run_its_verdict() {
         let (pool, stop, released) = (h.pool.clone(), stop.clone(), released.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                if let Ok(n) = jobs::release_expired(&pool).await {
+                if let Ok(n) = jobs::release_expired(&pool, false).await {
                     released.fetch_add(n as usize, Ordering::SeqCst);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -757,7 +768,7 @@ async fn seal_library(
         mode: "per-module",
     };
     let run = Uuid::new_v4();
-    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60)
+    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60, 0)
         .await
         .unwrap()
         .unwrap();

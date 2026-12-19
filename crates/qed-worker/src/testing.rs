@@ -23,7 +23,10 @@ pub async fn pool() -> Option<PgPool> {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
+    // The schema names the pool's connections too, so that a test finds its own in
+    // `pg_stat_activity`.
+    let url =
+        format!("{url}{sep}options=-csearch_path%3D{schema},public&application_name={schema}");
     let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
     qed_core::db::migrate(&pool).await.unwrap();
     Some(pool)
@@ -52,6 +55,46 @@ fn environment(root: &Path) -> crate::config::Environments {
     )
     .unwrap();
     crate::config::Environments::load(&env, false).unwrap()
+}
+
+/// A job of `kind` with `payload`, claimed by worker `w`, and claimed by it again once that
+/// claim's lease ran out and the lease expiry put the job back: the earlier claim and the later.
+pub async fn claimed_twice(
+    pool: &PgPool,
+    kind: &str,
+    payload: serde_json::Value,
+) -> (jobs::Job, jobs::Job) {
+    let id = jobs::enqueue(pool, jobs::NewJob::new(kind, payload))
+        .await
+        .unwrap();
+    let (kinds, classes) = ([kind.to_string()], ["M".to_string()]);
+    let earlier = jobs::claim(pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(earlier.id, id);
+    sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::release_expired(pool, false).await.unwrap(), 1);
+    let later = jobs::claim(pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(later.id, id);
+    assert_ne!(later.locked_at, earlier.locked_at);
+    (earlier, later)
+}
+
+/// The state of the job `id`.
+pub async fn job_state(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// An App of worker `w` on `pool` whose steps go to `executor`, with the Kubernetes executor
@@ -86,12 +129,28 @@ pub fn app(
         library_identities: Default::default(),
         library_replay: None,
         sent_alone: Default::default(),
+        analyzer: qed_verify::pipeline::Analyzer::in_process(),
     }
 }
 
 /// A queued pair candidate in environment `room-test` with a verify job; returns the candidate
 /// and the job.
 pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    queued(pool, name, jobs::NewJob::new("verify", json!({}))).await
+}
+
+/// A pair candidate as [`pair`] whose verify job is a check a person waits for: small, and in the
+/// interactive band (`jobs::INTERACTIVE_PRIORITY`).
+pub async fn check(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let job = jobs::NewJob {
+        priority: jobs::INTERACTIVE_PRIORITY,
+        cost_class: "S",
+        ..jobs::NewJob::new("verify", json!({}))
+    };
+    queued(pool, name, job).await
+}
+
+async fn queued(pool: &PgPool, name: &str, mut job: jobs::NewJob<'_>) -> (Uuid, Uuid) {
     sqlx::query(
         "insert into sources (id, name, kind) values ('s', 's', 'library') on conflict do nothing",
     )
@@ -111,11 +170,30 @@ pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
     .fetch_one(pool)
     .await
     .unwrap();
-    let job = jobs::enqueue(
-        pool,
-        jobs::NewJob::new("verify", json!({"candidate": candidate})),
-    )
-    .await
-    .unwrap();
+    job.payload = json!({"candidate": candidate});
+    let job = jobs::enqueue(pool, job).await.unwrap();
     (candidate, job)
+}
+
+/// A standalone source of `lean` for `toolchain`, as a site sends it: the revision is the SHA-256 of
+/// the compact JSON of the source with its fields in schema order (`qed.source/v1`, crate
+/// `qed-source`). Built from that encoding, so the worker needs no dependency for its tests.
+pub fn source_spec(toolchain: &str, lean: &str) -> qed_verify::spec::SourceSpec {
+    use sha2::Digest;
+    #[derive(serde::Serialize)]
+    struct Source<'a> {
+        schema: &'a str,
+        toolchain: &'a str,
+        lean: &'a str,
+        citation: Option<()>,
+    }
+    let source = Source {
+        schema: "qed.source/v1",
+        toolchain,
+        lean,
+        citation: None,
+    };
+    let revision = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&source).unwrap()));
+    serde_json::from_value(json!({"revision": {"revision": revision, "source": source}}))
+        .expect("a valid source")
 }

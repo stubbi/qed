@@ -277,3 +277,76 @@ async fn private_statements_stay_out_of_the_lane() {
     }
     db.drop().await;
 }
+
+/// During a rolling update the replicas of the release before go on computing queued shapes with
+/// their older `shapes::VERSION`, which leaves the constants out. `requeue_stale`, which the site
+/// runs at start and then hourly, queues such a row again, and the next pass computes its
+/// constants. A row a newer release computed stays as it is.
+#[tokio::test]
+async fn shapes_an_older_replica_computed_are_computed_again() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = web_pool(&db.pool).await;
+    while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
+    let declaration = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id: uuid::Uuid =
+                sqlx::query_scalar("select latest_declaration_id from theorems where name = $1")
+                    .bind(name)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            id
+        }
+    };
+    let (older, newer) = (
+        declaration("Nat.Prime.two_le").await,
+        declaration(WILSON_LIKE).await,
+    );
+    for (id, version) in [(older, shapes::VERSION - 1), (newer, shapes::VERSION + 1)] {
+        sqlx::query(
+            "update statement_shapes set version = $2,
+                    constants = case when $2 < $3 then null else constants end
+             where declaration_id = $1",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(shapes::VERSION)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(shapes::requeue_stale(&pool).await.unwrap(), 1);
+    assert_eq!(
+        shapes::requeue_stale(&pool).await.unwrap(),
+        0,
+        "queued once"
+    );
+    while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
+    let row = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            let row: (i16, Option<Vec<String>>) = sqlx::query_as(
+                "select version, constants from statement_shapes where declaration_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        }
+    };
+    let (version, constants) = row(older).await;
+    assert_eq!(version, shapes::VERSION);
+    assert_eq!(
+        constants.as_deref(),
+        Some(&["LE.le".to_string(), "Nat".into(), "Nat.Prime".into()][..])
+    );
+    assert_eq!(row(newer).await.0, shapes::VERSION + 1);
+    db.drop().await;
+}

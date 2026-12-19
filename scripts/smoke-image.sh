@@ -51,6 +51,19 @@ for binary in "${binaries[@]}"; do
   echo "ok: $version"
 done
 
+# The worker parses a pair's exports in a child of its own binary (docs/verification.md, "A pair's
+# analysis in a child"). Confined as in the cluster, the image's binary reads the request on its
+# standard input and refuses one of another schema.
+if [[ "$name" == worker ]]; then
+  status=0
+  answer="$(echo '{"schema":"qed.analysis/v0","ask":{}}' |
+    docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges --network none \
+      --user "$user" --entrypoint /usr/local/bin/qed-worker "$ref" analyze 2>&1)" || status=$?
+  [[ "$status" == 2 && "$answer" == *"not qed.analysis/v1"* ]] ||
+    fail "qed-worker analyze exited $status with: $answer"
+  echo "ok: qed-worker analyze answers on its standard input"
+fi
+
 if [[ "$shell" == no ]]; then
   if confined --entrypoint /bin/sh "$ref" -c true >/dev/null 2>&1; then
     fail "$ref has a shell"
