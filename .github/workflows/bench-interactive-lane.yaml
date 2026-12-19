@@ -58,13 +58,14 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - name: Build the tests
-        run: cargo test --locked -p qed-core -p qed-worker --lib --no-run
+        run: cargo test --locked -p qed-core -p qed-worker --lib --no-run && cargo test --locked -p qed-web --test live_check --no-run
       - name: Claim latency, lane off and on
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           for i in 1 2 3; do
             cargo test --locked -p qed-core --lib jobs::lane -- --nocapture --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/out/claim-core.txt"
-            cargo test --locked -p qed-worker --lib the_lane_claims without_the_lane -- --nocapture --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/out/claim-worker.txt"
+            cargo test --locked -p qed-worker --lib -- the_lane_claims without_the_lane --nocapture --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/out/claim-worker.txt"
+            cargo test --locked -p qed-web --test live_check -- --nocapture --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/out/claim-web.txt"
           done
       - name: Install runsc
         run: |
@@ -111,7 +112,7 @@ jobs:
           {
             echo '## Claim latency'
             echo '```'
-            grep -h -E 'claimed|p50|lane' "$RUNNER_TEMP"/out/claim-*.txt | grep -v -E '^test |running' || true
+            grep -h -E 'claimed|p50|lane|announced|blocks' "$RUNNER_TEMP"/out/claim-*.txt | grep -v -E '^running' || true
             echo '```'
             echo '## Course check under runsc'
             echo '```'
