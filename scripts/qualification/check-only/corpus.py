@@ -1034,7 +1034,9 @@ class Toolchain:
 
     def run(self, argv, lean_path=(), stdout=None, seconds=COMPILE_SECONDS, root=None):
         """Run one command. With `root`, only `work/root` is mounted (at /work/root), so that a
-        command compiling one unit cannot touch another unit's files."""
+        command compiling one unit cannot touch another unit's files, and it is the working
+        directory: a module that writes a file as it compiles, as a client's machine lets it,
+        writes it there."""
         lp = [f"/work/{p}" for p in lean_path]
         if root:
             # Made here first: a bind mount's missing source would be made by Docker, as root.
@@ -1049,7 +1051,8 @@ class Toolchain:
         cmd = ["docker", "run", "--rm", "--name", name, "--network", "none",
                "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g", "-e", "HOME=/tmp",
-               "--workdir", "/work", "-e", f"LEAN_PATH={':'.join(lp)}", "-e", f"LEAN_SYSROOT={TC}",
+               "--workdir", f"/work/{root}" if root else "/work",
+               "-e", f"LEAN_PATH={':'.join(lp)}", "-e", f"LEAN_SYSROOT={TC}",
                "-e", f"LD_LIBRARY_PATH={TC}/lib/lean:{TC}/lib", "--memory", "12g", *mounts,
                "--entrypoint", argv[0], self.image, *argv[1:]]
         # Lean writes its errors to stdout: without a file for it, its tail is the message.

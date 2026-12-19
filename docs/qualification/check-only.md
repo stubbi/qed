@@ -46,7 +46,9 @@ pass with the polarity its test in `attacks.rs` asserts.
 
 - **core** (needs Docker and the pinned verifier image): each module of `corpus/lean/QedGate` is
   compiled with the image's Lean v4.33.1 in a container with no network, a read-only root and the
-  user nobody, as a step pod runs, and exported with the image's `qed-export`. The case's
+  user nobody, as a step pod runs, and exported with the image's `qed-export`. Only the unit's own
+  directory is mounted, writable and the working directory, so that a module that writes files as
+  it compiles, as a client's machine would let it, can. The case's
   `mutate` list then changes the export as an attacker would: a declaration renamed to a library
   name, a recursor rule swapped, a binder kind changed in an `extern` line, a `quot` line added,
   and so on. The attacks of `attacks.rs` are made the same way, each pair in a directory of its
