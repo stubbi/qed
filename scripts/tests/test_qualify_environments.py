@@ -41,7 +41,7 @@ file="${*: -1}"
 sandbox=0
 [[ "$*" == *'seccomp=unconfined'* && "$*" == *'apparmor=unconfined'* && "$*" == *'systempaths=unconfined'* &&
    "$*" == *'QED_TEST_SANDBOX=bwrap-userns'* ]] && sandbox=1
-if [[ "$*" == *'--entrypoint /usr/bin/bwrap'* ]]; then
+if [[ "$*" == *'--entrypoint /bin/sh'*' -c /usr/bin/bwrap "$@" bwrap '* ]]; then
   [[ "$sandbox" == 1 && "$*" == *'--unshare-user --uid 65534 --gid 65534'* && "${NO_BWRAP:-}" != 1 ]] || exit 1
   exit 0
 fi

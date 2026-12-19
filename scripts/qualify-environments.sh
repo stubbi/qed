@@ -159,8 +159,11 @@ in_sandbox() {
     --security-opt systempaths=unconfined --env QED_TEST_SANDBOX=bwrap-userns "$@"
 }
 # Without a working sandbox the corpora would fail at their first step, so the sandbox a step gets
-# must start first (`sandbox_argv` for `Sandbox::Nested` in crates/qed-verify/src/local.rs).
-in_sandbox --entrypoint /usr/bin/bwrap "$ref" --unshare-user --uid 65534 --gid 65534 --disable-userns \
+# must start first (`sandbox_argv` for `Sandbox::Nested` in crates/qed-verify/src/local.rs). A
+# process in the container starts bwrap, as the corpus does: the runner's AppArmor gives bwrap its
+# user namespace when a process runs it, and not when Docker starts it as the entrypoint.
+# shellcheck disable=SC2016
+in_sandbox --entrypoint /bin/sh "$ref" -c '/usr/bin/bwrap "$@"' bwrap --unshare-user --uid 65534 --gid 65534 --disable-userns \
   --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --unshare-net --die-with-parent \
   --new-session --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp /bin/true ||
   fail "bubblewrap does not start a sandbox in $ref"
