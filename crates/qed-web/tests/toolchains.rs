@@ -68,6 +68,17 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
     assert!(v436.contains("Latest"), "{v436}");
     assert_eq!(v436.matches("class=\"k acc\"").count(), 12, "{v436}");
 
+    assert!(
+        page.contains("3 accounts at least 7 days old ask for it within 180 days"),
+        "the rail names the account age"
+    );
+    assert!(page.contains("Advisory kernels do not decide. Their verdicts are recorded."));
+    assert!(
+        !page.contains("title=\"")
+            || !page.contains("class=\"strip\" role=\"img\" aria-label=\"lean-default")
+    );
+    assert!(!page.contains("tc-more"));
+
     // v4.33.1: two decide, five advisory, drawn short.
     let v4331 = between(page, "id=\"v4.33.1\"", "</details>");
     assert!(v4331.contains("2 kernels decide, 5 advisory"), "{v4331}");

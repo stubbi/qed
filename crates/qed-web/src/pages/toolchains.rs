@@ -59,6 +59,7 @@ struct Page {
     not_checked: Vec<Asked>,
     any_advisory: bool,
     wanted_at: i64,
+    min_age_days: i64,
     window_days: i64,
 }
 
@@ -130,6 +131,7 @@ pub async fn get(State(st): State<Shared>) -> Response {
         not_checked: Vec::new(),
         any_advisory: false,
         wanted_at: tc::WANTED_AT_ACCOUNTS,
+        min_age_days: tc::MIN_ACCOUNT_AGE_DAYS,
         window_days: tc::WINDOW_DAYS,
     };
     for t in rows {

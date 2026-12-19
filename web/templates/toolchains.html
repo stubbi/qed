@@ -25,7 +25,7 @@
         <ul class="tc-list">
         {%- for t in checked %}
           <li><details id="{{ t.version }}">
-            <summary><span class="tc-v">{{ t.version }}</span>{% if t.latest %}<span class="rc-tag ok">Latest</span>{% endif %}<span class="tc-ks"><span class="strip" role="img" aria-label="{{ t.names }}" title="{{ t.names }}">{% for _ in 0..t.deciding %}<i class="k acc"></i>{% endfor %}{% for _ in 0..t.advisory %}<i class="k acc adv"></i>{% endfor %}</span>{{ t.summary }}</span><span class="tc-end"><span>{{ t.listed }} {{ t.listed_unit }}</span><span>{% if let Some(r) = t.last_run %}last run <time datetime="{{ r.2 }}" title="{{ r.1 }}">{{ r.0 }}</time>{% else %}no run yet{% endif %}</span></span>{% if t.dormant %}<span class="tc-note">Not used for {{ window_days }} days; runs start cold.</span>{% endif %}</summary>
+            <summary><span class="tc-v">{{ t.version }}</span>{% if t.latest %}<span class="rc-tag ok">Latest</span>{% endif %}<span class="tc-ks"><span class="strip" role="img" aria-label="{{ t.names }}">{% for _ in 0..t.deciding %}<i class="k acc"></i>{% endfor %}{% for _ in 0..t.advisory %}<i class="k acc adv"></i>{% endfor %}</span>{{ t.summary }}</span><span class="tc-end"><span>{{ t.listed }} {{ t.listed_unit }}</span><span>{% if let Some(r) = t.last_run %}last run <time datetime="{{ r.2 }}" title="{{ r.1 }}">{{ r.0 }}</time>{% else %}no run yet{% endif %}</span></span>{% if t.dormant %}<span class="tc-note">Not used for {{ window_days }} days; runs start cold.</span>{% endif %}</summary>
             <div class="rc-scroll">
               <table class="rc-cmp">
                 <caption class="sr-only">Kernels of Lean {{ t.version }}</caption>
@@ -37,7 +37,7 @@
                 </tbody>
               </table>
             </div>
-            <p class="rc-caption">{% if t.advisory > 0 %}Advisory kernels are built for another release. Their verdicts are recorded and do not decide. {% endif %}{% if let Some(p) = t.profile %}Kernel profile <code>{{ p }}</code>.{% endif %}</p>
+            <p class="rc-caption">{% if t.advisory > 0 %}Advisory kernels do not decide. Their verdicts are recorded. {% endif %}{% if let Some(p) = t.profile %}Kernel profile <code>{{ p }}</code>.{% endif %}</p>
           </details></li>
         {%- endfor %}
         </ul>
@@ -87,8 +87,8 @@
       <section class="rc-sec" aria-labelledby="tc-about">
         <h2 id="tc-about">About</h2>
         <p>A proof is checked by the kernels of the release in its <code>lean-toolchain</code> file. Its page names them.</p>
-        <p>A release is added when {{ wanted_at }} accounts ask for it within {{ window_days }} days. A release nobody used for {{ window_days }} days still runs on request.</p>
-        <p class="tc-more"><a href="/about#checks">How QED checks a proof</a></p>
+        <p>A release is added when {{ wanted_at }} accounts at least {{ min_age_days }} days old ask for it within {{ window_days }} days. A release nobody used for {{ window_days }} days still runs on request.</p>
+        <p><a href="/about#checks">How QED checks a proof</a></p>
       </section>
       <section class="rc-sec" aria-labelledby="tc-squares">
         <h2 id="tc-squares">Squares</h2>
