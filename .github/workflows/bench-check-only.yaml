@@ -2,14 +2,15 @@
 # docs/measurements/check-only-work1.md). It reads Left to Solve's public repository and pull
 # requests, QED's public API and production's verifier and library images, and changes nothing.
 # It runs when dispatched, and on a push to a branch other than main that changes its own files; a
-# commit message with [smoke] runs every part on a few pairs.
+# commit message with [smoke] runs every part on a few pairs, and one with [summary-of=RUN_ID]
+# only summarises the artifacts of that earlier run again.
 name: Bench check-only
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: full (as many pairs as 75 minutes of one runner build) or smoke (24 pairs)
+        description: full (as many pairs as 65 minutes of one runner build) or smoke (24 pairs)
         type: choice
         options: [full, smoke]
         default: full
@@ -38,6 +39,7 @@ env:
 jobs:
   # The whole cohort from the repository: pairs, import sets and the sample's sources. No Lean.
   cohort:
+    if: ${{ !contains(github.event.head_commit.message, '[summary-of=') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -54,12 +56,12 @@ jobs:
         name: Plan the shards
         run: |
           # One shard: pulling the library costs a runner about 14 minutes, so one runner that
-          # builds for 75 minutes measures the most pairs within about two hours of runner time.
+          # builds for 65 minutes measures the most pairs within about two hours of runner time.
           echo 'shards=[0]' >> "$GITHUB_OUTPUT"
           if [[ "$MODE" == smoke ]]; then
             echo 'want=24' >> "$GITHUB_OUTPUT"; echo 'minutes=8' >> "$GITHUB_OUTPUT"
           else
-            echo 'want=1000' >> "$GITHUB_OUTPUT"; echo 'minutes=75' >> "$GITHUB_OUTPUT"
+            echo 'want=1000' >> "$GITHUB_OUTPUT"; echo 'minutes=65' >> "$GITHUB_OUTPUT"
           fi
       - name: What QED's public API shows of its runs
         run: python3 scripts/bench/check-only/bench.py discover --out "$RUNNER_TEMP/cohort"
@@ -82,7 +84,7 @@ jobs:
   pairs:
     needs: cohort
     runs-on: ubuntu-24.04
-    timeout-minutes: 130
+    timeout-minutes: 135
     permissions:
       contents: read
     strategy:
@@ -119,16 +121,16 @@ jobs:
           python3 scripts/bench/check-only/bench.py graph --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work
       - name: Build, export and check the pairs
-        timeout-minutes: 90
+        timeout-minutes: 75
         run: |
           python3 scripts/bench/check-only/bench.py pairs --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work --shard "$SHARD" \
             --shards "$(jq length <<< "$SHARDS")" --want "$WANT" --minutes "$MINUTES" --parallel 4
       - name: Counted kernels under gVisor, with memory
         if: ${{ !cancelled() }}
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
-          n=8; [[ "$MODE" == smoke ]] && n=2
+          n=4; [[ "$MODE" == smoke ]] && n=1
           python3 scripts/bench/check-only/bench.py runsc --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work --shard "$SHARD" --pairs "$n" \
             --parallel 4
@@ -146,13 +148,23 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !contains(github.event.head_commit.message, '[summary-of=') }}
         with:
           path: ${{ runner.temp }}/data
+      - name: The artifacts of an earlier run
+        if: ${{ contains(github.event.head_commit.message, '[summary-of=') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          id="$(grep -o '\[summary-of=[0-9]*\]' <<< "$MESSAGE" | grep -o '[0-9][0-9]*')"
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/data" -n cohort -n pairs-0
       - name: Summary
         run: |
           python3 scripts/bench/check-only/bench.py summary --data "$RUNNER_TEMP/data" --out "$RUNNER_TEMP/results"

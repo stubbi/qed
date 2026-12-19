@@ -63,6 +63,17 @@ def pct(xs, p):
     return xs[k]
 
 
+def wilson(k, n, z=1.96):
+    """A share k/n with its 95% Wilson interval."""
+    if not n:
+        return None
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return {"share": round(p, 4), "low": round(max(0, c - h), 4), "high": round(min(1, c + h), 4)}
+
+
 def dist(xs):
     xs = [x for x in xs if x is not None]
     if not xs:
@@ -949,14 +960,17 @@ def runsc_kernels(args):
         recs += [json.loads(x) for x in f.read_text().splitlines()]
     ok = [r for r in recs if r.get("status") == "ok"]
     ok.sort(key=lambda r: r["i"])
+    # The first pairs of the sample, then the two largest deltas and the two slowest checks.
     pick = ok[:args.pairs]
-    for r in sorted(ok, key=lambda r: -r["delta"].get("bytes", 0))[:2]:
+    slow = lambda r: -max((r.get("kernels", {}).get(x, {}).get("cpu_s") or 0) for x in KERNELS)  # noqa: E731
+    for r in [*sorted(ok, key=lambda r: -r["delta"].get("bytes", 0))[:2], *sorted(ok, key=slow)[:2]]:
         if r not in pick:
             pick.append(r)
     sample = json.loads((Path(args.data) / "sample.json").read_text())
     by_i = {p["proof"]: p for p in sample["pairs"]}
     res_file = out / f"runsc-{args.shard}.jsonl"
     eid = Path(args.env_dir).name
+    warmed = False
     for r in pick:
         k = None
         for kk in range(args.parallel):
@@ -979,7 +993,12 @@ def runsc_kernels(args):
             continue
         row = {"i": r["i"], "proof": r["proof"], "delta_bytes": r["delta"].get("bytes"),
                "declarations": r["delta"].get("declarations"), "runs": []}
-        # Under gVisor each run is repeated: the first sandbox after a while can be slower.
+        if not warmed:
+            # One discarded run first: the first sandbox to read the library is slower (run
+            # 50533255452 measured 26 s of CPU for an import that later took 6 s to 8 s).
+            row["warmup"] = sandboxed(args, work, eid, env, "runsc",
+                                      [*KERNELS["lean-4.33.1"], "QedImportOnly"])
+            warmed = True
         for runtime, reps in (("runsc", args.reps), ("runc", 1)):
             for rep in range(reps):
                 for kname, argv in KERNELS.items():
@@ -1103,6 +1122,14 @@ def summary(args):
                               "header_imports": dist([r["header_imports"] for r in ok])}
     res["challenge_deltas"] = {**deltas(cd), "modules": len(cd),
                                "header_imports": dist([d.get("header_imports") for d in cd])}
+    # A pair's check with its registry closure: the solution's delta and the deltas of the
+    # challenge modules it imports, as decision 1's closure limit sums them.
+    tot = [(r["delta"].get("bytes", 0) + sum(chal.get(m, {}).get("bytes", 0) for m in r["challenge"]),
+            r["delta"].get("declarations", 0) + sum(chal.get(m, {}).get("declarations", 0)
+                                                    for m in r["challenge"]))
+           for r in ok if all(m in chal for m in r["challenge"])]
+    res["registry_closure_totals"] = {"bytes": dist([t[0] for t in tot]),
+                                      "declarations": dist([t[1] for t in tot])}
     res["closure_exports"] = {k: dist([r["closure_export"][k] for r in ok]) for k in ("bytes", "lines")}
     res["build_and_export"] = {
         "solution_build_cpu_s": dist([r["solution_build"]["cpu_s"] for r in ok]),
@@ -1119,6 +1146,18 @@ def summary(args):
                        "over_17_6s": sum(1 for x in c if x > 30 / 1.7),
                        "over_10s": sum(1 for x in c if x > 10)}
     worst = sorted(ok, key=lambda r: -max((v.get("cpu_s") or 0) for v in r["kernels"].values()))[:10]
+    for kname, k in kern.items():
+        n = k["cpu_s"]["n"]
+        if n:
+            k["share_over_30s"] = wilson(k["over_30s"], n)
+            k["share_over_17_6s"] = wilson(k["over_17_6s"], n)
+    both = [max(r["kernels"][x]["cpu_s"] or 0 for x in KERNELS) for r in ok
+            if all(x in r.get("kernels", {}) for x in KERNELS)]
+    res["pairs_with_a_counted_kernel_over"] = {
+        "n": len(both), "30s": sum(1 for c in both if c > 30),
+        "17_6s": sum(1 for c in both if c > 30 / 1.7),
+        "share_30s": wilson(sum(1 for c in both if c > 30), len(both)),
+        "share_17_6s": wilson(sum(1 for c in both if c > 30 / 1.7), len(both))}
     res["kernels_runc_all_pairs"] = kern
     res["kernels_slowest"] = [{"proof": r["proof"], **{k: v.get("cpu_s") for k, v in r["kernels"].items()},
                                "declarations": r["delta"].get("declarations")} for r in worst]
@@ -1173,7 +1212,7 @@ def main():
         p.add_argument("--k", type=int, default=0)
         p.add_argument("--minutes", type=float, default=40)
         p.add_argument("--deadline", type=float, default=0)
-        p.add_argument("--reps", type=int, default=2)
+        p.add_argument("--reps", type=int, default=1)
     args = ap.parse_args()
     {"discover": discover, "cohort": cohort, "prs": prs, "graph": graph, "pairs": pairs,
      "worker": worker, "runsc": runsc_kernels, "summary": summary}[args.cmd](args)
