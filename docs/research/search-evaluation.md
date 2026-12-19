@@ -147,7 +147,20 @@ runs: on the next run of the same code (50482372336) full text took 147 / 266 ms
 The set *long queries* has no answers and is timed only: queries of 300 characters, the longest
 `q` the API documents, and of 4,000, the most the lane reads, made of words that end many names,
 of names, of LaTeX commands whose braces never close, and of notation. The lane reads at most 64
-mentions and resolves them to at most 256 constants. Full text reads the whole query.
+mentions and resolves them to at most 256 constants. Full text reads the whole query. Median and
+p95 ms, four queries each (run 50485979435, commit `275d1068`, where MathlibQR took 114 / 211 ms
+with full text and 192 / 382 ms with constants):
+
+| Long query | Full text, 300 | Constants, 300 | Full text, 4,000 | Constants, 4,000 |
+| --- | ---: | ---: | ---: | ---: |
+| words that end many names | 520 / 579 | 1453 / 1760 | 7020 / 7082 | 6689 / 8121 |
+| names | 609 / 1164 | 619 / 1013 | 4092 / 4741 | 7645 / 8110 |
+| unclosed LaTeX | 124 / 136 | 145 / 170 | 86 / 89 | 84 / 97 |
+| notation | 333 / 391 | 447 / 506 | 970 / 1034 | 2249 / 2265 |
+
+At the documented 300 characters, common words cost the lane most, about 2.8 times full text,
+since each resolves to many constants that every candidate is scored against. At 4,000 characters
+full text alone takes seconds, because nothing cuts the query to the documented length.
 
 ### What limits full text
 
