@@ -636,15 +636,19 @@ pub async fn record_with_intent(
     let entry = append_log(tx, vid, &sealed).await?;
     // A publication has no run of its own: `run_id` names the private run, which stays as it is.
     if !matches!(intent, RecordIntent::Publication(_)) {
-        sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
+        let finished = sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
             .bind(run_id)
             .bind(a.claim.result.as_str())
             .bind(vid)
             .bind(a.subject.digest()?)
             .bind(trial_owner)
             .execute(&mut **tx)
-            .await?;
-        super::runs::settle_steps(tx, run_id, &a.steps).await?;
+            .await?
+            .rows_affected();
+        // The live record of the run this records, when it has one (ADR 0053, decision 10).
+        if finished == 1 {
+            super::runs::settle_steps(tx, run_id, &a.steps).await?;
+        }
     }
     if let Some(c) = candidate_id.filter(|_| update_projection) {
         let state = match a.claim.result {
