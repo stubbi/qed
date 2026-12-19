@@ -2,15 +2,33 @@ use std::fs;
 use std::os::unix::fs::lchown;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 /// Runs a step from its pod spec against a root filesystem exported from the verifier image.
-/// The fake cluster runs collect in process. Kubelet, resource limits, seccomp and the pod network
-/// are outside this test. The step gets only loopback, including when its pod spec is for fetch.
+/// The fake cluster runs collect in process. Kubelet, seccomp and the pod network are outside this
+/// test. The step gets only loopback, including when its pod spec is for fetch.
+///
+/// With `QED_FAKE_CLUSTER_CGROUP`, a cgroup v2 directory whose children have the memory
+/// controller, each step's sandbox (runsc, its sentry and gofer) runs in a cgroup of its own whose
+/// `memory.max` is the pod's memory limit, without swap, as the kubelet's pod cgroup would hold
+/// it, and the runtime records the cgroup's peak ([`StepMemory`]).
 pub(super) struct Runtime {
     binary: PathBuf,
     rootfs: PathBuf,
+    cgroup: Option<PathBuf>,
+    pub(super) memory: Mutex<Vec<StepMemory>>,
+}
+
+/// What one step's cgroup recorded.
+#[derive(Debug, Clone)]
+pub(super) struct StepMemory {
+    /// The step's program and first argument.
+    pub(super) command: String,
+    pub(super) limit: u64,
+    pub(super) peak: u64,
+    pub(super) oom_kills: u64,
 }
 
 impl Runtime {
@@ -34,7 +52,21 @@ impl Runtime {
             rootfs != Path::new("/") && rootfs.join("usr/local/bin/qed-verify").is_file(),
             "QED_FAKE_CLUSTER_ROOTFS must point to the unpacked verifier image"
         );
-        Some(Self { binary, rootfs })
+        let cgroup = std::env::var_os("QED_FAKE_CLUSTER_CGROUP").map(|dir| {
+            let dir = PathBuf::from(dir);
+            assert!(
+                fs::read_to_string(dir.join("cgroup.subtree_control"))
+                    .is_ok_and(|c| c.split_whitespace().any(|c| c == "memory")),
+                "QED_FAKE_CLUSTER_CGROUP must be a cgroup v2 directory with +memory in its subtree_control"
+            );
+            dir
+        });
+        Some(Self {
+            binary,
+            rootfs,
+            cgroup,
+            memory: Mutex::default(),
+        })
     }
 
     pub(super) fn run(&self, volume: &Path, pod: &Value) -> (i32, String) {
@@ -54,7 +86,31 @@ impl Runtime {
         .unwrap();
         let state = tempfile::tempdir().unwrap();
         let id = format!("qed-step-{}", uuid::Uuid::new_v4().simple());
-        let out = Command::new(&self.binary)
+        let container = &pod["containers"][0];
+        let limit = container["resources"]["limits"]["memory"]
+            .as_str()
+            .map(|m| super::spec::bytes(m).unwrap());
+        let cgroup = self.cgroup.as_ref().map(|parent| {
+            let dir = parent.join(&id);
+            fs::create_dir(&dir).unwrap();
+            if let Some(limit) = limit {
+                fs::write(dir.join("memory.max"), limit.to_string()).unwrap();
+            }
+            let _ = fs::write(dir.join("memory.swap.max"), "0");
+            dir
+        });
+        // A shell joins the step's cgroup, then becomes runsc, whose sandbox processes stay in it.
+        let mut command = match &cgroup {
+            Some(dir) => {
+                let mut c = Command::new("sh");
+                c.args(["-c", r#"echo $$ > "$1" && shift && exec "$@""#, "sh"])
+                    .arg(dir.join("cgroup.procs"))
+                    .arg(&self.binary);
+                c
+            }
+            None => Command::new(&self.binary),
+        };
+        let out = command
             .arg("--root")
             .arg(state.path())
             .args(["--ignore-cgroups", "--network=none", "run", "--bundle"])
@@ -65,6 +121,34 @@ impl Runtime {
             .expect("start runsc from QED_FAKE_CLUSTER_RUNSC");
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
+        if let Some(dir) = cgroup {
+            let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap_or_default();
+            let peak = read("memory.peak").trim().parse().unwrap_or(0);
+            let oom_kills = read("memory.events")
+                .lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let args = container["command"].as_array().unwrap();
+            self.memory.lock().unwrap().push(StepMemory {
+                command: args
+                    .iter()
+                    .take(2)
+                    .map(|a| a.as_str().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                limit: limit.unwrap_or(0),
+                peak,
+                oom_kills,
+            });
+            // The sandbox's last processes may still be leaving.
+            for _ in 0..100 {
+                if fs::remove_dir(&dir).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         (out.status.code().unwrap_or(-1), log)
     }
 }

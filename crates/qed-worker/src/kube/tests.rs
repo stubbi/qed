@@ -7,6 +7,7 @@
 //! using the verifier image's filesystem (ADR 0006).
 
 mod batch;
+mod course;
 mod library_root;
 mod project_export_prestage;
 mod runsc;
