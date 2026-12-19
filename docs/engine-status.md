@@ -25,10 +25,11 @@
 ## Measured
 
 **Kernel profiles.** v4.36.0: six kernels and `lake comparator`, all counted. v4.33.1: the
-toolchain's `leanchecker` and lean4lean built at `61ff34d`, by module replay, counted; the v4.36
-kernels and comparator advisory. On the full v4.33.1 `Init` export (57,972 declarations), the v4.36
-`leanchecker`, `leanchecker-paranoid`, `con-leche` and `con-ron` accept; `lean4lean --import` rejects
-(`Decidable.intro` unknown) and `nanoda` panics. Details in verification.md.
+toolchain's `leanchecker` and lean4lean built at `8a3735a` (`61ff34d` before 19 Dec 2026), by module
+replay, counted; the v4.36 kernels and comparator advisory. On the full v4.33.1 `Init` export
+(57,972 declarations), the v4.36 `leanchecker`, `leanchecker-paranoid`, `con-leche` and `con-ron`
+accept; `lean4lean --import` rejects (`Decidable.intro` unknown) and `nanoda` panics. Details in
+verification.md.
 
 **con-leche and con-ron decline non-standard axioms.** On a project with its own axiom they exit 2
 ("not implemented yet: non-standard axiom"); with `sorryAx` they exit 2 ("declined … skipped for

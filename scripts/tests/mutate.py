@@ -206,7 +206,9 @@ MUTATIONS = [
      '      [ "$(count "$old")" -eq "$(count "$new")" ] || fail "they checked other declarations"\n', "",
      "test_replay_verdicts"),
     ("the verdict comparison takes any failure for the one the case names", "deploy/lean/replay/same-verdicts.sh",
-     '      printf \'%s\\n\' "$new" | grep -qF "$what" || fail "ours did not name $what"\n', "",
+     '      printf \'%s\\n\' "$old" | grep -qF "$what" || fail "upstream did not name $what"\n'
+     '      printf \'%s\\n\' "$new" | grep -qF "$what" || fail "ours did not name $what"\n',
+     '      printf \'%s\\n\' "$old" | grep -qF "$what" || fail "upstream did not name $what"\n',
      "test_replay_verdicts"),
     ("the verdict comparison no longer forges a proof", "deploy/lean/replay/same-verdicts.sh", "forge value QedBad QedBad.t False\n", "",
      "test_replay_verdicts"),
@@ -237,6 +239,64 @@ MUTATIONS = [
     ("qed-lean4lean replays with upstream's per-module import again", "deploy/lean/replay/lean4lean.patch",
      "+      match ← (replayShared imports m verbose compare (fuel := fuel)).toBaseIO with\n",
      "+      match ← (replayFromImports m verbose compare (fuel := fuel)).toBaseIO with\n", "test_replay_verdicts"),
+    # A name a module's imports have (stubbi/qed#176)
+    ("qed-leanchecker replays a module's constants without the check of names its imports have",
+     "deploy/lean/replay/leanchecker.patch",
+     "+  let newConstants ← match QedModules.toReplay env.toKernelEnv last.constNames last.constants with\n"
+     "+    | .ok cs => pure cs\n"
+     "+    | .error n =>\n"
+     "+      throw <| IO.userError s!\"while replaying declaration '{n}':\\n{QedModules.alreadyDeclared n}\"\n",
+     "+  let mut newConstants := {}\n"
+     "+  for name in last.constNames, ci in last.constants do\n"
+     "+    newConstants := newConstants.insert name ci\n", "test_replay_verdicts"),
+    ("qed-lean4lean replays a module's constants without the check of names its imports have",
+     "deploy/lean/replay/lean4lean.patch",
+     "+  let newConstants ← match QedModules.toReplay env mod.constNames mod.constants with\n"
+     "+    | .ok cs => pure cs\n"
+     "+    | .error n => throw <| IO.userError s!\"at {n}: {QedModules.alreadyDeclared n}\"\n",
+     "+  let mut newConstants := {}\n"
+     "+  for name in mod.constNames, ci in mod.constants do\n"
+     "+    newConstants := newConstants.insert name ci\n", "test_replay_verdicts"),
+    ("a module may redeclare a theorem of its imports with another proof", "deploy/lean/replay/QedModules.lean",
+     "t.type.equal p.type &&\n      t.value.equal p.value && t.all == p.all",
+     "t.type.equal p.type &&\n      t.all == p.all", "test_replay_verdicts"),
+    ("a module may redeclare any name of its imports", "deploy/lean/replay/QedModules.lean",
+     "    | some prev => unless sameTheorem ci prev do throw n\n",
+     "    | some _ => replayed := replayed.insert n ci\n", "test_replay_verdicts"),
+    ("the refusal of a redeclared name no longer reads as the kernel's verdict", "deploy/lean/replay/QedModules.lean",
+     '  s!"(kernel) constant has already been declared \'{n}\'"', '  s!"constant has already been declared \'{n}\'"',
+     "test_replay_verdicts"),
+    ("the verdict comparison leaves out a redeclared theorem with another proof", "deploy/lean/replay/same-verdicts.sh",
+     "check refused QedTwice.same QedDupT\n", "", "test_replay_verdicts"),
+    ("the verdict comparison leaves out a redeclared theorem whose import's proof is sorry",
+     "deploy/lean/replay/same-verdicts.sh", "check refused QedSorry.t QedDupS\n", "", "test_replay_verdicts"),
+    ("the verdict comparison leaves out the same theorem redeclared", "deploy/lean/replay/same-verdicts.sh",
+     'check kept "a theorem the imports have the same" QedDupI\n', "", "test_replay_verdicts"),
+    ("the verdict comparison no longer forges the redeclared proof", "deploy/lean/replay/same-verdicts.sh",
+     "forge value QedDupT QedTwice.same False\n", "", "test_replay_verdicts"),
+    ("the verdict comparison takes a refusal that names another constant", "deploy/lean/replay/same-verdicts.sh",
+     '        printf \'%s\\n\' "$new" | grep -qF "already been declared \'$what\'" ||\n'
+     '          fail "ours did not name $what"\n', "",
+     "test_replay_verdicts"),
+    ("the verdict comparison takes any mention of the name for a refusal", "deploy/lean/replay/same-verdicts.sh",
+     'grep -qF "already been declared \'$what\'" ||', 'grep -qF "$what" ||', "test_replay_verdicts"),
+    ("a module may redeclare an imported axiom as a theorem", "deploy/lean/replay/QedModules.lean",
+     "      t.value.equal p.value && t.all == p.all\n  | _, _ => false\n",
+     "      t.value.equal p.value && t.all == p.all\n  | .thmInfo t, .axiomInfo p =>\n"
+     "    t.name == p.name && t.levelParams == p.levelParams && t.type.equal p.type\n  | _, _ => false\n",
+     "test_replay_verdicts"),
+    ("the verdict comparison leaves out a theorem that redeclares an imported axiom",
+     "deploy/lean/replay/same-verdicts.sh", "check refused QedAx.t QedDupA\n", "", "test_replay_verdicts"),
+    ("the verdict comparison no longer makes QedDupA import the axiom", "deploy/lean/replay/same-verdicts.sh",
+     "forge import QedDupA QedA0\n", "", "test_replay_verdicts"),
+    ("the verdict comparison takes any ending for a refusal", "deploy/lean/replay/same-verdicts.sh",
+     '        [ "$new_status" -eq 1 ] || fail "ours did not refuse it"\n', "", "test_replay_verdicts"),
+    ("the verdict comparison takes a refusal for keeping the same theorem", "deploy/lean/replay/same-verdicts.sh",
+     '        [ "$new_status" -eq 0 ] || fail "ours did not keep it"\n', "", "test_replay_verdicts"),
+    ("the verdict comparison keeps the same theorem in a run that replays fewer modules",
+     "deploy/lean/replay/same-verdicts.sh",
+     '        [ "$(modules "$new" | wc -l)" -eq "$#" ] || fail "a module was not replayed"\n', "",
+     "test_replay_verdicts"),
     ("CI no longer builds the verifier image", CI,
      "        image: [web, worker, verify]\n", "        image: [web, worker]\n", "test_pipeline"),
     ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),
@@ -329,7 +389,7 @@ MUTATIONS = [
     ("the smoke test accepts another bubblewrap", "scripts/smoke-image.sh",
      '--env "BUBBLEWRAP_VERSION=$bubblewrap"', '--env "BUBBLEWRAP_VERSION=0.9.0-1"', "test_smoke_image"),
     ("the smoke test checks no hash of a counted kernel", "deploy/verify/keyed-binaries.sha256",
-     "6ef5e1c9794d1bd3391664bd1cf57e3235c9e6aaf8615bbd462249ffc8fb82ca  /opt/lean4lean/v4.33.1/bin/qed-lean4lean\n",
+     "43615eae60f63022296deb015a9c4d07f9f5d6d5bc64d147d7a14d78f08e90bb  /opt/lean4lean/v4.33.1/bin/qed-lean4lean\n",
      "", "test_smoke_image"),
     # The batch pod's bubblewrap
     ("the verifier image takes bubblewrap without its checksum", "deploy/verify/Dockerfile",
