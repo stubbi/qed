@@ -21,9 +21,14 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 mod elastic;
-pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
+pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic, claim_elastic_batch};
 mod group;
 pub use group::{GroupKey, claim_group, group_key, leave_group, requeue_alone};
+mod lane;
+pub use lane::{
+    BATCH_RUNNING, CHECK_CHANNEL, INTERACTIVE_CHANNEL, LANE_LOCK, LANE_RUNNING, LaneClaim,
+    claim_batch_within, claim_interactive,
+};
 
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
