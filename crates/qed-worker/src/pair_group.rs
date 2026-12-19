@@ -398,7 +398,8 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
     let handles: Vec<_> = (0..members.len()).map(|k| pair_group.member(k)).collect();
     let observers: Vec<_> = members
         .iter()
-        .map(|m| DbObserver::new(app.pool.clone(), m.prepared.run_id))
+        .enumerate()
+        .map(|(k, m)| DbObserver::new(app.pool.clone(), m.prepared.run_id, leases.fence(k)))
         .collect();
     let mut registries = Vec::with_capacity(members.len());
     for m in members {

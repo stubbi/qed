@@ -649,12 +649,12 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     let check = check_commands(st, t, &toolchain, pair);
     let title_text = t
         .title
-        .clone()
+        .as_deref()
+        .map(util::doc_plain)
         .or_else(|| t.docstring.as_deref().map(first_sentence));
     // The full docstring is shown below the statement only when it says more than the head's line.
     let doc_adds = t.docstring.as_deref().is_some_and(|d| {
-        let plain = d.replace('\n', " ").replace("**", "").replace('`', "");
-        !d.trim().is_empty() && title_text.as_deref() != Some(plain.trim())
+        !d.trim().is_empty() && title_text.as_deref() != Some(util::doc_plain(d).as_str())
     });
     let crumbs = vec![
         ("QED".to_string(), "/".to_string()),
@@ -899,8 +899,7 @@ fn known_repo(pkg: &str) -> Option<String> {
 }
 
 fn first_sentence(doc: &str) -> String {
-    let d = doc.replace(['\n'], " ");
-    let d = d.replace("**", "").replace('`', "");
+    let d = util::doc_plain(doc);
     let end = d.find(". ").map(|i| i + 1).unwrap_or(d.len());
     util::clip(d[..end].trim(), 160)
 }

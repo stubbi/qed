@@ -455,6 +455,11 @@ It gives counts and times only and names no private run.
   the last day whose job still names it. Only the last day's claims are read, so a worker running
   since before the day counts in `last_day` too, and a worker whose claims were all put back or
   taken over is missed. Every release starts a new worker.
+- `indexnow` says whether the site sends changed theorem pages to IndexNow, how many wait
+  (counted up to 100,000) and how long the oldest has waited. A page IndexNow refuses stays
+  queued, so a small `oldest_queued_seconds` while `enabled` means pages are being taken. It is
+  strong evidence, not proof: a page queued again starts its wait anew, and a long ingest's pages
+  arrive already some minutes old. Both counts are 0 while `enabled` is false.
 
 Ready jobs with no run ending for hours, or many abandoned runs with worker starts between
 releases, mean that QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads

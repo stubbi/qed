@@ -485,7 +485,7 @@ impl Card {
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(|t| marked(&util::clip(t, 400), terms, false)),
+                .map(|t| marked(&util::clip(&util::doc_plain(t), 400), terms, false)),
             hypotheses_html: hypotheses.map(|h| marked(h, terms, false)),
             claim_html: marked(claim, terms, false),
             field,

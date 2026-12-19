@@ -872,6 +872,20 @@ pub struct Status {
     /// without a replay. Elsewhere only a run recorded with a sealed set of the replay counts its
     /// kernels. Empty when no library image was replayed.
     pub library_replays: Vec<LibraryReplay>,
+    pub indexnow: IndexNow,
+}
+
+/// Theorem pages waiting to be sent to IndexNow. A page IndexNow refuses stays queued, so a small
+/// `oldest_queued_seconds` while `enabled` means pages are being taken. Both counts are 0 while
+/// `enabled` is false.
+#[derive(Serialize, JsonSchema)]
+pub struct IndexNow {
+    /// Whether this site sends changed pages to IndexNow.
+    pub enabled: bool,
+    /// Theorems waiting, public or not, counted up to 100,000.
+    pub queued: i64,
+    /// How long the oldest has waited, in whole seconds; 0 when none waits.
+    pub oldest_queued_seconds: i64,
 }
 
 /// The replay of one library image. A replay is keyed by the image and the kernels that replay
