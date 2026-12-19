@@ -676,6 +676,127 @@ pub async fn release_at(
     .await
 }
 
+/// A page of the sitemap of QED's own projects: the latest public release of a project, or a
+/// theorem in it. `ordinal` is 0 and `name` empty for the release's own page; a theorem's ordinal
+/// is its place in the release (`native_proof_search`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct SitemapPage {
+    pub address: String,
+    pub release: Uuid,
+    pub ordinal: i64,
+    pub name: String,
+    pub published_at: DateTime<Utc>,
+}
+
+/// The latest public release of each QED project whose address is in `[$1, $3]` (`$3` null: no
+/// end), the one its page shows (`release_at`), unless QED withdrew it. Older releases stay at
+/// their addresses but are not listed, so each theorem has one listed page. A project is read by
+/// its address index and its release by the candidates of the project, so a range costs the
+/// projects in it.
+const LATEST_LISTED: &str = "
+    select p.address, l.id, l.published_at
+    from projects p
+    cross join lateral (
+        select r.id, r.published_at
+        from candidates c
+        join native_releases r on r.candidate_id = c.id
+        join verifications v on v.id = r.verification_id and v.candidate_id = r.candidate_id
+        where c.project_id = p.id and v.result = 'pass'
+        order by r.published_at desc, r.id desc limit 1
+    ) l
+    join native_public_releases pub on pub.id = l.id
+    where p.source_id = 'native' and p.address >= $1 and ($3::text is null or p.address <= $3)
+      and not pub.withdrawn";
+
+/// Up to `limit` sitemap pages from `(address, ordinal)` `from` on, up to but not including `to`,
+/// in address and ordinal order. Theorems are read from `native_proof_search` by its
+/// `(release_id, ordinal)` index, so a shard costs about its own size.
+pub async fn sitemap_pages(
+    pool: &PgPool,
+    from: (&str, i64),
+    to: Option<(&str, i64)>,
+    limit: i64,
+) -> Result<Vec<SitemapPage>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "with latest as ({LATEST_LISTED})
+         select * from (
+             select address, id as release, 0::bigint as ordinal, '' as name, published_at
+             from latest
+             union all
+             select l.address, l.id, s.ordinal, s.name, l.published_at
+             from latest l join native_proof_search s on s.release_id = l.id
+             -- The ends' ordinals bound the index scan of a project split over shards.
+             where s.name <> ''
+               and s.ordinal >= case when l.address = $1 then $2 else 0 end
+               and ($3::text is null or l.address <> $3 or s.ordinal < $4)
+         ) pages
+         where (address, ordinal) >= ($1, $2)
+           and ($3::text is null or (address, ordinal) < ($3, $4))
+         order by address, ordinal limit $5"
+    ))
+    .bind(from.0)
+    .bind(from.1)
+    .bind(to.map(|t| t.0))
+    .bind(to.map(|t| t.1).unwrap_or(0))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The first page of each sitemap shard of at most `size` pages, for the sitemap index: one row
+/// per listed project with its release's last ordinal, cut by [`cut_sitemap`].
+pub async fn sitemap_bounds(pool: &PgPool, size: i64) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    let projects: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "with latest as ({LATEST_LISTED})
+         select l.address,
+                coalesce((select max(s.ordinal) from native_proof_search s
+                          where s.release_id = l.id), 0)
+         from latest l order by l.address"
+    ))
+    .bind("")
+    .bind(0_i64)
+    .bind(None::<&str>)
+    .fetch_all(pool)
+    .await?;
+    Ok(cut_sitemap(&projects, size))
+}
+
+/// Cut projects, each with pages at ordinals `0..=last` (gaps allowed), into shards of at most
+/// `size` pages: the `(address, ordinal)` each shard starts at, the first at the start.
+pub fn cut_sitemap(projects: &[(String, i64)], size: i64) -> Vec<(String, i64)> {
+    let size = size.max(1);
+    let mut bounds = Vec::new();
+    let mut room = 0;
+    for (address, last) in projects {
+        let mut at = 0;
+        while at <= *last {
+            if room == 0 {
+                bounds.push((address.clone(), at));
+                room = size;
+            }
+            let take = room.min(last - at + 1);
+            at += take;
+            room -= take;
+        }
+    }
+    if let Some(first) = bounds.first_mut() {
+        *first = (String::new(), 0);
+    }
+    bounds
+}
+
+/// Whether release `id` lists a theorem named `name`.
+pub async fn release_lists(pool: &PgPool, id: Uuid, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from native_proof_search
+                        where md5(name) = md5($2) and name = $2 and release_id = $1)",
+    )
+    .bind(id)
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn browser_account(
     pool: &PgPool,
     session_sha256: &str,
@@ -696,6 +817,26 @@ pub async fn browser_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sitemap_is_cut_into_shards_of_at_most_size_pages() {
+        let projects = [
+            ("a".to_string(), 2),
+            ("b".to_string(), 0),
+            ("c".to_string(), 4),
+        ];
+        // 3 + 1 + 5 pages in shards of 4: a0-a2 b0 | c0-c3 | c4.
+        assert_eq!(
+            cut_sitemap(&projects, 4),
+            [(String::new(), 0), ("c".into(), 0), ("c".into(), 4)]
+        );
+        // A project larger than a shard is split; the first shard opens at the start.
+        assert_eq!(
+            cut_sitemap(&projects[2..], 2),
+            [(String::new(), 0), ("c".into(), 2), ("c".into(), 4)]
+        );
+        assert!(cut_sitemap(&[], 4).is_empty());
+    }
     use crate::attestation::{InputFile, SourceSubject};
     use crate::db::native_graph;
     use crate::db::record::{self, DeclarationRow};
@@ -987,8 +1128,41 @@ mod tests {
                 .is_empty()
         );
 
+        // A verified draft is not published, so the sitemap does not list its project.
+        let draft_address: String =
+            sqlx::query_scalar("select address from projects where id = $1")
+                .bind(project)
+                .fetch_one(&pool)
+                .await?;
+        assert!(
+            !sitemap_pages(&pool, ("", 0), None, 10_000)
+                .await?
+                .iter()
+                .any(|p| p.address == draft_address)
+        );
+
         let id = publish(&pool, alice.id, candidate, verification).await?;
         assert_eq!(publish(&pool, alice.id, candidate, verification).await?, id);
+        // The sitemap lists the release's page and each theorem in it, once.
+        let listed = |pages: Vec<SitemapPage>| -> Vec<String> {
+            pages
+                .into_iter()
+                .filter(|p| p.release == id)
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(
+            listed(sitemap_pages(&pool, ("", 0), None, 10_000).await?),
+            ["", "logic.dependent", "logic.proof"]
+        );
+        let address = release_address(&pool, id).await?.expect("its project");
+        let bounds = sitemap_bounds(&pool, 1).await?;
+        assert!(bounds.contains(&(address.clone(), 1)), "{bounds:?}");
+        assert!(bounds.contains(&(address.clone(), 2)), "{bounds:?}");
+        assert_eq!(
+            listed(sitemap_pages(&pool, (&address, 2), Some((&address, 3)), 10).await?),
+            ["logic.proof"]
+        );
         let exact = search(&pool, "logic.proof", None, None, 10).await?;
         assert_eq!(exact.proofs.len(), 1);
         assert_eq!(exact.proofs[0].release_id, id);
@@ -1087,6 +1261,14 @@ mod tests {
                 .await?
                 .expect("original graph");
             assert_eq!(graph.withdrawn, withdrawn);
+            assert_eq!(
+                sitemap_pages(&pool, ("", 0), None, 10_000)
+                    .await?
+                    .iter()
+                    .any(|p| p.release == id),
+                !withdrawn,
+                "a withdrawn release leaves the sitemap"
+            );
             assert_eq!(
                 search(&pool, "logic", None, None, 10)
                     .await?

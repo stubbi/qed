@@ -16,6 +16,10 @@ use crate::metrics::Metrics;
 use crate::og::OgCache;
 use crate::ratelimit::RateLimiter;
 
+/// The first page of a sitemap shard of QED's own releases: a project address and an ordinal, 0
+/// for the release page.
+pub type ReleaseBound = (String, i64);
+
 /// Everything a handler needs.
 pub struct AppState {
     pub db: PgPool,
@@ -53,6 +57,7 @@ pub struct AppState {
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     profile_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
     project_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    release_bounds: Mutex<Option<(Instant, Arc<Vec<ReleaseBound>>)>>,
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
@@ -126,6 +131,7 @@ impl AppState {
             sitemap_bounds: Mutex::new(None),
             profile_bounds: Mutex::new(None),
             project_bounds: Mutex::new(None),
+            release_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
@@ -332,6 +338,22 @@ impl AppState {
         }
         let b = Arc::new(qed_core::read::registry::indexed_address_bounds(&self.db, size).await?);
         if let Ok(mut guard) = self.project_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first page of each sitemap shard of QED's own releases, cached like
+    /// [`Self::project_bounds`].
+    pub async fn release_bounds(&self, size: i64) -> Result<Arc<Vec<ReleaseBound>>, sqlx::Error> {
+        if let Ok(guard) = self.release_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::db::native::sitemap_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.release_bounds.lock() {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)

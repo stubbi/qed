@@ -22,6 +22,7 @@ pub mod registry_packages;
 pub mod registry_retry;
 pub mod room;
 pub mod signer;
+pub mod slots;
 pub mod step_memory;
 pub mod sweep;
 #[cfg(test)]
