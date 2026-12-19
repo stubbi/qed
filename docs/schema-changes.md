@@ -21,15 +21,16 @@ site reads them (`qed_core::db::account_limits::effective`, 30 s in each process
 
 Each row of `verification_clients` gave its `items_per_hour`, `bytes_per_hour` and `in_flight` to
 a new `account_limits` row as overrides, with a change by `migration 0457`, so no client's limit
-changed. Those three columns are read by nothing since, and keep their values for replicas on older
-code during a rollout; their checks now allow 1 to 100,000,000 items an hour, 1 to 1,000,000 in
-flight and 1 byte to 1 TiB an hour, where 0315 capped items at 10,000. `enabled`, `environments`
+changed. Those three columns are read by nothing since; every change to an account's or a plan's
+limits copies the batch limits in force into them, for replicas on older code during a rollout.
+Their checks now allow 0 to 100,000,000 items an hour, 0 to 1,000,000 in flight and 0 to 1 TiB an
+hour, the bounds of `account_limits`, where 0315 capped items at 10,000. `enabled`, `environments`
 and the credentials are unchanged: a grant is access, and a limit is a separate step.
 
 New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
 `source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
 the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
-0448. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+0448: new drafts wait for it, reads do not. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
 
 ## 0452_export_checks.sql (engine, 19 Dec 2026)
 

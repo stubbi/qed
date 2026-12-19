@@ -720,6 +720,7 @@ async fn answers_match_the_generated_schemas() {
             "get_native_proof_graph",
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
+        ("get_account_limits", json!({})),
     ];
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
@@ -747,7 +748,8 @@ async fn answers_match_the_generated_schemas() {
             | "get_native_draft"
             | "get_native_run"
             | "publish_native_draft"
-            | "publish_collection" => {
+            | "publish_collection"
+            | "get_account_limits" => {
                 assert_eq!(out["error"]["code"], "authentication_required");
             }
             "get_native_release" | "get_collection_release" | "get_native_proof_graph" => {
