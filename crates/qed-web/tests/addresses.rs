@@ -797,7 +797,11 @@ async fn a_project_has_its_own_search() {
         .get(&format!("/explore?q={}&project={mathlib}", q(&own)))
         .await;
     assert!(
-        r.body.contains(&format!("href=\"/{mathlib}/{own}\"")),
+        // The name is encoded as a path segment: a Lean name may hold `'`.
+        r.body.contains(&format!(
+            "href=\"{}\"",
+            qed_core::address::theorem_path(mathlib, &own)
+        )),
         "{}",
         r.body
     );
