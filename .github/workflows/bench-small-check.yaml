@@ -19,7 +19,29 @@ env:
   OMA_PROOF: proofs/mo-288037.lean
 
 jobs:
+  discover:
+    if: ${{ contains(github.event.head_commit.message, '[discover]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Where the solution's statement module comes from
+        run: |
+          set -x
+          export GIT_TERMINAL_PROMPT=0
+          git init -q oma
+          timeout 300 git -C oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT"
+          git -C oma update-ref refs/heads/bench FETCH_HEAD
+          git -C oma symbolic-ref HEAD refs/heads/bench
+          git -C oma ls-tree -r --name-only HEAD | grep -v '^proofs/' | head -100
+          git -C oma ls-tree -r --name-only HEAD | grep -c '^proofs/' || true
+          git -C oma show HEAD:VERIFY.md | head -120 || true
+          for f in $(git -C oma ls-tree -r --name-only HEAD | grep -E '^\.github/workflows/|lakefile|lake-manifest|lean-toolchain|scripts/'); do
+            echo "=== $f"; git -C oma show "HEAD:$f" | grep -n -i -E 'statement|OMAStatements|curl|https://|lake |require|lean ' | head -60
+          done
+          git -C oma show "HEAD:$OMA_PROOF" | head -60
+          git -C oma show "HEAD:$OMA_PROOF" | grep -n -E 'S_mo_288037|mo_288037|^theorem|^lemma' | head -20
   core:
+    if: ${{ !contains(github.event.head_commit.message, '[discover]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -64,6 +86,7 @@ jobs:
           retention-days: 14
 
   fc:
+    if: ${{ !contains(github.event.head_commit.message, '[discover]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
