@@ -165,11 +165,27 @@ async fn the_claim_of_a_check_alone_reads_no_backlog() -> anyhow::Result<()> {
     .fetch_one(&mut *tx)
     .await?;
     tx.rollback().await?;
+    let blocks = |node: &Value| {
+        node["Shared Hit Blocks"].as_u64().unwrap_or(0)
+            + node["Shared Read Blocks"].as_u64().unwrap_or(0)
+    };
+    // What the claim reads to choose the job: the update's subquery. The update itself writes the
+    // row and each index of `jobs`, which depends on their pages and not on the backlog.
     let root = &plan[0]["Plan"];
-    let buffers = root["Shared Hit Blocks"].as_u64().unwrap_or(0)
-        + root["Shared Read Blocks"].as_u64().unwrap_or(0);
-    eprintln!("claim of a check alone: {buffers} shared blocks");
-    assert!(buffers < 100, "{buffers} blocks: {plan}");
+    let choice = root["Plans"]
+        .as_array()
+        .and_then(|plans| {
+            plans
+                .iter()
+                .find(|p| p["Parent Relationship"] == "InitPlan")
+        })
+        .expect("the claim chooses its job in a subquery");
+    eprintln!(
+        "claim of a check alone: {} shared blocks to choose, {} in all",
+        blocks(choice),
+        blocks(root)
+    );
+    assert!(blocks(choice) < 100, "{plan}");
     Ok(())
 }
 
