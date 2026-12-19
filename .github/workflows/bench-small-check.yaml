@@ -32,14 +32,13 @@ jobs:
           timeout 300 git -C oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT"
           git -C oma update-ref refs/heads/bench FETCH_HEAD
           git -C oma symbolic-ref HEAD refs/heads/bench
-          git -C oma ls-tree -r --name-only HEAD | grep -v '^proofs/' | head -100
-          git -C oma ls-tree -r --name-only HEAD | grep -c '^proofs/' || true
-          git -C oma show HEAD:VERIFY.md | head -120 || true
-          for f in $(git -C oma ls-tree -r --name-only HEAD | grep -E '^\.github/workflows/|lakefile|lake-manifest|lean-toolchain|scripts/'); do
-            echo "=== $f"; git -C oma show "HEAD:$f" | grep -n -i -E 'statement|OMAStatements|curl|https://|lake |require|lean ' | head -60
-          done
-          git -C oma show "HEAD:$OMA_PROOF" | head -60
-          git -C oma show "HEAD:$OMA_PROOF" | grep -n -E 'S_mo_288037|mo_288037|^theorem|^lemma' | head -20
+          git -C oma ls-tree -r --name-only HEAD | grep -E '^tools/' | head -80 || true
+          git -C oma show HEAD:tools/check.sh | grep -n -i -E 'OMAStatements|S_|statement|type_of|lean |lake |import|catalog|upstream' | head -120 || true
+          git -C oma show HEAD:data/catalog.json > catalog.json
+          python3 -c "import json;d=json.load(open('catalog.json'));print(d.get('meta'));rows=d.get('problems') or d.get('items') or d;print(type(rows), list(d.keys())[:10] if isinstance(d,dict) else '')" || true
+          grep -o '.\{300\}mo-288037.\{600\}' catalog.json | head -3 || true
+          git -C oma show "HEAD:$OMA_PROOF" | head -40
+          git -C oma show "HEAD:$OMA_PROOF" | grep -n -E 'OMA\.|Upstream|S_mo|^theorem|^lemma' | head -20
   core:
     if: ${{ !contains(github.event.head_commit.message, '[discover]') }}
     runs-on: ubuntu-24.04
