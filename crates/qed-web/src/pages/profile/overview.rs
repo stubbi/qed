@@ -242,7 +242,7 @@ pub(crate) fn project_name(
     repo_url: Option<&str>,
     with_owner: bool,
 ) -> String {
-    let (repo, _) = super::super::repository(slug, repo_url);
+    let repo = super::super::repository(slug, repo_url);
     let owner = repo_url.and_then(owners::github_owner).unwrap_or(owner);
     if with_owner && !owner.is_empty() {
         format!("{owner}/{repo}")
@@ -263,6 +263,7 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
         Event::Verified {
             owner,
             project: p,
+            address,
             repo_url,
             count,
             more_than,
@@ -277,7 +278,7 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
                 "{n} verified in {}.",
                 project(
                     &project_name(owner, p, repo_url.as_deref(), with_owner),
-                    repo_url.as_deref()
+                    Some(&qed_core::address::project_path(address))
                 )
             )
         }
@@ -298,7 +299,7 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
                 "QED checked {} again{with}. {}",
                 project(
                     &project_name(owner, p, repo_url.as_deref(), with_owner),
-                    Some(&format!("/v/{run_id}"))
+                    Some(&qed_core::address::run_path(*run_id))
                 ),
                 if *passed {
                     "It passed."
@@ -361,7 +362,10 @@ pub(super) async fn markdown(st: &Shared, who: &Who) -> PageResult {
             md.push_str(&format!(
                 "- [{}]({}) · {} · first verified {}\n",
                 r.name,
-                st.cfg.url(&util::slug_path(&r.slug)),
+                st.cfg.url(&qed_core::address::theorem_path(
+                    &r.project_address,
+                    &r.name
+                )),
                 r.status,
                 util::day_opt(&r.first_verified_at)
             ));
@@ -428,9 +432,7 @@ mod tests {
         };
         assert_eq!(
             event(&e, "Ada", false).html,
-            format!(
-                "QED checked <a href=\"/v/{run}\">qed-examples</a> again with Lean 4.36.0. It did not pass."
-            )
+            "QED checked <a href=\"/runs/00000000\">qed-examples</a> again with Lean 4.36.0. It did not pass."
         );
         // On Home, where events come from many owners, the project is named with its owner.
         assert!(
@@ -441,6 +443,7 @@ mod tests {
         let e = Event::Verified {
             owner: "ada".into(),
             project: "qed-examples".into(),
+            address: "ada/qed-examples".into(),
             repo_url: None,
             run_day: d(12, 15),
             count: 10_000,
@@ -450,7 +453,7 @@ mod tests {
         };
         assert_eq!(
             event(&e, "Ada", false).html,
-            "More than 10,000 new results verified in qed-examples."
+            "More than 10,000 new results verified in <a href=\"/ada/qed-examples\">qed-examples</a>."
         );
         assert_eq!(event(&e, "Ada", false).day, "15 Dec 2026");
         // A GitHub project goes by its repository's name, as cards name it.
@@ -475,6 +478,7 @@ mod tests {
         let e = Event::Verified {
             owner: "leanprover-community".into(),
             project: "mathlib".into(),
+            address: "leanprover-community/mathlib4".into(),
             repo_url: mathlib,
             run_day: d(12, 15),
             count: 2,
@@ -483,9 +487,10 @@ mod tests {
             at,
         };
         assert!(
-            event(&e, "you", true)
-                .html
-                .contains(">leanprover-community/mathlib4</a>.")
+            event(&e, "you", true).html.contains(
+                "<a href=\"/leanprover-community/mathlib4\">leanprover-community/mathlib4</a>."
+            ),
+            "the project links to its page on QED"
         );
     }
 }

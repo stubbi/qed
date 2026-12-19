@@ -25,7 +25,7 @@ with About, Press and GitHub.
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
 | `/settings` | Signed in: the account's profile (name, biography, affiliation, location, website, ORCID iD), picture, pinned results and handle; passkeys, sessions and access tokens for the CLI and MCP | no |
 | `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
-| `/r/{id}` | A published proof, and its theorems' proof connections | yes |
+| `/{handle}/{project}?release={id}`, `/{handle}/{project}/{name}?release={id}` | A published QED revision, and a theorem's proof connections in it; without `release`, the latest. The old `/r/{id}` and `/r/{id}/theorems/{name}` move here (308); the source stays at `/r/{id}/source.json` | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
 | `/about`, `/press` | What QED checks and what it does not; press material | yes |
 | `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |

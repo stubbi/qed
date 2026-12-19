@@ -8,6 +8,7 @@
 //! residue`, completions that find something.
 
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use uuid::Uuid;
 
 use super::query::{self, Parsed};
 use super::{LISTED_SQL, like_escape};
@@ -44,6 +45,8 @@ pub struct Suggestions {
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct NameMatch {
     pub project: String,
+    /// The project's address, which the theorem's page is built from ([`crate::address`]).
+    pub project_address: String,
     /// The project's stored name; the web crate names it from `repo_url` as cards do.
     pub project_name: String,
     pub repo_url: Option<String>,
@@ -89,11 +92,13 @@ fn name_like(q: &str) -> bool {
 }
 
 /// Suggestions for `typed`, the text of the search field as it is. `popular` are the week's
-/// popular searches; those that complete `typed` come first.
+/// popular searches; those that complete `typed` come first. With `project`, every suggestion
+/// comes from that project's results, and the registry's popular searches are left out.
 pub async fn suggest(
     pool: &PgPool,
     typed: &str,
     popular: &[String],
+    project: Option<Uuid>,
 ) -> Result<Suggestions, sqlx::Error> {
     let typed: String = typed.trim_start().chars().take(120).collect();
     let trimmed = typed.trim_end();
@@ -102,7 +107,7 @@ pub async fn suggest(
     }
     let mut completions: Vec<String> = Vec::new();
     let lower = trimmed.to_lowercase();
-    for p in popular {
+    for p in popular.iter().filter(|_| project.is_none()) {
         let pl = p.to_lowercase();
         if pl.starts_with(&lower) && pl != lower && completions.len() < 2 {
             completions.push(p.clone());
@@ -111,7 +116,7 @@ pub async fn suggest(
     if !name_like(trimmed)
         && let Some(t) = split(&typed)
     {
-        let words = completing_words(pool, &t).await?;
+        let words = completing_words(pool, &t, project).await?;
         for w in words {
             let c = if t.head.is_empty() {
                 w
@@ -129,7 +134,7 @@ pub async fn suggest(
         }
     }
     let theorems = if trimmed.chars().count() >= 3 {
-        names(pool, trimmed).await?
+        names(pool, trimmed, project).await?
     } else {
         vec![]
     };
@@ -141,7 +146,13 @@ pub async fn suggest(
 
 /// Words that complete the last word typed. Alone, the vocabulary's most common words that
 /// start with it; after other words, the most common words among the theorems that match them.
-async fn completing_words(pool: &PgPool, t: &Typed<'_>) -> Result<Vec<String>, sqlx::Error> {
+/// Within a project, the words come from its theorems that match what was typed before them, or
+/// that contain the word when it is the first.
+async fn completing_words(
+    pool: &PgPool,
+    t: &Typed<'_>,
+    project: Option<Uuid>,
+) -> Result<Vec<String>, sqlx::Error> {
     let head = Parsed::parse(t.head);
     let mut skip: Vec<String> = head.typed().to_vec();
     skip.extend(
@@ -150,10 +161,11 @@ async fn completing_words(pool: &PgPool, t: &Typed<'_>) -> Result<Vec<String>, s
             .chain(NOT_OFFERED)
             .map(|w| w.to_string()),
     );
-    if t.head.is_empty() || head.is_empty() {
-        if t.tail.chars().count() < 2 {
-            return Ok(vec![]);
-        }
+    let alone = t.head.is_empty() || head.is_empty();
+    if alone && t.tail.chars().count() < 2 {
+        return Ok(vec![]);
+    }
+    if alone && project.is_none() {
         return sqlx::query_scalar(
             "select word from (
                 select word, n from web_search_words
@@ -170,12 +182,27 @@ async fn completing_words(pool: &PgPool, t: &Typed<'_>) -> Result<Vec<String>, s
         .await;
     }
     skip.push(t.tail.clone());
+    // Alone in a project, the theorems are those with a word that starts with it.
+    let matching = if alone {
+        let word: String = t.tail.chars().filter(|c| c.is_alphanumeric()).collect();
+        if word.is_empty() {
+            return Ok(vec![]);
+        }
+        format!("{word}:*")
+    } else {
+        head.all()
+    };
+    // A uuid carries no quote, so it is safe inside the text.
+    let scope = project
+        .map(|p| format!("and t.project_id = '{p}'"))
+        .unwrap_or_default();
     let sql = format!(
         "with m as (
             select t.search from theorems t
             join projects p on p.id = t.project_id and p.visibility = 'public'
             where t.status in {LISTED_SQL} and t.visibility = 'public'
               and t.search @@ to_tsquery('simple', $1)
+              {scope}
             limit $2)
          select x.lexeme from m cross join lateral unnest(ts_filter(m.search, '{{a,b,c}}')) x
          where x.lexeme collate \"C\" >= $3 collate \"C\"
@@ -188,7 +215,7 @@ async fn completing_words(pool: &PgPool, t: &Typed<'_>) -> Result<Vec<String>, s
          limit $5"
     );
     sqlx::query_scalar(&sql)
-        .bind(head.all())
+        .bind(matching)
         .bind(COMPLETING_FROM)
         .bind(&t.tail)
         .bind(&skip)
@@ -204,7 +231,11 @@ async fn completing_words(pool: &PgPool, t: &Typed<'_>) -> Result<Vec<String>, s
 ///
 /// A name's last part is found by its words (`two_le` finds `Nat.Prime.two_le`), never by a
 /// pattern with a leading wildcard, which no index bounds.
-async fn names(pool: &PgPool, q: &str) -> Result<Vec<NameMatch>, sqlx::Error> {
+async fn names(
+    pool: &PgPool,
+    q: &str,
+    project: Option<Uuid>,
+) -> Result<Vec<NameMatch>, sqlx::Error> {
     let parsed = Parsed::parse(q);
     let words: Vec<String> = parsed
         .typed()
@@ -215,7 +246,11 @@ async fn names(pool: &PgPool, q: &str) -> Result<Vec<NameMatch>, sqlx::Error> {
     let tsq = parsed.all_weighted(Some('A'));
     let prefix = format!("{}%", like_escape(q));
     let one_token = !q.contains(char::is_whitespace);
-    let listed = format!("t.status in {LISTED_SQL} and t.visibility = 'public'");
+    let mut listed = format!("t.status in {LISTED_SQL} and t.visibility = 'public'");
+    if let Some(p) = project {
+        // A uuid carries no quote, so it is safe inside the text.
+        listed.push_str(&format!(" and t.project_id = '{p}'"));
+    }
 
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("with c as (");
     let mut parts = 0;
@@ -263,7 +298,7 @@ async fn names(pool: &PgPool, q: &str) -> Result<Vec<NameMatch>, sqlx::Error> {
         return Ok(vec![]);
     }
     b.push(
-        ") select t.name, p.slug as project, p.name as project_name, p.repo_url, t.status, coalesce(u.used_by, 0)::int8 as used_by
+        ") select t.name, p.slug as project, p.address as project_address, p.name as project_name, p.repo_url, t.status, coalesce(u.used_by, 0)::int8 as used_by
          from c join theorems t on t.id = c.id
          join projects p on p.id = t.project_id and p.visibility = 'public'
          left join web_usage_stats u on u.name = t.name
