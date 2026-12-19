@@ -385,6 +385,11 @@ class Gate(unittest.TestCase):
                 "rust": ci_job("rust", failed_step="Initialize containers"),
                 "image (verify)": ci_job("image (verify)", conclusion="cancelled"),
             },
+            # Only a failed job can have failed in set-up; a cancelled one never got there.
+            "a set-up failure beside a job cancelled before its first step": {
+                "rust": ci_job("rust", failed_step="Initialize containers"),
+                "image (verify)": {"name": "image (verify)", "conclusion": "cancelled", "steps": []},
+            },
             "a job that timed out": {"image (verify)": ci_job("image (verify)", conclusion="timed_out")},
             "a failure with no failed step": {"rust": ci_job("rust", conclusion="failure")},
         }
