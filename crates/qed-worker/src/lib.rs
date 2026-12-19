@@ -16,6 +16,7 @@ pub mod pair_group;
 pub mod pisa;
 pub mod private_dependencies;
 pub mod publish;
+pub mod refusal;
 pub mod registry_packages;
 pub mod registry_retry;
 pub mod room;

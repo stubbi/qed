@@ -19,6 +19,7 @@ pub mod names;
 pub mod package;
 pub mod project;
 pub mod publication;
+pub mod refusal;
 pub mod rekor;
 pub mod run;
 pub mod shutdown;

@@ -1,5 +1,10 @@
 //! Durable recovery of a failed public package capture. This ledger records
 //! operational attempts only; every recapture uses the existing ordinary verifier.
+//!
+//! A capture the capture policy refused (`crate::refusal::CAPTURE_POLICY`) is refused again for
+//! the same source, inputs and build profile, so its row ends `refused` and no recapture of it is
+//! scheduled. The profile names the verify image, which holds the policy: a release that changes
+//! the policy is a new profile, whose rows are its own.
 
 use crate::{
     db::registry::CandidateInput,
@@ -38,6 +43,9 @@ pub struct CaptureAttempt<'a> {
     pub rule: &'a RegistrySourceRule,
     /// True if independently checked capture bytes exist in the local run.
     pub materializing: bool,
+    /// True if the capture step is a refusal by the capture policy (`crate::refusal::of_step`).
+    /// Its row ends `refused`, for good.
+    pub refused: bool,
 }
 
 /// Called in the transaction recording the passing proof, before completing
@@ -60,6 +68,8 @@ pub async fn record_attempt(
     )?;
     let (state, outcome, delay) = if attempt.materializing {
         ("materializing", "uploading", MATERIALIZATION_SECS)
+    } else if attempt.refused {
+        ("refused", "refused", 0)
     } else {
         ("retry_due", "capture_fault", BACKOFF_SECS)
     };
@@ -74,7 +84,8 @@ pub async fn record_attempt(
         join registry_package_active_policy a on a.singleton and a.enabled and a.source_policy_sha256=$4 and a.store_id=$6 and $5=any(a.source_review_sha256) and a.signing_key_sha256=$16
         where r.verification_id=$11 and r.project_key=$8 and r.commit=$9 and v.attestation->'claim'->>'conditional'='false'
           and exists(select 1 from jsonb_array_elements(v.attestation->'steps') s where s->>'name'='capture:registry-package' and s->>'counts'='false'
-             and s->>'verdict'=case when $13='materializing' then 'ok' else 'fault' end)
+             and s->>'verdict'=case when $13='materializing' then 'ok' else 'fault' end
+             and ($13<>'refused' or s->'outputs'->>'refusal_policy' is not null))
         on conflict(candidate_id,input_generation,environment_id,policy_sha256,review_sha256,store_id,profile_sha256)
         do update set verification_id=excluded.verification_id,state=excluded.state,last_outcome=excluded.last_outcome,due_at=excluded.due_at,retry_job_id=null,updated_at=clock_timestamp()
         where (registry_package_capture_retries.state in ('materializing','retry_due','recapture_queued')

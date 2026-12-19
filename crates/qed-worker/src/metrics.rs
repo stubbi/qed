@@ -896,6 +896,7 @@ static REGISTRY_CAPTURE_OUTCOMES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     for outcome in [
         "ledger_fault",
         "capture_fault",
+        "refused",
         "storage_fault",
         "captured",
         "recapture_queued",
