@@ -34,8 +34,10 @@ fuel set by `--config:FIELD=N` as `qed-lean4lean` sets it).
    its constructors and recursors and compares them with the unit's (rule 3). Every other
    declaration enters without a check: an entry is only in the registry where every counted
    kernel accepted it (decision 6). A theorem marked as a copy is left out where the environment
-   holds the same theorem.
-3. It adds the `submission` unit: every declaration to the kernel.
+   holds the same theorem. An entry's declarations must come in the canonical form's order, each
+   after the declarations of its unit that it uses, as they are added one by one; an entry out of
+   that order fails with the kernel's unknown constant.
+3. It adds the `submission` unit: every declaration to the kernel, which takes them in any order.
 
 Before it adds a unit it fails if the environment already holds one of the unit's names (rule 4).
 After it has added a unit it fails unless the constants the environment gained are exactly the
