@@ -576,6 +576,22 @@ The worker runs the pipeline for a run in its own process, on a work directory o
 namespace `qed-verify` (`KubeExecutor`, `crates/qed-worker/src/kube/`). The trusted steps
 (`fetch:inputs`, `analyze`, `seal`) run in the worker and are recorded as `trusted`.
 
+**A pair's analysis in a child.** A pair's `analyze` step parses its two exports in a child
+process of the worker's own executable (`qed-worker analyze`, `pipeline::analyze`), and so does
+writing the files its export kernels check. The child is on the trusted side: the same binary
+and functions, given the run's file paths, the limits and the reference table as JSON on its
+standard input, with an empty environment. It answers with the step's verdict, reason, outputs
+and evidence as JSON on its standard output and exits, so the memory of the parse goes back to
+the system. It has `QED_ANALYSIS_MEMORY_MIB` (1 GiB) of address space and the environment's step
+timeout. A child that runs out of either, crashes or answers with anything else faults the
+`analyze` step with the reason (the export kernel steps, when it was writing their files), and the
+worker goes on. A pair whose parse needs more than that memory therefore faults on every attempt,
+where the worker's own process had no such bound; it is never a pass. `qed-verify run` does the same
+(`--analysis child`, `--analysis-memory`); `--analysis in-process` parses in its own process.
+`tests/analyze_child.rs` runs every pair of its fixtures both ways and compares the attestations.
+A project's and a library's exports are parsed in the worker, one at a time, and so are a pair's
+when the dependency trial or the base capture reads them.
+
 **The run's volume.** Each run has a PersistentVolumeClaim, `qed-run-<id>`, made at its first
 step. It holds the same relative paths as the run's work directory. A step's Job mounts exactly
 the paths the step reads (read-only) and writes, each at the same absolute path as in the worker,
@@ -693,7 +709,9 @@ with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation 
 dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
 ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit,
 `QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
-and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
+and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024), and the steps of a
+standalone source that imports nothing, which request what its environment measured ("Step memory
+by environment"). A container the
 kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
 that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. So
 does a step whose container ended with exit code 128, no signal, and no reason but `Error`, and a
@@ -775,6 +793,52 @@ volumes of runs that are not running, however new (`KubeExecutor::reap`). It lis
 reads which runs are running: a run is recorded before its volume and Jobs are made, so a listed
 object whose run is not running then belongs to a run that ended. The staging bucket expires
 `tmp/` after seven days.
+
+### Step memory by environment
+
+ADR 0055, "Capacity". A standalone source whose header imports no module, in an environment without
+packages, needs far less than `QED_STEP_MEMORY`: its build, its export of the closure of `Init` and
+each kernel of that export. The steps of such a run request what its environment measured for
+their role (`crates/qed-worker/src/step_memory.rs`, `QED_STEP_MEMORY_BY_ENVIRONMENT`): the build,
+the export (a step that writes), or a kernel (a step that only reads). Any other run, role and
+environment keeps `QED_STEP_MEMORY`. A step whose command sets its own memory keeps it: a library
+replay root's attempt, the counted replay canary and its full retry, a kernel that does not count.
+
+The request is the limit, so a node is never promised more than it has. A step that needs more is
+ended by the limit, runs once more at `QED_STEP_MEMORY`, and faults if that ends the same way. The
+table changes how long a check takes, never what it decides.
+
+The fake cluster measures the table (`crates/qed-worker/src/kube/tests/course.rs`): each step of a
+course check runs under the pinned runsc and production's verifier image, in a cgroup whose
+`memory.max` is its pod's limit, and the test records the cgroup's peak, which counts the sandbox's
+sentry and gofer as the pod's cgroup does. Three course checks, twice in each environment:
+
+| Environment | Build | Export | Kernel, highest | Course check, steps at 10 GiB | at the table |
+| --- | --- | --- | --- | --- | --- |
+| `v4.36.0-core` | 154 MiB | 349 MiB | 28 MiB | 2.0 to 5.2 s | 1.8 to 2.3 s |
+| `v4.33.1-core` | 463 MiB | 350 MiB | 123 MiB | 93 to 120 s | 93 to 114 s |
+
+A build's peak includes the oleans of `Init` when its cgroup read them first: up to 463 MiB in the
+first run of `v4.33.1-core`, 112 MiB once they were cached. Each role asks for at least twice its peak:
+1 GiB, which is also `QED_STEP_MEMORY_MIN`, the least the executor lets any step ask for. A kernel
+would do with 512 MiB; the floor is shared with other measured steps and is left as it is. No step
+was killed for memory. The fake cluster starts a step in well under a second, so the time of a
+course check barely changes there; in production each wave of steps waits for its pods and for the
+run's memory. `v4.33.1-core` checks each export with ten step Jobs, its own two kernels and the
+five of v4.36, and takes 93 to 120 s on a runner whatever the memory.
+
+The Step memory workflow (`.github/workflows/step-memory.yaml`) runs this test again on a push that
+changes the table, the executor that sizes steps or the step commands, with the verifier image the
+workflow pins; it gates no merge. In production `qed_step_memory_retries_total` counts the sized
+steps that ran once more at `QED_STEP_MEMORY`, by environment and role, beside
+`qed_step_memory_sized_total`; a proof can make its own build need more, so an alert looks at their
+share (docs/operations.md, "Metrics").
+
+A course check of `v4.36.0-core` then holds at most 6.5 GiB at once (six kernels of 1 GiB and the
+run's collect Job), where it held 20 GiB, two 10 GiB kernels at a time in three waves; its kernels
+run in one wave. The `qed-verify` quota's 79 GiB beside the image holders admit seven step pods of
+10 GiB and 79 of 1 GiB, so memory no longer bounds course checks: twelve would fit by memory, and
+pods (18, three runs of six) and CPU (23) bound them first.
 
 ### Waiting for room
 
@@ -1435,7 +1499,7 @@ line.
 | Limit | Local | Kubernetes |
 | --- | --- | --- |
 | Time per step | `step_timeout_secs` of the environment (1,800 s); process group killed | `activeDeadlineSeconds` |
-| Memory | none (see above) | pod limit (`QED_STEP_MEMORY`, requested at the limit) |
+| Memory | none (see above); a pair's analysis 1 GiB of address space (`--analysis-memory`) | pod limit (`QED_STEP_MEMORY`, requested at the limit); a pair's analysis `QED_ANALYSIS_MEMORY_MIB` of address space |
 | Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
@@ -1881,7 +1945,81 @@ empty for checks: one idle slot of about three would cost the registry a third o
 The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
 batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
 against a room of one and of three runs. Tests in `db/native.rs` and `qed-web/tests/learn.rs`
-check that one owner's or one learner's many jobs wait behind another sender's first.
+check that one owner's or one learner's many jobs wait behind another sender's first. Room may be
+held for checks on the owner's decision ("Room held for checks"); none is by default.
+
+### Waking a claim and following a check
+
+ADR 0055, decision 1. A check is claimed by the rules of "Interactive checks"; two things make the
+wait for it end at once instead of at the next look.
+
+**Claim.** A trigger notifies `qed_interactive_job` with the job's id when a write makes an
+interactive verify job queued: a new check, a raise of a draft's batch job, a retry (migration
+0441). One listener per worker holds one connection of the worker's pool and wakes each job loop
+(`crates/qed-worker/src/lane.rs`). A loop with a free run then claims the check at once. The loops
+still look every 2 s, so a lost notification or connection costs at most 2 s
+(`qed_interactive_listening` is 0 meanwhile). A connection the server ends (a restart, a failover)
+is made again at once, and the loops are woken. One that dies without a word would leave the
+listener waiting for good, so after 30 s without a notification the listener asks it `select 1`; one
+that does not answer within 5 s is dropped and made again, and the gauge shows 0 until it is.
+
+**Results.** A second trigger notifies `qed_check` with a candidate's id when the state of a private
+candidate, of its interactive verify job, or of a step of its private run changes. The site holds one
+listener per process (`crates/qed-web/src/live.rs`). `GET /learn/{course}/checks/{id}/events` and
+`GET /api/v1/native/drafts/{id}/events` send the check or the draft as server-sent events: what the
+JSON answers, at once and again when it changes, until the verdict, for 30 minutes at most. Each
+stream reads the check with the JSON's query and privacy when its candidates are announced, every 2
+s while it is queued and every 5 s otherwise. A stranger gets the JSON's 404, and responses are
+`private, no-store`. The learn page follows a check this way and asks every few seconds where it
+cannot.
+
+Streams are bounded, since each reads the database for up to 30 minutes after one request
+(`crates/qed-web/src/live.rs`):
+
+- a learner or an account holds at most 4 streams, as many as the checks it may have in flight; one
+  more answers 429 (`too_many_streams`);
+- a process holds at most 256: they all read every 2 s at worst, 128 reads a second of a few
+  milliseconds each, which keeps one or two of the site's 16 connections busy. One more answers 503;
+- opening a course check's stream counts against the address's 600 reads a minute, as the API's
+  streams do;
+- every tenth read asks again whether whoever opened the stream still may: a revoked or expired
+  token, an ended session or a guest who is gone ends the stream;
+- a draft that is new or parked ends its stream, since it changes only when its owner sends it
+  again or a sweep queues it;
+- a process that stops ends its streams at once and opens no more, so a rollout does not wait for
+  them.
+
+A refused or ended stream leaves the page or client to poll, and each refusal sends `Retry-After`.
+
+**Measured.** In CI on Postgres 18 with 7,900 queued batch jobs, a check's notification came
+35 µs after its commit, and the claim it woke a median of 1.0 ms after (95th percentile 19 to 29 ms,
+20 checks, `crates/qed-core/src/db/jobs/lane_tests.rs`). The worker's own loops, with batch runs in
+part of the room, claimed six checks a median of 8.7 to 9.2 ms after their commit, in three runs
+(`app.rs`, `a_free_run_takes_a_check_within_milliseconds`); before, a check waited for the next
+look, up to 2 s (1.98 s measured). A draft's stream announced its run 2.4 ms after the commit and
+its verdict 2.6 ms after; a course check's stream its claim 21 ms after
+(`crates/qed-web/tests/live_check.rs`).
+
+### Room held for checks
+
+`QED_INTERACTIVE_RESERVED_RUNS`, 0 by default and the owner's decision. Above 0, that many of the
+runs the room leaves after the library replay are held for checks: a batch verify job is claimed
+only while fewer than the room less the held runs batch verify runs run
+(`jobs::claim_within_reserving`, `jobs::claim_elastic_reserving`). Checks still take any free run,
+held or not, by the rules of "Interactive checks"; 0 is those rules unchanged. While the rest of
+the room is full, a claim takes a check alone, along the partial index `jobs_interactive_ready`
+(15 shared blocks to choose it beside 100,000 queued batch jobs and 100,000 ended checks). With two
+of five runs held and batch work in the other three, two checks were claimed a median of 9 to 10 ms
+after their commit; with none held, batch work filled the five runs and a check was not claimed.
+
+A held run stays empty while no check waits, so it costs batch work a whole run, whatever the
+check needs: the room counts runs of `QED_RUN_MEMORY` (20 GiB), `QED_RUN_STEPS` pods and as many
+CPUs, since a run may be a draft that imports a library. In production on 19 Dec 2026 the quotas
+leave three runs, bound by pods (18 after the image holders, six a run), and the library replay
+keeps one. One held run therefore halves batch work, from two runs to one. A course check needs far
+less than a run ("Step memory by environment"): 6.5 GiB, a third of a batch run's 20 GiB, which
+today's quota has spare memory for twice over (19 GiB beyond three runs). Its pods and CPUs are
+what the quota lacks. The worker does not count a held run by its check's need yet.
 
 ### Elastic small jobs
 

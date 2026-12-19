@@ -146,8 +146,19 @@ fn init_tracing() {
         .init();
 }
 
+fn main() -> anyhow::Result<()> {
+    // A child this worker starts to parse one pair's exports (`qed_verify::pipeline::analyze`):
+    // it reads the request on stdin, answers on stdout and exits, before the worker's runtime,
+    // log or metrics exist.
+    let analyze = std::ffi::OsStr::new(qed_verify::pipeline::analyze::SUBCOMMAND);
+    if std::env::args_os().nth(1).as_deref() == Some(analyze) {
+        qed_verify::pipeline::analyze::child_main();
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
         println!(
             "{}",

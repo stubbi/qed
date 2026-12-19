@@ -457,6 +457,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
             library_replay: replay_sets[k].clone(),
+            analyzer: &app.analyzer,
             modules: registries[k]
                 .as_ref()
                 .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),

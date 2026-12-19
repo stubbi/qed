@@ -535,9 +535,26 @@
       last = "";
       say(t, "Task " + n + ": " + p.textContent);
     }
+    // The check's changes arrive as server-sent events from its `/events`. Without EventSource,
+    // or once the stream fails before the check is done, the page asks every few seconds.
     function follow(url) {
-      var wait = 1200, tries = 0;
       busy(true);
+      if (!window.EventSource) { ask(url); return; }
+      var done = false;
+      var events = new EventSource(url + "/events");
+      events.addEventListener("check", function (e) {
+        var c;
+        try { c = JSON.parse(e.data); } catch (x) { return; }
+        render(c);
+        if (c.state === "done") { done = true; events.close(); }
+      });
+      events.onerror = function () {
+        events.close();
+        if (!done) ask(url);
+      };
+    }
+    function ask(url) {
+      var wait = 1200, tries = 0;
       var again = function (slow) {
         if (tries++ >= 400) { lost(); return; }
         setTimeout(poll, wait = Math.min(wait * (slow ? 2 : 1.3), slow ? 30000 : 5000));
