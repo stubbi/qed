@@ -811,6 +811,13 @@ course check barely changes there; in production each wave of steps waits for it
 run's memory. `v4.33.1-core` checks each export with ten step Jobs, its own two kernels and the
 five of v4.36, and takes 93 to 120 s on a runner whatever the memory.
 
+The Step memory workflow (`.github/workflows/step-memory.yaml`) runs this test again on a push that
+changes the table, the executor that sizes steps or the step commands, with the verifier image the
+workflow pins; it gates no merge. In production `qed_step_memory_retries_total` counts the sized
+steps that ran once more at `QED_STEP_MEMORY`, by environment and role, beside
+`qed_step_memory_sized_total`; a proof can make its own build need more, so an alert looks at their
+share (docs/operations.md, "Metrics").
+
 A course check of `v4.36.0-core` then holds at most 6.5 GiB at once (six kernels of 1 GiB and the
 run's collect Job), where it held 20 GiB, two 10 GiB kernels at a time in three waves; its kernels
 run in one wave. The `qed-verify` quota's 79 GiB beside the image holders admit seven step pods of
@@ -1857,7 +1864,10 @@ interactive verify job queued: a new check, a raise of a draft's batch job, a re
 0441). One listener per worker holds one connection of the worker's pool and wakes each job loop
 (`crates/qed-worker/src/lane.rs`). A loop with a free run then claims the check at once. The loops
 still look every 2 s, so a lost notification or connection costs at most 2 s
-(`qed_interactive_listening` is 0 meanwhile).
+(`qed_interactive_listening` is 0 meanwhile). A connection the server ends (a restart, a failover)
+is made again at once, and the loops are woken. One that dies without a word would leave the
+listener waiting for good, so after 30 s without a notification the listener asks it `select 1`; one
+that does not answer within 5 s is dropped and made again, and the gauge shows 0 until it is.
 
 **Results.** A second trigger notifies `qed_check` with a candidate's id when the state of a private
 candidate, of its interactive verify job, or of a step of its private run changes. The site holds one
@@ -1868,6 +1878,24 @@ stream reads the check with the JSON's query and privacy when its candidates are
 s while it is queued and every 5 s otherwise. A stranger gets the JSON's 404, and responses are
 `private, no-store`. The learn page follows a check this way and asks every few seconds where it
 cannot.
+
+Streams are bounded, since each reads the database for up to 30 minutes after one request
+(`crates/qed-web/src/live.rs`):
+
+- a learner or an account holds at most 4 streams, as many as the checks it may have in flight; one
+  more answers 429 (`too_many_streams`);
+- a process holds at most 256: they all read every 2 s at worst, 128 reads a second of a few
+  milliseconds each, which keeps one or two of the site's 16 connections busy. One more answers 503;
+- opening a course check's stream counts against the address's 600 reads a minute, as the API's
+  streams do;
+- every tenth read asks again whether whoever opened the stream still may: a revoked or expired
+  token, an ended session or a guest who is gone ends the stream;
+- a draft that is new or parked ends its stream, since it changes only when its owner sends it
+  again or a sweep queues it;
+- a process that stops ends its streams at once and opens no more, so a rollout does not wait for
+  them.
+
+A refused or ended stream leaves the page or client to poll, and each refusal sends `Retry-After`.
 
 **Measured.** In CI on Postgres 18 with 7,900 queued batch jobs, a check's notification came
 35 µs after its commit, and the claim it woke a median of 1.0 ms after (95th percentile 19 to 29 ms,

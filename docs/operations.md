@@ -229,7 +229,12 @@ an evidence table revokes the worker's writes.
 
 Each worker and each site process holds one connection of its own pool for `LISTEN`: the worker's
 on `qed_interactive_job`, the site's on `qed_check` (migration 0441). Neither adds a connection to the budget of `max_connections`. Notifications need
-no privilege, and the triggers that send them run as the role whose write fires them.
+no privilege, and the triggers that send them run as the role whose write fires them. `LISTEN`
+needs none either: any role that can connect, the signer's included, can hear the ids of queued
+interactive jobs and of private candidates whose state changed, and when. The ids give no access
+to what they name. The worker's listener reads no payload and could do without it; the tests tell
+their own notifications from those of other tests by it. The site's streams need the candidate's
+id: without it every open stream would read its check again on each change of any check.
 
 ## Metrics
 
@@ -264,6 +269,8 @@ no privilege, and the triggers that send them run as the role whose write fires 
 | `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots` less the run a library replay keeps while it has roots left (ADR 0048); 0 before the first reading; -1 when leasing is not limited. At 0 with `qed_verify_run_slots` at 1, the replay keeps the one run the quotas leave, and the queued verify jobs say so |
 | `qed_interactive_notifications_total` | counter | Notifications of a queued interactive verify job the worker's listener received |
 | `qed_interactive_listening` | gauge | 1 while the worker listens for new interactive verify jobs, 0 while its job loops only look every 2 s |
+| `qed_step_memory_sized_total` | counter | `environment`, `role`: steps of a small source run that requested their role's memory from the step memory table |
+| `qed_step_memory_retries_total` | counter | `environment`, `role`: such steps that ran once more at `QED_STEP_MEMORY`, ended for memory or by a runtime error that may be such an end |
 | `qed_worker_start_time_seconds` | gauge | When this worker process started |
 | `qed_worker_starts_total` | counter | `reason`: starts of a worker on this pod's work volume, this one included, by why it started (see "Health"). Every reason is exposed at zero from start-up |
 | `qed_worker_loop_progress_timestamp_seconds` | gauge | `loop`: when each loop last made a pass: `housekeeping`, `room`, and `jobs-<class>` or `jobs-elastic`. A job loop whose slots are all busy still passes every 30 seconds |
@@ -304,6 +311,15 @@ within the hour (`increase(qed_worker_task_panics_total{task!~"job|loop"}[1h]) >
 `/healthz` does not show as unhealthy. Gate the queue-based ones on a fresh snapshot
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
+Warn when the step memory table is too small, `QedStepMemoryTooSmall`: for one environment and
+role, at least three sized steps ran once more within an hour and they are more than 5 % of the
+sized steps (`sum by (environment, role) (increase_pure(qed_step_memory_retries_total[1h])) >= 3
+and sum by (environment, role) (increase_pure(qed_step_memory_retries_total[1h])) / sum by
+(environment, role) (increase_pure(qed_step_memory_sized_total[1h])) > 0.05`). A retry costs the
+check the time of one more step, never its verdict; a proof can make its own build need more, so
+one retry alone does not warn. Raise the role's entry in `QED_STEP_MEMORY_BY_ENVIRONMENT`, or set
+it to `off`, and measure again with the Step memory workflow. The worker exposes each environment
+and role of the table at zero from start-up.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
 which means records that runs could not use or a registry they could not read. Warn when
 `max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes: a pin moved without the
