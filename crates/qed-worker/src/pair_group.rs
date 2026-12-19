@@ -212,7 +212,7 @@ async fn alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<(
 /// A member left without a group leaves it, so that it counts as the run it is, and runs alone.
 async fn leave_and_run_alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
     if !jobs::leave_group(&app.pool, job.id, &app.config.worker_id).await? {
-        runs::abandon(&app.pool, p.run_id).await?;
+        p.abandon(app, job).await?;
         anyhow::bail!("the job's lease was lost before it ran; another worker has it");
     }
     alone(app, job, p).await
@@ -574,8 +574,9 @@ async fn record_modules(
 async fn fail(app: &App, job: &jobs::Job, run: Option<Uuid>, error: &anyhow::Error) {
     let error = format!("{error:#}");
     tracing::warn!(job = %job.id, %error, "a member of a pair group failed");
+    // Only under the job's claim: once its lease ran out, the run may be another claim's.
     if let Some(run) = run
-        && let Err(e) = runs::abandon(&app.pool, run).await
+        && let Err(e) = runs::abandon_claimed(&app.pool, run, job.id, job.locked_at).await
     {
         tracing::error!(error = %e, "abandoning a member's run failed");
     }

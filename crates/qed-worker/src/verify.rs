@@ -170,19 +170,14 @@ pub(crate) struct Prepared<'a> {
     pub reference: &'a qed_verify::env::Reference,
     pub reference_sha256: &'a str,
     pub run_id: Uuid,
-    /// The run is one a stopped worker left, taken up (ADR 0053).
-    pub resumed: bool,
 }
 
 impl Prepared<'_> {
-    /// Abandon the run, when it is still the job's under its claim: a run taken up may be another
-    /// claim's by now, after this one's lease ran out.
+    /// Abandon the run, when it is still the job's under its claim. Once this claim's lease ran
+    /// out, the run was suspended or abandoned with it, and may since be another claim's, taken up
+    /// (ADR 0053): it is left as it is.
     pub(crate) async fn abandon(&self, app: &App, job: &jobs::Job) -> anyhow::Result<()> {
-        if self.resumed {
-            runs::abandon_claimed(&app.pool, self.run_id, job.id, job.locked_at).await
-        } else {
-            runs::abandon(&app.pool, self.run_id).await
-        }
+        runs::abandon_claimed(&app.pool, self.run_id, job.id, job.locked_at).await
     }
 }
 
@@ -477,7 +472,6 @@ pub(crate) async fn create<'a>(
         reference,
         reference_sha256,
         run_id,
-        resumed: resumed.is_some(),
     }))
 }
 
