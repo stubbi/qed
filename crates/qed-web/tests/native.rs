@@ -114,7 +114,8 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         "theorem Discovery.fixtureProof : True := trivial".into(),
         None,
     )?;
-    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let (draft, _) =
+        native::enqueue(&db.pool, &account, "source-project", &revision, "native").await?;
     let verification: Uuid = sqlx::query_scalar(
         "insert into verifications
             (candidate_id, verifier_version, started_at, finished_at, result,
@@ -386,5 +387,53 @@ async fn mcp_uses_the_same_account_and_draft_as_the_native_api() -> anyhow::Resu
     let revoked = mcp_call(&site, &owner, "get_native_draft", id).await?;
     assert_eq!(revoked["error"]["code"], "authentication_required");
     db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unserved_release_is_told_what_happens_and_where_to_look() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the native API test");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let token = format!("qed_{}", "c".repeat(64));
+    native::issue_token(&db.pool, "carol", &qed_core::sha256_hex(token.as_bytes())).await?;
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let revision = qed_source::Revision::new(
+        "leanprover/lean4:v4.99.0".into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )?;
+    let body = serde_json::to_string(&revision)?;
+    let refused = site
+        .req(
+            "POST",
+            "/api/v1/native/projects/research/drafts",
+            &headers,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let error: Value = serde_json::from_str(&refused.body)?;
+    let error = &error["error"];
+    assert_eq!(error["code"], "unsupported_toolchain");
+    assert_eq!(
+        error["message"],
+        "QED does not check Lean 4.99.0 yet. QED recorded your request."
+    );
+    assert_eq!(
+        error["next"],
+        "See https://qedsquare.com/toolchains for the releases QED checks. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+    );
     Ok(())
 }

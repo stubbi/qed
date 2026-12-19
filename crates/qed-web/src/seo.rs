@@ -110,10 +110,17 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
 /// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
-    let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
-        .iter()
-        .map(|p| (st.cfg.url(p), None))
-        .collect();
+    let mut urls: Vec<(String, Option<String>)> = [
+        "/",
+        "/explore",
+        "/about",
+        "/press",
+        "/connect",
+        "/toolchains",
+    ]
+    .iter()
+    .map(|p| (st.cfg.url(p), None))
+    .collect();
     // The course, and the episodes whose video is out with their tasks; the others are
     // placeholders.
     let course = &st.course;
@@ -328,8 +335,10 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          ## Use\n\n\
          - [Explore]({o}/explore?q=prime): find theorems by Lean name or words, then filter by field, status and date, or order them by use\n\
          - [Connect your agent]({o}/connect.md): the MCP server at {o}/mcp, the REST API with OpenAPI at {o}/api/openapi.json, the CLI, the data files and witnesses\n\
-         - [About]({o}/about.md): what a verification checks and what it does not\n\n\
+         - [About]({o}/about.md): what a verification checks and what it does not\n\
+         - [Lean versions]({o}/toolchains): the Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for; as JSON at {o}/api/v1/toolchains\n\n\
          ## Optional\n\n\
+         - [Lean 4 from Scratch]({o}/learn/lean-4-from-scratch): a free Lean 4 course in episodes, with tasks QED checks\n\
          - [Press]({o}/press): official logos and media kit\n\
          - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\
          - [Sitemap]({o}/sitemap.xml)\n",
@@ -360,9 +369,9 @@ pub struct IndexNowBody {
     pub theorems: Vec<String>,
 }
 
-/// `POST /internal/indexnow`: the worker calls this when a page is listed, changes verdict or is
-/// withdrawn. Needs `Authorization: Bearer $QED_INTERNAL_TOKEN`. Answers 429 with `Retry-After`
-/// when IndexNow asks QED to slow down, so the worker can back off.
+/// `POST /internal/indexnow`: send a list of pages to IndexNow by hand; changed theorem pages go
+/// out on their own ([`send_changed_pages`]). Needs `Authorization: Bearer $QED_INTERNAL_TOKEN`.
+/// Answers 429 with `Retry-After` when IndexNow asks QED to slow down.
 pub async fn indexnow_hook(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -393,7 +402,7 @@ pub async fn indexnow_hook(
     urls.extend(b.theorems.iter().map(|s| st.cfg.url(&util::slug_path(s))));
     urls.sort();
     urls.dedup();
-    let Some(key) = st.cfg.indexnow_key.clone() else {
+    if st.cfg.indexnow_key.is_none() {
         return (
             StatusCode::OK,
             Json(
@@ -401,17 +410,57 @@ pub async fn indexnow_hook(
             ),
         )
             .into_response();
-    };
+    }
     if !st.cfg.indexnow_enabled {
         tracing::info!(count = urls.len(), "IndexNow disabled; not sending");
         return (StatusCode::OK, Json(json!({"sent": 0, "skipped": urls.len(), "reason": "QED_INDEXNOW_ENABLED is not set", "would_send": urls}))).into_response();
     }
-    let client = reqwest::Client::new();
+    match submit(&st, &urls).await {
+        Ok(sent) => (StatusCode::OK, Json(json!({"sent": sent}))).into_response(),
+        Err(Refused::RateLimited { sent, after }) => {
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"sent": sent, "error": {"code": "rate_limited", "message": "IndexNow asked QED to slow down.", "next": "Send the rest after Retry-After seconds."}}))).into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(after));
+            resp
+        }
+        Err(Refused::Failed { sent, message, next }) => (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": message, "next": next}}))).into_response(),
+    }
+}
+
+/// Why IndexNow did not take every URL of a submission.
+#[derive(Debug)]
+pub enum Refused {
+    /// IndexNow answered 429; send the rest after `after` seconds.
+    RateLimited { sent: usize, after: u64 },
+    /// IndexNow refused the batch or did not answer.
+    Failed {
+        sent: usize,
+        message: String,
+        next: &'static str,
+    },
+}
+
+/// The longest wait for IndexNow's answer.
+const INDEXNOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Send `urls` to IndexNow, 10,000 to a request (its limit). Answers how many it took.
+pub async fn submit(st: &Shared, urls: &[String]) -> Result<usize, Refused> {
+    let Some(key) = st.cfg.indexnow_key.clone() else {
+        return Ok(0);
+    };
+    let client = reqwest::Client::builder()
+        .timeout(INDEXNOW_TIMEOUT)
+        .build()
+        .map_err(|e| Refused::Failed {
+            sent: 0,
+            message: format!("The HTTP client did not start: {e}"),
+            next: "Send again later.",
+        })?;
     let mut sent = 0;
     for chunk in urls.chunks(10_000) {
         let body = json!({"host": st.cfg.host, "key": key, "keyLocation": st.cfg.url(&format!("/{key}.txt")), "urlList": chunk});
         match client
-            .post("https://api.indexnow.org/IndexNow")
+            .post(&st.cfg.indexnow_endpoint)
             .json(&body)
             .send()
             .await
@@ -421,26 +470,92 @@ pub async fn indexnow_hook(
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("3600")
-                    .to_string();
-                let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"sent": sent, "error": {"code": "rate_limited", "message": "IndexNow asked QED to slow down.", "next": "Send the rest after Retry-After seconds."}}))).into_response();
-                if let Ok(v) = HeaderValue::from_str(&after) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, v);
-                }
-                return resp;
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(3600);
+                return Err(Refused::RateLimited { sent, after });
             }
             Ok(r) if r.status().is_success() => sent += chunk.len(),
             Ok(r) => {
                 let status = r.status().as_u16();
                 tracing::warn!(status, "IndexNow refused a batch");
-                return (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": format!("IndexNow answered {status}."), "next": "Check the key file and the host, then send again."}}))).into_response();
+                return Err(Refused::Failed {
+                    sent,
+                    message: format!("IndexNow answered {status}."),
+                    next: "Check the key file and the host, then send again.",
+                });
             }
             Err(e) => {
-                return (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": format!("IndexNow did not answer: {e}"), "next": "Send again later."}}))).into_response();
+                return Err(Refused::Failed {
+                    sent,
+                    message: format!("IndexNow did not answer: {e}"),
+                    next: "Send again later.",
+                });
             }
         }
     }
-    (StatusCode::OK, Json(json!({"sent": sent}))).into_response()
+    Ok(sent)
+}
+
+/// Why a round of [`send_changed_pages`] sent nothing.
+#[derive(Debug)]
+pub enum RoundFailed {
+    Database(sqlx::Error),
+    Refused(Refused),
+}
+
+/// The most pages one round claims: IndexNow's limit for one request.
+const ROUND: i64 = 10_000;
+
+/// One round of [`send_changed_pages`]: claim the queued theorems, send the public pages among
+/// them, and mark the claim done. Answers how many pages were sent and how many rows were claimed.
+/// After a refusal the claim simply runs out, and the same rows go out in a later round.
+pub async fn send_changed_round(st: &Shared) -> Result<(usize, usize), RoundFailed> {
+    use qed_core::db::indexnow;
+    let claimed = indexnow::claim(&st.db, ROUND, indexnow::LEASE_SECS)
+        .await
+        .map_err(RoundFailed::Database)?;
+    let urls: Vec<String> = claimed
+        .iter()
+        .filter(|c| c.public)
+        .map(|c| st.cfg.url(&util::slug_path(&c.slug)))
+        .collect();
+    if !urls.is_empty() {
+        submit(st, &urls).await.map_err(RoundFailed::Refused)?;
+    }
+    indexnow::done(&st.db, &claimed)
+        .await
+        .map_err(RoundFailed::Database)?;
+    Ok((urls.len(), claimed.len()))
+}
+
+/// Tell IndexNow, once a minute, about theorem pages whose status or visibility changed (migration
+/// 0444). Runs only with a key and `QED_INDEXNOW_ENABLED`. Replicas may run it side by side: each
+/// claims its own rows. After a refusal it waits ten minutes, or as long as IndexNow asks.
+pub async fn send_changed_pages(st: Shared) {
+    if st.cfg.indexnow_key.is_none() || !st.cfg.indexnow_enabled {
+        tracing::info!("IndexNow is off: no key or QED_INDEXNOW_ENABLED unset");
+        return;
+    }
+    loop {
+        let wait = match send_changed_round(&st).await {
+            Ok((sent, claimed)) => {
+                if sent > 0 {
+                    tracing::info!(pages = sent, "IndexNow took the changed pages");
+                }
+                // A full round may have more behind it.
+                if claimed as i64 == ROUND { 1 } else { 60 }
+            }
+            Err(RoundFailed::Refused(Refused::RateLimited { after, .. })) => {
+                tracing::warn!(after, "IndexNow asked QED to slow down");
+                after.max(60)
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "sending changed pages to IndexNow failed");
+                600
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
 }
 
 /// `/opensearch.xml`

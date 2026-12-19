@@ -118,7 +118,7 @@ pub struct SearchArgs {
 #[serde(deny_unknown_fields)]
 pub struct FindArgs {
     /// A Lean statement, such as "theorem t (n : ℕ) : n + 0 = n", or just its type.
-    #[schemars(length(max = 20000))]
+    #[schemars(length(max = qed_core::read::statement::MAX_STATEMENT_BYTES))]
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as get_theorem gives it.
     pub type_sha256: Option<String>,
@@ -320,6 +320,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("List fields")
         .with_raw_output_schema(output::<r::FieldList>())
         .with_annotations(read_only("List fields")),
+        Tool::new(
+            "list_toolchains",
+            "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted (state onboarding) when 3 accounts at least 7 days old ask for it within 180 days.",
+            input::<NoArgs>(),
+        )
+        .with_title("List Lean versions")
+        .with_raw_output_schema(output::<r::ToolchainList>())
+        .with_annotations(read_only("List Lean versions")),
         Tool::new(
             "get_verification",
             "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file. A run under way answers with result running, sealed false and its steps so far.",
@@ -625,6 +633,10 @@ impl QedMcp {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::fields_json(st).await?)
             }
+            "list_toolchains" => {
+                let _: NoArgs = read_args(name, args)?;
+                done(api::toolchains_json(st).await?)
+            }
             "get_profile" => {
                 let a: ProfileArgs = read_args(name, args)?;
                 done(api::profile_json(st, &a.handle).await?)
@@ -910,15 +922,21 @@ pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager>
     )
 }
 
-/// The `server.json` for the official MCP Registry. Generated so that CI can publish it.
+/// QED's name in the official MCP Registry. The registry checks it against the `v=MCPv1` TXT
+/// record on qedsquare.com (stubbi/cloud `deploy/apps/qed/dns.yaml`).
+pub const REGISTRY_NAME: &str = "com.qedsquare/qed";
+
+/// The `server.json` for the official MCP Registry: the entry as it is published there, with this
+/// build's version. Generated so that CI can publish it.
 pub fn server_json(origin: &str) -> Value {
     json!({
         "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-        "name": "so.qed/qed",
+        "name": REGISTRY_NAME,
         "title": "QED",
-        "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
+        "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
         "version": crate::VERSION,
         "websiteUrl": origin,
+        "repository": {"url": "https://github.com/stubbi/qed", "source": "github"},
         "remotes": [{"type": "streamable-http", "url": format!("{origin}/mcp")}]
     })
 }

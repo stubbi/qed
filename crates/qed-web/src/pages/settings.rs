@@ -77,7 +77,9 @@ pub struct SettingsPage {
     pub field_error: String,
     /// The 64 pixel picture's address, when the account has one.
     pub avatar_src: Option<String>,
+    /// Initials on a coloured disc, as the profile shows them when there is no picture.
     pub initials: String,
+    pub hue: u8,
     /// The handle is reserved for a page of QED: offer a rename.
     pub handle_reserved: bool,
     pub new_handle: String,
@@ -251,13 +253,14 @@ async fn render_back(
         let avatar_src = crate::avatar::url(st, &crate::avatar::AvatarOwner::Identity(account.id))
             .await
             .map(|u| crate::avatar::small(&u));
+        let name = profile
+            .map(|p| p.name)
+            .unwrap_or_else(|| account.name.clone());
         let page = SettingsPage {
             meta: Meta::new(st, PATH, "Settings", "Your QED account.").noindex(),
             chrome: Chrome::new(st, "settings"),
             handle: account.name.clone(),
-            name: profile
-                .map(|p| p.name)
-                .unwrap_or_else(|| account.name.clone()),
+            name: name.clone(),
             notice,
             error,
             only_one,
@@ -278,12 +281,8 @@ async fn render_back(
             error_field,
             field_error,
             avatar_src,
-            initials: account
-                .name
-                .chars()
-                .take(2)
-                .collect::<String>()
-                .to_uppercase(),
+            initials: super::profile::initials(&name, &account.name),
+            hue: super::profile::hue(&account.name),
             handle_reserved: qed_core::names::is_reserved(&account.name),
             new_handle: back.handle.unwrap_or_default(),
         };

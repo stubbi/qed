@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use qed_core::read::statement::MAX_STATEMENT_BYTES;
 use qed_core::read::{
     self, fields, kernels, library_replay, log as qlog, registry, runs, search, stats, suggest,
     theorems, verifications,
@@ -806,8 +807,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             })
             .collect(),
         statement_search: crate::pages::search::looks_like_statement(trimmed).then(|| {
-            st.cfg
-                .url(&format!("/search?mode=statement&q={}", util::q(trimmed)))
+            st.cfg.url(&format!(
+                "/search?mode=statement&statement={}",
+                util::q(trimmed)
+            ))
         }),
     })
 }
@@ -1659,6 +1662,55 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
     })
 }
 
+/// Every Lean release QED serves or was asked for. Shared with MCP.
+pub async fn toolchains_json(st: &AppState) -> Result<r::ToolchainList, ApiError> {
+    use qed_core::read::toolchains::{self as tc, State};
+    let rows = tc::list(&st.db).await?;
+    Ok(r::ToolchainList {
+        toolchains: rows
+            .into_iter()
+            .map(|t| r::ToolchainItem {
+                toolchain: t.toolchain,
+                version: t.version,
+                state: match t.state {
+                    State::Serving => r::ToolchainState::Serving,
+                    State::Onboarding => r::ToolchainState::Onboarding,
+                    State::Requested => r::ToolchainState::Requested,
+                    State::Dormant => r::ToolchainState::Dormant,
+                    State::Unsupported => r::ToolchainState::Unsupported,
+                },
+                reason: t.reason,
+                kernel_profile: t.kernel_profile,
+                kernels: t
+                    .kernels
+                    .into_iter()
+                    .map(|k| r::KernelItem {
+                        name: k.name,
+                        version: k.version,
+                        family: k.family,
+                        counts: k.counts,
+                        own: k.own,
+                    })
+                    .collect(),
+                accounts_asking: t.accounts_asking,
+                accounts_needed: t.accounts_needed,
+                listed: t.listed,
+                last_run: t
+                    .last_run
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            })
+            .collect(),
+        wanted_at_accounts: tc::WANTED_AT_ACCOUNTS,
+        window_days: tc::WINDOW_DAYS,
+        min_account_age_days: tc::MIN_ACCOUNT_AGE_DAYS,
+    })
+}
+
+/// `GET /api/v1/toolchains`
+pub async fn list_toolchains(State(st): State<Shared>) -> ApiResult {
+    ok(toolchains_json(&st).await?)
+}
+
 /// `GET /api/v1/fields`
 pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     ok(fields_json(&st).await?)
@@ -1961,7 +2013,7 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
 #[derive(Deserialize, Default, JsonSchema)]
 pub struct FindBody {
     /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
-    #[schemars(length(max = 20000))]
+    #[schemars(length(max = MAX_STATEMENT_BYTES))]
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
@@ -2016,9 +2068,9 @@ pub async fn find_statement_json(
             "Send the SHA-256 of the exported type, as theorem records give it in type_sha256.",
         ));
     }
-    if statement.is_some_and(|s| s.len() > 20_000) {
+    if statement.is_some_and(|s| s.len() > MAX_STATEMENT_BYTES) {
         return Err(ApiError::bad_request(
-            "The statement is longer than 20,000 characters.",
+            format!("The statement is longer than {MAX_STATEMENT_BYTES} bytes."),
             "Send only the statement, without its proof.",
         ));
     }

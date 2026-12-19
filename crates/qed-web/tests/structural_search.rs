@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use qed_core::read::statement::MAX_STATEMENT_BYTES;
 use qed_core::read::{constants, search, shapes, stats};
 
 const WILSON_LIKE: &str = "ZMod.pow_card_sub_one_eq_one";
@@ -115,6 +116,57 @@ fn quux_statement(constant: &str) -> String {
     format!("∀ {{p : ℕ}} [inst : Fact (Nat.Prime p)] (a : ZMod p), {constant} a = a ^ p")
 }
 
+/// List a verified theorem `name` in `project` with `statement` as its printed type. `n` keeps its
+/// hashes apart from those of the other theorems a test adds.
+async fn add_theorem(
+    pool: &sqlx::PgPool,
+    n: usize,
+    project: &str,
+    name: &str,
+    visibility: &str,
+    statement: &str,
+    uses: &[&str],
+) {
+    let v: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
+                                    attestation_sha256, kind, visibility)
+         values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'project', $2) returning id",
+    )
+    .bind(format!("{:064x}", 0x5ec7e7 + n))
+    .bind(visibility)
+    .fetch_one(pool)
+    .await
+    .expect("verification");
+    let d: uuid::Uuid = sqlx::query_scalar(
+        "insert into declarations (verification_id, name, kind, module, type_text, type_sha256, axioms, uses)
+         values ($1, $2, 'theorem', 'Quux.Basic', $3, $4, '{}', $5) returning id",
+    )
+    .bind(v)
+    .bind(name)
+    .bind(statement)
+    .bind(format!("{:064x}", 0xc0457 + n))
+    .bind(uses)
+    .fetch_one(pool)
+    .await
+    .expect("declaration");
+    sqlx::query(
+        "insert into theorems (project_id, name, slug, title, fields, latest_declaration_id,
+                               latest_verification_id, status, first_verified_at, last_verified_at,
+                               search, visibility)
+         values ((select id from projects where slug = $1), $2, $1 || '/' || $2, 'A quux result',
+                 '{mathematics}', $3, $4, 'verified', now(), now(),
+                 to_tsvector('simple', replace($2, '.', ' ')), $5)",
+    )
+    .bind(project)
+    .bind(name)
+    .bind(d)
+    .bind(v)
+    .bind(visibility)
+    .execute(pool)
+    .await
+    .expect("theorem");
+}
+
 async fn add_quux_theorems(pool: &sqlx::PgPool) {
     sqlx::query(
         "insert into projects (slug, source_id, name, repo_url, fields, visibility)
@@ -125,44 +177,24 @@ async fn add_quux_theorems(pool: &sqlx::PgPool) {
     .expect("private project");
     for (i, (project, name, constant, visibility)) in PRIVATE.into_iter().chain([TWIN]).enumerate()
     {
-        let v: uuid::Uuid = sqlx::query_scalar(
-            "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
-                                        attestation_sha256, kind, visibility)
-             values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'project', $2) returning id",
+        add_theorem(
+            pool,
+            i,
+            project,
+            name,
+            visibility,
+            &quux_statement(constant),
+            &[
+                "Nat",
+                "Fact",
+                "Nat.Prime",
+                "ZMod",
+                constant,
+                "Eq",
+                "HPow.hPow",
+            ],
         )
-        .bind(format!("{:064x}", 0x5ec7e7 + i))
-        .bind(visibility)
-        .fetch_one(pool)
-        .await
-        .expect("verification");
-        let d: uuid::Uuid = sqlx::query_scalar(
-            "insert into declarations (verification_id, name, kind, module, type_text, type_sha256, axioms, uses)
-             values ($1, $2, 'theorem', 'Quux.Basic', $3, $4, '{}', $5) returning id",
-        )
-        .bind(v)
-        .bind(name)
-        .bind(quux_statement(constant))
-        .bind(format!("{:064x}", 0xc0457 + i))
-        .bind(vec!["Nat", "Fact", "Nat.Prime", "ZMod", constant, "Eq", "HPow.hPow"])
-        .fetch_one(pool)
-        .await
-        .expect("declaration");
-        sqlx::query(
-            "insert into theorems (project_id, name, slug, title, fields, latest_declaration_id,
-                                   latest_verification_id, status, first_verified_at, last_verified_at,
-                                   search, visibility)
-             values ((select id from projects where slug = $1), $2, $1 || '/' || $2, 'A quux result',
-                     '{mathematics}', $3, $4, 'verified', now(), now(),
-                     to_tsvector('simple', replace($2, '.', ' ')), $5)",
-        )
-        .bind(project)
-        .bind(name)
-        .bind(d)
-        .bind(v)
-        .bind(visibility)
-        .execute(pool)
-        .await
-        .expect("theorem");
+        .await;
     }
 }
 
@@ -275,5 +307,209 @@ async fn private_statements_stay_out_of_the_lane() {
         let words_only = lookup(constant, search::Lanes::LEXICAL).await;
         assert!(!words_only.iter().any(|n| n == TWIN.1), "{words_only:?}");
     }
+    db.drop().await;
+}
+
+/// During a rolling update the replicas of the release before go on computing queued shapes with
+/// their older `shapes::VERSION`, which leaves the constants out. `requeue_stale`, which the site
+/// runs at start and then hourly, queues such a row again, and the next pass computes its
+/// constants. A row a newer release computed stays as it is.
+#[tokio::test]
+async fn shapes_an_older_replica_computed_are_computed_again() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let pool = web_pool(&db.pool).await;
+    while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
+    let declaration = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id: uuid::Uuid =
+                sqlx::query_scalar("select latest_declaration_id from theorems where name = $1")
+                    .bind(name)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            id
+        }
+    };
+    let (older, newer) = (
+        declaration("Nat.Prime.two_le").await,
+        declaration(WILSON_LIKE).await,
+    );
+    for (id, version) in [(older, shapes::VERSION - 1), (newer, shapes::VERSION + 1)] {
+        sqlx::query(
+            "update statement_shapes set version = $2,
+                    constants = case when $2 < $3 then null else constants end
+             where declaration_id = $1",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(shapes::VERSION)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(shapes::requeue_stale(&pool).await.unwrap(), 1);
+    assert_eq!(
+        shapes::requeue_stale(&pool).await.unwrap(),
+        0,
+        "queued once"
+    );
+    while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
+    let row = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            let row: (i16, Option<Vec<String>>) = sqlx::query_as(
+                "select version, constants from statement_shapes where declaration_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        }
+    };
+    let (version, constants) = row(older).await;
+    assert_eq!(version, shapes::VERSION);
+    assert_eq!(
+        constants.as_deref(),
+        Some(&["LE.le".to_string(), "Nat".into(), "Nat.Prime".into()][..])
+    );
+    assert_eq!(row(newer).await.0, shapes::VERSION + 1);
+    db.drop().await;
+}
+
+/// One statement listed twice, padded with spaces to `MAX_STATEMENT_BYTES` and to a byte more.
+/// Spaces change neither its shape nor its constants. Indexing leaves the longer one out, and a
+/// statement lookup reads no stored statement over the limit, even one an older release indexed,
+/// in any lane: the same text, the shape lanes, the structural lane and the words.
+#[tokio::test]
+async fn statements_over_the_size_limit_stay_out_of_the_lookup() {
+    const AT: &str = "Huge.at_limit";
+    const OVER: &str = "Huge.over_limit";
+    const BODY: &str = "∀ (n : Nat), Big.quuxSize n = n";
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    for (n, name, bytes) in [
+        (10, AT, MAX_STATEMENT_BYTES),
+        (11, OVER, MAX_STATEMENT_BYTES + 1),
+    ] {
+        let text = format!("{BODY}{}", " ".repeat(bytes - BODY.len()));
+        assert_eq!(text.len(), bytes);
+        add_theorem(
+            &db.pool,
+            n,
+            "mathlib",
+            name,
+            "public",
+            &text,
+            &["Nat", "Big.quuxSize", "Eq"],
+        )
+        .await;
+    }
+    let pool = web_pool(&db.pool).await;
+    while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
+
+    let row = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let row: (Option<String>, Option<String>, Option<Vec<String>>, bool) = sqlx::query_as(
+                "select s.shape_md5, s.loose_md5, s.constants, s.pending from statement_shapes s
+                 join theorems t on t.latest_declaration_id = s.declaration_id
+                 where t.name = $1",
+            )
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        }
+    };
+    let (shape, loose, constants, pending) = row(AT).await;
+    assert!(shape.is_some() && loose.is_some() && !pending);
+    assert!(
+        constants
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c == "Big.quuxSize")
+    );
+    let (shape, loose, constants, pending) = row(OVER).await;
+    assert!(shape.is_none() && loose.is_none() && !pending);
+    assert_eq!(constants.unwrap_or_default(), Vec::<String>::new());
+
+    // A release before the limit computed shapes and constants for every statement.
+    sqlx::query(
+        "update statement_shapes o
+         set shape_md5 = a.shape_md5, negates_md5 = a.negates_md5, loose_md5 = a.loose_md5,
+             negates_loose_md5 = a.negates_loose_md5, constants = a.constants
+         from statement_shapes a
+         where o.declaration_id = (select latest_declaration_id from theorems where name = $1)
+           and a.declaration_id = (select latest_declaration_id from theorems where name = $2)",
+    )
+    .bind(OVER)
+    .bind(AT)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let maintain: bool =
+        sqlx::query_scalar("select current_setting('server_version_num')::int >= 170000")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let refresher = if maintain { &pool } else { &db.pool };
+    assert!(stats::refresh_slow(refresher).await.unwrap());
+
+    let lookup = |asked: &'static str, lanes: search::Lanes| {
+        let pool = pool.clone();
+        async move {
+            let m = search::find_statement_lanes(&pool, Some(asked), None, None, 50, lanes)
+                .await
+                .unwrap();
+            assert!(m.problem.is_none(), "{:?}", m.problem);
+            let same: Vec<String> = m.by_shape.iter().map(|t| t.name.clone()).collect();
+            let similar: Vec<String> = m.similar.iter().map(|(t, _)| t.name.clone()).collect();
+            let all: Vec<&String> = (m.by_statement.iter().chain(&m.by_hash).chain(&m.negations))
+                .map(|t| &t.name)
+                .chain(&same)
+                .chain(&similar)
+                .collect();
+            assert!(!all.iter().any(|n| *n == OVER), "{asked}: {all:?}");
+            (same, similar)
+        }
+    };
+
+    // The same statement, as written and as stored: the shape lanes and the same text.
+    for asked in ["theorem t (n : ℕ) : Big.quuxSize n = n", BODY] {
+        for lanes in [search::Lanes::LEXICAL, search::Lanes::default()] {
+            let (same, _) = lookup(asked, lanes).await;
+            assert!(same.iter().any(|n| n == AT), "{asked}: {same:?}");
+        }
+    }
+
+    // A close statement, whose words neither name has: only the structural lane finds it.
+    let close = "theorem t (n : ℕ) : Big.quuxSize n = n + 0";
+    let (same, similar) = lookup(close, search::Lanes::LEXICAL).await;
+    assert!(!same.iter().chain(&similar).any(|n| n == AT), "{similar:?}");
+    let (_, similar) = lookup(close, search::Lanes::default()).await;
+    assert!(similar.iter().any(|n| n == AT), "{similar:?}");
+
+    // With the statement's words in their search text, the word lane finds it as well.
+    sqlx::query(
+        "update theorems set search = to_tsvector('simple', 'big quux size')
+         where name = any($1)",
+    )
+    .bind([AT, OVER])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (_, similar) = lookup(close, search::Lanes::LEXICAL).await;
+    assert!(similar.iter().any(|n| n == AT), "{similar:?}");
     db.drop().await;
 }

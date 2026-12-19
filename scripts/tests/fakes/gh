@@ -81,12 +81,14 @@ def api(state, args):
             sys.stderr.write(f"gh: Forbidden (HTTP 403) {path}\n")
             sys.exit(1)
         if rest[-1] == "rerun-failed-jobs" and rest[:2] == ["actions", "runs"]:
-            # GitHub reports the run's next attempt from then on, when the test gave one.
+            # GitHub reports the run's next attempt from then on, when the test gave one, and
+            # branches move as the test says they do while the rerun runs.
             after = state.get("after_rerun", {}).get(rest[2])
             if after is not None:
                 state.setdefault("writer_runs", {})[rest[2]] = after
-                with open(os.environ["FAKE_GH_STATE"], "w") as f:
-                    json.dump(state, f)
+            state.setdefault("branches", {}).update(state.pop("branches_after_rerun", {}))
+            with open(os.environ["FAKE_GH_STATE"], "w") as f:
+                json.dump(state, f)
             emit({}, jq)
             return
         if rest[-1] == "dispatches" or (rest[0] == "pulls" and rest[-1] == "merge"):

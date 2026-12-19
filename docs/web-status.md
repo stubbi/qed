@@ -21,7 +21,7 @@ engine.
 - REST API `/api/v1` with an OpenAPI 3.1 document at `/api/openapi.json`, JSON errors with
   `code`, `message` and `next`, keyset cursors, rate limits with `RateLimit-*` headers, CORS for
   GET. MCP at `/mcp` (streamable HTTP, stateless) with twelve annotated tools, each with an output schema, resources for theorem
-  pages, and a generated `server.json` for `so.qed/qed`.
+  pages, and a generated `server.json` for `com.qedsquare/qed`.
 - PISA behind a trait, with a fake that says it is one in every answer.
 - Design: the QED wordmark and square, the six-square kernel strip, light and dark themes,
   self-hosted subset fonts, one stylesheet, one script of 3.8 kB, every page usable without it.

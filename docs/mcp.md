@@ -43,6 +43,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `resolve_package` | Resolve a checked Lean package | true | Exact public repository key, commit, subdirectory and toolchain manifest SHA-256, optional exact build profile SHA-256; each result gives its build profile, signed evidence, exact manifest and transport and stock Lake endpoint prefixes. Ambiguity requires a choice |
 | `get_module` | Get a module record | true | The same record by its `key` |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `list_toolchains` | List Lean versions | true | The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_profile` | Get a profile | true | A QED account or a GitHub owner by `handle`: the fields the owner wrote about themselves (their words, not a verdict), counts of verified and conditional results and of uses, the date of the last run, pinned results with the status and run dates of each, and the canonical address |
@@ -91,6 +92,7 @@ resolve_package	true	Resolve a checked Lean package
 get_module	true	Get a module record
 get_theorem	true	Get a theorem
 list_fields	true	List fields
+list_toolchains	true	List Lean versions
 get_verification	true	Get a verification run
 get_profile	true	Get a profile
 get_feed	true	Get the feed
@@ -161,15 +163,17 @@ a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry
 
-The registry identity stays `so.qed/qed` across the website-domain migration.
+The registry lists QED as `com.qedsquare/qed` (`mcp::REGISTRY_NAME`); the
+`v=MCPv1` TXT record on qedsquare.com proves the name. `/server.json` serves the
+entry as published, with the running build's version.
 Existing clients can keep using `https://qed.so/mcp` directly. New clients use
 `https://qedsquare.com/mcp`; returned record links use the canonical origin.
-The ownership proof on `qed.so` remains available.
 
-`qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from
-`QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
-without the database or `QED_SECRET`. No workflow publishes the record yet: publishing is a step
-for the owner, with the registry's `mcp-publisher` tool, once the domain proof is in place.
+`qed-web server-json` prints the record for the official MCP Registry, named `com.qedsquare/qed`,
+from `QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
+without the database or `QED_SECRET`. No workflow publishes the record: the owner publishes it with
+the registry's `mcp-publisher` tool. Version 1.0.0 was published on 6 Dec 2026; the next publish
+carries the build version that `server-json` prints, which sorts above it.
 `QED_MCP_REGISTRY_AUTH` serves the HTTP proof at `/.well-known/mcp-registry-auth` if the owner
 chooses that over the DNS record.
 
@@ -177,14 +181,18 @@ chooses that over the DNS record.
 $ QED_BASE_URL=https://qedsquare.com qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
-  "name": "so.qed/qed",
+  "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
+  "name": "com.qedsquare/qed",
   "remotes": [
     {
       "type": "streamable-http",
       "url": "https://qedsquare.com/mcp"
     }
   ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/stubbi/qed"
+  },
   "title": "QED",
   "version": "2026.12.21553+7d16c6d",
   "websiteUrl": "https://qedsquare.com"

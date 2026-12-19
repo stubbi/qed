@@ -64,6 +64,16 @@ pub struct ConnectPage {
     pub entries: String,
     /// Where to ask for a witness key to be registered.
     pub register: String,
+    /// When the page last changed, as shown and as ISO 8601: the JSON-LD's `dateModified`.
+    pub modified: (String, &'static str),
+}
+
+/// `DOCS_MODIFIED` as the site writes dates, `6 Dec 2026`.
+fn modified_text() -> String {
+    chrono::NaiveDate::parse_from_str(DOCS_MODIFIED, "%Y-%m-%d").map_or_else(
+        |_| DOCS_MODIFIED.to_owned(),
+        |d| d.format("%-d %b %Y").to_string(),
+    )
 }
 
 /// Where a witness asks QED's operators to register a key: the issue form of QED's repository.
@@ -157,6 +167,7 @@ pub async fn connect(State(st): State<Shared>) -> Response {
             listed: util::n(listed),
             entries: util::n(c.log_entries),
             register: witness_registration(&st.cfg),
+            modified: (modified_text(), DOCS_MODIFIED),
         },
         None,
     )
@@ -170,7 +181,7 @@ pub async fn page_markdown(
     let o = &st.cfg.origin;
     let body = match page.as_str() {
         "about.md" => format!(
-            "# About QED\n\nResearch depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.\n\n## Publishing\n\nAuthors choose which checked revisions to publish. Drafts stay private. A published revision has a stable URL and keeps the exact source and verification evidence. QED also checks public repositories and lists the results that pass.\n\n## What a verification checks\n\n1. QED builds the exact source revision under its recorded toolchain, without network access during the build.\n2. lean4export writes the compiled environment.\n3. Independent kernels re-check declarations. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron. On Lean 4.33.1, Lean's own kernel and lean4lean count; the Lean 4.36 kernels are advisory. The verification record identifies which kernels counted.\n4. QED records the axioms each theorem uses. A passing result is conditional if it depends on axioms beyond propext, Classical.choice or Quot.sound.\n5. For challenge and solution pairs, comparator checks that the statements and definitions they use stay the same.\n\n## The statement\n\nQED's verdict applies to the exact Lean statement under its listed assumptions. Readers must decide whether a formal statement expresses a claim in a paper. Author descriptions and model opinions remain separate.\n\n## Reuse\n\nA published revision provides its source and evidence. If a later verification fails, the release keeps its source and original evidence and is no longer listed. Cite the exact revision or theorem URL. Each run is sealed in an attestation chained to the ones before it, under a signed head. Witnesses repeat runs on their own machines: {o}/connect#witness\n\nMore: {o}/about\n"
+            "# About QED\n\nResearch depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.\n\n## Publishing\n\nAuthors choose which checked revisions to publish. Drafts stay private. A published revision has a stable URL and keeps the exact source and verification evidence. QED also checks public repositories and lists the results that pass.\n\n## What a verification checks\n\n1. QED builds the exact source revision under its recorded toolchain, without network access during the build.\n2. lean4export writes the compiled environment.\n3. Independent kernels re-check declarations. Each Lean release has its own kernels. {o}/toolchains lists every release QED checks, the kernels that count for it and the advisory ones. The verification record identifies which kernels counted.\n4. QED records the axioms each theorem uses. A passing result is conditional if it depends on axioms beyond propext, Classical.choice or Quot.sound.\n5. For challenge and solution pairs, comparator checks that the statements and definitions they use stay the same.\n\n## The statement\n\nQED's verdict applies to the exact Lean statement under its listed assumptions. Readers must decide whether a formal statement expresses a claim in a paper. Author descriptions and model opinions remain separate.\n\n## Reuse\n\nA published revision provides its source and evidence. If a later verification fails, the release keeps its source and original evidence and is no longer listed. Cite the exact revision or theorem URL. Each run is sealed in an attestation chained to the ones before it, under a signed head. Witnesses repeat runs on their own machines: {o}/connect#witness\n\nMore: {o}/about\n"
         ),
         "connect.md" => {
             let mut md = format!(
@@ -208,4 +219,14 @@ pub async fn page_markdown(
         &st.cfg.url(&format!("/{}", page.trim_end_matches(".md"))),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_modified_date_is_shown_as_a_date() {
+        // A typo in DOCS_MODIFIED would show the raw text and break the JSON-LD's date.
+        assert!(chrono::NaiveDate::parse_from_str(super::DOCS_MODIFIED, "%Y-%m-%d").is_ok());
+        assert_ne!(super::modified_text(), super::DOCS_MODIFIED);
+    }
 }

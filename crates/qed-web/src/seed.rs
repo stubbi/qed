@@ -238,9 +238,21 @@ impl Writer {
 
     async fn environments(&mut self) -> anyhow::Result<()> {
         let k436 = json!([
-            {"name": "Lean default", "version": "4.36.0"}, {"name": "Lean paranoid", "version": "4.36.0"},
-            {"name": "nanoda", "version": "0.4.17"}, {"name": "lean4lean", "version": "4.36.0"},
-            {"name": "con-leche", "version": "4.36.0"}, {"name": "con-ron", "version": "4.36.0"}
+            {"name": "lean-default", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
+            {"name": "lean-paranoid", "version": "4.36.0", "family": "lean", "counts": true, "own": true},
+            {"name": "nanoda", "version": "0.4.17", "family": "nanoda", "counts": true, "own": false},
+            {"name": "lean4lean", "version": "4.36.0", "family": "lean4lean", "counts": true, "own": false},
+            {"name": "con-leche", "version": "4.36.0", "family": "con", "counts": true, "own": false},
+            {"name": "con-ron", "version": "4.36.0", "family": "con", "counts": true, "own": false}
+        ]);
+        let k4331 = json!([
+            {"name": "lean-4.33.1", "version": "4.33.1", "family": "lean", "counts": true, "own": true},
+            {"name": "lean4lean-4.33.1", "version": "61ff34d", "family": "lean4lean", "counts": true, "own": false},
+            {"name": "lean-default-4.36", "version": "4.36.0", "family": "lean", "counts": false, "own": false},
+            {"name": "lean-paranoid-4.36", "version": "4.36.0", "family": "lean", "counts": false, "own": false},
+            {"name": "nanoda-4.36", "version": "0.4.17", "family": "nanoda", "counts": false, "own": false},
+            {"name": "con-leche-4.36", "version": "4.36.0", "family": "con", "counts": false, "own": false},
+            {"name": "con-ron-4.36", "version": "4.36.0", "family": "con", "counts": false, "own": false}
         ]);
         let envs = [
             (
@@ -264,13 +276,18 @@ impl Writer {
                 json!({
                 "mathlib": MATHLIB_OLD, "batteries": "4488d40d070b9700d4d5a6aa342f0d40c31b2a2d", "aesop": "3448c0bcc5ce01b2d1546e483ec3620e32df3d0e",
                 "Qq": "92c15be17b7caf78c2ad767ec40f89052d908d81", "plausible": "b7eb3304aeae834b12dda98993a37f6a41f6f0bb"}),
-                json!([{"name": "Lean default", "version": "4.33.1"}, {"name": "Lean paranoid", "version": "4.33.1"}, {"name": "nanoda", "version": "0.4.15"}, {"name": "lean4lean", "version": "4.33.1"}]),
+                k4331,
             ),
         ];
         for (id, tc, pk, k) in envs {
-            sqlx::query("insert into environments (id, toolchain, packages, image_digest, kernels, created_at) values ($1,$2,$3,$4,$5,$6)")
+            let profile = if tc.ends_with("v4.36.0") {
+                "v4.36-six"
+            } else {
+                "v4.33-fresh+v4.36-advisory"
+            };
+            sqlx::query("insert into environments (id, toolchain, packages, image_digest, kernels, kernel_profile, created_at) values ($1,$2,$3,$4,$5,$6,$7)")
                 .bind(id).bind(tc).bind(pk).bind(format!("sha256:{}", fake_hash(&["env", id])))
-                .bind(k).bind(t("2026-11-10T09:00:00Z"))
+                .bind(k).bind(profile).bind(t("2026-11-10T09:00:00Z"))
                 .execute(&mut *self.tx).await?;
         }
         Ok(())

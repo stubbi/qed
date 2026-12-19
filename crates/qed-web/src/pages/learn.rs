@@ -391,9 +391,19 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
     }
     let c = &st.course;
     let path = base(&st);
-    let description = "A free video course on Lean 4 with exercises QED checks. Write your first \
-                       proof, then learn to read a proof someone else or an AI wrote.";
-    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), description)
+    // Search results quote this, so it promises video only once a video is out.
+    let description = if c.episodes.iter().any(|e| e.released()) {
+        "A free video course on Lean 4 with exercises QED checks. Write your first proof, then \
+         learn to read a proof someone else or an AI wrote."
+            .to_owned()
+    } else {
+        format!(
+            "A free Lean 4 course in {} with tasks QED checks. Write your first proof, then \
+             learn to read a proof someone else or an AI wrote.",
+            util::plural(c.episodes.len() as i64, "episode", "episodes")
+        )
+    };
+    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), &description)
         .ld(json!({
             "@type": "Course",
             "name": c.title,
@@ -1449,15 +1459,17 @@ pub async fn submit(
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,
-        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain)) => {
+        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain(_))) => {
             tracing::error!(toolchain = %c.toolchain, "learn: QED has no environment for the course's toolchain");
+            let (message, next) =
+                crate::native::unsupported_toolchain_copy(&c.toolchain, &st.cfg.origin);
             return fail(
                 &st,
                 &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                "QED cannot check this course's Lean version right now.",
-                "Try again later; the Lean playground works meanwhile.",
+                &message,
+                &next,
             );
         }
         Err(err) => {
