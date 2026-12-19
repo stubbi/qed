@@ -22,6 +22,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/log/entries"),
     ("get", "/api/v1/log/entries/{seq}"),
     ("get", "/api/v1/fields"),
+    ("get", "/api/v1/toolchains"),
     ("get", "/api/v1/suggest"),
     ("get", "/api/v1/accounts/{handle}"),
     ("put", "/api/v1/account/profile"),
@@ -178,6 +179,7 @@ pub fn document(origin: &str) -> Value {
     let entries = s.out::<r::LogEntryPage>();
     let entry = s.out::<r::LogEntry>();
     let fields = s.out::<r::FieldList>();
+    let toolchains = s.out::<r::ToolchainList>();
     let suggestions = s.out::<r::Suggestions>();
     let profile = s.out::<r::Profile>();
     let profile_input = s.inp::<qed_core::db::profiles::ProfileInput>();
@@ -281,6 +283,7 @@ pub fn document(origin: &str) -> Value {
             "parameters": [{"name": "seq", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
             "responses": with(json!({"200": ok("The entry", entry), "404": err("No such entry")}))
         }},
+        "/api/v1/toolchains": {"get": {"tags": ["registry"], "operationId": "listToolchains", "summary": "Lean versions, their kernels and what people asked for", "description": "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted, state onboarding, at wanted_at_accounts distinct accounts that asked within window_days; an account counts when its identity is at least min_account_age_days old. A requested release is listed once one such account asked.", "responses": with(json!({"200": ok("Lean versions", toolchains)}))}},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/suggest": {"get": {
             "tags": ["theorems"], "operationId": "suggest", "summary": "Suggestions while someone types a search",

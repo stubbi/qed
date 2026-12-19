@@ -26,10 +26,11 @@ async fn the_site_the_api_and_mcp() {
     // Indexable pages.
     let home = a.get("/").await;
     check_head("/", &home, true);
-    let mut indexable: BTreeSet<String> = ["/explore", "/about", "/press", "/connect"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut indexable: BTreeSet<String> =
+        ["/explore", "/about", "/press", "/connect", "/toolchains"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     indexable.extend(links(&home.body, "/t/"));
     let explore = a.get("/explore").await;
     indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
@@ -534,7 +535,13 @@ async fn the_site_the_api_and_mcp() {
         "theorem page took {} ms",
         r.millis
     );
-    for path in ["/", "/explore", "/explore?q=prime", "/connect"] {
+    for path in [
+        "/",
+        "/explore",
+        "/explore?q=prime",
+        "/connect",
+        "/toolchains",
+    ] {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
     }

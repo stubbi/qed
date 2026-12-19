@@ -52,7 +52,7 @@ const listeners = new Map();
 class EventSource {
   addEventListener(type, listener) { listeners.set(type, listener); }
 }
-vm.runInNewContext(source, {document, window: {EventSource}, EventSource, location: {hash: ''}});
+vm.runInNewContext(source, {document, window: {EventSource, addEventListener: () => {}}, EventSource, location: {hash: ''}});
 function update(steps) {
   listeners.get('steps')({data: JSON.stringify({
     steps, total: steps.length, passed: steps.filter(s => s.status === 'passed').length

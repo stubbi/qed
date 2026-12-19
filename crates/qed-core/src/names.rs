@@ -68,6 +68,7 @@ pub const RESERVED: &[&str] = &[
     "support",
     "t",
     "terms",
+    "toolchains",
     "v",
     "witness",
     "workspace",
