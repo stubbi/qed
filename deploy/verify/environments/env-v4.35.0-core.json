@@ -12,7 +12,7 @@
  ],
  "exporter": "/opt/qed-export/v4.35.0/bin/qed-export",
  "reference": "/opt/qed/environments/reference-v4.35.0.json",
- "kernel_profile": "v4.35-six",
+ "kernel_profile": "v4.35-five",
  "kernels": [
   {
    "name": "lean-default",
@@ -57,8 +57,8 @@
    ],
    "from": "leanprover/lean4:v4.35.0",
    "version": "0.4.19",
-   "counts": true,
-   "note": "",
+   "counts": false,
+   "note": "advisory: nanoda 0.4.19 was killed at 14.4 GB on Lean's own library and lacks nanoda_lib's fixes 14a85b7, 2dbe93c and c1155e8",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "nanoda",
    "own": false

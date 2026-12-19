@@ -1430,7 +1430,7 @@ mod tests {
         for (core_json, library_profile) in [
             (
                 include_str!("../../../deploy/verify/environments/env-v4.35.0-core.json"),
-                "v4.35-six",
+                "v4.35-five",
             ),
             (
                 include_str!("../../../deploy/verify/environments/env-v4.36.0-core.json"),
