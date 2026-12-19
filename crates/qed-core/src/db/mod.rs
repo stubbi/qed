@@ -11,6 +11,7 @@ pub mod batch_publications;
 pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
+pub mod export_checks;
 pub mod follows;
 pub mod indexnow;
 pub mod jobs;

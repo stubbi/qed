@@ -3,6 +3,33 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0452_export_checks.sql (engine, 19 Dec 2026)
+
+Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
+exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
+
+- New table `export_checks`: one row per request of the kind `export` that the intake accepted,
+  with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
+  its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
+  reservation it holds and what it was charged, when its counted kernels were done, and how it
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Partial indexes
+  serve the cap (`export_checks_in_flight`), the queue (`export_checks_queued`,
+  `export_checks_deadline`) and the advisory backlog (`export_checks_counted`). Writers: the site
+  inserts (`export_checks::create`); the worker updates.
+- New table `export_check_accounts`: an account's cap on checks in flight (4 without a row) and its
+  monthly kernel-CPU budget in seconds (0 without a row). Writer: `qed-worker
+  export-check-limits`, run by the owner.
+- New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
+  run and the seconds charged. Writer: worker.
+- New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a
+  change of state, path or counted time) and `jobs_notify_export_check` (channel
+  `qed_export_check_job`, payload the job's id, when a check job is queued).
+- `runs.kind` and `verifications.kind` also allow `export`; the checks are added `not valid`, so
+  no table is scanned.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of the new
+tables and never claims a check job.
+
 ## 0441_interactive_lane.sql (engine, 19 Dec 2026)
 
 - New partial index `jobs_interactive_ready` on `jobs (priority, cost_class, run_after)` for queued
