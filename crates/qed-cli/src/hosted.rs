@@ -41,6 +41,48 @@ pub(crate) async fn batch_status(
     print_batch(&result, json)
 }
 
+pub(crate) async fn publish_batch(
+    server: &str,
+    token_file: Option<&Path>,
+    batch: &str,
+    publication: &qed_source::verification::PublicationRequest,
+    json: bool,
+) -> Result<()> {
+    let id = uuid::Uuid::parse_str(batch)
+        .context("give the batch ID")?
+        .to_string();
+    let result = request(
+        Method::POST,
+        endpoint(server, &["verification-batches", &id, "publish"])?,
+        Some(token_with_prefix(token_file, "qedv_")?),
+        Some(serde_json::to_value(publication)?),
+    )
+    .await?;
+    if json {
+        return write_json(&result);
+    }
+    println!("Batch {}", string(&result, "id")?);
+    for item in result["items"]
+        .as_array()
+        .context("QED returned no batch items")?
+    {
+        let publication = &item["publication"];
+        if publication.is_null() {
+            continue;
+        }
+        println!(
+            "{}\t{}\t{}",
+            string(item, "key")?,
+            string(publication, "state")?,
+            publication["theorem"]
+                .as_str()
+                .or(publication["message"].as_str())
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 fn print_batch(value: &Value, json: bool) -> Result<()> {
     if json {
         return write_json(value);

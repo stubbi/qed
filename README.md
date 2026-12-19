@@ -1,4 +1,4 @@
-# QED ∎
+# QED
 
 [QED](https://qedsquare.com) is a registry of proofs verified in Lean.
 Find a theorem and see its exact statement, the axioms it uses and the run that checked it.

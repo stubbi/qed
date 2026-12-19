@@ -74,7 +74,17 @@ class ProductionBrowserTest(unittest.TestCase):
             lambda name: {"id": "xq-sg-0", "aria-selected": "true", "data-kind": "t"}.get(name)
         )
 
+        # The header's search field: "/" focuses it, and Escape closes its suggestions.
+        header_field = MagicMock()
+        header_field.get_attribute.side_effect = lambda name: "false" if name == "aria-expanded" else None
+        header_list = MagicMock()
+        header_list.is_visible.return_value = False
+
         def locator(selector):
+            if selector == "#qa-q":
+                return header_field
+            if selector == "#qa-q-sg":
+                return header_list
             if selector == ".press-preview img":
                 return specimens
             if selector == "main a[download]":
@@ -103,6 +113,8 @@ class ProductionBrowserTest(unittest.TestCase):
                 return {"total": 1, "main": 1}
             if "document.activeElement?.dataset.keyboardTest" in code:
                 return "0"
+            if code == "document.activeElement && document.activeElement.id":
+                return "qa-q"
             if "const outside = targets.filter" in code:
                 return {"outside": ["Sign in"] if safe_area_failure else [], "scroll": False, "cropped": False}
             if args:

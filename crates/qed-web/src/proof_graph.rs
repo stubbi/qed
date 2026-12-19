@@ -9,6 +9,7 @@ use qed_core::db::native_graph::{self, Graph, ProofLink};
 use uuid::Uuid;
 
 use crate::api::ApiError;
+use crate::filters;
 use crate::pages::{Chrome, Meta, PageError, html};
 use crate::state::Shared;
 use crate::util;
@@ -95,18 +96,27 @@ pub(crate) async fn page(
         Err(error) => return error.into_response(),
     };
     let release_path = format!("/r/{release}");
-    let mut meta = Meta::new(
-        &state,
-        &canonical,
-        &graph.theorem.name,
-        "The Lean theorem, its verification status and relationships in this release.",
-    )
-    .ld(serde_json::json!({
-        "@type": "TechArticle",
-        "name": graph.theorem.name,
-        "url": state.cfg.url(&canonical),
-        "isPartOf": state.cfg.url(&release_path),
-    }));
+    let place = format!("{}/{}", graph.account, graph.project);
+    let day = crate::util::day(&graph.verified_at);
+    let standing = match status(graph.withdrawn, &graph.theorem.status) {
+        "Verified" => format!("verified by QED on {day}"),
+        "Conditional" => format!("verified by QED on {day}, with conditions"),
+        _ => format!("withdrawn, verified by QED on {day}"),
+    };
+    let description = format!(
+        "{} in {place}, {standing}. The exact Lean statement and the results it uses.",
+        graph.theorem.name
+    );
+    let mut meta = Meta::new(&state, &canonical, &graph.theorem.name, &description)
+        .in_context(&place)
+        .ld(serde_json::json!({
+            "@type": "SoftwareSourceCode",
+            "name": graph.theorem.name,
+            "description": description,
+            "programmingLanguage": "Lean 4",
+            "url": state.cfg.url(&canonical),
+            "isPartOf": state.cfg.url(&release_path),
+        }));
     if graph.withdrawn {
         meta = meta.noindex();
     }

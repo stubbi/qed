@@ -3,7 +3,7 @@
 {% block main %}
     <article class="rc" aria-labelledby="h-name">
     <header class="rc-head qa-gutter">
-      <p class="qa-label rc-where"><a href="/@{{ account }}">@{{ account }}</a><span aria-hidden="true"> / </span><a href="{{ release_path }}">{{ release }}</a></p>
+      <p class="qa-label rc-where"><a href="{{ account|page }}">@{{ account }}</a><span aria-hidden="true"> / </span><a href="{{ release_path }}">{{ release }}</a></p>
       <h1 id="h-name" class="rc-name">{{ name }}</h1>
       <p class="rc-ev"><span class="rc-status{% if status != "Verified" %} cond{% endif %}">{{ status }}</span><time datetime="{{ verified_at }}">{{ verified_date }}</time></p>
       {%- if withdrawn %}<p class="rc-note">A later verification rejected this revision. Its source and evidence stay available.</p>{% endif %}

@@ -51,6 +51,77 @@ struct RunArgs {
     /// Exports up to this many bytes are kept in the blob store.
     #[arg(long, default_value_t = 256 << 20)]
     keep_exports_up_to: u64,
+    /// Steps of the run that may run at once, where their inputs are ready. Each keeps its place
+    /// in the record. A local sandbox has no memory limit: raise this only where the machine holds
+    /// that many steps.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    steps_at_once: u16,
+}
+
+/// Internal arguments written by the trusted worker for one advisory comparator Job.
+#[derive(clap::Args)]
+struct ComparatorDeriveArgs {
+    #[arg(long)]
+    source: PathBuf,
+    #[arg(long)]
+    source_sha256: String,
+    #[arg(long)]
+    source_bytes: u64,
+    #[arg(long)]
+    renamed: PathBuf,
+    #[arg(long)]
+    renamed_sha256: String,
+    #[arg(long)]
+    renamed_bytes: u64,
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    to: String,
+    /// The target's universe parameters, in order, when the theorem names its own otherwise
+    /// (ADR 0049).
+    #[arg(long = "universe")]
+    universes: Vec<String>,
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
+impl ComparatorDeriveArgs {
+    fn exec(&self) -> anyhow::Result<()> {
+        use qed_verify::comparator_derivation::{self, Identity};
+        use std::os::unix::process::CommandExt;
+        // Keep the actual lake comparator arguments in the recorded command.
+        anyhow::ensure!(
+            self.argv.len() == 9
+                && self.argv[1] == "comparator"
+                && self.argv[2] == "--challenge-from-export"
+                && self.argv[4] == "--solution-from-export"
+                && Path::new(&self.argv[5]) == self.renamed
+                && self.argv[6] == "--config"
+                && self.argv[8] == "--inadvisably-no-sandbox",
+            "the comparator command does not match the derivation"
+        );
+        comparator_derivation::derive_file(
+            &self.source,
+            &Identity {
+                sha256: self.source_sha256.clone(),
+                bytes: self.source_bytes,
+            },
+            &self.from,
+            &self.to,
+            &self.universes,
+            &self.renamed,
+            &Identity {
+                sha256: self.renamed_sha256.clone(),
+                bytes: self.renamed_bytes,
+            },
+        )?;
+        // A successful exec replaces the wrapper, preserving the comparator's exit and signal.
+        // Only prep or exec failures remain in this process.
+        Err(std::process::Command::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .exec()
+            .into())
+    }
 }
 
 #[derive(Subcommand)]
@@ -83,6 +154,23 @@ enum Cmd {
         #[arg(long, default_value = "bwrap")]
         sandbox: String,
     },
+    /// Inventory the installed, frozen Lean release for registry use during the image build.
+    ToolchainManifest {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        release: String,
+        #[arg(long)]
+        distribution_sha256: String,
+        #[arg(long)]
+        os: String,
+        #[arg(long)]
+        architecture: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print the deterministic input fingerprint of a pair spec without running it.
+    PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
     /// The measuring shim the sandbox runs in front of every step (internal).
@@ -93,9 +181,29 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Prepare the exact comparator export in the Job scratch, then exec lake (internal).
+    #[command(hide = true)]
+    ComparatorDerive(ComparatorDeriveArgs),
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
+    /// Run the members of one batch of a pair group, one after another, each in a sandbox of its
+    /// own, and write their report (what a batch pod runs; ADR 0046).
+    #[command(hide = true)]
+    Batch {
+        /// The plan the worker wrote.
+        #[arg(long)]
+        plan: PathBuf,
+        /// The plan's SHA-256, from the worker; a plan with other bytes runs nothing.
+        #[arg(long)]
+        plan_sha256: String,
+        /// An empty directory that every member's sandbox hides, for the report and the logs.
+        #[arg(long)]
+        report: PathBuf,
+        /// Seconds the batch may take; a member starts only with its whole limit left.
+        #[arg(long)]
+        seconds: u64,
+    },
     /// Move a run's files into or out of its volume, as a plan from the worker says (what a
     /// `collect` Job runs; docs/verification.md, "Kubernetes").
     #[command(hide = true)]
@@ -166,7 +274,8 @@ async fn run(
         serde_json::from_slice(&std::fs::read(path)?)?
     };
     let sandbox = sandbox_of(&args.sandbox)?;
-    let executor = LocalExecutor::new(sandbox);
+    let mut executor = LocalExecutor::new(sandbox);
+    executor.steps_at_once = args.steps_at_once.into();
     let blobs = LocalBlobStore::new(&args.blobs);
     let run_id = uuid::Uuid::new_v4().to_string();
     let work = match &args.work {
@@ -188,11 +297,19 @@ async fn run(
         operated_by: operated_by.into(),
         keep_exports_up_to: args.keep_exports_up_to,
         limits: Limits::default(),
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
+        library_replay: None,
+        modules: None,
     };
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s, false).await,
     };
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
@@ -212,12 +329,85 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
+    if let Cmd::ComparatorDerive(args) = &cli.cmd {
+        // An ordinary anyhow main error uses exit 1, which the comparator classifier can
+        // interpret as rejection. Only the comparator itself may exit that way.
+        if let Err(error) = args.exec() {
+            eprintln!("comparator preparation: {error:#}");
+        }
+        std::process::exit(70);
+    }
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+            unreachable!("handled before the runtime starts")
+        }
+        Cmd::ToolchainManifest {
+            root,
+            release,
+            distribution_sha256,
+            os,
+            architecture,
+            out,
+        } => {
+            use std::io::Write as _;
+            let manifest = qed_verify::registry_toolchain::capture(
+                &root,
+                &release,
+                qed_core::package::Platform {
+                    os,
+                    architecture,
+                    variant: String::new(),
+                },
+                &distribution_sha256,
+            )?;
+            let bytes = manifest.canonical_bytes()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)?
+                .write_all(&bytes)?;
+            println!(
+                "{} {} modules {} bytes",
+                manifest.digest()?,
+                manifest.modules().len(),
+                bytes.len()
+            );
+        }
+        Cmd::Batch {
+            plan: plan_file,
+            plan_sha256,
+            report,
+            seconds,
+        } => {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let bytes = qed_verify::local::read_capped(
+                &plan_file,
+                qed_verify::batch::MAX_PLAN_BYTES as u64 + 1,
+            )?;
+            anyhow::ensure!(
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)) == plan_sha256,
+                "the batch plan does not have the SHA-256 the worker named; nothing was run"
+            );
+            let plan = qed_verify::batch::Plan::parse(&bytes)?;
+            // The members always run in nested sandboxes: the report names the sandbox, and the
+            // worker reads no report of another.
+            let done = tokio::task::spawn_blocking(move || {
+                qed_verify::batch::supervise(
+                    &plan,
+                    &plan_sha256,
+                    Sandbox::Nested,
+                    &report,
+                    &[plan_file.as_path()],
+                    until,
+                )
+            })
+            .await??;
+            println!("{} members", done.members.len());
+        }
         Cmd::Collect {
             plan,
             plan_sha256,
@@ -225,9 +415,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             scratch,
         } => {
             let http = qed_verify::collect::ReqwestHttp::new()?;
-            let done =
-                qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await?;
-            println!("{done}");
+            match qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await {
+                Ok(done) => println!("{done}"),
+                // The exit code tells the worker what failed (`collect::Failure`).
+                Err(e) => {
+                    eprintln!("qed-verify collect: {e:#}");
+                    std::process::exit(qed_verify::collect::exit_code(&e));
+                }
+            }
         }
         Cmd::EnvReplay {
             env,
@@ -257,6 +452,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 operated_by: "qed".into(),
                 keep_exports_up_to: 0,
                 limits: Limits::default(),
+                allow_shared_module_replay: false,
+                replay_memory_canary: false,
+                stage_codec_canary: false,
+                comparator_derive_canary: false,
+                warm_placement_canary: false,
+                pair_readers_prestage_canary: false,
+                library_replay: None,
+                modules: None,
             };
             let roots = if roots.is_empty() {
                 env.roots.clone()
@@ -335,6 +538,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 timeout: std::time::Duration::from_secs(3600),
                 max_file_bytes: 8 << 30,
                 stage: qed_verify::local::Stage::Replay,
+                scratch: vec![],
+                prestage: None,
+                memory: None,
+                retry_memory: None,
+                replay_memory_canary: false,
+                replay_retry_deadline: None,
+                stage_codec_canary: false,
+                warm_placement_canary: false,
+                strict_dependency_readback: false,
+                hide: vec![],
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))
@@ -356,6 +569,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 e.bytes,
                 o.wall_ms as f64 / 1000.0
             );
+        }
+        Cmd::PairFingerprint { spec } => {
+            let spec: Spec = serde_json::from_slice(&std::fs::read(spec)?)?;
+            let Spec::Pair(pair) = spec else {
+                anyhow::bail!("the fingerprint command requires a pair spec");
+            };
+            println!("{}", pair.replay_input_sha256()?);
         }
         Cmd::Inspect { export, names } => {
             let t = std::time::Instant::now();

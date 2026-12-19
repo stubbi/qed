@@ -24,10 +24,22 @@ struct Worker {
 
 impl Worker {
     fn start(url: &str, command: &str, grace_secs: u64) -> Self {
-        Self::start_in(tempfile::tempdir().unwrap(), url, command, grace_secs)
+        Self::start_in(
+            tempfile::tempdir().unwrap(),
+            url,
+            command,
+            grace_secs,
+            false,
+        )
     }
 
-    fn start_in(dir: tempfile::TempDir, url: &str, command: &str, grace_secs: u64) -> Self {
+    fn start_in(
+        dir: tempfile::TempDir,
+        url: &str,
+        command: &str,
+        grace_secs: u64,
+        elastic: bool,
+    ) -> Self {
         // As the worker's access role, as in production: it may append evidence, never change it.
         let url = format!("{url}&options=-crole%3Dqed_worker_access");
         let mut child = Command::new(env!("CARGO_BIN_EXE_qed-worker"))
@@ -40,6 +52,10 @@ impl Worker {
             .env("QED_BLOB_DIR", dir.path().join("blobs"))
             .env("QED_WORK_ROOT", dir.path())
             .env("QED_CLASSES", "M=1")
+            .env(
+                "QED_ELASTIC_SMALL_CLASSES",
+                if elastic { "on" } else { "off" },
+            )
             .env("QED_SHUTDOWN_GRACE_SECS", grace_secs.to_string())
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
@@ -170,6 +186,24 @@ async fn drain_drains_the_running_job_on_sigint() {
     assert_drains("drain", libc::SIGINT, "SIGINT").await;
 }
 
+/// A real elastic worker process, using the production worker database role,
+/// drains enabled work and leaves an omitted class parked.
+#[tokio::test]
+async fn elastic_drain_leaves_omitted_classes_parked() {
+    let Some(queue) = Queue::prepare().await else {
+        return;
+    };
+    let mut parked_job = jobs::NewJob::new("verify", json!({}));
+    parked_job.cost_class = "S";
+    let parked = jobs::enqueue(&queue.pool, parked_job).await.unwrap();
+    let mut worker = Worker::start_in(tempfile::tempdir().unwrap(), &queue.url, "drain", 15, true);
+    worker.wait_for_exit(Duration::from_secs(20)).await;
+    assert_eq!(queue.state(queue.first).await, ("done".into(), 1));
+    assert_eq!(queue.state(queue.second).await, ("done".into(), 1));
+    assert_eq!(queue.state(parked).await, ("queued".into(), 0));
+    queue.drop().await;
+}
+
 async fn assert_drains(command: &str, number: libc::c_int, signal: &str) {
     let Some(queue) = Queue::prepare().await else {
         eprintln!("DATABASE_URL not set; skipped");
@@ -189,8 +223,12 @@ async fn assert_drains(command: &str, number: libc::c_int, signal: &str) {
     queue.drop().await;
 }
 
+/// 7 Dec 2026: a rollout stopped the worker mid-run, and the job used an attempt when its lease
+/// ran out; one pair ended `fault` that way. A worker that stops puts back what it still runs
+/// after the grace period: the job is queued at once with its attempts as they were, its run is
+/// abandoned and its candidate queued with the reason.
 #[tokio::test]
-async fn serve_exits_after_grace_while_a_local_build_is_still_running() {
+async fn serve_puts_back_a_job_still_running_after_grace() {
     let Some(queue) = Queue::prepare().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -198,7 +236,7 @@ async fn serve_exits_after_grace_while_a_local_build_is_still_running() {
     let dir = tempfile::tempdir().unwrap();
     let started = blocking_environment(dir.path());
     let verify = enqueue_pair(&queue.pool).await;
-    let mut worker = Worker::start_in(dir, &queue.url, "serve", 1);
+    let mut worker = Worker::start_in(dir, &queue.url, "serve", 1, false);
 
     timeout(WAIT, async {
         while !started.exists() {
@@ -214,15 +252,27 @@ async fn serve_exits_after_grace_while_a_local_build_is_still_running() {
     assert!(signaled.elapsed() >= Duration::from_secs(1));
     drop(worker);
 
-    let still_leased: bool = sqlx::query_scalar(
-        "select lease_expires_at > now() and locked_by is not null from jobs where id = $1",
+    let (locked_by, ready): (Option<String>, bool) =
+        sqlx::query_as("select locked_by, run_after <= now() from jobs where id = $1")
+            .bind(verify)
+            .fetch_one(&queue.pool)
+            .await
+            .unwrap();
+    assert_eq!((locked_by, ready), (None, true));
+    assert_eq!(queue.state(verify).await, ("queued".into(), 0));
+    let (run, candidate, reason): (String, String, String) = sqlx::query_as(
+        "select r.state, c.state, c.reason from runs r join candidates c on c.id = r.candidate_id
+         where r.job_id = $1",
     )
     .bind(verify)
     .fetch_one(&queue.pool)
     .await
     .unwrap();
-    assert!(still_leased);
-    assert_eq!(queue.state(verify).await, ("running".into(), 1));
+    assert_eq!((run.as_str(), candidate.as_str()), ("abandoned", "queued"));
+    assert!(
+        reason.starts_with("the worker stopped before the run ended"),
+        "{reason}"
+    );
     assert_eq!(queue.state(queue.first).await, ("queued".into(), 0));
     queue.drop().await;
 }

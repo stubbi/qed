@@ -21,8 +21,10 @@ use crate::util::{self, xml};
 pub const SITEMAP_SIZE: i64 = 45_000;
 /// The most URLs one sitemap file may hold.
 pub const SITEMAP_MAX: i64 = 50_000;
+/// Profiles per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
+pub const PROFILE_SHARD: i64 = 45_000;
 
-fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
+pub(crate) fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
     r.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
@@ -68,6 +70,10 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
         Ok(b) => b.len().max(1),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     };
+    let profile_shards = match st.profile_bounds(PROFILE_SHARD).await {
+        Ok(b) => b.len().max(1),
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
     let last = theorems::latest(&st.db, 1)
         .await
         .ok()
@@ -90,17 +96,26 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
             i + 1
         ));
     }
+    for i in 0..profile_shards {
+        s.push_str(&format!(
+            "<sitemap><loc>{}/sitemaps/profiles-{}.xml</loc></sitemap>\n",
+            st.cfg.origin,
+            i + 1
+        ));
+    }
     s.push_str("</sitemapindex>\n");
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-/// `/sitemaps/pages.xml`: home, Explore, the docs pages and every owner with a listed theorem.
+/// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
+/// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
         .iter()
         .map(|p| (st.cfg.url(p), None))
         .collect();
-    // The course, and the episodes whose video is out; the others are placeholders.
+    // The course, and the episodes whose video is out with their tasks; the others are
+    // placeholders.
     let course = &st.course;
     urls.push((st.cfg.url(&format!("/learn/{}", course.slug)), None));
     for e in course.episodes.iter().filter(|e| e.released()) {
@@ -109,10 +124,16 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
                 .url(&format!("/learn/{}/{}", course.slug, util::seg(&e.code))),
             e.published.clone(),
         ));
-    }
-    if let Ok(owners) = qed_core::read::owners::listed(&st.db).await {
-        for (login, _) in owners {
-            urls.push((st.cfg.url(&format!("/@{login}")), None));
+        // Each task's own page is indexed with its episode.
+        for n in 1..=e.tasks.len() {
+            urls.push((
+                st.cfg.url(&format!(
+                    "/learn/{}/{}/{n}",
+                    course.slug,
+                    util::seg(&e.code)
+                )),
+                e.published.clone(),
+            ));
         }
     }
     let mut s = String::from(
@@ -132,6 +153,9 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
 
 /// `/sitemaps/theorems-{n}.xml`: one shard of listed theorems in id order, with `lastmod`.
 pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+    if file.starts_with("profiles-") {
+        return sitemap_profiles(st, &file).await;
+    }
     let n: i64 = match file
         .strip_prefix("theorems-")
         .and_then(|f| f.strip_suffix(".xml"))
@@ -178,7 +202,54 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-fn atom(
+/// `/sitemaps/profiles-{n}.xml`: one shard of the profiles QED indexes, in handle order. A shard
+/// runs from its first handle to the next shard's, so no profile falls between two shards.
+async fn sitemap_profiles(st: Shared, file: &str) -> Response {
+    let n: usize = match file
+        .strip_prefix("profiles-")
+        .and_then(|f| f.strip_suffix(".xml"))
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if n >= 1 => n,
+        _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
+    };
+    let bounds = match st.profile_bounds(PROFILE_SHARD).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    if n > bounds.len().max(1) {
+        return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
+    }
+    let i = n - 1;
+    // The first shard is open at its start, so a handle that sorts before the cached first
+    // bound is still listed.
+    let from = if i == 0 { "" } else { bounds[i].as_str() };
+    let handles = match qed_core::read::owners::indexed_handles(
+        &st.db,
+        from,
+        bounds.get(i + 1).map(String::as_str),
+        SITEMAP_MAX,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
+    let mut s = String::with_capacity(handles.len() * 80 + 200);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for h in handles {
+        s.push_str(&format!(
+            "<url><loc>{}</loc></url>\n",
+            xml(&st.cfg.url(&qed_core::read::owners::page(&h)))
+        ));
+    }
+    s.push_str("</urlset>\n");
+    text(s, "application/xml; charset=utf-8", 600)
+}
+
+pub(crate) fn atom(
     st: &Shared,
     title: &str,
     self_path: &str,
@@ -481,7 +552,14 @@ pub async fn export_log(State(st): State<Shared>) -> Response {
             break;
         }
         for e in &es {
-            out.push_str(&json!({"seq": e.seq, "prev": e.prev, "attestation_sha256": e.attestation_sha256, "entry_sha256": e.entry_sha256, "verification_id": e.verification_id, "logged_at": util::rfc3339(&e.created_at)}).to_string());
+            // `seals` says whether `attestation_sha256` is an attestation's digest or a publication
+            // record's, which the verification's JSON shows (ADR 0045).
+            let seals = if e.publication {
+                "publication"
+            } else {
+                "attestation"
+            };
+            out.push_str(&json!({"seq": e.seq, "prev": e.prev, "attestation_sha256": e.attestation_sha256, "seals": seals, "entry_sha256": e.entry_sha256, "verification_id": e.verification_id, "logged_at": util::rfc3339(&e.created_at)}).to_string());
             out.push('\n');
         }
         after = es.last().map(|e| e.seq).unwrap_or(after);
@@ -504,4 +582,24 @@ pub async fn mcp_registry_auth() -> Response {
         Ok(v) if !v.trim().is_empty() => text(v, "text/plain; charset=utf-8", 3600),
         _ => (StatusCode::NOT_FOUND, "not configured").into_response(),
     }
+}
+
+/// How far ahead `/.well-known/security.txt` puts its `Expires` field. RFC 9116 asks for less
+/// than a year; the file is generated, so the date moves with every response and never lapses.
+const SECURITY_TXT_DAYS: i64 = 180;
+
+/// `/.well-known/security.txt` (RFC 9116): where to report a vulnerability, the same private
+/// channel `SECURITY.md` names.
+pub async fn security_txt(State(st): State<Shared>) -> Response {
+    let expires = chrono::Utc::now() + chrono::Duration::days(SECURITY_TXT_DAYS);
+    let body = format!(
+        "Contact: https://github.com/stubbi/qed/security/advisories/new\n\
+         Expires: {}\n\
+         Preferred-Languages: en\n\
+         Canonical: {}/.well-known/security.txt\n\
+         Policy: https://github.com/stubbi/qed/blob/main/SECURITY.md\n",
+        util::rfc3339(&expires),
+        st.cfg.origin
+    );
+    text(body, "text/plain; charset=utf-8", 86400)
 }

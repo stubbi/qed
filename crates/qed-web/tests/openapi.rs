@@ -65,6 +65,89 @@ fn violations(doc: &Value, method: &str, path: &str, status: u16, body: &str) ->
         .collect()
 }
 
+/// Descriptions of reuse distinguish the prior accepted build from any checks the current
+/// run might skip.
+#[test]
+fn reuse_descriptions_do_not_claim_that_later_checks_ran() {
+    let doc = qed_web::openapi::document("https://qedsquare.com");
+    let schemas = &doc["components"]["schemas"];
+    for description in [
+        &schemas["Step"]["properties"]["reused_from"]["description"],
+        &schemas["TheoremRecord"]["properties"]["reused_modules"]["description"],
+        &schemas["ModuleRecord"]["description"],
+    ] {
+        assert!(
+            description
+                .as_str()
+                .is_some_and(|s| s.contains("if they run")),
+            "{description}"
+        );
+    }
+    for docs in [
+        include_str!("../../../docs/api.md"),
+        include_str!("../../../skill/qed/SKILL.md"),
+    ] {
+        assert!(docs.contains("if they run"));
+    }
+}
+
+/// Two library images' replays for the status: one sealed under its current key with an older key
+/// before it, one with roots that have not passed, a fault with its reason and a running root.
+async fn library_replays(pool: &sqlx::PgPool) {
+    let rows = [
+        ("a", "1", "Mathlib.Data", "pass", None, 600),
+        ("a", "2", "Mathlib.Data", "pass", None, 60),
+        ("a", "2", "Mathlib.Order", "pass", None, 50),
+        (
+            "b",
+            "3",
+            "FormalConjectures.ErdosProblems.«1»..FormalConjectures.ErdosProblems.«99»",
+            "fault",
+            Some("kernel:qed-lean4lean: time limit: the step did not finish within 1800s"),
+            40,
+        ),
+        ("b", "3", "=Mathlib", "pass", None, 30),
+        ("b", "3", "Mathlib.Topology", "running", None, 5),
+    ];
+    for (image, kernels, root, state, reason, mins) in rows {
+        let ended = matches!(state, "pass" | "fail" | "fault");
+        sqlx::query(
+            "insert into library_replays
+                (image_sha256, kernels_sha256, root, modules_sha256, environment_id,
+                 kernel_profile, modules, mode, state, attempts, run_id, worker, lease_expires_at,
+                 reason, record_sha256, record, started_at, finished_at, updated_at)
+             values (repeat($1, 64), repeat($2, 64), $3, encode(sha256(convert_to($3, 'UTF8')), 'hex'),
+                     'v4.33.1-0df444a3', 'v4.33-module-replay+v4.36-advisory', array[$3],
+                     'per-module', $4, 1, gen_random_uuid(),
+                     case when $6 then null else 'qed-worker-0' end,
+                     case when $6 then null else now() + interval '10 minutes' end,
+                     $5, case when $6 then repeat('c', 64) end, case when $6 then '{}'::jsonb end,
+                     now() - make_interval(mins => $7),
+                     case when $6 then now() - make_interval(mins => $7 - 1) end,
+                     now() - make_interval(mins => $7 - 1))",
+        )
+        .bind(image)
+        .bind(kernels)
+        .bind(root)
+        .bind(state)
+        .bind(reason)
+        .bind(ended)
+        .bind(mins)
+        .execute(pool)
+        .await
+        .expect("insert a library replay row");
+    }
+    sqlx::query(
+        "insert into library_replay_sets
+            (sha256, image_sha256, kernels_sha256, modules_sha256, environment_id, set)
+         values (repeat('e', 64), repeat('a', 64), repeat('2', 64), repeat('d', 64),
+                 'v4.33.1-0df444a3', '{}')",
+    )
+    .execute(pool)
+    .await
+    .expect("insert a library replay set");
+}
+
 #[tokio::test]
 async fn answers_match_the_generated_schemas() {
     let Some(db) = fresh_db().await else {
@@ -103,6 +186,24 @@ async fn answers_match_the_generated_schemas() {
     .await
     .expect("an unlisted theorem");
 
+    let (module_key, module_source): (String, String) =
+        sqlx::query_as("select key, source_sha256 from module_records limit 1")
+            .fetch_one(&db.pool)
+            .await
+            .expect("a seeded module record");
+    library_replays(&db.pool).await;
+    let status: Value =
+        serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert_eq!(
+        status["library_replays"].as_array().map(Vec::len),
+        Some(2),
+        "the status shows both replays, so their schema is checked: {status}"
+    );
+    // An account with a token, for the profile and the feed.
+    let token = format!("qed_{}", "c".repeat(64));
+    qed_core::db::native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(token.as_bytes()))
+        .await
+        .expect("a token");
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
     let mut calls = vec![
@@ -131,6 +232,16 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/suggest?q=Nat.Prime.tw"),
         get("/api/v1/suggest?q=theorem+t+:+1+%2B+1+%3D+2"),
         get("/api/v1/suggest?nope=1"),
+        get("/api/v1/accounts/leanprover-community"),
+        get("/api/v1/accounts/@LeanProver-Community"),
+        get("/api/v1/accounts/alice"),
+        get("/api/v1/accounts/nobody-here"),
+        get("/api/v1/feed"),
+        get("/api/v1/feed?tab=all"),
+        get("/api/v1/feed?tab=following"),
+        get("/api/v1/feed?tab=x"),
+        get("/api/v1/feed?tab=all&after=not-a-cursor"),
+        get("/api/v1/feed?nope=1"),
         get("/api/v1/theorems?q=quadratc%20reciprocity"),
         get("/api/v1/theorems?q=prime&as_typed=true"),
         get("/api/v1/statements/find?statement=theorem+t+(n+:+%E2%84%95)+:+n+%2B+0+%3D+n"),
@@ -141,6 +252,42 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         post("/api/v1/statements/find", json!({})),
+        get(&format!("/api/v1/modules/{module_key}")),
+        get("/api/v1/modules/not-a-key"),
+        get(&format!("/api/v1/modules/{}", "0".repeat(64))),
+        get(&format!("/api/v1/modules/{module_key}/compiled")),
+        get(&format!(
+            "/api/v1/packages/resolve?repository=github.com%2Fexample%2Fbase&commit={}&toolchain_manifest_sha256={}",
+            "a".repeat(40),
+            "b".repeat(64)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/objects/manifest",
+            "a".repeat(64),
+            "b".repeat(64)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/lake/revisions/base/{}.jsonl",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(40)
+        )),
+        get(&format!(
+            "/api/v1/packages/{}/{}/lake/artifacts/base/{}.art",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(16)
+        )),
+        get("/api/v1/packages/resolve?repository=example&wrong=1"),
+        post(
+            "/api/v1/modules/find",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source}),
+        ),
+        post(
+            "/api/v1/modules/find",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": "1".repeat(64), "lean_sha256": "2".repeat(64)}),
+        ),
+        post("/api/v1/modules/find", json!({"environment": "x"})),
         post("/api/v1/witness-runs", json!({"nonsense": true})),
         get("/api/v1/status"),
         get("/api/v1/version"),
@@ -179,9 +326,13 @@ async fn answers_match_the_generated_schemas() {
     let needs_data: BTreeSet<(String, String)> = [
         ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
         ("get", "/api/v1/verifications/{id}/files/{name}"),
+        // The seeded module's file is in no blob store.
+        ("get", "/api/v1/modules/{key}/compiled"),
         ("post", "/api/v1/witness-runs"),
         ("post", "/api/v1/verification-batches"),
         ("get", "/api/v1/verification-batches/{id}"),
+        ("post", "/api/v1/verification-batches/{id}/publish"),
+        ("post", "/api/v1/verification-batches/{id}/withdraw"),
         (
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",
@@ -192,6 +343,21 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
+        // Needs a token: the test calls it below.
+        ("put", "/api/v1/account/profile"),
+        ("get", "/api/v1/packages/resolve"),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/objects/{kind}",
+        ),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}",
+        ),
+        (
+            "get",
+            "/api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}",
+        ),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
@@ -203,6 +369,170 @@ async fn answers_match_the_generated_schemas() {
             "{m} {p} is documented but no call in this test answered it"
         );
     }
+
+    // Profiles and the feed.
+    let owner: Value =
+        serde_json::from_str(&a.get("/api/v1/accounts/leanprover-community").await.body)
+            .expect("json");
+    assert_eq!(owner["kind"], "github_owner");
+    assert_eq!(owner["claimed"], false);
+    assert_eq!(owner["handle"], "leanprover-community");
+    assert_eq!(
+        owner["canonical_url"],
+        "https://qedsquare.com/leanprover-community"
+    );
+    assert!(owner["verified"].as_i64().unwrap_or(0) > 0, "{owner}");
+    let missing = a.get("/api/v1/accounts/nobody-here").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.body.contains("\"next\""), "{}", missing.body);
+    assert!(
+        missing
+            .body
+            .contains("QED has no profile called nobody-here")
+            && missing.body.contains("search_theorems"),
+        "the API's own 404 text: {}",
+        missing.body
+    );
+    assert_eq!(owner["claimed_by"], Value::Null);
+    assert_eq!(owner["joined"], Value::Null);
+    let empty_tab = a.get("/api/v1/feed?tab=").await;
+    assert_eq!(empty_tab.status, StatusCode::OK, "{}", empty_tab.body);
+    let bad_tab = a.get("/api/v1/feed?tab=x").await;
+    assert_eq!(bad_tab.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_tab.body.contains("following, tab=all, tab=you"),
+        "{}",
+        bad_tab.body
+    );
+    let bad_cursor = a.get("/api/v1/feed?after=zzz").await;
+    assert_eq!(bad_cursor.status, StatusCode::BAD_REQUEST);
+    for tab in ["following", "you"] {
+        let r = a.get(&format!("/api/v1/feed?tab={tab}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{tab}");
+        assert!(r.body.contains("authentication_required"), "{}", r.body);
+        assert!(r.body.contains("Authorization header"), "{}", r.body);
+    }
+    let all: Value = serde_json::from_str(&a.get("/api/v1/feed?tab=all").await.body).expect("json");
+    assert!(
+        !all["events"].as_array().expect("events").is_empty(),
+        "{all}"
+    );
+    if let Some(next) = all["next_cursor"].as_str() {
+        let page2 = a.get(&format!("/api/v1/feed?tab=all&after={next}")).await;
+        assert_eq!(page2.status, StatusCode::OK, "{}", page2.body);
+        let v: Value = serde_json::from_str(&page2.body).expect("json");
+        assert_ne!(v["events"][0]["at"], Value::Null, "{v}");
+    }
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("content-type", "application/json"),
+        ("authorization", auth.as_str()),
+    ];
+    for tab in ["following", "you"] {
+        let r = a
+            .req("GET", &format!("/api/v1/feed?tab={tab}"), &headers, None)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{tab}: {}", r.body);
+        let problems = violations(&doc, "get", "/api/v1/feed", 200, &r.body);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+    let put = |body: Value| {
+        let (a, headers) = (&a, headers);
+        async move {
+            a.req(
+                "PUT",
+                "/api/v1/account/profile",
+                &headers,
+                Some(&body.to_string()),
+            )
+            .await
+        }
+    };
+    let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let mine: Value =
+        serde_json::from_str(&a.get("/api/v1/accounts/alice").await.body).expect("json");
+    assert_eq!(mine["kind"], "account");
+    assert_eq!(mine["biography"], "Proves things.");
+    assert_eq!(mine["location"], Value::Null);
+    assert_eq!(mine["orcid"], "0000-0002-1825-0097");
+    assert_eq!(mine["canonical_url"], "https://qedsquare.com/alice");
+    assert_eq!(mine["claimed_by"], Value::Null);
+    assert!(
+        mine["joined"]
+            .as_str()
+            .is_some_and(|j| j.ends_with('Z') || j.contains('+')),
+        "{mine}"
+    );
+    for (body, field) in [
+        (
+            json!({"biography": "x".repeat(161), "affiliation": "", "location": "", "website": "", "orcid": ""}),
+            "biography",
+        ),
+        (
+            json!({"biography": "", "affiliation": "", "location": "", "website": "http://example.org", "orcid": ""}),
+            "website",
+        ),
+        (
+            json!({"biography": "", "affiliation": "", "location": "", "website": "", "orcid": "0000-0002-1825-0098"}),
+            "orcid",
+        ),
+    ] {
+        let r = put(body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}: {}",
+            r.body
+        );
+        let problems = violations(&doc, "put", "/api/v1/account/profile", 422, &r.body);
+        assert!(problems.is_empty(), "{field}: {problems:?}");
+        assert!(
+            r.body.contains(&format!("\"field\":\"{field}\"")),
+            "{}",
+            r.body
+        );
+    }
+    let anon = a
+        .req(
+            "PUT",
+            "/api/v1/account/profile",
+            &[("content-type", "application/json")],
+            Some("{}"),
+        )
+        .await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    let still: Value =
+        serde_json::from_str(&a.get("/api/v1/accounts/alice").await.body).expect("json");
+    assert_eq!(
+        still["biography"], "Proves things.",
+        "a refused edit changes nothing"
+    );
+
+    // A claimed GitHub owner stays a github_owner and names the account that claimed it.
+    let alice = qed_core::db::signin::profile(&db.pool, "alice")
+        .await
+        .expect("profile")
+        .expect("alice");
+    qed_core::db::signin::claim(&db.pool, alice.id, "leanprover-community", "42")
+        .await
+        .expect("claim");
+    let claimed = a.get("/api/v1/accounts/leanprover-community").await;
+    assert_eq!(claimed.status, StatusCode::OK, "{}", claimed.body);
+    let problems = violations(
+        &doc,
+        "get",
+        "/api/v1/accounts/leanprover-community",
+        200,
+        &claimed.body,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let claimed: Value = serde_json::from_str(&claimed.body).expect("json");
+    assert_eq!(claimed["kind"], "github_owner", "{claimed}");
+    assert_eq!(claimed["claimed"], true);
+    assert_eq!(claimed["claimed_by"], "alice");
 
     // Project slugs are found in any letter case, and a near miss is named (AGT-14).
     let r = a
@@ -264,7 +594,21 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
+        ("get_module", json!({"key": module_key})),
+        (
+            "resolve_package",
+            json!({"repository":"github.com/example/base", "commit": "a".repeat(40), "toolchain_manifest_sha256": "b".repeat(64)}),
+        ),
+        (
+            "find_module",
+            json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source, "imports": []}),
+        ),
         ("list_fields", json!({})),
+        ("get_profile", json!({"handle": "leanprover-community"})),
+        ("get_profile", json!({"handle": "alice"})),
+        ("get_feed", json!({})),
+        ("get_feed", json!({"tab": "all"})),
+        ("get_feed", json!({"tab": "you"})),
         ("get_verification", json!({"id": vid})),
         (
             "get_step_log",
@@ -319,6 +663,17 @@ async fn answers_match_the_generated_schemas() {
                 assert_eq!(out["error"]["code"], "not_found");
             }
             "get_run_file" => {}
+            "get_feed" if args["tab"] == "you" => {
+                assert_eq!(out["error"]["code"], "authentication_required");
+                assert!(
+                    out["error"]["next"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Authorization"),
+                    "{out}"
+                );
+            }
+            "resolve_package" => assert_eq!(out["error"]["code"], "unavailable"),
             _ => assert_ne!(res["isError"], true, "{tool} failed: {out}"),
         }
     }
@@ -366,6 +721,12 @@ async fn answers_match_the_generated_schemas() {
             json!({"status": "maybe"}),
             "status must be one of verified, conditional",
         ),
+        (
+            "get_feed",
+            json!({"tab": "x"}),
+            "tab must be one of following, all, you",
+        ),
+        ("get_profile", json!({}), "handle is required."),
         (
             "list_fields",
             json!({"x": 1}),

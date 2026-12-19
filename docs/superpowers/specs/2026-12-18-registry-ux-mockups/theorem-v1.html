@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Mockup: theorem page v1</title>
+<style>
+@font-face{font-family:"IBM Plex Sans";src:url(/files/plex-400.woff2) format("woff2");font-weight:400}
+@font-face{font-family:"IBM Plex Sans";src:url(/files/plex-600.woff2) format("woff2");font-weight:600}
+@font-face{font-family:"JetBrains Mono";src:url(/files/mono-400.woff2) format("woff2")}
+@font-face{font-family:"STIX Two Text";src:url(/files/stix-600.woff2) format("woff2");font-weight:600}
+:root{--paper:#10100f;--surface:#191917;--surface-2:#20201d;--ink:#f5f3ed;--ink-2:#c6c4bd;--ink-3:#a6a49c;--rule:#343430;--accent:#e6c18e;--good:#b5d6b2;--code:#1e1e1c;
+--body:"IBM Plex Sans",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink-2);font:14px/1.55 var(--body)}
+a{color:var(--ink);text-decoration:none}a:hover{text-decoration:underline}
+code,.mono{font-family:var(--mono);font-size:13px}
+.note{max-width:1240px;margin:16px auto 0;padding:10px 14px;border:1px dashed #5a564c;border-radius:4px;color:var(--ink-3);font-size:13px}
+.note b{color:var(--accent)}
+/* header */
+.top{display:flex;align-items:center;gap:22px;padding:12px 32px;border-bottom:1px solid var(--rule)}
+.mark{font:600 22px "STIX Two Text",serif;color:var(--ink);display:flex;align-items:center;gap:6px}.mark i{width:8px;height:8px;background:var(--ink);display:inline-block;margin-top:4px}
+.top nav{display:flex;gap:18px;font-size:13px}.top nav a{color:var(--ink-2)}
+.hsearch{flex:1;max-width:420px;margin-left:auto;display:flex;align-items:center;gap:8px;border:1px solid var(--rule);border-radius:6px;padding:5px 10px;color:var(--ink-3);font-size:13px;background:var(--surface)}
+.hsearch kbd{margin-left:auto;border:1px solid var(--rule);border-radius:3px;padding:0 5px;font:11px var(--mono)}
+.sign{font-size:13px}
+/* page */
+.wrap{max-width:1240px;margin:0 auto;padding:0 32px}
+.crumb{display:flex;align-items:center;gap:6px;margin-top:24px;font-size:15px;color:var(--ink-3)}
+.av{width:20px;height:20px;border-radius:50%;background:linear-gradient(135deg,#8a6d45,#3b3326);display:inline-block}
+.crumb a{color:var(--ink-2)}.crumb a.repo{color:var(--ink);font-weight:600}
+.titlerow{display:flex;align-items:flex-start;gap:16px;margin-top:10px}
+h1{margin:0;font:600 26px/1.25 var(--mono);color:var(--ink);letter-spacing:-.01em;word-break:break-word}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid #4d5c4b;color:var(--good);border-radius:999px;padding:1px 10px 1px 8px;font-size:12px;font-weight:600;margin-left:12px;vertical-align:5px;font-family:var(--body)}
+.pill i{width:8px;height:8px;background:var(--good);display:inline-block}
+.actions{margin-left:auto;display:flex;gap:8px;flex-shrink:0;position:relative}
+.btn{font:600 13px var(--body);color:var(--ink);background:var(--surface-2);border:1px solid var(--rule);border-radius:6px;padding:5px 12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn:hover{border-color:#55534c}.btn.primary{background:var(--ink);color:#141412;border-color:var(--ink)}
+.btn .car{font-size:10px;opacity:.7}
+.desc{margin:6px 0 0;color:var(--ink-2);font-size:15px;max-width:760px}
+.desc[title]{cursor:help}
+.tabs{display:flex;gap:4px;margin-top:18px;border-bottom:1px solid var(--rule)}
+.tabs a{padding:8px 12px;color:var(--ink-2);border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;gap:6px;align-items:center;cursor:pointer}
+.tabs a.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.cnt{background:var(--surface-2);border-radius:999px;padding:0 7px;font-size:12px;color:var(--ink-2)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:32px;margin-top:24px;padding-bottom:80px}
+/* latest run bar + statement box (repo-file-list analogue) */
+.box{border:1px solid var(--rule);border-radius:6px;overflow:hidden;background:var(--paper)}
+.runbar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--surface);border-bottom:1px solid var(--rule);font-size:13px;flex-wrap:wrap}
+.ok{color:var(--good);font-weight:600;display:inline-flex;gap:6px;align-items:center}.ok i{width:8px;height:8px;background:var(--good)}
+.runbar .muted{color:var(--ink-3)}.runbar .r{margin-left:auto;display:flex;gap:14px;align-items:center}
+.boxhead{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--rule);font-size:12.5px;color:var(--ink-3)}
+.boxhead .r{margin-left:auto;display:flex;gap:6px}
+.ib{background:none;border:1px solid transparent;border-radius:5px;color:var(--ink-3);padding:3px 7px;cursor:pointer;font:12px var(--body)}.ib:hover{border-color:var(--rule);color:var(--ink)}
+pre.lean{margin:0;padding:16px 18px;font:13.5px/1.65 var(--mono);color:var(--ink);white-space:pre-wrap;background:var(--code)}
+.kw{color:#d9a56a}.ty{color:#9fc3d6}.nm{color:var(--ink)}
+h2{font:600 15px var(--body);color:var(--ink);margin:28px 0 10px;display:flex;align-items:center;gap:8px}
+h2 .cnt{font-weight:400}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{font:12px var(--mono);border:1px solid var(--rule);border-radius:999px;padding:1px 9px;color:var(--ink-2)}
+.hint{color:var(--ink-3);font-size:12.5px}
+.rows{border:1px solid var(--rule);border-radius:6px}
+.row{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr) auto;gap:14px;padding:9px 14px;border-top:1px solid var(--rule);align-items:baseline;font-size:13px}
+.row:first-child{border-top:0}.row .st{color:var(--ink-3);font:12.5px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .d{color:var(--ink-3);font-size:12.5px;white-space:nowrap}
+.sq{display:inline-block;width:7px;height:7px;background:var(--good);margin-right:7px;vertical-align:1px}
+/* sidebar */
+aside h3{font:600 14px var(--body);color:var(--ink);margin:0 0 10px}
+aside section{padding-bottom:18px;margin-bottom:18px;border-bottom:1px solid var(--rule)}
+aside p{margin:0 0 12px;font-size:14px;color:var(--ink-2)}
+.facts{list-style:none;margin:0;padding:0;display:grid;gap:9px;font-size:13px}
+.facts li{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
+.facts .ic{width:16px;text-align:center;color:var(--ink-3);font-size:12px;flex-shrink:0}
+.facts .ic.sq2{display:inline-block;width:9px;height:9px;background:var(--good);margin:0 3.5px}
+.doi{display:flex;align-items:center;gap:8px;border:1px solid var(--rule);border-radius:6px;padding:6px 10px;font:12.5px var(--mono);color:var(--ink)}
+.doi .lbl{font:600 11px var(--body);color:#141412;background:var(--accent);border-radius:3px;padding:0 5px}
+.doi .ib{margin-left:auto}
+.badge{display:inline-flex;font:600 11px/20px var(--body);border-radius:3px;overflow:hidden;margin-bottom:8px}
+.badge span:first-child{background:#3a3a36;color:#fff;padding:0 7px;display:flex;align-items:center;gap:5px}
+.badge span:first-child i{width:6px;height:6px;background:#fff;display:inline-block}
+.badge span:last-child{background:#3f6f3a;color:#fff;padding:0 7px}
+.copyline{display:flex;gap:8px;align-items:center}.seg{display:flex;border:1px solid var(--rule);border-radius:5px;overflow:hidden}.seg button{background:none;border:0;color:var(--ink-3);font:12px var(--body);padding:3px 8px;cursor:pointer}.seg button.on{background:var(--surface-2);color:var(--ink)}
+.small{font-size:12.5px;color:var(--ink-3)}.small a{color:var(--ink-2)}
+/* dropdowns */
+.menu{position:absolute;top:36px;right:0;width:400px;background:var(--surface);border:1px solid #45443e;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.5);z-index:5;display:none;font-size:13px}
+.menu.open{display:block}
+.menu .mt{display:flex;border-bottom:1px solid var(--rule);padding:0 8px}
+.menu .mt button{background:none;border:0;border-bottom:2px solid transparent;color:var(--ink-2);padding:9px 10px;font:13px var(--body);cursor:pointer}.menu .mt button.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.menu .mb{padding:12px 14px}
+.cmd{display:flex;align-items:center;border:1px solid var(--rule);border-radius:6px;background:var(--paper);margin:6px 0 10px}
+.cmd code{flex:1;padding:7px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.cmd .ib{border-left:1px solid var(--rule);border-radius:0}
+.menu .item{display:flex;justify-content:space-between;padding:8px 14px;color:var(--ink);cursor:pointer}.menu .item:hover{background:var(--surface-2)}.menu .item span{color:var(--ink-3)}
+.pane{display:none}.pane.on{display:block}
+/* runs tab */
+.runs .rr{display:grid;grid-template-columns:20px minmax(0,1fr) 150px 120px 90px;gap:12px;align-items:center;padding:12px 14px;border-top:1px solid var(--rule);font-size:13px}
+.runs .rr:first-child{border-top:0}.runs .t{color:var(--ink);font-weight:600}.runs .s{color:var(--ink-3);font-size:12.5px}
+.ksm{display:inline-flex;gap:3px;vertical-align:middle}.ksm i{width:7px;height:7px;background:var(--ink-2)}
+.runs .rh{padding:10px 14px;background:var(--surface);display:flex;gap:16px;font-size:13px;color:var(--ink-3);border-bottom:1px solid var(--rule)}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--ink);color:#141412;padding:6px 14px;border-radius:6px;font-weight:600;font-size:13px;opacity:0;transition:opacity .2s}
+</style></head><body>
+
+<div class="note"><b>Mockup 1 · theorem page.</b> Clickable: the tabs, and the Copy, Cite and Reproduce menus. The changes: the address becomes <code>qedsquare.com/stubbi/qed-examples/total_swap_shift</code>; every link stays on QED except the one explicit <i>Source</i> link; the docstring has no label (hover to see where it comes from); dates are plain, with the exact time on hover; the latest run sits on the statement like GitHub's latest commit; facts, DOI and badge are a sidebar widget; "Check it yourself" becomes the Reproduce menu.</div>
+
+<header class="top">
+  <a class="mark" href="#">QED<i></i></a>
+  <nav><a href="#">Explore</a><a href="#">Connect your agent</a><a href="#">Learn</a></nav>
+  <div class="hsearch">⌕ <span>Search theorems</span><kbd>/</kbd></div>
+  <a class="sign" href="#">Sign in</a>
+</header>
+
+<div class="wrap">
+  <div class="crumb"><span class="av"></span><a href="#">stubbi</a>/<a class="repo" href="#">qed-examples</a><span>/</span><a href="#">registry-final</a></div>
+  <div class="titlerow">
+    <div>
+      <h1>total_swap_shift<span class="pill"><i></i>Verified</span></h1>
+      <p class="desc" title="From the docstring in the source">Shifting totals preserves the equality obtained by swapping two lists.</p>
+    </div>
+    <div class="actions">
+      <button class="btn" data-menu="copy">Copy <span class="car">▾</span></button>
+      <button class="btn" data-menu="cite">Cite <span class="car">▾</span></button>
+      <button class="btn primary" data-menu="repro">Reproduce <span class="car">▾</span></button>
+
+      <div class="menu" id="m-copy">
+        <div class="item" data-c="Lean statement">Lean statement <span>theorem total_swap_shift : …</span></div>
+        <div class="item" data-c="Lean name">Lean name <span>total_swap_shift</span></div>
+        <div class="item" data-c="Import line">Import line <span>import QedRegistryFinal</span></div>
+        <div class="item" data-c="Page for agents">For an agent (Markdown) <span>statement, status, evidence</span></div>
+        <div class="item" data-c="Link">Link <span>qedsquare.com/stubbi/…</span></div>
+      </div>
+      <div class="menu" id="m-cite">
+        <div class="mt"><button class="on" data-p="c1">BibTeX</button><button data-p="c2">APA</button><button data-p="c3">RIS</button><button data-p="c4">CSL-JSON</button></div>
+        <div class="mb">
+          <pre class="lean pane on" id="c1" style="font-size:12px;padding:10px;border-radius:6px">@misc{qed.2612.7k3qd,
+  title  = {total_swap_shift},
+  author = {{stubbi/qed-examples contributors}},
+  doi    = {10.83371/qed.2612.7k3qd},
+  year   = {2026},
+  note   = {Lean 4 theorem, verified by QED}
+}</pre>
+          <pre class="lean pane" id="c2" style="font-size:12px;padding:10px;border-radius:6px">stubbi/qed-examples contributors. (2026). total_swap_shift [Lean 4 theorem]. QED. https://doi.org/10.83371/qed.2612.7k3qd</pre>
+          <pre class="lean pane" id="c3" style="font-size:12px;padding:10px;border-radius:6px">TY  - COMP …</pre>
+          <pre class="lean pane" id="c4" style="font-size:12px;padding:10px;border-radius:6px">{ "type": "software", … }</pre>
+          <div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-c="Citation">Copy</button><span class="small" style="align-self:center">Cites the DOI, so the reference survives a renamed repository.</span></div>
+        </div>
+      </div>
+      <div class="menu" id="m-repro">
+        <div class="mt"><button class="on" data-p="r1">QED CLI</button><button data-p="r2">Lake</button><button data-p="r3">Check our record</button></div>
+        <div class="mb">
+          <div class="pane on" id="r1"><span class="small">Rebuild and replay it on your machine</span>
+            <div class="cmd"><code>qed reproduce stubbi/qed-examples/total_swap_shift</code><button class="ib" data-c="Command">⧉</button></div></div>
+          <div class="pane" id="r2"><span class="small">At the verified commit, with the project's toolchain</span>
+            <div class="cmd"><code>git clone https://github.com/stubbi/qed-examples &amp;&amp; git -C qed-examples checkout 64bd08b</code><button class="ib" data-c="Command">⧉</button></div>
+            <div class="cmd"><code>cd qed-examples/registry-final &amp;&amp; lake build QedRegistryFinal &amp;&amp; lake env leanchecker QedRegistryFinal</code><button class="ib" data-c="Command">⧉</button></div></div>
+          <div class="pane" id="r3"><span class="small">The attestation's SHA-256 should be 50e47389…e25d</span>
+            <div class="cmd"><code>curl -s qedsquare.com/api/v1/verifications/d88c56c2 | jq -cjS '.attestation|del(.attestation_sha256)' | sha256sum</code><button class="ib" data-c="Command">⧉</button></div></div>
+          <p class="small" style="margin:4px 0 0"><a href="#">All steps, with comments</a> · <a href="#">How QED verifies</a></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <nav class="tabs">
+    <a class="on" data-tab="t-over">Statement</a>
+    <a data-tab="t-runs">Runs <span class="cnt">2</span></a>
+    <a data-tab="t-uses">Uses <span class="cnt">2</span></a>
+    <a data-tab="t-used">Used by <span class="cnt">0</span></a>
+    <a data-tab="t-disc">Discussion <span class="cnt">0</span></a>
+  </nav>
+
+  <div class="grid">
+    <main>
+      <div class="pane on" id="t-over">
+        <div class="box">
+          <div class="runbar">
+            <span class="ok"><i></i>Passed</span>
+            <span class="muted">2 of 2 kernels accepted · 5 advisory</span>
+            <span class="r"><a href="#" class="mono" style="color:var(--ink-3)">run d88c56c</a><span class="muted" title="15 Dec 2026, 16:01 UTC">3 days ago</span><a href="#" style="color:var(--ink-2)">↻ 2 runs</a></span>
+          </div>
+          <div class="boxhead"><span>QedRegistryFinal · line 5</span><span class="r"><button class="ib" data-c="Lean statement">⧉ Copy</button><a class="ib" href="#">Fork in the editor</a></span></div>
+<pre class="lean"><span class="kw">theorem</span> <span class="nm">total_swap_shift</span> : <span class="kw">∀</span> (xs ys : <span class="ty">List Nat</span>),
+  QedRegistryAlt.shift (QedRegistryBase.total (xs ++ ys)) =
+    QedRegistryAlt.shift (QedRegistryBase.total (ys ++ xs))</pre>
+        </div>
+        <p class="hint" style="margin-top:8px">QED checks the Lean statement. What it means in words is for the reader to judge.</p>
+
+        <h2>Axioms</h2>
+        <div class="chips"><span class="chip">propext</span></div>
+        <p class="hint" style="margin-top:6px">Standard. No extra axioms and no <code>sorry</code>.</p>
+
+        <h2>Uses <span class="cnt">2</span></h2>
+        <div class="rows">
+          <div class="row"><a href="#"><span class="sq"></span><code>QedRegistryAlt.shift_congr</code></a><span class="st">∀ {a b : Nat}, a = b → shift a = shift b</span><span class="d">10 Dec</span></div>
+          <div class="row"><a href="#"><span class="sq"></span><code>total_swap</code></a><span class="st">∀ (xs ys : List Nat), total (xs ++ ys) = total (ys ++ xs)</span><span class="d">9 Dec</span></div>
+        </div>
+        <p class="hint" style="margin-top:6px">And 4 constants without their own page: <code>HAppend.hAppend</code>, <code>List</code>, <code>shift</code>, <code>total</code></p>
+      </div>
+
+      <div class="pane" id="t-runs">
+        <div class="box runs">
+          <div class="rh"><span><b style="color:var(--ink)">2 runs</b></span><span>All passed</span></div>
+          <div class="rr"><span class="ok"><i></i></span><div><a class="t" href="#">Re-check on Lean 4.33.1</a><div class="s">Scheduled · 2 of 2 kernels <span class="ksm"><i></i><i></i></span> · commit 64bd08b</div></div><span class="s">7 min 33 s</span><span class="s" title="15 Dec 2026, 16:01 UTC">3 days ago</span><span class="s">Latest</span></div>
+          <div class="rr"><span class="ok"><i></i></span><div><a class="t" href="#">First verification</a><div class="s">Pushed by stubbi · 2 of 2 kernels <span class="ksm"><i></i><i></i></span> · commit 64bd08b</div></div><span class="s">8 min 02 s</span><span class="s" title="10 Dec 2026, 13:54 UTC">8 days ago</span><span class="s"></span></div>
+        </div>
+        <p class="hint" style="margin-top:8px">Each run opens a page with its steps in plain words and the raw logs folded away. Mockup 3.</p>
+      </div>
+      <div class="pane" id="t-uses"><p class="hint">Same rows as on the Statement tab, with a dependency graph.</p></div>
+      <div class="pane" id="t-used"><p class="hint">No verified result uses it yet.</p></div>
+      <div class="pane" id="t-disc"><p class="hint">Discussions about this theorem. They never change its status. <a href="#">Start one</a></p></div>
+    </main>
+
+    <aside>
+      <section>
+        <h3>About</h3>
+        <p title="From the docstring in the source">Shifting totals preserves the equality obtained by swapping two lists.</p>
+        <div class="chips" style="margin-bottom:14px"><a class="chip" style="font-family:var(--body)" href="#">algebra</a><a class="chip" style="font-family:var(--body)" href="#">lists</a></div>
+        <ul class="facts">
+          <li><span class="ic sq2"></span>Verified <span title="10 Dec 2026, 13:54 UTC">10 Dec 2026</span></li>
+          <li><span class="ic">↻</span>Re-checked <span title="15 Dec 2026, 16:01 UTC">15 Dec 2026</span></li>
+          <li><span class="ic">λ</span>Lean 4.33.1</li>
+          <li><span class="ic">⚖</span>MIT licence</li>
+          <li><span class="ic">#</span><a href="#" class="mono">64bd08b</a></li>
+          <li><span class="ic">↗</span><a href="#">Source on GitHub</a></li>
+        </ul>
+      </section>
+      <section>
+        <h3>DOI</h3>
+        <div class="doi"><span class="lbl">DOI</span>10.83371/qed.2612.7k3qd<button class="ib" data-c="DOI">⧉</button></div>
+      </section>
+      <section>
+        <h3>Badge</h3>
+        <div class="badge"><span><i></i>QED</span><span>verified</span></div>
+        <div class="copyline"><div class="seg"><button class="on">Markdown</button><button>HTML</button><button>URL</button></div><button class="btn" data-c="Badge Markdown">Copy</button></div>
+      </section>
+      <section style="border:0">
+        <h3>For agents</h3>
+        <p class="small"><a href="#">JSON</a> · <a href="#">Markdown</a> · <a href="#">MCP tool</a></p>
+      </section>
+    </aside>
+  </div>
+</div>
+<div class="toast" id="toast">Copied</div>
+<script>
+const $$=(s,r=document)=>[...r.querySelectorAll(s)];
+$$('[data-menu]').forEach(b=>b.onclick=e=>{e.stopPropagation();const m=document.getElementById('m-'+b.dataset.menu);const o=m.classList.contains('open');$$('.menu').forEach(x=>x.classList.remove('open'));if(!o)m.classList.add('open')});
+document.onclick=e=>{if(!e.target.closest('.menu'))$$('.menu').forEach(x=>x.classList.remove('open'))};
+$$('.mt button').forEach(b=>b.onclick=()=>{const mb=b.closest('.menu');$$('.mt button',mb).forEach(x=>x.classList.toggle('on',x===b));$$('.pane',mb).forEach(p=>p.classList.toggle('on',p.id===b.dataset.p))});
+$$('[data-tab]').forEach(a=>a.onclick=()=>{$$('[data-tab]').forEach(x=>x.classList.toggle('on',x===a));$$('main > .pane').forEach(p=>p.classList.toggle('on',p.id===a.dataset.tab))});
+$$('[data-c]').forEach(b=>b.addEventListener('click',()=>{const t=document.getElementById('toast');t.textContent='Copied: '+b.dataset.c;t.style.opacity=1;setTimeout(()=>t.style.opacity=0,1200)}));
+$$('.seg button').forEach(b=>b.onclick=()=>$$('button',b.parentNode).forEach(x=>x.classList.toggle('on',x===b)));
+</script>
+</body></html>

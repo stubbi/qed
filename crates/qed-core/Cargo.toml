@@ -13,12 +13,17 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
+futures.workspace = true
 hex.workspace = true
+libc = { workspace = true, optional = true }
 object_store.workspace = true
 rand_core.workspace = true
 reqwest.workspace = true
+reqwest13.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+regex.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -30,7 +35,7 @@ uuid.workspace = true
 # a change to them does not make a new verify image (VERIFY_PATHS in the Images workflow).
 [features]
 default = ["db"]
-db = ["dep:sqlx"]
+db = ["dep:sqlx", "dep:libc"]
 
 [dev-dependencies]
 libc.workspace = true

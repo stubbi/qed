@@ -4,13 +4,15 @@
 //! `refresh` recomputes them. The namespace and module views of `0105` have no reader and are no
 //! longer refreshed.
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 /// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
 /// its `refreshed_at` says when the others were computed.
-pub const VIEWS: [&str; 5] = [
+pub const VIEWS: [&str; 8] = [
     "web_project_stats",
+    "web_owner_stats",
+    "web_project_days",
+    "web_project_checks",
     "web_field_stats",
     "web_candidate_stats",
     "web_explore_stats",
@@ -18,8 +20,8 @@ pub const VIEWS: [&str; 5] = [
 ];
 
 /// Summaries that read every listed declaration's uses or search vector, recomputed less often
-/// than [`VIEWS`].
-pub const SLOW_VIEWS: [&str; 2] = ["web_usage_stats", "web_search_words"];
+/// than [`VIEWS`]. `web_project_usage` sums `web_usage_stats`, so it comes after it.
+pub const SLOW_VIEWS: [&str; 3] = ["web_usage_stats", "web_project_usage", "web_search_words"];
 
 /// Advisory lock keys, so that one replica refreshes each set at a time.
 const LOCK: i64 = 0x5145_445f_7374_6174;
@@ -61,13 +63,6 @@ async fn refresh_views(pool: &PgPool, lock: i64, views: &[&str]) -> Result<bool,
         .execute(&mut *conn)
         .await?;
     result
-}
-
-/// When the summaries were last computed.
-pub async fn refreshed_at(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query_scalar("select refreshed_at from web_registry_stats")
-        .fetch_optional(pool)
-        .await
 }
 
 /// Listed theorems in a field, counting each theorem once; a top-level field includes its areas.
