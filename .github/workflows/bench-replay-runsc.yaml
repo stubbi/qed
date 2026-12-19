@@ -1,0 +1,106 @@
+name: Bench replay memory under runsc
+
+# One-off measurement on this branch only (bench/replay-runsc-memory): the memory the counted
+# module kernels need for FormalConjectures.ErdosProblems.«231», natively and under runsc
+# 20261012.0, read from each container's cgroup (ADR 0048). Not for main.
+on:
+  push:
+    branches: [bench/replay-runsc-memory]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: a
+            cases: >-
+              runsc:lc:FormalConjectures.ErdosProblems.«231»
+              runc:lc:FormalConjectures.ErdosProblems.«231»
+              runc:lc:FormalConjectures.ErdosProblems.«214»
+              runsc:lc:FormalConjectures.ErdosProblems.«214»
+          - group: b
+            cases: >-
+              runsc:l4:FormalConjectures.ErdosProblems.«231»
+              runsc-gofer:lc:FormalConjectures.ErdosProblems.«231»
+              runsc-excl:lc:FormalConjectures.ErdosProblems.«231»
+    env:
+      VERIFY: ghcr.io/stubbi/qed-verify@sha256:bdc5b1190c2571bf497f44a31fdd1146b98eeacbab55659d9d89a9236f436009
+      ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+      ENVID: v4.33.1-fc-9097e2f9
+      GVISOR_RELEASE: '20261012.0'
+      GVISOR_SHA512: ce2e1aeb853c104e854dea6644333a1dba0fbc9dd1646af97e1d013fdf810da6d4176dd96f2139d7b055e5382117c0d7c4567ebd64ed9bef47fdd15f80fd67ab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Host
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          uname -r; nproc; free -g; df -h / /mnt
+          for f in enabled shmem_enabled defrag; do echo "thp $f: $(cat /sys/kernel/mm/transparent_hugepage/$f)"; done
+          docker info -f 'cgroup {{.CgroupVersion}} driver {{.CgroupDriver}}'
+          swapon --show
+      - name: Swap, so that no case is killed for want of memory
+        run: |
+          sudo fallocate -l 44G /mnt/bench.swap
+          sudo chmod 600 /mnt/bench.swap
+          sudo mkswap /mnt/bench.swap >/dev/null
+          sudo swapon /mnt/bench.swap
+          swapon --show; free -g
+      - name: runsc
+        run: |
+          set -eux
+          w=$(mktemp -d)
+          curl -fsSL --retry 5 -o "$w/g.tar.zstd" \
+            "https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/x86_64/gvisor.tar.zstd"
+          echo "$GVISOR_SHA512  $w/g.tar.zstd" | sha512sum -c -
+          sudo mkdir -p /usr/local/lib/gvb
+          sudo tar --zstd -xf "$w/g.tar.zstd" -C /usr/local/lib/gvb
+          /usr/local/lib/gvb/runsc --version
+          for u in docker.service containerd.service; do
+            sudo install -d "/etc/systemd/system/$u.d"
+            printf '[Service]\nLimitNOFILE=1048576:1048576\n' | sudo tee "/etc/systemd/system/$u.d/nofile.conf" >/dev/null
+          done
+          # Production's runsc.toml sets only systemd-cgroup; Docker passes a systemd path when
+          # its driver is systemd.
+          base='"--fdlimit=1048576"'
+          if [ "$(docker info -f '{{.CgroupDriver}}')" = systemd ]; then base="$base,\"--systemd-cgroup\""; fi
+          c=$(sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}')
+          echo "$c" | jq --argjson b "[$base]" '.runtimes = {
+              "runsc": {"path": "/usr/local/lib/gvb/runsc", "runtimeArgs": $b},
+              "runsc-gofer": {"path": "/usr/local/lib/gvb/runsc", "runtimeArgs": ($b + ["--directfs=false"])},
+              "runsc-excl": {"path": "/usr/local/lib/gvb/runsc", "runtimeArgs": ($b + ["--file-access-mounts=exclusive"])}
+            }' | sudo tee /etc/docker/daemon.json
+          sudo systemctl daemon-reload
+          sudo systemctl restart containerd.service docker.service
+          docker info -f '{{json .Runtimes}}'
+      - name: The kernels and the library
+        run: |
+          set -eux
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$VERIFY"
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          mkdir -p /mnt/b/env
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          chmod -R a+rX "/mnt/b/env/$ENVID"
+          du -sh "/mnt/b/env/$ENVID"
+          ls "/mnt/b/env/$ENVID/lib/lean/FormalConjectures/ErdosProblems" | grep -E '^(214|231)\.'
+          docker run --rm --entrypoint sha256sum "$VERIFY" /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+          docker run --rm --runtime runsc --entrypoint /bin/sh "$VERIFY" -c 'nproc; head -3 /proc/meminfo; dmesg | head -2' || true
+          df -h / /mnt
+      - name: Measure (${{ matrix.group }})
+        env:
+          CASES: ${{ matrix.cases }}
+          CASE_SECONDS: '1800'
+        run: |
+          # shellcheck disable=SC2086 # one argument per case
+          python3 scripts/bench/replay-runsc/measure.py /mnt/b/out "$VERIFY" "/mnt/b/env/$ENVID" "$ENVID" $CASES
