@@ -328,8 +328,9 @@ section does not settle.
 ### Colour tokens
 
 Colours are custom properties of `:root` and of the document shell `.qd`. Rules use the variable,
-never the value. The hero keeps its own scoped `--qs-*` values. Older names in `:root` (`--paper`,
-`--ink-3`, `--line`, `--accent`) hold the same values as the shell's; new rules use the names below.
+never the value. The hero keeps its own scoped `--qs-*` values. Older names in `:root` hold the same values as the shell's:
+`--paper` is `--qa-paper`, `--ink-3` and `--line` are `--qa-muted`, `--accent` is `--qa-focus`.
+New rules use the names below.
 The avatar discs and the activity grid are palettes of their own and may share a value with a token.
 
 | Token | Value | Use |
@@ -360,7 +361,8 @@ The avatar discs and the activity grid are palettes of their own and may share a
 | 50 % | Avatars and the cells of the activity grid |
 
 No other radius, and no fully rounded pill or counter. Separation comes from 1 px rules and
-borders. The only shadows are under the light search fields and their suggestion lists.
+borders. Shadows mark only what floats above the page: the light search fields, every suggestion
+list, and Learn's corner player.
 
 ### Controls
 
@@ -369,13 +371,16 @@ borders. The only shadows are under the light search fields and their suggestion
 | Compact | 32 px | Tags, filter chips, tools inside a section (copy, find in log) |
 | Side | 36 px | Actions in the profile's side column: Follow, Edit profile; full width there |
 | Default | 44 px | Every other button and field, and links styled as buttons such as **More results** |
+| Header field | 30 px | The header search, the one control smaller than 32 px, with a 44 px row around it |
 | Large | 48 px | The one primary action of a form or page (Sign in, Verify privately, Reply, the press kit, back to top), and the fields of the narrow sign-in and settings column |
 
 A primary action is light: `--light` with `--light-ink`, weight 600, hover `#fff`. Every other
 button is outlined: transparent, a 1 px `--control` border, ink text, weight 600, hover
 `--qa-surface`. A page has at most one primary action in view. A toggled control such as
 **Following** keeps its outline and takes an ink border. Fields are `--qa-surface` with a
-`--control` border and 16 px text, so phones do not zoom. On focus the border clears and the 2 px
+`--control` border and 16 px text, so phones do not zoom. Fields for Lean source are the
+exception: 14 px JetBrains Mono, as code reads elsewhere, and Learn's proof fields keep their
+border inside the ring. On focus the border clears and the 2 px
 accent ring shows. No target is smaller than 24 px; a control standing on its own is 44 px.
 
 ### Focus and hover
@@ -388,7 +393,7 @@ inside the tab for tabs. Hover underlines text links, fills outlined controls wi
 
 | Kind | Pages | Head |
 | --- | --- | --- |
-| Display document | About, Connect your agent, Press | Label, title `clamp(40px, 5.3vw, 68px)`, lead 21 px; 86 px above and 89 px below, 55 and 45 px on phones |
+| Display document | About, Connect your agent, Press | A label when it adds a fact (Connect shows its date; Press has none), title `clamp(40px, 5.3vw, 68px)`, lead 21 px; 86 px above and 89 px below, 55 and 45 px on phones |
 | Interior page | Workspace, statement search, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
 | Record | Theorem, run, published proof, proof graph | Owner and repository as the label, the name in JetBrains Mono `clamp(22px, 3vw, 34px)`, the evidence line |
 | Identity column | Profiles, their lists, the signed-in home | No page title; the name in the side column at 26 px |

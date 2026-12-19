@@ -296,7 +296,7 @@ anything it does not settle.
   colour becomes a token, with its contrast checked, in the change that adds it.
 - Radii are 0 for the square, 2 px for controls, 3 px for containers and 50 % for avatars and the
   activity grid. Nothing else, and no fully rounded pills.
-- Controls are 32, 36, 44 or 48 px tall, as design.md assigns them. One primary action per view,
+- Controls are 32, 36, 44 or 48 px tall, as design.md assigns them; the header search is 30 px. One primary action per view,
   light; every other button outlined.
 - A change that adds or alters a visual pattern updates design.md in the same pull request. A
   mockup is not a decision until design.md records it. When a mockup and design.md disagree,
