@@ -5,6 +5,7 @@
 //! and the pinned environment image referenced by the step,
 //! the pinned verifier image, and a `qed.so/step` label.
 
+use anyhow::Context as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,6 +26,11 @@ pub const VOLUME_MOUNT: &str = "/volume";
 /// Where a step whose standard output goes to a file writes it; the step's own directory on the
 /// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
 pub const STEP_OUT: &str = "/qed-step";
+/// Where a batch pod mounts its own directory on the volume ([`batch_dir`]): the plan, the report
+/// with the members' logs, and each member's standard output (ADR 0046, decision 3).
+pub const BATCH_DIR: &str = "/qed-batch";
+/// How much longer a batch pod may live than its supervisor: its container's start and the report.
+const BATCH_POD_MARGIN: Duration = Duration::from_secs(300);
 
 pub(super) const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
 /// How much longer a Job may live than its pod: the time to find a node and pull the image.
@@ -109,6 +115,8 @@ pub struct JobSettings {
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
+    /// A member command's limit in a batch pod (`QED_PAIR_GROUP_STEP_SECS`, ADR 0046).
+    pub batch_step: Duration,
 }
 
 impl JobSettings {
@@ -118,19 +126,38 @@ impl JobSettings {
     }
 
     /// The memory a step requests and may use, in whole MiB expressed in bytes: its measured
-    /// need bounded by the configured minimum and maximum, rounded up to a whole MiB.
+    /// need bounded by the configured minimum and the most it may use ([`Self::most_memory_of`]),
+    /// rounded up to a whole MiB.
     pub fn step_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
-        let most = bytes(&self.step_memory)?;
         whole_mib(match cmd.memory {
-            Some(need) => need.max(bytes(&self.step_memory_min)?).min(most),
+            Some(need) => need
+                .max(bytes(&self.step_memory_min)?)
+                .min(self.most_memory_of(cmd)?),
+            None => bytes(&self.step_memory)?,
+        })
+    }
+
+    /// The most memory a step may use, after it used all it asked for: the step memory, or, for a
+    /// step whose command names more (`Command::retry_memory`), that much up to the run's memory,
+    /// which all steps of the run share on one node.
+    pub fn most_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
+        let most = bytes(&self.step_memory)?;
+        whole_mib(match cmd.retry_memory {
+            Some(more) => more.min(bytes(&self.run_memory)?).max(most),
             None => most,
         })
     }
 
     /// A step's copy Jobs run in turn with it and can need more memory than a small step.
     pub(super) fn step_reservation_of(&self, cmd: &Command) -> anyhow::Result<u64> {
-        Ok(self.step_memory_of(cmd)?.max(bytes(COLLECT_MEMORY)?))
+        reservation(self.step_memory_of(cmd)?)
     }
+}
+
+/// What a pod of `memory` bytes holds of its run's memory: its copy Jobs run in turn with it and
+/// can need more than it.
+pub(super) fn reservation(memory: u64) -> anyhow::Result<u64> {
+    Ok(memory.max(bytes(COLLECT_MEMORY)?))
 }
 
 /// A quantity rounded up to the unit used by pod requests and the run's memory semaphore.
@@ -369,6 +396,7 @@ pub fn run_dir(work_root: &Path, cmd: &Command) -> Option<PathBuf> {
 /// The step's mounts of the run's volume, parents first; a path both read and written is written.
 /// Paths outside the run's directory are the image's own (toolchains, environments).
 pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
+    crate::private_dependencies::validate_mounts(dir, cmd)?;
     let mut out: Vec<Mount> = Vec::new();
     for (p, writable) in cmd
         .rw
@@ -407,7 +435,7 @@ pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
 /// The one environment image a step reads, if any. Paths come from the
 /// loaded profile. Reject an unknown or writable library path rather than
 /// silently running without the pinned dependency environment.
-fn step_environment<'a>(
+pub(super) fn step_environment<'a>(
     s: &'a JobSettings,
     cmd: &Command,
 ) -> anyhow::Result<Option<(&'a str, &'a str)>> {
@@ -498,7 +526,7 @@ pub fn step_job(
         env.push(json!({"name": "HOME", "value": "/tmp"}));
     }
     let memory = format!("{}Mi", s.step_memory_of(cmd)? / (1 << 20));
-    let container = json!({
+    let mut container = json!({
         "name": "step",
         "image": s.image,
         "imagePullPolicy": "IfNotPresent",
@@ -510,6 +538,13 @@ pub fn step_job(
         "securityContext": container_security(),
         "volumeMounts": volume_mounts,
     });
+    // The qed-verify LimitRange already applies this CPU limit to every step
+    // without one. Declare it in the exact pilot Job to prevent the Pod-only
+    // LimitRanger mutation and annotation from invalidating strict readback.
+    // Ordinary Jobs retain their existing defaults.
+    if cmd.strict_dependency_readback {
+        container["resources"]["limits"]["cpu"] = json!("2");
+    }
     if let Some((_, image)) = library {
         volumes.push(json!({
             "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
@@ -519,12 +554,147 @@ pub fn step_job(
     if let Some(all) = pod["volumes"].as_array_mut() {
         all.extend(volumes);
     }
-    job(s, name, run, step_label(cmd), cmd.timeout, pod)
+    let mut job = job(s, name, run, step_label(cmd), cmd.timeout, pod)?;
+    if cmd.strict_dependency_readback {
+        anyhow::ensure!(
+            !cmd.network
+                && s.namespace == "qed-verify"
+                && s.runtime_class == "gvisor-qed"
+                && s.priority_class.as_deref() == Some("qed-verify")
+                && qed_verify::telemetry::StrictDependencyReadback::pinned_digest(&s.image)
+                    .is_some(),
+            "strict dependency readback requires the pinned offline QED sandbox"
+        );
+        let label = super::strict_dependency::LABEL;
+        job.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(label.into(), "required".into());
+        job.spec
+            .as_mut()
+            .and_then(|s| s.template.metadata.as_mut())
+            .context("strict Job template missing")?
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(label.into(), "required".into());
+    }
+    Ok(job)
 }
 
 /// The step's own directory on the volume.
 pub fn step_dir(seq: u32) -> String {
     format!(".qed/steps/{seq}")
+}
+
+/// A batch's own directory on the volume, mounted at [`BATCH_DIR`] in its pod.
+pub fn batch_dir(seq: u32) -> String {
+    format!(".qed/batches/{seq}")
+}
+
+/// A member of a batch pod: its command as the plan names it, and its mounts of the run's volume.
+pub struct BatchMember {
+    pub cmd: Command,
+    pub mounts: Vec<Mount>,
+}
+
+/// What a batch pod may take: `seconds` for its supervisor, and the margin for its start.
+pub(super) fn batch_pod_deadline(seconds: u64) -> Duration {
+    Duration::from_secs(seconds) + BATCH_POD_MARGIN
+}
+
+/// The Job of one batch of a pair group (ADR 0046, decision 3): `qed-verify batch` with the plan
+/// of SHA-256 `plan_sha256` in [`BATCH_DIR`], allowed `seconds`. The pod is made as a step's pod is
+/// and requests `memory`, enough for its largest member, since the members run one after another.
+/// It mounts every member's paths where a step pod of the member's own would, each member's
+/// scratch directories as empty directories of their own, the environment image the members share,
+/// and the batch's own directory.
+#[allow(clippy::too_many_arguments)]
+pub fn batch_job(
+    s: &JobSettings,
+    name: &str,
+    run: &str,
+    claim: &str,
+    seq: u32,
+    members: &[BatchMember],
+    plan_sha256: &str,
+    seconds: u64,
+    memory: u64,
+) -> anyhow::Result<Job> {
+    let first = members
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("a batch has no member"))?;
+    let label = step_label(&first.cmd);
+    anyhow::ensure!(
+        !first.cmd.network,
+        "a batch pod has no network; a step with one runs alone"
+    );
+    let library = step_environment(s, &first.cmd)?;
+    let mut mounts: Vec<&Mount> = Vec::new();
+    for m in members {
+        anyhow::ensure!(
+            step_label(&m.cmd) == label,
+            "the members of a batch share one network and admission class"
+        );
+        anyhow::ensure!(
+            step_environment(s, &m.cmd)? == library,
+            "the members of a batch read one environment"
+        );
+        mounts.extend(&m.mounts);
+    }
+    // Parents first, as for a step.
+    mounts.sort_by_key(|m| m.path.components().count());
+    let mut volume_mounts: Vec<Value> = mounts
+        .iter()
+        .map(|m| json!({"name": "run", "mountPath": m.path.display().to_string(), "subPath": m.sub, "readOnly": !m.writable}))
+        .collect();
+    volume_mounts.push(json!({"name": "run", "mountPath": BATCH_DIR, "subPath": batch_dir(seq), "readOnly": false}));
+    volume_mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    if let Some((id, _)) = library {
+        volume_mounts.push(json!({
+            "name": "environment", "mountPath": crate::config::environment_root(id),
+            "subPath": format!("opt/env/{id}"), "readOnly": true
+        }));
+    }
+    let mut volumes = Vec::new();
+    // The pod keeps each member's scratch directories until it ends, so its ephemeral storage
+    // grows by their limit, 1Gi each, beyond what one step may use.
+    let mut storage_gib = 8;
+    for (k, m) in members.iter().enumerate() {
+        for (i, p) in m.cmd.scratch.iter().enumerate() {
+            storage_gib += 1;
+            let name = format!("scratch-{k}-{i}");
+            volume_mounts.push(
+                json!({"name": name, "mountPath": p.display().to_string(), "readOnly": false}),
+            );
+            volumes.push(json!({"name": name, "emptyDir": {"sizeLimit": "1Gi"}}));
+        }
+    }
+    if let Some((_, image)) = library {
+        volumes.push(json!({
+            "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
+        }));
+    }
+    let memory = format!("{}Mi", memory.div_ceil(1 << 20));
+    let container = json!({
+        "name": "batch",
+        "image": s.image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": [VERIFY_BIN, "batch", "--plan", format!("{BATCH_DIR}/plan.json"),
+            "--plan-sha256", plan_sha256, "--report", format!("{BATCH_DIR}/report"),
+            "--seconds", seconds.to_string()],
+        "workingDir": "/tmp",
+        "env": [{"name": "HOME", "value": "/tmp"}],
+        "resources": {"requests": {"cpu": s.step_cpu, "memory": memory, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": memory, "ephemeral-storage": format!("{storage_gib}Gi")}},
+        "securityContext": container_security(),
+        "volumeMounts": volume_mounts,
+    });
+    let deadline = batch_pod_deadline(seconds);
+    let mut pod = pod_spec(s, deadline, container, claim, "4Gi");
+    if let Some(all) = pod["volumes"].as_array_mut() {
+        all.extend(volumes);
+    }
+    job(s, name, run, label, deadline, pod)
 }
 
 /// A `collect` Job: `qed-verify collect` with the plan at `plan_url`, the whole volume mounted.
@@ -583,6 +753,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         stage_codec_canary: false,
         warm_library: None,
         pull_secret: None,
+        batch_step: Duration::from_secs(600),
     }
 }
 
@@ -724,6 +895,43 @@ mod tests {
             stage: Stage::Build,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn strict_dependency_main_jobs_are_explicitly_selected_and_offline() {
+        let mut s = settings();
+        s.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64));
+        let dir = s.work_root.join("qed-run-1");
+        let mut cmd = build_cmd(&dir);
+        let ordinary = step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap();
+        let ordinary = serde_json::to_value(ordinary).unwrap();
+        assert!(
+            ordinary["metadata"]["labels"]
+                .get("qed.so/strict-dependency-readback")
+                .is_none()
+        );
+        assert!(
+            ordinary["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
+                .get("cpu")
+                .is_none()
+        );
+        cmd.strict_dependency_readback = true;
+        let selected = step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap();
+        let selected = serde_json::to_value(selected).unwrap();
+        assert_eq!(
+            selected["metadata"]["labels"]["qed.so/strict-dependency-readback"],
+            "required"
+        );
+        assert_eq!(
+            selected["spec"]["template"]["metadata"]["labels"]["qed.so/strict-dependency-readback"],
+            "required"
+        );
+        assert_eq!(
+            selected["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"],
+            "2"
+        );
+        cmd.network = true;
+        assert!(step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).is_err());
     }
 
     #[test]
@@ -991,6 +1199,24 @@ mod tests {
             "14336Mi",
             "the minimum at the default gives every step the same"
         );
+        // A step that may run once more with more asks for the step memory first, and for more
+        // only when the retry names it, up to the run's memory.
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+        cmd.memory = None;
+        cmd.retry_memory = Some(16 << 30);
+        assert_eq!(asked(&s, &cmd), "10240Mi");
+        assert_eq!(s.most_memory_of(&cmd).unwrap(), 16 << 30);
+        cmd.memory = Some(16 << 30);
+        assert_eq!(asked(&s, &cmd), "16384Mi");
+        assert_eq!(s.step_reservation_of(&cmd).unwrap(), 16 << 30);
+        cmd.memory = Some(50 << 30);
+        assert_eq!(asked(&s, &cmd), "16384Mi");
+        s.run_memory = "12Gi".into();
+        assert_eq!(asked(&s, &cmd), "12288Mi");
+        cmd.retry_memory = None;
+        assert_eq!(asked(&s, &cmd), "10240Mi");
+        assert_eq!(s.most_memory_of(&cmd).unwrap(), 10 << 30);
     }
 
     /// The comparator's temporary files stay in the pod: an empty directory of its own, writable,

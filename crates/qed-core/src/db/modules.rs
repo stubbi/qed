@@ -178,7 +178,8 @@ pub struct NewModule {
 }
 
 /// Record the modules a run built, once its verification is recorded. The record
-/// takes the verification's visibility, and a private one the owner of its candidate. A key that
+/// takes the verification's visibility. A private record keeps its pinned verification owner,
+/// or the owner of its still-private candidate for older records. A key that
 /// already has a record the same reader sees keeps the first one. Returns how many were added.
 pub async fn record(
     tx: &mut Transaction<'_, Postgres>,
@@ -218,14 +219,18 @@ pub async fn record(
          select u.key, v.environment_id, u.image, u.module, u.source, u.lean,
                 array(select jsonb_array_elements_text(u.imports)), u.compiled, u.bytes, v.id,
                 v.attestation_sha256, u.step, $2, v.visibility,
-                case when v.visibility = 'private' then c.owner_id end
+                case when v.visibility = 'private' then coalesce(v.owner_id, c.owner_id) end
          from verifications v
          left join candidates c on c.id = v.candidate_id
          cross join unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                            $8::jsonb[], $9::text[], $10::bigint[], $11::text[], $12::text[])
               as u(key, environment, module, source, lean, imports, compiled, bytes, step, image)
          where v.id = $1 and v.runner = 'qed' and u.environment = v.environment_id
-           and (v.visibility = 'public' or c.owner_id is not null)
+           and not (v.attestation ? 'research_dependency')
+           and (v.visibility = 'public' or
+               (v.visibility = 'private' and c.visibility = 'private' and c.owner_id is not null
+                and (v.owner_id is null or v.owner_id = c.owner_id)))
+           and (v.result = 'pass' or not jsonb_path_exists(v.attestation, '$.steps[*] ? (@.name == \"capture:dependency-base\")'))
          on conflict do nothing",
     )
     .bind(verification_id)
@@ -371,6 +376,61 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         n
+    }
+
+    #[tokio::test]
+    async fn private_module_record_cannot_change_its_pinned_verification_owner() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        let owner = identity(&pool, "pinned-owner").await;
+        let other = identity(&pool, "different-owner").await;
+        let vid = verification(&pool, 23, "private", Some(other)).await;
+        sqlx::query("update verifications set owner_id=$1 where id=$2")
+            .bind(owner)
+            .bind(vid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let part = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &part).await, 0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_private_base_capture_records_no_v1_module() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        let owner = identity(&pool, "capture-owner").await;
+        let vid = verification(&pool, 24, "private", Some(owner)).await;
+        sqlx::query("update verifications set result='fault', owner_id=$1, attestation=$2 where id=$3")
+            .bind(owner).bind(serde_json::json!({"steps":[{"name":crate::attestation::DEPENDENCY_BASE_CAPTURE_STEP}]}))
+            .bind(vid).execute(&pool).await.unwrap();
+        let part = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &part).await, 0);
+    }
+
+    #[tokio::test]
+    async fn research_dependency_marker_excludes_v1_module_persistence() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        let vid = verification(&pool, 1, "public", None).await;
+        let mut raw = serde_json::json!({});
+        raw["research_dependency"] = serde_json::json!({
+            "schema": "qed.research-dependency/v1",
+            "bundle_sha256": "a".repeat(64),
+            "check_report_sha256": "b".repeat(64),
+        });
+        // A disposable inconsistent fixture tests the independent v1 DB write guard.
+        sqlx::query("update verifications set attestation=$1 where id=$2")
+            .bind(raw)
+            .bind(vid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let m = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &m).await, 0);
     }
 
     #[tokio::test]

@@ -56,7 +56,7 @@ impl StageMeasurement {
         if let Some(outcome) = outcome {
             collector.api_wait_elapsed_ms = Some(outcome.wall_ms);
             collector.container_wall_ms = outcome.container_wall_ms;
-            collector.pod_timing = outcome.kubernetes_pod_timing;
+            collector.pod_timing = outcome.kubernetes_pod_timing.clone();
             collector.job_exit_code = outcome.exit_code;
             collector.job_signal = outcome.signal;
             collector.job_timed_out = Some(outcome.timed_out);
@@ -90,7 +90,7 @@ mod tests {
             exit_code: Some(2),
             wall_ms: 18,
             container_wall_ms: Some(3),
-            kubernetes_pod_timing: Some(pod),
+            kubernetes_pod_timing: Some(pod.clone()),
             ..Default::default()
         };
         stage.copy_wait(Instant::now() - Duration::from_millis(4));

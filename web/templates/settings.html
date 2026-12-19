@@ -4,7 +4,7 @@
 {% block main %}
     <div class="au-box st-box">
       <h1>Settings</h1>
-      <p class="au-lead">Signed in as <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      <p class="au-lead">Signed in as <a href="{{ handle|page }}">@{{ handle }}</a>.</p>
       {%- if let Some(n) = notice %}<p class="au-note" role="status">{{ n }}</p>{% endif %}
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
       {%- if let Some(t) = new_token %}
@@ -16,14 +16,78 @@
       </section>
       {%- endif %}
 
-      <section aria-labelledby="st-profile">
+      <section id="profile" aria-labelledby="st-profile">
         <h2 id="st-profile">Profile</h2>
+        <p class="au-small">Your page is at qedsquare.com{{ handle|page }}. What you write here is your own words and is shown as such.</p>
+        {%- if handle_reserved %}
+        <div class="st-rename" role="group" aria-labelledby="st-rename-title">
+          <p id="st-rename-title"><strong>Your handle @{{ handle }} is now reserved for a page of QED.</strong></p>
+          <p class="au-small">Your page stays at {{ handle|page }}. Choose a new handle to move it to a plain address. Your followers and your work stay with you. The old address then stops working.</p>
+          <form method="post" action="/settings/handle" class="au-form">
+            <label for="st-handle">New handle</label>
+            <input id="st-handle" name="handle" type="text" value="{{ new_handle }}" required minlength="2" maxlength="39" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="{% if error_field == "handle" %}st-handle-error {% endif %}st-handle-hint"{% if error_field == "handle" %} aria-invalid="true"{% endif %}>
+            {%- if error_field == "handle" %}<p class="au-error" role="alert" id="st-handle-error">{{ field_error }}</p>{% endif %}
+            <p class="au-hint" id="st-handle-hint">2 to 39 lowercase letters, numbers or single hyphens.</p>
+            <button class="au-secondary" type="submit">Change handle</button>
+          </form>
+        </div>
+        {%- endif %}
+
+        <div class="st-avatar-row">
+          {%- if let Some(src) = avatar_src %}
+          <img class="st-avatar" src="{{ src }}" width="64" height="64" alt="Your picture">
+          {%- else %}
+          <span class="st-avatar st-initials" aria-hidden="true">{{ initials }}</span>
+          {%- endif %}
+          <div class="st-avatar-forms">
+            <form method="post" action="/settings/avatar" enctype="multipart/form-data" class="au-form">
+              <label for="st-avatar">Picture</label>
+              <input id="st-avatar" name="avatar" type="file" accept="image/png,image/jpeg" required aria-describedby="{% if error_field == "avatar" %}st-avatar-error {% endif %}st-avatar-hint"{% if error_field == "avatar" %} aria-invalid="true"{% endif %}>
+              {%- if error_field == "avatar" %}<p class="au-error" role="alert" id="st-avatar-error">{{ field_error }}</p>{% endif %}
+              <p class="au-hint" id="st-avatar-hint">A PNG or JPEG file up to 2 MB. QED crops it to a square.</p>
+              <button class="au-secondary" type="submit">Upload picture</button>
+            </form>
+            {%- if avatar_src.is_some() %}
+            <form method="post" action="/settings/avatar/remove"><button class="au-secondary" type="submit">Remove picture</button></form>
+            {%- endif %}
+          </div>
+        </div>
+
         <form method="post" action="/settings/name" class="au-form">
           <label for="st-name">Name</label>
           <input id="st-name" name="name" type="text" value="{{ name }}" autocomplete="name" maxlength="80">
           <button class="au-secondary" type="submit">Save name</button>
         </form>
-        <p class="au-small">Your handle is @{{ handle }}. Your page is at qedsquare.com/@{{ handle }}.</p>
+
+        <form method="post" action="/settings/profile" class="au-form st-fields">
+          <label for="st-biography">Biography</label>
+          <textarea id="st-biography" name="biography" rows="3" maxlength="160" data-count="st-biography-count" aria-describedby="{% if error_field == "biography" %}st-biography-error {% endif %}st-biography-hint"{% if error_field == "biography" %} aria-invalid="true"{% endif %}>{{ biography }}</textarea>
+          {%- if error_field == "biography" %}<p class="au-error" role="alert" id="st-biography-error">{{ field_error }}</p>{% endif %}
+          <p class="au-hint" id="st-biography-hint">Up to 160 characters. <span id="st-biography-count" hidden></span></p>
+
+          <label for="st-affiliation">Affiliation</label>
+          <input id="st-affiliation" name="affiliation" type="text" maxlength="100" autocomplete="organization" value="{{ affiliation }}" aria-describedby="{% if error_field == "affiliation" %}st-affiliation-error {% endif %}st-affiliation-hint"{% if error_field == "affiliation" %} aria-invalid="true"{% endif %}>
+          {%- if error_field == "affiliation" %}<p class="au-error" role="alert" id="st-affiliation-error">{{ field_error }}</p>{% endif %}
+          <p class="au-hint" id="st-affiliation-hint">Where you work or study. Up to 100 characters.</p>
+
+          <label for="st-location">Location</label>
+          <input id="st-location" name="location" type="text" maxlength="60" autocomplete="address-level2" value="{{ location }}" aria-describedby="{% if error_field == "location" %}st-location-error {% endif %}st-location-hint"{% if error_field == "location" %} aria-invalid="true"{% endif %}>
+          {%- if error_field == "location" %}<p class="au-error" role="alert" id="st-location-error">{{ field_error }}</p>{% endif %}
+          <p class="au-hint" id="st-location-hint">A city or a country. Up to 60 characters.</p>
+
+          <label for="st-website">Website</label>
+          <input id="st-website" name="website" type="url" maxlength="200" autocomplete="url" inputmode="url" value="{{ website }}" aria-describedby="{% if error_field == "website" %}st-website-error {% endif %}st-website-hint"{% if error_field == "website" %} aria-invalid="true"{% endif %}>
+          {%- if error_field == "website" %}<p class="au-error" role="alert" id="st-website-error">{{ field_error }}</p>{% endif %}
+          <p class="au-hint" id="st-website-hint">The full address, starting with https://.</p>
+
+          <label for="st-orcid">ORCID iD</label>
+          <input id="st-orcid" name="orcid" type="text" maxlength="19" autocomplete="off" spellcheck="false" value="{{ orcid }}" aria-describedby="{% if error_field == "orcid" %}st-orcid-error {% endif %}st-orcid-hint"{% if error_field == "orcid" %} aria-invalid="true"{% endif %}>
+          {%- if error_field == "orcid" %}<p class="au-error" role="alert" id="st-orcid-error">{{ field_error }}</p>{% endif %}
+          <p class="au-hint" id="st-orcid-hint">For example 0000-0002-1825-0097. QED checks the last digit.</p>
+
+          <button class="au-secondary" type="submit">Save profile</button>
+        </form>
+        <p class="au-small"><a href="/settings/pins">Choose pinned results</a></p>
       </section>
 
       <section aria-labelledby="st-methods">

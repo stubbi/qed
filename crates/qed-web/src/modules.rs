@@ -56,7 +56,7 @@ pub struct FindModuleBody {
 }
 
 const NOTE_ACCEPTED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it and accepted it, as many kernels as QED's listing rule needs. The status says what the kernels did, and nothing of what the module proves: it may declare axioms or contain sorry, as a statement module does. Later checks use the reused module if they run. That run shows their results.";
-const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library QED has not replayed, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
+const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose replay by the same kernels the run does not name, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
 
 /// The identity a request reads modules as. A verification client's credential
 /// (`Authorization: Bearer qedv_…`) adds its own private modules; without one, or with any other
@@ -270,14 +270,15 @@ async fn environment_exists(st: &AppState, id: &str) -> Result<bool, ApiError> {
     )
 }
 
-/// `GET /api/v1/modules/{key}`
+/// `GET /api/v1/modules/{key}`: the preferred visible record, or one exact verification.
 pub async fn get(
     State(st): State<Shared>,
     headers: HeaderMap,
     Path(key): Path<String>,
+    ApiQuery(query): ApiQuery<ModuleQuery>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer(&st, Some(&headers)).await?;
-    let m = module_json(&st, &key, viewer).await?;
+    let m = module_json_for_verification(&st, &key, viewer, query.verification_id).await?;
     let mut resp = Json(&m).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -321,7 +322,7 @@ pub async fn find(
 }
 
 #[derive(Deserialize)]
-pub struct CompiledQuery {
+pub struct ModuleQuery {
     verification_id: Option<Uuid>,
 }
 
@@ -338,7 +339,7 @@ pub async fn compiled(
     method: Method,
     headers: HeaderMap,
     Path(key): Path<String>,
-    ApiQuery(query): ApiQuery<CompiledQuery>,
+    ApiQuery(query): ApiQuery<ModuleQuery>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer(&st, Some(&headers)).await?;
     let m = module_json_for_verification(&st, &key, viewer, query.verification_id).await?;

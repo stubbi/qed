@@ -34,8 +34,8 @@ pub async fn get(State(st): State<Shared>) -> Response {
     let meta = Meta::new(
         &st,
         "/press",
-        "Press",
-        "Official QED logos, media kit and information for publications, events and partners.",
+        "Press kit and official logos",
+        "Official QED logos in SVG and PNG, the media kit and the facts about the registry of Lean-verified proofs, for publications, events and partners.",
     )
     .ld(serde_json::json!({
         "@context": "https://schema.org",

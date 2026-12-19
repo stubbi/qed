@@ -1,14 +1,10 @@
-//! What the two network adapters store: candidates under neutral sources, each in its repository's
-//! (or directory's) own project with the repository's licence and credit, queued only when an
-//! environment can check it, and nothing twice. Reads recorded responses (tests/data); needs
-//! `DATABASE_URL` and is skipped without it.
+//! What `store` and `store_and_enqueue` write, and how sweeps take up what they stored: each
+//! candidate in its repository's (or directory's) own project with the repository's licence,
+//! nothing twice, the source's cursor only after the runs are queued, and a fault tried again once
+//! per sweep. Needs `DATABASE_URL`; skipped without it.
 
-use std::sync::Arc;
-
-use qed_worker::ingest::{
-    self, Discovery, SourceAdapter, environments::EnvSummary, erdos, fetch::Fetch,
-    fetch::RecordedFetch, palomar,
-};
+use qed_worker::declared::{self, Repositories};
+use qed_worker::ingest::{self, Discovery, SourceAdapter};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -35,118 +31,59 @@ async fn pool() -> Option<PgPool> {
     Some(pool)
 }
 
-fn data(p: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data")
-        .join(p)
-}
-
-fn envs() -> Vec<EnvSummary> {
-    EnvSummary::load(&data("environments-day-one.json")).unwrap()
+/// One declared project in a directory of its repository, at a commit of `digit`s, as
+/// `declared::enqueue` stores it, with `cursor` as the source's next cursor.
+async fn declared_project(digit: char, cursor: Value) -> (Repositories, Discovery) {
+    let line = format!(
+        "https://github.com/owner/proofs {} v4.33.1-mathlib-0df444a3 L path=projects/eth licence=MIT",
+        digit.to_string().repeat(40)
+    );
+    let adapter = Repositories::new(&declared::parse(&line).unwrap()).unwrap();
+    let mut d = adapter.discover(&json!({}), None).await.unwrap();
+    d.cursor = cursor;
+    (adapter, d)
 }
 
 #[tokio::test]
-async fn registry_entries_are_stored_under_a_neutral_source() {
+async fn a_candidate_is_stored_once_in_its_own_project_and_the_cursor_follows_the_runs() {
     let Some(pool) = pool().await else {
         eprintln!("DATABASE_URL is not set: skipping");
         return;
     };
-    let fetch = Arc::new(RecordedFetch::open(&data("palomar")).unwrap());
-    let adapter = palomar::Registry {
-        source: palomar::source(),
-        fetch: fetch.clone(),
-        base: palomar::BASE.into(),
-        environments: envs(),
-        full: false,
-    };
-    let mut d = adapter.discover(&json!({}), Some(25)).await.unwrap();
-    // A day-one entry in a directory, which an environment can check.
-    let body = fetch
-        .get(
-            &format!(
-                "{}/entries/PALOMAR-2026-09-20-000008-v1.json",
-                palomar::BASE
-            ),
-            1 << 20,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&body).unwrap();
-    d.candidates
-        .push(palomar::candidate_of(&record, &envs(), "formalizations").unwrap());
+    let (adapter, d) = declared_project('a', json!({"declared": 1})).await;
     let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
-    assert_eq!(
-        todo.len(),
-        1,
-        "only the entry an environment can check needs a run"
-    );
-
-    let (name, url): (String, Option<String>) =
-        sqlx::query_as("select name, url from sources where id = 'formalizations'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(
-        !name.to_lowercase().contains("palomar") && url.is_none(),
-        "{name}"
-    );
-    let states: Vec<(String, i64)> = sqlx::query_as(
-        "select state, count(*) from candidates where source_id = 'formalizations' group by state order by state",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        states,
-        vec![("new".to_string(), 1), ("skipped".to_string(), 23)]
-    );
-    let (class, credit, env, key, licence): (
-        String,
-        Value,
-        Option<String>,
-        String,
-        Option<String>,
-    ) = sqlx::query_as(
-        "select c.cost_class, c.payload->'credit', c.payload->>'environment', p.repo_key, p.licence
+    assert_eq!(todo.len(), 1);
+    let (class, env, key, licence): (String, Option<String>, String, Option<String>) =
+        sqlx::query_as(
+            "select c.cost_class, c.payload->>'environment', p.repo_key, p.licence
              from candidates c join projects p on p.id = c.project_id where c.id = $1",
-    )
-    .bind(todo[0])
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .bind(todo[0])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(class, "L");
-    assert!(
-        credit["authors"].as_array().is_some_and(|a| !a.is_empty()),
-        "{credit}"
-    );
     assert_eq!(env.as_deref(), Some("v4.33.1-mathlib-0df444a3"));
-    assert_eq!(key, "github.com/linrock/math-proofs//erdos-973");
+    assert_eq!(key, "github.com/owner/proofs//projects/eth");
     assert_eq!(licence.as_deref(), Some("MIT"));
-    // The registry's own word is internal provenance only.
-    let said: Value =
-        sqlx::query_scalar("select claim->'index_says' from provenance where candidate_id = $1")
-            .bind(todo[0])
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(said.get("trust").is_some(), "{said}");
 
-    // The same discovery again changes nothing: the one candidate still waits for its run (the
-    // job's idempotency key keeps it to one run), and the skipped ones stay skipped.
+    // The same discovery again changes nothing: the candidate still waits for its run (the job's
+    // idempotency key keeps it to one run).
     assert_eq!(ingest::store(&pool, &adapter, &d).await.unwrap(), todo);
+
+    // The cursor moves only once the runs are queued, and a stale cursor is refused.
     let initial = json!({});
     sqlx::query("alter table jobs add constraint hold_ingest check (kind <> 'verify')")
         .execute(&pool)
         .await
         .unwrap();
     assert!(
-        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .is_err()
     );
     assert_eq!(
-        qed_core::db::registry::cursor(&pool, "formalizations")
+        qed_core::db::registry::cursor(&pool, "repositories")
             .await
             .unwrap(),
         initial
@@ -156,68 +93,21 @@ async fn registry_entries_are_stored_under_a_neutral_source() {
         .await
         .unwrap();
     assert_eq!(
-        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        qed_core::db::registry::cursor(&pool, "formalizations")
+        qed_core::db::registry::cursor(&pool, "repositories")
             .await
             .unwrap(),
         d.cursor
     );
     assert!(
-        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d)
             .await
             .is_err()
-    );
-}
-
-#[tokio::test]
-async fn linked_solutions_are_stored_only_with_a_licence() {
-    let Some(pool) = pool().await else {
-        eprintln!("DATABASE_URL is not set: skipping");
-        return;
-    };
-    let adapter = erdos::ErdosProblems {
-        full: false,
-        source: erdos::source(),
-        fetch: Arc::new(RecordedFetch::open(&data("erdos")).unwrap()),
-        commit: erdos::DATABASE_COMMIT.into(),
-        environments: envs(),
-    };
-    let d: Discovery = adapter.discover(&json!({}), None).await.unwrap();
-    let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
-    assert_eq!(todo.len(), 5);
-    let n: i64 =
-        sqlx::query_scalar("select count(*) from candidates where source_id = 'linked-solutions'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        n, 47,
-        "refused links, such as those of unlicensed repositories, are not stored"
-    );
-    let unlicensed: i64 =
-        sqlx::query_scalar("select count(*) from projects where repo_key like 'github.com/plby/%'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        unlicensed, 0,
-        "an unlicensed repository gets no project page"
-    );
-    let nameless: i64 = sqlx::query_scalar(
-        "select count(*) from projects p join candidates c on c.project_id = p.id
-         where c.source_id = 'linked-solutions' and p.licence is null",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        nameless, 0,
-        "every stored project carries its repository's licence"
     );
 }
 
@@ -227,29 +117,7 @@ async fn a_fault_is_tried_again_once_per_sweep() {
         eprintln!("DATABASE_URL is not set: skipping");
         return;
     };
-    let fetch = Arc::new(RecordedFetch::open(&data("palomar")).unwrap());
-    let adapter = palomar::Registry {
-        source: palomar::source(),
-        fetch: fetch.clone(),
-        base: palomar::BASE.into(),
-        environments: envs(),
-        full: false,
-    };
-    let mut d = adapter.discover(&json!({}), Some(25)).await.unwrap();
-    let body = fetch
-        .get(
-            &format!(
-                "{}/entries/PALOMAR-2026-09-20-000008-v1.json",
-                palomar::BASE
-            ),
-            1 << 20,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&body).unwrap();
-    d.candidates
-        .push(palomar::candidate_of(&record, &envs(), "formalizations").unwrap());
+    let (adapter, d) = declared_project('b', json!({})).await;
     let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
     let c = todo[0];
     let fault = || async {

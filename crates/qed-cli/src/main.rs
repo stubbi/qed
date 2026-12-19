@@ -121,11 +121,25 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Publish the selected passing verification of a draft.
+    /// Publish the selected passing verification of a draft, or a batch's passing items from the
+    /// public repository and commit that hold their files.
     Publish {
-        draft: String,
-        #[arg(long)]
-        verification: String,
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        draft: Option<String>,
+        #[arg(long, required_unless_present = "batch", conflicts_with = "batch")]
+        verification: Option<String>,
+        /// Batch ID: publish its items from --repository at --commit.
+        #[arg(long, requires_all = ["repository", "commit"])]
+        batch: Option<String>,
+        /// https://github.com/<owner>/<repository>, which holds the items' files.
+        #[arg(long, requires = "batch")]
+        repository: Option<String>,
+        /// The full commit at which the repository holds them.
+        #[arg(long, requires = "batch")]
+        commit: Option<String>,
+        /// An item's key; repeat it for several. Without it, every item that passed as requested.
+        #[arg(long = "item", requires = "batch")]
+        items: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -206,8 +220,27 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Action::Publish {
             draft,
             verification,
+            batch,
+            repository,
+            commit,
+            items,
             json,
-        } => hosted::publish(server, token, &draft, &verification, json).await,
+        } => match (draft, verification, batch, repository, commit) {
+            (Some(draft), Some(verification), None, None, None) => {
+                hosted::publish(server, token, &draft, &verification, json).await
+            }
+            (None, None, Some(batch), Some(repository), Some(commit)) => {
+                let request = qed_source::verification::PublicationRequest {
+                    source: qed_source::verification::PublicSource { repository, commit },
+                    items: (!items.is_empty()).then_some(items),
+                };
+                request.validate()?;
+                hosted::publish_batch(server, token, &batch, &request, json).await
+            }
+            _ => anyhow::bail!(
+                "give a draft ID with --verification, or --batch with --repository and --commit"
+            ),
+        },
         Action::Clone { release, directory } => {
             hosted::clone_release(server, &release, &directory).await
         }

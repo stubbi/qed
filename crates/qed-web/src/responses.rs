@@ -94,6 +94,8 @@ pub struct Completion {
 #[derive(Serialize, JsonSchema)]
 pub struct NameSuggestion {
     pub project: String,
+    /// The project as pages show it: `owner/repo`, with the directory for a project inside one.
+    pub project_name: String,
     pub name: String,
     #[schemars(extend("enum" = ["verified", "conditional"]))]
     pub status: String,
@@ -236,6 +238,43 @@ pub struct Credit {
     pub note: &'static str,
 }
 
+/// A contributor a verification client reported for a published item.
+#[derive(Serialize, JsonSchema)]
+pub struct ReportedCredit {
+    /// `github`, or the provider the client named.
+    pub provider: String,
+    /// As reported; a GitHub login in lower case.
+    pub handle: String,
+    /// The GitHub account, for a GitHub login.
+    pub url: Option<String>,
+    /// The QED account that claimed the login by signing in with it on GitHub.
+    pub claimed_by_url: Option<String>,
+    /// Who reported it: each verification client's name, once.
+    pub reported_by: Vec<String>,
+}
+
+/// The repository and commit at which QED found a published item's files.
+#[derive(Serialize, JsonSchema)]
+pub struct PublishedFrom {
+    pub repository: String,
+    pub commit: String,
+    /// The SPDX identifier of the licence QED recognised at the repository's root.
+    pub licence: Option<String>,
+    pub licence_url: Option<String>,
+    /// The repository's notice file at that commit, as it reads.
+    pub notice: Option<RepositoryNotice>,
+    /// When QED read the repository at that commit.
+    pub checked_at: Option<String>,
+}
+
+/// A repository's notice file.
+#[derive(Serialize, JsonSchema)]
+pub struct RepositoryNotice {
+    pub path: String,
+    pub text: String,
+    pub url: Option<String>,
+}
+
 /// The repository QED built the theorem from: provenance, the same for every entry.
 #[derive(Serialize, JsonSchema)]
 pub struct Repository {
@@ -355,6 +394,13 @@ pub struct TheoremRecord {
     pub commit: Option<String>,
     pub pair_files: Option<PairFiles>,
     pub credit: Option<Credit>,
+    /// Contributors a verification client reported when it published the item, with who reported
+    /// them. QED did not check them, and they decide nothing about the verdict (ADR 0045).
+    pub reported_credit: Vec<ReportedCredit>,
+    /// Where QED confirmed a published item's files, byte for byte, before it published the
+    /// item's verification (ADR 0045). Null for a theorem that was not published from a
+    /// verification batch.
+    pub published_from: Option<PublishedFrom>,
     pub repository: Repository,
     /// Every constant the statement and proof use.
     pub uses: Vec<String>,
@@ -454,6 +500,10 @@ pub struct VerificationRecord {
     pub declarations: i64,
     pub attestation_sha256: String,
     pub attestation: Value,
+    /// For a published batch item's public verification (ADR 0045): the record its log entry
+    /// seals, which names this attestation by its SHA-256 and binds it to the repository and
+    /// commit where QED found the same files. Null for any other verification.
+    pub publication: Option<PublicationEvidence>,
     pub log: LogPosition,
     pub head: Option<LogHead>,
     pub witnesses: Vec<WitnessSummary>,
@@ -508,7 +558,11 @@ pub struct LogHead {
 pub struct LogEntry {
     pub seq: i64,
     pub prev: String,
+    /// The digest the entry seals: an attestation's SHA-256, or, where `seals` is `publication`,
+    /// the SHA-256 of a publication record that names the attestation.
     pub attestation_sha256: String,
+    #[schemars(extend("enum" = ["attestation", "publication"]))]
+    pub seals: &'static str,
     pub entry_sha256: String,
     /// Null for a private run: the log holds its hashes only.
     #[schemars(with = "Option<String>", extend("format" = "uuid"))]
@@ -516,6 +570,17 @@ pub struct LogEntry {
     pub result: String,
     pub logged_at: String,
     pub fixture: bool,
+}
+
+/// What the log entry of a published item's public verification seals.
+#[derive(Serialize, JsonSchema)]
+pub struct PublicationEvidence {
+    /// The `qed.publication/v1` record: the attestation's SHA-256, the repository and commit,
+    /// each file's path, role, git blob id and SHA-256, the licence and notice blob ids, and when
+    /// QED read the repository.
+    pub record: Value,
+    /// The SHA-256 of the record's canonical JSON (RFC 8785): the entry's `attestation_sha256`.
+    pub record_sha256: String,
 }
 
 /// Entries of the log, oldest first.
@@ -630,6 +695,93 @@ pub struct Status {
     pub verifications_last_day: i64,
     pub log_head: Option<LogHead>,
     pub fixtures: bool,
+    /// QED's replay of each library image's own modules, root by root (ADR 0048), by environment.
+    /// A run in a library environment is listed only once a set of passing roots covers every
+    /// module of its image. Empty when no library image was replayed.
+    pub library_replays: Vec<LibraryReplay>,
+}
+
+/// The replay of one library image. A replay is keyed by the image and the kernels that replay
+/// it; a new kernel profile replays every root again under a new key.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplay {
+    /// The environment whose library image this is.
+    pub environment: String,
+    /// The image's digest, 64 hexadecimal digits.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub image_sha256: String,
+    /// The key the image is replayed under now: the one whose newest root started last.
+    pub current: LibraryReplayCurrent,
+    /// Up to 3 keys before the current one, newest first.
+    pub older: Vec<LibraryReplayKey>,
+}
+
+/// The current key of a library image's replay.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayCurrent {
+    /// SHA-256 of `qed.library-replay-kernels/v1`: the kernel profile, the toolchain, the module
+    /// check, each counted module kernel with the SHA-256 of its binary, and the version of QED's
+    /// rules for a root.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub kernels_sha256: String,
+    /// Roots by state. A root gets its row when a worker first claims it, so roots not claimed
+    /// yet are not counted.
+    pub roots: Vec<LibraryReplayStateCount>,
+    /// True when QED sealed a set of passing roots that covers every module of the image under
+    /// this key.
+    pub sealed: bool,
+    /// The SHA-256 of the first set sealed under this key, as a run's attestation names it in
+    /// `library_replay.set_sha256`; null when none is sealed.
+    pub set_sha256: Option<String>,
+    /// When a root under this key last changed, in RFC 3339.
+    pub updated_at: String,
+    /// Up to 5 roots under this key that have not passed, the most recently updated first.
+    pub not_passed: Vec<LibraryReplayRoot>,
+}
+
+/// An earlier key of a library image's replay.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayKey {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub kernels_sha256: String,
+    pub roots: Vec<LibraryReplayStateCount>,
+    /// When a root under this key last changed, in RFC 3339.
+    pub updated_at: String,
+}
+
+/// Roots in one state.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayStateCount {
+    /// running, waiting (for room, or after its run was cut off), pass, fail or fault.
+    #[schemars(extend("enum" = ["running", "waiting", "pass", "fail", "fault"]))]
+    pub state: String,
+    pub count: i64,
+}
+
+/// A root of a library replay that has not passed.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayRoot {
+    /// The root: a module with every module under it, `first..last` for consecutive such targets,
+    /// or `=M` for a module checked to declare nothing.
+    pub root: String,
+    /// A fail is final and stops the replay. A fault is tried again after a backoff, up to 3
+    /// attempts; then it stays and the replay ends without a set.
+    #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
+    pub state: String,
+    /// Attempts used, of 3.
+    pub attempts: i32,
+    /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
+    /// the cluster had no room for a step's retry with 16 GiB. The first 40 use no attempt.
+    pub interruptions: i32,
+    /// Why the root ended or waits, as the worker recorded it; null while it runs. URLs are
+    /// replaced with `<url>`, and a reason longer than 400 characters is cut and ends in `…`.
+    pub reason: Option<String>,
+    /// When the root's last run started, in RFC 3339.
+    pub started_at: String,
+    /// When that run ended with a record, in RFC 3339; null while the root runs or waits.
+    pub finished_at: Option<String>,
+    /// When the root last changed, in RFC 3339.
+    pub updated_at: String,
 }
 
 /// What went wrong with one field of a request.
@@ -698,8 +850,9 @@ pub struct ModuleRecord {
     pub imports: Vec<String>,
     /// What the kernels did, and nothing more. kernels_accepted: every counted kernel of the run
     /// replayed the module and accepted it, and they meet the kernel count of QED's listing rule.
-    /// unchecked: they replayed it on top of a library QED has not replayed, or were fewer than
-    /// the rule needs. Neither says anything of the axioms or sorry the module holds.
+    /// unchecked: they replayed it on top of a library whose replay by the same kernels the run
+    /// does not name, or were fewer than the rule needs. Neither says anything of the axioms or
+    /// sorry the module holds.
     #[schemars(extend("enum" = ["kernels_accepted", "unchecked"]))]
     pub status: String,
     pub compiled: CompiledModule,
@@ -765,4 +918,97 @@ pub struct ReusedFrom {
     /// Its page and JSON, when the earlier run is public.
     pub url: Option<String>,
     pub api_url: Option<String>,
+}
+
+/// A profile: a QED account, or a GitHub owner whose repositories QED verified. The text fields
+/// are the owner's own words, never a verdict.
+#[derive(Serialize, JsonSchema)]
+pub struct Profile {
+    /// The name in the profile's address, in lower case, as in `canonical_url`.
+    pub handle: String,
+    /// `account` for a QED account, `github_owner` for a GitHub owner. A GitHub owner may be
+    /// claimed (`claimed`, `claimed_by`) and still answers as `github_owner`.
+    #[schemars(extend("enum" = ["account", "github_owner"]))]
+    pub kind: &'static str,
+    /// The account's name, or the owner's login.
+    pub display_name: String,
+    /// Plain text, at most 160 characters; null when unset.
+    pub biography: Option<String>,
+    /// Plain text, at most 100 characters; null when unset.
+    pub affiliation: Option<String>,
+    /// Plain text, at most 60 characters; null when unset.
+    pub location: Option<String>,
+    /// One https address, at most 200 characters; null when unset.
+    pub website: Option<String>,
+    /// An ORCID iD with a valid check digit, as the owner entered it; null when unset.
+    pub orcid: Option<String>,
+    /// The GitHub login: the one the account signs in with, or the owner's.
+    pub github: Option<String>,
+    pub canonical_url: String,
+    /// An absolute https address of the picture at 460 pixels; null when there is none.
+    pub avatar_url: Option<String>,
+    /// False for a GitHub owner nobody has claimed.
+    pub claimed: bool,
+    /// The handle of the QED account that claimed this GitHub owner; null for an account and for
+    /// an unclaimed owner.
+    pub claimed_by: Option<String>,
+    /// When the account was created, RFC 3339; null for a GitHub owner.
+    pub joined: Option<String>,
+    pub followers: i64,
+    /// Accounts this account follows; null for a GitHub owner.
+    pub following: Option<i64>,
+    /// Results QED verified with no conditions.
+    pub verified: i64,
+    /// Results QED verified that depend on assumptions beyond the standard axioms.
+    pub conditional: i64,
+    /// How many times other results use these.
+    pub uses: i64,
+    /// When QED last ran one of these projects; null before the first run.
+    pub last_checked: Option<String>,
+    /// Up to six results the account chose to show first, each with its status and the dates of
+    /// its runs. Empty for a GitHub owner.
+    pub pinned: Vec<TheoremItem>,
+}
+
+/// One entry of the feed.
+#[derive(Serialize, JsonSchema)]
+pub struct FeedEvent {
+    #[schemars(extend("enum" = ["verified", "checked_again", "followed"]))]
+    pub kind: &'static str,
+    /// When it happened, RFC 3339.
+    pub at: String,
+    /// The event in one sentence.
+    pub summary: String,
+    /// The GitHub owner or account handle of the project; null for a follow and for a project
+    /// that has no owner.
+    pub owner: Option<String>,
+    pub project: Option<String>,
+    pub repo_url: Option<String>,
+    /// `verified`: the day the results were first verified, `YYYY-MM-DD`.
+    pub run_day: Option<String>,
+    /// `verified`: how many results; exact up to 10,000.
+    pub count: Option<i64>,
+    /// `verified`: true when more than `count` results were verified, and `count` is 10,000.
+    pub more_than: Option<bool>,
+    /// `verified`: the newest results of the day, each with its status and the dates of its runs.
+    pub first: Vec<TheoremItem>,
+    /// `checked_again`: the run.
+    pub verification: Option<VerificationRef>,
+    /// `checked_again`: whether the run passed.
+    pub passed: Option<bool>,
+    pub toolchain: Option<String>,
+    /// `followed`: the handle of the account that followed.
+    pub by: Option<String>,
+    /// `followed`: that account's profile.
+    pub by_url: Option<String>,
+}
+
+/// A page of the feed, newest first.
+#[derive(Serialize, JsonSchema)]
+pub struct Feed {
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: &'static str,
+    pub events: Vec<FeedEvent>,
+    /// Pass as `after` for the next page; null on the last page. The text is opaque.
+    pub next_cursor: Option<String>,
 }

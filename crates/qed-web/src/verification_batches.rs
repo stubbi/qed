@@ -1,10 +1,12 @@
 //! Owner-scoped batch ingress. No source integration has repository write authority.
+mod dependency_report;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header, request::Parts};
 use axum::response::Response;
+use qed_core::db::batch_publications as publications;
 use qed_core::db::verification_batches as db;
-use qed_source::verification::Batch;
+use qed_source::verification::{Batch, PublicationRequest, WithdrawalRequest};
 use uuid::Uuid;
 
 use crate::{
@@ -49,6 +51,24 @@ fn api_error(error: db::Error) -> ApiError {
             e.header("retry-after", "60".into());
             e
         }
+        NotEligible(..) => ApiError::new(
+            StatusCode::CONFLICT,
+            "publication_not_eligible",
+            error.to_string(),
+            "Publish items whose verdict is pass and whose polarity matches their request; the batch status shows each item's verdict.",
+        ),
+        SourceConflict(..) => ApiError::new(
+            StatusCode::CONFLICT,
+            "publication_source_conflict",
+            error.to_string(),
+            "Publish the item from the repository and commit it was requested from, or leave it out.",
+        ),
+        NotPublished(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "publication_missing",
+            error.to_string(),
+            "Withdraw only items requested for publication; the batch status shows each item's publication.",
+        ),
         UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
@@ -146,9 +166,62 @@ pub(crate) async fn get(
     Ok(no_store(StatusCode::OK, status))
 }
 
+/// `POST /api/v1/verification-batches/{id}/publish` (ADR 0045).
+pub(crate) async fn publish(
+    State(state): State<Shared>,
+    admission: Admission,
+    Path(id): Path<Uuid>,
+    body: Result<Json<PublicationRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let token = &admission.token;
+    let Json(request) = body.map_err(body_error)?;
+    let recorded = publications::publish(&state.db, token, id, &request)
+        .await
+        .map_err(api_error)?;
+    let status = db::status(&state.db, token, id).await.map_err(api_error)?;
+    Ok(no_store(
+        if recorded {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        },
+        status,
+    ))
+}
+
+/// `POST /api/v1/verification-batches/{id}/withdraw` (ADR 0045).
+pub(crate) async fn withdraw(
+    State(state): State<Shared>,
+    admission: Admission,
+    Path(id): Path<Uuid>,
+    body: Result<Json<WithdrawalRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let token = &admission.token;
+    let Json(request) = body.map_err(body_error)?;
+    let recorded = publications::withdraw(&state.db, token, id, &request)
+        .await
+        .map_err(api_error)?;
+    let status = db::status(&state.db, token, id).await.map_err(api_error)?;
+    Ok(no_store(
+        if recorded {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        },
+        status,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportQuery {
+    Dependency,
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct EvidenceQuery {
     verification_id: Option<Uuid>,
+    report: Option<ReportQuery>,
 }
 
 pub(crate) async fn evidence(
@@ -158,6 +231,21 @@ pub(crate) async fn evidence(
     ApiQuery(query): ApiQuery<EvidenceQuery>,
 ) -> Result<Response, ApiError> {
     let token = token(&headers)?;
+    if let Some(ReportQuery::Dependency) = query.report {
+        let verification = query.verification_id.ok_or_else(|| {
+            ApiError::bad_request(
+                "A dependency report needs an exact verification ID.",
+                "Pass verification_id with report=dependency.",
+            )
+        })?;
+        let evidence = db::evidence_for_attempt(&state.db, token, batch, item, Some(verification))
+            .await
+            .map_err(|error| match error {
+                db::Error::Missing | db::Error::Invalid(_) => dependency_report::missing(),
+                other => api_error(other),
+            })?;
+        return dependency_report::response(&state, evidence, verification, item).await;
+    }
     Ok(no_store(
         StatusCode::OK,
         db::evidence_for_attempt(&state.db, token, batch, item, query.verification_id)
@@ -177,5 +265,25 @@ mod tests {
         let e = api_error(db::Error::from(refused));
         assert_eq!(e.status, StatusCode::BAD_REQUEST);
         assert_eq!(e.message, "origin of k: use an owner/repository locator");
+    }
+
+    /// A refused publication names the item, why, and what to do instead.
+    #[test]
+    fn a_refused_publication_names_the_item_and_the_next_step() {
+        let e = api_error(db::Error::NotEligible(
+            "proof-1".into(),
+            "failed its verification".into(),
+        ));
+        assert_eq!(e.status, StatusCode::CONFLICT);
+        assert_eq!(
+            e.message,
+            "item proof-1 cannot be published: it failed its verification"
+        );
+        let e = api_error(db::Error::SourceConflict(
+            "proof-1".into(),
+            "github.com/o/r at abc".into(),
+        ));
+        assert_eq!(e.status, StatusCode::CONFLICT);
+        assert!(e.message.contains("github.com/o/r at abc"));
     }
 }

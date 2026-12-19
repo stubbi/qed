@@ -20,6 +20,15 @@ pub enum Error {
     UnsupportedEnvironment,
     #[error("source repository is not supported")]
     UnsupportedRepository,
+    /// An item cannot be published: its key, then why.
+    #[error("item {0} cannot be published: it {1}")]
+    NotEligible(String, String),
+    /// An item was already requested for publication from another source.
+    #[error("item {0} was already requested for publication from {1}")]
+    SourceConflict(String, String),
+    /// An item has no publication to withdraw.
+    #[error("item {0} has not been requested for publication")]
+    NotPublished(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -48,7 +57,7 @@ struct Client {
     bytes_per_hour: i64,
 }
 
-fn token_hash(token: &str) -> Result<String, Error> {
+pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
         .strip_prefix("qedv_")
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -148,6 +157,9 @@ pub struct ItemStatus {
     pub requested_polarity: Option<String>,
     pub polarity: Option<String>,
     pub matches_requested_claim: Option<bool>,
+    /// Null until the item is requested for publication (ADR 0045).
+    #[sqlx(skip)]
+    pub publication: Option<super::batch_publications::Publication>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -158,7 +170,7 @@ pub struct BatchStatus {
 
 /// Serialize admission and operator changes per client across replicas without
 /// giving the website UPDATE privileges on client grants or credentials.
-async fn client_lock(
+pub(super) async fn client_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: Uuid,
 ) -> Result<(), Error> {
@@ -167,6 +179,30 @@ async fn client_lock(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// The client a current credential belongs to, with the client's lock taken in `tx`. The
+/// credential is checked again under the lock, as `submit` does, so a revocation is never missed.
+pub(super) async fn locked_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token: &str,
+) -> Result<Uuid, Error> {
+    const CURRENT: &str = "select t.owner_id from verification_client_tokens t join verification_clients c on c.owner_id=t.owner_id where t.token_sha256=$1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()";
+    let token_sha256 = token_hash(token)?;
+    let owner: Uuid = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    client_lock(tx, owner).await?;
+    let still: Option<Uuid> = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if still != Some(owner) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(owner)
 }
 
 pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
@@ -249,9 +285,19 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into candidates(id,source_id,external_id,kind,owner_id,payload,state,visibility,cost_class) values ($1,'verification-requests',$2,$3,$4,$5,'queued','private',$6)")
             .bind(candidate).bind(candidate.to_string()).bind(kind).bind(client.owner_id)
             .bind(json!({"environment":item.environment,"spec":spec,"expected_polarity":expected})).bind(class).execute(&mut *tx).await?;
-        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority) values ('verify',$1,$2,$3,120) returning id")
+        // A statement pair may join a pair group of this account in its environment (ADR 0046).
+        let group = matches!(
+            &item.input,
+            Input::Pair {
+                comparison: Comparison::Statement { .. },
+                ..
+            }
+        );
+        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority,group_owner,group_environment) values ('verify',$1,$2,$3,120,$4,$5) returning id")
             .bind(json!({"candidate":candidate,"via":"verification-batch"}))
-            .bind(format!("verify:{candidate}:batch")).bind(class).fetch_one(&mut *tx).await?;
+            .bind(format!("verify:{candidate}:batch")).bind(class)
+            .bind(group.then_some(client.owner_id)).bind(group.then_some(&item.environment))
+            .fetch_one(&mut *tx).await?;
         let origin = item
             .origin
             .as_ref()
@@ -291,6 +337,11 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         .bind(id).bind(owner).fetch_all(pool).await?;
     if items.is_empty() {
         return Err(Error::Missing);
+    }
+    let mut items = items;
+    let mut shown = super::batch_publications::for_batch(pool, id).await?;
+    for item in &mut items {
+        item.publication = shown.remove(&item.key);
     }
     Ok(BatchStatus { id, items })
 }
@@ -395,6 +446,23 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
     .rows_affected() == 1;
     tx.commit().await?;
     Ok(changed)
+}
+
+/// Operator-only: give the queued jobs of one batch `priority` (lower runs first, and a batch
+/// item is queued at 120). Running and ended jobs keep theirs; a job of the batch queued again
+/// later keeps the new one. Returns how many jobs changed. A qualification cohort uses it to run
+/// ahead of a backlog of its own class (ADR 0047). It changes when a run starts, never a verdict.
+pub async fn set_queued_priority(pool: &PgPool, batch: Uuid, priority: i32) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "update jobs j set priority = $2, updated_at = now()
+         from verification_batch_items i
+         where i.batch_id = $1 and j.id = i.job_id and j.state = 'queued'",
+    )
+    .bind(batch)
+    .bind(priority)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 #[cfg(test)]
@@ -679,6 +747,150 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    /// A statement pair's job carries its account and environment, the key a pair group claims
+    /// by (ADR 0046); a same-name pair's job carries none.
+    #[tokio::test]
+    async fn only_a_statement_pair_gets_a_group_key() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','groups','Groups') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "d".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let statement = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut named = batch();
+        named.request_id = "5e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let mut value = serde_json::to_value(&named).unwrap();
+        value["items"][0]["input"]["comparison"] =
+            json!({"kind": "same_name", "module": "Stmt", "theorems": ["main"]});
+        let named: Batch = serde_json::from_value(value).unwrap();
+        let named = submit(&pool, &token, &named).await.unwrap().0;
+        let key = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+                    "select j.group_owner, j.group_environment from jobs j
+                     join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(key(statement).await, (Some(owner), Some("test".into())));
+        assert_eq!(key(named).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn an_operator_moves_the_queued_jobs_of_one_batch_ahead() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','cohort','Cohort') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "c".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        // The backlog first, then the cohort, each one item in class M at the batch priority.
+        let backlog = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut later = batch();
+        later.request_id = "4e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let cohort = submit(&pool, &token, &later).await.unwrap().0;
+        let job = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Uuid, i32)>(
+                    "select j.id, j.priority from jobs j join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let (backlog_job, before) = job(backlog).await;
+        let (cohort_job, _) = job(cohort).await;
+        assert_eq!(before, 120);
+        // The production worker's credentials can do it.
+        let worker = crate::db::roles::as_role(&pool, "qed_worker_access").await;
+        assert_eq!(set_queued_priority(&worker, cohort, 110).await.unwrap(), 1);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            job(backlog).await.1,
+            120,
+            "another batch keeps its priority"
+        );
+        let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        let kinds = ["verify".to_string()];
+        let first = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.id, cohort_job,
+            "the cohort runs ahead of the older backlog"
+        );
+        // A running job keeps its priority, and an unknown batch changes nothing.
+        assert_eq!(set_queued_priority(&worker, cohort, 50).await.unwrap(), 0);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            set_queued_priority(&worker, Uuid::new_v4(), 50)
+                .await
+                .unwrap(),
+            0
+        );
+        let next = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, backlog_job);
     }
 
     #[test]

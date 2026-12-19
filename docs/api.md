@@ -15,7 +15,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
-| `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url` |
+| `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url`. Optional `verification_id` reads one exact record. |
 | `POST /api/v1/modules/find` | The same record, looked up by what its key is made from: `environment`, `module`, `source_sha256`, `imports` and, optionally, `lean_sha256` and `environment_image` |
 | `GET /api/v1/modules/{key}/compiled` | The compiled module's bytes; `X-QED-SHA256` is their SHA-256 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files`. A build step that used a module an earlier run compiled has `reused_from` |
@@ -26,8 +26,11 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/log/entries/{seq}` | One entry with its attestation hash and the hash of the entry before it |
 | `GET /api/v1/fields` | Field and area ids with counts |
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
+| `GET /api/v1/accounts/{handle}` | A profile: a QED account (`kind: account`) or a GitHub owner with verified results (`github_owner`). The fields the owner wrote (`biography`, `affiliation`, `location`, `website`, `orcid`; their words, not a verdict), `followers`, `following`, the counts `verified`, `conditional` and `uses`, `last_checked`, `pinned` results (each in the shape of a theorem list's items, with `status`, `first_verified_at` and `last_verified_at`), `avatar_url`, `canonical_url`, `joined` (accounts) and `claimed_by` (the account that claimed a GitHub owner, which stays `github_owner`). `404` when there is no such account or owner |
+| `PUT /api/v1/account/profile` | Edit your own profile. Needs a QED access token. Send all five text fields (`biography` up to 160 characters, `affiliation` 100, `location` 60, `website` one https address, `orcid` with a correct check digit); an empty string clears one. `422` names the field and saves nothing. Answers with the saved profile. Access tokens have no scopes: any `qed_` token that can push drafts can also write the profile of its account |
+| `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, queue, workers, candidates and the newest signed head |
+| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to five roots that have not passed with their attempts and reasons, and up to three earlier keys |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
@@ -40,13 +43,85 @@ A provisioned verification client has a separate, revocable `qedv_` credential w
 allocation and approved environment IDs. It does not grant native publication or GitHub access.
 All items are private. The caller can report contributors by provider and handle. QED stores the reported attribution
 with the source reference immediately; it does not authenticate an account from that claim.
-The private pilot does not yet publish these results.
+An item becomes public only when its client publishes it from a public repository that holds its
+files ([Publishing batch items](#publishing-batch-items)).
 
 | Request | Result |
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
-| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
+| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library (`library_replays` in `GET /api/v1/status` shows where that replay stands), and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
+
+A dependency report download returns the as-stored canonical JSON bytes (up to 32 MiB) as
+`application/octet-stream` with `X-QED-SHA256`, exact `Content-Length`, and `Cache-Control: private, no-store`.
+QED checks the report against the owner's sealed attempt before returning bytes. A report that is
+missing, unreadable or inconsistent with the sealed evidence returns `404`. A completed or
+incomplete trial report is evidence of that attempt, not a new verdict. The default evidence
+response remains JSON. One report download at a time is permitted per web process.
+
+### Publishing batch items
+
+A client publishes the pairs of its batch that passed as requested, from the public GitHub
+repository and commit that hold their files (ADR 0045):
+
+| Request | Result |
+| --- | --- |
+| `POST /api/v1/verification-batches/{id}/publish` | Record the items for publication and return the batch status, `202`. A repeat changes nothing and returns `200`. |
+| `POST /api/v1/verification-batches/{id}/withdraw` | Withdraw published items at their source's request, with a reason kept off public pages; `202`, or `200` for a repeat. |
+
+```json
+{"source": {"repository": "https://github.com/<owner>/<repo>",
+            "commit": "<the full 40-character commit>"},
+ "items": ["proof-1", "proof-2"]}
+```
+
+Without `items`, every item that passed as requested is published. QED then checks the
+repository at that commit once, for every item that names it: the commit must be on a branch or
+tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
+show, and each challenge file and the solution file must sit at its path with the same bytes (QED
+compares git blob ids it computes from the item's sealed inputs with those of the commit's trees).
+QED then publishes the item's own private verification: a public verification carries the same
+sealed attestation, and a log entry seals a publication record that binds the attestation's
+SHA-256 to the repository, the commit and each file's blob id (`GET /api/v1/verifications/{id}`
+shows it as `publication`). Nothing runs again. The theorem is listed under the repository's
+project, with the repository, commit, licence and notice on the page, and the reported
+contributors as reported credit. A reported GitHub login is claimed when its owner signs in to QED
+with GitHub. The client owns nothing it published. The attestation's subject still names the
+batch's source, `verification-requests`, and the item's private id.
+
+Each item of the batch status has `publication`: null until requested, then `state`, `reason`,
+`message`, `repository`, `commit`, `requested_at`, `licence`, `theorem` and `verification_id`.
+An item has one publication in progress or done at a time; one refused at a source may be
+published again from another. A source refused because GitHub did not show the repository or the
+commit (`repository_not_found`, `repository_moved`, `commit_not_found`,
+`commit_not_on_branch_or_tag`) is checked again when a client asks for it again.
+
+| `state` | Meaning |
+| --- | --- |
+| `checking_source` | QED has not compared the item with the repository yet |
+| `source_unavailable` | QED could not read the repository at that commit; publish again to retry |
+| `source_refused` | `reason` is `repository_not_found`, `repository_moved`, `commit_not_found`, `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`, `repository_too_large`, `file_missing`, `file_differs` or `inputs_differ`, and `message` says which file or why; publish it from another source, or, for the first four, publish it again to have QED check again |
+| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (ADR 0021). Once QED has replayed the library, submit the item again in a new batch and publish the new item |
+| `not_listable` | The item's pass lists nothing under the listing rules (`reason` is its status), its run reused a module another private run compiled (`private_module_reused`), or the source asked for its theorem to be withdrawn (`withdrawn`) |
+| `published` | QED lists the theorem at `theorem`; `verification_id` is the public verification |
+| `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
+| `withdrawing`, `withdrawn` | The source asked for a withdrawal |
+
+A withdrawal hides the theorem once every client that published the same files withdrew them.
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `bad_request` | The source or item list is malformed, or names a key the batch lacks |
+| `401` | `verification_authentication_required` | No current `qedv_` credential |
+| `404` | `not_found` | The batch is another client's |
+| `409` | `publication_not_eligible` | A named item did not finish, did not pass, passed with another polarity or is no pair; the message names it |
+| `409` | `publication_source_conflict` | An item was already requested from another repository or commit |
+| `409` | `publication_missing` | A withdrawal names an item that was never requested |
+
+```sh
+qed publish --batch <batch-id> --repository https://github.com/<owner>/<repo> --commit <sha> --json
+```
 
 Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
 items, an explicit environment ID and an input per item. A same-name pair checks exactly one
@@ -70,6 +145,48 @@ The credential ID (not the token) is written to stderr; revoke it with
 `qed-worker revoke-verification-token <id>` when the allocation is no longer needed.
 Issue credentials only once every replica and the worker have converged on the compatible
 admission release and its migrations, including during rollbacks.
+
+## Checked Lean packages
+
+Public dependency lookup requires a pinned source commit and toolchain manifest digest.
+`GET /api/v1/packages/resolve`
+takes `repository` (canonical HTTPS repository key without the scheme), `commit` (40 lowercase
+hexadecimal digits), `subdirectory` (empty for the root), `toolchain_manifest_sha256`, optional
+`build_profile_sha256` and optional `limit` (1 to 64). The profile filter is exact and applies
+before the result limit. Each admission names its exact build profile, manifest, Lake transport,
+finished run, attestation and signed log inclusion. An empty `admissions` array is a registry miss.
+When `ambiguous` is true, choose exact coordinates before fetching. `has_more` means more matching
+admissions exist than were returned.
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /api/v1/packages/{manifest}/{transport}/objects/{kind}` | Exact immutable object bytes |
+| `GET /api/v1/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}` | Stock Lake revision mapping (`file` is the full Git commit plus `.jsonl`) |
+| `GET /api/v1/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}` | Stock Lake archive (`file` is its 16-digit lowercase Lake content hash plus `.art`) |
+
+Use the manifest's package name for Lake's scope, and the returned `revision_endpoint` and
+`artifact_endpoint` as service prefixes. They are bound to the exact manifest and transport.
+The Lake hash is an index inside these coordinates. It does not replace the independently checked
+SHA-256 identity or the signed verification.
+
+Object kinds and the exact query fields each accepts:
+
+| Kind | Query fields |
+| --- | --- |
+| `manifest`, `source_tree`, `toolchain_manifest`, `build_profile`, `transport`, `mapping` | none |
+| `file` | `path` from the manifest |
+| `module_view` | `module` |
+| `archive` | `input_hash`, `lake_hash` (16 lowercase hexadecimal digits each) |
+| `coverage`, `synthetic_root` | `verification_id`, `attestation_sha256` |
+| `coverage_view` | `verification_id`, `attestation_sha256`, `observer` (lean or lean4lean), `target` |
+
+The service checks the full object's immutable provider version, length and SHA-256 before sending.
+Every successful object answer carries `X-QED-SHA256` and `Content-Length`. There is no range or
+provider redirect. Delivery is available only while the exact signed public admission and current
+source policy permit it; responses are marked `no-store`. A missing, disabled or busy service
+does not establish a proof verdict. Rebuild the pinned dependency from source on a miss.
+Verify the manifest, transport, coverage and public log evidence independently for use as checked
+dependencies. Stock Lake by itself does not do that verification.
 
 ## Drafts and published revisions
 
@@ -227,8 +344,8 @@ $ curl -s http://127.0.0.1:8791/api/v1/modules/bdd152043304d3b0f45616c988d6368b5
 
 `status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
 of the run accepted the module and they meet the kernel count of QED's listing rule, and
-`unchecked` when they replayed it on top of a library QED has not replayed (ADR 0021) or were fewer
-than the rule needs. A module is
+`unchecked` when they replayed it on top of a library whose replay by the same kernels the run does
+not name (ADR 0021, ADR 0048) or were fewer than the rule needs. A module is
 a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
 does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
 the record, and `verification.result` that run's own result; its kernels accepted the module
@@ -237,10 +354,12 @@ whatever the result. Without `lean_sha256` or `environment_image`, `find` matche
 `200` with `module: null` and an `answer` that says so. An environment QED does not have answers
 `422 unknown_environment`, so that a typo is not taken for a miss.
 
-`compiled.url` includes `verification_id` so it always names the bytes in that record, even when
-another run records the same key. `GET /api/v1/modules/{key}/compiled` without `verification_id`
-prefers the public record, else the client's own. With it, the request reads only the named
-record if it may see it, or gets `404`. The endpoint streams the file as stored, uncompressed, and checks it
+`GET /api/v1/modules/{key}` and `GET /api/v1/modules/{key}/compiled` both take optional
+`verification_id` (UUID). Without it they prefer the public record, else the client's own.
+With it they read only the named record if the request may see it, or get `404` without
+falling back to another record of the key. The metadata names that verification, attestation,
+and its exact `compiled.url`, even when another run records the same key. The compiled endpoint
+streams the file as stored, uncompressed, and checks it
 against its SHA-256 as it goes: a file that does not match ends in an error before its last
 chunk. `HEAD` answers with its size and reads nothing. The `ETag` is the SHA-256, quoted. One byte
 range resumes a download: `Range: bytes=1048576-` with `If-Range` set to the `ETag` answers `206`

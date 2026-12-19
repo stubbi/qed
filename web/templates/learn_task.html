@@ -1,0 +1,21 @@
+{% extends "layout.html" %}
+{% block root %}qed-learn{% endblock %}
+{% block root_attrs %} data-course="{{ slug }}" data-episode="{{ code }}"{% if let Some(href) = statements_episode %} data-statements="{{ href }}"{% endif %}{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
+    <div class="lr-page lr-alone">
+    <nav class="lr-top" aria-label="Episode">
+      <a href="{{ episode }}"><span aria-hidden="true">←&nbsp;</span>{{ code }} {{ episode_title }}</a>
+      <span>Task {{ t.n }} of {{ total }}</span>
+    </nav>
+    <div class="lr-task" id="task-{{ t.n }}" data-task="{{ t.id }}" data-kind="{{ t.kind }}" data-theorem="{{ t.theorem }}">
+      <h1><span class="lr-sq" aria-hidden="true" data-mark></span>{{ t.title }}</h1>
+      <p class="lr-meta"><span role="img" aria-label="{{ t.stars_label }}" data-stars>{{ t.stars }}</span><span data-solved hidden>Solved</span>{% if let Some(at) = at %}<a href="{{ at.1 }}">Shown in the video at {{ at.0 }}</a>{% endif %}</p>
+      <div class="lr-body">
+      {% include "parts/learn_task.html" %}
+      </div>
+      <p class="lr-cta" hidden data-then><a class="xp-btn" href="{{ then.1 }}">{{ then.0 }}</a></p>
+    </div>
+    </div>
+{% endblock %}
+{% block scripts %}<script src="{{ learn_js }}" defer></script>{% endblock %}

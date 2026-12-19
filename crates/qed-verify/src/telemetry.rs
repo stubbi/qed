@@ -12,10 +12,12 @@ pub struct StageArchiveSize {
     pub wire_bytes: u64,
 }
 
+pub use qed_core::package::StrictDependencyReadback;
+
 /// Additional intervals from the already-read Job and Pod status and the worker's API wait.
 /// Status intervals may span different clocks. Report only ordered, non-sentinel endpoints;
 /// these are observations, not a measurement of image pull or volume setup in isolation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KubernetesPodTiming {
     pub job_created_to_pod_created_ms: Option<u64>,
     pub pod_created_to_scheduled_ms: Option<u64>,
@@ -28,6 +30,9 @@ pub struct KubernetesPodTiming {
     pub log_follow_elapsed_ms: Option<u64>,
     /// From the end of log follow to observing terminal Pod status or reaching the deadline.
     pub terminal_status_poll_elapsed_ms: Option<u64>,
+    /// Present only for a selected exact dependency Job's validated terminal readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_dependency_readback: Option<StrictDependencyReadback>,
 }
 
 /// Why a reduced-memory counted replay must be retried at the full limit. Only the API's

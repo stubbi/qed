@@ -6,6 +6,8 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod batch;
+mod library_root;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -24,8 +26,41 @@ use tokio::sync::mpsc::Sender;
 
 use super::*;
 
+/// Objects in memory, the pre-signed URLs handed out, and the keys whose requests fail: each entry
+/// is a method and a key suffix, answered as the object store answered on 13 Dec 2026.
 #[derive(Default)]
-struct MemoryStaging(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<Vec<String>>);
+struct MemoryStaging(
+    Mutex<BTreeMap<String, Vec<u8>>>,
+    Mutex<Vec<String>>,
+    Mutex<Vec<(Method, &'static str)>>,
+);
+
+impl MemoryStaging {
+    fn fail(&self, method: Method, key_suffix: &'static str) {
+        self.2.lock().unwrap().push((method, key_suffix));
+    }
+
+    fn unavailable(&self, method: Method, key: &str) -> anyhow::Result<()> {
+        if self
+            .2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, suffix)| *m == method && key.ends_with(suffix))
+        {
+            return Err(object_store::Error::Generic {
+                store: "S3",
+                source: format!(
+                    "Error performing {method} {key}, after 10 retries - Server returned non-2xx \
+                     status code: 503 Service Unavailable"
+                )
+                .into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl Staging for MemoryStaging {
@@ -33,6 +68,7 @@ impl Staging for MemoryStaging {
         self.put_bytes(key, std::fs::read(file)?).await
     }
     async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.unavailable(Method::PUT, key)?;
         self.0.lock().unwrap().insert(key.into(), bytes);
         Ok(())
     }
@@ -42,6 +78,7 @@ impl Staging for MemoryStaging {
         Ok(b.len() as u64)
     }
     async fn get_bytes(&self, key: &str, max: u64) -> anyhow::Result<Vec<u8>> {
+        self.unavailable(Method::GET, key)?;
         let b = self
             .0
             .lock()
@@ -91,6 +128,15 @@ struct FakeCluster {
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
     deleted: Mutex<Vec<String>>,
+    /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
+    /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
+    simulate: Option<fn(&Path) -> i32>,
+    /// Run after a batch pod's supervisor with the batch's directory on the volume; a code it
+    /// gives is the pod's exit code instead.
+    after_batch: Option<fn(&Path) -> Option<i32>>,
+    /// Programs, each with a count of the step Jobs naming it in their command that end with
+    /// [`ended_with_128`] and no reason after they ran.
+    ends_128: Mutex<Vec<(String, usize)>>,
 }
 
 impl FakeCluster {
@@ -127,7 +173,10 @@ impl FakeCluster {
         .await
         {
             Ok(m) => (0, m),
-            Err(e) => (2, format!("qed-verify collect: {e}")),
+            Err(e) => (
+                qed_verify::collect::exit_code(&e),
+                format!("qed-verify collect: {e:#}"),
+            ),
         }
     }
 
@@ -239,6 +288,17 @@ impl Cluster for FakeCluster {
         let (code, text) =
             if j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] == "collect" {
                 self.run_collect(&vol, &pod["containers"][0]).await
+            } else if pod["containers"][0]["command"][1] == "batch" {
+                let (mut code, text) = match &self.runsc {
+                    Some(runsc) => runsc.run(&vol, pod),
+                    None => batch::supervise_without_sandbox(&vol, pod),
+                };
+                if let Some(after) = self.after_batch {
+                    code = after(&batch::batch_dir_on(&vol, pod)).unwrap_or(code);
+                }
+                (code, text)
+            } else if let Some(step) = self.simulate {
+                (step(&vol), String::new())
             } else {
                 self.run_step(&vol, pod)
             };
@@ -250,10 +310,29 @@ impl Cluster for FakeCluster {
             );
         }
         let _ = log.send(text.into_bytes()).await;
+        let ends_128 = self
+            .ends_128
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .any(|(program, left)| {
+                let named = pod["containers"][0]["command"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == program.as_str());
+                let ends = named && *left > 0;
+                *left -= usize::from(ends);
+                ends
+            });
         Ok(Ran {
-            outcome: Outcome {
-                exit_code: Some(code),
-                ..Default::default()
+            outcome: if ends_128 {
+                ended_with_128(None)
+            } else {
+                Outcome {
+                    exit_code: Some(code),
+                    ..Default::default()
+                }
             },
             node: None,
         })
@@ -310,6 +389,9 @@ fn setup_with(
         read_only,
         runsc,
         deleted: Mutex::new(vec![]),
+        simulate: None,
+        after_batch: None,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -323,6 +405,69 @@ fn setup_with(
         staging,
         dir,
     })
+}
+
+/// A cluster whose steps run no process ([`FakeCluster::simulate`]), so it needs no sandbox, and a
+/// run directory with empty `in` and `out`.
+fn setup_simulated(step: fn(&Path) -> i32) -> Setup {
+    setup_simulated_with(step, |_| {})
+}
+
+fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSettings)) -> Setup {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-da472352-af50-4719-a0fb-50cd092f0b58");
+    for sub in ["in", "out"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.join("in/QedSubmission.lean"),
+        b"theorem x : True := trivial\n",
+    )
+    .unwrap();
+    let staging = Arc::new(MemoryStaging::default());
+    let cluster = Arc::new(FakeCluster {
+        volumes: root.path().join("volumes"),
+        staging: staging.clone(),
+        jobs: Mutex::new(vec![]),
+        read_only: vec![],
+        runsc: None,
+        deleted: Mutex::new(vec![]),
+        simulate: Some(step),
+        after_batch: None,
+        ends_128: Mutex::default(),
+    });
+    let mut settings = spec::test_settings(&work);
+    settings.max_output_bytes = 1 << 20;
+    settings.chunk_bytes = 1 << 16;
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
+    Setup {
+        _root: root,
+        exec,
+        cluster,
+        staging,
+        dir,
+    }
+}
+
+/// A container that ended with exit code 128 and `reason`, as the executor reads the pod. On
+/// 15 Dec 2026 the cluster's runsc, release 20261012.0 under the systemd cgroup driver, reported
+/// memory kills so (google/gvisor#14905): containerd gives such an end the reason `Error`.
+fn ended_with_128(reason: Option<&str>) -> Outcome {
+    let mut terminated = serde_json::json!({"exitCode": 128});
+    if let Some(reason) = reason {
+        terminated["reason"] = reason.into();
+    }
+    let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!(
+        {"status": {"phase": "Failed", "containerStatuses": [{"name": "step", "ready": false,
+         "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": terminated}}]}}
+    ))
+    .unwrap();
+    cluster::outcome_of(&pod, 0, true)
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -602,6 +747,13 @@ struct HoldingCluster {
     /// Optional fixture: keep each step alive until the executor actually reads its node.
     await_readback: bool,
     readback: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// Review of #281, round 2: the first this many batch pods are made, then the API server does
+    /// not answer while their pods go on for a step's time.
+    lose_batches: Mutex<usize>,
+    /// The lost batch pods are lost to a refusal for room.
+    lose_for_room: Mutex<bool>,
+    /// The next step Jobs end with exit code 128, each with its reason ([`ended_with_128`]).
+    ends_128: Mutex<std::collections::VecDeque<Option<&'static str>>>,
 }
 
 impl HoldingCluster {
@@ -618,6 +770,9 @@ impl HoldingCluster {
             placement_calls: std::sync::atomic::AtomicUsize::new(0),
             await_readback: false,
             readback: Mutex::default(),
+            lose_batches: Mutex::new(0),
+            lose_for_room: Mutex::new(false),
+            ends_128: Mutex::default(),
         }
     }
 
@@ -666,7 +821,32 @@ impl Cluster for HoldingCluster {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
         self.made.lock().unwrap().insert(name.clone(), start);
-        let step = name.ends_with("-step");
+        // A batch pod takes a step's time.
+        let step = name.ends_with("-step") || name.ends_with("-batch");
+        let lost = name.ends_with("-batch") && {
+            let mut left = self.lose_batches.lock().unwrap();
+            let lost = *left > 0;
+            *left = left.saturating_sub(1);
+            lost
+        };
+        if lost {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.jobs.lock().unwrap().push(Held {
+                name,
+                start,
+                end: start + self.step,
+                job: serde_json::to_value(job)?,
+                fast_terminal_poll,
+            });
+            if *self.lose_for_room.lock().unwrap() {
+                return Err(crate::room::NoRoom::new(
+                    "no node had room for the step's pod",
+                    Duration::from_secs(60),
+                )
+                .into());
+            }
+            anyhow::bail!("the API server did not answer while the pod ran");
+        }
         if self.await_readback && step {
             let read = Arc::new(tokio::sync::Notify::new());
             self.readback
@@ -694,6 +874,11 @@ impl Cluster for HoldingCluster {
         } else {
             None
         };
+        let ends_128 = if step && !oom {
+            self.ends_128.lock().unwrap().pop_front()
+        } else {
+            None
+        };
         if let Some(code) = code {
             let _ = log
                 .send(format!("fixture exit {code}\n").into_bytes())
@@ -706,6 +891,8 @@ impl Cluster for HoldingCluster {
                     out_of_memory: Some(0),
                     ..Default::default()
                 }
+            } else if let Some(reason) = ends_128 {
+                ended_with_128(reason)
             } else {
                 Outcome {
                     exit_code: Some(code.unwrap_or(0)),
@@ -2356,6 +2543,171 @@ async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
     assert_eq!(cluster.jobs("step").len(), 3);
 }
 
+/// A library replay root's step that used all of the step memory runs once more with the memory
+/// the pipeline names for it, above the step memory and up to the run's (ADR 0048). A second
+/// overrun is reported at the larger limit.
+#[tokio::test]
+async fn a_step_runs_again_above_the_step_memory_when_its_command_asks() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    let more = |name: &str| Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &[name], &[], None)
+    };
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, log) = run(&exec, more("a")).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (None, Some(10 << 30))
+    );
+    assert!(
+        log.contains("[qed: the step used all of its 10240 MiB; it runs again with 16384 MiB]"),
+        "{log}"
+    );
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "16384Mi"]);
+
+    *cluster.out_of_memory.lock().unwrap() = 2;
+    let (o, _) = run(&exec, more("b")).await;
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (Some(16 << 30), Some(10 << 30))
+    );
+
+    // Without it, a step at the step memory runs once.
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, _) = run(&exec, step_in(&dir, &["c"], &[], None)).await;
+    assert_eq!(o.out_of_memory, Some(10 << 30));
+    assert_eq!(cluster.jobs("step").len(), 5);
+}
+
+/// The run's memory bounds the retry: its steps share one node and one budget (ADR 0024).
+#[tokio::test]
+async fn a_retry_above_the_step_memory_stays_within_the_runs_memory() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "12Gi".into();
+    });
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["a"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "12288Mi"]);
+}
+
+/// The executor of a library replay root's steps, at production's step memory and run memory.
+fn root_memory(cluster: Arc<HoldingCluster>) -> (tempfile::TempDir, KubeExecutor, PathBuf) {
+    holding(cluster, |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    })
+}
+
+/// A step with a memory retry whose container ended with exit code 128 and no reason, or
+/// containerd's generic `Error`, runs again with the most it may use, as after a memory kill: runsc
+/// 20261012.0 reports a memory kill so under the systemd cgroup driver. Nothing records that the
+/// step ran out of memory.
+#[tokio::test]
+async fn a_step_with_a_memory_retry_that_ended_with_128_runs_again_with_the_most() {
+    for reason in [None, Some("Error")] {
+        let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+        cluster.ends_128.lock().unwrap().push_back(reason);
+        let (_root, exec, dir) = root_memory(cluster.clone());
+        let cmd = Command {
+            retry_memory: Some(16 << 30),
+            ..step_in(&dir, &["a"], &[], None)
+        };
+        let (o, log) = run(&exec, cmd).await;
+        assert_eq!(o.exit_code, Some(0), "{reason:?}: {o:?}");
+        assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+        assert_eq!(o.ran_again_after_runtime_error_at, Some(10 << 30));
+        assert!(!o.runtime_error_exit);
+        assert!(!log.contains("used all of its"), "{log}");
+        assert!(
+            log.contains(
+                "[qed: the step ended with exit code 128 at 10240 MiB. 128 is the container \
+                 runtime's internal error code, which runsc 20261012.0 also gives a memory kill \
+                 under the systemd cgroup driver. It runs again with 16384 MiB]"
+            ),
+            "{log}"
+        );
+        let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+        assert_eq!(asked, ["10240Mi", "16384Mi"], "{reason:?}");
+        let timing = o.kubernetes_timing.as_ref().unwrap();
+        assert_eq!(timing.attempts[0].job_exit_code, Some(128));
+        assert_eq!(timing.attempts[0].job_out_of_memory, Some(false));
+        assert_eq!(timing.attempts[1].job_exit_code, Some(0));
+    }
+
+    // A measured step, below the step memory, runs again with the step memory.
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().push_back(None);
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    let (o, _) = run(&exec, step_in(&dir, &["a"], &[], Some(2 << 30))).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(o.ran_again_after_runtime_error_at, Some(2 << 30));
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["2048Mi", "14336Mi"]);
+}
+
+/// A retry that ends with 128 again is the step's end: exit code 128, which is no verdict, and
+/// never out of memory.
+#[tokio::test]
+async fn a_memory_retry_that_ends_with_128_again_ends_with_128() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().extend([None, None]);
+    let (_root, exec, dir) = root_memory(cluster.clone());
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["a"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+    assert!(o.runtime_error_exit && !o.ok());
+    assert_eq!(o.ran_again_after_runtime_error_at, Some(10 << 30));
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["10240Mi", "16384Mi"]);
+}
+
+/// Exit 128 of a step without a memory retry stays what it was: one Job, and exit code 128. So
+/// does a container that never started, which containerd reports as 128 with `StartError`: no
+/// process of the step used memory.
+#[tokio::test]
+async fn exit_128_without_a_memory_retry_or_from_a_start_error_runs_once() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    cluster.ends_128.lock().unwrap().push_back(None);
+    let (_root, exec, dir) = root_memory(cluster.clone());
+    let (o, _) = run(&exec, step_in(&dir, &["a"], &[], None)).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert_eq!((o.out_of_memory, o.ran_out_of_memory_at), (None, None));
+    assert_eq!(o.ran_again_after_runtime_error_at, None);
+    assert_eq!(cluster.jobs("step").len(), 1);
+
+    cluster
+        .ends_128
+        .lock()
+        .unwrap()
+        .push_back(Some("StartError"));
+    let cmd = Command {
+        retry_memory: Some(16 << 30),
+        ..step_in(&dir, &["b"], &[], None)
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!((o.exit_code, o.signal), (Some(128), None), "{o:?}");
+    assert!(!o.runtime_error_exit);
+    assert_eq!(cluster.jobs("step").len(), 2);
+}
+
 /// What a step writes only to its scratch directories is not copied back: no Job but its own.
 #[tokio::test]
 async fn a_step_with_only_scratch_to_write_copies_nothing_back() {
@@ -2507,10 +2859,11 @@ async fn outputs_over_the_limit_fault_the_step_and_a_failed_step_keeps_its_exit_
     std::fs::create_dir_all(d.join("out")).unwrap();
     let (o, _) = run(&s.exec, sh(d, "head -c 200000 /dev/zero > big")).await;
     assert_eq!(o.exit_code, Some(0));
+    assert!(o.copy_back_failed, "{o:?}");
     assert!(
         o.sandbox_error
             .as_deref()
-            .is_some_and(|e| e.contains("could not be collected")),
+            .is_some_and(|e| e.contains("a file may have at most")),
         "{o:?}"
     );
     let (o, _) = run(&s.exec, sh(d, "echo no; exit 1")).await;
@@ -2572,6 +2925,9 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         read_only: vec![],
         runsc: None,
         deleted: Mutex::new(vec![]),
+        simulate: None,
+        after_batch: None,
+        ends_128: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
@@ -2723,6 +3079,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
@@ -2865,6 +3222,19 @@ fn room_executor(
     KubeExecutor,
     PathBuf,
 ) {
+    room_executor_with(cluster, |_| {})
+}
+
+fn room_executor_with(
+    cluster: RoomCluster,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> (
+    tempfile::TempDir,
+    Arc<RoomCluster>,
+    Arc<MemoryStaging>,
+    KubeExecutor,
+    PathBuf,
+) {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -2876,8 +3246,9 @@ fn room_executor(
     std::fs::write(dir.join("in/a.txt"), b"x").unwrap();
     let cluster = Arc::new(cluster);
     let staging = Arc::new(MemoryStaging::default());
-    let exec =
-        KubeExecutor::with(cluster.clone(), staging.clone(), spec::test_settings(&work)).unwrap();
+    let mut settings = spec::test_settings(&work);
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     (root, cluster, staging, exec, dir)
 }
 
@@ -3029,6 +3400,41 @@ async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_e
     assert!(timings.attempts[1].job_elapsed_ms.is_some());
 }
 
+/// A retry with more than the step memory needs a node with that much free. Its refusal says how
+/// much, so that a library replay root counts it (ADR 0048); a retry within the step memory is
+/// refused as before.
+#[tokio::test]
+async fn a_refused_retry_above_the_step_memory_says_how_much() {
+    for (retry_memory, memory, marked) in [
+        (Some(16 << 30), None, Some(16 << 30)),
+        (None, Some(2 << 30), None),
+    ] {
+        let (_root, _, _, exec, dir) = room_executor_with(
+            RoomCluster {
+                refuse_jobs: Some("-0002-step"),
+                oom_first_step: true,
+                ..Default::default()
+            },
+            |s| {
+                s.step_memory = "10Gi".into();
+                s.run_memory = "20Gi".into();
+            },
+        );
+        let watched = crate::room::Watched::new(&exec);
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let cmd = Command {
+            retry_memory,
+            ..step_in(&dir, &["in"], &[], memory)
+        };
+        let error = watched.run(cmd, log).await.unwrap_err();
+        let refusal = watched.refused().unwrap();
+        assert_eq!(refusal.retry_memory, marked);
+        assert!(refusal.why.ends_with("-0002-step"), "{}", refusal.why);
+        let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
+        assert_eq!(timings.attempts.len(), 2);
+    }
+}
+
 /// Successful work does not count toward the limit on time refused for room.
 #[tokio::test]
 async fn a_collect_refusal_does_not_count_successful_step_time() {
@@ -3136,4 +3542,166 @@ async fn the_room_is_the_quota_less_what_ended_runs_left() {
     let (_root, _, _, exec, _) = room_executor(RoomCluster::default());
     let unlimited = exec.room(|| async { Ok(HashSet::new()) }).await.unwrap();
     assert_eq!(unlimited, None, "no quota, no limit");
+}
+
+/// A build as a simulated step: it writes its module and exits 0.
+fn writes_its_module(vol: &Path) -> i32 {
+    std::fs::create_dir_all(vol.join("out")).unwrap();
+    std::fs::write(vol.join("out/out.olean"), b"compiled").unwrap();
+    0
+}
+
+/// A build as a simulated step that Lean rejects: it writes a partial module and exits 1.
+fn fails_to_compile(vol: &Path) -> i32 {
+    writes_its_module(vol);
+    1
+}
+
+/// The tests that fail the staging bucket on purpose, one at a time, so that each reads only its
+/// own change of the process-wide counter.
+static STAGING_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Run da472352 on 13 Dec 2026: steps exited 0 while the object store answered 503. Wherever the
+/// copy back stops (the worker's plan, the collector's upload, the worker's download), the step is
+/// a fault, nothing it wrote reaches the run's directory, and the failure is counted by its cause.
+/// These run no sandbox.
+#[tokio::test]
+async fn outputs_the_object_store_lost_make_the_step_a_fault() {
+    for (method, key, cause) in [
+        (Method::PUT, "-out.plan", "storage"),
+        (Method::PUT, "-out/index", "storage"),
+        (Method::GET, "-out/000000", "storage"),
+    ] {
+        let _counter = STAGING_COUNTER.lock().await;
+        let setup = setup_simulated(writes_its_module);
+        setup.staging.fail(method.clone(), key);
+        let before = crate::metrics::staging_failures("out", cause);
+        let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+        assert_eq!(out.exit_code, Some(0), "{key}");
+        let why = out.sandbox_error.as_deref().unwrap_or_default();
+        assert!(why.contains("503"), "{method} {key}: {out:?}");
+        // The step ran; only the copy back failed, and the reason says so.
+        assert!(out.copy_back_failed, "{key}");
+        assert!(!out.ok(), "{key}");
+        assert!(out.special_files.is_empty(), "{key}");
+        assert!(!setup.dir.join("out/out.olean").exists(), "{key}");
+        assert!(
+            crate::metrics::staging_failures("out", cause) > before,
+            "{key}"
+        );
+        let attempt = &out.kubernetes_timing.unwrap().attempts[0];
+        let last = attempt.staging.last().unwrap();
+        assert_eq!(last.phase, StagingPhase::Out);
+        assert!(attempt.stage_out_archive.is_none(), "{key}");
+        // As in run da472352: with the plan not stored, no collect Job ran.
+        assert_eq!(last.collector.is_none(), key == "-out.plan", "{key}");
+    }
+}
+
+fn leaves_a_name_that_is_not_utf8(vol: &Path) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    writes_its_module(vol);
+    let name = std::ffi::OsStr::from_bytes(b"\xff");
+    std::fs::write(vol.join("out").join(name), b"x").unwrap();
+    0
+}
+
+/// `setup_simulated` allows 1 MiB a file.
+fn leaves_a_file_over_the_limit(vol: &Path) -> i32 {
+    writes_its_module(vol);
+    std::fs::write(vol.join("out/big"), vec![0u8; 2 << 20]).unwrap();
+    0
+}
+
+/// What a step leaves is the file's to decide: a name that is not UTF-8 or a file over the limit
+/// faults the step, and is counted as `outputs`, never as `storage` or `collector`, so that the
+/// alert on the staging bucket does not fire for a hostile proof.
+#[tokio::test]
+async fn outputs_the_collector_refuses_are_counted_as_the_steps() {
+    for step in [
+        leaves_a_name_that_is_not_utf8 as fn(&Path) -> i32,
+        leaves_a_file_over_the_limit,
+    ] {
+        let _counter = STAGING_COUNTER.lock().await;
+        let setup = setup_simulated(step);
+        let count = || {
+            ["outputs", "storage", "collector"].map(|c| crate::metrics::staging_failures("out", c))
+        };
+        let before = count();
+        let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.sandbox_error.is_some() && out.copy_back_failed,
+            "{out:?}"
+        );
+        assert!(!setup.dir.join("out/out.olean").exists());
+        let after = count();
+        assert_eq!(after[0], before[0] + 1, "outputs: {out:?}");
+        assert_eq!(after[1..], before[1..], "storage and collector: {out:?}");
+    }
+}
+
+/// A step that exited non-zero is judged by its exit code, and its outputs are not read: a copy
+/// back the object store lost does not fault it and is not counted.
+#[tokio::test]
+async fn outputs_lost_after_a_failed_step_are_not_counted() {
+    let _counter = STAGING_COUNTER.lock().await;
+    let setup = setup_simulated(fails_to_compile);
+    setup.staging.fail(Method::PUT, "-out.plan");
+    let before = crate::metrics::staging_failures("out", "storage");
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert_eq!(out.exit_code, Some(1));
+    assert!(out.sandbox_error.is_none(), "{out:?}");
+    assert!(!setup.dir.join("out/out.olean").exists());
+    assert_eq!(crate::metrics::staging_failures("out", "storage"), before);
+    let attempt = &out.kubernetes_timing.unwrap().attempts[0];
+    assert_eq!(
+        attempt.staging.last().map(|p| p.phase),
+        Some(StagingPhase::Out)
+    );
+}
+
+/// The copy back works: the module reaches the run's directory and nothing is counted.
+#[tokio::test]
+async fn outputs_collected_reach_the_run_directory() {
+    // Other tests count `other` failures at any time; only the tests holding this lock fail the
+    // bucket or the collector.
+    let _counter = STAGING_COUNTER.lock().await;
+    let setup = setup_simulated(writes_its_module);
+    let count =
+        || ["storage", "collector"].map(|cause| crate::metrics::staging_failures("out", cause));
+    let before = count();
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(
+        std::fs::read(setup.dir.join("out/out.olean")).unwrap(),
+        b"compiled"
+    );
+    assert!(out.special_files.is_empty());
+    assert!(
+        out.kubernetes_timing.unwrap().attempts[0]
+            .stage_out_archive
+            .is_some()
+    );
+    assert_eq!(count(), before);
+}
+
+fn leaves_a_fifo_for_its_module(vol: &Path) -> i32 {
+    std::fs::create_dir_all(vol.join("out")).unwrap();
+    let fifo = std::ffi::CString::new(vol.join("out/out.olean").to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    0
+}
+
+/// A FIFO the step leaves is listed and never made in the run's directory. The outcome names it, so
+/// that the pipeline rejects it as the file's doing and does not take it for a lost module.
+#[tokio::test]
+async fn a_fifo_the_step_leaves_is_named_and_never_made() {
+    let setup = setup_simulated(leaves_a_fifo_for_its_module);
+    let (out, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    let module = setup.dir.join("out/out.olean");
+    assert_eq!(out.special_files, std::slice::from_ref(&module));
+    assert!(module.symlink_metadata().is_err());
 }

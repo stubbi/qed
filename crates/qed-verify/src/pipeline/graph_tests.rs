@@ -22,7 +22,7 @@ const HOLD: Duration = Duration::from_millis(100);
 const BIN: &str = "/opt/graph-test/bin";
 
 /// What a command of [`Fake`] is, from its arguments.
-fn step_of(cmd: &Command) -> &'static str {
+pub(super) fn step_of(cmd: &Command) -> &'static str {
     let out = cmd
         .stdout_to
         .as_ref()
@@ -90,21 +90,42 @@ fn identity(name: &str) -> String {
 }
 
 /// How each step ends: an exit code, or [`OUT_OF_MEMORY`].
-type Script = fn(&str) -> i32;
+pub(super) type Script = fn(&str) -> i32;
 
 /// Ends a step as the Kubernetes executor reports a container the kernel killed for memory.
 const OUT_OF_MEMORY: i32 = -9;
 
+/// Ends a step as the Kubernetes executor reports one that exited 0 and whose outputs it could not
+/// copy back: nothing the step wrote reaches the run's directory. Run da472352 on 13 Dec 2026, when
+/// the object store answered 503.
+const OUTPUTS_NOT_COLLECTED: i32 = -503;
+
+/// Ends a step with exit 0 without the file it names after `-o`, as a file that ends its own
+/// compiler early with `IO.Process.exit 0` does.
+const EXITS_0_WITHOUT_OUTPUT: i32 = -1000;
+
+/// Ends a step with exit 0 and a link where the file it names after `-o` belongs.
+const LEAVES_A_LINK: i32 = -1001;
+
+/// Ends a step with exit 0 and a FIFO where the file it names after `-o` belongs, as the Kubernetes
+/// executor reports one: it lists the FIFO and never makes it.
+const LEAVES_A_FIFO: i32 = -1002;
+
+/// Why the Kubernetes executor could not copy back the outputs in run da472352.
+const NOT_COLLECTED: &str = "Generic S3 error: \
+     Error performing PUT https://staging.invalid/tmp/runs/r/qed-r-0004-out.plan in 62.5s, after \
+     10 retries - Server returned non-2xx status code: 503 Service Unavailable";
+
 /// Runs no process. Each command waits its [`holds`], writes the file a build names after `-o`,
 /// writes the exports (real ones where `exports` says so), and ends as `script` says.
-struct Fake {
-    places: usize,
-    script: Script,
-    exports: bool,
+pub(super) struct Fake {
+    pub(super) places: usize,
+    pub(super) script: Script,
+    pub(super) exports: bool,
     // When set, the capable kernel A runs out of memory in shared mode. Its standalone
     // second attempt has this exit status (or OUT_OF_MEMORY).
-    replay_fallback: Option<i32>,
-    commands: Mutex<Vec<Command>>,
+    pub(super) replay_fallback: Option<i32>,
+    pub(super) commands: Mutex<Vec<Command>>,
 }
 
 #[async_trait]
@@ -131,17 +152,6 @@ impl Executor for Fake {
             );
         }
         tokio::time::sleep(HOLD * holds(step)).await;
-        if let Some(i) = cmd.argv.iter().position(|a| a == "-o") {
-            std::fs::write(&cmd.argv[i + 1], b"compiled")?;
-        }
-        if let Some(p) = &cmd.stdout_to {
-            let text = match (self.exports, step) {
-                (true, "export:challenge") => identity("T"),
-                (true, _) => identity("S"),
-                (false, _) => "not an export\n".into(),
-            };
-            std::fs::write(p, text)?;
-        }
         let code = match (step, self.replay_fallback) {
             ("kernel:module-a", Some(second)) => {
                 if cmd.argv.first().is_some_and(|a| a == "/bin/sh") {
@@ -152,10 +162,54 @@ impl Executor for Fake {
             }
             _ => (self.script)(step),
         };
+        let writes = code != OUTPUTS_NOT_COLLECTED;
+        let output = cmd
+            .argv
+            .iter()
+            .position(|a| a == "-o")
+            .map(|i| PathBuf::from(&cmd.argv[i + 1]));
+        if let Some(o) = &output
+            && writes
+        {
+            match code {
+                EXITS_0_WITHOUT_OUTPUT | LEAVES_A_FIFO => {}
+                LEAVES_A_LINK => {
+                    let target = o.with_file_name("elsewhere");
+                    std::fs::write(&target, b"compiled")?;
+                    std::os::unix::fs::symlink(&target, o)?;
+                }
+                _ => std::fs::write(o, b"compiled")?,
+            }
+        }
+        if let Some(p) = &cmd.stdout_to
+            && writes
+        {
+            let text = match (self.exports, step) {
+                (true, "export:challenge") => identity("T"),
+                (true, _) => identity("S"),
+                (false, _) => "not an export\n".into(),
+            };
+            std::fs::write(p, text)?;
+        }
         Ok(match code {
             OUT_OF_MEMORY => Outcome {
                 signal: Some(9),
                 out_of_memory: Some(2 << 30),
+                ..Default::default()
+            },
+            OUTPUTS_NOT_COLLECTED => Outcome {
+                exit_code: Some(0),
+                sandbox_error: Some(NOT_COLLECTED.into()),
+                copy_back_failed: true,
+                ..Default::default()
+            },
+            EXITS_0_WITHOUT_OUTPUT | LEAVES_A_LINK => Outcome {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            LEAVES_A_FIFO => Outcome {
+                exit_code: Some(0),
+                special_files: output.into_iter().collect(),
                 ..Default::default()
             },
             code => Outcome {
@@ -240,7 +294,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
 
 /// A module-replay profile: two counted module kernels, an advisory export kernel and an advisory
 /// comparator, as v4.33.1 with a library has.
-fn environment(root: &Path) -> Environment {
+pub(super) fn environment(root: &Path) -> Environment {
     let toolchain_dir = root.join("lean");
     std::fs::create_dir_all(toolchain_dir.join("lib/lean")).unwrap();
     Environment {
@@ -254,6 +308,7 @@ fn environment(root: &Path) -> Environment {
         roots: vec![],
         exporter: PathBuf::from(format!("{BIN}/qed-export")),
         module_check: Some(PathBuf::from(format!("{BIN}/qed-modcheck"))),
+        module_check_parts: false,
         reference: root.join("reference.json"),
         kernel_profile: "test".into(),
         kernels: vec![
@@ -273,7 +328,7 @@ fn environment(root: &Path) -> Environment {
     }
 }
 
-fn pair() -> PairSpec {
+pub(super) fn pair() -> PairSpec {
     PairSpec {
         source: "graph-test".into(),
         external_id: "pair".into(),
@@ -427,6 +482,7 @@ async fn run_with_options(
         comparator_derive_canary,
         warm_placement_canary: false,
         pair_readers_prestage_canary,
+        library_replay: None,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -444,7 +500,7 @@ async fn run(places: usize, script: Script, exports: bool) -> Run {
 
 /// The attestation without what differs from one run to the next of the same pair: times, logs
 /// and resource use, and the seal over them.
-fn blanked(a: &Attestation) -> serde_json::Value {
+pub(super) fn blanked(a: &Attestation) -> serde_json::Value {
     let mut v = serde_json::to_value(a).unwrap();
     v["attestation_sha256"] = json!("");
     v["run"]["started_at"] = json!("");
@@ -464,27 +520,27 @@ fn blanked(a: &Attestation) -> serde_json::Value {
     v
 }
 
-fn all_exit_0(_: &str) -> i32 {
+pub(super) fn all_exit_0(_: &str) -> i32 {
     0
 }
 
-fn rejects_the_proof(step: &str) -> i32 {
+pub(super) fn rejects_the_proof(step: &str) -> i32 {
     i32::from(step == "build:solution")
 }
 
-fn rejects_the_modules(step: &str) -> i32 {
+pub(super) fn rejects_the_modules(step: &str) -> i32 {
     i32::from(step == "check:modules")
 }
 
-fn faults_the_challenges_export(step: &str) -> i32 {
+pub(super) fn faults_the_challenges_export(step: &str) -> i32 {
     if step == "export:challenge" { 2 } else { 0 }
 }
 
-fn a_module_kernel_rejects(step: &str) -> i32 {
+pub(super) fn a_module_kernel_rejects(step: &str) -> i32 {
     i32::from(step == "kernel:module-a")
 }
 
-fn the_export_kernel_runs_out_of_memory(step: &str) -> i32 {
+pub(super) fn the_export_kernel_runs_out_of_memory(step: &str) -> i32 {
     if step == "kernel:export-c" {
         OUT_OF_MEMORY
     } else {
@@ -764,6 +820,131 @@ async fn a_step_that_ran_out_of_memory_says_so() {
         RunResult::Pass,
         "an advisory kernel decides nothing"
     );
+}
+
+fn loses_what_the_first_two_steps_wrote(step: &str) -> i32 {
+    match step {
+        "export:challenge" | "build:solution" => OUTPUTS_NOT_COLLECTED,
+        _ => 0,
+    }
+}
+
+/// Run da472352 on 13 Dec 2026: the object store answered 503 while the challenge's export and the
+/// solution's build ran at once. Both exited 0, and the executor could not collect what either
+/// wrote. The build was recorded as a rejection of the proof, because its module was not there,
+/// and a correct proof failed. A step whose outputs were lost gave no verdict.
+#[tokio::test]
+async fn a_build_whose_outputs_were_not_collected_is_a_fault() {
+    for places in [1, 8] {
+        let r = run(places, loses_what_the_first_two_steps_wrote, true).await;
+        let build = r.step("build:solution");
+        assert_eq!(build.verdict, StepVerdict::Fault, "{}", build.reason);
+        assert_eq!(
+            build.reason,
+            format!("the step ran, but its outputs could not be copied back: {NOT_COLLECTED}")
+        );
+        assert!(!build.outputs.contains_key("olean_sha256"));
+        assert_eq!(r.verdict("export:challenge"), StepVerdict::Fault);
+        assert!(
+            r.attestation
+                .steps
+                .iter()
+                .all(|s| s.verdict != StepVerdict::Rejected),
+            "{:?}",
+            r.attestation.claim
+        );
+        assert_eq!(r.attestation.claim.result, RunResult::Fault);
+    }
+}
+
+fn loses_the_challenges_module(step: &str) -> i32 {
+    if step == "build:challenge" {
+        OUTPUTS_NOT_COLLECTED
+    } else {
+        0
+    }
+}
+
+/// The challenge's build already faults when its module cannot be sealed; it gives the reason the
+/// module is missing.
+#[tokio::test]
+async fn a_challenge_build_whose_outputs_were_not_collected_says_why() {
+    let r = run(8, loses_the_challenges_module, true).await;
+    let build = r.step("build:challenge:QedStatement");
+    assert_eq!(build.verdict, StepVerdict::Fault);
+    assert_eq!(
+        build.reason,
+        format!("the step ran, but its outputs could not be copied back: {NOT_COLLECTED}")
+    );
+    assert_eq!(r.attestation.claim.result, RunResult::Fault);
+}
+
+fn leaves_no_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        EXITS_0_WITHOUT_OUTPUT
+    } else {
+        0
+    }
+}
+
+/// A compiler that reports success and leaves no module said nothing about the proof. The file can
+/// cause this itself (`n21_exits_0_early`); a fault is retried and never becomes a pass.
+#[tokio::test]
+async fn a_build_that_exits_0_without_its_module_is_a_fault() {
+    let r = run(8, leaves_no_module, true).await;
+    let build = r.step("build:solution");
+    assert_eq!(build.verdict, StepVerdict::Fault, "{}", build.reason);
+    assert!(
+        build
+            .reason
+            .starts_with("the compiler reported success, but its module was not found"),
+        "{}",
+        build.reason
+    );
+    assert!(build.reason.ends_with("this is no verdict on the proof"));
+    for later in &ORDER[4..11] {
+        assert_eq!(r.verdict(later), StepVerdict::Skipped, "{later}");
+    }
+    assert_eq!(r.attestation.claim.result, RunResult::Fault);
+}
+
+fn leaves_a_link_for_its_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        LEAVES_A_LINK
+    } else {
+        0
+    }
+}
+
+fn leaves_a_fifo_for_its_module(step: &str) -> i32 {
+    if step == "build:solution" {
+        LEAVES_A_FIFO
+    } else {
+        0
+    }
+}
+
+/// What the file's own code can leave where its module belongs stays its rejection, locally and as
+/// the Kubernetes executor reports a FIFO it never made.
+#[tokio::test]
+async fn a_link_or_a_fifo_in_place_of_the_module_is_still_a_rejection() {
+    for (script, word) in [
+        (leaves_a_link_for_its_module as Script, "link"),
+        (leaves_a_fifo_for_its_module, "not a regular file"),
+    ] {
+        let r = run(8, script, true).await;
+        let build = r.step("build:solution");
+        assert_eq!(build.verdict, StepVerdict::Rejected, "{}", build.reason);
+        assert!(
+            build
+                .reason
+                .starts_with("the compiled module cannot be used: ")
+                && build.reason.contains(word),
+            "{}",
+            build.reason
+        );
+        assert_eq!(r.attestation.claim.result, RunResult::Fail);
+    }
 }
 
 /// Only the selected counted capable module uses the tier. If its executor returns full-limit
@@ -1166,6 +1347,7 @@ async fn kernels_run_at_once_in_their_places() {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let rec = Recorder::new(&ctx);
@@ -1205,4 +1387,212 @@ async fn kernels_run_at_once_in_their_places() {
     let skipped = args(true).await;
     assert!(skipped.iter().all(|s| s.verdict == StepVerdict::Skipped));
     assert_eq!(executor.commands.lock().unwrap().len(), ran);
+}
+
+/// A verdict of `S` for `T`, as the analysis would give it, with the universe parameters `own`
+/// read as `read_as` when they differ.
+fn verdict(own: &[&str], read_as: &[&str]) -> PairVerdict {
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    PairVerdict {
+        theorem: "S".into(),
+        polarity: "proof".into(),
+        axioms: vec![],
+        type_sha256: "aa".into(),
+        statement_sha256: "bb".into(),
+        target_statement_sha256: "bb".into(),
+        comparator_applicable: true,
+        universe_renaming: (own != read_as).then(|| analysis::UniverseRenaming {
+            own: names(own),
+            read_as: names(read_as),
+        }),
+    }
+}
+
+/// The analyze step records a renaming of universe parameters only when there is one, so the
+/// record of every other run stays as it was (ADR 0049).
+#[test]
+fn the_analysis_records_a_universe_renaming_only_when_there_is_one() {
+    let (mut out, mut log) = (BTreeMap::new(), Vec::new());
+    record_pair_verdict(&verdict(&["u"], &["u"]), "T", &mut out, &mut log);
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "S is a proof of T\ntype_sha256 aa\nstatement_sha256 bb\naxioms []\n"
+    );
+    assert_eq!(
+        out.keys().collect::<Vec<_>>(),
+        ["statement_sha256", "type_sha256"]
+    );
+    let (mut out, mut log) = (BTreeMap::new(), Vec::new());
+    record_pair_verdict(&verdict(&["u_1"], &["u"]), "T", &mut out, &mut log);
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "S is a proof of T\nuniverse parameters [\"u_1\"] read as the target's [\"u\"]\ntype_sha256 aa\nstatement_sha256 bb\naxioms []\n"
+    );
+    assert_eq!(
+        out["universe_parameters"],
+        json!({"own": ["u_1"], "read_as": ["u"]})
+    );
+}
+
+/// `S.{u_1} : Sort u_1 → Sort u_1`.
+fn polymorphic_solution() -> String {
+    r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"x"}}
+{"in":2,"str":{"pre":0,"str":"u_1"}}
+{"in":3,"str":{"pre":0,"str":"S"}}
+{"il":1,"param":2}
+{"ie":0,"sort":1}
+{"ie":1,"forallE":{"name":1,"type":0,"body":0,"binderInfo":"default"}}
+{"thm":{"name":3,"levelParams":[2],"type":1,"value":0,"all":[3]}}
+"#
+    .into()
+}
+
+/// [`comparator_command`] for [`pair`] with `verdict` and the solution export `solution`, under a
+/// comparator that counts or not.
+fn compare_step(root: &Path, counts: bool, verdict: &PairVerdict, solution: &str) -> CompareStep {
+    let mut env = environment(root);
+    env.comparator.as_mut().unwrap().counts = counts;
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: String::new(),
+        export_sha256: String::new(),
+        constants: Default::default(),
+    };
+    let executor = Fake {
+        places: 1,
+        script: all_exit_0,
+        exports: true,
+        replay_fallback: None,
+        commands: Mutex::default(),
+    };
+    let blobs = LocalBlobStore::new(root.join("blobs"));
+    let times = Times::default();
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("exports")).unwrap();
+    let (ch, sol) = (
+        work.join("exports/challenge.ndjson"),
+        work.join("exports/solution.ndjson"),
+    );
+    std::fs::write(&ch, identity("T")).unwrap();
+    std::fs::write(&sol, solution).unwrap();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256: String::new(),
+        executor: &executor,
+        blobs: &blobs,
+        observer: &times,
+        work,
+        run_id: "graph-test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
+        library_replay: None,
+        modules: None,
+    };
+    comparator_command(&ctx, &pair(), false, Some(verdict), &ch, &sol, &[]).unwrap()
+}
+
+/// The solution's export with the name `T`, and `T.helper` declared under it, as Lean adds
+/// `T.match_1` for a `match` in the target; with `declared`, `T` itself is declared too.
+fn under_the_target(declared: bool) -> String {
+    let mut text = identity("S")
+        + "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"T\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"helper\"}}\n{\"axiom\":{\"name\":5,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
+    if declared {
+        text += "{\"axiom\":{\"name\":4,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
+    }
+    text
+}
+
+/// A submission cannot switch off a comparator that counts. A copy for it that cannot be made
+/// (here because the solution's export already declares `T`, or because the copy cannot take the
+/// target's universe parameters) is a fault where it counts, and is not applicable only where it
+/// is advisory.
+#[test]
+fn a_counted_comparator_whose_copy_cannot_be_made_faults() {
+    for (solution, v, why) in [
+        (
+            under_the_target(true),
+            verdict(&[], &[]),
+            "already declares T",
+        ),
+        (
+            identity("S"),
+            verdict(&["u_1"], &["u"]),
+            "universe parameters",
+        ),
+    ] {
+        for counts in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            match (counts, compare_step(root.path(), counts, &v, &solution)) {
+                (true, CompareStep::Fault(m)) => assert!(m.contains(why), "{m}"),
+                (false, CompareStep::Unrun(m)) => {
+                    assert!(m.starts_with("not applicable") && m.contains(why), "{m}")
+                }
+                (_, CompareStep::Run(..)) => panic!("{why}, counts {counts}: ran"),
+                (_, CompareStep::Unrun(m) | CompareStep::Fault(m)) => {
+                    panic!("{why}, counts {counts}: {m}")
+                }
+            }
+        }
+    }
+}
+
+/// A name under the target, such as `T.match_1` for a `match` in the target's statement, does not
+/// stop the copy: the comparator runs, whether it counts or not.
+#[test]
+fn a_name_under_the_target_does_not_stop_the_comparator() {
+    for counts in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let step = compare_step(
+            root.path(),
+            counts,
+            &verdict(&[], &[]),
+            &under_the_target(false),
+        );
+        match step {
+            CompareStep::Run(..) => {}
+            CompareStep::Unrun(m) | CompareStep::Fault(m) => panic!("counts {counts}: {m}"),
+        }
+    }
+}
+
+/// The comparator step records the universe renaming its copy was made with (ADR 0049), whether
+/// it counts or not, and nothing more when there is none.
+#[test]
+fn the_comparator_records_the_universe_renaming_of_its_copy() {
+    for counts in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let renamed = compare_step(
+            root.path(),
+            counts,
+            &verdict(&["u_1"], &["u"]),
+            &polymorphic_solution(),
+        );
+        let CompareStep::Run(_, outputs) = renamed else {
+            panic!("the copy was not made")
+        };
+        assert_eq!(
+            outputs["universe_parameters"],
+            json!({"own": ["u_1"], "read_as": ["u"]})
+        );
+        let copy =
+            std::fs::read_to_string(root.path().join("work/exports/solution-as-target.ndjson"))
+                .unwrap();
+        assert!(copy.contains(r#""str":"u""#), "{copy}");
+        let root = tempfile::tempdir().unwrap();
+        let plain = compare_step(root.path(), counts, &verdict(&[], &[]), &identity("S"));
+        let CompareStep::Run(_, outputs) = plain else {
+            panic!("the copy was not made")
+        };
+        assert!(!outputs.contains_key("universe_parameters"));
+    }
 }

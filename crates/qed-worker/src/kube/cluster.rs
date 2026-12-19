@@ -11,7 +11,7 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, ResourceQuota};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
-use qed_verify::local::Outcome;
+use qed_verify::local::{Outcome, RUNTIME_ERROR_EXIT};
 use tokio::sync::mpsc::Sender;
 
 use crate::room::NoRoom;
@@ -101,6 +101,7 @@ const PATIENCE: Patience = Patience {
 };
 
 pub struct KubeCluster {
+    client: kube::Client,
     jobs: Api<Job>,
     pods: Api<Pod>,
     claims: Api<PersistentVolumeClaim>,
@@ -112,6 +113,7 @@ pub struct KubeCluster {
 impl KubeCluster {
     pub fn new(client: kube::Client, namespace: &str) -> KubeCluster {
         KubeCluster {
+            client: client.clone(),
             jobs: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
@@ -222,12 +224,51 @@ impl KubeCluster {
                 &mut observed,
                 fast_terminal_poll,
                 spread.as_ref(),
+                None,
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
         Ok(outcome)
     }
 
+    async fn wait_strict(
+        &self,
+        sent: &Job,
+        created: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let mut strict = super::strict_dependency::Readback::new(sent, created)?;
+        let name = sent
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("strict Job name missing"))?;
+        let mut observed = super::timing::Observed::default();
+        observed.job(created);
+        let spread = super::first_spread::Readback::new(sent, created);
+        let mut outcome = self
+            .wait_observed(
+                name,
+                wait,
+                log,
+                &mut observed,
+                fast_terminal_poll,
+                spread.as_ref(),
+                Some(&mut strict),
+            )
+            .await?;
+        let mut timing = observed.finish();
+        timing.strict_dependency_readback = strict.terminal;
+        outcome.kubernetes_pod_timing = Some(timing);
+        Ok(Ran {
+            outcome,
+            node: strict.node,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn wait_observed(
         &self,
         name: &str,
@@ -236,6 +277,7 @@ impl KubeCluster {
         observed: &mut super::timing::Observed,
         fast_terminal_poll: bool,
         spread: Option<&super::first_spread::Readback>,
+        mut strict: Option<&mut super::strict_dependency::Readback>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -258,11 +300,25 @@ impl KubeCluster {
             }
             // Read the Job first so a failure cannot take precedence over a stale Pod listing.
             // The newer Pod status can still supply the process exit and retained log.
-            let job_failure = self.jobs.get(name).await.ok().and_then(|job| {
+            let (job_failure, pod) = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
                 observed.job(&job);
-                Self::job_failed(&job)
-            });
-            match self.the_pod(name).await? {
+                (Self::job_failed(&job), pod)
+            } else {
+                let failed = self.jobs.get(name).await.ok().and_then(|job| {
+                    observed.job(&job);
+                    Self::job_failed(&job)
+                });
+                (failed, self.the_pod(name).await?)
+            };
+            match pod {
                 None => {
                     if started.elapsed() > self.patience.create
                         && let Some(why) = self.create_failure(name).await
@@ -356,6 +412,8 @@ impl KubeCluster {
         let log_started = Instant::now();
         let lp = LogParams {
             follow: true,
+            // A selected main-step result can be read only from the exact named container.
+            container: strict.as_ref().map(|_| "step".into()),
             ..Default::default()
         };
         // The API starts at the latest retained log file. Even a clean EOF cannot certify stdout
@@ -373,7 +431,20 @@ impl KubeCluster {
         let status_poll_started = Instant::now();
         let mut rapid_sleeps = 0;
         loop {
-            let p = self.pods.get(&pod_name).await?;
+            let p = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
+                observed.job(&job);
+                pod.ok_or_else(|| anyhow::anyhow!("strict dependency terminal Pod absent"))?
+            } else {
+                self.pods.get(&pod_name).await?
+            };
             observed.pod(&p);
             let phase = p
                 .status
@@ -383,11 +454,11 @@ impl KubeCluster {
             if phase == "Succeeded" || phase == "Failed" {
                 observed.terminal_status_poll_elapsed_ms =
                     Some(status_poll_started.elapsed().as_millis() as u64);
-                return Ok(outcome_of(
-                    &p,
-                    started.elapsed().as_millis() as u64,
-                    log_eof,
-                ));
+                let outcome = outcome_of(&p, started.elapsed().as_millis() as u64, log_eof);
+                if let Some(strict) = strict.as_deref_mut() {
+                    strict.finish(&p, &outcome)?;
+                }
+                return Ok(outcome);
             }
             if Instant::now() > deadline {
                 observed.terminal_status_poll_elapsed_ms =
@@ -706,7 +777,9 @@ fn start_failure(p: &Pod) -> Option<String> {
 }
 
 /// How a finished pod's container ended, from its status: exit code, or signal (`OOMKilled` is
-/// signal 9), or the pod's deadline. API log completeness remains unverified.
+/// signal 9), or the pod's deadline. Exit code 128 with no reason but `Error` is also the cluster's
+/// runtime's report of a memory kill (`RUNTIME_ERROR_EXIT`). API log completeness remains
+/// unverified.
 pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
     let term = pod
         .status
@@ -721,6 +794,12 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
         Some(t) => {
             let oom = t.reason.as_deref() == Some("OOMKilled");
             let signal = t.signal.or(if oom { Some(9) } else { None });
+            // containerd's reason for an exit code other than 0 is `Error`, unless it knows more.
+            // A task that never started also ends with 128, as `StartError`: no process of the
+            // step ran, so none used memory.
+            let runtime_error_exit = signal.is_none()
+                && t.exit_code == RUNTIME_ERROR_EXIT
+                && matches!(t.reason.as_deref(), None | Some("Error"));
             let container_wall_ms = (|| {
                 let start = t.started_at.as_ref()?.0;
                 let finish = t.finished_at.as_ref()?.0;
@@ -739,6 +818,7 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
                 },
                 signal,
                 out_of_memory: oom.then_some(0),
+                runtime_error_exit,
                 timed_out: deadline,
                 wall_ms,
                 container_wall_ms,
@@ -801,6 +881,32 @@ impl Cluster for KubeCluster {
             .create(&PostParams::default(), job)
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
+        if super::strict_dependency::selected(job) {
+            let result = self
+                .wait_strict(job, &created, wait, log, fast_terminal_poll)
+                .await;
+            // Do not delete a replacement Job by name after an ambiguous readback. An exact
+            // UID precondition is available from the server receipt; otherwise TTL/reaper own it.
+            if created.metadata.name.as_ref() == Some(&name)
+                && created.metadata.namespace == job.metadata.namespace
+                && let Some(uid) = created.metadata.uid.as_ref().filter(|uid| !uid.is_empty())
+            {
+                let dp = DeleteParams {
+                    propagation_policy: Some(PropagationPolicy::Background),
+                    preconditions: Some(kube::api::Preconditions {
+                        uid: Some(uid.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if let Err(e) = self.jobs.delete(&name, &dp).await
+                    && !gone(&e)
+                {
+                    tracing::warn!("could not delete an exact strict dependency Job");
+                }
+            }
+            return result;
+        }
         let out = self
             .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
             .await;
@@ -1500,6 +1606,7 @@ mod tests {
         )
         .unwrap();
         assert!(outcome_of(&late, 5, false).timed_out);
+        assert!(!o.runtime_error_exit);
         let bad: Pod = serde_json::from_value(json!({"status": {"phase": "Pending", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "CreateContainerConfigError", "message": "no such path"}}}]}}))
         .unwrap();
@@ -1508,6 +1615,46 @@ mod tests {
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "ContainerCreating"}}}]}}))
         .unwrap();
         assert_eq!(start_failure(&pulling), None);
+    }
+
+    /// runsc 20261012.0 under the systemd cgroup driver reports a memory kill as exit code 128
+    /// with containerd's generic reason, `Error` (google/gvisor#14905). Only such an end may be
+    /// one, and it stays exit code 128.
+    #[test]
+    fn exit_128_with_no_reason_but_error_may_be_a_memory_kill() {
+        let ended = |terminated: serde_json::Value| {
+            let pod: Pod =
+                serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
+                {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                 "state": {"terminated": terminated}}]}}))
+                .unwrap();
+            outcome_of(&pod, 5, true)
+        };
+        for t in [
+            json!({"exitCode": 128}),
+            json!({"exitCode": 128, "reason": "Error"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(o.runtime_error_exit && o.may_be_out_of_memory(), "{t}");
+            assert_eq!(
+                (o.exit_code, o.signal, o.out_of_memory),
+                (Some(128), None, None),
+                "{t}"
+            );
+        }
+        for t in [
+            json!({"exitCode": 128, "reason": "StartError"}),
+            json!({"exitCode": 128, "signal": 9}),
+            json!({"exitCode": 128, "reason": "ContainerCannotRun"}),
+            json!({"exitCode": 137, "reason": "Error"}),
+            json!({"exitCode": 1, "reason": "Error"}),
+            json!({"exitCode": 0, "reason": "Completed"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(!o.runtime_error_exit && !o.may_be_out_of_memory(), "{t}");
+        }
+        let oom = ended(json!({"exitCode": 137, "reason": "OOMKilled"}));
+        assert!(!oom.runtime_error_exit && oom.may_be_out_of_memory());
     }
 
     fn quick(api: axum::Router, placement: Duration) -> KubeCluster {

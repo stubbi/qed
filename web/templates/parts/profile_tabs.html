@@ -1,0 +1,5 @@
+        <nav class="pf-tabs" aria-label="Profile">
+          {%- for t in tabs %}
+          <a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}{% if let Some(n) = t.count %} <span class="pf-count">{{ n }}</span>{% endif %}</a>
+          {%- endfor %}
+        </nav>

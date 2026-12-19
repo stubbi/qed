@@ -1,14 +1,14 @@
 //! Running one verify job: candidate → run → steps → sealed attestation → recorded verdict.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::db::registry::CandidateInput;
-use qed_core::db::{jobs, record, registry, runs};
-use qed_core::run::{StepKind, StepRecord};
+use qed_core::db::{jobs, package_capture_retry, record, registry, runs};
+use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
 use qed_verify::reuse;
 use qed_verify::spec::Spec;
@@ -25,6 +25,17 @@ pub struct DbObserver {
     pool: PgPool,
     run: Uuid,
     seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
+}
+
+impl DbObserver {
+    /// The live record of run `run`.
+    pub fn new(pool: PgPool, run: Uuid) -> DbObserver {
+        DbObserver {
+            pool,
+            run,
+            seq: Default::default(),
+        }
+    }
 }
 
 #[async_trait]
@@ -104,6 +115,7 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
             uses: d.uses.clone(),
             sorry_in_statement: d.sorry_in_statement,
             sorry_in_proof: d.sorry_in_proof,
+            closure_sha256: d.closure_sha256.clone(),
         })
         .collect()
 }
@@ -113,6 +125,70 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 /// is tried again after a backoff until its attempts run out. A run the cluster had no room for is
 /// not recorded: its job waits for room without using an attempt.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
+    // Both futures are large; boxing keeps them off the caller's stack.
+    if let Some(key) = crate::pair_group::lead(app, job).await {
+        return Box::pin(crate::pair_group::run(app, job, key)).await;
+    }
+    Box::pin(run_alone(app, job)).await
+}
+
+/// A verify job as a run of its own.
+pub(crate) async fn run_alone(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
+    let Some(p) = prepare(app, job).await? else {
+        return Ok(());
+    };
+    // From here every error leaves the run abandoned; the job's failure records the candidate's
+    // state (`jobs::fail`).
+    let r = Box::pin(run_created(app, job, &p)).await;
+    if r.is_err() {
+        runs::abandon(&app.pool, p.run_id).await?;
+    }
+    r
+}
+
+/// A job's candidate and its environment, before a run is made for it.
+pub(crate) struct Inspected<'a> {
+    pub input: CandidateInput,
+    pub project_id: Option<Uuid>,
+    pub external_id: String,
+    pub spec: Spec,
+    pub env: &'a qed_verify::env::Environment,
+    pub reference: &'a qed_verify::env::Reference,
+    pub reference_sha256: &'a str,
+}
+
+/// A job's candidate, its environment and the run just made for it.
+pub(crate) struct Prepared<'a> {
+    pub input: CandidateInput,
+    pub project_id: Option<Uuid>,
+    pub external_id: String,
+    pub spec: Spec,
+    pub env: &'a qed_verify::env::Environment,
+    pub reference: &'a qed_verify::env::Reference,
+    pub reference_sha256: &'a str,
+    pub run_id: Uuid,
+}
+
+/// Read a verify job's candidate, choose its environment and make its run. `None` when the job
+/// ended without a run (its inputs changed, no environment serves it, or it is no longer
+/// wanted); the job is then complete or skipped, as before.
+pub(crate) async fn prepare<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+) -> anyhow::Result<Option<Prepared<'a>>> {
+    match inspect(app, job).await? {
+        Some(inspected) => create(app, job, inspected).await,
+        None => Ok(None),
+    }
+}
+
+/// Read a verify job's candidate and choose its environment, without making a run. `None` when
+/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted) or
+/// waits for its environment's library replay; the job is then complete, skipped or held.
+pub(crate) async fn inspect<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+) -> anyhow::Result<Option<Inspected<'a>>> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("a verify job names its candidate"))?
@@ -136,7 +212,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     };
     if input_generation != generation || state == "skipped" || state == "parked" {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     }
     let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
     if matches!(&spec, Spec::Source(_)) {
@@ -172,6 +248,10 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         ),
     };
     let Some((env, reference, reference_sha256)) = chosen else {
+        if job.payload.get("registry_capture_retry").is_some() {
+            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            return Ok(None);
+        }
         let have: Vec<&str> = app
             .environments
             .by_id
@@ -191,8 +271,54 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         };
         registry::skip_candidate_input(&app.pool, input, &why).await?;
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     };
+    // A run in a library image whose replay is pending would name no replay and list nothing
+    // (ADR 0048). The job waits for the replay without using an attempt.
+    if app.library_replay.as_ref().is_some_and(|rt| rt.holds(env)) {
+        if qed_core::db::library_replay::hold_job(&app.pool, job.id, &app.config.worker_id, &env.id)
+            .await?
+        {
+            tracing::debug!(job = %job.id, environment = %env.id,
+                "verify job held until the library replay of its environment ends");
+        }
+        return Ok(None);
+    }
+    if let Some(retry) = job.payload.get("registry_capture_retry") {
+        let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
+        if !allowed {
+            tracing::info!(job=%job.id, "registry recapture no longer authorized");
+            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(Inspected {
+        input,
+        project_id,
+        external_id,
+        spec,
+        env,
+        reference,
+        reference_sha256,
+    }))
+}
+
+/// Make the run of an inspected job. `None` when its inputs are no longer current; the job is
+/// then complete.
+pub(crate) async fn create<'a>(
+    app: &'a App,
+    job: &jobs::Job,
+    inspected: Inspected<'a>,
+) -> anyhow::Result<Option<Prepared<'a>>> {
+    let Inspected {
+        input,
+        project_id,
+        external_id,
+        spec,
+        env,
+        reference,
+        reference_sha256,
+    } = inspected;
     registry::upsert_environment(
         &app.pool,
         &registry::EnvironmentRow {
@@ -211,7 +337,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         .is_none()
     {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
-        return Ok(());
+        return Ok(None);
     }
     let run_id = Uuid::new_v4();
     let kind = match spec {
@@ -221,71 +347,43 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     runs::create_run(
         &app.pool,
         run_id,
-        Some(candidate_id),
+        Some(input.id),
         Some(job.id),
         kind,
         "qed",
         &env.id,
     )
     .await?;
-    // From here every error leaves the run abandoned; the job's failure records the candidate's
-    // state (`jobs::fail`).
-    let r = run_created(
-        app,
-        job,
+    Ok(Some(Prepared {
         input,
         project_id,
-        &external_id,
-        &spec,
+        external_id,
+        spec,
         env,
         reference,
         reference_sha256,
         run_id,
-    )
-    .await;
-    if r.is_err() {
-        runs::abandon(&app.pool, run_id).await?;
-    }
-    r
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_created(
+pub(crate) async fn run_created(
     app: &App,
     job: &jobs::Job,
-    input: CandidateInput,
-    project_id: Option<Uuid>,
-    external_id: &str,
-    spec: &Spec,
-    env: &qed_verify::env::Environment,
-    reference: &qed_verify::env::Reference,
-    reference_sha256: &str,
-    run_id: Uuid,
+    p: &Prepared<'_>,
 ) -> anyhow::Result<()> {
+    let (input, spec, env, reference, reference_sha256, run_id) = (
+        p.input,
+        &p.spec,
+        p.env,
+        p.reference,
+        p.reference_sha256,
+        p.run_id,
+    );
     let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let work = work_dir.path().to_path_buf();
-    // Renew the lease while the run goes on; if it is lost, nothing is written.
-    let lost = Arc::new(AtomicBool::new(false));
-    let hb = {
-        let pool = app.pool.clone();
-        let worker = app.config.worker_id.clone();
-        let lease = app.config.lease_secs;
-        let lost = lost.clone();
-        let id = job.id;
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64)).await;
-                match jobs::heartbeat(&pool, id, &worker, lease).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        lost.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Err(e) => tracing::warn!(error = %e, "lease renewal failed; retrying"),
-                }
-            }
-        })
-    };
+    // Renew the lease until the run's record is written; if it is lost, nothing is written. Every
+    // way out of this function stops the renewal, a panic included.
+    let lease = Leases::renew(app, &[job.id]);
     let observer = DbObserver {
         pool: app.pool.clone(),
         run: run_id,
@@ -307,8 +405,45 @@ async fn run_created(
         .await
         .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
         .unwrap_or(true);
-    let fast_terminal = app.config.allows_fast_terminal_poll_canary(env, spec);
-    let seed = if app.config.allows_early_reader_seed_canary(env, spec) {
+    // Private capture and trial selection is independent of caller input beyond the exact
+    // operator allowlist. Admission failure precedes any proof stage and leaves ordinary policy.
+    let base_capture = crate::dependency_base_capture::select(
+        &app.config,
+        &app.pool,
+        env,
+        spec,
+        input,
+        job.id,
+        run_id,
+    )
+    .await;
+    let selected_trial = crate::dependency_base_capture::select_trial(
+        &app.config,
+        &app.pool,
+        env,
+        spec,
+        input,
+        job.id,
+        run_id,
+    )
+    .await;
+    let admitted_trial = match selected_trial {
+        Some(selected) => {
+            match crate::dependency_trial::admit(app, selected, env, reference_sha256, spec, run_id)
+                .await
+            {
+                Ok(admitted) => Some(admitted),
+                Err(_) => {
+                    tracing::warn!(run = %run_id, "private dependency admission was not established; using ordinary verification");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let private_policy = base_capture.is_some() || admitted_trial.is_some();
+    let fast_terminal = !private_policy && app.config.allows_fast_terminal_poll_canary(env, spec);
+    let seed = if !private_policy && app.config.allows_early_reader_seed_canary(env, spec) {
         match spec {
             Spec::Pair(pair) => crate::kube::early_reader_seed::Seed::for_pair(&work, env, pair),
             _ => None,
@@ -316,7 +451,7 @@ async fn run_created(
     } else {
         None
     };
-    let spread = app.config.first_placement_spread.allows(env, spec);
+    let spread = !private_policy && app.config.first_placement_spread.allows(env, spec);
     let selected = app
         .kube
         .as_ref()
@@ -327,11 +462,29 @@ async fn run_created(
         None => app.executor.as_ref(),
     };
     let executor = crate::room::Watched::new(inner);
+    let guarded = private_policy.then(|| crate::dependency_trial::GuardedExecutor {
+        inner: &executor,
+        bundle: admitted_trial.as_ref().map(|trial| &trial.materialized),
+    });
+    let effective_executor: &dyn pipeline::Executor = match &guarded {
+        Some(guarded) => guarded,
+        None => &executor,
+    };
+    let effective_env = admitted_trial
+        .as_ref()
+        .map(|trial| &trial.environment)
+        .unwrap_or(env);
+    // The replay of the library image the run takes its compiled modules from (ADR 0048). A
+    // private trial runs in another environment and names none.
+    let library_replay = match private_policy {
+        false => crate::library_replay::named_set(app, env).await,
+        true => None,
+    };
     let ctx = Context {
-        env,
+        env: effective_env,
         reference,
         reference_sha256: reference_sha256.to_string(),
-        executor: &executor,
+        executor: effective_executor,
         blobs: app.blobs.as_ref(),
         observer: &observer,
         work: work.clone(),
@@ -340,37 +493,176 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
-        allow_shared_module_replay: app.config.shared_module_replay.allows(env, spec),
-        replay_memory_canary: app.kube.is_some()
+        allow_shared_module_replay: !private_policy
+            && app.config.shared_module_replay.allows(env, spec),
+        replay_memory_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_replay_memory_canary(env, spec),
-        stage_codec_canary: app.kube.is_some() && app.config.allows_stage_codec_canary(env, spec),
-        comparator_derive_canary: app.kube.is_some()
+        stage_codec_canary: !private_policy
+            && app.kube.is_some()
+            && app.config.allows_stage_codec_canary(env, spec),
+        comparator_derive_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_comparator_derive_canary(env, spec),
-        warm_placement_canary: app.kube.is_some()
+        warm_placement_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_warm_placement_canary(env, spec),
-        pair_readers_prestage_canary: app.kube.is_some()
+        pair_readers_prestage_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
+        library_replay,
         modules: module_registry
             .as_ref()
-            .filter(|_| !rechecks)
+            .filter(|_| !rechecks && !private_policy)
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
-    let out = match spec {
-        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
-        Spec::Project(p) => pipeline::run_project(&ctx, p).await,
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+    let registry_source = match (app.registry_packages.as_ref(), spec) {
+        (Some(runtime), Spec::Project(project)) => {
+            match runtime.select(&app.pool, input, project, env).await {
+                Ok(Some(rule)) => Some((runtime, rule)),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(run=%run_id, %error, "registry source selection unavailable; using ordinary verification");
+                    None
+                }
+            }
+        }
+        _ => None,
     };
-    hb.abort();
+    let out = match spec {
+        Spec::Pair(p) => {
+            if let Some(admitted) = &admitted_trial {
+                Box::pin(pipeline::run_pair_verified_dependencies(
+                    &ctx,
+                    p,
+                    &admitted.policy(),
+                ))
+                .await
+            } else if base_capture.is_some() {
+                Box::pin(pipeline::run_pair_capture_dependency_base(&ctx, p)).await
+            } else {
+                Box::pin(pipeline::run_pair(&ctx, p)).await
+            }
+        }
+        Spec::Project(p) => match registry_source {
+            Some((runtime, _)) => {
+                Box::pin(pipeline::run_registry_project(
+                    &ctx,
+                    p,
+                    runtime.profile(),
+                    runtime,
+                ))
+                .await
+            }
+            None => Box::pin(pipeline::run_project(&ctx, p)).await,
+        },
+        // A course draft's job asks for what the course's rules follow (ADR 0014).
+        Spec::Source(s) => {
+            let course = job.payload["course"].as_bool() == Some(true);
+            Box::pin(pipeline::run_source(&ctx, s, course)).await
+        }
+    };
     app.executor.finish(&work).await;
     if let Some(refusal) = executor.refused() {
         return wait_for_room(app, job, run_id, &refusal).await;
     }
     let out = out?;
-    if lost.load(Ordering::SeqCst) {
+    if lease.lost(0) {
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
     }
     let att = &out.attestation;
+    let record_intent = match &admitted_trial {
+        Some(trial) => {
+            trial.check_record(&out)?;
+            record::RecordIntent::PrivateDependencyTrial {
+                owner_id: trial.owner(),
+                job_id: job.id,
+                expected: out.dependency_record.as_ref(),
+            }
+        }
+        None => match base_capture {
+            Some(owner_id) => record::RecordIntent::PrivateBaseCapture {
+                owner_id,
+                job_id: job.id,
+            },
+            None => record::RecordIntent::Ordinary,
+        },
+    };
+    let (recorded, marker) =
+        record_run(app, job, p, &out, record_intent, registry_source, started).await?;
+    // The job is done, or queued again after a fault and maybe claimed anew: renew it no more.
+    drop(lease);
+    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
+    // The immutable registry capture is a separate post-verdict operation. No
+    // storage or admission error changes a project's ordinary recorded result.
+    if let (Some((runtime, rule)), Some(capture)) = (registry_source, &out.registry_package) {
+        let stored = runtime
+            .store_verified_capture(
+                &app.pool,
+                input,
+                recorded.verification_id,
+                run_id,
+                att,
+                rule,
+                capture,
+                &work,
+            )
+            .await;
+        if let Err(error) = &stored {
+            tracing::warn!(run=%run_id, %error, "public registry package capture could not be stored");
+        }
+        if let Some(marker) = marker {
+            crate::registry_retry::finish_marker(
+                app,
+                marker,
+                recorded.verification_id,
+                stored.is_ok(),
+            )
+            .await;
+        }
+    }
+    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
+    // reuse: storing them can neither delay the verdict nor cost the job its lease.
+    let n = if base_capture.is_some() && att.claim.result != qed_core::run::RunResult::Pass {
+        0
+    } else {
+        record_reusable(app, &work, recorded.verification_id, att).await
+    };
+    if n > 0 {
+        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
+            Some(_) => "private",
+            None => "public",
+        };
+        crate::metrics::modules_recorded(visibility, n);
+    }
+    Ok(())
+}
+
+/// Record a finished run in one transaction: its attestation, its verdict and its log entry, and
+/// the end of its job, done or queued again after a fault. A selected registry source also leaves
+/// its capture marker in the same transaction. Nothing is written when the job's lease was lost.
+pub(crate) async fn record_run(
+    app: &App,
+    job: &jobs::Job,
+    p: &Prepared<'_>,
+    out: &RunOutput,
+    record_intent: record::RecordIntent<'_>,
+    registry_source: Option<(
+        &crate::registry_packages::RegistryRuntime,
+        &qed_core::package::RegistrySourceRule,
+    )>,
+    started: std::time::Instant,
+) -> anyhow::Result<(record::Recorded, Option<Uuid>)> {
+    let (input, project_id, external_id, env, run_id) = (
+        p.input,
+        p.project_id,
+        p.external_id.as_str(),
+        p.env,
+        p.run_id,
+    );
+    let att = &out.attestation;
+    record_intent.check_attestation(att)?;
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
@@ -378,8 +670,8 @@ async fn run_created(
         jobs::lock_running(&mut tx, job.id, &app.config.worker_id).await?,
         "the job's lease was lost before the result was recorded"
     );
-    let rows = declaration_rows(&out);
-    let recorded = record::record(
+    let rows = declaration_rows(out);
+    let recorded = record::record_with_intent(
         &mut tx,
         run_id,
         Some(input),
@@ -387,9 +679,61 @@ async fn run_created(
         att,
         &rows,
         &out.ancestry,
+        record_intent,
     )
     .await?;
-    let finished = if att.claim.result == qed_core::run::RunResult::Fault {
+    // A course draft's run always gets a graph row: the site takes a passing run without one for
+    // a run from before graphs and queues it again. A run that made no graph (its analysis did not
+    // finish) gets an empty one marked cut, which the course's rules read as a fault.
+    let course = job.payload["course"].as_bool() == Some(true);
+    match (&out.module_graph, course) {
+        (Some(g), _) => {
+            record::insert_module_graph(&mut tx, recorded.verification_id, g).await?;
+        }
+        (None, true) => {
+            let none = qed_core::learn_rules::ModuleGraph {
+                refs: Default::default(),
+                cut: true,
+            };
+            record::insert_module_graph(&mut tx, recorded.verification_id, &none).await?;
+        }
+        (None, false) => {}
+    }
+    // A durable marker commits with the ordinary proof. A savepoint isolates
+    // any capture bookkeeping error from the proof verdict itself.
+    let marker = match registry_source {
+        Some((runtime, rule)) if att.claim.result == RunResult::Pass && !att.claim.conditional => {
+            let materializing = out.registry_package.is_some();
+            let expected = if materializing {
+                StepVerdict::Ok
+            } else {
+                StepVerdict::Fault
+            };
+            if att
+                .steps
+                .iter()
+                .any(|s| s.name == "capture:registry-package" && !s.counts && s.verdict == expected)
+            {
+                crate::registry_retry::record_marker(
+                    &mut tx,
+                    runtime,
+                    package_capture_retry::CaptureAttempt {
+                        input,
+                        verification_id: recorded.verification_id,
+                        job_id: job.id,
+                        environment: &env.id,
+                        rule,
+                        materializing,
+                    },
+                )
+                .await
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let finished = if att.claim.result == RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {
         jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
@@ -403,33 +747,22 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
-    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
-    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
-    // reuse: storing them can neither delay the verdict nor cost the job its lease.
-    let n = record_reusable(app, &work, recorded.verification_id, att).await;
-    if n > 0 {
-        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
-            Some(_) => "private",
-            None => "public",
-        };
-        crate::metrics::modules_recorded(visibility, n);
-    }
-    Ok(())
+    Ok((recorded, marker))
 }
 
 /// A run's work directory, removed when the run is over, on every path out of it.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
-    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+    pub(crate) fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
         std::fs::create_dir_all(&path)?;
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok(WorkDir(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -440,13 +773,89 @@ impl Drop for WorkDir {
     }
 }
 
+/// The leases of jobs a worker runs, renewed every third of `QED_LEASE_SECS` until each job's own
+/// record is written or the job is back in the queue. A job whose lease is lost records nothing.
+/// Dropping it stops the renewal, on every way out of a run, a panic included: a job whose run
+/// ended without a record is then left to the lease expiry (`jobs::release_expired`), never held
+/// `running` by a renewal that outlives its run.
+pub(crate) struct Leases {
+    renewing: Arc<Mutex<Vec<Option<Uuid>>>>,
+    lost: Vec<Arc<AtomicBool>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Leases {
+    /// Renew the leases of the jobs `held`, from now on; job `k` is `held[k]`.
+    pub(crate) fn renew(app: &App, held: &[Uuid]) -> Leases {
+        let renewing = Arc::new(Mutex::new(
+            held.iter().copied().map(Some).collect::<Vec<_>>(),
+        ));
+        let lost: Vec<Arc<AtomicBool>> = held.iter().map(|_| Arc::default()).collect();
+        let pool = app.pool.clone();
+        let worker = app.config.worker_id.clone();
+        let lease = app.config.lease_secs;
+        let task = {
+            let renewing = renewing.clone();
+            let lost = lost.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs((lease / 3).max(1) as u64)).await;
+                    let ids: Vec<Option<Uuid>> =
+                        renewing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    for (k, id) in ids.into_iter().enumerate() {
+                        let Some(id) = id else { continue };
+                        if lost[k].load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match jobs::heartbeat(&pool, id, &worker, lease).await {
+                            Ok(true) => {}
+                            Ok(false) => lost[k].store(true, Ordering::SeqCst),
+                            Err(e) => {
+                                tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        Leases {
+            renewing,
+            lost,
+            task,
+        }
+    }
+
+    /// Whether job `k`'s lease was lost: another worker may hold the job.
+    pub(crate) fn lost(&self, k: usize) -> bool {
+        self.lost[k].load(Ordering::SeqCst)
+    }
+
+    /// Job `k`'s record is written, or the job went back: its lease is no longer renewed.
+    pub(crate) fn done(&self, k: usize) {
+        if let Some(slot) = self
+            .renewing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(k)
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for Leases {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Store each module a run built and record it, one module at a time, each in a transaction of
 /// its own, after the verification they come from is recorded. Storing takes at most
 /// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Uploads
 /// and the whole database attempt use the remaining budget. PostgreSQL also bounds the insert
 /// and commit with transaction-local statement timeouts. Only confirmed commits are counted;
 /// an interrupted or failed attempt closes its connection without returning it to the pool.
-async fn record_reusable(
+pub(crate) async fn record_reusable(
     app: &App,
     work: &Path,
     verification: Uuid,
@@ -593,7 +1002,7 @@ async fn cache_statement_timeout(
 /// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
 /// abandoned and no attempt is used. The job ends if the next backoff would exhaust
 /// `QED_ROOM_WAIT_SECS`, and its candidate is a fault that says why (`jobs::wait_for_room`).
-async fn wait_for_room(
+pub(crate) async fn wait_for_room(
     app: &App,
     job: &jobs::Job,
     run: Uuid,
@@ -689,6 +1098,77 @@ mod tests {
         fn host(&self) -> String {
             "host".into()
         }
+    }
+
+    /// Panics in its first step, as a bug in the worker might.
+    struct Panics;
+
+    #[async_trait]
+    impl qed_verify::pipeline::Executor for Panics {
+        async fn run(
+            &self,
+            _cmd: Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Outcome> {
+            panic!("a step's executor panicked")
+        }
+        fn sandbox(&self) -> String {
+            "panics".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// A run that panics stops renewing its job's lease, so the job does not stay `running` while
+    /// the worker lives: the lease runs out, and the job goes back to the queue as an
+    /// interruption, its run abandoned and its candidate queued.
+    #[tokio::test]
+    async fn a_run_that_panics_lets_its_lease_run_out() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Panics), None, "M=1");
+        // Renewed every second, a lease of 3 s would never run out.
+        app.config.lease_secs = 3;
+        let app = Arc::new(app);
+        let (candidate, id) = crate::testing::pair(&pool, "pair").await;
+        let job = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.id, id);
+        let ran = {
+            let app = app.clone();
+            tokio::spawn(async move { run(&app, &job).await })
+        };
+        assert!(ran.await.unwrap_err().is_panic());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(jobs::release_expired(&pool).await.unwrap(), 1);
+        let (state, attempts, interruptions): (String, i32, i32) =
+            sqlx::query_as("select state, attempts, interruptions from jobs where id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((state.as_str(), attempts, interruptions), ("queued", 0, 1));
+        let runs: Vec<String> = sqlx::query_scalar("select state from runs where job_id = $1")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, ["abandoned"]);
+        let cand: String = sqlx::query_scalar("select state from candidates where id = $1")
+            .bind(candidate)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cand, "queued");
     }
 
     /// A run the cluster has no room for records no verdict and no fault: its job goes back to

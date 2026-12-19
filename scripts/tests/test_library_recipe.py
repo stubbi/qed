@@ -184,7 +184,7 @@ class VerifierOptLayoutTests(unittest.TestCase):
                 self.assertNotIn("/opt", ins, f"the final stage changes /opt another way: {ins}")
         self.assertEqual(tops, CLOUD_WORKER_OPT_DIRS)
 
-    def test_environment_paths_are_under_the_mounted_directories(self):
+    def test_environment_paths_are_delivered_by_the_final_image(self):
         def strings(value):
             if isinstance(value, str):
                 yield value
@@ -197,9 +197,16 @@ class VerifierOptLayoutTests(unittest.TestCase):
         paths = [p for f in sorted((ROOT / "deploy/verify/environments").glob("*.json"))
                  for p in strings(json.loads(f.read_text())) if p.startswith("/")]
         self.assertTrue(paths)
+        # A directory being mounted does not imply that each of its configured
+        # tools was copied. Check the actual destinations as well as /opt layout.
+        instructions = final_stage_instructions((ROOT / "deploy/verify/Dockerfile").read_text())
+        destinations = [pathlib.PurePosixPath(shlex.split(ins)[-1]) for ins in instructions
+                        if ins.split(None, 1)[0].upper() in ("COPY", "ADD")]
         for path in paths:
             parts = path.split("/")
             self.assertTrue(parts[1] == "opt" and len(parts) > 3 and parts[2] in CLOUD_WORKER_OPT_DIRS, path)
+            self.assertTrue(any(pathlib.PurePosixPath(path).is_relative_to(dest) for dest in destinations),
+                            f"configured path is not copied into the verifier: {path}")
 
 
 if __name__ == "__main__":

@@ -212,3 +212,59 @@ async fn suggestions_complete_searches_and_names() {
         Some("public, max-age=30")
     );
 }
+
+/// Two projects with a theorem of one name: each suggestion says which project it is in, by the
+/// name the pages show.
+#[tokio::test]
+async fn theorem_suggestions_name_their_project() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    sqlx::query(
+        "do $$
+         declare pid uuid;
+         declare n text;
+         begin
+           -- A registered project keeps the operator's name; suggestions name its repository.
+           foreach n in array array['stubbi/qed-examples', 'stubbi/qed-examples/registry-client',
+                                    'leanprover-community/registered4'] loop
+             insert into projects (slug, source_id, name, fields, repo_key, repo_url)
+             select replace(n, '/', '-'), source_id,
+                    case when n like 'leanprover%' then 'Registered' else n end, fields,
+                    'github.com/' || n, 'https://github.com/' || n
+             from projects where slug = 'mathlib' returning id into pid;
+             insert into theorems (project_id, name, slug, title, fields, latest_declaration_id,
+                                   latest_verification_id, status, first_verified_at,
+                                   last_verified_at, search, visibility)
+             select pid, 'total_swap', replace(n, '/', '-') || '/total_swap', title, fields,
+                    latest_declaration_id, latest_verification_id, status, first_verified_at,
+                    last_verified_at, to_tsvector('simple', 'total swap'), visibility
+             from theorems where name = 'Nat.Prime.two_le' limit 1;
+           end loop;
+         end $$",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("three projects with one theorem name");
+    let a = app_seeded(&db.pool, |_| {}).await;
+    let v = json(&a, "/api/v1/suggest?q=total_sw").await;
+    let mut names: Vec<&str> = v["theorems"]
+        .as_array()
+        .expect("theorems")
+        .iter()
+        .filter(|t| t["name"] == "total_swap")
+        .map(|t| t["project_name"].as_str().unwrap_or_default())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "leanprover-community/registered4",
+            "stubbi/qed-examples",
+            "stubbi/qed-examples/registry-client"
+        ],
+        "{v}"
+    );
+}

@@ -77,6 +77,10 @@ struct ComparatorDeriveArgs {
     from: String,
     #[arg(long)]
     to: String,
+    /// The target's universe parameters, in order, when the theorem names its own otherwise
+    /// (ADR 0049).
+    #[arg(long = "universe")]
+    universes: Vec<String>,
     #[arg(last = true, required = true)]
     argv: Vec<String>,
 }
@@ -104,6 +108,7 @@ impl ComparatorDeriveArgs {
             },
             &self.from,
             &self.to,
+            &self.universes,
             &self.renamed,
             &Identity {
                 sha256: self.renamed_sha256.clone(),
@@ -149,6 +154,21 @@ enum Cmd {
         #[arg(long, default_value = "bwrap")]
         sandbox: String,
     },
+    /// Inventory the installed, frozen Lean release for registry use during the image build.
+    ToolchainManifest {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        release: String,
+        #[arg(long)]
+        distribution_sha256: String,
+        #[arg(long)]
+        os: String,
+        #[arg(long)]
+        architecture: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Print the deterministic input fingerprint of a pair spec without running it.
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
@@ -167,6 +187,23 @@ enum Cmd {
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
+    /// Run the members of one batch of a pair group, one after another, each in a sandbox of its
+    /// own, and write their report (what a batch pod runs; ADR 0046).
+    #[command(hide = true)]
+    Batch {
+        /// The plan the worker wrote.
+        #[arg(long)]
+        plan: PathBuf,
+        /// The plan's SHA-256, from the worker; a plan with other bytes runs nothing.
+        #[arg(long)]
+        plan_sha256: String,
+        /// An empty directory that every member's sandbox hides, for the report and the logs.
+        #[arg(long)]
+        report: PathBuf,
+        /// Seconds the batch may take; a member starts only with its whole limit left.
+        #[arg(long)]
+        seconds: u64,
+    },
     /// Move a run's files into or out of its volume, as a plan from the worker says (what a
     /// `collect` Job runs; docs/verification.md, "Kubernetes").
     #[command(hide = true)]
@@ -266,12 +303,13 @@ async fn run(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
+        library_replay: None,
         modules: None,
     };
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
-        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s, false).await,
     };
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
@@ -307,6 +345,69 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
             unreachable!("handled before the runtime starts")
         }
+        Cmd::ToolchainManifest {
+            root,
+            release,
+            distribution_sha256,
+            os,
+            architecture,
+            out,
+        } => {
+            use std::io::Write as _;
+            let manifest = qed_verify::registry_toolchain::capture(
+                &root,
+                &release,
+                qed_core::package::Platform {
+                    os,
+                    architecture,
+                    variant: String::new(),
+                },
+                &distribution_sha256,
+            )?;
+            let bytes = manifest.canonical_bytes()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)?
+                .write_all(&bytes)?;
+            println!(
+                "{} {} modules {} bytes",
+                manifest.digest()?,
+                manifest.modules().len(),
+                bytes.len()
+            );
+        }
+        Cmd::Batch {
+            plan: plan_file,
+            plan_sha256,
+            report,
+            seconds,
+        } => {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let bytes = qed_verify::local::read_capped(
+                &plan_file,
+                qed_verify::batch::MAX_PLAN_BYTES as u64 + 1,
+            )?;
+            anyhow::ensure!(
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)) == plan_sha256,
+                "the batch plan does not have the SHA-256 the worker named; nothing was run"
+            );
+            let plan = qed_verify::batch::Plan::parse(&bytes)?;
+            // The members always run in nested sandboxes: the report names the sandbox, and the
+            // worker reads no report of another.
+            let done = tokio::task::spawn_blocking(move || {
+                qed_verify::batch::supervise(
+                    &plan,
+                    &plan_sha256,
+                    Sandbox::Nested,
+                    &report,
+                    &[plan_file.as_path()],
+                    until,
+                )
+            })
+            .await??;
+            println!("{} members", done.members.len());
+        }
         Cmd::Collect {
             plan,
             plan_sha256,
@@ -314,9 +415,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             scratch,
         } => {
             let http = qed_verify::collect::ReqwestHttp::new()?;
-            let done =
-                qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await?;
-            println!("{done}");
+            match qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await {
+                Ok(done) => println!("{done}"),
+                // The exit code tells the worker what failed (`collect::Failure`).
+                Err(e) => {
+                    eprintln!("qed-verify collect: {e:#}");
+                    std::process::exit(qed_verify::collect::exit_code(&e));
+                }
+            }
         }
         Cmd::EnvReplay {
             env,
@@ -352,6 +458,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 comparator_derive_canary: false,
                 warm_placement_canary: false,
                 pair_readers_prestage_canary: false,
+                library_replay: None,
                 modules: None,
             };
             let roots = if roots.is_empty() {
@@ -434,10 +541,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 scratch: vec![],
                 prestage: None,
                 memory: None,
+                retry_memory: None,
                 replay_memory_canary: false,
                 replay_retry_deadline: None,
                 stage_codec_canary: false,
                 warm_placement_canary: false,
+                strict_dependency_readback: false,
+                hide: vec![],
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

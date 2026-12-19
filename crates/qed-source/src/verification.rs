@@ -132,6 +132,116 @@ pub enum Origin {
     },
 }
 
+/// A public source of published items: a GitHub repository at a commit (ADR 0045).
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSource {
+    /// `https://github.com/<owner>/<repo>`, without `.git` or a trailing slash.
+    pub repository: String,
+    /// The full commit: 40 lowercase hexadecimal digits.
+    pub commit: String,
+}
+
+/// A request to publish items of a batch from a public source.
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRequest {
+    pub source: PublicSource,
+    /// Keys of the batch's items. Omit for every item that can be published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<String>>,
+}
+
+/// A source's request, relayed by the client, to withdraw published items.
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalRequest {
+    pub items: Vec<String>,
+    /// Why, in 1 to 500 characters: kept with the request, never shown on a public page.
+    pub reason: String,
+}
+
+/// A GitHub login: 1 to 39 letters, digits and single hyphens, not at either end.
+fn github_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+}
+
+impl PublicSource {
+    /// The owner and repository of a GitHub repository address, as written.
+    pub fn github(&self) -> Option<(&str, &str)> {
+        let (owner, repo) = self
+            .repository
+            .strip_prefix("https://github.com/")?
+            .split_once('/')?;
+        let repo_ok = !repo.is_empty()
+            && repo.len() <= 100
+            && repo != "."
+            && repo != ".."
+            && !repo.ends_with(".git")
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        (github_login(owner) && repo_ok).then_some((owner, repo))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.github().is_some(),
+            "source.repository must be https://github.com/<owner>/<repository>, without .git or a trailing slash"
+        );
+        ensure!(
+            commit(&self.commit),
+            "source.commit must be the full commit: 40 lowercase hexadecimal digits"
+        );
+        Ok(())
+    }
+}
+
+fn item_keys(items: &[String]) -> Result<()> {
+    ensure!(
+        !items.is_empty() && items.len() <= MAX_ITEMS,
+        "items names 1 to {MAX_ITEMS} keys"
+    );
+    let mut seen = HashSet::new();
+    for key in items {
+        ensure!(
+            safe_key(key, 128) && seen.insert(key),
+            "invalid or duplicate item key: {key}"
+        );
+    }
+    Ok(())
+}
+
+impl PublicationRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.source.validate()?;
+        if let Some(items) = &self.items {
+            item_keys(items)?;
+        }
+        Ok(())
+    }
+}
+
+impl WithdrawalRequest {
+    pub fn validate(&self) -> Result<()> {
+        item_keys(&self.items)?;
+        let n = self.reason.chars().count();
+        ensure!(
+            (1..=500).contains(&n) && !self.reason.chars().any(char::is_control),
+            "reason is 1 to 500 characters on one line"
+        );
+        Ok(())
+    }
+}
+
 fn safe_key(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
@@ -516,6 +626,62 @@ mod tests {
             theorems: vec!["x".into()],
         };
         batch.validate().unwrap();
+    }
+
+    #[test]
+    fn a_publication_names_one_github_repository_at_a_full_commit() {
+        let good = PublicationRequest {
+            source: PublicSource {
+                repository: "https://github.com/lefttosolve2/open-math-agents".into(),
+                commit: "4481251".to_string() + &"0".repeat(33),
+            },
+            items: None,
+        };
+        good.validate().unwrap();
+        assert_eq!(
+            good.source.github(),
+            Some(("lefttosolve2", "open-math-agents"))
+        );
+        for repository in [
+            "https://github.com/owner/repo.git",
+            "https://github.com/owner/repo/",
+            "https://github.com/owner",
+            "https://github.com/owner/repo/tree/main",
+            "http://github.com/owner/repo",
+            "https://gitlab.com/owner/repo",
+            "https://github.com/-owner/repo",
+            "https://github.com/owner/..",
+        ] {
+            let mut bad = good.clone();
+            bad.source.repository = repository.into();
+            assert!(bad.validate().is_err(), "{repository}");
+        }
+        let mut short = good.clone();
+        short.source.commit = "4481251".into();
+        assert!(short.validate().is_err());
+        let mut twice = good.clone();
+        twice.items = Some(vec!["a".into(), "a".into()]);
+        assert!(twice.validate().is_err());
+        let mut none = good;
+        none.items = Some(vec![]);
+        assert!(none.validate().is_err());
+        assert!(
+            serde_json::from_value::<PublicationRequest>(serde_json::json!({
+                "source": {"repository": "https://github.com/a/b", "commit": "a".repeat(40), "branch": "main"}
+            }))
+            .is_err()
+        );
+        let withdrawal = WithdrawalRequest {
+            items: vec!["a".into()],
+            reason: "The author asked for removal.".into(),
+        };
+        withdrawal.validate().unwrap();
+        let mut long = withdrawal.clone();
+        long.reason = "x".repeat(501);
+        assert!(long.validate().is_err());
+        let mut lines = withdrawal;
+        lines.reason = "a\nb".into();
+        assert!(lines.validate().is_err());
     }
 
     #[test]

@@ -25,6 +25,18 @@ REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (veri
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
+# The order in which scripts/smoke-image.sh starts its verifications, slowest first.
+SMOKE_ORDER = """project v4.33.1-core accepted
+project v4.33.1-core weaker
+pair v4.33.1-core
+project v4.36.0-core accepted
+project v4.36.0-core weaker
+pair v4.36.0-core
+project v4.33.1-core linked
+project v4.36.0-core linked
+wait
+"""
+
 MUTATIONS = [
     ("the repack ignores the old library signature", "scripts/build-library-image.sh",
      'cosign verify "${source_identity[@]}" "$source_library" >&2',
@@ -109,9 +121,15 @@ MUTATIONS = [
     ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
      "COPY --from=environments /opt/qed/environments /opt/qed/environments",
      "COPY --from=environments /opt/qed/environments /opt/qed-environments", "test_library_recipe"),
-    ("the verifier drops a directory of /opt the cloud worker mounts", "deploy/verify/Dockerfile",
+    ("the verifier drops a configured kernel from the mounted /opt tree", "deploy/verify/Dockerfile",
      "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean",
      "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /usr/local/bin/qed-lean4lean", "test_library_recipe"),
+    ("the verifier image omits the Lean import observer", "deploy/verify/Dockerfile",
+     "COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report",
+     "", "test_view_report_wiring"),
+    ("the verifier image omits the Lean4Lean import observer", "deploy/verify/Dockerfile",
+     "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report",
+     "", "test_view_report_wiring"),
     ("an environment names a tool outside the mounted /opt directories", "deploy/verify/environments/env-v4.33.1-core.json",
      '"/opt/lean4lean/v4.33.1/bin/qed-lean4lean"', '"/usr/local/bin/qed-lean4lean"', "test_library_recipe"),
     ("the image build stops comparing qed-leanchecker with leanchecker", "deploy/lean/build.sh",
@@ -242,9 +260,10 @@ MUTATIONS = [
      'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
     ("the choice of images compares with a failed release", RELEASE,
      '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
-    ("the hand-off sends images the release did not publish", IMAGES,
-     "          for name in $(jq -r 'keys[]' <<<\"$DIGESTS\"); do\n", "          for name in $IMAGES; do\n",
-     "test_pipeline"),
+    ("the hand-off normalizes ambiguous duplicate digest keys", IMAGES,
+     '            [[ "$digests" =~ $pattern ]]\n', "", "test_pipeline"),
+    ("the hand-off sends an incomplete release", IMAGES,
+     "          if (( missing != 0 )); then\n", "          if false; then\n", "test_pipeline"),
     # Production secrets
     ("the hand-off reads the dispatch key outside environment production", IMAGES,
      "    environment: production\n", "", "test_pipeline"),
@@ -253,8 +272,8 @@ MUTATIONS = [
      "        run: scripts/check-production.sh\n      - env:\n          KEY: ${{ secrets['DISPATCH_APP_PRIVATE_KEY'] }}\n        run: true\n",
      "test_pipeline"),
     ("the hand-off also runs off main", IMAGES,
-     "if: github.ref == 'refs/heads/main' && needs.publish-web.outputs.digests != ''",
-     "if: github.ref == 'refs/heads/main' || needs.publish-web.outputs.digests != ''", "test_pipeline"),
+     "github.ref == 'refs/heads/main' && always() && needs.release.result == 'success'",
+     "github.ref == 'refs/heads/main' || always() && needs.release.result == 'success'", "test_pipeline"),
     ("the dispatch token can write Cloud repository contents", IMAGES,
      "          permission-actions: write\n",
      "          permission-actions: write\n          permission-contents: write\n", "test_pipeline"),
@@ -285,6 +304,12 @@ MUTATIONS = [
      "if: steps.inputs.outputs.build == 'true' && matrix.image != 'verify' && github.event_name == 'push'",
      "if: always() && steps.inputs.outputs.build == 'true' && matrix.image != 'verify' && github.event_name == 'push'",
      "test_build_cache"),
+    ("the exporter silently omits unsafe constants from its declaration inventory", "deploy/lean/qed-export/QedExport.lean.in",
+     'initState env (if describeOut.isSome then ["--export-unsafe"] else [])',
+     'initState env []', "test_export_inventory"),
+    ("the project smoke no longer checks the unsafe declaration is unlisted", "scripts/smoke-image.sh",
+     '          if grep -Fq "\\"name\\": \\"Cmp.runtimeOnly\\"" /tmp/a.declarations.json; then exit 1; fi\n',
+     '', "test_export_inventory"),
     # The verify image's smoke test
     ("the smoke test judges verifications before they end", "scripts/smoke-image.sh",
      "project v4.36.0-core linked\nwait\n", "project v4.36.0-core linked\n", "test_smoke_image"),
@@ -294,6 +319,38 @@ MUTATIONS = [
      "  while (($(jobs -rp | wc -l) >= parallel)); do wait -n || true; done\n", "", "test_smoke_image"),
     ("the smoke test runs one verification at a time", "scripts/smoke-image.sh",
      'parallel="${SMOKE_JOBS:-$(nproc)}"', 'parallel=1', "test_smoke_image"),
+    ("the smoke test starts the slowest verification last", "scripts/smoke-image.sh",
+     SMOKE_ORDER, SMOKE_ORDER.replace("project v4.33.1-core accepted\n", "").replace(
+         "wait\n", "project v4.33.1-core accepted\nwait\n"), "test_smoke_image"),
+    ("the smoke test starts the slowest verification second", "scripts/smoke-image.sh",
+     SMOKE_ORDER, SMOKE_ORDER.replace("project v4.33.1-core accepted\nproject v4.33.1-core weaker\n",
+                                      "project v4.33.1-core weaker\nproject v4.33.1-core accepted\n"),
+     "test_smoke_image"),
+    ("the smoke test accepts another bubblewrap", "scripts/smoke-image.sh",
+     '--env "BUBBLEWRAP_VERSION=$bubblewrap"', '--env "BUBBLEWRAP_VERSION=0.9.0-1"', "test_smoke_image"),
+    ("the smoke test checks no hash of a counted kernel", "deploy/verify/keyed-binaries.sha256",
+     "6ef5e1c9794d1bd3391664bd1cf57e3235c9e6aaf8615bbd462249ffc8fb82ca  /opt/lean4lean/v4.33.1/bin/qed-lean4lean\n",
+     "", "test_smoke_image"),
+    # The batch pod's bubblewrap
+    ("the verifier image takes bubblewrap without its checksum", "deploy/verify/Dockerfile",
+     ' && echo "${BUBBLEWRAP_SHA256}  bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" | sha256sum -c - \\\n', "",
+     "test_pipeline"),
+    ("the verifier image builds its kernels with bubblewrap installed", "deploy/verify/Dockerfile",
+     "      zstd=1.5.4+dfsg2-5 \\\n", "      zstd=1.5.4+dfsg2-5 bubblewrap=0.8.0-2+deb12u1 \\\n", "test_pipeline"),
+    ("CI tests the batch sandbox with another bubblewrap", "scripts/install-ci-tools.sh",
+     "BUBBLEWRAP_VERSION=0.8.0-2+deb12u1\n", "BUBBLEWRAP_VERSION=0.9.0-1\n", "test_pipeline"),
+    ("the bubblewrap install changes any machine it runs on", "scripts/install-ci-tools.sh",
+     '    [[ "${GITHUB_ACTIONS:-}" == true ]] || {', '    true || {', "test_pipeline"),
+    ("the smoke test accepts a kernel the library replay is not keyed by", "scripts/smoke-image.sh",
+     '  [[ "$actual" == "$line" ]] ||', '  true ||', "test_smoke_image"),
+    ("CI lets the batch sandbox tests skip", CI,
+     '          QED_REQUIRE_SANDBOX_TESTS: "1"\n', '          QED_REQUIRE_SANDBOX_TESTS: ""\n', "test_pipeline"),
+    ("CI runs the batch sandbox tests as root", CI,
+     "QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test -p qed-verify --test batch --locked",
+     "QED_BATCH_TEST_ROOT=/srv/qed-batch sudo -E cargo test -p qed-verify --test batch --locked", "test_pipeline"),
+    ("CI runs the batch sandbox tests under a covered root", CI,
+     "QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test", "QED_BATCH_TEST_ROOT=/tmp/qed-batch cargo test",
+     "test_pipeline"),
     ("the image runs as root", "deploy/worker/Dockerfile", "USER 65532:65532", "USER 0", "test_pipeline"),
     ("local builds use another compiler than CI", "rust-toolchain.toml",
      'channel = "1.100.1"', 'channel = "1.97.0"', "test_pipeline"),
@@ -306,11 +363,13 @@ MUTATIONS = [
     ("images are handed off unsigned", IMAGES, '            scripts/sign-image.sh "$image@$digest" "$SHA"\n', "",
      "test_pipeline"),
     ("the hand-off runs after a failed publish", IMAGES,
-     "if: github.ref == 'refs/heads/main' && needs.publish-verify.outputs.digests != ''",
-     "if: github.ref == 'refs/heads/main' && always()", "test_pipeline"),
+     "!contains(needs.*.result, 'failure') &&\n      !contains(needs.*.result, 'cancelled')",
+     "true", "test_pipeline"),
     ("one image's hand-off sends what another image's job published", IMAGES,
-     "DIGESTS: ${{ needs.publish-worker.outputs.digests }}", "DIGESTS: ${{ needs.publish-web.outputs.digests }}",
+     "WORKER_DIGESTS: ${{ needs.publish-worker.outputs.digests }}", "WORKER_DIGESTS: ${{ needs.publish-web.outputs.digests }}",
      "test_pipeline"),
+    ("a release records success before its complete pin set is confirmed", IMAGES,
+     " && needs.hand-off-release.outputs.confirmed == 'true'", "", "test_pipeline"),
     ("a publish job builds every image the release chose", IMAGES,
      '            [[ "$name" == "$IMAGE" ]] || continue\n', "", "test_pipeline"),
     ("a publish job builds an image the release did not choose", IMAGES,
@@ -321,8 +380,8 @@ MUTATIONS = [
      "          TAG: ${{ needs.release.outputs.tag }}\n          RELEASE_IMAGES",
      "          TAG: main-${{ github.run_id }}\n          RELEASE_IMAGES", "test_pipeline"),
     ("a release records success after an image failed", IMAGES,
-     "!contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && 'success'",
-     "!contains(needs.*.result, 'cancelled') && 'success'", "test_pipeline"),
+     "STATE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&",
+     "STATE: ${{ !contains(needs.*.result, 'cancelled') &&", "test_pipeline"),
     ("a release that chose no image records nothing", IMAGES,
      "(needs.release.outputs.images == '' ||\n", "(\n", "test_pipeline"),
     ("a release records nothing when the verifier alone published", IMAGES,
