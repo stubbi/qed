@@ -655,7 +655,7 @@ async fn recorded(pool: &sqlx::PgPool, setup: &Setup, job: Uuid) -> Vec<Recorded
         sqlx::query_as::<_, (Uuid, String, i32, Option<String>, Option<String>)>(
             "select r.id, r.state, r.resumes, v.result, v.reason
          from runs r left join verifications v on v.id = r.verification_id
-         where r.job_id = $1 order by r.created_at",
+         where r.job_id = $1 order by r.started_at, r.id",
         )
         .bind(job)
         .fetch_all(pool)
