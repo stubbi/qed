@@ -1,0 +1,38 @@
+{#- A project's About sidebar, as a theorem's. -#}
+    <aside class="th-side" aria-label="About the project">
+      <section aria-labelledby="h-about">
+        <h2 id="h-about">About</h2>
+        {%- if let Some(d) = shell.description %}
+        <p title="From the project's authors"><span class="sr-only">The authors' description: </span>{{ d }}</p>
+        {%- endif %}
+        {%- if !shell.facts.fields.is_empty() %}
+        <p class="th-chips">{% for f in shell.facts.fields %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endfor %}</p>
+        {%- endif %}
+        <ul class="th-facts">
+          {%- if let Some(l) = shell.facts.last_verified %}
+          <li><i class="sq" aria-hidden="true"></i>Last verified <time datetime="{{ l.1 }}">{{ l.0 }}</time></li>
+          {%- endif %}
+          {%- if let Some(t) = shell.facts.toolchain %}
+          <li><i aria-hidden="true">λ</i>{{ t }}</li>
+          {%- endif %}
+          <li><i aria-hidden="true">§</i>{% if let Some(l) = shell.facts.licence %}{{ l }} licence{% else %}Licence not recorded{% endif %}</li>
+          {%- if let Some(c) = shell.facts.commit %}
+          <li><i aria-hidden="true">#</i><code title="Commit {{ c.0 }}">{{ c.1 }}</code></li>
+          {%- endif %}
+          <li><i aria-hidden="true">↻</i><a href="{{ shell.runs_href }}">Runs</a></li>
+          {%- if let Some(s) = shell.facts.source %}
+          <li><i aria-hidden="true">↗</i><a href="{{ s.1 }}" data-source>{{ s.0 }}</a></li>
+          {%- endif %}
+        </ul>
+      </section>
+      {%- if !shell.others.is_empty() %}
+      <section aria-labelledby="h-others">
+        <h2 id="h-others">Also in this repository</h2>
+        <ul class="th-facts">
+          {%- for o in shell.others %}
+          <li><i aria-hidden="true">/</i><a href="{{ o.2 }}" title="{{ o.1 }}" aria-label="{{ o.1 }}">{{ o.0 }}</a></li>
+          {%- endfor %}
+        </ul>
+      </section>
+      {%- endif %}
+    </aside>

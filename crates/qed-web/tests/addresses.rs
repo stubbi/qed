@@ -690,6 +690,50 @@ async fn projects_have_pages() {
         r.body.contains("href=\"/runs/d88c56c2\""),
         "the latest run bar links the newest run"
     );
+    // As on a theorem's page: one status mark and its word, the newest run with a plain date,
+    // no kernel strip, and the tabs.
+    assert_eq!(r.body.matches("class=\"th-pill").count(), 1, "{}", r.body);
+    assert!(
+        r.body
+            .contains("<span class=\"th-pill\"><i aria-hidden=\"true\"></i>Verified</span>"),
+        "{}",
+        r.body
+    );
+    let day = qed_web::util::day(&chrono::Utc::now());
+    assert!(
+        r.body.contains("class=\"mono\">run d88c56c2</a> · <time")
+            && r.body.contains(&format!("\">{day}</time>")),
+        "the run bar names the run and its day: {}",
+        r.body
+    );
+    assert!(!r.body.contains("UTC</time>"), "{}", r.body);
+    assert!(!r.body.contains("class=\"strip"), "{}", r.body);
+    assert!(
+        r.body.contains(&format!(
+            "<a href=\"{path}\" aria-current=\"page\">Results <span class=\"th-n\">"
+        )),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains(&format!(
+            "<a href=\"{path}/-/runs\">Runs <span class=\"th-n\">"
+        )),
+        "{}",
+        r.body
+    );
+    let runs = a.get(&format!("{path}/-/runs")).await;
+    assert!(
+        runs.body.contains(&format!(
+            "<a href=\"{path}/-/runs\" aria-current=\"page\">Runs <span class=\"th-n\">"
+        )),
+        "{}",
+        runs.body
+    );
+    assert!(
+        runs.body
+            .contains("<h1 id=\"h-name\">mathlib4 <span class=\"th-pill\">")
+    );
     assert!(r.body.contains("href=\"/leanprover-community\""));
 
     // The one link to the source is the project's repository.
@@ -708,8 +752,11 @@ async fn projects_have_pages() {
             .contains("href=\"/stubbi/qed-examples/Registry.total\"")
     );
     assert!(
-        r.body.contains("href=\"/stubbi/qed-examples/registry\""),
-        "{}",
+        r.body.contains(
+            "href=\"/stubbi/qed-examples/registry\" title=\"stubbi/qed-examples/registry\" \
+             aria-label=\"stubbi/qed-examples/registry\">registry</a>"
+        ),
+        "the sidebar names a sibling by its directory: {}",
         r.body
     );
     let r = a.get("/stubbi/qed-examples/registry").await;
