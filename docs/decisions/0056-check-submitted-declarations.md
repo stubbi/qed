@@ -1,17 +1,20 @@
 # 0056: Check submitted declarations against the registry
 
-Status: proposed, 19 Dec 2026, revised the same day after review rounds 1 and 2 and for the
-owner's decision on library images (below). Touches verdict soundness and the trust boundary
-(decisions 1 to 8, 12 and 13): the owner (stubbi) reviews it, and so does a second reviewer: "A
-change that touches the boundary gets a second reviewer" (AGENTS.md:110).
+Status: proposed, 19 Dec 2026, revised the same day after review rounds 1 to 3, for the owner's
+decision on library images and with his answer to question 1 (below). Touches verdict soundness and
+the trust boundary (decisions 1 to 8, 12 and 13): the owner (stubbi) reviews it, and so does a
+second reviewer: "A change that touches the boundary gets a second reviewer" (AGENTS.md:110).
 
 **Preconditions.** AGENTS.md principle 1 makes an entry public only after "a sandboxed build, an
 export of the compiled environment, a replay through every kernel QED runs, and an axiom check". On
 this path QED builds nothing: the submitter sends the export. Every entry this record would make
-public, and every lookup that finds one, needs principle 1 amended first. The proposed wording is
-question 1 of "For the owner". This pull request does not edit AGENTS.md. This record also rests on
-ADR 0058, which has no accepted text yet. Work 2 to 12 wait for the owner's acceptance of this
-record, of that amendment and of ADR 0058.
+public, and every lookup that finds one, needs principle 1 amended first. The owner decided that
+amendment on 19 Dec 2026: "yes, we must not rely on compilation but we still run checks. i
+understand that makes all the difference to have QED scalable". The wording is question 1 of "For
+the owner". It must become one wording with ADR 0058's sentence on the library before it lands in
+AGENTS.md, which this pull request does not edit. This record also rests on ADR 0058, which has no
+accepted text yet. Work 2 to 12 wait for the owner's acceptance of this record and of ADR 0058, and
+for AGENTS.md to carry the amended principle 1.
 
 **The library is taken as given.** The owner decided on 19 Dec 2026 that Formal Conjectures and
 Mathlib can be trusted as given ("we can trust them. no need to re verify them"). ADR 0058 (pending,
@@ -59,7 +62,9 @@ Formal Conjectures pairs in environment `v4.33.1-fc-9097e2f9`. It must then hand
 traffic "and even much faster than that (say 100x)", while staying "independent and bigger than
 that". The same day he set 3 hours as the target for checking all 66,260 pairs. Ten minutes would
 need about 150 cpx52 nodes under ADR 0055's single-use sandboxes (decision 10), so he accepted 3
-hours.
+hours. On the same evening he said that Left to Solve will move off GitHub runners and send
+compiled exports to qedsquare.com, with QED feeding Left to Solve's profiles. That makes this path
+Left to Solve's main one.
 
 **The direction.** The owner's words, 19 Dec 2026: "we don't need compilation but only verification
 and once verified can add it to our registry again and use the registry as lookup for future
@@ -639,9 +644,9 @@ the run makes no entries, an alert fires, and the run keeps the verdict its modu
 
 ### 7. Source and listings (owner question 2)
 
-The amendment of principle 1 (owner question 1) is what lets entries of this path be public at all,
-under every option below. This decision says only how a listing shows the source. The verdict is
-about the term. A listing can treat the source in one of three ways:
+The amendment of principle 1 (owner question 1, decided) is what lets entries of this path be public
+at all, under every option below. This decision says only how a listing shows the source. The
+verdict is about the term. A listing can treat the source in one of three ways:
 
 - **A. QED compiles the source before listing.** A compile run follows the check in batch room. The
   listing waits until its export gives the same entries. Each listed result then costs a compile, at
@@ -748,9 +753,10 @@ request brings is not measured (Work 1).
   60%.
 - **The owner's 3 hours for all 66,260 pairs** (19 Dec 2026). With their 61,844 challenge modules
   that is 128,104 checks, about 42,700 an hour. At 8 s that is about 95 cores: 9 nodes at full use
-  and 15 at 60%, within 16. In ten minutes the same checks need about 1,710 cores, about 152 cpx52
-  nodes, which is why the owner accepted 3 hours. The backfill of decision 9 compiles instead. At
-  the compile path's 16 s a pair (ADR 0055), its pairs alone need about 98 cores for 3 hours; the
+  and 15 at 60%, within 16. These figures leave the advisory kernels out; under option (a) below
+  they add about 37 s a check. In ten minutes the same checks need about 1,710 cores, about 152
+  cpx52 nodes, which is why the owner accepted 3 hours. The backfill of decision 9 compiles instead.
+  At the compile path's 16 s a pair (ADR 0055), its pairs alone need about 98 cores for 3 hours; the
   compile cost of the challenge modules is not measured.
 - **A challenge that imports all of Mathlib** costs 8.6 s of CPU per import on the runners (ADR
   0055), about 31 s per check on cpx52. 24,000 an hour then need about 207 cores, more than the 180
@@ -964,11 +970,12 @@ refuses it. There is no mixed case of an entry that counts only in E beside one 
 
 ## For the owner
 
-Each question has a recommended answer.
+Question 1 is decided. Questions 2 to 7 are open; each states its costs and a recommended answer.
 
-1. **Amend AGENTS.md principle 1.** This is the precondition of the whole record. Today it reads:
-   "An entry is public only after a QED verification passed: a sandboxed build, an export of the
-   compiled environment, a replay through every kernel QED runs, and an axiom check." Proposed:
+1. **Amend AGENTS.md principle 1. Decided on 19 Dec 2026.** This is the precondition of the whole
+   record. Today it reads: "An entry is public only after a QED verification passed: a sandboxed
+   build, an export of the compiled environment, a replay through every kernel QED runs, and an
+   axiom check." Proposed:
 
    > 1. **Only what we verified.** An entry is public only after a QED verification passed: an
    >    export of its declarations, made by a sandboxed build of the source or sent by the
@@ -978,10 +985,12 @@ Each question has a recommended answer.
    >    else (queued, failed, imported claims) is labelled as such and is never indexed by search
    >    engines.
 
-   Recommended: accept this wording. The alternative is to leave principle 1 as it is, and then this
-   path answers private checks only: nothing it checks is listed, indexed or found by search. ADR
-   0058 (pending) changes what principle 1 means for the library image; the two amendments become
-   one wording when both are accepted.
+   The owner's answer: "yes, we must not rely on compilation but we still run checks. i understand
+   that makes all the difference to have QED scalable". The alternative was to leave principle 1 as
+   it is, so that this path answered private checks only. The wording above stays as proposed.
+   Before it lands in AGENTS.md it must become one wording with ADR 0058's sentence on the library:
+   "Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
+   build time; QED's counted kernels do not check them again (ADR 0058)."
 2. **Decision 7, how a listing shows the source.** A: QED compiles the source before listing. B: the
    source as the author's, with a mark of its own. C: no source. Recommended: C on public pages,
    upgraded to A's mark with the source shown once a compile in spare room of that exact source (by
@@ -993,7 +1002,11 @@ Each question has a recommended answer.
 3. **Decision 8, the kernels' sandbox.** (a) runsc as today; (b) runc with a seccomp allowlist; (c)
    nested process sandboxes in one runsc pod per node. Recommended: (a). Reject (c) for checks of
    several accounts (ADR 0046). Consider (b) only after Work 1 measures refill CPU on a Lean node,
-   in an ADR of its own with the second reviewer.
+   in an ADR of its own with the second reviewer. The cost of (a): a counted kernel's import takes
+   1.93 s under runsc against 0.77 s under runc for the measured pair, and 8.84 s against 3.55 s for
+   all of Mathlib (decision 8). A slot imports before its lease, so that is refill CPU, which is
+   capacity, and adds little to the answer's time. The cost of (b): code that took over a kernel
+   process would face the host kernel's system calls on the allowlist instead of gVisor.
 4. **Decision 10, when the advisory kernels run.** (a) before every seal and listing; (b) after the
    seal, in spare room; (c) on a sample; (d) loading the library image's closure without checking it
    and checking only entries and the submission. Recommended: (a) now, 2.5 to 4.8 cores at today's
@@ -1003,7 +1016,11 @@ Each question has a recommended answer.
    s of CPU each for the measured pair's set (Work 12), and, until ADR 0053 covers tier runs, an
    answer that waits for the seal and so for the advisory kernels, at least 4.2 s on the runners
    against the 0.69 s target. Under (a), checks that import all of Mathlib are never listed: their
-   advisory kernels would check Mathlib's whole closure and reach 30 s.
+   advisory kernels would check Mathlib's whole closure and reach 30 s. Under (a) the owner's 3
+   hours cover the counted results of the 66,260 pairs, not their listings: at about 37 s a check
+   on cpx52, the advisory kernels of the pairs and their 61,844 challenge modules need about 4.7
+   million core-seconds, about 7.3 hours of all 180 allocatable vCPU. Listing them within the 3
+   hours needs (b), with its further amendment, or (d).
 5. **Decision 13, a kernel change.** Either the entries of E count in its successor S at once,
    as ADR 0052 decision 8 keeps listings, with S's re-checks as evidence in spare room; or each
    entry counts in S only after S's re-check, and E keeps serving, with its own pools beside S's,
@@ -1011,8 +1028,10 @@ Each question has a recommended answer.
    per month of entries at 100x for one changed kernel, against about 130,000 core-hours a month
    on 16 cpx52, so E could serve for months. The cost of the first: until S's kernel has re-checked
    an entry, the entry rests on E's kernels alone, as a listing does under ADR 0052 decision 8.
-   Under ADR 0058 (pending) there is no library replay to wait for in either. Recommended: the
-   first. A `may_accept` record takes the entries it affects back at once in both.
+   In a link that changes the image, the first still makes an entry whose library constants
+   changed wait for S's re-check (decision 6). Under ADR 0058 (pending) there is no library replay
+   to wait for in either. Recommended: the first. A `may_accept` record takes the entries it
+   affects back at once in both, with everything whose closure held them.
 6. **Decisions 4 and 12, kernel time.** Every run of this kind gets 30 s of CPU per counted kernel,
    in the lane and on the batch path (decision 12), batch items and retries after a fault included.
    More than that comes either always, as ADR 0055's fallback to the step limit does, or only with
@@ -1026,7 +1045,10 @@ Each question has a recommended answer.
    client the owner names, the cap is the arrival rate Work 1 measures times the p95 time of a
    check, doubled. At the 0.69 s target, Left to Solve at 100x needs more than 4 on average (4.6),
    and more than 8 with challenges (8.9). A check over the cap waits as `queued` for at most 60 s
-   (decision 1).
+   (decision 1). The cost of 4 for every account: Left to Solve, now this path's main client, would
+   queue at 100x, and checks that wait past 60 s would end with `in_flight_cap`. The cost of a
+   setting: a client with a cap of about 18 (8.9 doubled) holds about 36 slot pods at once, two per
+   check, which the quota must make room for (decision 10).
 
 ## Qualification
 
@@ -1208,11 +1230,12 @@ runs through this path and must end non-pass.
 
 ## Work
 
-Each step is one pull request. Steps 2 to 12 wait for the owner's acceptance of this record, of the
-principle 1 amendment ("For the owner", 1) and of ADR 0058. Steps 2 to 8 and 10 to 12 touch the
-trust boundary and need the second reviewer. Every step ships behind `QED_EXPORT_CHECKS`, which
-names no environment until step 10 (decision 1). Each step measures what its own code makes
-measurable, and step 10 sets decision 1's limits and decision 10's figures from those measurements.
+Each step is one pull request. Steps 2 to 12 wait for the owner's acceptance of this record and of
+ADR 0058, and for AGENTS.md to carry the amended principle 1 ("For the owner", 1, decided). Steps 2
+to 8 and 10 to 12 touch the trust boundary and need the second reviewer. Every step ships behind
+`QED_EXPORT_CHECKS`, which names no environment until step 10 (decision 1). Each step measures what
+its own code makes measurable, and step 10 sets decision 1's limits and decision 10's figures from
+those measurements.
 
 1. Measure now, with ADR 0055 Work 3, what exists: the delta exports of 1,000 cohort pairs, made
    with the delta exporter ADR 0055 measured (bytes, lines, new declarations, external constants);
