@@ -94,7 +94,7 @@ pub struct RootState {
     pub run_after: DateTime<Utc>,
     /// Split into its halves, which replace it in the plan.
     pub split: bool,
-    /// Why the root stays a fault under this key, when the worker's plan names it stuck.
+    /// Why the root is stuck under this key, when the worker's plan names it so.
     pub stuck: Option<String>,
     /// What the root's last record says of its steps; `None` without one.
     pub evidence: Option<RootEvidence>,

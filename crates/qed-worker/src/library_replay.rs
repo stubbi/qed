@@ -292,7 +292,8 @@ static STUCK: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         Opts::new(
             "qed_library_replay_stuck",
             "1 for each root of the library replay QED_LIBRARY_REPLAY names that faulted on each \
-             of its attempts and cannot be split: no set can be sealed under its key",
+             of its attempts and cannot be split, or waits for an attempt with more memory than \
+             this worker's may have: no set can be sealed under its key while it does",
         ),
         &["environment", "root"],
     )
@@ -416,7 +417,11 @@ struct Survey {
     due: Vec<Root>,
     /// Roots of several targets that faulted for want of memory or time, with why.
     to_split: Vec<(Root, String)>,
-    /// Roots that faulted for good and cannot be split: `{root, modules_sha256, why}`.
+    /// Roots that faulted for want of memory on each of their attempts and cannot be split, now
+    /// that an attempt may have more: with the memory their last attempt had, and why.
+    to_reopen: Vec<(Root, u64, String)>,
+    /// Roots that faulted for good and cannot be split, or wait for an attempt with more memory
+    /// than this worker's may have ([`waits_for_memory`]): `{root, modules_sha256, why}`.
     stuck: Vec<serde_json::Value>,
     states: BTreeMap<&'static str, i64>,
     failed: bool,
@@ -451,7 +456,7 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
         .iter()
         .any(|s| s.resource == Some(Resource::Time));
     let most = evidence.memory_bytes.is_some_and(|m| m >= tuning.most());
-    if !(row.attempts >= db::MAX_ATTEMPTS || most || timed) {
+    if !(row.attempts >= db::MAX_ATTEMPTS + row.reopened || most || timed) {
         return None;
     }
     let memory = evidence
@@ -472,6 +477,62 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
         b.root,
         b.modules.len()
     ))
+}
+
+/// The memory of `row`'s last attempt, and why the root gets one more attempt, or `None`: only a
+/// fault with no attempt left that the worker does not split, whose last attempt faulted for want
+/// of memory alone (out of memory, exit code 128, or no room in the cluster, never a time limit),
+/// with less memory than an attempt may have now (ADR 0048, decision 11). Each such attempt asks
+/// for the most (`ReplayTuning::memory_for`), so a root that faults again for want of memory is
+/// stuck until the most rises again. One whose last record has no steps, as after an error on
+/// QED's own side or a run abandoned after its interruptions ([`RootEvidence::of`]), or that
+/// faulted otherwise, is not given another.
+fn reopen_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option<(u64, String)> {
+    if row.outcome.state != "fault" || row.live || row.attempts < db::MAX_ATTEMPTS + row.reopened {
+        return None;
+    }
+    let evidence = RootEvidence::of(row.fault_record.as_ref()?)?;
+    let memory = evidence.memory_bytes?;
+    let timed = evidence
+        .steps
+        .iter()
+        .any(|s| s.resource == Some(Resource::Time));
+    if !evidence.resource_fault() || timed || memory >= tuning.most() {
+        return None;
+    }
+    Some((
+        memory,
+        format!(
+            "{} faulted for want of memory on attempt {} with {} MiB; an attempt may now have \
+             {} MiB, so it runs once more",
+            root.root,
+            row.attempts,
+            memory >> 20,
+            tuning.most() >> 20
+        ),
+    ))
+}
+
+/// The memory of the attempt after which [`db::reopen`] gave `row` one more, when the root has
+/// that attempt left and only a worker whose attempts may have more than that memory claims it
+/// ([`db::claim`]), while this worker's may have no more than `most`, as after the most was
+/// lowered again; `None` otherwise. Such a root is stuck for this worker: it holds no verify jobs
+/// and keeps no room.
+fn waits_for_memory(row: &db::RootRow, most: u64) -> Option<u64> {
+    let from = u64::try_from(row.reopened_from_bytes?).ok()?;
+    let last = db::MAX_ATTEMPTS + row.reopened;
+    let (left, next) = match row.outcome.state.as_str() {
+        "waiting" | "fault" => (row.attempts < last, row.attempts + 1),
+        "running" if !row.live => {
+            let keeps = row.interruptions < db::MAX_INTERRUPTIONS;
+            (
+                keeps || row.attempts < last,
+                row.attempts + i32::from(!keeps),
+            )
+        }
+        _ => return None,
+    };
+    (left && next > db::MAX_ATTEMPTS && from >= most).then_some(from)
 }
 
 /// Why `root`, a fault with no attempt left, stays a fault under its key.
@@ -496,7 +557,7 @@ fn stuck_reason(root: &Root, row: &db::RootRow) -> String {
     };
     format!(
         "faulted on each of its {} attempts{memory}; {alone}",
-        db::MAX_ATTEMPTS
+        row.attempts
     )
 }
 
@@ -549,6 +610,18 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
             _ => "fault",
         };
         *s.states.entry(state).or_default() += 1;
+        if let Some(from) = waits_for_memory(r, rt.tuning.most()) {
+            s.stuck.push(serde_json::json!({
+                "root": root.root, "modules_sha256": sha,
+                "why": format!(
+                    "waits for an attempt with more than {} MiB, the memory of the attempt after \
+                     which it got one more; an attempt of this worker may have {} MiB",
+                    from >> 20,
+                    rt.tuning.most() >> 20
+                ),
+            }));
+            continue;
+        }
         match state {
             "pass" => {}
             "fail" => s.failed = true,
@@ -570,7 +643,11 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
                     s.left += 1;
                     s.runnable += 1;
                     s.due.push(root.clone());
-                } else if r.attempts >= db::MAX_ATTEMPTS {
+                } else if let Some((memory, why)) = reopen_reason(root, r, &rt.tuning) {
+                    s.left += 1;
+                    s.runnable += 1;
+                    s.to_reopen.push((root.clone(), memory, why));
+                } else if r.attempts >= db::MAX_ATTEMPTS + r.reopened {
                     s.stuck.push(serde_json::json!({
                         "root": root.root, "modules_sha256": sha, "why": stuck_reason(root, r),
                     }));
@@ -654,7 +731,13 @@ pub(crate) async fn claim_due(
              their own kernels");
     }
     let sealed = seal(app, rt).await?;
-    let mut rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
+    let mut rows = db::roots(
+        &app.pool,
+        &id.image_sha256,
+        &id.kernels_sha256,
+        rt.tuning.most(),
+    )
+    .await?;
     let mut splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut s = survey(rt, &rows, &splits);
     if !rt.clock_read.load(Ordering::SeqCst) {
@@ -665,7 +748,22 @@ pub(crate) async fn claim_due(
     }
     let floor = *rt.floor.lock().unwrap_or_else(|e| e.into_inner());
     s.floor = Some(floor);
-    if !s.failed && !sealed && !s.to_split.is_empty() {
+    if !s.failed && !sealed && !(s.to_split.is_empty() && s.to_reopen.is_empty()) {
+        for (root, memory, why) in &s.to_reopen {
+            let given = db::reopen(
+                &app.pool,
+                &id.image_sha256,
+                &id.kernels_sha256,
+                &root.root,
+                &root.modules_sha256(),
+                *memory,
+            )
+            .await?;
+            if given {
+                tracing::warn!(environment = %id.environment, root = %root.root, %why,
+                    "library replay root gets one more attempt with more memory");
+            }
+        }
         for (root, why) in &s.to_split {
             db::split(
                 &app.pool,
@@ -679,7 +777,13 @@ pub(crate) async fn claim_due(
             tracing::warn!(environment = %id.environment, root = %root.root, %why,
                 "library replay root split into its halves");
         }
-        rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
+        rows = db::roots(
+            &app.pool,
+            &id.image_sha256,
+            &id.kernels_sha256,
+            rt.tuning.most(),
+        )
+        .await?;
         splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
         s = survey(rt, &rows, &splits);
         s.floor = Some(floor);
@@ -744,8 +848,9 @@ pub(crate) async fn claim_due(
         "failed" if !rows.is_empty() => tracing::error!(environment = %id.environment,
             "a root of the library replay failed; no run in this image lists, and no more roots run"),
         "stuck" => tracing::error!(environment = %id.environment, stuck = ?s.stuck,
-            "a root of the library replay faulted on each of its attempts and cannot be split; no \
-             set can be sealed under this key, the verify jobs held for the replay run without \
+            "a root of the library replay faulted on each of its attempts and cannot be split, or \
+             waits for an attempt with more memory than this worker's may have; no set can be \
+             sealed under this key while it does, the verify jobs held for the replay run without \
              one, and the other roots still run"),
         "stalled" => tracing::warn!(environment = %id.environment,
             progress = ?s.progress_at.or(s.started_at),
@@ -794,17 +899,19 @@ pub(crate) async fn claim_due(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
-        let claim = match db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await {
-            Ok(Some(claim)) => claim,
-            Ok(None) => continue,
-            // The roots claimed so far run: dropped, each would wait for its lease to run out.
-            Err(error) if !claimed.is_empty() => {
-                tracing::warn!(environment = %id.environment, root = %root.root,
+        let most = rt.tuning.most();
+        let claim =
+            match db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease, most).await {
+                Ok(Some(claim)) => claim,
+                Ok(None) => continue,
+                // The roots claimed so far run: dropped, each would wait for its lease to run out.
+                Err(error) if !claimed.is_empty() => {
+                    tracing::warn!(environment = %id.environment, root = %root.root,
                     error = %format!("{error:#}"), "a library replay root could not be claimed");
-                break;
-            }
-            Err(error) => return Err(error),
-        };
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
         // A running row is claimable only once its worker stopped renewing the lease.
         if rows.iter().any(|r| {
             r.outcome.root == root.root

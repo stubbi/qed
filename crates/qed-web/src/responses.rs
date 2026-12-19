@@ -831,8 +831,9 @@ pub struct LibraryReplayCurrent {
 pub struct LibraryReplayPlan {
     /// pending: roots are left and the environment's verify jobs wait for the set. stalled: roots
     /// are left, but none ended for six hours, so the jobs run without a set until one does.
-    /// stuck: a root faulted on each attempt and cannot be split, so no set can be sealed under
-    /// this key; the other roots still run and the jobs run without a set. failed: a root was
+    /// stuck: a root faulted on each attempt and cannot be split, or waits for an attempt with
+    /// more memory than the worker's may have, so no set can be sealed under this key while it
+    /// does; the other roots still run and the jobs run without a set. failed: a root was
     /// rejected. sealed: a set covers the image.
     #[schemars(extend("enum" = ["pending", "stalled", "stuck", "failed", "sealed"]))]
     pub state: String,
@@ -866,7 +867,8 @@ pub struct LibraryReplayPlan {
     pub updated_at: String,
 }
 
-/// A root that faulted on each of its attempts and cannot be split.
+/// A root that faulted on each of its attempts and cannot be split, or waits for an attempt with
+/// more memory than the worker's may have.
 #[derive(Serialize, JsonSchema)]
 pub struct LibraryReplayStuckRoot {
     pub root: String,
@@ -901,10 +903,12 @@ pub struct LibraryReplayRoot {
     /// A fail is final and stops the replay. A fault is tried again after a backoff, up to 3
     /// attempts, with more memory each time. A root of several targets that ran out of memory or
     /// time is then split into halves; any other stays a fault, stuck, and no set can be sealed
-    /// under this key.
+    /// under this key, until an attempt may have more memory than the last one had: a root that
+    /// ran out of memory then gets one attempt more.
     #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
     pub state: String,
-    /// Attempts used, of 3.
+    /// Attempts used, of 3. A root stuck for want of memory gets one more each time the most
+    /// memory an attempt may have rises above its last attempt's.
     pub attempts: i32,
     /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
     /// the cluster had no room for a step's retry with more memory. The first 40 use no attempt.
@@ -927,7 +931,7 @@ pub struct LibraryReplayRoot {
     pub run_after: String,
     /// True when the root was split into two halves, which replace it in the plan.
     pub split: bool,
-    /// Why the root stays a fault under this key, when the worker found it stuck; null otherwise.
+    /// Why the root is stuck under this key, when the worker found it so; null otherwise.
     pub stuck: Option<String>,
     /// What the root's last record says of its steps; null before its first record.
     pub evidence: Option<LibraryReplayEvidence>,

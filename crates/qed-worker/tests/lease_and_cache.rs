@@ -766,7 +766,7 @@ async fn seal_library(
         mode: "per-module",
     };
     let run = Uuid::new_v4();
-    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60)
+    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();

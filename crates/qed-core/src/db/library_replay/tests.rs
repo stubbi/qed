@@ -81,7 +81,7 @@ async fn claim(
     worker: &str,
     lease_secs: i64,
 ) -> anyhow::Result<Option<i32>> {
-    Ok(super::claim(pool, root, run, worker, lease_secs)
+    Ok(super::claim(pool, root, run, worker, lease_secs, u64::MAX)
         .await?
         .map(|c| c.attempt))
 }
@@ -230,7 +230,9 @@ async fn a_fault_is_tried_again_a_bounded_number_of_times_and_a_wait_is_free() {
             assert_eq!(next, None, "the fault stays after {MAX_ATTEMPTS} attempts");
         }
     }
-    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].outcome.state, "fault");
     assert!(!rows[0].claimable);
@@ -333,7 +335,9 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
     // and a stop on the last attempt ends the root as a fault instead of running it forever.
     for takeover in 2..MAX_INTERRUPTIONS + MAX_ATTEMPTS {
         sqlx::query(expire).execute(&pool).await.unwrap();
-        let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+        let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+            .await
+            .unwrap();
         assert!(rows[0].claimable, "takeover {takeover}");
         let attempt = (takeover - MAX_INTERRUPTIONS).max(0) + 1;
         assert_eq!(
@@ -351,7 +355,9 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
         );
     }
     sqlx::query(expire).execute(&pool).await.unwrap();
-    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(
         (rows[0].attempts, rows[0].interruptions, rows[0].claimable),
         (MAX_ATTEMPTS, MAX_INTERRUPTIONS + MAX_ATTEMPTS - 1, false)
@@ -368,18 +374,21 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
             .unwrap(),
         1
     );
-    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(rows[0].outcome.state, "fault");
     let reason: String = sqlx::query_scalar("select reason from library_replays")
         .fetch_one(&pool)
         .await
         .unwrap();
     let runs = MAX_INTERRUPTIONS + MAX_ATTEMPTS;
-    assert!(
-        reason.starts_with(&format!(
-            "the root's run was cut off without a record {runs} times"
-        )),
-        "{reason}"
+    assert_eq!(
+        reason,
+        format!(
+            "the root's run was cut off without a record {runs} times, the last time when its \
+             worker stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts"
+        )
     );
     assert!(
         sqlx::query_scalar::<_, String>(crate::db::runs::RUNNING_SQL)
@@ -387,6 +396,34 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
             .await
             .unwrap()
             .is_empty()
+    );
+    // Given one more attempt (`reopen`), the root counts it in the reason when that attempt's
+    // worker stops too.
+    sqlx::query("update library_replays set reopened = 1, reopened_from_bytes = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_after_now(&pool).await;
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w-reopened", 60)
+            .await
+            .unwrap(),
+        Some(MAX_ATTEMPTS + 1)
+    );
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        1
+    );
+    let reason: String = sqlx::query_scalar("select reason from library_replays")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        reason.ends_with(&format!("on the last of {} attempts", MAX_ATTEMPTS + 1)),
+        "{reason}"
     );
 }
 
@@ -707,7 +744,9 @@ async fn interruptions_never_add_a_finished_run() {
             "round {round}: {finished} runs finished"
         );
     }
-    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(rows[0].outcome.state, "fault");
     assert!(!rows[0].claimable);
 }
@@ -725,7 +764,9 @@ async fn a_retry_without_room_uses_an_interruption() {
     let a = Planned::new("A", &["A"]);
     let run = Uuid::new_v4();
     assert_eq!(
-        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        super::claim(&pool, &a.row(), run, "w", 60, u64::MAX)
+            .await
+            .unwrap(),
         Some(Claim {
             attempt: 1,
             interruptions: 0
@@ -744,7 +785,9 @@ async fn a_retry_without_room_uses_an_interruption() {
     );
     let run = Uuid::new_v4();
     assert_eq!(
-        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        super::claim(&pool, &a.row(), run, "w", 60, u64::MAX)
+            .await
+            .unwrap(),
         Some(Claim {
             attempt: 1,
             interruptions: 1
@@ -838,7 +881,7 @@ async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
     };
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
-    super::claim(&pool, &a.row(), Uuid::new_v4(), "new", 60)
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "new", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -857,7 +900,7 @@ async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
         1
     );
     run_after_now(&pool).await;
-    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "new-again", 60)
+    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "new-again", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -881,7 +924,7 @@ async fn interruptions_seen_under_other_kernels_still_end_in_a_recorded_fault() 
     };
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
-    super::claim(&pool, &a.row(), Uuid::new_v4(), "w", 60)
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "w", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -994,7 +1037,7 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
     let run = Uuid::new_v4();
-    super::claim(&pool, &a.row(), run, "w", 60)
+    super::claim(&pool, &a.row(), run, "w", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -1003,7 +1046,7 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
             .await
             .unwrap()
     );
-    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60)
+    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60, u64::MAX)
         .await
         .unwrap()
         .unwrap();
@@ -1097,7 +1140,9 @@ async fn waits_for_room_double_up_to_a_bound_and_a_record_resets_them() {
             .await
             .unwrap()
     );
-    let rows = roots(&pool, &image_sha(), &kernels_sha()).await.unwrap();
+    let rows = roots(&pool, &image_sha(), &kernels_sha(), u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(rows[0].room_waits, 0);
     assert_eq!(rows[0].fault_record.as_ref(), Some(&rec));
     run_after_now(&pool).await;
@@ -1157,7 +1202,7 @@ async fn a_split_is_recorded_once_for_a_faulted_root() {
             .unwrap()
             .is_empty()
     );
-    let rows = roots(&pool, &image, &kernels).await.unwrap();
+    let rows = roots(&pool, &image, &kernels, u64::MAX).await.unwrap();
     assert!(rows[0].created_at <= chrono::Utc::now());
     assert!(rows[0].finished_at.is_some());
     assert!(!rows[0].live);
