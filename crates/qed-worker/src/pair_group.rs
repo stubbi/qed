@@ -15,8 +15,8 @@
 //! written, or until it is back in the queue.
 
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use qed_core::db::jobs::{self, GroupKey};
 use qed_core::db::{record, runs};
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::modules::DbModules;
-use crate::verify::{self, DbObserver, Inspected, Prepared, WorkDir};
+use crate::verify::{self, DbObserver, Inspected, Leases, Prepared, WorkDir};
 
 mod settings;
 pub use settings::Settings;
@@ -394,10 +394,11 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
             return;
         }
     };
-    let leases = Leases::renew(app, members);
+    let ids: Vec<Uuid> = members.iter().map(|m| m.job.id).collect();
+    let leases = Leases::renew(app, &ids);
     let s = &app.config.pair_groups;
     let executor = crate::room::Watched::new(app.executor.as_ref());
-    let sending = SendBack::new(members.iter().map(|m| m.job.id).collect(), &app.sent_alone);
+    let sending = SendBack::new(ids, &app.sent_alone);
     let pair_group = PairGroup::new(
         &executor,
         members.len(),
@@ -563,78 +564,6 @@ async fn record_modules(
     let n = verify::record_reusable(app, work, verification, att).await;
     if n > 0 {
         crate::metrics::modules_recorded("private", n);
-    }
-}
-
-/// The leases of a group's members, renewed until each member's own record is written. A member
-/// whose lease is lost records nothing. Dropping it stops the renewal.
-struct Leases {
-    renewing: Arc<Mutex<Vec<Option<Uuid>>>>,
-    lost: Vec<Arc<AtomicBool>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Leases {
-    fn renew(app: &App, members: &[Member<'_>]) -> Leases {
-        let renewing = Arc::new(Mutex::new(
-            members.iter().map(|m| Some(m.job.id)).collect::<Vec<_>>(),
-        ));
-        let lost: Vec<Arc<AtomicBool>> = members.iter().map(|_| Arc::default()).collect();
-        let pool = app.pool.clone();
-        let worker = app.config.worker_id.clone();
-        let lease = app.config.lease_secs;
-        let task = {
-            let renewing = renewing.clone();
-            let lost = lost.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64))
-                        .await;
-                    let ids: Vec<Option<Uuid>> =
-                        renewing.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    for (k, id) in ids.into_iter().enumerate() {
-                        let Some(id) = id else { continue };
-                        if lost[k].load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        match jobs::heartbeat(&pool, id, &worker, lease).await {
-                            Ok(true) => {}
-                            Ok(false) => lost[k].store(true, Ordering::SeqCst),
-                            Err(e) => {
-                                tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
-                            }
-                        }
-                    }
-                }
-            })
-        };
-        Leases {
-            renewing,
-            lost,
-            task,
-        }
-    }
-
-    fn lost(&self, k: usize) -> bool {
-        self.lost[k].load(Ordering::SeqCst)
-    }
-
-    /// Member `k`'s record is written, or its job went back: its lease is no longer renewed.
-    fn done(&self, k: usize) {
-        if let Some(slot) = self
-            .renewing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(k)
-        {
-            *slot = None;
-        }
-    }
-}
-
-impl Drop for Leases {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

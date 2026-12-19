@@ -764,9 +764,24 @@ is open in stubbi/qed#177.
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
 an attempt: queued at once, their runs abandoned, their candidates queued with the reason `the
 worker stopped before the run ended; the run starts again` (`jobs::release_held`). Last, it deletes
-those runs' Jobs and volumes, so that the next worker finds the quota free. A worker that dies
-without SIGTERM leaves its jobs to the lease expiry, which counts the attempt: a crash can be the
-run's own doing.
+those runs' Jobs and volumes, so that the next worker finds the quota free.
+
+A worker that dies without SIGTERM (out of memory, a failed liveness probe, a node that goes away)
+leaves its jobs to the lease expiry: the next worker's housekeeping queues each again at once,
+abandons its run and queues its candidate with the reason `the worker stopped renewing its lease`
+(`jobs::release_expired`). A run cut off either way is an interruption, counted in
+`jobs.interruptions`. It says nothing about the job, so the job keeps the attempt it was claimed
+for, stays on its first attempt, and may join a pair group again. A crash can be the run's own
+doing, though: once a job has used its 20 interruptions (`jobs::MAX_INTERRUPTIONS`), each lease
+expiry uses an attempt, so a job that kills its worker ends `failed`, and its candidate a `fault`,
+after 25 runs with the default five attempts. A stop the worker was told of never uses an attempt.
+
+The worker renews a job's lease from the start of its run until the transaction that records the
+run commits, or until the job is back in the queue, so a slow end of a run (the executor's
+cleanup, the attestation's upload) never costs the job its verdict. The renewal ends with the run
+on every path, a panic included; a job whose run ended without a record is then left to the lease
+expiry, never held `running`. A worker whose lease ran out writes nothing: each write that ends or
+puts back a job matches the worker and `running` in the same statement (`jobs::fail` too).
 
 **Cost.** Each step that runs a command is one Job. A step that needs inputs or writes outputs adds
 one or two `collect` Jobs. A project's build copies its build directory back to the worker. A run
@@ -1626,7 +1641,8 @@ whole library at a tag). Workers take classes by configuration (`QED_CLASSES=S=2
 with one loop per positive class. A class with zero slots or omitted from the configuration
 is parked. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
-again and the run it left behind is marked abandoned in the same statement. Verify jobs are leased
+again and the run it left behind is marked abandoned in the same statement; the first 20 times
+that uses no attempt ("When the worker stops"). Verify jobs are leased
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
 

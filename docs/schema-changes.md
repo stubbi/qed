@@ -11,6 +11,18 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   Without the index each call reads all of `runs`, which keeps every run. A test fails when the
   counts scan the table. Reader: site.
 
+## 0434_job_interruptions.sql (engine, 19 Dec 2026)
+
+New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because
+its worker stopped, told to (`jobs::release_held`) or killed, when its lease ran out
+(`jobs::release_expired`). The first 20 lease expiries of a job use no attempt
+(`jobs::MAX_INTERRUPTIONS`); a stop the worker was told of never uses one. Its check
+(`jobs_interruptions_check`, not negative) is added `not valid`, so the migration does not scan
+`jobs` under its lock. The migration gives back the attempt of each queued job whose last run
+ended when its lease ran out (`last_error` `the worker stopped renewing its lease`) and counts it as
+one interruption; the causes of earlier runs are not recorded. Writer: worker. No verdict, run,
+candidate or attestation changes.
+
 ## 0433_certificate_record.sql (site, 18 Dec 2026)
 
 New nullable column `certificates.record` (jsonb): how the work happened, computed from the
