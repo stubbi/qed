@@ -328,14 +328,13 @@ mod tests {
         }
     }
 
+    /// A fresh schema of the test database, migrated; `None` skips the test.
     async fn pool() -> Option<PgPool> {
-        let Ok(url) = std::env::var("DATABASE_URL") else {
+        let pool = crate::db::testdb::pool().await;
+        if pool.is_none() {
             eprintln!("DATABASE_URL not set; skipped");
-            return None;
-        };
-        let pool = PgPool::connect(&url).await.unwrap();
-        crate::db::migrate(&pool).await.unwrap();
-        Some(pool)
+        }
+        pool
     }
 
     async fn claimed(pool: &PgPool) -> Claim {
