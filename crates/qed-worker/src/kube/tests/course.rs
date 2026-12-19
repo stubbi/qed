@@ -82,7 +82,7 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
             let Some(s) = setup_with(1 << 30, ro.clone(), production) else {
                 return;
             };
-            let sized = Sized::new(&s.exec, memory.clone());
+            let sized = Sized::new(&s.exec, &env.id, memory.clone());
             let blobs_dir = tempfile::tempdir().unwrap();
             let blobs = LocalBlobStore::new(blobs_dir.path());
             let ctx = Context {

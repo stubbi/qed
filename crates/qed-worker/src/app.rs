@@ -420,6 +420,7 @@ fn take_jobs_reading(
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
+    crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(

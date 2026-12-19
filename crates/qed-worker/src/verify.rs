@@ -465,6 +465,7 @@ pub(crate) async fn run_created(
     // A small source run's steps request what its environment measured (`crate::step_memory`).
     let sized = crate::step_memory::Sized::new(
         inner,
+        &env.id,
         app.config.interactive.step_memory.for_run(&env.id, spec),
     );
     let executor = crate::room::Watched::new(&sized);

@@ -14,12 +14,15 @@
 //! that needs more than it asked for is ended by the limit, and the Kubernetes executor runs it
 //! once more with `QED_STEP_MEMORY` (`KubeExecutor::run_with_memory_retry`); if that ends the same
 //! way the step is a fault, never a verdict. The table changes when a step is retried, and so how
-//! long a check takes, never what it decides.
+//! long a check takes, never what it decides. `qed_step_memory_retries_total` counts those retries
+//! by environment and role, beside `qed_step_memory_sized_total`, the steps the table sized.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
+use prometheus::{IntCounterVec, Opts};
 use qed_verify::local::{Command, Outcome, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::spec::Spec;
@@ -70,6 +73,14 @@ impl Role {
                 Some(Role::Kernel)
             }
             Stage::Replay => Some(Role::Export),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Role::Build => "build",
+            Role::Export => "export",
+            Role::Kernel => "kernel",
         }
     }
 
@@ -147,6 +158,11 @@ impl Table {
         Ok(Table(table))
     }
 
+    /// The environments and roles the table names.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Role)> {
+        self.0.keys().map(|(e, r)| (e.as_str(), *r))
+    }
+
     /// What the steps of a run of `spec` in `environment` request by role, when the table sizes
     /// them: a standalone source that imports no module, in an environment the table names. `None`
     /// keeps the executor's own request for every step.
@@ -181,41 +197,100 @@ pub fn imports_nothing(lean: &str) -> bool {
     })
 }
 
-/// An executor whose steps of one run request their role's memory of `sizes` where nothing else
-/// set what they request. A library replay root's attempt, the counted replay canary and its retry
-/// keep their own.
+static SIZED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let c = IntCounterVec::new(
+        Opts::new(
+            "qed_step_memory_sized_total",
+            "Steps of a small source run that requested their role's memory from the step \
+             memory table (QED_STEP_MEMORY_BY_ENVIRONMENT), by environment and role",
+        ),
+        &["environment", "role"],
+    )
+    .expect("valid metric");
+    let _ = crate::metrics::REGISTRY.register(Box::new(c.clone()));
+    c
+});
+
+static RETRIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let c = IntCounterVec::new(
+        Opts::new(
+            "qed_step_memory_retries_total",
+            "Steps the step memory table sized that ran once more with QED_STEP_MEMORY: they \
+             were ended for memory, or by a runtime error that may be such an end. The table is \
+             too small for the environment and role when these grow beside \
+             qed_step_memory_sized_total",
+        ),
+        &["environment", "role"],
+    )
+    .expect("valid metric");
+    let _ = crate::metrics::REGISTRY.register(Box::new(c.clone()));
+    c
+});
+
+/// Expose both counters at zero for each environment and role of `table` from start-up, so that
+/// an alert sees the first retry.
+pub fn describe_metrics(table: &Table) {
+    for (environment, role) in table.entries() {
+        SIZED.with_label_values(&[environment, role.name()]);
+        RETRIES.with_label_values(&[environment, role.name()]);
+    }
+}
+
+/// An executor whose steps of one run in `environment` request their role's memory of `sizes`
+/// where nothing else set what they request. A library replay root's attempt, the counted replay
+/// canary and its retry keep their own.
 pub struct Sized<'a> {
     inner: &'a dyn Executor,
+    environment: String,
     sizes: Option<Sizes>,
 }
 
 impl<'a> Sized<'a> {
-    pub fn new(inner: &'a dyn Executor, sizes: Option<Sizes>) -> Sized<'a> {
-        Sized { inner, sizes }
+    pub fn new(inner: &'a dyn Executor, environment: &str, sizes: Option<Sizes>) -> Sized<'a> {
+        Sized {
+            inner,
+            environment: environment.to_string(),
+            sizes,
+        }
     }
 
-    fn size(&self, mut cmd: Command) -> Command {
-        let memory = self
+    /// `cmd` with its role's memory, and the role, when the table sizes it.
+    fn size(&self, mut cmd: Command) -> (Command, Option<Role>) {
+        let sized = self
             .sizes
             .as_ref()
             .zip(Role::of(&cmd))
-            .and_then(|(sizes, role)| sizes.get(&role).copied());
-        if let Some(memory) = memory
-            && cmd.memory.is_none()
-            && cmd.retry_memory.is_none()
-            && !cmd.replay_memory_canary
-            && cmd.replay_retry_deadline.is_none()
-        {
-            cmd.memory = Some(memory);
+            .and_then(|(sizes, role)| Some((role, *sizes.get(&role)?)));
+        match sized {
+            Some((role, memory))
+                if cmd.memory.is_none()
+                    && cmd.retry_memory.is_none()
+                    && !cmd.replay_memory_canary
+                    && cmd.replay_retry_deadline.is_none() =>
+            {
+                cmd.memory = Some(memory);
+                (cmd, Some(role))
+            }
+            _ => (cmd, None),
         }
-        cmd
     }
 }
 
 #[async_trait]
 impl Executor for Sized<'_> {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        self.inner.run(self.size(cmd), log).await
+        let (cmd, role) = self.size(cmd);
+        let outcome = self.inner.run(cmd, log).await;
+        if let Some(role) = role {
+            let labels = [self.environment.as_str(), role.name()];
+            SIZED.with_label_values(&labels).inc();
+            if outcome.as_ref().is_ok_and(|o| {
+                o.ran_out_of_memory_at.is_some() || o.ran_again_after_runtime_error_at.is_some()
+            }) {
+                RETRIES.with_label_values(&labels).inc();
+            }
+        }
+        outcome
     }
 
     async fn run_batch(
@@ -365,6 +440,7 @@ mod tests {
         let inner = Asked(Mutex::new(vec![]));
         let sized = Sized::new(
             &inner,
+            "e",
             sizes(&[
                 (Role::Build, 3 << 30),
                 (Role::Export, 2 << 30),
@@ -421,8 +497,85 @@ mod tests {
                 None
             ]
         );
-        let plain = Sized::new(&inner, None);
+        let plain = Sized::new(&inner, "e", None);
         plain.run(base, log).await.unwrap();
         assert_eq!(inner.0.lock().unwrap().last(), Some(&None));
+    }
+
+    /// Ends for memory, as the Kubernetes executor reports a step it ran once more.
+    struct Retried;
+
+    #[async_trait]
+    impl Executor for Retried {
+        async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            Ok(Outcome {
+                ran_out_of_memory_at: (cmd.stage == Stage::Build).then_some(1 << 30),
+                ran_again_after_runtime_error_at: cmd.stdout_to.is_some().then_some(1 << 30),
+                ..Outcome::default()
+            })
+        }
+        fn sandbox(&self) -> String {
+            "retried".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// Each step the table sized counts by environment and role, and so does each such step that
+    /// ran once more with `QED_STEP_MEMORY`; steps the table did not size count in neither.
+    #[tokio::test]
+    async fn retries_of_sized_steps_are_counted_by_environment_and_role() {
+        let environment = "retry-test";
+        let table = Table::parse(Some(&format!(
+            "{environment}:build=1Gi,{environment}:export=1Gi,{environment}:kernel=1Gi"
+        )))
+        .unwrap();
+        describe_metrics(&table);
+        let count =
+            |c: &IntCounterVec, role: Role| c.with_label_values(&[environment, role.name()]).get();
+        let exposed = crate::metrics::render();
+        assert!(
+            exposed.contains(&format!(
+                "qed_step_memory_retries_total{{environment=\"{environment}\",role=\"kernel\"}} 0"
+            )),
+            "{exposed}"
+        );
+        let sized = Sized::new(
+            &Retried,
+            environment,
+            table.for_run(environment, &source("def x := 1")),
+        );
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        let base = Command::default();
+        for cmd in [
+            Command {
+                stage: Stage::Build,
+                ..base.clone()
+            },
+            Command {
+                stdout_to: Some("/work/export".into()),
+                ..base.clone()
+            },
+            base.clone(),
+            base.clone(),
+            // Its own request: not sized, so not counted, though it ran once more.
+            Command {
+                stage: Stage::Build,
+                memory: Some(4 << 30),
+                ..base.clone()
+            },
+        ] {
+            sized.run(cmd, log.clone()).await.unwrap();
+        }
+        assert_eq!(count(&SIZED, Role::Build), 1);
+        assert_eq!(count(&RETRIES, Role::Build), 1);
+        assert_eq!(count(&SIZED, Role::Export), 1);
+        assert_eq!(count(&RETRIES, Role::Export), 1);
+        assert_eq!(count(&SIZED, Role::Kernel), 2);
+        assert_eq!(count(&RETRIES, Role::Kernel), 0);
     }
 }
