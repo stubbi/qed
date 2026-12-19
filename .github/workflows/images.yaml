@@ -99,10 +99,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
-          # CI that failed only in GitHub's set-up of its jobs is rerun once by the job rerun-ci.
-          RERUN_SETUP_FAILURES: "true"
           DEPLOY_WORKFLOW: images.yaml
           DEPLOY_ENVIRONMENT: image-handoff
+          # CI that failed only in GitHub's set-up of its jobs is rerun once by the job rerun-ci.
+          RERUN_SETUP_FAILURES: "true"
           DEPLOY_PATHS: |
             Cargo.toml
             Cargo.lock
