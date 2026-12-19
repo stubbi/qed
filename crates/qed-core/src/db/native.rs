@@ -676,6 +676,74 @@ pub async fn release_at(
     .await
 }
 
+/// A page of the sitemap of QED's own projects: the latest public release of a project, or a
+/// theorem in it. `name` is empty for the release's own page.
+#[derive(Debug, sqlx::FromRow)]
+pub struct SitemapPage {
+    pub address: String,
+    pub release: Uuid,
+    pub name: String,
+    pub published_at: DateTime<Utc>,
+}
+
+/// The pages search engines may index: the latest release of each QED project, the one its page
+/// shows, unless QED withdrew it; then each theorem the release lists. Older releases stay at
+/// their addresses but are not listed, so each theorem has one listed page.
+const SITEMAP_PAGES: &str = "
+    with latest as (
+        select distinct on (p.address) p.address, l.id, l.published_at, l.results, l.withdrawn
+        from projects p
+        join candidates c on c.project_id = p.id
+        join native_releases r on r.candidate_id = c.id
+        join native_public_releases l on l.id = r.id
+        where p.source_id = 'native'
+        order by p.address, l.published_at desc, l.id desc
+    )
+    select address, id as release, '' as name, published_at from latest where not withdrawn
+    union all
+    select address, id, t.value->>'name', published_at
+    from latest cross join lateral jsonb_array_elements(results) t
+    where not withdrawn and t.value->>'name' <> ''";
+
+/// Up to `limit` sitemap pages from `(from_address, from_name)` on, up to but not including `to`,
+/// in address and name order.
+pub async fn sitemap_pages(
+    pool: &PgPool,
+    from: (&str, &str),
+    to: Option<(&str, &str)>,
+    limit: i64,
+) -> Result<Vec<SitemapPage>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select * from ({SITEMAP_PAGES}) s
+         where (address, name) >= ($1, $2)
+           and ($3::text is null or (address, name) < ($3, $4))
+         order by address, name limit $5"
+    ))
+    .bind(from.0)
+    .bind(from.1)
+    .bind(to.map(|t| t.0))
+    .bind(to.map(|t| t.1).unwrap_or(""))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The first page of each sitemap shard of `size` pages, for the sitemap index.
+pub async fn sitemap_bounds(
+    pool: &PgPool,
+    size: i64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select address, name from (
+             select address, name, row_number() over (order by address, name) as n
+             from ({SITEMAP_PAGES}) s
+         ) x where (n - 1) % $1 = 0 order by address, name"
+    ))
+    .bind(size.max(1))
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn browser_account(
     pool: &PgPool,
     session_sha256: &str,
@@ -989,6 +1057,36 @@ mod tests {
 
         let id = publish(&pool, alice.id, candidate, verification).await?;
         assert_eq!(publish(&pool, alice.id, candidate, verification).await?, id);
+        // The sitemap lists the release's page and each theorem in it, once.
+        let listed = |pages: Vec<SitemapPage>| -> Vec<String> {
+            pages
+                .into_iter()
+                .filter(|p| p.release == id)
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(
+            listed(sitemap_pages(&pool, ("", ""), None, 10_000).await?),
+            ["", "logic.dependent", "logic.proof"]
+        );
+        let address = release_address(&pool, id).await?.expect("its project");
+        assert!(
+            sitemap_bounds(&pool, 1)
+                .await?
+                .contains(&(address.clone(), String::new()))
+        );
+        assert_eq!(
+            listed(
+                sitemap_pages(
+                    &pool,
+                    (&address, "logic.dependent"),
+                    Some((&address, "logic.proof")),
+                    10
+                )
+                .await?
+            ),
+            ["logic.dependent"]
+        );
         let exact = search(&pool, "logic.proof", None, None, 10).await?;
         assert_eq!(exact.proofs.len(), 1);
         assert_eq!(exact.proofs[0].release_id, id);
@@ -1087,6 +1185,14 @@ mod tests {
                 .await?
                 .expect("original graph");
             assert_eq!(graph.withdrawn, withdrawn);
+            assert_eq!(
+                sitemap_pages(&pool, ("", ""), None, 10_000)
+                    .await?
+                    .iter()
+                    .any(|p| p.release == id),
+                !withdrawn,
+                "a withdrawn release leaves the sitemap"
+            );
             assert_eq!(
                 search(&pool, "logic", None, None, 10)
                     .await?

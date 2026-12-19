@@ -46,6 +46,13 @@ theorem ids that held 45,000 theorems when the shards were cut, so a theorem sta
 and a shard can take new theorems before it reaches the limit of 50,000. The cut is cached for ten
 minutes so that the index and its shards agree. Every theorem URL has a `lastmod` from its last run.
 
+`/sitemaps/projects-{n}.xml` lists the project pages QED indexes. `/sitemaps/releases-{n}.xml`
+lists QED's own projects: the latest release of each, the one its bare address shows, at the
+address pinned with `?release=` that its canonical names, then each theorem in it, with the
+release's date as `lastmod`. A withdrawn release leaves the file. Older releases keep their
+addresses but are not listed, so each theorem has one listed page. Both page kinds have Markdown
+copies at the path with `.md` before the query, or with `Accept: text/markdown`.
+
 ## Feeds
 
 `/feed.xml` lists the 50 theorems QED verified most recently for the first time, one entry per theorem. Each entry's id includes the run, so a re-verification is a new entry.
