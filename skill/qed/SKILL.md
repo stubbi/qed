@@ -146,8 +146,9 @@ when it changes, so there is no need to poll; it ends when the draft has its ver
 follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
 `GET /api/v1/native/drafts/{id}`.
 
-Each client address can send 300 MCP requests a minute. A refused call returns `isError` with
-code `rate_limited`.
+Each client address can send 300 MCP requests a minute; a request with a QED access token counts
+against its account instead, 300 a minute by default. `GET /api/v1/account/limits` shows the
+account's limits. A refused call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 

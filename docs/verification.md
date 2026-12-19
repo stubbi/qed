@@ -1902,10 +1902,12 @@ its learner's checks, not the owner's. Past the share a job waits behind everyon
 and still before all batch work. It is not queued as batch work: the elastic claim orders batch
 work across classes by ready time, so it would wait behind the older registry backlog. One sender
 can still hold back others' jobs past their share, which are first in, first out; that is the
-trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
-process, bound how fast a sender fills the bands: 20 drafts an hour per account
-(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
-60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+trade-off of two bands over fair queueing per sender. The site's rate limits bound how fast a
+sender fills the bands: an account's new drafts an hour, 20 by default and counted from their rows
+(`drafts_per_hour`, `crate::account_limits::draft`), its MCP requests a minute, 300 by default, or
+300 a minute per address without a token (`ratelimit::MCP`), and per address 60 course checks and
+20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`). An account's limits are in
+`account_limits` (docs/operations.md, "Limits per account").
 
 When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
 raised to the sender's band, its own or one a sweep queued; a course check also marks every
