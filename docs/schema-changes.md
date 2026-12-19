@@ -34,6 +34,34 @@ entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `regist
   `registry_trusted_checks` and the active defect records. Nothing is updated when a record
   arrives or is withdrawn.
 
+## 0448_web_project_pages.sql (site, 19 Dec 2026)
+
+New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on
+`repo_key is not null`: a project page finds the other Lake projects of its repository with it.
+
+New table `web_project_runs (verification_id, project_id, finished_at)` with the index
+`web_project_runs_recent (project_id, finished_at desc, verification_id desc)`: each QED run under
+the project of its build, else of its candidate, so that a page of a project's runs reads one page
+of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`,
+with its `search_path` pinned to the schema.
+The backfill is one insert from `verifications`, `builds` and `candidates`. No verdict or
+attestation changes.
+
+## 0447_project_addresses.sql (engine, 18 Dec 2026)
+
+New column `projects.address` (text, not null, unique index `projects_address`): the path a
+project's pages live under. `owner/repo` for a GitHub repository, `owner/repo/dir` for a Lake
+project in one of its directories, `src/host/path` for other hosts, `handle/project` for a project
+of a QED account, `{o}/{r}` from `repo_url` for a registered project with a GitHub repository and
+no key, and `p/slug` for the rest, and for any address with a segment `-`. The function `project_address(repo_key, slug, owner_id,
+repo_url)` computes it, and the trigger `projects_address` sets it on every insert and on every
+update of those four columns; an address another project holds falls back to `p/slug`. Writer:
+the trigger, so every writer of `projects` gives the same address. The backfill is one statement with
+the trigger off. Of the projects that name one address, repositories come first, so that a GitHub
+owner keeps its address against a QED project of the same name (ADR 0013); then registered
+projects, then account projects, each oldest first. The others get `p/slug`. The index is built
+right after it. No verdict or attestation changes.
+
 ## 0446_toolchain_stats.sql (site, 19 Dec 2026)
 
 New materialized view `web_toolchain_stats`: per Lean toolchain, the public verified and

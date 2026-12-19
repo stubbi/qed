@@ -156,7 +156,7 @@ async fn a_running_run_reads_over_rest_and_mcp() {
         assert_eq!(v["kernels"], json!([]), "{v}");
     }
     // UX3-6: the run page shows no kernel strip while the run is under way.
-    let page = a.get(&format!("/v/{run}")).await;
+    let page = a.get(&format!("/runs/{run}")).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("data-live-run="), "a live page");
     assert!(

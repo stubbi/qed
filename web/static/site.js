@@ -347,14 +347,15 @@
     var ask = function (text) {
       var key = text.replace(/^\s+/, "").slice(0, 120);
       if (key.trim().length < 2) { box.innerHTML = ""; options = []; shown = null; open(false); return; }
-      if (cache[key]) { render(cache[key]); return; }
+      var w = form.elements.project, u = "/api/v1/suggest?q=" + encodeURIComponent(key) + (w ? "&project=" + encodeURIComponent(w.value) : "");
+      if (cache[u]) { render(cache[u]); return; }
       if (ctl) ctl.abort();
       ctl = window.AbortController ? new AbortController() : null;
-      fetch("/api/v1/suggest?q=" + encodeURIComponent(key), { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
+      fetch(u, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) {
           if (!d) return;
-          cache[key] = d;
+          cache[u] = d;
           if (input.value === text) render(d);
         })
         .catch(function () {});
@@ -420,7 +421,7 @@
     var addressOf = function (p) { p.delete("partial"); var s = p.toString(); return "/explore" + (s ? "?" + s : ""); };
     var keepInForm = function (p) {
       all("input[type=hidden]", xform).forEach(function (h) { h.remove(); });
-      ["field", "status", "since", "sort"].forEach(function (k) {
+      ["field", "status", "since", "sort", "project"].forEach(function (k) {
         var v = p.get(k);
         if (!v || (k === "sort" && v === "best")) return;
         var h = document.createElement("input");

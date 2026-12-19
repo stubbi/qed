@@ -155,7 +155,7 @@ async fn copied_commands_are_safe_for_any_name() {
             .execute(pool)
             .await
             .expect("rename");
-        let path = qed_web::util::theorem_path(&project, name);
+        let path = theorem_page(pool, &format!("{project}/{name}")).await;
         let page = a.get(&path).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         let script = check_block(&page.body);
@@ -226,7 +226,7 @@ async fn commands_build_a_project_in_its_directory() {
     .await
     .expect("path");
     let (project, name) = slug.split_once('/').expect("project/name");
-    let page = a.get(&qed_web::util::theorem_path(project, name)).await;
+    let page = a.get(&theorem_page(pool, &slug).await).await;
     assert_eq!(page.status, StatusCode::OK);
     let script = check_block(&page.body);
     let (calls, _, injected) = run(&script);
@@ -246,7 +246,11 @@ async fn commands_build_a_project_in_its_directory() {
     let api = a
         .req(
             "GET",
-            &qed_web::util::theorem_path(project, name).replacen("/t/", "/api/v1/theorems/", 1),
+            &format!(
+                "/api/v1/theorems/{}/{}",
+                qed_web::util::seg(project),
+                qed_web::util::seg(name)
+            ),
             &[("accept", "application/json")],
             None,
         )

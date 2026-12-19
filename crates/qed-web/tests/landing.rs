@@ -101,9 +101,11 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     // Served 100,974 bytes after it (20,102 bytes with gzip -9); the budget is that and about 150.
     assert!(css.bytes < 101_125, "stylesheet: {} bytes", css.bytes);
     // The site script loads, deferred, since the hero field has the suggestions of every other
-    // search field. Served 33,765 bytes then, most of it for other pages.
+    // search field. Served 33,765 bytes then, most of it for other pages. 34,000 until search
+    // inside a project (readable addresses) sent the project with suggestions and kept it in the
+    // explore form: 33,998 bytes before, 34,102 after (10,013 to 10,061 with gzip -9).
     let site = a.get(script).await;
-    assert!(site.bytes < 34_000, "site script: {} bytes", site.bytes);
+    assert!(site.bytes < 34_250, "site script: {} bytes", site.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(

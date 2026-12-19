@@ -132,19 +132,19 @@ async fn a_live_run_is_finished_only_once_recorded() {
         .expect("create run");
 
     // Nothing has started: the page follows the run and says so.
-    let page = a.get(&format!("/v/{run}")).await;
+    let page = a.get(&format!("/runs/{run}")).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(
-        page.body
-            .contains(&format!("data-live-run=\"/v/{run}/events\""))
-    );
+    assert!(page.body.contains(&format!(
+        "data-live-run=\"{}/events\"",
+        qed_core::address::run_path(run)
+    )));
     assert!(page.body.contains("No step has started yet."));
 
     let resp = a
         .router
         .clone()
         .oneshot(
-            Request::get(format!("/v/{run}/events"))
+            Request::get(format!("/runs/{run}/events"))
                 .header(header::HOST, "qedsquare.com")
                 .body(Body::empty())
                 .expect("request"),
@@ -183,7 +183,7 @@ async fn a_live_run_is_finished_only_once_recorded() {
         .await;
     assert_eq!(d["passed"], 1);
     assert_eq!(d["total"], 1);
-    let page = a.get(&format!("/v/{run}")).await;
+    let page = a.get(&format!("/runs/{run}")).await;
     assert!(
         page.body.contains("data-live-run="),
         "a run between steps is still followed live"
@@ -257,7 +257,7 @@ async fn a_live_run_is_finished_only_once_recorded() {
     };
     assert_eq!(name, "done");
     assert_eq!(data["result"], "pass");
-    assert_eq!(data["url"], format!("/v/{vid}"));
+    assert_eq!(data["url"], qed_core::address::run_path(vid));
     assert!(ev.next().await.is_none(), "the stream ends after done");
 
     // An abandoned run is done too, and points at its own page.
@@ -270,7 +270,7 @@ async fn a_live_run_is_finished_only_once_recorded() {
         .await
         .expect("update");
     assert_eq!(u.event, "done");
-    assert_eq!(u.data["url"], format!("/v/{lost}"));
+    assert_eq!(u.data["url"], qed_core::address::run_path(lost));
     assert_eq!(u.data["result"], "fault");
 
     db.drop().await;
@@ -307,11 +307,14 @@ async fn live_step_indices_and_logs_stay_fixed_when_a_gap_fills() {
         .expect("live update");
     assert_eq!(update.data["steps"][0]["index"], 4);
     assert_eq!(update.data["steps"][0]["name"], "Kernel: module");
-    let page = a.get(&format!("/v/{run}")).await;
+    let page = a.get(&format!("/runs/{run}")).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("id=\"step-4\""));
-    assert!(page.body.contains(&format!("/v/{run}/steps/4/log.txt")));
-    let log = a.get(&format!("/v/{run}/steps/4/log.txt")).await;
+    assert!(page.body.contains(&format!(
+        "{}/steps/4/log.txt",
+        qed_core::address::run_path(run)
+    )));
+    let log = a.get(&format!("/runs/{run}/steps/4/log.txt")).await;
     assert_eq!(log.status, StatusCode::OK);
     assert!(log.body.contains("Module kernel output"));
     let log = a
@@ -343,16 +346,16 @@ async fn live_step_indices_and_logs_stay_fixed_when_a_gap_fills() {
     assert_eq!(steps[1]["name"], "Kernel: module");
     assert_eq!(steps[1]["status"], "passed");
 
-    let page = a.get(&format!("/v/{run}")).await;
+    let page = a.get(&format!("/runs/{run}")).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
         page.body.find("id=\"step-3\"").expect("export anchor")
             < page.body.find("id=\"step-4\"").expect("kernel anchor")
     );
-    let log = a.get(&format!("/v/{run}/steps/4/log.txt")).await;
+    let log = a.get(&format!("/runs/{run}/steps/4/log.txt")).await;
     assert_eq!(log.status, StatusCode::OK);
     assert!(log.body.contains("Module kernel output"));
-    let log = a.get(&format!("/v/{run}/steps/3/log.txt")).await;
+    let log = a.get(&format!("/runs/{run}/steps/3/log.txt")).await;
     assert_eq!(log.status, StatusCode::OK);
     assert!(log.body.contains("Solution export output"));
     let log = a

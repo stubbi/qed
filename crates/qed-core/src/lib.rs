@@ -3,6 +3,7 @@
 //! The write side (attestations, the log, the job queue, runs and steps, witness runs) belongs to
 //! the engine; `read` holds the web's read-only queries.
 
+pub mod address;
 pub mod attestation;
 pub mod blob;
 pub mod canonical;

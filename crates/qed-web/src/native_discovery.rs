@@ -77,9 +77,11 @@ pub(crate) async fn find(state: &AppState, query: Request) -> Result<Page, ApiEr
             .proofs
             .into_iter()
             .map(|proof| Proof {
-                url: state
-                    .cfg
-                    .url(&crate::proof_graph::path(proof.release_id, &proof.name)),
+                url: state.cfg.url(&crate::proof_graph::path(
+                    &proof.address,
+                    proof.release_id,
+                    &proof.name,
+                )),
                 api_url: state.cfg.url(&format!(
                     "/api/v1/native/releases/{}/theorems/{}",
                     proof.release_id,
