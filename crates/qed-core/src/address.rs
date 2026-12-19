@@ -1,7 +1,7 @@
 //! The page paths of projects, theorems and runs, built from a project's address.
 //!
 //! A project's address (`projects.address`) is set by the database when the project is written
-//! (`migrations/0434_project_addresses.sql`): `owner/repo` for a GitHub repository,
+//! (`migrations/0447_project_addresses.sql`): `owner/repo` for a GitHub repository,
 //! `owner/repo/dir` for a Lake project in one of its directories, `handle/project` for a QED
 //! project, `src/host/path` for other hosts and `p/slug` for the rest. Every path the site
 //! links to is built here, so that the address has one encoding.
@@ -221,7 +221,7 @@ mod db_tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    const MIGRATION: &str = include_str!("../../../migrations/0434_project_addresses.sql");
+    const MIGRATION: &str = include_str!("../../../migrations/0447_project_addresses.sql");
 
     /// A project to write: slug, `repo_key`, `repo_url` and owner.
     type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<Uuid>);
