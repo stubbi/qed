@@ -150,8 +150,12 @@ impl Keys<'_> {
             Term::App(f, args) => {
                 let n = args.len() as u16;
                 match f.as_ref() {
-                    // A variable applied to arguments: a wildcard stands for all of it.
-                    Term::Atom(a) if self.var == STAR && self.bound(a) => out.push((STAR, 0)),
+                    // A variable applied to arguments: a wildcard stands for all of it, its
+                    // arguments included.
+                    Term::Atom(a) if self.var == STAR && self.bound(a) => {
+                        out.push((STAR, 0));
+                        return;
+                    }
                     Term::Atom(a) => {
                         let k = self.atom(a);
                         out.push((k, n));
@@ -420,6 +424,35 @@ mod tests {
         assert!(matches(&refl, &goal, 0));
         let two = shape(LE_TWO, &mut sy, false).unwrap().conclusion;
         assert!(!matches(&two, &goal, 0));
+    }
+
+    #[test]
+    fn an_applied_variable_is_one_wildcard() {
+        let mut sy = Symbols::default();
+        let le = shape(
+            "∀ (f : Nat → Nat) (x : Nat), LE.le (f x) (f x)",
+            &mut sy,
+            false,
+        )
+        .unwrap()
+        .conclusion;
+        assert_eq!(le.len(), 3, "{le:?}");
+        assert_eq!(le[1..], [(STAR, 0), (STAR, 0)]);
+        let goal = shape(
+            "∀ (g : Nat → Nat) (y : Nat), LE.le (g (Nat.succ y)) (g y)",
+            &mut sy,
+            true,
+        )
+        .unwrap()
+        .conclusion;
+        assert!(matches(&le, &goal, 0));
+        // An `↔` whose side applies a variable is indexed for rewriting, and rewrites.
+        let statements = ["∀ (p : Nat → Prop) (n : Nat), Iff (Not (Not (p n))) (p n)"];
+        let mut lane = Lane::new(&statements, vec![0]);
+        let goal = lane
+            .goal("∀ (q : Nat → Prop) (m : Nat), Not (Not (q (Nat.succ m)))")
+            .unwrap();
+        assert_eq!(lane.search(&goal, |_| false, 10), [(0, Fit::Rewrites)]);
     }
 
     #[test]

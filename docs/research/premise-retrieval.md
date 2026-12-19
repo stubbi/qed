@@ -116,8 +116,9 @@ object a line, with the ranks at which its answers were found. The workflow uplo
 ## Results
 
 Run [50524502180](https://github.com/stubbi/qed/actions/runs/50524502180) at `0b004173`, 19
-December 2026. Its MathlibQR numbers are #317's (R@10 0.124 → 0.332 on listed theorems), so
-loading the corpus without the proofs asked about moved nothing there. Recall is the same as
+December 2026. Its R@10 on MathlibQR and on the statements are #317's (0.124 → 0.332 on listed theorems), and
+MRR moved by at most 0.002, so loading the corpus without the proofs asked about barely moves
+the other sets. Recall is the same as
 in the run before it (50521171090) for every lane but `find_statement`, which moved by 0.002 to
 0.008. Times are from this run only. Its runner was slow: search on MathlibQR took 235 ms at the
 median and 454 ms at p95, against 172 and 348 the run before.
