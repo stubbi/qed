@@ -84,8 +84,8 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
         };
         let (page, v) = record(&a, &pool, project, name).await;
         assert!(
-            page.contains("<dt>Commit</dt>"),
-            "{name}: the rail names the commit"
+            page.contains(&format!(">{}</a></li>", &commit[..7])),
+            "{name}: the sidebar names the commit"
         );
         assert!(page.contains(&commit[..8]), "{name}: short commit");
         for placeholder in [
@@ -115,9 +115,9 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
         );
         assert!(page.contains(&repo), "{name}: repository");
         let source = page
-            .split("<dt>Source</dt>")
+            .split("<ul class=\"th-facts\">")
             .nth(1)
-            .and_then(|s| s.split("</dd>").next())
+            .and_then(|s| s.split("</ul>").next())
             .expect("proof source");
         assert!(
             source.contains(&proof),

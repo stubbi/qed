@@ -514,6 +514,19 @@ pub async fn runs(
     latest: Option<Uuid>,
     pair: bool,
 ) -> Result<Vec<TheoremRun>, sqlx::Error> {
+    runs_limited(pool, project_id, name, latest, pair, 50).await
+}
+
+/// [`runs`], at most `limit` of them. A page reads one more than it shows, to tell whether
+/// there are more.
+pub async fn runs_limited(
+    pool: &PgPool,
+    project_id: Uuid,
+    name: &str,
+    latest: Option<Uuid>,
+    pair: bool,
+    limit: i64,
+) -> Result<Vec<TheoremRun>, sqlx::Error> {
     sqlx::query_as(
         "with mine as (
             select d2.verification_id as id from declarations d2 where d2.name = $2
@@ -543,12 +556,13 @@ pub async fn runs(
                 and (b.project_id = $1
                      or exists (select 1 from candidates c where c.id = v.candidate_id and c.project_id = $1))))
          order by v.finished_at desc
-         limit 50",
+         limit $5",
     )
     .bind(project_id)
     .bind(name)
     .bind(latest)
     .bind(pair)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }

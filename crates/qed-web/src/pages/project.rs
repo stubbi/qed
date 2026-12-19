@@ -47,6 +47,8 @@ pub struct LatestRun {
 /// One run in a project's list of runs.
 pub struct RunRow {
     pub href: String,
+    /// What the run was, as its page and the theorem Runs tab name it.
+    pub title: String,
     pub result: &'static str,
     pub class: &'static str,
     pub strip: String,
@@ -249,10 +251,27 @@ async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageR
     } else {
         None
     };
+    // One bounded look-up for the page's runs: what came before each, for its title.
+    let ids: Vec<Uuid> = found.iter().map(|r| r.id).collect();
+    let histories: std::collections::HashMap<Uuid, super::run::History> =
+        verifications::contexts(&st.db, &ids)
+            .await?
+            .iter()
+            .map(|c| (c.id, super::run::History::of(c)))
+            .collect();
     let runs = found
         .iter()
         .map(|r| {
             let (result, class) = super::run::result_word(&r.result);
+            let title = super::run::run_title(
+                histories
+                    .get(&r.id)
+                    .unwrap_or(&super::run::History::Unknown),
+                r.toolchain.as_deref().unwrap_or(""),
+                r.commit.is_some(),
+                &r.result,
+                r.reason.as_deref(),
+            );
             let seconds = (r.finished_at - r.started_at).num_milliseconds() as f64 / 1000.0;
             let mut detail = vec![util::duration(seconds)];
             if let Some(t) = &r.toolchain {
@@ -263,6 +282,7 @@ async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageR
             }
             RunRow {
                 href: run_path(r.id),
+                title,
                 result,
                 class,
                 strip: strip_html(&marks(&r.kernels), false),

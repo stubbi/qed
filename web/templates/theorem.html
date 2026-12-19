@@ -1,169 +1,236 @@
 {% extends "layout.html" %}
 {% block root %}qed-theorem{% endblock %}
 {% block main %}
-    <article class="rc" aria-labelledby="h-name">
-    <header class="rc-head qa-gutter">
-      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}<a href="{{ repo.1 }}">{{ repo.0 }}</a>{% if let Some(f) = module_field %}<span aria-hidden="true"> · </span><a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}</p>
-      <h1 id="h-name" class="rc-name">{{ name_html|safe }}</h1>
-      {%- if let Some(t) = title %}
-      <p class="rc-title" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ t }}</p>
-      {%- endif %}
-      <p class="rc-ev">{{ strip_lg|safe }}<span class="rc-status{% if conditional %} cond{% endif %}">{% if disproof %}Disproof verified{% else if conditional %}Conditional{% else %}Verified{% endif %}</span><span>{% if let Some(r) = run_href %}<a href="{{ r }}"><time datetime="{{ verified_iso }}">{{ verified_on }}</time></a>{% else %}<time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% endif %}</span><span class="rc-muted">{{ kernels_sentence }}{% if declined > 0 %}, {{ declined }} declined an axiom{% endif %}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}</p>
-      {%- if disproof %}<p class="rc-note">The statement below is the negation of {{ name }}'s statement.</p>{% endif %}
+    <article class="th qa-gutter" aria-labelledby="h-name">
+    <header class="th-head">
+      <p class="th-crumb">{% for c in crumbs %}{% if let Some(h) = c.1 %}<a href="{{ h }}"{% if loop.last %} class="th-repo"{% endif %}>{{ c.0 }}</a>{% else %}<span>{{ c.0 }}</span>{% endif %}{% if !loop.last %}<span aria-hidden="true">/</span>{% endif %}{% endfor %}</p>
+      <div class="th-top">
+        <div class="th-id">
+          <h1 id="h-name">{{ name_html|safe }} <span class="th-pill{% if conditional %} cond{% endif %}"><i aria-hidden="true"></i>{{ pill }}</span></h1>
+          {%- if let Some(t) = title_html %}
+          <div class="th-desc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ t|safe }}</div>
+          {%- endif %}
+          {%- if disproof %}<p class="rc-note">The statement below is the negation of {{ name }}'s statement.</p>{% endif %}
+        </div>
+        <div class="th-acts">
+          <details class="menu">
+            <summary>Copy</summary>
+            <ul class="mn-list">
+              <li><span>Lean statement</span><code>{{ statement_text }}</code><button type="button" data-copy-text="{{ statement_text }}" aria-label="Copy the Lean statement" hidden>Copy</button></li>
+              <li><span>Lean name</span><code>{{ name }}</code><button type="button" data-copy-text="{{ name }}" aria-label="Copy the Lean name" hidden>Copy</button></li>
+              {%- if let Some(m) = module %}
+              <li><span>Import line</span><code>import {{ m }}</code><button type="button" data-copy-text="import {{ m }}" aria-label="Copy the import line" hidden>Copy</button></li>
+              {%- endif %}
+              <li><a href="{{ md_href }}" data-copy-url="{{ md_href }}">For an agent (Markdown)</a><code>statement, status, evidence</code></li>
+              <li><span>Link</span><a href="{{ url }}"><code>{{ url }}</code></a><button type="button" data-copy-text="{{ url }}" aria-label="Copy the link" hidden>Copy</button></li>
+            </ul>
+          </details>
+          <details class="menu">
+            <summary>Cite</summary>
+            <div class="mn-body sw">
+              <input type="radio" name="cite" id="ct-bib" checked><label for="ct-bib">BibTeX</label><input type="radio" name="cite" id="ct-apa"><label for="ct-apa">APA</label><input type="radio" name="cite" id="ct-ris"><label for="ct-ris">RIS</label><input type="radio" name="cite" id="ct-csl"><label for="ct-csl">CSL-JSON</label>
+              <div><pre class="rc-code" id="cite-bib" tabindex="0">{{ citation.bibtex }}</pre><button type="button" data-copy="cite-bib" hidden>Copy</button></div>
+              <div><pre class="rc-code" id="cite-apa" tabindex="0">{{ citation.apa }}</pre><button type="button" data-copy="cite-apa" hidden>Copy</button></div>
+              <div><pre class="rc-code" id="cite-ris" tabindex="0">{{ citation.ris }}</pre><button type="button" data-copy="cite-ris" hidden>Copy</button></div>
+              <div><pre class="rc-code" id="cite-csl" tabindex="0">{{ citation.csl }}</pre><button type="button" data-copy="cite-csl" hidden>Copy</button></div>
+              <p class="rc-caption">{% if doi.is_some() %}Cites the DOI, so the reference survives a renamed repository.{% else %}Cites this page's address.{% endif %}</p>
+            </div>
+          </details>
+          <details class="menu">
+            <summary class="solid">Reproduce</summary>
+            <div class="mn-body sw">
+              {%- if !repro.lake.is_empty() %}<input type="radio" name="repro" id="rp-lake" checked><label for="rp-lake">Lake</label>{% endif %}<input type="radio" name="repro" id="rp-rec"{% if repro.lake.is_empty() %} checked{% endif %}><label for="rp-rec">Check QED's record</label>
+              {%- if !repro.lake.is_empty() %}
+              <div><p class="rc-caption">At the verified commit, with the project's toolchain.</p>{% for c in repro.lake %}<p class="cmd"><code id="rp-l{{ loop.index }}" tabindex="0">{{ c }}</code><button type="button" data-copy="rp-l{{ loop.index }}" aria-label="Copy the command" hidden>Copy</button></p>{% endfor %}</div>
+              {%- endif %}
+              <div>{% if let Some(h) = repro.expect %}<p class="rc-caption">The attestation's SHA-256 should be <code>{{ h }}</code>.</p>{% endif %}<p class="cmd"><code id="rp-rec-c" tabindex="0">{{ repro.record }}</code><button type="button" data-copy="rp-rec-c" aria-label="Copy the command" hidden>Copy</button></p></div>
+              <details class="rc-more"><summary>All steps, with comments</summary>
+                <pre class="rc-code" tabindex="0" id="check">{{ check }}</pre>
+                <button type="button" data-copy="check" hidden>Copy</button>
+              </details>
+              <p class="rc-caption"><a href="/about#checks">How QED verifies</a></p>
+            </div>
+          </details>
+        </div>
+      </div>
+      <nav class="th-tabs" aria-label="Theorem">
+        <a href="{{ self.tab_href("statement") }}"{% if tab == Tab::Statement %} aria-current="page"{% endif %}>Statement</a>
+        <a href="{{ self.tab_href("runs") }}"{% if tab == Tab::Runs %} aria-current="page"{% endif %}>Runs <span class="th-n">{{ runs_n }}</span></a>
+        <a href="{{ self.tab_href("uses") }}"{% if tab == Tab::Uses %} aria-current="page"{% endif %}>Uses <span class="th-n">{{ deps.len() }}</span></a>
+        <a href="{{ self.tab_href("used-by") }}"{% if tab == Tab::UsedBy %} aria-current="page"{% endif %}>Used by <span class="th-n">{{ dependents_total }}</span></a>
+        <a href="{{ self.tab_href("discussion") }}"{% if tab == Tab::Discussion %} aria-current="page"{% endif %}>Discussion <span class="th-n">{{ discussions_n }}</span></a>
+      </nav>
     </header>
 
-    <div class="rc-body qa-gutter">
-    <div class="rc-main">
-      <section class="rc-sec" aria-labelledby="h-statement">
-        <div class="rc-bar"><h2 id="h-statement">Lean statement</h2><span class="rc-tools"><a href="/workspace?fork={{ slug|urlencode }}">Fork to prove it yourself</a><button type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button></span></div>
-        <pre class="rc-code rc-lean" id="stmt" tabindex="0">{{ statement_html|safe }}</pre>
-        <p class="rc-caption">QED checked this Lean statement, not what any informal text says it means.</p>
-        {%- if let Some(d) = doc_html %}
-        <div class="rc-doc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ d|safe }}</div>
+    <div class="th-grid">
+    <div class="th-main">
+      {%- if tab == Tab::Statement %}
+      <h2 class="sr-only" id="h-statement">Lean statement</h2>
+      <div class="th-box">
+        {%- if let Some(l) = latest %}
+        <p class="th-run"><span class="rc-result {{ l.result_class }}"><i aria-hidden="true"></i>{{ l.result_text }}</span><span class="rc-muted">{{ l.kernels_line }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}<span class="th-r"><a href="{{ l.run_href }}" class="mono">run {{ l.run_short }}</a><time datetime="{{ l.when_iso }}" title="{{ l.when_title }}">{{ l.when }}</time><a href="{{ self.tab_href("runs") }}">{{ l.runs_label }}</a></span></p>
         {%- endif %}
-      </section>
+        <p class="th-sub"><span>{% if let Some(m) = module_line %}{{ m }}{% endif %}</span><span class="th-r"><button type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button><a href="/workspace?fork={{ slug|urlencode }}">Fork in the editor</a></span></p>
+        <pre class="rc-code rc-lean" id="stmt" tabindex="0" aria-label="Lean statement">{{ statement_html|safe }}</pre>
+      </div>
+      <p class="rc-caption">QED checks the Lean statement. What it means in words is for the reader to judge.</p>
+      {%- if let Some(d) = doc_html %}
+      <div class="th-doc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ d|safe }}</div>
+      {%- endif %}
 
-      <section class="rc-sec" aria-labelledby="h-kernels">
-        <h2 id="h-kernels">Kernels</h2>
-        <ul class="rc-kernels">
-        {%- for m in marks %}
-          <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}{% if !m.detail.is_empty() %} · {{ m.detail }}{% endif %}</span></li>
-        {%- endfor %}
-        </ul>
-      </section>
-
-      <section class="rc-sec" aria-labelledby="h-axioms">
-        <h2 id="h-axioms">Axioms</h2>
-        {%- if axioms.is_empty() %}
-        <p class="rc-muted">None.</p>
-        {%- else %}
-        <p class="rc-chips">{% for a in axioms %}<code{% if other_axioms.contains(a) %} class="cond"{% endif %}>{{ a }}</code>{% endfor %}</p>
-        {%- endif %}
-        {%- for a in axiom_views %}
-        <div class="rc-axiom"><p><code class="cond">{{ a.name }}</code>{% if let Some(m) = a.meaning %} {{ m }}{% endif %}</p>{% if let Some(st) = a.statement %}<pre class="rc-code" tabindex="0">{{ st }}</pre>{% endif %}</div>
-        {%- endfor %}
-        {%- if !other_axioms.is_empty() %}<p class="rc-caption">Conditional: the kernels checked the proof from these axioms, not whether they hold.</p>{% endif %}
-      </section>
+      <h2 id="h-axioms">Axioms</h2>
+      {%- if !axioms.is_empty() %}
+      <p class="rc-chips">{% for a in axioms %}<code{% if other_axioms.contains(a) %} class="cond"{% endif %}>{{ a }}</code>{% endfor %}</p>
+      {%- endif %}
+      {%- if self.standard_axioms() %}
+      <p class="rc-caption">Standard. No extra axioms and no <code>sorry</code>.</p>
+      {%- endif %}
+      {%- for a in axiom_views %}
+      <div class="rc-axiom"><p><code class="cond">{{ a.name }}</code>{% if let Some(m) = a.meaning %} {{ m }}{% endif %}</p>{% if let Some(st) = a.statement %}<pre class="rc-code" tabindex="0">{{ st }}</pre>{% endif %}</div>
+      {%- endfor %}
+      {%- if !other_axioms.is_empty() %}<p class="rc-caption">Conditional: the kernels checked the proof from these axioms, not whether they hold.</p>{% endif %}
 
       {%- if !reviews.is_empty() %}
-      <section class="rc-sec" aria-labelledby="h-reviews">
-        <h2 id="h-reviews">Model reviews</h2>
-        <p class="rc-caption">Opinions on whether the statement matches its authors' description. They never change the status.{% if let Some(a) = reviews_agree %}{% if a %} The models agree.{% else %} The models disagree.{% endif %}{% endif %}</p>
-        <ul class="rc-rows">
-        {%- for r in reviews %}
-          <li><b>{{ r.who }}</b><span>says {{ r.says }}{% if !r.summary.is_empty() %}. {{ r.summary }}{% endif %}</span><span class="rc-muted">Prompt {{ r.prompt }}, {{ r.date }}</span></li>
-        {%- endfor %}
-        </ul>
+      <section aria-labelledby="h-reviews">
+      <h2 id="h-reviews">Model reviews</h2>
+      <p class="rc-caption">Opinions on whether the statement matches its authors' description. They never change the status.{% if let Some(a) = reviews_agree %}{% if a %} The models agree.{% else %} The models disagree.{% endif %}{% endif %}</p>
+      <ul class="rc-rows">
+      {%- for r in reviews %}
+        <li><b>{{ r.who }}</b><span>says {{ r.says }}{% if !r.summary.is_empty() %}. {{ r.summary }}{% endif %}</span><span class="rc-muted">Prompt {{ r.prompt }}, {{ r.date }}</span></li>
+      {%- endfor %}
+      </ul>
       </section>
       {%- endif %}
 
-      <section class="rc-sec" aria-labelledby="h-deps">
-        <h2 id="h-deps">Uses</h2>
-        {%- if deps.is_empty() && definitions.is_empty() %}
-        <p class="rc-muted">No constant it uses has a page on QED yet.</p>
-        {%- endif %}
-        {%- if !deps.is_empty() %}
-        <ul class="rc-links">{% for d in deps %}{% include "parts/link.html" %}{% endfor %}</ul>
-        {%- endif %}
-        {%- if !definitions.is_empty() %}
-        <details class="rc-more"><summary>{{ definitions.len() }} definition{% if definitions.len() != 1 %}s{% endif %} from the same run</summary>
-          <ul class="rc-defs">{% for d in definitions %}<li><p><span class="rc-kind">{{ d.kind }}</span> {% if let Some(h) = d.href %}<a href="{{ h }}"><code>{{ d.name }}</code></a>{% else %}<code>{{ d.name }}</code>{% endif %}</p><pre class="rc-code" tabindex="0">{{ d.statement }}</pre></li>{% endfor %}</ul>
-        </details>
-        {%- endif %}
-        {%- if !deps_other.is_empty() %}
-        <details class="rc-more"><summary>{{ deps_other.len() }}{% if deps_other_more > 0 %} of {{ deps_other.len() + deps_other_more }}{% endif %} other constants</summary>
-          <p class="rc-names">{% for d in deps_other %}<code>{{ d }}</code>{% endfor %}</p>
-        </details>
-        {%- endif %}
-      </section>
+      <h2 id="h-deps">Uses <span class="th-n">{{ deps.len() }}</span></h2>
+      {%- if deps.is_empty() %}
+      <p class="rc-caption">No constant it uses has a page on QED yet.</p>
+      {%- else %}
+      {% include "parts/theorem_rows.html" %}
+      {%- endif %}
+      {%- if !deps_other.is_empty() %}
+      <p class="rc-caption th-other">{% if deps.is_empty() %}It uses{% else %}And{% endif %} {{ deps_other.len() + deps_other_more }} constant{% if deps_other.len() + deps_other_more != 1 %}s{% endif %} without a page of {% if deps_other.len() + deps_other_more == 1 %}its{% else %}their{% endif %} own: {% for d in deps_other %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if deps_other_more > 0 %} and {{ deps_other_more }} more{% endif %}.</p>
+      {%- endif %}
 
-      <section class="rc-sec" aria-labelledby="h-dependents">
-        <h2 id="h-dependents">Used by <span class="rc-count">{{ dependents_total }}</span></h2>
-        {%- if dependents.is_empty() %}
-        <p class="rc-muted">No listed theorem uses it yet.</p>
-        {%- else %}
-        <ul class="rc-links">{% for d in dependents %}{% include "parts/link.html" %}{% endfor %}</ul>
-        {%- endif %}
-        {%- if !related.is_empty() %}
-        <details class="rc-more"><summary>Related: same module, then similar names</summary>
-          <ul class="rc-links">{% for d in related %}{% include "parts/link.html" %}{% endfor %}</ul>
-        </details>
-        {%- endif %}
-      </section>
-
-      <section class="rc-sec" aria-labelledby="h-discussion">
-        <h2 id="h-discussion">Discussion</h2>
-        {%- if !discussions.is_empty() %}
-        <ul class="rc-rows">
-        {%- for d in discussions %}<li><a href="{{ d.href }}">{{ d.title }}</a><span class="rc-muted">{{ d.meta }}</span></li>{% endfor %}
-        </ul>
-        {%- endif %}
-        <details class="rc-more">
-          <summary>Start a discussion</summary>
-          <form method="post" action="/d" class="rc-form">
-            <input type="hidden" name="theorem" value="{{ slug }}">
-            <label for="d-title">Title</label>
-            <input id="d-title" name="title" type="text" maxlength="140" required>
-            <label for="d-body">What you want to say</label>
-            <textarea id="d-body" name="body" rows="4" maxlength="10000" required></textarea>
-            <p class="rc-caption">It never changes the verdict. <a href="/auth">Sign in</a> to post.</p>
-            <button type="submit">Start discussion</button>
-          </form>
-        </details>
-      </section>
-
-      <section class="rc-sec" aria-labelledby="h-runs">
-        <h2 id="h-runs">Runs <span class="rc-count">{{ runs.len() }}</span></h2>
-        <ol class="rc-runs">
+      {%- else if tab == Tab::Runs %}
+      <h2 class="sr-only" id="h-runs">Runs</h2>
+      <div class="th-box">
+        <p class="th-run"><b>{% if let Some(l) = latest %}{{ l.runs_label }}{% else %}No runs{% endif %}</b></p>
+        <ol class="th-runs">
         {%- for r in runs %}
-          <li><a href="{{ r.href }}" class="rc-result {{ r.result_class }}">{{ r.result }}</a>{{ r.strip|safe }}<time datetime="{{ r.date_iso }}">{{ r.date }}</time><span class="rc-muted">{{ r.env }}{% if r.is_latest %} · latest{% endif %}{% if !r.note.is_empty() %} · {{ r.note }}{% endif %}</span></li>
+          <li><span class="rc-result {{ r.result_class }}"><i aria-hidden="true"></i></span><div><a href="{{ r.href }}">{{ r.title }}</a><p class="rc-muted">{{ r.result }} · {{ r.env }} · {{ r.kernels }} {{ r.strip|safe }}{% if !r.commit.is_empty() %} · commit <code>{{ r.commit }}</code>{% endif %}{% if !r.note.is_empty() %} · {{ r.note }}{% endif %}</p></div><span class="rc-muted">{{ r.duration }}</span><time datetime="{{ r.date_iso }}" title="{{ r.date_title }}">{{ r.date }}</time><span class="rc-muted">{% if r.is_latest %}Latest{% endif %}</span></li>
         {%- endfor %}
         </ol>
-      </section>
+      </div>
 
-      <section class="rc-sec" aria-labelledby="h-check">
-        <div class="rc-bar"><h2 id="h-check">Check it yourself</h2><span class="rc-tools"><button type="button" data-copy="check" aria-label="Copy the commands that check this theorem" hidden>Copy</button></span></div>
-        <pre class="rc-code" tabindex="0" id="check">{{ check }}</pre>
-      </section>
+      {%- else if tab == Tab::Uses %}
+      <h2 id="h-deps">Uses <span class="th-n">{{ deps.len() }}</span></h2>
+      {%- if deps.is_empty() && definitions.is_empty() %}
+      <p class="rc-caption">No constant it uses has a page on QED yet.</p>
+      {%- endif %}
+      {%- if !deps.is_empty() %}
+      {% include "parts/theorem_rows.html" %}
+      {%- endif %}
+      {%- if !definitions.is_empty() %}
+      <details class="rc-more"><summary>{{ definitions.len() }} definition{% if definitions.len() != 1 %}s{% endif %} from the same run</summary>
+        <ul class="rc-defs">{% for d in definitions %}<li><p><span class="rc-muted">{{ d.kind }}</span> {% if let Some(h) = d.href %}<a href="{{ h }}"><code>{{ d.name }}</code></a>{% else %}<code>{{ d.name }}</code>{% endif %}</p><pre class="rc-code" tabindex="0">{{ d.statement }}</pre></li>{% endfor %}</ul>
+      </details>
+      {%- endif %}
+      {%- if !deps_other.is_empty() %}
+      <details class="rc-more"><summary>{{ deps_other.len() }}{% if deps_other_more > 0 %} of {{ deps_other.len() + deps_other_more }}{% endif %} other constants</summary>
+        <p class="rc-chips">{% for d in deps_other %}<code>{{ d }}</code>{% endfor %}</p>
+      </details>
+      {%- endif %}
 
-      <section class="rc-sec" aria-labelledby="h-cite">
-        <h2 id="h-cite">Cite</h2>
-        <div class="rc-bar"><h3>BibTeX</h3><span class="rc-tools"><button type="button" data-copy="bib" aria-label="Copy the BibTeX citation" hidden>Copy</button></span></div>
-        <pre class="rc-code" tabindex="0" id="bib">{{ bibtex }}</pre>
-        <div class="rc-bar"><h3>Plain text</h3><span class="rc-tools"><button type="button" data-copy="plain" aria-label="Copy the plain-text citation" hidden>Copy</button></span></div>
-        <pre class="rc-code rc-wrap" tabindex="0" id="plain">{{ plain_cite }}</pre>
-        <details class="rc-more"><summary>Badge</summary>
-          <p><img src="{{ badge_url }}" alt="{{ badge_alt }}" height="20"></p>
-          <div class="rc-bar"><h3>Markdown</h3><span class="rc-tools"><button type="button" data-copy="bmd" aria-label="Copy the badge as Markdown" hidden>Copy</button></span></div>
-          <pre class="rc-code rc-wrap" tabindex="0" id="bmd">{{ badge_md }}</pre>
-          <div class="rc-bar"><h3>HTML</h3><span class="rc-tools"><button type="button" data-copy="bhtml" aria-label="Copy the badge as HTML" hidden>Copy</button></span></div>
-          <pre class="rc-code rc-wrap" tabindex="0" id="bhtml">{{ badge_html }}</pre>
-        </details>
-      </section>
+      {%- else if tab == Tab::UsedBy %}
+      <h2 id="h-dependents">Used by <span class="th-n">{{ dependents_total }}</span></h2>
+      {%- if dependents.is_empty() %}
+      <p class="rc-caption">No verified result uses it yet.</p>
+      {%- else %}
+      {%- let deps = dependents %}
+      {% include "parts/theorem_rows.html" %}
+      {%- endif %}
+      {%- if !related.is_empty() %}
+      <h2 id="h-related">Related</h2>
+      <p class="rc-caption">Same module, then similar names.</p>
+      {%- let deps = related %}
+      {% include "parts/theorem_rows.html" %}
+      {%- endif %}
+
+      {%- else %}
+      <h2 id="h-discussion">Discussion</h2>
+      <p class="rc-caption">Discussions about this theorem. They never change its status.</p>
+      {%- if !discussions.is_empty() %}
+      <ul class="rc-rows">
+      {%- for d in discussions %}<li><a href="{{ d.href }}">{{ d.title }}</a><span class="rc-muted">{{ d.meta }}</span></li>{% endfor %}
+      </ul>
+      {%- endif %}
+      <details class="rc-more"{% if discussions.is_empty() %} open{% endif %}>
+        <summary>Start a discussion</summary>
+        <form method="post" action="/d" class="rc-form">
+          <input type="hidden" name="theorem" value="{{ slug }}">
+          <label for="d-title">Title</label>
+          <input id="d-title" name="title" type="text" maxlength="140" required>
+          <label for="d-body">What you want to say</label>
+          <textarea id="d-body" name="body" rows="4" maxlength="10000" required></textarea>
+          <p class="rc-caption">It never changes the verdict. <a href="/auth">Sign in</a> to post.</p>
+          <button type="submit">Start discussion</button>
+        </form>
+      </details>
+      {%- endif %}
     </div>
 
-    <aside class="rc-rail" aria-label="Record">
-      <dl class="rc-facts">
-        <dt>First verified</dt><dd>{{ first_verified }}</dd>
-        <dt>Last run</dt><dd>{% if let Some(r) = run_href %}<a href="{{ r }}">{{ verified_on }}</a>{% else %}{{ verified_on }}{% endif %}</dd>
-        {%- if let Some(d) = doi %}<dt>DOI</dt><dd><a href="https://doi.org/{{ d }}">{{ d }}</a></dd>{% endif %}
-        <dt>Source</dt><dd>{% if !pair_files.is_empty() %}{% for f in pair_files %}{% if let Some(h) = f.2 %}<a href="{{ h }}" data-source>{{ f.0 }}</a>{% else %}{{ f.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% else if let Some(fl) = file_line %}{% if let Some(l) = source_link %}<a href="{{ l }}" data-source>{{ fl }}</a>{% else %}{{ fl }}{% endif %}{% else %}Not recorded{% endif %}</dd>
-        {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
-        {%- if let Some(m) = module %}<dt>Module</dt><dd><code>{{ m }}</code></dd>{% endif %}
-        {%- for r in reused %}
-        <dt>Reused</dt><dd><code>{{ r.0 }}</code>, compiled in an earlier run: {% if let Some(h) = r.2 %}<a href="{{ h }}">attestation <code>{{ r.1 }}</code></a>{% else %}attestation <code>{{ r.1 }}</code>{% endif %}. Later checks use the reused module if they run. The latest run shows their results.</dd>
-        {%- endfor %}
-        <dt>Licence</dt><dd>{% if let Some(h) = licence_href %}<a href="{{ h }}">{{ licence }}</a>{% else %}{{ licence }}{% endif %}</dd>
-        {%- if let Some(c) = credit %}<dt>Credit</dt><dd>{{ c }} <span class="rc-muted">(the repository's record)</span></dd>{% endif %}
-        {%- if !reported_credit.is_empty() %}<dt>Reported credit</dt><dd>{% for c in reported_credit %}{% if let Some(h) = c.1 %}<a href="{{ h }}">{{ c.0 }}</a>{% else %}{{ c.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %} <span class="rc-muted">(reported by {{ reported_by }}, not checked by QED)</span></dd>{% endif %}
-        {%- if let Some(n) = notice %}<dt>Notice</dt><dd><details class="rc-more"><summary>{{ n.0 }}</summary><pre class="rc-code rc-wrap" tabindex="0">{{ n.1 }}</pre></details></dd>{% endif %}
-        <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
-        {%- for p in packages %}
-        <dt>{{ p.name }}</dt><dd>{% if let Some(h) = p.href %}<a href="{{ h }}" title="{{ p.rev }}"><code>{{ p.short }}</code></a>{% else %}<code title="{{ p.rev }}">{{ p.short }}</code>{% endif %}</dd>
-        {%- endfor %}
-        {%- if !verifier_version.is_empty() %}<dt>Verifier</dt><dd>{{ verifier_version }}</dd>{% endif %}
-      </dl>
-      <p class="rc-agents"><a href="{{ api_href }}">JSON</a><a href="{{ md_href }}">Markdown</a></p>
+    <aside class="th-side" aria-label="About this theorem">
+      <section aria-labelledby="h-about">
+        <h2 id="h-about">About</h2>
+        {%- if let Some(t) = title %}
+        <p title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ t }}</p>
+        {%- endif %}
+        {%- if !fields.is_empty() %}
+        <p class="th-chips">{% for f in fields %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endfor %}</p>
+        {%- endif %}
+        <ul class="th-facts">
+          <li><i class="sq" aria-hidden="true"></i>Verified <time datetime="{{ first_iso }}" title="{{ first_title }}">{{ first_verified }}</time></li>
+          {%- if let Some(r) = rechecked %}
+          <li><i aria-hidden="true">↻</i>Re-checked <time datetime="{{ r.1 }}" title="{{ r.2 }}">{{ r.0 }}</time></li>
+          {%- endif %}
+          {%- if !lean.is_empty() %}
+          <li><i aria-hidden="true">λ</i>{{ lean }}</li>
+          {%- endif %}
+          {%- if let Some(l) = licence %}
+          <li><i aria-hidden="true">§</i>{% if let Some(h) = licence_href %}<a href="{{ h }}">{{ l }} licence</a>{% else %}{{ l }} licence{% endif %}</li>
+          {%- endif %}
+          {%- if let Some(c) = commit %}
+          <li><i aria-hidden="true">#</i>{% if let Some(r) = run_href %}<a href="{{ r }}" class="mono" title="Commit {{ c }}, verified in this run">{{ commit_short }}</a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</li>
+          {%- endif %}
+          {%- for s in sources %}
+          <li><i aria-hidden="true">↗</i><a href="{{ s.1 }}" data-source>{{ s.0 }}</a></li>
+          {%- endfor %}
+        </ul>
+        {%- if let Some(c) = credit %}<p class="th-small">Credit: {{ c }} (the repository's record)</p>{% endif %}
+        {%- if !reported_credit.is_empty() %}<p class="th-small">Reported credit: {% for c in reported_credit %}{% if let Some(h) = c.1 %}<a href="{{ h }}">{{ c.0 }}</a>{% else %}{{ c.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %} (reported by {{ reported_by }}, not checked by QED)</p>{% endif %}
+        {%- if let Some(n) = notice %}<details class="rc-more"><summary>Notice: {{ n.0 }}</summary><pre class="rc-code rc-wrap" tabindex="0">{{ n.1 }}</pre></details>{% endif %}
+      </section>
+      {%- if let Some(d) = doi %}
+      <section aria-labelledby="h-doi">
+        <h2 id="h-doi">DOI</h2>
+        <p class="cmd th-doi"><b>DOI</b><a href="https://doi.org/{{ d }}" id="doi">{{ d }}</a><button type="button" data-copy="doi" aria-label="Copy the DOI" hidden>Copy</button></p>
+      </section>
+      {%- endif %}
+      <section aria-labelledby="h-badge">
+        <h2 id="h-badge">Badge</h2>
+        <p><img src="{{ badge_url }}" alt="{{ badge_alt }}" height="20"></p>
+        <div class="sw">
+          <input type="radio" name="badge" id="bd-md" checked><label for="bd-md">Markdown</label><input type="radio" name="badge" id="bd-html"><label for="bd-html">HTML</label><input type="radio" name="badge" id="bd-url"><label for="bd-url">URL</label>
+          <div><pre class="rc-code rc-wrap" id="bmd" tabindex="0">{{ badge_md }}</pre><button type="button" data-copy="bmd" aria-label="Copy the badge as Markdown" hidden>Copy</button></div>
+          <div><pre class="rc-code rc-wrap" id="bhtml" tabindex="0">{{ badge_html }}</pre><button type="button" data-copy="bhtml" aria-label="Copy the badge as HTML" hidden>Copy</button></div>
+          <div><pre class="rc-code rc-wrap" id="burl" tabindex="0">{{ badge_url }}</pre><button type="button" data-copy="burl" aria-label="Copy the badge's address" hidden>Copy</button></div>
+        </div>
+      </section>
+      <section aria-labelledby="h-agents">
+        <h2 id="h-agents">For agents</h2>
+        <p class="th-small"><a href="{{ api_href }}">JSON</a> · <a href="{{ md_href }}">Markdown</a> · <a href="/connect#mcp">MCP</a></p>
+      </section>
     </aside>
     </div>
     </article>

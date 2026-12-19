@@ -82,8 +82,9 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     let page = a.get(&tpath).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
-        page.body
-            .contains("<span class=\"rc-status\">Disproof verified</span>"),
+        page.body.contains(
+            "<span class=\"th-pill\"><i aria-hidden=\"true\"></i>Disproof verified</span>"
+        ),
         "lead"
     );
     assert!(page.body.contains(&format!("<title>{label} · ")), "title");
@@ -94,15 +95,27 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         "never verified under the refuted name"
     );
     assert!(
-        page.body
-            .contains("2 of 2 counted kernels accepted; 5 advisory kernels also ran"),
-        "verdict line counts counted kernels, and every advisory kernel that ran"
+        page.body.contains("2 of 2 kernels accepted · 5 advisory"),
+        "the latest run counts counted kernels, and every advisory kernel that ran"
     );
+    // The run page has each kernel's verdict.
+    let run = page
+        .body
+        .split("<a href=\"/runs/")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("the latest run");
+    let run = a.get(&format!("/runs/{run}")).await;
     assert!(
-        page.body.contains("<b>Lean default 4.36</b>"),
-        "v4.36's Lean kernel has its own verdict on the page"
+        run.body.contains(">Lean default 4.36</span>"),
+        "v4.36's Lean kernel has its own verdict on the run page: {:?}",
+        run.body
+            .split("class=\"sname\">")
+            .skip(1)
+            .map(|s| s.split('<').next().unwrap_or(""))
+            .collect::<Vec<_>>()
     );
-    assert!(page.body.contains("class=\"k acc adv\""), "advisory marks");
+    assert!(run.body.contains("class=\"k acc adv\""), "advisory marks");
 
     // The API and MCP.
     let api = format!("/api/v1/theorems/{project}/{}", qed_web::util::seg(&name));
@@ -370,14 +383,17 @@ async fn related_lists_name_a_disproof_with_its_status_and_date() {
     }
     let app = app_seeded(&pool, |_| {}).await;
     let page = app
-        .get(&theorem_page(&pool, &format!("{}/{}", a.1, a.2)).await)
+        .get(&format!(
+            "{}?tab=used-by",
+            theorem_page(&pool, &format!("{}/{}", a.1, a.2)).await
+        ))
         .await;
     assert_eq!(page.status, StatusCode::OK);
     let related = page
         .body
-        .split("Related: same module")
+        .split("Same module, then similar names.")
         .nth(1)
-        .and_then(|s| s.split("</details>").next())
+        .and_then(|s| s.split("</ul>").next())
         .expect("a related list");
     let b_html = b.2.replace('.', ".<wbr>").replace('_', "_<wbr>");
     let item = related
@@ -395,7 +411,10 @@ async fn related_lists_name_a_disproof_with_its_status_and_date() {
         assert!(li.contains("erified"), "every item has its status: {li}");
     }
     let page = app
-        .get(&theorem_page(&pool, &format!("{}/{}", others[0].1, others[0].2)).await)
+        .get(&format!(
+            "{}?tab=used-by",
+            theorem_page(&pool, &format!("{}/{}", others[0].1, others[0].2)).await
+        ))
         .await;
     assert_eq!(page.status, StatusCode::OK);
     let other_html = others[1].2.replace('.', ".<wbr>").replace('_', "_<wbr>");
