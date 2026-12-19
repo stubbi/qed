@@ -3,6 +3,260 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0434_job_interruptions.sql (engine, 19 Dec 2026)
+
+New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because
+its worker stopped, told to (`jobs::release_held`) or killed, when its lease ran out
+(`jobs::release_expired`). The first 20 lease expiries of a job use no attempt
+(`jobs::MAX_INTERRUPTIONS`); a stop the worker was told of never uses one. Its check
+(`jobs_interruptions_check`, not negative) is added `not valid`, so the migration does not scan
+`jobs` under its lock. The migration gives back the attempt of each queued job whose last run
+ended when its lease ran out (`last_error` `the worker stopped renewing its lease`) and counts it as
+one interruption; the causes of earlier runs are not recorded. Writer: worker. No verdict, run,
+candidate or attestation changes.
+
+## 0433_certificate_record.sql (site, 18 Dec 2026)
+
+New nullable column `certificates.record` (jsonb): how the work happened, computed from the
+learner's rows when the certificate is issued (`worked_from`, `worked_to`, `checks`,
+`first_check`, `lean_tasks`) and the check that submitted the final project (`project`: `task`,
+`check`, `title`). Null on every existing certificate; their page shows no record. Its check
+(`certificates_record_check`, a JSON object or null) is added `not valid`, so the migration does
+not scan the table. Writer: the site, as before. No verdict or attestation changes.
+
+## 0432_learn_project_fingerprint.sql (site, 18 Dec 2026)
+
+`learner_checks.outcome` may also be `same_project`: the course's final submission sent by
+another learner earlier with the same project, and solved. New columns on `learner_solved`:
+`project_sha256`, the fingerprint of the project a solved final submission judged
+(docs/learn.md), and `project_submitted_at`, when its check was sent; both null for every other
+task and for older rows. Its check (`learner_solved_project_sha256_check`, 64 lowercase hex
+digits) and the widened outcome check are added `not valid`, so the migration does not scan
+either table under its lock. New partial index `learner_solved_project` on `(course, task,
+project_sha256)` for the lookup, built before `learner_checks` is locked. Writer: the site, as
+before. No verdict or attestation changes.
+
+## 0431_course_module_graphs.sql (engine, 18 Dec 2026)
+
+New column `declarations.closure_sha256`: the Merkle hash of a constant and everything it refers
+to, transitively. New table `module_graphs`: one row per verification of a course draft, with each
+constant its own module adds, auxiliary and unlisted ones included, and the constants it refers to
+directly. Both are written for course drafts only (docs/verification.md, Listing); null or absent
+for other runs and older rows. Writer: the worker, in the transaction that records the run.
+`module_graphs` is evidence: the worker appends and never changes a row. The column's check
+(`declarations_closure_sha256_check`, 64 lowercase hex digits) is added `not valid`, so the
+migration does not scan `declarations` under its lock; every existing row is null. No verdict or
+attestation changes.
+
+## 0430_learn_outcomes.sql (site, 18 Dec 2026)
+
+`learner_checks.outcome` may also be `warnings`, `forbidden`, `other_error`, `not_minimal`,
+`not_equivalent` and `plan_changed`, the outcomes of `qed_core::learn_rules::evaluate`. New
+column `region_end`: the first line after the learner's region, so messages and declarations are
+placed inside or outside it; null on older rows, whose region runs to the end of the file.
+Both checks are added `not valid`, so the migration does not scan the table under its lock.
+Writer: the site, as before. No verdict or attestation changes.
+
+## 0429_learn_requirements.sql (site, 18 Dec 2026)
+
+Course tasks of four kinds. `learner_checks.reference_id` may be null: a task with requirements is
+judged on the learner's own file. New columns on `learner_checks`: `expect` (the declarations the
+task asks for), `requirements` (the snapshot judged, default `{}`) and `region_sha256` (the part
+of the file the learner wrote). Existing rows are proof checks with a reference and are unchanged.
+New table `learner_answers` (`learner_id`, `course`, `task`, `task_sha256`, `answered_at`): a
+question task answered right. New table `learner_findings` (`kind` registry or pull_request,
+`subject`, `answers`, `state` pending, solved, wrong or waiting, `detail`, `verification_id`,
+`created_at`, `settled_at`): what a learner sent for a registry or pull request task. Writer: the
+site, which has insert and update on both. No verdict or attestation changes.
+## 0428_signed_in_home.sql (site, 18 Dec 2026)
+
+What the signed-in home at `/` reads (`crates/qed-web/src/pages/feed.rs`), each inside one project
+or along one index, so that a request does not grow with the size of QED.
+
+- `web_owner_stats`, a materialized view: per GitHub owner, `verified` (summed over its public
+  projects from `web_project_stats`) and `field` (the top-level field of its largest project).
+  Refreshed after `web_project_stats` with the summary views (`stats::VIEWS`); the site gets
+  MAINTAIN on it, the worker only reads it. People to follow walk `web_owner_stats_verified`,
+  largest first, until three are found that the account does not follow.
+- `web_builds_project_recent` on `builds (project_id, created_at desc)` and
+  `web_verifications_build_recent` on `verifications (build_id, finished_at desc)`: a project's
+  newest builds and each build's newest runs, for Recent runs.
+- `web_candidates_project_recent` on `candidates (project_id, updated_at desc)` where a project is
+  set, and `web_candidates_project_waiting` on the same columns where the candidate is queued or
+  running: runs recorded against a candidate, and projects waiting for a run.
+
+## 0427_profile_summary.sql (site, 18 Dec 2026)
+
+What a profile reads for its numbers and its most used results (`qed_core::read::owners`), per
+project, so that a page never sums over an account's results.
+
+- `web_project_usage`, a materialized view: per project, `uses` (the sum of `web_usage_stats.used_by`
+  over its listed public results) and `most_used` with `most_used_by` (its six most used results and their uses). Refreshed after
+  `web_usage_stats` with the slow summaries; the site gets MAINTAIN on it, the worker only reads it.
+- `web_project_days`, a materialized view: per project and UTC day, `n`, the listed public results
+  QED first verified that day. The activity grid sums a year of these rows per project.
+- `web_project_checks`, a materialized view: per project, `checked_at`, when a public QED run of it
+  last finished with a verdict, passed or failed. It is the date "last checked by QED".
+- Both are refreshed with the summary views (`stats::VIEWS`); the site gets MAINTAIN on them, the
+  worker only reads them.
+- `web_projects_owner` on `projects (owner_id)` where it is set: the projects an account published
+  itself.
+- `web_follows_handle_page` on `follows (handle, created_at desc, follower_id desc)` where no
+  account is followed: a page of the followers of an unclaimed owner, newest first, without
+  sorting every follower. An account's followers are read through `web_follows_identity_recent`.
+
+## 0426_feed_events.sql (site, 18 Dec 2026)
+
+Indexes for the feed on Home and profiles (`qed_core::read::feed`); no table or column changes.
+Each feed query reads newest first through one of them, or through `web_verifications_finished`
+for Checked again, and stops after the page it needs.
+`tests/site.rs` checks that each query uses them and that none scans a table.
+
+- `web_projects_repo_owner` on `projects (split_part(repo_key, '/', 2))` where the key is a GitHub
+  one: the projects of the owners an account follows or is, without reading every project.
+- `web_theorems_listed_public_new` on `theorems (first_verified_at desc, project_id desc)` where
+  the result is listed and public: New across QED steps from one (time, project) pair to the
+  next, so a run that verified many results at once is one step.
+- `web_theorems_project_listed_new` on `theorems (project_id, first_verified_at desc nulls last,
+  id desc)` where the result is listed and public: a project's days, the count of one day (capped
+  at 10,001 rows), and whether it had results before a run started, each read inside the project.
+- `web_follows_identity_recent` on `follows (identity_id, created_at desc)`: who followed an
+  account, newest first, a page at a time.
+
+Sizes on the seeded development database (402 listed results): `web_theorems_project_listed_new`
+40 kB, `web_projects_repo_owner` and `web_theorems_listed_public_new` 16 kB each,
+`web_follows_identity_recent` 8 kB.
+
+## 0425_profile_settings.sql (site, 18 Dec 2026)
+
+- New column `identities.avatar_removed_at`: set when an account removes its picture, cleared when
+  it uploads one. While it is set, signing in with GitHub does not fetch the GitHub picture again.
+  Writer: site.
+- The site may also update `follows.handle`, so that a handle change (offered only to an account
+  whose handle was reserved after it chose it) keeps the account's followers.
+
+## 0424_native_profiles.sql (site, 18 Dec 2026)
+
+- New columns on `identities`: `biography` (at most 160 characters), `affiliation` (100),
+  `location` (60), `website` (`https://` only, 200), `orcid` (checked format; the site also checks
+  the check digit) and `pinned` (at most 6 theorem ids). Writer: site.
+- New table `avatars`: one image per account (`identity_id`) or per GitHub account (`github_id`),
+  a large and a small copy with size limits, and the SHA-256 of the source. Writer: site.
+- New column `follows.identity_id` and index `follows_identity`: a follow points at the account
+  or claimed owner it meant when it was made, so a handle that changes hands keeps its old
+  followers away from the new holder. Backfilled from account handles, then from owner claims.
+  The site may update only this column.
+
+## 0423_library_replays_status.sql (engine, 14 Dec 2026)
+
+- New index `library_replays_status` on `library_replays (image_sha256, kernels_sha256,
+  started_at) include (state, updated_at)`. `GET /api/v1/status` reads each library image's
+  replay from it alone: one backward probe per key finds the key and its newest start, and only
+  the newest four keys of an image are counted. A scan of the table read 5,419 blocks in 32 ms at
+  27,040 rows; with the index the read takes 403 blocks and 1.8 ms. A test fails when rows of keys
+  the status does not show make it read more. Reader: site.
+
+## 0422_library_replay_interruptions.sql (engine, 14 Dec 2026)
+
+- New column `library_replays.interruptions` (integer, default 0): how often a root's run was cut
+  off without a record for a reason outside it, a worker that stopped renewing its lease or no
+  room for a step's retry with more memory. The first 40 use no attempt (ADR 0048, decision 4).
+  Writer: worker.
+- A root's record is `qed.library-replay/v2`: it adds `attempt` and `interruptions`.
+
+## 0421_batch_publications_refused.sql (engine, 13 Dec 2026)
+
+- New partial index `batch_publications_refused` on `batch_publications (source_id)` where
+  `state = 'source_refused'`. Every `publish` job reads its source's items refused for what
+  GitHub showed (`begin_check`), and a final refusal of a source reaches them; both read the
+  whole table without it. A test fails when either reads more than 100 blocks.
+
+## 0416_batch_publications.sql (engine, 13 Dec 2026)
+
+Publication of verified batch items (ADR 0045). New tables, and one constraint of an existing
+table relaxed; no column or row is removed.
+
+- `publication_sources`: one check of a GitHub repository at a commit (`repository`, `repo_key`,
+  `commit`, unique by key and commit), its `state` (`queued`, `confirmed`, `refused`), `reason` and
+  `detail`, the licence QED recognised (`licence`, `licence_path`, `licence_blob`,
+  `licence_sha256`), the notice (`notice_path`, `notice_text`, `notice_blob`), the number of files,
+  the attempt under way (`check_id`; the reaper keeps `qed-run-<check_id>`), the one job that
+  checks it (`check_job`) and `checked_at`.
+- `publication_source_files`: the blob id of every `.lean` file of a confirmed check.
+- `publication_source_jobs`: the `publish` jobs of a source; the latest says whether its check
+  gave up.
+- `batch_publications`: a batch item requested for publication from a source, the worker's
+  `state` (`checking_source`, `source_refused`, `waiting`, `not_listable`, `published`), `reason`,
+  `detail`, the public candidate and, once `published`, the public verification. Keyed by item and
+  source; a unique index allows one publication per item that is not `source_refused`.
+- `publication_records` (evidence; the worker appends, nobody updates): a published item's public
+  verification, the private verification it carries, the source, and the `qed.publication/v1`
+  record its log entry seals with that record's SHA-256. A private verification is published once.
+- `verifications`: the unique constraint on `attestation_sha256` becomes a unique index on
+  `(attestation_sha256, visibility)`, so the public verification of a publication carries the
+  private one's attestation.
+- `reported_credits`: contributors a client reported for a published item's public candidate,
+  with the GitHub identity (`github:<login>`) where there is one, and the reporter.
+- `reported_identity_claims`: a reported GitHub identity claimed by the account that signed in
+  with that login, with GitHub's numeric ID.
+- `publication_withdrawals`: a source's request to withdraw an item, and when the worker applied it.
+- Writers: the site inserts into `publication_sources` (`repository`, `repo_key`, `commit`),
+  `publication_source_jobs`, `batch_publications` (no `candidate_id` or `verification_id`),
+  `publication_withdrawals` and `reported_identity_claims`, by column, and updates
+  `batch_publications.requested_at` when a client asks again for an item refused for what GitHub
+  showed; the worker writes the rest. New job kind `publish`; new candidate source `published-batches`.
+- API: `POST /api/v1/verification-batches/{id}/publish` and `/withdraw`; batch items have
+  `publication`; a theorem record has `reported_credit` and `published_from`; a verification has
+  `publication`; a log entry has `seals`.
+
+## 0403_module_records.sql (engine, 7 Dec 2026)
+
+- New table `module_records` (`key`, `environment_id`, `environment_image`, `module`,
+  `source_sha256`, `lean_sha256`, `imports`, `imports_digest`, `compiled_sha256`, `compiled_bytes`, `verification_id`,
+  `attestation_sha256`, `step`, `status`, `visibility`, `owner_id`, `created_at`): a compiled
+  challenge module that a QED run built and every counted kernel of that run replayed, under the key
+  of ADR 0023. The bytes are in the blob store under `compiled_sha256`. `status` is
+  `kernels_accepted` or `unchecked`: what the run's kernels did, nothing about axioms or `sorry`.
+  One public record per key and one private record per key and owner (unique `(key, owner_id) nulls
+  not distinct`); separate public and private indexes on the inputs, with the private index
+  beginning at `owner_id`. Both use a generated 32-byte digest of the ordered imports, with
+  the array also compared exactly. The `(key, compiled_sha256)` index serves distinct
+  differing-digest range reads; an index on `verification_id` serves evidence.
+  Writer: worker, insert only,
+  after the transaction that records the verification. The site reads it.
+- A pair's `build:challenge:<M>` step has new outputs: `module_key` (its key), and, when the run
+  used a record instead of building, `reused_from` (the earlier attestation's SHA-256) and
+  `reused_verification`; such a step has `sandbox: trusted` and the command
+  `qed-verify reuse <key>`. `reuse_refused` says why a record was not used, and
+  `unsealed_parts` lists files the build wrote besides `out.olean`. Challenge sources are staged
+  in `in/challenge/c<k>`, one directory each, and a build mounts only its own.
+- API: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find`,
+  `GET /api/v1/modules/{key}/compiled` (the optional `verification_id` selects the exact record
+  shown in `compiled.url`); a step in `GET /api/v1/verifications/{id}` has
+  `reused_from`, and a theorem record has `reused_modules`. The batch-item evidence endpoint takes
+  an optional `verification_id` to read the exact finished attempt, including the one a private
+  module record names. MCP: `find_module`, `get_module`.
+
+## 0006_engine_room_waits.sql (engine, 7 Dec 2026)
+
+- New columns on `jobs`: `waiting_since` (when the job last went back to wait for room after a
+  refusal; cleared by a claim), `room_waits` (refusals in the wait, for the backoff) and
+  `room_waited_secs` (the time the refusals took: each refused step's wait and each backoff; never
+  queue time). A wait uses no attempt. The worker ends a job if the next backoff would exhaust
+  its wait budget.
+- New trigger `jobs_room_wait_ends`: when a job ends (`done`, `failed`), or a run of it ends any
+  other way (from `running` back to `queued` without a new refusal), its wait ends and the three
+  columns are cleared.
+- New table `room_readings` (`cost_class`, `full_since`, `why`, `qed_runs`, `read_at`,
+  `fresh_until`): the worker's latest reading of the room, one row per cost class, written only by
+  its room loop. The batch status reads a current reading of no room on the ready verify jobs of
+  the class at request time. Nothing is written to a job, and no job ends for it.
+- New partial indexes: `jobs_running_kind` on `kind` of running jobs, which each claim within the
+  room the quotas leave counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs. Writer:
+  worker.
+- New partial indexes: `jobs_ready_without_verify` on ready other work when at the verify budget,
+  and `runs_running` on active runs for room measurements.
+
 ## 0314_native_learn.sql (native, 6 Dec 2026)
 
 - New table `learners` (`id`, `account_id` or `guest_sha256`, `created_at`, `seen_at`): someone
@@ -123,8 +377,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 | `witnesses` | Registered witness keys: key id, display name, URL, public key, `operated_by_qed`, revoked time | site (POST), worker CLI |
 | `witness_runs` | Each signed witness submission, the QED verification it was compared with, its result and the agreement (`agree`, `partial`, `disagree`, `different_subject`, `no_qed_run`) with detail | site (POST `/api/v1/witness-runs`) |
 | `provenance` | What a source says about a candidate (author, links, toolchain, its own claim), never a verdict | worker (ingest) |
-| `catalogue_items` | A source's catalogue: problems, statements, reductions, steps, with parents and titles | worker (ingest) |
-| `source_cursors` | How far each adapter has read | worker |
+| `catalogue_items` | A source's catalogue: problems, statements, reductions, steps, with parents and titles | none since ADR 0043 removed the importers; the rows stay |
+| `source_cursors` | How far each source has been read (`repositories` for `QED_PROJECTS`) | worker |
 
 **New columns**
 
@@ -178,3 +432,12 @@ input generation and finish time. The migration leaves existing sealed attestati
 Adds operator-provisioned verification clients, credential hashes, owner-scoped request batches and
 items. Each item points to a private candidate and its existing verify job. The client row serializes
 admission across replicas. A credential cannot authorize native drafts or a contributor claim. Reported contributors and source references are recorded on each item, separate from account ownership. No existing verdict or attestation changes.
+
+## 0404_registry_artifact_allocations.sql
+
+Adds the held artifact ledger of ADR 0042. It has one public scope and distinct owner scopes,
+fenced writer leases, never-reused scoped allocation generations, exact provider version
+receipts, byte checks and immutable selection rows. Each selection binds one scope and digest
+to an independently checked allocation and exact version. The worker role appends evidence
+and advances expired leases. The site and signer have no access. The verifier, API and current
+artifact store do not use these tables.

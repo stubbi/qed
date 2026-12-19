@@ -206,3 +206,38 @@ fn restores_a_revision_from_standard_input() -> Result<()> {
     assert_eq!(fs::read_to_string(destination.join("Proof.lean"))?, PROOF);
     Ok(())
 }
+
+/// `qed publish --batch` checks the source before it sends anything, and a draft needs its
+/// verification.
+#[test]
+fn publish_refuses_a_source_it_could_never_publish_from() -> Result<()> {
+    let token = format!("qedv_{}", "a".repeat(64));
+    let batch = "2e5b7247-030f-435a-8b56-3641e59461b0";
+    for (repository, commit, why) in [
+        ("https://github.com/o/r.git", "a", "without .git"),
+        (
+            "https://github.com/o/r",
+            "main",
+            "40 lowercase hexadecimal digits",
+        ),
+    ] {
+        let out = qed()
+            .args([
+                "--server",
+                "http://127.0.0.1:9",
+                "publish",
+                "--batch",
+                batch,
+            ])
+            .args(["--repository", repository, "--commit", commit])
+            .env("QED_TOKEN", &token)
+            .output()?;
+        ensure!(!out.status.success(), "{repository} {commit} was accepted");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(stderr.contains(why), "{stderr}");
+    }
+    let out = qed().args(["publish", "draft-id"]).output()?;
+    ensure!(!out.status.success());
+    ensure!(String::from_utf8_lossy(&out.stderr).contains("--verification"));
+    Ok(())
+}

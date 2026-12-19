@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::env::Reference;
-use crate::export::{Export, Kind, STANDARD_AXIOMS, hx};
+use crate::export::{Export, Kind, STANDARD_AXIOMS, hx, plain_name};
+use qed_core::learn_rules::{MAX_GRAPH_NAMES, ModuleGraph};
 use qed_core::witness::DeclarationHashes;
 
 /// A finding that decides the analysis step.
@@ -64,12 +65,41 @@ pub struct PairVerdict {
     pub target_statement_sha256: String,
     /// Whether `lake comparator` can judge this pair once the theorem is named as the target.
     pub comparator_applicable: bool,
+    /// The theorem's universe parameters and the target's they were read as, when the two differ
+    /// (ADR 0049). The comparator's copy of the theorem takes the target's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe_renaming: Option<UniverseRenaming>,
+}
+
+/// Universe parameters read as others, position by position (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniverseRenaming {
+    /// The theorem's own, as its declaration lists them.
+    pub own: Vec<String>,
+    /// The target's.
+    pub read_as: Vec<String>,
+}
+
+/// A target must be in the checked part of the challenge export.
+fn checked_challenge_index(challenge: &Export, target: &str) -> Result<usize, Finding> {
+    let ti = challenge.index_of(target).ok_or_else(|| {
+        Finding::Fault(format!(
+            "the challenge does not declare the target {target}"
+        ))
+    })?;
+    if challenge.is_unchecked(ti) {
+        return Err(Finding::Fault(format!(
+            "the challenge target {target} is not checked by the kernels"
+        )));
+    }
+    Ok(ti)
 }
 
 /// Check a statement-style pair: the solution declares one of `candidates` as a theorem whose type
 /// is the target's type (or its negation; for a `def … : Prop` target, the target itself or its
 /// unfolding), every constant that type mentions is the challenge's own or the toolchain's own,
-/// and its axioms are the standard three at most.
+/// and its axioms are the standard three at most. The theorem's universe parameters are renamed to
+/// the target's, in order, before its type is compared (ADR 0049).
 pub fn check_pair(
     challenge: &Export,
     solution: &Export,
@@ -77,11 +107,7 @@ pub fn check_pair(
     candidates: &[String],
     reference: &Reference,
 ) -> Result<PairVerdict, Finding> {
-    let Some(ti) = challenge.index_of(target) else {
-        return Err(Finding::Fault(format!(
-            "the challenge does not declare the target {target}"
-        )));
-    };
+    let ti = checked_challenge_index(challenge, target)?;
     let t = &challenge.consts[ti];
     let t_type = challenge.type_hash(t);
     // What a proof may state, and what a disproof may state.
@@ -132,8 +158,9 @@ pub fn check_pair(
         let Some(ci) = solution.index_of(c) else {
             continue;
         };
-        let ty = solution.type_hash(&solution.consts[ci]);
-        if proofs.contains(&ty) || disproofs.contains(&ty) {
+        if let Some(ty) = solution.type_hash_as(ci, &t.level_params)
+            && (proofs.contains(&ty) || disproofs.contains(&ty))
+        {
             pick = Some(ci);
             break;
         }
@@ -152,23 +179,54 @@ pub fn check_pair(
             c.kind.as_str()
         )));
     }
-    let ty = solution.type_hash(c);
-    let polarity = if proofs.contains(&ty) {
-        "proof"
-    } else if disproofs.contains(&ty) {
-        "disproof"
-    } else {
-        return Err(Finding::Rejected(format!(
-            "statement mismatch: {} does not state {target} (nor its negation)",
-            c.name
-        )));
-    };
-    if c.level_params != t.level_params {
+    if c.level_params.len() != t.level_params.len() {
         return Err(Finding::Rejected(format!(
             "statement mismatch: {} has universe parameters {:?}, the target {:?}",
             c.name, c.level_params, t.level_params
         )));
     }
+    let renamed = c.level_params != t.level_params;
+    if renamed
+        && !c
+            .level_params
+            .iter()
+            .chain(&t.level_params)
+            .all(|n| plain_name(n))
+    {
+        return Err(Finding::Rejected(format!(
+            "statement mismatch: {} has universe parameters {:?}, the target {:?}; QED reads universe parameters as the target's only when each is one plain name",
+            c.name, c.level_params, t.level_params
+        )));
+    }
+    // The type in the target's universe names: what the pair records as its statement.
+    let ty = solution.type_hash_as(ci, &t.level_params);
+    let polarity = match ty {
+        Some(ty) if proofs.contains(&ty) => "proof",
+        Some(ty) if disproofs.contains(&ty) => "disproof",
+        _ => {
+            let read_as = if renamed {
+                format!(
+                    ", its universe parameters {:?} read as the target's {:?}",
+                    c.level_params, t.level_params
+                )
+            } else {
+                String::new()
+            };
+            return Err(Finding::Rejected(format!(
+                "statement mismatch: {} does not state {target} (nor its negation){read_as}",
+                c.name
+            )));
+        }
+    };
+    let (ty, statement) = match (ty, solution.statement_hash_as(ci, &t.level_params)) {
+        (Some(ty), Some(statement)) => (ty, statement),
+        _ => {
+            return Err(Finding::Fault(format!(
+                "{} states {target}, but its statement hash could not be computed",
+                c.name
+            )));
+        }
+    };
     // Every constant the theorem's statement mentions must mean what it means in the challenge, or
     // be the toolchain's own (`Not`, for a disproof).
     for r in solution.uses_in_type(ci) {
@@ -215,9 +273,13 @@ pub fn check_pair(
         polarity: polarity.into(),
         axioms,
         type_sha256: hx(&ty),
-        statement_sha256: hx(&solution.statement_hash(ci)),
+        statement_sha256: hx(&statement),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable,
+        universe_renaming: renamed.then(|| UniverseRenaming {
+            own: c.level_params.clone(),
+            read_as: t.level_params.clone(),
+        }),
     })
 }
 
@@ -286,9 +348,7 @@ fn same_name_one(
     name: &str,
     reference: &Reference,
 ) -> Result<PairVerdict, Finding> {
-    let ti = challenge
-        .index_of(name)
-        .ok_or_else(|| Finding::Fault(format!("the challenge does not declare {name}")))?;
+    let ti = checked_challenge_index(challenge, name)?;
     let ci = solution
         .index_of(name)
         .ok_or_else(|| Finding::Rejected(format!("the solution does not declare {name}")))?;
@@ -330,6 +390,7 @@ fn same_name_one(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable: true,
+        universe_renaming: None,
     })
 }
 
@@ -560,42 +621,49 @@ pub struct Listed {
     /// Its own proof mentions `sorryAx`.
     #[serde(default)]
     pub sorry_in_proof: bool,
+    /// For a course draft: the constant's closure hash ([`Export::closure_hash`]), which
+    /// follows every constant it refers to, the run's unlisted ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_sha256: Option<String>,
 }
 
-/// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
-/// with « » is Lean's own (`«term_+_»`, `«_aux…»`) unless it names a theorem: a person may call a
-/// theorem `«théorème de l'addition»`.
-pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
-    // An axiom is a premise of every theorem that uses it, so the page shows its statement, even
-    // one Lean made (`native_decide`'s `…._native.native_decide.ax_1_1`).
-    if kind == Kind::Axiom {
-        return false;
+/// What the constants of the run's own `modules` refer to: each with the constants its type and
+/// value name directly, sorted. The run's own constants are those of the describe lines, which
+/// the export step writes for every constant a module adds, auxiliary and private ones included.
+/// Past [`MAX_GRAPH_NAMES`] names in all, the graph is cut: empty, and marked so.
+pub fn module_graph(export: &Export, described: &[Described], modules: &[String]) -> ModuleGraph {
+    let mut refs = std::collections::BTreeMap::new();
+    let mut names = 0usize;
+    for d in described {
+        if !modules.contains(&d.module.replace(['«', '»'], "")) {
+            continue;
+        }
+        let Some(i) = d.name().and_then(|n| export.index_of(&n)) else {
+            continue;
+        };
+        let mut to: Vec<String> = export
+            .refs(i)
+            .map(|r| export.consts[r].name.clone())
+            .collect();
+        to.sort();
+        to.dedup();
+        names += 1 + to.len();
+        if names > MAX_GRAPH_NAMES {
+            return ModuleGraph {
+                refs: Default::default(),
+                cut: true,
+            };
+        }
+        refs.insert(export.consts[i].name.clone(), to);
     }
-    let last = name.rsplit('.').next().unwrap_or(name);
-    name.split('.').any(|p| {
-        p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && kind != Kind::Thm)
-    }) || ["eq_", "match_", "proof_"].iter().any(|prefix| {
-        last.strip_prefix(prefix)
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-    }) || matches!(
-        last,
-        "rec"
-            | "recOn"
-            | "casesOn"
-            | "below"
-            | "brecOn"
-            | "binductionOn"
-            | "ibelow"
-            | "noConfusion"
-            | "noConfusionType"
-            | "injEq"
-            | "inj"
-            | "sizeOf_spec"
-            | "eq_def"
-            | "eq_unfold"
-            | "ind"
-            | "mk"
-    )
+    ModuleGraph { refs, cut: false }
+}
+
+/// Names Lean generates for its own bookkeeping, which are checked but not listed
+/// ([`qed_core::listing::auxiliary`], shared with the course's checks, which must know which
+/// constants QED does not list).
+pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
+    qed_core::listing::auxiliary(name, kind.as_str())
 }
 
 /// The declarations a project run lists: the own declarations the export step named (its describe
@@ -605,11 +673,13 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
 /// come from one process, which describes only those modules. Declarations of `packages` (the
 /// modules of the packages the run fetched and built) are not listed; with the own ones they are
 /// the constants the run declared, which the statement text never hides behind notation.
+/// With `course`, each listed declaration also records [`Listed::closure_sha256`].
 pub fn list(
     export: &Export,
     described: &[Described],
     modules: &[String],
     packages: &[String],
+    course: bool,
 ) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -657,6 +727,7 @@ pub fn list(
             uses: export.uses(i),
             sorry_in_statement: export.statement_rests_on_sorry(i),
             sorry_in_proof: export.proof_mentions_sorry(i),
+            closure_sha256: course.then(|| hx(&export.closure_hash(i))),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
@@ -709,6 +780,18 @@ mod tests {
 {"thm":{"name":3,"levelParams":[],"type":1,"value":2,"all":[3]}}
 "#;
 
+    #[test]
+    fn unchecked_inventory_is_ineligible_as_a_target() {
+        let mut export = Export::parse(TINY.as_bytes(), crate::export::Limits::default()).unwrap();
+        let i = export.index_of("P").unwrap();
+        assert_eq!(checked_challenge_index(&export, "P"), Ok(i));
+        export.consts[i].is_unsafe = true;
+        assert!(matches!(
+            checked_challenge_index(&export, "P"),
+            Err(Finding::Fault(m)) if m.contains("not checked by the kernels")
+        ));
+    }
+
     /// A project lists only declarations of the modules the run built, whatever the describe
     /// lines say: a constant of a dependency or of `Init` is never listed as the project's.
     #[test]
@@ -720,18 +803,18 @@ mod tests {
             ..Default::default()
         }];
         let own = ["Proj".to_string(), "Proj.Sub".to_string()];
-        let l = list(&e, &d, &own, &[]).unwrap();
+        let l = list(&e, &d, &own, &[], false).unwrap();
         assert_eq!(
             (l[0].hashes.name.as_str(), l[0].module.as_str()),
             ("t", "Proj.Sub")
         );
-        let err = list(&e, &d, &own[..1], &[]).unwrap_err();
+        let err = list(&e, &d, &own[..1], &[], false).unwrap_err();
         assert!(err.contains("t") && err.contains("Proj.Sub"), "{err}");
         let escaped = vec![Described {
             module: "Proj.«fun»".into(),
             ..d[0].clone()
         }];
-        assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[]).is_ok());
+        assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[], false).is_ok());
     }
 
     /// `axiom P : Prop` and `t : ∀ (x : Prop), x → x`, declared in the challenge as an axiom (a
@@ -761,6 +844,366 @@ mod tests {
 "#
         );
         Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap()
+    }
+
+    /// An export written line by line, handing out the indices of names, levels and expressions.
+    struct Lines {
+        text: String,
+        /// Each name by its prefix's index and its last part.
+        names: Vec<(usize, String)>,
+        /// Each level parameter by its name's index; index 0 is the level zero.
+        levels: Vec<usize>,
+        exprs: usize,
+    }
+
+    impl Lines {
+        fn new() -> Lines {
+            Lines {
+                text: r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}"#.to_string() + "\n",
+                names: vec![(0, String::new())],
+                levels: vec![0],
+                exprs: 0,
+            }
+        }
+
+        fn line(&mut self, l: &str) {
+            self.text.push_str(l);
+            self.text.push('\n');
+        }
+
+        /// The name of one part `s`.
+        fn name(&mut self, s: &str) -> usize {
+            self.name_in(0, s)
+        }
+
+        /// The name with the prefix `pre` (a name's index) and the last part `s`.
+        fn name_in(&mut self, pre: usize, s: &str) -> usize {
+            if let Some(i) = self.names.iter().position(|n| n.0 == pre && n.1 == s) {
+                return i;
+            }
+            self.names.push((pre, s.into()));
+            let i = self.names.len() - 1;
+            self.line(&format!(
+                r#"{{"in":{i},"str":{{"pre":{pre},"str":"{s}"}}}}"#
+            ));
+            i
+        }
+
+        /// `0`, or the level parameter `s`.
+        fn level(&mut self, s: &str) -> usize {
+            if s == "0" {
+                return 0;
+            }
+            let n = self.name(s);
+            self.level_of(n)
+        }
+
+        /// The level parameter named by the name of index `n`.
+        fn level_of(&mut self, n: usize) -> usize {
+            if let Some(i) = self.levels.iter().skip(1).position(|&l| l == n) {
+                return i + 1;
+            }
+            self.levels.push(n);
+            let i = self.levels.len() - 1;
+            self.line(&format!(r#"{{"il":{i},"param":{n}}}"#));
+            i
+        }
+
+        fn expr(&mut self, body: &str) -> usize {
+            let i = self.exprs;
+            self.exprs += 1;
+            self.line(&format!(r#"{{"ie":{i},{body}}}"#));
+            i
+        }
+
+        fn forall(&mut self, name: &str, ty: usize, body: usize) -> usize {
+            let n = self.name(name);
+            self.expr(&format!(
+                r#""forallE":{{"name":{n},"type":{ty},"body":{body},"binderInfo":"default"}}"#
+            ))
+        }
+
+        fn constant(&mut self, name: &str, levels: &[&str]) -> usize {
+            let n = self.name(name);
+            let us: Vec<String> = levels.iter().map(|l| self.level(l).to_string()).collect();
+            self.expr(&format!(
+                r#""const":{{"name":{n},"us":[{}]}}"#,
+                us.join(",")
+            ))
+        }
+
+        /// A declaration's `levelParams`.
+        fn params(&mut self, ps: &[&str]) -> String {
+            let v: Vec<String> = ps.iter().map(|p| self.name(p).to_string()).collect();
+            format!("[{}]", v.join(","))
+        }
+
+        fn parse(self) -> Export {
+            Export::parse(self.text.as_bytes(), crate::export::Limits::default()).unwrap()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Form {
+        Theorem,
+        /// A theorem of the negation.
+        Disproof,
+    }
+
+    /// The definitions `K.{w} : Sort w` and `Not : Prop → Prop`, and `name.{params}` of type
+    /// `∀ (α : Sort a) (β : Sort b) (x : α), K.{b}`, where `a` and `b` are level parameters or `0`.
+    fn universe_export(form: Form, name: &str, params: &[&str], a: &str, b: &str) -> Export {
+        universe_export_with(form, name, |x| {
+            let params = params.iter().map(|p| x.name(p)).collect();
+            let level = |x: &mut Lines, l: &str| (l != "0").then(|| x.name(l));
+            let (a, b) = (level(x, a), level(x, b));
+            (params, a, b)
+        })
+    }
+
+    /// [`universe_export`], with names that `names` writes: the theorem's parameters and the
+    /// parameters of `a` and `b` (`None` for `0`), as name indices.
+    fn universe_export_with(
+        form: Form,
+        name: &str,
+        names: impl FnOnce(&mut Lines) -> (Vec<usize>, Option<usize>, Option<usize>),
+    ) -> Export {
+        let mut x = Lines::new();
+        let w = x.level("w");
+        let sort_w = x.expr(&format!(r#""sort":{w}"#));
+        let (k, wp) = (x.name("K"), x.params(&["w"]));
+        x.line(&format!(
+            r#"{{"def":{{"name":{k},"levelParams":{wp},"type":{sort_w},"value":{sort_w},"hints":"opaque","safety":"safe","all":[{k}]}}}}"#
+        ));
+        let prop = x.expr(r#""sort":0"#);
+        let prop_to_prop = x.forall("p", prop, prop);
+        let not = x.name("Not");
+        x.line(&format!(
+            r#"{{"def":{{"name":{not},"levelParams":[],"type":{prop_to_prop},"value":{prop_to_prop},"hints":"opaque","safety":"safe","all":[{not}]}}}}"#
+        ));
+        let (params, a, b) = names(&mut x);
+        let la = a.map_or(0, |n| x.level_of(n));
+        let lb = b.map_or(0, |n| x.level_of(n));
+        let sort_a = x.expr(&format!(r#""sort":{la}"#));
+        let sort_b = x.expr(&format!(r#""sort":{lb}"#));
+        let alpha = x.expr(r#""bvar":1"#);
+        let k = x.name("K");
+        let k_b = x.expr(&format!(r#""const":{{"name":{k},"us":[{lb}]}}"#));
+        let body = x.forall("x", alpha, k_b);
+        let body = x.forall("β", sort_b, body);
+        let ty = x.forall("α", sort_a, body);
+        let not_c = x.constant("Not", &[]);
+        let negation = x.expr(&format!(r#""app":{{"fn":{not_c},"arg":{ty}}}"#));
+        let n = x.name(name);
+        let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        let ps = format!("[{}]", ps.join(","));
+        x.line(&match form {
+            Form::Theorem => format!(
+                r#"{{"thm":{{"name":{n},"levelParams":{ps},"type":{ty},"value":{alpha},"all":[{n}]}}}}"#
+            ),
+            Form::Disproof => format!(
+                r#"{{"thm":{{"name":{n},"levelParams":{ps},"type":{negation},"value":{alpha},"all":[{n}]}}}}"#
+            ),
+        });
+        x.parse()
+    }
+
+    fn no_reference() -> Reference {
+        Reference {
+            toolchain: "t".into(),
+            lean_githash: "x".into(),
+            export_sha256: String::new(),
+            constants: BTreeMap::new(),
+        }
+    }
+
+    /// `theorem s : type_of% @t` names `t`'s universe parameters `u_1`, `u_2`, … in the order its
+    /// type first uses them (ADR 0049). Renamed in order, it states `t`, and the run records `t`'s
+    /// statement.
+    #[test]
+    fn a_statement_matches_up_to_renaming_its_universe_parameters_in_order() {
+        let reference = no_reference();
+        let challenge = universe_export(Form::Theorem, "t", &["u", "v"], "u", "v");
+        let t = challenge.index_of("t").unwrap();
+        let check = |s: &Export| check_pair(&challenge, s, "t", &["s".into()], &reference);
+        let own = check(&universe_export(Form::Theorem, "s", &["u", "v"], "u", "v")).unwrap();
+        let renamed = check(&universe_export(
+            Form::Theorem,
+            "s",
+            &["u_1", "u_2"],
+            "u_1",
+            "u_2",
+        ))
+        .unwrap();
+        let read_as = |own: &[&str]| {
+            Some(UniverseRenaming {
+                own: own.iter().map(|s| s.to_string()).collect(),
+                read_as: vec!["u".into(), "v".into()],
+            })
+        };
+        assert_eq!(own.universe_renaming, None);
+        assert_eq!(renamed.universe_renaming, read_as(&["u_1", "u_2"]));
+        let as_own = |v: &PairVerdict| PairVerdict {
+            universe_renaming: None,
+            ..v.clone()
+        };
+        assert_eq!(as_own(&renamed), own);
+        assert_eq!(renamed.polarity, "proof");
+        assert!(renamed.comparator_applicable);
+        assert_eq!(
+            renamed.type_sha256,
+            hx(&challenge.type_hash(&challenge.consts[t]))
+        );
+        assert_eq!(renamed.statement_sha256, renamed.target_statement_sha256);
+        // The renaming is simultaneous: `v, u` for `u, v`, used as `t` uses them.
+        let crossed = check(&universe_export(Form::Theorem, "s", &["v", "u"], "v", "u")).unwrap();
+        assert_eq!(crossed.universe_renaming, read_as(&["v", "u"]));
+        assert_eq!(as_own(&crossed), own);
+        let disproof = check(&universe_export(
+            Form::Disproof,
+            "s",
+            &["u_1", "u_2"],
+            "u_1",
+            "u_2",
+        ))
+        .unwrap();
+        assert_eq!(disproof.polarity, "disproof");
+        assert!(!disproof.comparator_applicable);
+        assert_eq!(
+            disproof.type_sha256,
+            hx(&challenge.not_of(challenge.type_hash(&challenge.consts[t])))
+        );
+    }
+
+    /// What renaming in order does not admit (ADR 0049, decision 2): each of these is rejected.
+    #[test]
+    fn universe_parameters_in_another_order_or_number_are_a_mismatch() {
+        let reference = no_reference();
+        let challenge = universe_export(Form::Theorem, "t", &["u", "v"], "u", "v");
+        for (case, params, a, b) in [
+            (
+                "the same names, used in the other order",
+                &["u", "v"][..],
+                "v",
+                "u",
+            ),
+            (
+                "new names, used in the other order",
+                &["u_1", "u_2"],
+                "u_2",
+                "u_1",
+            ),
+            ("an extra parameter", &["u_1", "u_2", "u_3"], "u_1", "u_2"),
+            ("one parameter for two", &["u_1"], "u_1", "u_1"),
+            ("fixed universes", &[], "0", "0"),
+            ("one fixed universe", &["u_1"], "u_1", "0"),
+            ("a parameter named twice", &["u_1", "u_1"], "u_1", "u_1"),
+            ("the target's names, undeclared", &["a", "b"], "u", "v"),
+            ("one of them undeclared", &["u_1", "u_2"], "u_1", "v"),
+        ] {
+            let solution = universe_export(Form::Theorem, "s", params, a, b);
+            let r = check_pair(&challenge, &solution, "t", &["s".into()], &reference);
+            assert!(
+                matches!(&r, Err(Finding::Rejected(m)) if m.starts_with("statement mismatch")),
+                "{case}: {r:?}"
+            );
+        }
+    }
+
+    /// Universe parameters are read as the target's only when every name on both sides is one plain
+    /// part (ADR 0049). QED spells the two-part name `x.b` and the one-part name `«x.b»` apart, and
+    /// the comparator's copy spells both `x.b`. QED spells the two-part `«1a».«2b»` and the
+    /// one-part `1a».«2b` alike, so a type could name an undeclared parameter that looks declared.
+    #[test]
+    fn only_plain_universe_names_are_read_as_the_targets() {
+        let reference = no_reference();
+        let challenge = universe_export(Form::Theorem, "t", &["u", "v"], "u", "v");
+        let alike = universe_export_with(Form::Theorem, "s", |x| {
+            let pre = x.name("x");
+            let (two, one) = (x.name_in(pre, "b"), x.name("x.b"));
+            (vec![two, one], Some(two), Some(one))
+        });
+        let lookalike = universe_export_with(Form::Theorem, "s", |x| {
+            let pre = x.name("1a");
+            let (two, one, v) = (x.name_in(pre, "2b"), x.name("1a».«2b"), x.name("v"));
+            (vec![two, v], Some(one), Some(v))
+        });
+        for (solution, names) in [(&alike, ["x.b", "«x.b»"]), (&lookalike, ["«1a».«2b»", "v"])]
+        {
+            let i = solution.index_of("s").unwrap();
+            assert_eq!(solution.consts[i].level_params, names);
+            let r = check_pair(&challenge, solution, "t", &["s".into()], &reference);
+            assert!(
+                matches!(&r, Err(Finding::Rejected(m)) if m.starts_with("statement mismatch") && m.contains("plain")),
+                "{names:?}: {r:?}"
+            );
+        }
+        // A name kept as the target's own is no renaming, and need not be plain.
+        let unusual = |name: &str| universe_export(Form::Theorem, name, &["x.b", "v"], "x.b", "v");
+        let kept = check_pair(&unusual("t"), &unusual("s"), "t", &["s".into()], &reference);
+        assert!(
+            matches!(&kept, Ok(v) if v.universe_renaming.is_none()),
+            "{kept:?}"
+        );
+    }
+
+    /// A hypothesis `def H.{u} : Prop`, stated as `H.{u_1}`, is the same claim; `H.{0}` is not.
+    #[test]
+    fn a_prop_definition_matches_up_to_renaming_its_universe_parameters() {
+        let def_export = |solution: Option<(&[&str], &str)>| {
+            let mut x = Lines::new();
+            let w = x.level("w");
+            let sort_w = x.expr(&format!(r#""sort":{w}"#));
+            let (k, wp) = (x.name("K"), x.params(&["w"]));
+            x.line(&format!(
+                r#"{{"def":{{"name":{k},"levelParams":{wp},"type":{sort_w},"value":{sort_w},"hints":"opaque","safety":"safe","all":[{k}]}}}}"#
+            ));
+            let prop = x.expr(r#""sort":0"#);
+            let u = x.level("u");
+            let sort_u = x.expr(&format!(r#""sort":{u}"#));
+            let k_u = x.constant("K", &["u"]);
+            let value = x.forall("α", sort_u, k_u);
+            let (h, up) = (x.name("H"), x.params(&["u"]));
+            x.line(&format!(
+                r#"{{"def":{{"name":{h},"levelParams":{up},"type":{prop},"value":{value},"hints":"opaque","safety":"safe","all":[{h}]}}}}"#
+            ));
+            if let Some((params, level)) = solution {
+                let h_l = x.constant("H", &[level]);
+                let (s, ps) = (x.name("s"), x.params(params));
+                x.line(&format!(
+                    r#"{{"thm":{{"name":{s},"levelParams":{ps},"type":{h_l},"value":{prop},"all":[{s}]}}}}"#
+                ));
+            }
+            x.parse()
+        };
+        let reference = no_reference();
+        let challenge = def_export(None);
+        let check = |params: &[&str], level: &str| {
+            let solution = def_export(Some((params, level)));
+            check_pair(&challenge, &solution, "H", &["s".into()], &reference)
+        };
+        let own = check(&["u"], "u").unwrap();
+        let renamed = check(&["u_1"], "u_1").unwrap();
+        assert_eq!(
+            renamed.universe_renaming,
+            Some(UniverseRenaming {
+                own: vec!["u_1".into()],
+                read_as: vec!["u".into()],
+            })
+        );
+        assert_eq!(
+            PairVerdict {
+                universe_renaming: None,
+                ..renamed
+            },
+            own
+        );
+        for (params, level) in [(&[][..], "0"), (&["u_1", "u_2"][..], "u_1")] {
+            assert!(
+                matches!(check(params, level), Err(Finding::Rejected(m)) if m.starts_with("statement mismatch")),
+                "{params:?} {level}"
+            );
+        }
     }
 
     /// A project's comparison is judged name by name: a matching theorem, a theorem with another
@@ -882,6 +1325,156 @@ mod tests {
         }
     }
 
+    /// `instance (priority := low) Foo.mk : P := Nat.add_comm` and `theorem t : P := Foo.mk` in
+    /// module Main; `Nat.add_comm` (here an axiom) and `P` come from elsewhere. `Foo.mk` is
+    /// auxiliary by its name and not listed.
+    const HIDDEN_HELPER: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":1,"str":"add_comm"}}
+{"in":3,"str":{"pre":0,"str":"Foo"}}
+{"in":4,"str":{"pre":3,"str":"mk"}}
+{"in":5,"str":{"pre":0,"str":"t"}}
+{"in":6,"str":{"pre":0,"str":"P"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":6,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":4,"levelParams":[],"type":1,"value":2,"hints":"opaque","safety":"safe","all":[4]}}
+{"ie":3,"const":{"name":4,"us":[]}}
+{"thm":{"name":5,"levelParams":[],"type":1,"value":3,"all":[5]}}
+"#;
+
+    fn described_in(module: &str, names: &[&[&str]]) -> Vec<Described> {
+        names
+            .iter()
+            .map(|parts| Described {
+                parts: parts.iter().map(|p| serde_json::json!(p)).collect(),
+                module: module.into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_module_graph_follows_unlisted_constants_of_the_run() {
+        let export =
+            Export::parse(HIDDEN_HELPER.as_bytes(), crate::export::Limits::default()).unwrap();
+        let described = described_in("Main", &[&["Foo", "mk"], &["t"]]);
+        let listed = list(&export, &described, &["Main".into()], &[], true).unwrap();
+        let names: Vec<_> = listed.iter().map(|d| d.hashes.name.as_str()).collect();
+        assert_eq!(names, ["t"], "Foo.mk is not listed");
+        assert_eq!(listed[0].uses, ["Foo.mk", "P"]);
+        let t = export.index_of("t").unwrap();
+        assert_eq!(
+            listed[0].closure_sha256.as_deref(),
+            Some(hx(&export.closure_hash(t)).as_str())
+        );
+        let graph = module_graph(&export, &described, &["Main".into()]);
+        assert!(!graph.cut);
+        assert_eq!(graph.refs.keys().collect::<Vec<_>>(), ["Foo.mk", "t"]);
+        assert_eq!(graph.refs["Foo.mk"], ["Nat.add_comm", "P"]);
+        let reached: Vec<_> = graph.reach("t").unwrap().into_iter().collect();
+        assert_eq!(reached, ["Foo.mk", "Nat.add_comm", "P"]);
+        // Constants of other modules are not in it, and other runs record no closure hash.
+        assert!(
+            module_graph(&export, &described, &["Other".into()])
+                .refs
+                .is_empty()
+        );
+        let listed = list(&export, &described, &["Main".into()], &[], false).unwrap();
+        assert_eq!(listed[0].closure_sha256, None);
+    }
+
+    /// An export of `n` chained definitions `a{k} : Nat := a{k-1} + 1`, each naming seven
+    /// constants as Lean's elaboration of `+ 1` does.
+    fn chain(n: usize) -> (String, Vec<Described>) {
+        let base = [
+            "Nat",
+            "HAdd.hAdd",
+            "instHAdd",
+            "instAddNat",
+            "OfNat.ofNat",
+            "instOfNatNat",
+        ];
+        let mut out = String::from(
+            r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}"#,
+        );
+        out.push('\n');
+        out.push_str("{\"ie\":0,\"sort\":0}\n");
+        let (mut name, mut expr) = (0usize, 0usize);
+        fn constant(
+            out: &mut String,
+            name: &mut usize,
+            expr: &mut usize,
+            text: &str,
+        ) -> (usize, usize) {
+            *name += 1;
+            out.push_str(&format!(
+                "{{\"in\":{name},\"str\":{{\"pre\":0,\"str\":\"{text}\"}}}}\n"
+            ));
+            *expr += 1;
+            out.push_str(&format!(
+                "{{\"ie\":{expr},\"const\":{{\"name\":{name},\"us\":[]}}}}\n"
+            ));
+            (*name, *expr)
+        }
+        let mut base_exprs = Vec::new();
+        for b in base {
+            let (nm, e) = constant(&mut out, &mut name, &mut expr, b);
+            out.push_str(&format!(
+                "{{\"axiom\":{{\"name\":{nm},\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
+            ));
+            base_exprs.push(e);
+        }
+        let mut previous = base_exprs[0];
+        let mut described = Vec::new();
+        for k in 0..n {
+            let mut value = base_exprs[1];
+            for arg in base_exprs[2..]
+                .iter()
+                .copied()
+                .chain([previous, base_exprs[0]])
+            {
+                expr += 1;
+                out.push_str(&format!(
+                    "{{\"ie\":{expr},\"app\":{{\"fn\":{value},\"arg\":{arg}}}}}\n"
+                ));
+                value = expr;
+            }
+            let text = format!("a{k}");
+            let (nm, e) = constant(&mut out, &mut name, &mut expr, &text);
+            out.push_str(&format!(
+                "{{\"def\":{{\"name\":{nm},\"levelParams\":[],\"type\":{},\"value\":{value},\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[{nm}]}}}}\n",
+                base_exprs[0]
+            ));
+            previous = e;
+            described.push(Described {
+                parts: vec![serde_json::json!(text)],
+                module: "Main".into(),
+                ..Default::default()
+            });
+        }
+        (out, described)
+    }
+
+    // A 64 kB region holds about 2,200 lines `def a1234 : Nat := a1233 + 1`. The graph stays
+    // linear in them, where a closure per declaration would hold some 2.4 million names.
+    #[test]
+    fn the_module_graph_of_a_long_chain_is_linear() {
+        let n = 2_200;
+        let (text, described) = chain(n);
+        let export = Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap();
+        let graph = module_graph(&export, &described, &["Main".into()]);
+        assert!(!graph.cut);
+        let names: usize = graph.refs.values().map(|r| 1 + r.len()).sum();
+        let bytes = serde_json::to_vec(&graph).unwrap().len();
+        eprintln!("{n} chained definitions: {names} names, {bytes} bytes of JSON");
+        assert_eq!(names, n * 8 - 1);
+        assert!(bytes < 400_000, "{bytes}");
+        assert!(graph.reach(&format!("a{}", n - 1)).unwrap().contains("a0"));
+    }
+
     #[test]
     fn listing_preserves_theorems_with_auxiliary_prefixes() {
         for (name, listed) in [
@@ -901,7 +1494,7 @@ mod tests {
                 module: "Proj".into(),
                 ..Default::default()
             }];
-            let actual = list(&export, &described, &["Proj".into()], &[]).unwrap();
+            let actual = list(&export, &described, &["Proj".into()], &[], false).unwrap();
             let names: Vec<_> = actual.iter().map(|d| d.hashes.name.as_str()).collect();
             let expected = if listed { vec![name] } else { vec![] };
             assert_eq!(names, expected, "{name}");

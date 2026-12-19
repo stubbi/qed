@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Mockup: run page v1</title><style>
+@font-face{font-family:"IBM Plex Sans";src:url(/files/plex-400.woff2) format("woff2");font-weight:400}
+@font-face{font-family:"IBM Plex Sans";src:url(/files/plex-600.woff2) format("woff2");font-weight:600}
+@font-face{font-family:"JetBrains Mono";src:url(/files/mono-400.woff2) format("woff2")}
+@font-face{font-family:"STIX Two Text";src:url(/files/stix-600.woff2) format("woff2");font-weight:600}
+:root{--paper:#10100f;--surface:#191917;--surface-2:#20201d;--ink:#f5f3ed;--ink-2:#c6c4bd;--ink-3:#a6a49c;--rule:#343430;--accent:#e6c18e;--good:#b5d6b2;--code:#1e1e1c;
+--body:"IBM Plex Sans",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink-2);font:14px/1.55 var(--body)}
+a{color:var(--ink);text-decoration:none}a:hover{text-decoration:underline}
+code,.mono{font-family:var(--mono);font-size:13px}
+.note{max-width:1240px;margin:16px auto 0;padding:10px 14px;border:1px dashed #5a564c;border-radius:4px;color:var(--ink-3);font-size:13px}
+.note b{color:var(--accent)}
+/* header */
+.top{display:flex;align-items:center;gap:22px;padding:12px 32px;border-bottom:1px solid var(--rule)}
+.mark{font:600 22px "STIX Two Text",serif;color:var(--ink);display:flex;align-items:center;gap:6px}.mark i{width:8px;height:8px;background:var(--ink);display:inline-block;margin-top:4px}
+.top nav{display:flex;gap:18px;font-size:13px}.top nav a{color:var(--ink-2)}
+.hsearch{flex:1;max-width:420px;margin-left:auto;display:flex;align-items:center;gap:8px;border:1px solid var(--rule);border-radius:6px;padding:5px 10px;color:var(--ink-3);font-size:13px;background:var(--surface)}
+.hsearch kbd{margin-left:auto;border:1px solid var(--rule);border-radius:3px;padding:0 5px;font:11px var(--mono)}
+.sign{font-size:13px}
+/* page */
+.wrap{max-width:1240px;margin:0 auto;padding:0 32px}
+.crumb{display:flex;align-items:center;gap:6px;margin-top:24px;font-size:15px;color:var(--ink-3)}
+.av{width:20px;height:20px;border-radius:50%;background:linear-gradient(135deg,#8a6d45,#3b3326);display:inline-block}
+.crumb a{color:var(--ink-2)}.crumb a.repo{color:var(--ink);font-weight:600}
+.titlerow{display:flex;align-items:flex-start;gap:16px;margin-top:10px}
+h1{margin:0;font:600 26px/1.25 var(--mono);color:var(--ink);letter-spacing:-.01em;word-break:break-word}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid #4d5c4b;color:var(--good);border-radius:999px;padding:1px 10px 1px 8px;font-size:12px;font-weight:600;margin-left:12px;vertical-align:5px;font-family:var(--body)}
+.pill i{width:8px;height:8px;background:var(--good);display:inline-block}
+.actions{margin-left:auto;display:flex;gap:8px;flex-shrink:0;position:relative}
+.btn{font:600 13px var(--body);color:var(--ink);background:var(--surface-2);border:1px solid var(--rule);border-radius:6px;padding:5px 12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn:hover{border-color:#55534c}.btn.primary{background:var(--ink);color:#141412;border-color:var(--ink)}
+.btn .car{font-size:10px;opacity:.7}
+.desc{margin:6px 0 0;color:var(--ink-2);font-size:15px;max-width:760px}
+.desc[title]{cursor:help}
+.tabs{display:flex;gap:4px;margin-top:18px;border-bottom:1px solid var(--rule)}
+.tabs a{padding:8px 12px;color:var(--ink-2);border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;gap:6px;align-items:center;cursor:pointer}
+.tabs a.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.cnt{background:var(--surface-2);border-radius:999px;padding:0 7px;font-size:12px;color:var(--ink-2)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:32px;margin-top:24px;padding-bottom:80px}
+/* latest run bar + statement box (repo-file-list analogue) */
+.box{border:1px solid var(--rule);border-radius:6px;overflow:hidden;background:var(--paper)}
+.runbar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--surface);border-bottom:1px solid var(--rule);font-size:13px;flex-wrap:wrap}
+.ok{color:var(--good);font-weight:600;display:inline-flex;gap:6px;align-items:center}.ok i{width:8px;height:8px;background:var(--good)}
+.runbar .muted{color:var(--ink-3)}.runbar .r{margin-left:auto;display:flex;gap:14px;align-items:center}
+.boxhead{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--rule);font-size:12.5px;color:var(--ink-3)}
+.boxhead .r{margin-left:auto;display:flex;gap:6px}
+.ib{background:none;border:1px solid transparent;border-radius:5px;color:var(--ink-3);padding:3px 7px;cursor:pointer;font:12px var(--body)}.ib:hover{border-color:var(--rule);color:var(--ink)}
+pre.lean{margin:0;padding:16px 18px;font:13.5px/1.65 var(--mono);color:var(--ink);white-space:pre-wrap;background:var(--code)}
+.kw{color:#d9a56a}.ty{color:#9fc3d6}.nm{color:var(--ink)}
+h2{font:600 15px var(--body);color:var(--ink);margin:28px 0 10px;display:flex;align-items:center;gap:8px}
+h2 .cnt{font-weight:400}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{font:12px var(--mono);border:1px solid var(--rule);border-radius:999px;padding:1px 9px;color:var(--ink-2)}
+.hint{color:var(--ink-3);font-size:12.5px}
+.rows{border:1px solid var(--rule);border-radius:6px}
+.row{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr) auto;gap:14px;padding:9px 14px;border-top:1px solid var(--rule);align-items:baseline;font-size:13px}
+.row:first-child{border-top:0}.row .st{color:var(--ink-3);font:12.5px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .d{color:var(--ink-3);font-size:12.5px;white-space:nowrap}
+.sq{display:inline-block;width:7px;height:7px;background:var(--good);margin-right:7px;vertical-align:1px}
+/* sidebar */
+aside h3{font:600 14px var(--body);color:var(--ink);margin:0 0 10px}
+aside section{padding-bottom:18px;margin-bottom:18px;border-bottom:1px solid var(--rule)}
+aside p{margin:0 0 12px;font-size:14px;color:var(--ink-2)}
+.facts{list-style:none;margin:0;padding:0;display:grid;gap:9px;font-size:13px}
+.facts li{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
+.facts .ic{width:16px;text-align:center;color:var(--ink-3);font-size:12px;flex-shrink:0}
+.facts .ic.sq2{display:inline-block;width:9px;height:9px;background:var(--good);margin:0 3.5px}
+.doi{display:flex;align-items:center;gap:8px;border:1px solid var(--rule);border-radius:6px;padding:6px 10px;font:12.5px var(--mono);color:var(--ink)}
+.doi .lbl{font:600 11px var(--body);color:#141412;background:var(--accent);border-radius:3px;padding:0 5px}
+.doi .ib{margin-left:auto}
+.badge{display:inline-flex;font:600 11px/20px var(--body);border-radius:3px;overflow:hidden;margin-bottom:8px}
+.badge span:first-child{background:#3a3a36;color:#fff;padding:0 7px;display:flex;align-items:center;gap:5px}
+.badge span:first-child i{width:6px;height:6px;background:#fff;display:inline-block}
+.badge span:last-child{background:#3f6f3a;color:#fff;padding:0 7px}
+.copyline{display:flex;gap:8px;align-items:center}.seg{display:flex;border:1px solid var(--rule);border-radius:5px;overflow:hidden}.seg button{background:none;border:0;color:var(--ink-3);font:12px var(--body);padding:3px 8px;cursor:pointer}.seg button.on{background:var(--surface-2);color:var(--ink)}
+.small{font-size:12.5px;color:var(--ink-3)}.small a{color:var(--ink-2)}
+/* dropdowns */
+.menu{position:absolute;top:36px;right:0;width:400px;background:var(--surface);border:1px solid #45443e;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.5);z-index:5;display:none;font-size:13px}
+.menu.open{display:block}
+.menu .mt{display:flex;border-bottom:1px solid var(--rule);padding:0 8px}
+.menu .mt button{background:none;border:0;border-bottom:2px solid transparent;color:var(--ink-2);padding:9px 10px;font:13px var(--body);cursor:pointer}.menu .mt button.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.menu .mb{padding:12px 14px}
+.cmd{display:flex;align-items:center;border:1px solid var(--rule);border-radius:6px;background:var(--paper);margin:6px 0 10px}
+.cmd code{flex:1;padding:7px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.cmd .ib{border-left:1px solid var(--rule);border-radius:0}
+.menu .item{display:flex;justify-content:space-between;padding:8px 14px;color:var(--ink);cursor:pointer}.menu .item:hover{background:var(--surface-2)}.menu .item span{color:var(--ink-3)}
+.pane{display:none}.pane.on{display:block}
+/* runs tab */
+.runs .rr{display:grid;grid-template-columns:20px minmax(0,1fr) 150px 120px 90px;gap:12px;align-items:center;padding:12px 14px;border-top:1px solid var(--rule);font-size:13px}
+.runs .rr:first-child{border-top:0}.runs .t{color:var(--ink);font-weight:600}.runs .s{color:var(--ink-3);font-size:12.5px}
+.ksm{display:inline-flex;gap:3px;vertical-align:middle}.ksm i{width:7px;height:7px;background:var(--ink-2)}
+.runs .rh{padding:10px 14px;background:var(--surface);display:flex;gap:16px;font-size:13px;color:var(--ink-3);border-bottom:1px solid var(--rule)}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--ink);color:#141412;padding:6px 14px;border-radius:6px;font-weight:600;font-size:13px;opacity:0;transition:opacity .2s}
+</style></head><body>
+</head><body><header class="top"><a class="mark" href="#">QED<i></i></a><nav><a href="#">Explore</a><a href="#">Connect your agent</a><a href="#">Learn</a></nav><div class="hsearch">⌕ <span>Search theorems</span><kbd>/</kbd></div><a class="sign" href="#">Sign in</a></header><style>
+.rhd{display:flex;align-items:center;gap:14px;margin-top:22px}
+.rhd h1{font:600 22px var(--body)}
+.sum{display:grid;grid-template-columns:repeat(5,auto) 1fr;gap:0;border:1px solid var(--rule);border-radius:8px;margin-top:16px;overflow:hidden}
+.sum div{padding:12px 18px;border-right:1px solid var(--rule)}
+.sum div:last-child{border-right:0}
+.sum .k{font-size:12px;color:var(--ink-3)}.sum .v{color:var(--ink);font-size:14px;margin-top:2px}
+.lay{display:grid;grid-template-columns:240px minmax(0,1fr);gap:28px;margin-top:24px;padding-bottom:80px}
+.side a{display:flex;gap:8px;align-items:center;padding:6px 10px;border-radius:6px;color:var(--ink-2);font-size:13.5px}
+.side a.on{background:var(--surface-2);color:var(--ink);font-weight:600}
+.side .h{font-size:12px;color:var(--ink-3);padding:12px 10px 4px;font-weight:600}
+.st{width:14px;height:14px;border-radius:50%;display:inline-grid;place-items:center;font-size:9px;flex-shrink:0}
+.st.ok{background:#2c3b2b;color:var(--good)}.st.nv{background:#33302a;color:var(--ink-3)}
+.grp{border:1px solid var(--rule);border-radius:8px;margin-bottom:16px;overflow:hidden}
+.grp>.gh{display:flex;align-items:center;gap:10px;padding:11px 16px;background:var(--surface);font-weight:600;color:var(--ink)}
+.grp>.gh .r{margin-left:auto;font-weight:400;color:var(--ink-3);font-size:12.5px}
+.step{display:grid;grid-template-columns:14px minmax(0,1fr) auto 70px;gap:12px;align-items:center;padding:9px 16px;border-top:1px solid var(--rule);font-size:13.5px;cursor:pointer}
+.step:hover{background:#151514}.step .t{color:var(--ink)}.step .s{color:var(--ink-3);font-size:12.5px}.step .dur{color:var(--ink-3);font-size:12.5px;text-align:right;font-family:var(--mono)}
+.tag{font-size:11px;border:1px solid var(--rule);border-radius:999px;padding:0 7px;color:var(--ink-3)}
+.log{background:#0b0b0a;border-top:1px solid var(--rule);font:12.5px/1.7 var(--mono);padding:8px 0;display:none}
+.log.open{display:block}
+.log div{display:grid;grid-template-columns:44px 1fr;padding:0 16px}.log span{color:#5f5d57;text-align:right;padding-right:14px;user-select:none}
+.log .tools{display:flex;gap:10px;padding:4px 16px 8px;color:var(--ink-3);font:12px var(--body)}
+.det{border-top:1px solid var(--rule);padding:10px 16px;font-size:12.5px;color:var(--ink-3)}
+.att{border:1px solid var(--rule);border-radius:8px;padding:14px 16px}
+.att h3{margin:0 0 6px;color:var(--ink);font-size:14px}
+.hash{font:12.5px var(--mono);color:var(--ink);word-break:break-all}
+</style>
+
+<div class="note"><b>Mockup 3 · run page.</b> Today it is 17 numbered steps, each opening onto container images, digests and raw key/value pairs. Here the steps are grouped and named in plain words. Kernels are one group, with counted and advisory apart. Raw logs and digests open on demand. Click a step to see its log.</div>
+
+<div class="wrap">
+  <div class="crumb"><span class="av"></span><a href="#">stubbi</a>/<a class="repo" href="#">qed-examples</a><span>/</span><a href="#">total_swap_shift</a><span>/</span><span>Runs</span></div>
+  <div class="rhd"><span class="ok" style="font-size:15px"><i></i>Passed</span><h1 style="margin:0">Re-check on Lean 4.33.1</h1><span class="small mono" style="margin-left:auto">run d88c56c</span></div>
+  <div class="sum">
+    <div><div class="k">Started</div><div class="v" title="15 Dec 2026, 15:53 UTC">15 Dec 2026, 15:53</div></div>
+    <div><div class="k">Duration</div><div class="v">7 min 33 s</div></div>
+    <div><div class="k">Commit</div><div class="v mono">64bd08b</div></div>
+    <div><div class="k">Lean</div><div class="v">4.33.1</div></div>
+    <div><div class="k">Kernels</div><div class="v">2 of 2 accepted · 5 advisory</div></div>
+    <div><div class="k">Result</div><div class="v">This run verified <a href="#" style="text-decoration:underline">3 theorems</a></div></div>
+  </div>
+
+  <div class="lay">
+    <nav class="side">
+      <a class="on" href="#"><span class="st ok">✓</span>Summary</a>
+      <div class="h">Steps</div>
+      <a href="#"><span class="st ok">✓</span>Build</a>
+      <a href="#"><span class="st ok">✓</span>Kernels</a>
+      <a href="#"><span class="st ok">✓</span>Evidence</a>
+      <div class="h">Record</div>
+      <a href="#">Attestation</a>
+      <a href="#">Log entry #4812</a>
+      <a href="#">Download all logs</a>
+    </nav>
+
+    <main>
+      <div class="grp">
+        <div class="gh"><span class="st ok">✓</span>Build<span class="r">39 s</span></div>
+        <div class="step" data-log="l1"><span class="st ok">✓</span><span class="t">Fetched the source at 64bd08b</span><span class="s">github.com/stubbi/qed-examples</span><span class="dur">8.1 s</span></div>
+        <div class="log" id="l1"><div class="tools"><span>2 lines</span><span>Copy</span><span>Download</span><span>Find</span></div><div><span>1</span>$ git clone --no-checkout https://github.com/stubbi/qed-examples src</div><div><span>2</span>64bd08b14dd7c7eb4b04bb30d4bc2cdb7a722d68</div></div>
+        <div class="step" data-log="l2"><span class="st ok">✓</span><span class="t">Built the project with Lake</span><span class="s">registry-final</span><span class="dur">9.7 s</span></div>
+        <div class="log" id="l2"><div class="tools"><span>184 lines</span><span>Copy</span><span>Download</span><span>Find</span></div><div><span>1</span>$ lake build</div><div><span>2</span>✔ [12/14] Built QedRegistryBase</div><div><span>3</span>✔ [14/14] Built QedRegistryFinal</div></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Checked the compiled modules</span><span class="s"></span><span class="dur">10 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Exported the compiled environment</span><span class="s"></span><span class="dur">12 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Read the statements and their axioms</span><span class="s">3 theorems, axioms: propext</span><span class="dur">0.1 s</span></div>
+      </div>
+
+      <div class="grp">
+        <div class="gh"><span class="st ok">✓</span>Kernels<span class="r">2 of 2 counted accepted · 5 advisory accepted</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Lean kernel 4.33.1</span><span class="s"><span class="tag">counts</span></span><span class="dur">1 min 34 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">lean4lean 61ff34d</span><span class="s"><span class="tag">counts</span></span><span class="dur">2 min 33 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Lean kernel 4.36.0</span><span class="s"><span class="tag">advisory</span></span><span class="dur">6.1 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Lean kernel 4.36.0, paranoid</span><span class="s"><span class="tag">advisory</span></span><span class="dur">6.1 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">nanoda 0.4.17</span><span class="s"><span class="tag">advisory</span></span><span class="dur">4.0 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">con-leche 4.36.0</span><span class="s"><span class="tag">advisory</span></span><span class="dur">4.1 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">con-ron 4.36.0</span><span class="s"><span class="tag">advisory</span></span><span class="dur">4.0 s</span></div>
+        <div class="det">Counted kernels decide the verdict. Advisory kernels run for comparison and never change it. <a href="#" style="color:var(--ink-2);text-decoration:underline">Why these kernels</a></div>
+      </div>
+
+      <div class="grp">
+        <div class="gh"><span class="st ok">✓</span>Evidence<span class="r">44 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Recorded the packages used</span><span class="s">lean, lean4lean</span><span class="dur">32 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Hashed the Lake files</span><span class="s"></span><span class="dur">12 s</span></div>
+        <div class="step"><span class="st nv">–</span><span class="t">Captured a package snapshot</span><span class="s">No result. It does not affect the verdict.</span><span class="dur">0.1 s</span></div>
+        <div class="step"><span class="st ok">✓</span><span class="t">Sealed the attestation</span><span class="s">log entry #4812</span><span class="dur">0.0 s</span></div>
+      </div>
+
+      <div class="att">
+        <h3>Attestation</h3>
+        <p class="small" style="margin:0 0 8px">SHA-256 of the sealed record. It is in QED's public log, whose head is signed and anchored in Rekor.</p>
+        <div class="cmd"><code class="hash">50e47389747bc07997f45b677bfd4dcf82199a8689ca0eda3612768bc523e25d</code><button class="ib">⧉</button></div>
+        <p class="small" style="margin:0"><a href="#">Verify it yourself</a> · <a href="#">JSON</a> · <a href="#">Container images and digests</a></p>
+      </div>
+    </main>
+  </div>
+</div>
+<script>document.querySelectorAll('[data-log]').forEach(s=>s.onclick=()=>document.getElementById(s.dataset.log).classList.toggle('open'))</script>
+</body></html>

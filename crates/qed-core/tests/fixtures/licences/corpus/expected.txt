@@ -1,0 +1,45 @@
+# Every file of this directory and what `qed_core::licence::recognise` must make of it: an SPDX
+# identifier, or `none` for a text that is not a licence QED recognises. `github-*` are GitHub's
+# licence templates, `steward-*` the texts their stewards publish, and the rest forms that
+# repositories ship (another title line, reflowed lines, `{}` for `[]`, a filled appendix or
+# notice, filled copyright lines, the FSF's older addresses).
+github-agpl-3.0.txt AGPL-3.0
+github-apache-2.0.txt Apache-2.0
+github-bsd-2-clause.txt BSD-2-Clause
+github-bsd-3-clause.txt BSD-3-Clause
+github-cc-by-4.0.txt CC-BY-4.0
+github-cc0-1.0.txt CC0-1.0
+github-gpl-2.0.txt GPL-2.0
+github-gpl-3.0.txt GPL-3.0
+github-isc.txt ISC
+github-lgpl-2.1.txt LGPL-2.1
+github-lgpl-3.0.txt LGPL-3.0
+github-mit.txt MIT
+github-mpl-2.0.txt MPL-2.0
+github-unlicense.txt Unlicense
+steward-cc-by-4.0.txt CC-BY-4.0
+steward-cc0-1.0.txt CC0-1.0
+steward-unlicense.txt Unlicense
+steward-lgpl-2.1.txt LGPL-2.1
+steward-mpl-2.0.txt MPL-2.0
+gpl-2.0-temple-place.txt GPL-2.0
+lgpl-2.1-temple-place.txt LGPL-2.1
+apache-2.0-reflowed.txt Apache-2.0
+apache-2.0-braces.txt Apache-2.0
+apache-2.0-braces-2.txt Apache-2.0
+apache-2.0-titled.txt Apache-2.0
+apache-2.0-titled-2.txt Apache-2.0
+apache-2.0-appendix-filled.txt Apache-2.0
+apache-2.0-notice-filled.txt Apache-2.0
+mit-filled.txt MIT
+mit-filled-2.txt MIT
+github-0bsd.txt none
+github-bsd-3-clause-clear.txt none
+github-bsd-4-clause.txt none
+github-bsl-1.0.txt none
+github-cc-by-sa-4.0.txt none
+github-mit-0.txt none
+github-ncsa.txt none
+github-postgresql.txt none
+github-upl-1.0.txt none
+github-zlib.txt none

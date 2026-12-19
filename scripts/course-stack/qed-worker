@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run the branch's qed-worker, built on Debian 13, with Debian 13's loader and libc: the verifier
+# image is Debian 12, whose glibc is older. Only this binary uses them; Lean and the kernels it
+# starts keep the image's own libraries (docs/learn.md, "Checking the course").
+exec /qedlibc/ld-linux-x86-64.so.2 --library-path /qedlibc /target/debug/qed-worker "$@"

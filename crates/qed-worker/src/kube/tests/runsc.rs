@@ -83,7 +83,12 @@ fn bundle_config(rootfs: &Path, volume: &Path, pod: &Value) -> Value {
     ];
     for mount in container["volumeMounts"].as_array().unwrap() {
         let destination = &mount["mountPath"];
-        if mount["name"] == "tmp" {
+        // A pod's /tmp and a batch member's scratch directories are empty directories of the pod.
+        if mount["name"] == "tmp"
+            || mount["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("scratch-"))
+        {
             mounts.push(
                 json!({"destination": destination, "type": "tmpfs", "source": "tmpfs",
                 "options": ["mode=1777"]}),

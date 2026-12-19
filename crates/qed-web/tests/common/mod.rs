@@ -73,6 +73,23 @@ impl App {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Resp {
+        self.req_bytes(
+            method,
+            uri,
+            headers,
+            body.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+        )
+        .await
+    }
+
+    /// Like [`App::req`], with a body that is not text.
+    pub async fn req_bytes(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(uri);
         if !headers
             .iter()
@@ -83,12 +100,7 @@ impl App {
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let req = b
-            .body(
-                body.map(|s| Body::from(s.to_string()))
-                    .unwrap_or_else(Body::empty),
-            )
-            .expect("request");
+        let req = b.body(Body::from(body)).expect("request");
         let t = Instant::now();
         let resp = self.router.clone().oneshot(req).await.expect("response");
         let status = resp.status();
@@ -198,11 +210,18 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         .and_then(|s| s.split("</title>").next())
         .unwrap_or("");
     assert!(!title.trim().is_empty(), "{path} has no title");
+    // AGENTS.md, "Search and agents": `{thing} · {context} · QED`, the site name last and once.
+    let title = unescape(title);
     assert!(
-        title.len() <= 120,
-        "{path} has a title of {} characters",
-        title.len()
+        title == "QED" || title.ends_with(" · QED"),
+        "{path}: the title {title:?} does not end with \" · QED\""
     );
+    for bad in [" | ", " - ", " — ", " – "] {
+        assert!(
+            !title.contains(bad),
+            "{path}: the title {title:?} uses {bad:?}"
+        );
+    }
     let canonical = attr(html, "<link rel=\"canonical\" href=\"").unwrap_or("");
     assert!(
         canonical.starts_with("https://qedsquare.com/"),
@@ -210,6 +229,11 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
     );
     let desc = attr(html, "<meta name=\"description\" content=\"").unwrap_or("");
     assert!(desc.len() >= 40, "{path} has a short description: {desc:?}");
+    let desc_chars = unescape(desc).chars().count();
+    assert!(
+        desc_chars <= 160,
+        "{path} has a description of {desc_chars} characters: {desc:?}"
+    );
     let ld = html
         .split("<script type=\"application/ld+json\">")
         .nth(1)
@@ -223,6 +247,14 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
             .is_some_and(|g| g.iter().any(|n| n["@type"] == "Organization")),
         "{path}: no Organization in JSON-LD"
     );
+    for node in v["@graph"].as_array().into_iter().flatten() {
+        let ty = &node["@type"];
+        if ty == "Article" || ty == "TechArticle" {
+            for key in ["headline", "datePublished", "dateModified", "author"] {
+                assert!(!node[key].is_null(), "{path}: {ty} has no {key}");
+            }
+        }
+    }
     let noindex_meta = html.contains("<meta name=\"robots\" content=\"noindex");
     let noindex_header = r
         .headers
@@ -233,6 +265,11 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         assert!(
             !noindex_meta && !noindex_header,
             "{path} should be indexable"
+        );
+        let chars = title.chars().count();
+        assert!(
+            chars <= 60 || title.matches(" · ").count() == 1,
+            "{path}: the title {title:?} is long and should drop its context"
         );
     } else {
         assert!(
@@ -249,4 +286,34 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         !html.contains(" style=\""),
         "{path} has an inline style, which the CSP forbids"
     );
+}
+
+/// The HTML entities askama writes, decoded, so lengths count characters a reader sees.
+pub fn unescape(s: &str) -> String {
+    s.replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&lt;", "<")
+        .replace("&#60;", "<")
+        .replace("&#62;", ">")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
+}
+
+/// Every profile URL the sitemap index lists, read through its numbered files.
+pub async fn sitemap_profiles(a: &App) -> String {
+    let index = a.get("/sitemap.xml").await;
+    let mut all = String::new();
+    for loc in index.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        if url.contains("/sitemaps/profiles-") {
+            let path = url.trim_start_matches("https://qedsquare.com");
+            let r = a.get(path).await;
+            assert_eq!(r.status, axum::http::StatusCode::OK, "{path}");
+            all.push_str(&r.body);
+        }
+    }
+    all
 }

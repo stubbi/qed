@@ -1,7 +1,8 @@
 # 0022: Module replay finds its modules without listing the search path
 
 Status: accepted, 7 Dec 2026. Amends ADR 0021, decision 1 ("the same binary"), and ADR 0005: the
-core environment's `fresh` kernels run as the same builds.
+core environment's `fresh` kernels run as the same builds. ADR 0026 amends decision 1: each program
+has a second change, one import for several modules.
 
 ## Context
 

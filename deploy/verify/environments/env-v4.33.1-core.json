@@ -12,18 +12,20 @@
  ],
  "exporter": "/opt/qed-export/v4.33.1/bin/qed-export",
  "module_check": "/opt/qed-export/v4.33.1/bin/qed-modcheck",
+ "module_check_parts": true,
  "reference": "/opt/qed/environments/reference-v4.33.1.json",
  "kernel_profile": "v4.33-fresh+v4.36-advisory",
  "kernels": [
   {
    "name": "lean-4.33.1",
    "input": "fresh",
+   "shared_module_imports": true,
    "argv": [
     "/opt/qed-export/v4.33.1/bin/qed-leanchecker",
     "--fresh",
     "{root}"
    ],
-   "from": "leanprover/lean4:v4.33.1, its LeanChecker.lean with QED's module lookup",
+   "from": "leanprover/lean4:v4.33.1, its LeanChecker.lean with QED's module lookup and one import for several modules",
    "version": "4.33.1",
    "counts": true,
    "note": "the toolchain's own kernel replays the run's whole import closure into an empty environment",
@@ -34,12 +36,15 @@
   {
    "name": "lean4lean-4.33.1",
    "input": "fresh",
+   "shared_module_imports": true,
    "argv": [
     "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+    "--config:whnf=1000000000",
+    "--config:lazyDelta=1000000000",
     "--fresh",
     "{root}"
    ],
-   "from": "digama0/lean4lean@61ff34d with QED's module lookup, built with v4.33.1",
+   "from": "digama0/lean4lean@61ff34d with QED's module lookup and one import for several modules, built with v4.33.1",
    "version": "61ff34d",
    "counts": true,
    "note": "lean4lean, built for v4.33.1, replays the run's whole import closure into an empty environment",

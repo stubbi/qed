@@ -24,9 +24,9 @@ pub const ROOT_MODULE: &str = "QedRoot";
 pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
-    /// A compiled module, replayed on top of its imports' compiled modules
-    /// (`qed-leanchecker M`): checks the module's own declarations. Used by library environments of
-    /// toolchains whose own kernels read no export (ADR 0021).
+    /// Compiled modules, each replayed on top of its imports' compiled modules. When the binary
+    /// supports shared sequential imports, several modules can be given to one process. Used by
+    /// library environments of toolchains whose own kernels read no export (ADR 0021, ADR 0026).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
     /// (`qed-leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
@@ -39,10 +39,15 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` one module name or, in the environment
-    /// replay, one root (a module kernel runs once for each), `{root}` the root module of a fresh
-    /// kernel, `{config}` a nanoda configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{module}` one module per process, `{modules}`
+    /// the module list for a capable binary (one module at a time unless the trusted caller
+    /// enables shared replay), `{root}` the root module of a fresh kernel, `{config}` a nanoda
+    /// configuration QED writes for the export.
     pub argv: Vec<String>,
+    /// The verifier image's binary supports sequential replay with shared imports (ADR 0026).
+    /// An older image's descriptor omits this; its binaries require one process per module.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_module_imports: bool,
     /// The toolchain the binary comes from.
     pub from: String,
     pub version: String,
@@ -66,6 +71,45 @@ pub struct KernelSpec {
     /// The toolchain's own checker, which every listed declaration needs.
     #[serde(default)]
     pub own: bool,
+}
+
+/// Where a capable module kernel's command takes module names (ADR 0026): one per process by
+/// default, or all names as separate arguments of one process when the caller enables it.
+pub const MODULES: &str = "{modules}";
+
+/// Where a legacy module kernel's command takes one module (ADR 0021).
+pub const MODULE: &str = "{module}";
+
+impl KernelSpec {
+    fn module_placeholder(&self) -> &'static str {
+        if self.shared_module_imports {
+            MODULES
+        } else {
+            MODULE
+        }
+    }
+
+    /// The module placeholder must match the binary's capability, occur once, and never be
+    /// combined with the other form. Neither is an argument of a fresh or export kernel.
+    pub fn check_placeholders(&self) -> anyhow::Result<()> {
+        let count = |s: &str| self.argv.iter().filter(|a| *a == s).count();
+        if self.input == KernelInput::Module {
+            let expected = self.module_placeholder();
+            anyhow::ensure!(
+                count(expected) == 1 && count(MODULE) + count(MODULES) == 1,
+                "kernel {}: a module kernel's command names `{expected}` once, according to \
+                 shared_module_imports, and no other module placeholder",
+                self.name
+            );
+        } else {
+            anyhow::ensure!(
+                count(MODULE) + count(MODULES) == 0,
+                "kernel {}: only a module kernel's command can name `{MODULE}` or `{MODULES}`",
+                self.name
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +152,10 @@ pub struct Environment {
     /// counted kernels read modules needs it.
     #[serde(default)]
     pub module_check: Option<PathBuf>,
+    /// The module check also refuses a module whose parts disagree with its first part's header
+    /// and writes what each module holds with `--report` (ADR 0048). A library replay needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_check_parts: bool,
     /// The reference table of the toolchain's own constants (`qed-verify reference`).
     pub reference: PathBuf,
     pub kernel_profile: String,
@@ -172,6 +220,7 @@ impl Environment {
                 )
             })?);
         }
+        env.check_one_dir_per_root()?;
         let mut files = vec![env.lean(), env.exporter.clone()];
         if env
             .kernels
@@ -204,6 +253,10 @@ impl Environment {
                 return Err(missing("the file", f));
             }
         }
+        for k in &env.kernels {
+            k.check_placeholders()
+                .with_context(|| format!("environment {} ({})", env.id, path.display()))?;
+        }
         Ok(env)
     }
 
@@ -218,13 +271,21 @@ impl Environment {
         v
     }
 
-    /// `LEAN_PATH` for a run: the environment's libraries, then `env_libs` (its packages a project
-    /// links), then the run's own libraries. Lean takes a module root from the first directory that
-    /// has it, so with the environment first a run can never put its copy in place of one of the
-    /// environment's modules; [`Environment::module_roots`] faults a run that tries.
+    /// `LEAN_PATH` for a run: the environment's libraries (including the toolchain), then
+    /// `env_libs` (its packages a project links), then the run's own libraries. Lean takes a module
+    /// root from the first directory that has it, so with the environment first a run can never put
+    /// its copy in place of one of the environment's modules; [`Environment::module_roots`] faults a
+    /// run that tries. Lean v4.33.1 tries every directory before the one with a module's root, for
+    /// each module. A single library directory holds more of an import closure's modules than the
+    /// toolchain's, so it goes first. Older images with several directories keep the toolchain first
+    /// until rebuilt (ADR 0032). Each root is in one of the environment's directories
+    /// ([`Environment::check_one_dir_per_root`]), so the order does not change module resolution.
     pub fn lean_path(&self, env_libs: &[PathBuf], run: &[PathBuf]) -> String {
-        self.library_dirs()
-            .iter()
+        let mut dirs = self.library_dirs();
+        if self.lean_path.len() == 1 {
+            dirs.swap(0, 1);
+        }
+        dirs.iter()
             .chain(env_libs)
             .chain(run)
             .map(|p| p.display().to_string())
@@ -232,33 +293,61 @@ impl Environment {
             .join(":")
     }
 
+    /// Fails when a module root is in two of the environment's own library directories, the
+    /// toolchain's included (ADR 0032). Lean resolves a module by its root alone
+    /// (`SearchPath.findWithExt`): the first directory with a directory `<root>` or a file
+    /// `<root>.olean` gives the path. With every root in one directory, no order of these
+    /// directories changes the file a module name resolves to.
+    pub fn check_one_dir_per_root(&self) -> anyhow::Result<()> {
+        let mut owner: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for dir in self.library_dirs() {
+            for root in roots_in(&dir)? {
+                if let Some(first) = owner.get(&root) {
+                    anyhow::bail!(
+                        "environment {}: module root {root} is in {} and in {}; each root must be \
+                         in one library directory",
+                        self.id,
+                        first.display(),
+                        dir.display()
+                    );
+                }
+                owner.insert(root, dir.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
-    /// of the library's compiled modules instead (`qed-leanchecker M`): the same binary, without
-    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
-    /// a step's time limit. The library's modules are taken as given in the run. Other kernels
-    /// are kept as they are.
+    /// of the library's compiled modules instead (`qed-leanchecker M1 M2 …`): the same binary,
+    /// without `--fresh`. Binaries that support ADR 0026 can get every module in one process
+    /// when the trusted caller enables shared replay. Otherwise they, like older binaries, get
+    /// one process per module, as in ADR 0021. Fresh replay of a Mathlib closure did
+    /// not finish within a step's time limit. The library's modules are taken as given in the run.
+    /// Other kernels are kept as they are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
         let mut kernels = self.kernels.clone();
         let mut fresh = 0;
         for k in kernels.iter_mut().filter(|k| k.input == KernelInput::Fresh) {
+            k.check_placeholders()?;
             let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
             anyhow::ensure!(
-                count("--fresh") == 1 && count("{root}") == 1 && count("{module}") == 0,
+                count("--fresh") == 1 && count("{root}") == 1,
                 "kernel {} of {}: a fresh kernel's command must have `--fresh` and `{{root}}` once",
                 k.name,
                 self.id
             );
+            let placeholder = k.module_placeholder();
             k.argv.retain(|a| a != "--fresh");
             for a in &mut k.argv {
                 if a == "{root}" {
-                    *a = "{module}".into();
+                    *a = placeholder.into();
                 }
             }
             k.input = KernelInput::Module;
             k.note = format!(
-                "{} replays the run's own modules on top of the library's compiled modules, which \
-                 this run takes as given",
+                "{} replays the run's own modules, each on top of its imports' \
+                 compiled modules, which this run takes as given",
                 k.name
             );
             fresh += 1;
@@ -283,23 +372,7 @@ impl Environment {
         let mut out: BTreeSet<String> = CORE_ROOTS.iter().map(|r| r.to_string()).collect();
         out.extend(self.roots.iter().cloned());
         for dir in self.library_dirs().iter().chain(env_libs) {
-            let entries = std::fs::read_dir(dir)
-                .with_context(|| format!("list module roots in {}", dir.display()))?;
-            for e in entries {
-                let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e
-                    .file_type()
-                    .with_context(|| format!("inspect module root {}", e.path().display()))?
-                    .is_dir();
-                if let Some((root, ext)) = name.split_once('.') {
-                    if !is_dir && ext.starts_with("olean") && !root.is_empty() {
-                        out.insert(root.to_string());
-                    }
-                } else if is_dir {
-                    out.insert(name);
-                }
-            }
+            out.extend(roots_in(dir)?);
         }
         Ok(out)
     }
@@ -341,6 +414,40 @@ impl Environment {
     }
 }
 
+/// The module roots at the top of a library directory: the name of each directory, and of each
+/// file `<root>.olean…`. Module root entries must not be symbolic links (ADR 0022, ADR 0032).
+/// The library directory itself can be reached through a link, as with a linked Lake package.
+fn roots_in(dir: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("list module roots in {}", dir.display()))?;
+    for e in entries {
+        let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().to_string();
+        let kind = e
+            .file_type()
+            .with_context(|| format!("inspect module root {}", e.path().display()))?;
+        let root = match name.split_once('.') {
+            Some((root, ext)) if !kind.is_dir() && ext.starts_with("olean") && !root.is_empty() => {
+                Some(root)
+            }
+            // Lean follows directory links during lookup. Refuse any extensionless link that
+            // could be a root instead of silently omitting it from this scan.
+            None if kind.is_dir() || kind.is_symlink() => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(root) = root {
+            anyhow::ensure!(
+                !kind.is_symlink(),
+                "module root {} must not be a symbolic link",
+                e.path().display()
+            );
+            out.insert(root.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// The reference table of a toolchain: name to local hash ([`crate::export::Export::local_hash`])
 /// of every constant of its `Init`, as QED's parser hashes them. Only `Init`: every module that is not a `prelude` file imports all of
 /// it, so no module can declare another constant of one of its names. (`Std` is not imported
@@ -379,6 +486,7 @@ mod tests {
             roots: vec!["Mathlib".into()],
             exporter: PathBuf::from("/x/qed-export"),
             module_check: None,
+            module_check_parts: false,
             reference: PathBuf::from("/x/reference.json"),
             kernel_profile: "p".into(),
             kernels: vec![],
@@ -410,6 +518,7 @@ mod tests {
                 tc.join("bin/leanchecker").display().to_string(),
                 "{export}".into(),
             ],
+            shared_module_imports: false,
             from: "t".into(),
             version: "t".into(),
             counts: true,
@@ -517,7 +626,13 @@ mod tests {
             );
             if c.input == KernelInput::Fresh {
                 assert_eq!(k.input, KernelInput::Module);
-                assert_eq!(k.argv, [c.argv[0].clone(), "{module}".to_string()]);
+                let replay: Vec<&str> = c
+                    .argv
+                    .iter()
+                    .filter(|a| *a != "--fresh")
+                    .map(|a| if a == "{root}" { MODULES } else { a })
+                    .collect();
+                assert_eq!(k.argv, replay);
                 assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             } else {
                 assert_eq!(k, c);
@@ -547,6 +662,143 @@ mod tests {
         let mut odd = core.clone();
         odd.kernel_profile = "v4.33-closure".into();
         assert!(odd.library_profile().is_err());
+    }
+
+    /// lean4lean bounds the head unfoldings of one `whnf` call, at 100,000 by default, and the
+    /// steps of one lazy delta reduction, at 1,000; Lean's kernel bounds neither in a replay. The
+    /// counted lean4lean runs with more of both fuels, in the core profile and in the library
+    /// profile derived from it (ADR 0050).
+    #[test]
+    fn the_counted_lean4lean_has_the_fuel_leans_kernel_does_not_bound() {
+        const FUEL: [&str; 2] = ["--config:whnf=1000000000", "--config:lazyDelta=1000000000"];
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, library) = core.library_profile().unwrap();
+        for kernels in [&core.kernels, &library] {
+            let lean4lean: Vec<&KernelSpec> = kernels
+                .iter()
+                .filter(|k| k.argv[0].ends_with("/qed-lean4lean"))
+                .collect();
+            assert_eq!(lean4lean.len(), 1);
+            let k = lean4lean[0];
+            assert!(k.counts, "{}", k.name);
+            for fuel in FUEL {
+                assert_eq!(
+                    k.argv.iter().filter(|a| *a == fuel).count(),
+                    1,
+                    "{fuel}: {:?}",
+                    k.argv
+                );
+            }
+            assert!(
+                !k.argv
+                    .iter()
+                    .any(|a| a.starts_with("--config") && !FUEL.contains(&a.as_str())),
+                "only the fuel a measurement asked for: {:?}",
+                k.argv
+            );
+            k.check_placeholders().unwrap();
+        }
+    }
+
+    /// A capable library profile supports replaying all modules in one process when opted in;
+    /// the profile's note describes coverage, not which mode the worker chose.
+    #[test]
+    fn a_library_profile_advertises_shared_replay_capability() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let module_kernels: Vec<&KernelSpec> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .collect();
+        assert_eq!(module_kernels.len(), 2);
+        for k in module_kernels {
+            let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
+            assert!(k.shared_module_imports, "{}", k.name);
+            assert_eq!(count("{modules}"), 1, "{}", k.name);
+            assert_eq!(count("{module}") + count("{root}") + count("--fresh"), 0);
+            assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
+            assert!(
+                k.from.contains("one import for several modules"),
+                "{}: the attestation's `from` says which build replays the modules: {}",
+                k.name,
+                k.from
+            );
+        }
+
+        let mut odd = core.clone();
+        odd.kernels[0].argv.push("{modules}".into());
+        assert!(odd.library_profile().is_err());
+    }
+
+    /// An older core descriptor omits the shared replay capability. A new worker loading that
+    /// descriptor must continue to launch the legacy binaries one module per process.
+    #[test]
+    fn a_legacy_core_descriptor_keeps_one_process_per_module() {
+        let mut descriptor: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        for k in descriptor["kernels"].as_array_mut().unwrap() {
+            k.as_object_mut().unwrap().remove("shared_module_imports");
+        }
+        let core: Environment = serde_json::from_value(descriptor).unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let module_kernels: Vec<_> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .collect();
+        assert_eq!(module_kernels.len(), 2);
+        for k in module_kernels {
+            assert!(!k.shared_module_imports);
+            let fresh = core.kernels.iter().find(|c| c.name == k.name).unwrap();
+            let replay: Vec<&str> = fresh
+                .argv
+                .iter()
+                .filter(|a| *a != "--fresh")
+                .map(|a| if a == "{root}" { MODULE } else { a })
+                .collect();
+            assert_eq!(k.argv, replay);
+            assert!(k.note.ends_with("this run takes as given"));
+            k.check_placeholders().unwrap();
+        }
+    }
+
+    /// The module form must match the binary's declared capability. Fresh and export kernels may
+    /// not name either module placeholder.
+    #[test]
+    fn a_module_placeholder_must_match_the_binary_capability() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, mut env) = complete_env(t.path());
+        let checker = t.path().join("qed-modcheck");
+        std::fs::write(&checker, b"").unwrap();
+        env.module_check = Some(checker);
+        let load = |argv: &[&str], input: KernelInput, shared: bool| {
+            let mut env = env.clone();
+            env.kernels[0].input = input;
+            env.kernels[0].shared_module_imports = shared;
+            env.kernels[0].argv.truncate(1);
+            env.kernels[0]
+                .argv
+                .extend(argv.iter().map(|a| a.to_string()));
+            std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+            Environment::load(&file)
+        };
+        for (shared, expected, other) in [(true, MODULES, MODULE), (false, MODULE, MODULES)] {
+            assert!(load(&[expected], KernelInput::Module, shared).is_ok());
+            for argv in [&[other][..], &[expected, other], &[], &[expected, expected]] {
+                let e = load(argv, KernelInput::Module, shared).unwrap_err();
+                assert!(format!("{e:#}").contains(expected), "{argv:?}: {e:#}");
+            }
+            for input in [KernelInput::Export, KernelInput::Fresh] {
+                assert!(load(&[expected], input, shared).is_err());
+            }
+        }
     }
 
     /// The trusted side lists the libraries for the module roots a run may not use, and the worker
@@ -634,12 +886,124 @@ mod tests {
         assert_eq!(seen, 2, "the two core environments");
     }
 
+    /// ADR 0032: the library's one directory holds most of an import closure's modules, so it is
+    /// tried first; the run's own libraries come after everything the environment has.
     #[test]
-    fn the_environment_comes_first_on_the_module_path() {
-        let e = env_at(Path::new("/tc"), vec![PathBuf::from("/env/mathlib")]);
+    fn the_library_comes_first_then_the_toolchain_then_the_run() {
+        let e = env_at(Path::new("/tc"), vec![PathBuf::from("/env/lib/lean")]);
         assert_eq!(
             e.lean_path(&[PathBuf::from("/env/pkg")], &[PathBuf::from("/run/lib")]),
-            "/tc/lib/lean:/env/mathlib:/env/pkg:/run/lib"
+            "/env/lib/lean:/tc/lib/lean:/env/pkg:/run/lib"
+        );
+        let core = env_at(Path::new("/tc"), vec![]);
+        assert_eq!(core.lean_path(&[], &[]), "/tc/lib/lean");
+    }
+
+    /// Older library images keep the toolchain first until they are rebuilt and pinned.
+    #[test]
+    fn multiple_library_directories_keep_the_toolchain_first() {
+        let legacy = env_at(
+            Path::new("/tc"),
+            vec![
+                PathBuf::from("/env/batteries"),
+                PathBuf::from("/env/mathlib"),
+            ],
+        );
+        assert_eq!(
+            legacy.lean_path(&[PathBuf::from("/env/pkg")], &[PathBuf::from("/run/lib")]),
+            "/tc/lib/lean:/env/batteries:/env/mathlib:/env/pkg:/run/lib"
+        );
+    }
+
+    /// ADR 0032: with each root in one directory, the order of `LEAN_PATH` cannot change the file a
+    /// module name resolves to.
+    #[test]
+    fn a_module_root_is_in_one_library_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let tc = t.path().join("tc");
+        std::fs::create_dir_all(tc.join("lib/lean/Init")).unwrap();
+        std::fs::write(tc.join("lib/lean/Lean.olean"), b"").unwrap();
+        let lib = |name: &str, entries: &[&str]| {
+            let d = t.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for e in entries {
+                if let Some(dir) = e.strip_suffix('/') {
+                    std::fs::create_dir_all(d.join(dir)).unwrap();
+                } else {
+                    std::fs::write(d.join(e), b"").unwrap();
+                }
+            }
+            d
+        };
+        let merged = lib(
+            "merged",
+            &["Mathlib/", "Mathlib.olean", "Aesop.olean.server"],
+        );
+        assert!(
+            env_at(&tc, vec![merged.clone()])
+                .check_one_dir_per_root()
+                .is_ok()
+        );
+        for (name, entries) in [
+            ("again-dir", &["Mathlib/"][..]),
+            ("again-file", &["Aesop.olean"][..]),
+            ("toolchain-dir", &["Init/"][..]),
+            ("toolchain-file", &["Lean.olean.private"][..]),
+        ] {
+            let other = lib(name, entries);
+            let e = env_at(&tc, vec![merged.clone(), other]);
+            let err = e.check_one_dir_per_root().unwrap_err().to_string();
+            assert!(err.contains("is in"), "{name}: {err}");
+        }
+        let unrelated = lib("unrelated", &["Mathlib.ilean", "libMathlib.a"]);
+        assert!(
+            env_at(&tc, vec![merged, unrelated])
+                .check_one_dir_per_root()
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_module_root_entries_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let library = t.path().join("lib");
+        let target = t.path().join("modules");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let link = library.join("Example");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = roots_in(&library).unwrap_err().to_string();
+        assert!(
+            err.contains("symbolic link") && err.contains("Example"),
+            "{err}"
+        );
+        std::fs::remove_file(link).unwrap();
+
+        let module = target.join("Example.olean");
+        std::fs::write(&module, b"").unwrap();
+        std::os::unix::fs::symlink(module, library.join("Example.olean")).unwrap();
+        let err = roots_in(&library).unwrap_err().to_string();
+        assert!(
+            err.contains("symbolic link") && err.contains("Example.olean"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_path_and_native_artifact_links_are_allowed() {
+        let t = tempfile::tempdir().unwrap();
+        let library = t.path().join("lib");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("Example.olean"), b"").unwrap();
+        std::fs::write(library.join("libExample.so.1"), b"").unwrap();
+        std::os::unix::fs::symlink("libExample.so.1", library.join("libExample.so")).unwrap();
+        let linked = t.path().join("linked");
+        std::os::unix::fs::symlink(library, &linked).unwrap();
+        assert_eq!(
+            roots_in(&linked).unwrap(),
+            BTreeSet::from(["Example".to_string()])
         );
     }
 

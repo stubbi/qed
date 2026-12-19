@@ -232,9 +232,10 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
 }
 
 /// Whether a new environment gets an environment sweep. Not one whose counted kernels replay modules
-/// on top of a library's compiled modules (ADR 0021): its runs list nothing, and a pass there would
-/// become the candidate's pass environment (`registry::pass_environment`), so a rejection in the
-/// environment of its listing would no longer take the listing back.
+/// on top of a library's compiled modules (ADR 0021): its runs list nothing until a replay of its
+/// image is sealed (ADR 0048), and a pass there would become the candidate's pass environment
+/// (`registry::pass_environment`), so a rejection in the environment of its listing would no longer
+/// take the listing back.
 fn swept(env: &qed_verify::env::Environment) -> bool {
     env.packages.is_empty()
         || !env

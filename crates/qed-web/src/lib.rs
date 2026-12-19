@@ -11,24 +11,32 @@ pub mod api;
 pub mod assets;
 mod auth;
 mod auth_passkey;
+pub mod avatar;
 pub mod config;
 pub mod course;
+pub mod downloads;
+mod filters;
 pub mod identity;
+mod lean_messages;
 pub mod mcp;
 pub mod metrics;
+pub mod modules;
 mod native;
 mod native_discovery;
 pub mod net;
 pub mod og;
 pub mod openapi;
+pub mod packages;
 pub mod pages;
 pub mod passkey;
 mod proof_graph;
+pub mod pulls;
 pub mod ratelimit;
 pub mod render;
 pub mod responses;
 pub mod schema_check;
 pub mod seed;
+pub mod send_timeout;
 pub mod seo;
 pub mod shell;
 pub mod state;
@@ -47,6 +55,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 
@@ -65,9 +74,28 @@ pub fn app(st: Shared) -> Router {
         .route("/log/entries/{seq}", get(api::log_entry))
         .route("/fields", get(api::list_fields))
         .route("/suggest", get(api::suggest))
+        .route("/accounts/{handle}", get(api::get_account))
+        .route("/account/profile", axum::routing::put(api::put_profile))
+        .route("/feed", get(api::get_feed))
         .route(
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
+        )
+        .route("/modules/find", post(modules::find))
+        .route("/modules/{key}", get(modules::get))
+        .route("/modules/{key}/compiled", get(modules::compiled))
+        .route("/packages/resolve", get(packages::resolve))
+        .route(
+            "/packages/{manifest}/{transport}/objects/{kind}",
+            get(packages::object),
+        )
+        .route(
+            "/packages/{manifest}/{transport}/lake/revisions/{scope}/{file}",
+            get(packages::revision),
+        )
+        .route(
+            "/packages/{manifest}/{transport}/lake/artifacts/{scope}/{file}",
+            get(packages::archive),
         )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
@@ -78,6 +106,14 @@ pub fn app(st: Shared) -> Router {
             )),
         )
         .route("/verification-batches/{id}", get(verification_batches::get))
+        .route(
+            "/verification-batches/{id}/publish",
+            post(verification_batches::publish),
+        )
+        .route(
+            "/verification-batches/{id}/withdraw",
+            post(verification_batches::withdraw),
+        )
         .route(
             "/verification-batches/{id}/items/{item}/verification",
             get(verification_batches::evidence),
@@ -103,6 +139,8 @@ pub fn app(st: Shared) -> Router {
                     header::HeaderName::from_static("ratelimit-limit"),
                     header::HeaderName::from_static("ratelimit-remaining"),
                     header::HeaderName::from_static("ratelimit-reset"),
+                    header::HeaderName::from_static("x-qed-sha256"),
+                    header::ETAG,
                 ])
                 .max_age(Duration::from_secs(86400)),
         );
@@ -139,6 +177,22 @@ pub fn app(st: Shared) -> Router {
         .route("/auth", get(auth::get))
         .route("/settings", get(pages::settings::get))
         .route("/settings/name", post(pages::settings::name))
+        .route("/settings/profile", post(pages::settings::profile))
+        .route("/settings/handle", post(pages::settings::handle))
+        .route(
+            "/settings/avatar",
+            post(pages::settings::avatar).layer(axum::extract::DefaultBodyLimit::max(
+                avatar::MAX_BYTES + 64 * 1024,
+            )),
+        )
+        .route(
+            "/settings/avatar/remove",
+            post(pages::settings::remove_avatar),
+        )
+        .route(
+            "/settings/pins",
+            get(pages::settings::pins_get).post(pages::settings::pins_post),
+        )
         .route(
             "/settings/passkeys/remove",
             post(pages::settings::remove_passkey),
@@ -172,6 +226,8 @@ pub fn app(st: Shared) -> Router {
         .route("/learn/{slug}/checks", post(pages::learn::submit))
         .route("/learn/{slug}/checks/{id}", get(pages::learn::check))
         .route("/learn/{slug}/quiz", post(pages::learn::quiz))
+        .route("/learn/{slug}/answers", post(pages::learn::answers))
+        .route("/learn/{slug}/findings", post(pages::learn::findings))
         .route(
             "/learn/{slug}/certificate",
             get(pages::certificates::claim_get).post(pages::certificates::claim_post),
@@ -204,6 +260,8 @@ pub fn app(st: Shared) -> Router {
         .route("/data/log.jsonl", get(seo::export_log))
         .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
+        .route("/{page}/{tab}", get(profile_tab))
+        .route("/{page}/avatar/{file}", get(avatar::serve))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
         .route("/sitemap.xml", get(seo::sitemap_index))
@@ -218,6 +276,7 @@ pub fn app(st: Shared) -> Router {
             "/.well-known/mcp-registry-auth",
             get(seo::mcp_registry_auth),
         )
+        .route("/.well-known/security.txt", get(seo::security_txt))
         .route("/favicon.ico", get(og::favicon_ico))
         .route("/og/site.png", get(og::site))
         .route("/og/t/{project}/{file}", get(og::theorem))
@@ -237,7 +296,10 @@ pub fn app(st: Shared) -> Router {
         .fallback(fallback)
         .route_layer(middleware::from_fn_with_state(st.clone(), metrics::record))
         .layer(middleware::from_fn(security_headers))
-        .layer(CompressionLayer::new())
+        // Compiled modules (application/octet-stream) go out as stored, streamed and checked.
+        .layer(CompressionLayer::new().compress_when(
+            DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
@@ -293,7 +355,32 @@ async fn root_file(
     headers: HeaderMap,
 ) -> Response {
     if let Some(handle) = page.strip_prefix('@') {
-        return pages::profile::get(st, handle, q, &headers).await;
+        // `/@name` was the address of every profile. A name of a QED page keeps it.
+        let name = handle.strip_suffix(".md").unwrap_or(handle);
+        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
+            return pages::profile::get(
+                st,
+                handle,
+                false,
+                pages::profile::Sub::Overview,
+                q,
+                &headers,
+            )
+            .await;
+        }
+        let mut to = qed_core::read::owners::page(name);
+        if name.len() != handle.len() {
+            to.push_str(".md");
+        }
+        if let Some(after) = &q.after {
+            to.push_str(&format!("?after={}", util::q(after)));
+        }
+        return moved(&to);
+    }
+    let handle = page.strip_suffix(".md").unwrap_or(&page);
+    if qed_core::read::owners::valid_login(handle) && !qed_core::names::is_reserved(handle) {
+        return pages::profile::get(st, &page, true, pages::profile::Sub::Overview, q, &headers)
+            .await;
     }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;
@@ -309,6 +396,39 @@ async fn root_file(
         Uri::try_from(format!("/{page}")).unwrap_or_default(),
     )
     .await
+}
+
+/// `/{handle}/{tab}`: the pages under a profile (`pages::profile::Sub`). Routes of the site's own
+/// pages, such as `/learn/{slug}`, have a fixed first segment and win over this one.
+async fn profile_tab(
+    State(st): State<Shared>,
+    Path((page, tab)): Path<(String, String)>,
+    Query(q): Query<pages::profile::ProfileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let not_found = |st| {
+        let uri =
+            Uri::try_from(format!("/{}/{}", util::seg(&page), util::seg(&tab))).unwrap_or_default();
+        fallback(State(st), uri)
+    };
+    let Some(sub) = pages::profile::Sub::parse(&tab) else {
+        return not_found(st).await;
+    };
+    if let Some(name) = page.strip_prefix('@') {
+        // `/@name/...` is kept only by a name of a QED page, as `/@name` is.
+        if !qed_core::read::owners::valid_login(name) || qed_core::names::is_reserved(name) {
+            return pages::profile::get(st, name, false, sub, q, &headers).await;
+        }
+        let mut to = format!("{}/{tab}", qed_core::read::owners::page(name));
+        if let Some(after) = &q.after {
+            to.push_str(&format!("?after={}", util::q(after)));
+        }
+        return moved(&to);
+    }
+    if qed_core::read::owners::valid_login(&page) && !qed_core::names::is_reserved(&page) {
+        return pages::profile::get(st, &page, true, sub, q, &headers).await;
+    }
+    not_found(st).await
 }
 
 /// `/mcp`: browsers asking for HTML get the docs page; MCP clients get the server.

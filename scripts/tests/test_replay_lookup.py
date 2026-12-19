@@ -186,6 +186,7 @@ class Wiring(unittest.TestCase):
             'if [ -n "${checker:-}" ]; then\n'
             '  cp ".lake/build/bin/$checker" "bin/$checker"\n'
             '  sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"\n'
+            '  sh "$here/replay/same-verdicts.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"\n'
             "fi\n",
             text,
         )

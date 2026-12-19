@@ -13,9 +13,27 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     let a = app(&db.pool).await;
     let home = a.get("/").await;
     check_head("/", &home, true);
+    // `/` is the home of whoever is signed in: no cache may answer it from another visit.
+    assert_eq!(home.headers[header::CACHE_CONTROL], "no-cache");
+    assert!(
+        home.headers[header::VARY]
+            .to_str()
+            .expect("vary")
+            .contains("Cookie")
+    );
+    let md = a
+        .req("GET", "/", &[("accept", "text/markdown")], None)
+        .await;
+    assert_eq!(md.headers[header::CACHE_CONTROL], "no-cache");
+    assert!(
+        md.headers[header::VARY]
+            .to_str()
+            .expect("vary")
+            .contains("Cookie")
+    );
     assert!(
         home.body
-            .contains("<title>The proof registry · QED</title>")
+            .contains("<title>The registry of verified Lean proofs · QED</title>")
     );
     assert!(home.body.contains("<h1>The proof registry</h1>"));
     assert!(home.body.contains("initial-scale=1, viewport-fit=cover"));
@@ -34,7 +52,20 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(home.body.contains(">GitHub</a>"));
     assert!(home.body.contains("action=\"/explore\" method=\"get\""));
     assert!(home.body.contains("name=\"q\" type=\"search\""));
-    assert!(home.body.contains("Search verified Lean results"));
+    assert!(home.body.contains(">Search theorems</label>"));
+    // The hero's field has the suggestions of every other search field, from the one script.
+    assert_eq!(home.body.matches(" data-suggest").count(), 1);
+    assert!(
+        home.body
+            .contains("id=\"qs-registry-input\" name=\"q\" type=\"search\"")
+    );
+    let script = attr(&home.body, "<script src=\"").expect("the site script");
+    assert!(script.starts_with("/static/site."), "{script}");
+    assert_eq!(home.body.matches(script).count(), 1);
+    assert!(
+        home.body
+            .contains(&format!("<script src=\"{script}\" defer></script>"))
+    );
     assert!(home.body.contains("aria-label=\"Pause animations\""));
     assert!(home.body.contains("aria-label=\"Pause animations\" hidden"));
     let counts = qed_core::read::registry::counts(&db.pool)
@@ -61,8 +92,16 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(policy.contains("script-src 'self'"));
     let css = attr(&home.body, "<link rel=\"stylesheet\" href=\"").expect("stylesheet");
     let css = a.get(css).await;
-    // 80,000 until the course pages (design.md, Learn) added 10 kB, 2.3 kB gzipped.
-    assert!(css.bytes < 88_000, "stylesheet: {} bytes", css.bytes);
+    // 80,000 until the course pages (design.md, Learn) added 10 kB, 2.3 kB gzipped; 88,000 until
+    // the signed-in home added 2.5 kB. 91,000 until the course redesign: the course page, the
+    // episode page with side by side and the corner player, the task page and the certificate
+    // with its final project and record. Served 99,477 bytes after it (the file 90,065 bytes
+    // before and 99,422 after; 17,486 to 19,570 bytes with gzip -9). No rule was left unused.
+    assert!(css.bytes < 99_977, "stylesheet: {} bytes", css.bytes);
+    // The site script loads, deferred, since the hero field has the suggestions of every other
+    // search field. Served 33,765 bytes then, most of it for other pages.
+    let site = a.get(script).await;
+    assert!(site.bytes < 34_000, "site script: {} bytes", site.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(
