@@ -187,6 +187,37 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Build the library name table of a pinned image (docs/export-format.md) from the output of
+    /// `qed-export --library` on standard input. Trusted: run it on the image's own library.
+    NameTable {
+        /// The library image's digest, for the header.
+        #[arg(long)]
+        image: String,
+        /// The environment id, for the header.
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Settle a delta export's extern lines against a name table and print what it declares; with
+    /// `--whole`, the whole export of the same module, fail unless every declaration's closure,
+    /// statement and type hashes and axioms are those of the whole export.
+    DeltaCheck {
+        #[arg(long)]
+        table: PathBuf,
+        #[arg(long)]
+        delta: PathBuf,
+        #[arg(long)]
+        whole: Option<PathBuf>,
+    },
+    /// Print the inductive block of a constant of an export, member by member (a diagnostic).
+    #[command(hide = true)]
+    ExportBlock {
+        #[arg(long)]
+        export: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -697,6 +728,94 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Cmd::NameTable {
+            image,
+            environment,
+            out,
+        } => {
+            let t = std::time::Instant::now();
+            let file = std::fs::File::create(&out)
+                .with_context(|| format!("creating {}", out.display()))?;
+            let built = qed_verify::name_table::build(
+                std::io::stdin().lock(),
+                &image,
+                &environment,
+                Limits::default(),
+                std::io::BufWriter::new(file),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "{} modules, {} constants ({} declarations), {} private display names; {} bytes, sha256 {}; built in {:.2}s",
+                built.modules,
+                built.constants,
+                built.declarations,
+                built.display,
+                built.bytes,
+                built.sha256,
+                t.elapsed().as_secs_f64()
+            );
+        }
+        Cmd::ExportBlock { export, name } => {
+            let x = Export::parse(std::fs::File::open(&export)?, Limits::default())?;
+            for line in x.describe_block(&name).context("no such constant")? {
+                println!("{line}");
+            }
+        }
+        Cmd::DeltaCheck {
+            table,
+            delta,
+            whole,
+        } => {
+            use qed_verify::name_table;
+            let t = std::time::Instant::now();
+            let table = name_table::Table::open(&table).map_err(|e| anyhow::anyhow!(e))?;
+            let mut d = Export::parse(std::fs::File::open(&delta)?, Limits::default())?;
+            let parsed = t.elapsed();
+            name_table::settle_from_table(&table, &mut d).map_err(|e| anyhow::anyhow!(e))?;
+            let header = d.meta.delta.clone().unwrap_or_else(|| unreachable!());
+            let own = d.consts.len() - d.externs().count();
+            println!(
+                "{}: {} declarations, {} extern lines settled against {} ({} modules); parsed in {:.3}s, settled in {:.3}s",
+                header.module,
+                own,
+                d.externs().count(),
+                table.header.image,
+                table.header.modules,
+                parsed.as_secs_f64(),
+                (t.elapsed() - parsed).as_secs_f64()
+            );
+            if let Some(whole) = whole {
+                let w = Export::parse(std::fs::File::open(&whole)?, Limits::default())?;
+                let c = name_table::compare_with_whole(&d, &w);
+                for x in c.differ.iter().take(20) {
+                    println!("    differs: {x}");
+                }
+                for x in c.missing.iter().take(20) {
+                    println!("    not in the whole export: {x}");
+                }
+                println!(
+                    "{} declarations compared with the whole export: {} differ, {} missing",
+                    c.declarations,
+                    c.differ.len(),
+                    c.missing.len()
+                );
+                if !c.differ.is_empty() {
+                    let lib = name_table::library_differences(&table, &w, 30)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    println!(
+                        "library constants whose table record differs from the whole export: {}",
+                        lib.len()
+                    );
+                    for x in lib {
+                        println!("    {x}");
+                    }
+                }
+                anyhow::ensure!(
+                    c.differ.is_empty() && c.missing.is_empty(),
+                    "the delta export does not hash as the whole export"
+                );
             }
         }
         Cmd::Witness(WitnessCmd::Keygen { out }) => {

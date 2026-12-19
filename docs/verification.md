@@ -1358,6 +1358,12 @@ printed statement back: it must elaborate to the very term the export holds (`Ex
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
 
+`qed-export --delta MODULE` writes one module's declarations with an `extern` line for each
+constant outside it, and `qed-export --library` the delta export of every module of a library, from
+which `qed-verify name-table` builds the library name table. Those formats, the canonical form the
+kernels read and the reader's answer are in [export-format.md](export-format.md) (ADR 0056). QED
+takes such exports only in environments that `QED_EXPORT_CHECKS` names, and it names none by default.
+
 **Determinism, measured.** For the same input and import order the export is byte-identical across
 runs: a small file, a pair, and the full v4.36 `Init` export (SHA-256 equal on repeated runs). One
 quirk: the exporter shares expressions up to `Expr.eqv`, which ignores binder info, so binder info
