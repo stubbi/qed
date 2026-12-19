@@ -28,6 +28,15 @@ for module in Init.Data.List.Lemmas Submission; do
   LEAN_PATH="$dir/lib" qed-export "$module" >"$dir/$module.whole.ndjson"
   echo "$module: delta $(wc -c <"$dir/$module.delta.ndjson") bytes, $(grep -c '^{"extern"' "$dir/$module.delta.ndjson") extern lines; whole $(wc -c <"$dir/$module.whole.ndjson") bytes"
   head -1 "$dir/$module.delta.ndjson"
-  qed-verify delta-check --table "$dir/init.table" --delta "$dir/$module.delta.ndjson" \
-    --whole "$dir/$module.whole.ndjson"
+  if ! qed-verify delta-check --table "$dir/init.table" --delta "$dir/$module.delta.ndjson" \
+    --whole "$dir/$module.whole.ndjson"; then
+    # Lean.Syntax, a nested inductive of Init.Prelude, as the library stream and the whole
+    # export each have it.
+    awk 'NR > 1 && /^\{"meta"/ { exit } { print }' "$dir/library.ndjson" >"$dir/prelude.ndjson"
+    echo "Lean.Syntax in the library stream:"
+    qed-verify export-block --export "$dir/prelude.ndjson" --name Lean.Syntax
+    echo "Lean.Syntax in the whole export:"
+    qed-verify export-block --export "$dir/$module.whole.ndjson" --name Lean.Syntax
+    exit 1
+  fi
 done

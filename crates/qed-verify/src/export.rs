@@ -732,6 +732,41 @@ impl Export {
         self.by_name.get(name).map(|&i| &self.consts[i])
     }
 
+    /// The inductive block of constant `name`, one member a line in block order: kind, name,
+    /// type hash, shape and rules. For comparing two exports' blocks when their hashes differ.
+    pub fn describe_block(&self, name: &str) -> Option<Vec<String>> {
+        let i = self.index_of(name)?;
+        let members = match self.consts[i].block {
+            Some(b) => self.blocks[b].clone(),
+            None => vec![i],
+        };
+        Some(
+            members
+                .iter()
+                .map(|&m| {
+                    let c = &self.consts[m];
+                    let rules: Vec<String> = c
+                        .rules
+                        .iter()
+                        .map(|(n, f, rhs)| {
+                            format!("{n}/{f}/{}", &hx(&self.expr_hash[*rhs as usize])[..12])
+                        })
+                        .collect();
+                    format!(
+                        "{} {} type {} shape {:?} rules [{}] unsafe {} safety {}",
+                        c.kind.as_str(),
+                        c.name,
+                        &hx(&self.expr_hash[c.ty as usize])[..12],
+                        c.shape,
+                        rules.join(", "),
+                        c.is_unsafe,
+                        c.safety
+                    )
+                })
+                .collect(),
+        )
+    }
+
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.by_name.get(name).copied()
     }

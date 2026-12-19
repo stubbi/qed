@@ -210,6 +210,14 @@ enum Cmd {
         #[arg(long)]
         whole: Option<PathBuf>,
     },
+    /// Print the inductive block of a constant of an export, member by member (a diagnostic).
+    #[command(hide = true)]
+    ExportBlock {
+        #[arg(long)]
+        export: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -701,6 +709,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 built.sha256,
                 t.elapsed().as_secs_f64()
             );
+        }
+        Cmd::ExportBlock { export, name } => {
+            let x = Export::parse(std::fs::File::open(&export)?, Limits::default())?;
+            for line in x.describe_block(&name).context("no such constant")? {
+                println!("{line}");
+            }
         }
         Cmd::DeltaCheck {
             table,
