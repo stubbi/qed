@@ -1476,6 +1476,39 @@ mod tests {
         assert_eq!(refused(&s.read(&text)).0, "export_too_large");
     }
 
+    /// Expressions just within the depth limit are read, hashed, written and printed without
+    /// running out of stack. A long run of binders is printed up to the printer's cap; how long
+    /// the printer takes on such shapes is bounded by the child's CPU limit, not here.
+    #[test]
+    fn the_deepest_expressions_taken_are_read_to_the_end() {
+        let s = setup(&[]);
+        let mut w = sub(&["propext"]);
+        let prop = w.prop();
+        let g_ty = w.pi("n", "default", prop, prop);
+        w.ext("g", &[], g_ty);
+        let g = w.c("g", &[]);
+        let p = w.c("P", &[]);
+        // g (g (… (g P))), MAX_DEPTH - 1 deep, and ∀ (x x_1 … : Prop), P with 2,000 binders.
+        let mut nested = p;
+        let mut binders = p;
+        for k in 0..MAX_DEPTH - 2 {
+            nested = w.e(format!(r#""app":{{"arg":{nested},"fn":{g}}}"#));
+            if k < 2_000 {
+                binders = w.pi("x", "default", prop, binders);
+            }
+        }
+        let pe = w.c("propext", &[]);
+        w.thm("nested", &[], nested, pe);
+        w.thm("binders", &[], binders, pe);
+        let text = w.finish();
+        let r = reading(s.read(&text));
+        assert_eq!(r.max_depth, MAX_DEPTH - 1);
+        assert_eq!(r.declarations.len(), 2);
+        let by_name = |n: &str| r.declarations.iter().find(|d| d.name == n).unwrap();
+        assert!(by_name("nested").statement.starts_with("g (g (g "));
+        assert!(by_name("binders").statement.starts_with("∀ (x x_1 x_2 "));
+    }
+
     #[test]
     fn unsafe_and_partial_declarations_are_refused() {
         let s = setup(&[]);

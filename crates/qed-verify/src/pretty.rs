@@ -313,26 +313,36 @@ const INFIX: &[(&str, usize, usize, usize, &str, u32, char)] = &[
 
 impl Printer<'_> {
     /// Binders in the tree below `e`, the exporter's pre-order count.
+    /// The binders in `e`, memoised. Iterative: an expression may be nested deeper than the stack
+    /// would follow.
     fn count(&mut self, e: u32) -> usize {
-        if let Some(&n) = self.counts.get(&e) {
-            return n;
-        }
-        let n = match *self.x.expr(e) {
-            Expr::Binder { ty, body, .. } => 1usize
-                .saturating_add(self.count(ty))
-                .saturating_add(self.count(body)),
-            Expr::Let(ty, val, body) => 1usize
-                .saturating_add(self.count(ty))
-                .saturating_add(self.count(val))
-                .saturating_add(self.count(body)),
-            Expr::App(f, a) => self.count(f).saturating_add(self.count(a)),
-            Expr::MData(i) | Expr::Proj(_, _, i) => self.count(i),
-            Expr::BVar(_) | Expr::Sort(_) | Expr::Const(..) | Expr::NatLit(_) | Expr::StrLit(_) => {
-                0
+        let mut stack = vec![(e, false)];
+        while let Some((e, ready)) = stack.pop() {
+            if self.counts.contains_key(&e) {
+                continue;
             }
-        };
-        self.counts.insert(e, n);
-        n
+            let (binders, children): (usize, Vec<u32>) = match *self.x.expr(e) {
+                Expr::Binder { ty, body, .. } => (1, vec![ty, body]),
+                Expr::Let(ty, val, body) => (1, vec![ty, val, body]),
+                Expr::App(f, a) => (0, vec![f, a]),
+                Expr::MData(i) | Expr::Proj(_, _, i) => (0, vec![i]),
+                Expr::BVar(_)
+                | Expr::Sort(_)
+                | Expr::Const(..)
+                | Expr::NatLit(_)
+                | Expr::StrLit(_) => (0, vec![]),
+            };
+            if ready {
+                let n = children
+                    .iter()
+                    .fold(binders, |n, c| n.saturating_add(self.counts[c]));
+                self.counts.insert(e, n);
+            } else {
+                stack.push((e, true));
+                stack.extend(children.into_iter().map(|c| (c, false)));
+            }
+        }
+        self.counts[&e]
     }
 
     /// The binder at position `pos`, when the declaration's own binders are known.
@@ -887,9 +897,12 @@ impl Printer<'_> {
         if !taken(scope, &base) {
             return base;
         }
+        // One pass over the scope, not one for each candidate: a long run of binders of one name
+        // would otherwise take time cubic in its length.
+        let names: HashSet<&str> = scope.iter().map(|v| v.name.as_str()).collect();
         (1..)
             .map(|k| format!("{base}_{k}"))
-            .find(|c| !taken(scope, c))
+            .find(|c| !names.contains(c.as_str()))
             .unwrap_or(base)
     }
 
@@ -907,6 +920,9 @@ impl Printer<'_> {
             body,
         } = *self.x.expr(cur.0)
         {
+            if self.used > MAX_CHARS {
+                break;
+            }
             let (base, _, _) = self.binder_at(cur.1, name, bi);
             let t = self.at((ty, cur.1 + 1), scope, 0, true);
             let v = self.fresh(base, scope);
@@ -969,6 +985,9 @@ impl Printer<'_> {
                     body,
                 } = *self.x.expr(cur.0)
                 {
+                    if self.used > MAX_CHARS {
+                        break;
+                    }
                     let (base, _, _) = self.binder_at(cur.1, name, bi);
                     // A hidden application argument may be the only other record of this domain.
                     // Print it before adding the binder, so dependent types use the outer scope.
@@ -1029,6 +1048,10 @@ impl Printer<'_> {
             body,
         } = *self.x.expr(cur.0)
         {
+            // Past what the printer prints, the rest is cut anyway.
+            if self.used > MAX_CHARS {
+                break;
+            }
             let (base, kind, _) = self.binder_at(cur.1, name, bi);
             let t = self.at((ty, cur.1 + 1), scope, 0, true);
             let n = self.fresh(base, scope);
