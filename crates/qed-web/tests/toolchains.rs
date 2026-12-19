@@ -391,3 +391,18 @@ async fn a_batch_of_an_unserved_release_is_told_what_a_push_is_told() {
     );
     db.drop().await;
 }
+
+/// The sign that says a release opens is drawn, and not read as part of the release's name.
+#[test]
+fn the_open_and_close_signs_are_not_read_aloud() {
+    let css = include_str!("../../../web/static/site.css");
+    assert!(css.contains(r#".tc-list summary::after{content:"+" / "";"#));
+    assert!(css.contains(r#".tc-list [open]>summary::after{content:"−" / ""}"#));
+}
+
+/// A link to `#v4.36.0` opens that release's kernels where the script runs.
+#[test]
+fn a_fragment_opens_the_release_it_names() {
+    let js = include_str!("../../../web/static/site.js");
+    assert!(js.contains(r#"addEventListener("hashchange", openHash)"#));
+}
