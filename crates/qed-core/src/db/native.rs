@@ -1121,8 +1121,8 @@ mod tests {
             return Ok(());
         };
         let owner = sender(&pool, "client").await?;
-        let (failed, _) = enqueue(&pool, &owner, "p", &nth_draft(0)?).await?;
-        let (faulted, _) = enqueue(&pool, &owner, "p", &nth_draft(1)?).await?;
+        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
+        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
         sqlx::query("update jobs set state = 'done', finished_at = now() where kind = 'verify'")
             .execute(&pool)
             .await?;
@@ -1155,8 +1155,8 @@ mod tests {
                 .execute(&pool)
                 .await?;
         }
-        enqueue(&pool, &owner, "p", &nth_draft(0)?).await?;
-        enqueue(&pool, &owner, "p", &nth_draft(1)?).await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
         let swept = |c: Uuid| {
             sqlx::query_scalar::<_, i32>("select priority from jobs where idempotency_key = $1")
                 .bind(format!("verify:{c}:sweep:0"))
