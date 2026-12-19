@@ -51,6 +51,7 @@ use tokio::sync::mpsc::{Sender, channel};
 pub use adopt::{Adopted, Fence, Journal, MemoryJournal, PgJournal, Registered};
 pub use cluster::{Cluster, KeptJob, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
+
 pub use staging::{S3Staging, Staging};
 
 use crate::config::{Blobs, Config};
@@ -151,6 +152,30 @@ pub struct KubeExecutor {
     fences: Arc<Mutex<HashMap<String, Fence>>>,
     /// Runs taken up and not started yet, by directory.
     pending: Arc<Mutex<HashMap<PathBuf, adopt::Pending>>>,
+    /// Ready sandboxes for steps whose command carries a slot plan (ADR 0055); `None` while
+    /// `QED_SLOT_ENVIRONMENTS` or `QED_SLOT_SHARE` leave slots off.
+    slots: Option<Arc<crate::slots::Slots>>,
+    /// The claim each run's job is held under, by run id, for its slot leases.
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+}
+
+/// A run's claim registered for its slot leases ([`KubeExecutor::slot_claim`]); dropping it
+/// forgets the claim, and the run's later steps run as Jobs.
+#[must_use = "the claim is registered only while this lives"]
+pub struct SlotClaimRegistration {
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+    run: Option<String>,
+}
+
+impl Drop for SlotClaimRegistration {
+    fn drop(&mut self) {
+        if let Some(run) = &self.run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(run);
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -292,7 +317,100 @@ impl KubeExecutor {
             step_ttl,
             fences: Arc::default(),
             pending: Arc::default(),
+            slots: None,
+            claims: Arc::default(),
         })
+    }
+
+    /// Serve steps whose command carries a slot plan in `slots`' ready sandboxes, for the runs
+    /// [`crate::slots::Settings::chosen`] picks.
+    pub fn with_slots(mut self, slots: Arc<crate::slots::Slots>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// The slots, when they are on.
+    pub fn slots(&self) -> Option<&Arc<crate::slots::Slots>> {
+        self.slots.as_ref()
+    }
+
+    /// Register the claim the run in `dir` is held under, for its steps' slot leases, while the
+    /// registration this returns lives. Without one, a run's steps run as Jobs.
+    pub fn slot_claim(
+        &self,
+        dir: &Path,
+        claim: qed_core::db::slot_leases::Claim,
+    ) -> SlotClaimRegistration {
+        let run = self.slots.as_ref().and(adopt::run_of(dir));
+        if let Some(id) = &run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), claim);
+        }
+        SlotClaimRegistration {
+            claims: self.claims.clone(),
+            run,
+        }
+    }
+
+    /// Run `cmd` in a slot when it carries a plan, its run is chosen, and a slot is ready. `None`
+    /// when nothing was tried; the reason when a slot was leased and could not serve. Either way
+    /// the step then runs as a Job.
+    async fn try_slot(
+        &self,
+        cmd: &Command,
+        log: &Sender<Vec<u8>>,
+    ) -> Option<Result<Outcome, String>> {
+        let slots = self.slots.as_ref()?;
+        let plan = cmd.slot.as_ref()?;
+        // Only a step that writes nothing: a slot has no volume.
+        if !cmd.rw.is_empty() || cmd.stdout_to.is_some() || cmd.network {
+            return None;
+        }
+        let dir = spec::run_dir(&self.settings.work_root, cmd)?;
+        let run = adopt::run_of(&dir)?;
+        if !slots.settings.chosen(&plan.environment, &run) {
+            return None;
+        }
+        let claim = self
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned()?;
+        let fence = self
+            .fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned();
+        let claim = crate::slots::SlotClaim { claim, fence };
+        match slots.run(&claim, plan).await {
+            Ok(served) => {
+                crate::slots::metrics::path("slot");
+                for chunk in served.log.chunks(64 << 10) {
+                    let _ = log.send(chunk.to_vec()).await;
+                }
+                Some(Ok(Outcome {
+                    exit_code: served.exit_code,
+                    signal: served.signal,
+                    wall_ms: served.wall_ms,
+                    cpu_ms: served.cpu_ms,
+                    log_incomplete: served.log_truncated,
+                    slot: Some(served.placement),
+                    ..Outcome::default()
+                }))
+            }
+            Err(crate::slots::Unserved::NotTried(_)) => {
+                crate::slots::metrics::path("job");
+                None
+            }
+            Err(crate::slots::Unserved::Fault(why)) => {
+                crate::slots::metrics::path("job");
+                Some(Err(why))
+            }
+        }
     }
 
     /// Used only after the worker selects trusted exact-pair policies.
@@ -2315,6 +2433,11 @@ impl KubeExecutor {
         log: Sender<Vec<u8>>,
         policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
+        let slot_fault = match self.try_slot(&cmd, &log).await {
+            Some(Ok(outcome)) => return Ok(outcome),
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = self.settings.most_memory_of(&cmd)?;
         let mut timings = KubernetesStepTiming::default();
@@ -2324,6 +2447,7 @@ impl KubeExecutor {
         match result {
             Ok(mut outcome) => {
                 outcome.kubernetes_timing = Some(timings);
+                outcome.slot_fault = slot_fault;
                 Ok(outcome)
             }
             Err(error) => Err(KubernetesTimingError::new(error, timings).into()),

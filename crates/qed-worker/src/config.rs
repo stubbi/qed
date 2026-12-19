@@ -79,6 +79,8 @@ pub struct Config {
     pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
     /// The interactive lane and the step memory of small source runs (ADR 0055, `crate::lane`).
     pub interactive: crate::lane::Settings,
+    /// Slots, the ready sandboxes of ADR 0055 (`crate::slots`); off by default.
+    pub slots: crate::slots::Settings,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
@@ -1035,6 +1037,7 @@ impl Config {
             classes,
             elastic_classes,
             interactive: crate::lane::Settings::from_vars(&var)?,
+            slots: crate::slots::Settings::from_vars(&var)?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

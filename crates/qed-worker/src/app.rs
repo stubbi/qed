@@ -129,6 +129,21 @@ impl App {
                         config.adopt_secs,
                     );
                 }
+                // Slots stay off unless both settings name some (docs/operations.md, "Slots").
+                if config.slots.on() {
+                    let client = kube::Client::try_default().await?;
+                    let slots = crate::slots::Slots::new(
+                        config.slots.clone(),
+                        crate::slots::PodSettings::of(&k.settings),
+                        Arc::new(crate::slots::KubeSlotCluster::new(
+                            client,
+                            &k.settings.namespace,
+                        )),
+                        Arc::new(crate::slots::PgLeases(pool.clone())),
+                        crate::kube::spec::run_need(&k.settings)?,
+                    );
+                    k = k.with_slots(Arc::new(slots));
+                }
                 let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
@@ -471,6 +486,9 @@ fn take_jobs_reading(
     crate::metrics::lease_budget(first.budget());
     crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots()).cloned() {
+        loops.spawn(slots.refill_loop(stop.clone()));
+    }
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(
             app.clone(),

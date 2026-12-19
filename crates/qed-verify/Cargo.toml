@@ -29,6 +29,7 @@ libc.workspace = true
 qed-core = { path = "../qed-core", default-features = false }
 qed-source = { path = "../qed-source" }
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

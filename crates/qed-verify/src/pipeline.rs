@@ -668,6 +668,14 @@ impl<'a> Recorder<'a> {
         if let Some(batch) = &outcome.batch {
             outputs.insert("batch".into(), json!(batch));
         }
+        // Which path served the step (ADR 0055): a slot, or the executor's own after a slot could
+        // not.
+        if let Some(slot) = &outcome.slot {
+            outputs.insert("slot".into(), json!(slot));
+        }
+        if let Some(why) = &outcome.slot_fault {
+            outputs.insert("slot_fault".into(), json!(why));
+        }
         let record = StepRecord {
             idx,
             name: name.into(),
@@ -675,9 +683,10 @@ impl<'a> Recorder<'a> {
             command,
             image: self.ctx.executor.image(),
             sandbox: outcome
-                .batch
+                .slot
                 .as_ref()
-                .map(|b| b.sandbox.clone())
+                .map(|s| s.sandbox.clone())
+                .or_else(|| outcome.batch.as_ref().map(|b| b.sandbox.clone()))
                 .unwrap_or_else(|| self.ctx.executor.sandbox()),
             started_at: started,
             finished_at: now(),
@@ -1087,6 +1096,7 @@ impl<'a> Context<'a> {
             warm_placement_canary: self.warm_placement_canary,
             strict_dependency_readback: false,
             hide: vec![],
+            slot: None,
         }
     }
 

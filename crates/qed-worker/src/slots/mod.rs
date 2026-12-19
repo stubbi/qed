@@ -1,0 +1,1082 @@
+//! Slots: ready sandboxes that serve one step each (ADR 0055, decisions 2 to 4 and 8;
+//! docs/verification.md, "Slots").
+//!
+//! A slot is a bare pod in `qed-verify` that runs `qed-verify slot --role <role>`: it loads the
+//! role's trusted state, then waits on its standard input. The worker keeps a few ready per pool.
+//! A pool is keyed by the identity of what its slots loaded ([`PoolSpec`]): the verifier image,
+//! the environment and its image, the role and kernel, the exact import closure, the runtime class
+//! and the resources. A step whose command carries a slot plan
+//! ([`qed_verify::slot::Plan`]) takes a ready slot of its pool when there is one:
+//!
+//! 1. the slot is leased to the step under the claim that holds the job, in a transaction that
+//!    locks it (`slot_leases::lease`); the lease's generation is unique;
+//! 2. the worker attaches through the API server (`pods/attach`), writes the framed request with a
+//!    key for this lease alone, and closes standard input;
+//! 3. it reads the slot's answer, every frame sealed under that key and bound to the lease and its
+//!    generation, hashing and bounding every output, and the log on standard error;
+//! 4. it takes the exit code from the API server by a watch, and requires the result frame to agree;
+//! 5. the lease is ended while the claim holds, and the pod deleted. The run is recorded only with
+//!    every lease it names ended and recorded in the transaction that holds the job.
+//!
+//! No slot serves twice: a slot leaves the ready queue when it is leased, its pod is deleted after,
+//! and `slot_leases` refuses a second lease of a pod's name. On any fault the lease is void, the pod
+//! deleted, and the step runs as it would without slots ([`Unserved`]).
+//!
+//! With `QED_SLOT_ENVIRONMENTS` empty or `QED_SLOT_SHARE` at 0, the default, the worker makes no
+//! slot and every step runs as before.
+
+pub mod cluster;
+pub mod metrics;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use k8s_openapi::api::core::v1::Pod;
+use qed_core::db::slot_leases::{self, Claim, Lease};
+use qed_verify::slot::frame::{self, AnswerReader, Header, InputMeta, LeaseKey};
+use qed_verify::slot::{Placement, Plan, PlanSource, RoleKind};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+
+pub use cluster::{Attached, Exit, KubeSlotCluster, SlotCluster, SlotPod};
+pub use metrics::describe as describe_metrics;
+
+use crate::kube::{Fence, Quota};
+
+/// The label of the worker process that made a slot.
+pub const OWNER_LABEL: &str = "qed.so/slot-owner";
+/// The label of a slot's pool.
+pub const POOL_LABEL: &str = "qed.so/slot-pool";
+/// Every slot pod's name starts so; the admission policy requires it of a pod labelled
+/// `qed.so/step: slot` and of no other.
+pub const NAME_PREFIX: &str = "qed-slot-";
+
+/// How slots run, from the worker's environment (docs/operations.md, "Slots").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// `QED_SLOT_ENVIRONMENTS`: the environments whose steps slots may serve, comma-separated.
+    /// Empty by default: no slot.
+    pub environments: BTreeSet<String>,
+    /// `QED_SLOT_SHARE`: the percentage of runs, by their id, whose steps slots may serve. 0 by
+    /// default.
+    pub share: u8,
+    /// `QED_SLOT_READY`: the ready slots a pool keeps while it is in use. 1 by default.
+    pub ready: usize,
+    /// `QED_SLOT_MAX`: the most slot pods the worker keeps, ready and busy. 12 by default.
+    pub max: usize,
+    /// `QED_SLOT_MEMORY`: a slot's memory request and limit. 1Gi by default.
+    pub memory: String,
+    /// `QED_SLOT_CPU`: a slot's CPU request; its limit is 2. 500m by default.
+    pub cpu: String,
+    /// `QED_SLOT_STEP_SECS`: wall seconds a slot's command may take. 60 by default.
+    pub wall_secs: u64,
+    /// `QED_SLOT_CPU_SECS`: CPU seconds a slot's command may use (ADR 0056: 30 s per counted
+    /// kernel). 30 by default.
+    pub cpu_secs: u64,
+    /// `QED_SLOT_MAX_AGE_SECS`: a ready slot older than this is replaced. 600 by default.
+    pub max_age_secs: u64,
+    /// `QED_SLOT_IDLE_SECS`: a pool no step asked for in this long keeps no ready slot. 900 by
+    /// default.
+    pub idle_secs: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            environments: BTreeSet::new(),
+            share: 0,
+            ready: 1,
+            max: 12,
+            memory: "1Gi".into(),
+            cpu: "500m".into(),
+            wall_secs: 60,
+            cpu_secs: 30,
+            max_age_secs: 600,
+            idle_secs: 900,
+        }
+    }
+}
+
+impl Settings {
+    pub fn from_vars(var: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Settings> {
+        let d = Settings::default();
+        let number = |name: &str, default: u64, most: u64| -> anyhow::Result<u64> {
+            match var(name) {
+                None => Ok(default),
+                Some(v) => v
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= most)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{name} is {v:?}: give a whole number from 0 to {most}")
+                    }),
+            }
+        };
+        let environments: BTreeSet<String> = var("QED_SLOT_ENVIRONMENTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let settings = Settings {
+            environments,
+            share: number("QED_SLOT_SHARE", 0, 100)? as u8,
+            ready: number("QED_SLOT_READY", d.ready as u64, 16)? as usize,
+            max: number("QED_SLOT_MAX", d.max as u64, 64)? as usize,
+            memory: var("QED_SLOT_MEMORY").unwrap_or(d.memory),
+            cpu: var("QED_SLOT_CPU").unwrap_or(d.cpu),
+            wall_secs: number("QED_SLOT_STEP_SECS", d.wall_secs, 3600)?.max(1),
+            cpu_secs: number("QED_SLOT_CPU_SECS", d.cpu_secs, 3600)?.max(1),
+            max_age_secs: number("QED_SLOT_MAX_AGE_SECS", d.max_age_secs, 86_400)?.max(60),
+            idle_secs: number("QED_SLOT_IDLE_SECS", d.idle_secs, 86_400)?,
+        };
+        crate::kube::spec::memory_bytes(&settings.memory)
+            .map_err(|e| anyhow::anyhow!("QED_SLOT_MEMORY is {:?}: {e}", settings.memory))?;
+        anyhow::ensure!(
+            crate::kube::cluster::amount("cpu", &settings.cpu).is_some(),
+            "QED_SLOT_CPU is {:?}, which is not an amount of CPU",
+            settings.cpu
+        );
+        Ok(settings)
+    }
+
+    /// Whether slots may serve anything.
+    pub fn on(&self) -> bool {
+        !self.environments.is_empty() && self.share > 0
+    }
+
+    /// Whether slots may serve the steps of run `run` in `environment`: its environment is listed,
+    /// and its id falls in the share. A run's choice never changes.
+    pub fn chosen(&self, environment: &str, run: &str) -> bool {
+        if !self.on() || !self.environments.contains(environment) {
+            return false;
+        }
+        let h = Sha256::digest(run.as_bytes());
+        (u16::from_be_bytes([h[0], h[1]]) % 100) < u16::from(self.share)
+    }
+
+    /// What one slot holds against the quotas.
+    fn need(&self) -> BTreeMap<String, i64> {
+        let memory = crate::kube::spec::memory_bytes(&self.memory).unwrap_or(1 << 30) as i64;
+        let cpu = crate::kube::cluster::amount("cpu", &self.cpu).unwrap_or(500);
+        BTreeMap::from([
+            ("pods".into(), 1),
+            ("count/pods".into(), 1),
+            ("requests.memory".into(), memory),
+            ("memory".into(), memory),
+            ("limits.memory".into(), memory),
+            ("requests.cpu".into(), cpu),
+            ("cpu".into(), cpu),
+        ])
+    }
+}
+
+/// What the pods of a pool are: the identity of ADR 0055, decision 3. Two steps share a pool
+/// exactly when every field is the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct PoolSpec {
+    pub role: String,
+    pub environment: String,
+    pub kernel: Option<String>,
+    /// The binary the slot loads before its lease.
+    pub binary: Option<String>,
+    /// The exact import closure the slot loads before its lease; empty for a self-contained
+    /// export.
+    pub closure: Vec<String>,
+    /// The verifier image, by digest.
+    pub image: String,
+    /// The environment's image, by digest, where it has one of its own.
+    pub environment_image: Option<String>,
+    pub runtime_class: String,
+    pub memory: String,
+    pub cpu: String,
+}
+
+impl PoolSpec {
+    /// The pool's id: the first 16 hex digits of the SHA-256 of its canonical JSON.
+    pub fn id(&self) -> String {
+        let canonical = serde_json::to_vec(&json!({
+            "schema": "qed.slot-pool/v1",
+            "spec": self,
+        }))
+        .unwrap_or_default();
+        hex::encode(Sha256::digest(&canonical))[..16].to_string()
+    }
+
+    fn role_kind(&self) -> Option<RoleKind> {
+        RoleKind::parse(&self.role)
+    }
+}
+
+/// Where slots' pods go and what they run, from the worker's Job settings.
+#[derive(Debug, Clone)]
+pub struct PodSettings {
+    pub namespace: String,
+    pub image: String,
+    pub environment_images: BTreeMap<String, String>,
+    pub runtime_class: String,
+    pub pool: (String, String),
+    pub priority_class: Option<String>,
+    pub pull_secret: Option<String>,
+}
+
+impl PodSettings {
+    pub fn of(s: &crate::kube::JobSettings) -> PodSettings {
+        PodSettings {
+            namespace: s.namespace.clone(),
+            image: s.image.clone(),
+            environment_images: s.environment_images.clone(),
+            runtime_class: s.runtime_class.clone(),
+            pool: s.pool.clone(),
+            priority_class: s.priority_class.clone(),
+            pull_secret: s.pull_secret.clone(),
+        }
+    }
+}
+
+/// The pod of a slot of `spec`, named `name`, made by `owner` (docs/verification.md, "Slots").
+/// Every rule of a step's pod holds, and the admission policy's rules for slots: one container
+/// with `stdin` and `stdinOnce` and no TTY, `restartPolicy: Never`, no volume but the
+/// environment's image, no token, no Secret.
+pub fn pod(
+    settings: &Settings,
+    pods: &PodSettings,
+    spec: &PoolSpec,
+    name: &str,
+    owner: &str,
+) -> anyhow::Result<Pod> {
+    anyhow::ensure!(name.starts_with(NAME_PREFIX), "slot pod {name}");
+    let mut command = vec![
+        crate::kube::spec::VERIFY_BIN.to_string(),
+        "slot".into(),
+        "--role".into(),
+        spec.role.clone(),
+    ];
+    if let Some(kernel) = &spec.kernel {
+        command.extend(["--kernel".into(), kernel.clone()]);
+    }
+    if let Some(binary) = &spec.binary {
+        command.extend(["--binary".into(), binary.clone()]);
+    }
+    let mut mounts = Vec::new();
+    let mut volumes = Vec::new();
+    if let Some(image) = &spec.environment_image {
+        mounts.push(json!({
+            "name": "environment",
+            "mountPath": crate::config::environment_root(&spec.environment),
+            "subPath": format!("opt/env/{}", spec.environment),
+            "readOnly": true,
+        }));
+        volumes.push(json!({
+            "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
+        }));
+    }
+    let (key, value) = &pods.pool;
+    let labels = json!({
+        "app.kubernetes.io/name": "qed-verify-slot",
+        "app.kubernetes.io/part-of": "qed",
+        "qed.so/step": "slot",
+        "qed.so/slot-role": spec.role,
+        POOL_LABEL: spec.id(),
+        OWNER_LABEL: owner,
+    });
+    let mut pod_spec = json!({
+        "restartPolicy": "Never",
+        "runtimeClassName": pods.runtime_class,
+        "automountServiceAccountToken": false,
+        "enableServiceLinks": false,
+        "nodeSelector": {key: value},
+        "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
+        // A ready slot is replaced at its age limit; this is the backstop for a worker that is
+        // gone.
+        "activeDeadlineSeconds": settings.max_age_secs + settings.wall_secs + 120,
+        "terminationGracePeriodSeconds": 5,
+        "securityContext": {"runAsUser": 65534, "runAsGroup": 65534, "runAsNonRoot": true,
+            "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [{
+            "name": "slot",
+            "image": pods.image,
+            "imagePullPolicy": "IfNotPresent",
+            "command": command,
+            "stdin": true,
+            "stdinOnce": true,
+            "tty": false,
+            "resources": {"requests": {"cpu": spec.cpu, "memory": spec.memory},
+                          "limits": {"cpu": "2", "memory": spec.memory}},
+            "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+                "privileged": false, "runAsNonRoot": true, "capabilities": {"drop": ["ALL"]},
+                "seccompProfile": {"type": "RuntimeDefault"}},
+            "volumeMounts": mounts,
+        }],
+        "volumes": volumes,
+    });
+    if let Some(p) = &pods.priority_class {
+        pod_spec["priorityClassName"] = json!(p);
+    }
+    if let Some(s) = &pods.pull_secret {
+        pod_spec["imagePullSecrets"] = json!([{"name": s}]);
+    }
+    Ok(serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": pods.namespace, "labels": labels},
+        "spec": pod_spec,
+    }))?)
+}
+
+/// Where leases are kept: `slot_leases`, or memory in tests.
+#[async_trait]
+pub trait Leases: Send + Sync {
+    async fn lease(
+        &self,
+        claim: &Claim,
+        pod: &str,
+        pool: &str,
+        step: &str,
+    ) -> anyhow::Result<Option<Lease>>;
+    async fn end(&self, claim: &Claim, lease: &Lease) -> anyhow::Result<bool>;
+    async fn void(&self, lease: &Lease) -> anyhow::Result<()>;
+}
+
+/// [`Leases`] in Postgres.
+pub struct PgLeases(pub sqlx::PgPool);
+
+#[async_trait]
+impl Leases for PgLeases {
+    async fn lease(
+        &self,
+        claim: &Claim,
+        pod: &str,
+        pool: &str,
+        step: &str,
+    ) -> anyhow::Result<Option<Lease>> {
+        slot_leases::lease(&self.0, claim, pod, pool, step).await
+    }
+    async fn end(&self, claim: &Claim, lease: &Lease) -> anyhow::Result<bool> {
+        slot_leases::end(&self.0, claim, lease).await
+    }
+    async fn void(&self, lease: &Lease) -> anyhow::Result<()> {
+        slot_leases::void(&self.0, lease).await
+    }
+}
+
+/// The claim a step runs under, as the allocator needs it: the job's claim for the lease, and the
+/// run's fence, which no longer holds once the worker's lease of the job may have run out.
+#[derive(Clone)]
+pub struct SlotClaim {
+    pub claim: Claim,
+    pub fence: Option<Fence>,
+}
+
+impl SlotClaim {
+    fn holds(&self) -> bool {
+        self.fence.as_ref().is_none_or(Fence::holds)
+    }
+}
+
+/// A step a slot served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    /// The exit code the API server reported; `None` with `signal` for a command a signal ended.
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub wall_ms: u64,
+    pub cpu_ms: u64,
+    /// The answer's outputs, as the worker hashed them.
+    pub outputs: Vec<(String, Vec<u8>)>,
+    /// The step's log: the slot's standard error.
+    pub log: Vec<u8>,
+    pub log_truncated: bool,
+    pub placement: Placement,
+}
+
+/// Why a slot did not serve a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unserved {
+    /// Nothing was tried: no slot was ready, or slots do not take this step. The step runs as it
+    /// would without slots, and its record does not mention slots.
+    NotTried(&'static str),
+    /// A slot was leased and could not serve: its lease is void and its pod deleted. The step runs
+    /// as it would without slots, and its record says why.
+    Fault(String),
+}
+
+/// A ready slot.
+#[derive(Debug, Clone)]
+struct Ready {
+    pod: String,
+    ready_at: Instant,
+}
+
+/// What the allocator knows of one pool.
+struct PoolState {
+    spec: PoolSpec,
+    ready: VecDeque<Ready>,
+    starting: usize,
+    busy: usize,
+    /// When steps asked for a slot of the pool, in the last [`DEMAND_WINDOW`].
+    asked: VecDeque<Instant>,
+    /// The time from a pod's creation to its container running, averaged.
+    refill: Option<Duration>,
+}
+
+/// How far back the allocator counts steps that asked for a pool.
+const DEMAND_WINDOW: Duration = Duration::from_secs(300);
+
+impl PoolState {
+    fn held(&self) -> usize {
+        self.ready.len() + self.starting + self.busy
+    }
+
+    fn last_asked(&self) -> Option<Instant> {
+        self.asked.back().copied()
+    }
+
+    /// The ready slots the pool should have: none once idle; else enough for the steps that ask in
+    /// one refill time (ADR 0055, decision 8), and at least `settings.ready`.
+    fn target(&self, settings: &Settings, now: Instant) -> usize {
+        let idle = Duration::from_secs(settings.idle_secs);
+        match self.last_asked() {
+            Some(t) if now.duration_since(t) <= idle => {}
+            _ => return 0,
+        }
+        let rate = self.asked.len() as f64 / DEMAND_WINDOW.as_secs_f64();
+        let refill = self.refill.unwrap_or(Duration::from_secs(10)).as_secs_f64();
+        let wanted = (rate * refill).ceil() as usize;
+        wanted.max(settings.ready)
+    }
+}
+
+/// The allocator: pools of ready slots, leases, and the attach channel.
+pub struct Slots {
+    pub settings: Settings,
+    pods: PodSettings,
+    cluster: Arc<dyn SlotCluster>,
+    leases: Arc<dyn Leases>,
+    /// The worker process: slots it made carry it as [`OWNER_LABEL`].
+    owner: String,
+    /// What one run holds against the quotas: the room the pools leave for runs.
+    run_need: BTreeMap<String, i64>,
+    pools: Mutex<HashMap<String, PoolState>>,
+    wake: Notify,
+}
+
+impl Slots {
+    pub fn new(
+        settings: Settings,
+        pods: PodSettings,
+        cluster: Arc<dyn SlotCluster>,
+        leases: Arc<dyn Leases>,
+        run_need: BTreeMap<String, i64>,
+    ) -> Slots {
+        metrics::describe();
+        Slots {
+            settings,
+            pods,
+            cluster,
+            leases,
+            owner: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            run_need,
+            pools: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+        }
+    }
+
+    /// The pool a plan's step takes a slot of.
+    pub fn pool_of(&self, plan: &Plan) -> PoolSpec {
+        let kernel = plan.role == RoleKind::Kernel;
+        PoolSpec {
+            role: plan.role.as_str().into(),
+            environment: plan.environment.clone(),
+            kernel: kernel.then(|| plan.kernel.clone()),
+            binary: kernel.then(|| plan.argv.first().cloned()).flatten(),
+            closure: Vec::new(),
+            image: self.pods.image.clone(),
+            environment_image: self.pods.environment_images.get(&plan.environment).cloned(),
+            runtime_class: self.pods.runtime_class.clone(),
+            memory: self.settings.memory.clone(),
+            cpu: self.settings.cpu.clone(),
+        }
+    }
+
+    fn pools(&self) -> std::sync::MutexGuard<'_, HashMap<String, PoolState>> {
+        self.pools.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take a ready slot of `spec`'s pool and count the step that asked. `None` when none is ready.
+    fn take(&self, spec: &PoolSpec) -> Option<Ready> {
+        let id = spec.id();
+        let max_age = Duration::from_secs(self.settings.max_age_secs);
+        let now = Instant::now();
+        let mut pools = self.pools();
+        let pool = pools.entry(id.clone()).or_insert_with(|| PoolState {
+            spec: spec.clone(),
+            ready: VecDeque::new(),
+            starting: 0,
+            busy: 0,
+            asked: VecDeque::new(),
+            refill: None,
+        });
+        pool.asked.push_back(now);
+        while pool
+            .asked
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > DEMAND_WINDOW)
+        {
+            pool.asked.pop_front();
+        }
+        // The newest first: the oldest are the next to reach their age, and one past it is the
+        // refill's to retire.
+        let taken = match pool.ready.pop_back() {
+            Some(r) if now.duration_since(r.ready_at) < max_age => Some(r),
+            Some(r) => {
+                pool.ready.push_back(r);
+                None
+            }
+            None => None,
+        };
+        if taken.is_some() {
+            pool.busy += 1;
+        }
+        metrics::ready(&spec.role, &id, pool.ready.len());
+        drop(pools);
+        self.wake.notify_one();
+        taken
+    }
+
+    /// A slot of `spec`'s pool is done with: its pod goes.
+    fn release(self: &Arc<Self>, spec: &PoolSpec, pod: String) {
+        let id = spec.id();
+        if let Some(pool) = self.pools().get_mut(&id) {
+            pool.busy = pool.busy.saturating_sub(1);
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = me.cluster.delete(&pod).await {
+                tracing::warn!(%pod, error = %e, "a used slot stays until the refill removes it");
+            }
+            me.wake.notify_one();
+        });
+    }
+
+    /// Serve the step of `plan` in a ready slot, under `claim`. The caller runs the step as it
+    /// would without slots when this returns [`Unserved`].
+    pub async fn run(self: &Arc<Self>, claim: &SlotClaim, plan: &Plan) -> Result<Served, Unserved> {
+        let role = plan.role;
+        if !self.settings.environments.contains(&plan.environment) {
+            return Err(Unserved::NotTried("environment"));
+        }
+        if plan.argv.is_empty() {
+            return Err(Unserved::NotTried("plan"));
+        }
+        let caps = role.caps();
+        let inputs = match read_inputs(plan, caps.input_bytes).await {
+            Ok(Some(inputs)) => inputs,
+            Ok(None) => {
+                metrics::lease(role, "too_large");
+                return Err(Unserved::NotTried("size"));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a slot plan's inputs could not be read");
+                return Err(Unserved::NotTried("inputs"));
+            }
+        };
+        if !claim.holds() {
+            return Err(Unserved::NotTried("fence"));
+        }
+        let spec = self.pool_of(plan);
+        let Some(ready) = self.take(&spec) else {
+            metrics::lease(role, "none_ready");
+            return Err(Unserved::NotTried("none ready"));
+        };
+        let pool_id = spec.id();
+        let lease = match self
+            .leases
+            .lease(&claim.claim, &ready.pod, &pool_id, &plan.step)
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                self.release(&spec, ready.pod);
+                metrics::lease(role, "claim_lost");
+                return Err(Unserved::Fault("the claim no longer holds the job".into()));
+            }
+            Err(e) => {
+                self.release(&spec, ready.pod);
+                metrics::lease(role, "fault");
+                metrics::fault(role, "lease");
+                return Err(Unserved::Fault(format!(
+                    "the slot could not be leased: {e:#}"
+                )));
+            }
+        };
+        let served = self.serve(claim, plan, &spec, &ready, lease, inputs).await;
+        if served.is_err() {
+            // Best effort: a lease that is not ended is never recorded either.
+            if let Err(e) = self.leases.void(&lease).await {
+                tracing::warn!(lease = %lease.id, error = %e, "a faulted slot's lease stays leased");
+            }
+        }
+        self.release(&spec, ready.pod.clone());
+        match served {
+            Ok(s) => {
+                metrics::lease(role, "served");
+                Ok(s)
+            }
+            Err((label, why)) => {
+                metrics::lease(role, label);
+                if label == "fault" {
+                    tracing::warn!(pod = %ready.pod, %why, "a slot faulted; the step runs as a Job");
+                }
+                Err(Unserved::Fault(why))
+            }
+        }
+    }
+
+    /// Attach to a leased slot, write its request, read its answer and its exit.
+    async fn serve(
+        &self,
+        claim: &SlotClaim,
+        plan: &Plan,
+        spec: &PoolSpec,
+        ready: &Ready,
+        lease: Lease,
+        inputs: Vec<(InputMeta, Vec<u8>)>,
+    ) -> Result<Served, (&'static str, String)> {
+        let role = plan.role;
+        let caps = role.caps();
+        let fault = |why: &'static str, detail: String| {
+            metrics::fault(role, why);
+            ("fault", detail)
+        };
+        let key = LeaseKey::generate().map_err(|e| fault("key", format!("{e:#}")))?;
+        let header = Header {
+            schema: frame::SCHEMA.into(),
+            lease: lease.id,
+            generation: lease.generation,
+            role: role.as_str().into(),
+            kernel: spec.kernel.clone(),
+            argv: plan.argv.clone(),
+            env: plan.env.clone(),
+            timeout_secs: self.settings.wall_secs,
+            cpu_secs: self.settings.cpu_secs,
+            inputs: inputs.iter().map(|(m, _)| m.clone()).collect(),
+        };
+        let bodies: Vec<&[u8]> = inputs.iter().map(|(_, b)| b.as_slice()).collect();
+        let frames = frame::request_frames(&header, &key, &bodies)
+            .map_err(|e| fault("request", format!("{e:#}")))?;
+        let ready_ms = ready.ready_at.elapsed().as_millis() as u64;
+        let attached_at = Instant::now();
+        let Attached {
+            mut stdin,
+            stdout,
+            stderr,
+            hold,
+        } = tokio::time::timeout(Duration::from_secs(20), self.cluster.attach(&ready.pod))
+            .await
+            .map_err(|_| fault("attach", "the attach did not open in 20 s".into()))?
+            .map_err(|e| fault("attach", format!("the attach failed: {e:#}")))?;
+        let write = async move {
+            for f in frames {
+                stdin.write_all(&f).await?;
+            }
+            stdin.flush().await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        };
+        let reader = Mutex::new(AnswerReader::new(&key, lease.id, lease.generation, caps));
+        let result_at: Mutex<Option<Instant>> = Mutex::new(None);
+        let read_answer = cluster::read_capped(stdout, AnswerReader::most_bytes(&caps), |chunk| {
+            let mut r = reader.lock().unwrap_or_else(|e| e.into_inner());
+            r.push(chunk).map_err(anyhow::Error::from)?;
+            if r.done() {
+                result_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Instant::now);
+            }
+            Ok(())
+        });
+        let log = Mutex::new(Vec::new());
+        let log_cap = caps.log_bytes + 4096;
+        let log_truncated = Mutex::new(false);
+        let read_log = cluster::read_capped(stderr, u64::MAX, |chunk| {
+            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+            let room = (log_cap as usize).saturating_sub(log.len());
+            log.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if chunk.len() > room {
+                *log_truncated.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            }
+            Ok(())
+        });
+        let within = Duration::from_secs(self.settings.wall_secs + 30);
+        let streams =
+            tokio::time::timeout(within, async { tokio::join!(write, read_answer, read_log) })
+                .await;
+        drop(hold);
+        let (written, answered, logged) = streams.map_err(|_| {
+            fault(
+                "deadline",
+                format!("the slot did not answer in {} s", within.as_secs()),
+            )
+        })?;
+        written.map_err(|e| fault("stdin", format!("the request could not be written: {e}")))?;
+        answered.map_err(|e| fault("answer", format!("the answer was refused: {e:#}")))?;
+        logged.map_err(|e| fault("log", format!("the log could not be read: {e:#}")))?;
+        let answer = reader
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish()
+            .map_err(|e| fault(e.label(), format!("the answer was refused: {e}")))?;
+        let result_at = result_at
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(Instant::now);
+        let round_trip = result_at.duration_since(attached_at);
+        // The exit code is the API server's; the result frame has to agree with it.
+        let exit = self
+            .cluster
+            .ended(&ready.pod, Duration::from_secs(60))
+            .await
+            .map_err(|e| fault("watch", format!("the slot's end was not seen: {e:#}")))?;
+        let exit_to_watch = result_at.elapsed();
+        metrics::observe(role, round_trip, exit_to_watch);
+        if let Some(why) = &answer.result.fault {
+            return Err(fault("slot", format!("the slot could not serve: {why}")));
+        }
+        if exit.code != answer.result.exit_status() {
+            return Err(fault(
+                "exit",
+                format!(
+                    "the slot exited with {} and its answer says {}",
+                    exit.code,
+                    answer.result.exit_status()
+                ),
+            ));
+        }
+        if exit.reason.as_deref() == Some("OOMKilled") {
+            return Err(("budget", "the slot ran out of its memory".into()));
+        }
+        if answer.result.budget {
+            return Err((
+                "budget",
+                "the command reached the slot's CPU or wall limit".into(),
+            ));
+        }
+        if !claim.holds() {
+            return Err(("claim_lost", "the run's fence no longer holds".into()));
+        }
+        match self.leases.end(&claim.claim, &lease).await {
+            Ok(true) => {}
+            Ok(false) => return Err(("claim_lost", "the lease no longer holds".into())),
+            Err(e) => {
+                return Err(fault(
+                    "lease",
+                    format!("the lease could not be ended: {e:#}"),
+                ));
+            }
+        }
+        let log = log.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok(Served {
+            exit_code: answer.result.exit_code,
+            signal: answer.result.signal,
+            wall_ms: answer.result.wall_ms,
+            cpu_ms: answer.result.cpu_ms,
+            outputs: answer.outputs,
+            log,
+            log_truncated: answer.result.log_truncated
+                || log_truncated
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner()),
+            placement: Placement {
+                sandbox: format!("slot:{}", spec.runtime_class),
+                role: spec.role.clone(),
+                pool: spec.id(),
+                pod: ready.pod.clone(),
+                lease: lease.id,
+                generation: lease.generation,
+                ready_ms,
+                attach_ms: round_trip.as_millis() as u64,
+                exit_to_watch_ms: exit_to_watch.as_millis() as u64,
+            },
+        })
+    }
+
+    /// Keep the pools at their targets until `stop`: replace slots past their age, retire ready
+    /// slots when runs need the room, make new ones where the quotas leave a run's room besides,
+    /// and delete slot pods that ended or that no live worker process of this worker made.
+    pub async fn refill_loop(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        if !self.settings.on() {
+            return;
+        }
+        loop {
+            if let Err(e) = self.refill_once().await {
+                tracing::warn!(error = %e, "slot refill");
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = stop.changed() => return,
+            }
+            if *stop.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// One round of the refill.
+    pub async fn refill_once(self: &Arc<Self>) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let max_age = Duration::from_secs(self.settings.max_age_secs);
+        // Pods that ended, and pods of another worker process past any use.
+        let listed = self.cluster.list().await?;
+        let stale_secs = self.settings.max_age_secs + self.settings.wall_secs;
+        let mut gone = Vec::new();
+        let mut ended_here = std::collections::HashSet::new();
+        for p in &listed {
+            let ended = p.phase == "Succeeded" || p.phase == "Failed";
+            let foreign = p.owner.as_deref() != Some(self.owner.as_str());
+            // This process deletes its own slots once it read their end; what it could not delete
+            // goes once no step can still be reading it.
+            if (foreign && (ended || p.age_secs > stale_secs))
+                || (!foreign && p.age_secs > stale_secs + 120)
+            {
+                gone.push(p.name.clone());
+            } else if ended {
+                ended_here.insert(p.name.clone());
+            }
+        }
+        // Ready slots past their age, and pools no step asked for lately.
+        let (mut retire, plans) = {
+            let mut pools = self.pools();
+            let mut retire = Vec::new();
+            let mut plans = Vec::new();
+            for (id, pool) in pools.iter_mut() {
+                // A ready slot that ended serves nothing.
+                let (dead, alive): (Vec<Ready>, Vec<Ready>) = pool
+                    .ready
+                    .drain(..)
+                    .partition(|r| ended_here.contains(&r.pod));
+                pool.ready = alive.into();
+                retire.extend(dead.into_iter().map(|r| r.pod));
+                while pool
+                    .ready
+                    .front()
+                    .is_some_and(|r| now.duration_since(r.ready_at) >= max_age)
+                {
+                    if let Some(r) = pool.ready.pop_front() {
+                        retire.push(r.pod);
+                    }
+                }
+                let target = pool.target(&self.settings, now);
+                while pool.ready.len() > target {
+                    if let Some(r) = pool.ready.pop_front() {
+                        retire.push(r.pod);
+                    }
+                }
+                let short = target.saturating_sub(pool.ready.len() + pool.starting);
+                plans.push((id.clone(), short));
+                metrics::ready(&pool.spec.role, id, pool.ready.len());
+            }
+            (retire, plans)
+        };
+        // Room: what the quotas leave after this round's deletions is read again next round.
+        let quotas = self.cluster.quotas().await.unwrap_or_default();
+        let free = free_of(&quotas);
+        let slot = self.settings.need();
+        let pressed = self
+            .run_need
+            .iter()
+            .any(|(k, need)| free.get(k).is_some_and(|f| f < need));
+        if pressed {
+            // Runs need the room: one ready slot goes each round, from the pool with the most.
+            let mut pools = self.pools();
+            if let Some(pool) = pools.values_mut().max_by_key(|p| p.ready.len())
+                && let Some(r) = pool.ready.pop_front()
+            {
+                retire.push(r.pod);
+            }
+        }
+        for pod in retire.into_iter().chain(gone) {
+            if let Err(e) = self.cluster.delete(&pod).await {
+                tracing::warn!(%pod, error = %e, "a slot could not be deleted");
+            }
+        }
+        if pressed {
+            return Ok(());
+        }
+        let mut free = free;
+        let mut held: usize = self.pools().values().map(PoolState::held).sum();
+        for (id, short) in plans {
+            for _ in 0..short {
+                // A new slot only where the quotas leave room for it and for one run besides
+                // (ADR 0018, decision 4), and within the worker's own bound.
+                let room = slot.iter().all(|(k, need)| match free.get(k) {
+                    Some(f) => *f >= need + self.run_need.get(k).copied().unwrap_or(0),
+                    None => true,
+                });
+                if !room || held >= self.settings.max {
+                    return Ok(());
+                }
+                for (k, need) in &slot {
+                    if let Some(f) = free.get_mut(k) {
+                        *f -= need;
+                    }
+                }
+                held += 1;
+                self.start(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make one slot of pool `id` and put it in the ready queue once its container runs.
+    fn start(self: &Arc<Self>, id: &str) {
+        let spec = {
+            let mut pools = self.pools();
+            let Some(pool) = pools.get_mut(id) else {
+                return;
+            };
+            pool.starting += 1;
+            pool.spec.clone()
+        };
+        let me = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let name = format!(
+                "{NAME_PREFIX}{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..16]
+            );
+            let made = Instant::now();
+            let ready = async {
+                let pod = pod(&me.settings, &me.pods, &spec, &name, &me.owner)?;
+                me.cluster.create(&pod).await?;
+                me.cluster.running(&name, Duration::from_secs(300)).await
+            }
+            .await;
+            let role = spec.role_kind().unwrap_or(RoleKind::Test);
+            let failed = {
+                let mut pools = me.pools();
+                let pool = pools.get_mut(&id);
+                match (pool, ready) {
+                    (Some(pool), Ok(())) => {
+                        pool.starting = pool.starting.saturating_sub(1);
+                        let took = made.elapsed();
+                        metrics::refilled(role, took);
+                        pool.refill = Some(match pool.refill {
+                            Some(r) => (r * 3 + took) / 4,
+                            None => took,
+                        });
+                        pool.ready.push_back(Ready {
+                            pod: name.clone(),
+                            ready_at: Instant::now(),
+                        });
+                        metrics::ready(&spec.role, &id, pool.ready.len());
+                        None
+                    }
+                    (pool, result) => {
+                        if let Some(pool) = pool {
+                            pool.starting = pool.starting.saturating_sub(1);
+                        }
+                        Some(result.err().map(|e| format!("{e:#}")).unwrap_or_default())
+                    }
+                }
+            };
+            if let Some(why) = failed {
+                metrics::fault(role, "refill");
+                tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
+                let _ = me.cluster.delete(&name).await;
+            }
+        });
+    }
+
+    /// The ready slots of every pool, for tests and the metrics.
+    pub fn ready_count(&self) -> usize {
+        self.pools().values().map(|p| p.ready.len()).sum()
+    }
+}
+
+/// What each quota resource has free: the least over the quotas that limit it.
+fn free_of(quotas: &[Quota]) -> BTreeMap<String, i64> {
+    let mut free: BTreeMap<String, i64> = BTreeMap::new();
+    for q in quotas {
+        for (k, hard) in &q.hard {
+            let left = hard - q.used.get(k).copied().unwrap_or(0);
+            free.entry(k.clone())
+                .and_modify(|f| *f = (*f).min(left))
+                .or_insert(left);
+        }
+    }
+    free
+}
+
+/// A plan's inputs, read and hashed: `None` when they hold more than `most` bytes.
+async fn read_inputs(plan: &Plan, most: u64) -> anyhow::Result<Option<Vec<(InputMeta, Vec<u8>)>>> {
+    let mut total = 0u64;
+    let mut out = Vec::with_capacity(plan.inputs.len());
+    for input in &plan.inputs {
+        let bytes = match &input.source {
+            PlanSource::Bytes(b) => b.clone(),
+            PlanSource::File(path) => {
+                let len = tokio::fs::metadata(path).await?.len();
+                if total + len > most {
+                    return Ok(None);
+                }
+                tokio::fs::read(path).await?
+            }
+        };
+        total += bytes.len() as u64;
+        if total > most {
+            return Ok(None);
+        }
+        out.push((
+            InputMeta {
+                name: input.name.clone(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(&bytes)),
+                template: input.template,
+            },
+            bytes,
+        ));
+    }
+    Ok(Some(out))
+}
+
+/// The slot leases a run's steps name (`outputs.slot`), which its record needs recorded. A step
+/// whose `outputs.slot` is not a placement stops the record.
+pub fn leases_of(steps: &[qed_core::run::StepRecord]) -> anyhow::Result<Vec<Lease>> {
+    steps
+        .iter()
+        .filter_map(|s| s.outputs.get("slot").map(|v| (s, v)))
+        .map(|(s, v)| {
+            let p: Placement = serde_json::from_value(v.clone()).map_err(|e| {
+                anyhow::anyhow!("step {} names a slot it does not place: {e}", s.name)
+            })?;
+            Ok(Lease {
+                id: p.lease,
+                generation: p.generation,
+            })
+        })
+        .collect()
+}
+
+/// The run directory a plan's file inputs are in, for the executor's checks.
+pub fn plan_paths(plan: &Plan) -> Vec<PathBuf> {
+    plan.inputs
+        .iter()
+        .filter_map(|i| match &i.source {
+            PlanSource::File(p) => Some(p.clone()),
+            PlanSource::Bytes(_) => None,
+        })
+        .collect()
+}
