@@ -1588,6 +1588,17 @@ pub(crate) fn axioms_text(axioms: &[String]) -> String {
     }
 }
 
+/// What a check that waits for a sandbox waits for: the interactive checks ahead of it, which
+/// run before QED's other work. Empty for a check whose draft is queued as batch work.
+fn ahead_text(ahead: Option<i64>) -> String {
+    match ahead {
+        None => String::new(),
+        Some(0) => "No check is ahead of yours. Checks run before QED's other work.".into(),
+        Some(1) => "1 check is ahead of yours. Checks run before QED's other work.".into(),
+        Some(n) => format!("{n} checks are ahead of yours. Checks run before QED's other work."),
+    }
+}
+
 fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
     let marks = kernel_marks(c);
     let explained = crate::lean_messages::explain(
@@ -1596,6 +1607,7 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
     );
     json!({
         "id": c.id, "task": c.task, "state": c.state, "outcome": c.outcome,
+        "ahead": c.ahead, "ahead_text": ahead_text(c.ahead),
         "detail": c.detail, "step": c.step, "steps": c.steps,
         "log": c.log_seq.map(|s| json!({"seq": s, "url": format!("/api/v1/log/entries/{s}")})),
         "created_at": util::rfc3339(&c.created_at),
@@ -1623,6 +1635,8 @@ pub struct CheckPage {
     pub title: String,
     pub back: String,
     pub state: String,
+    /// What a queued check waits for ([`ahead_text`]).
+    pub ahead: String,
     pub outcome: String,
     pub detail: String,
     pub log: Option<i64>,
@@ -1770,6 +1784,7 @@ pub async fn check(
         title,
         back,
         state: c.state.clone(),
+        ahead: ahead_text(c.ahead),
         outcome: c.outcome.clone().unwrap_or_default(),
         detail: c.detail.clone().unwrap_or_default(),
         log: c.log_seq,

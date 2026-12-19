@@ -19,6 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::blob::BlobStore;
+use crate::db::jobs::INTERACTIVE_PRIORITY;
 use crate::db::native::{self, Account};
 use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
 
@@ -282,13 +283,13 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
     if let Some(r) = s.reference {
         drafts.push(native::enqueue(pool, &account, s.course, r).await?);
     }
-    // Course checks wait behind the registry's own work (lower priority values run first). The
-    // job asks the verifier for what the course's rules follow: the graph of the file's
-    // constants and their closure hashes (ADR 0014).
+    // A learner waits for the check at the screen, so `native::enqueue` queues its jobs ahead of
+    // batch work (`jobs::INTERACTIVE_PRIORITY`). The job asks the verifier for what the course's
+    // rules follow: the graph of the file's constants and their closure hashes (ADR 0014).
     for &(c, created) in &drafts {
         if created {
             sqlx::query(
-                "update jobs set priority = 300, payload = payload || '{\"course\": true}'
+                "update jobs set payload = payload || '{\"course\": true}'
                  where idempotency_key = $1 and state = 'queued'",
             )
             .bind(job_key(c))
@@ -346,10 +347,12 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
     // The job ended `done` after its last fault, or `failed` after an error or a lost lease.
     let requeued = sqlx::query(
         "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
-                         locked_by = null, lease_expires_at = null, updated_at = now()
+                         locked_by = null, lease_expires_at = null, updated_at = now(),
+                         priority = $2
          where idempotency_key = $1 and state in ('done', 'failed')",
     )
     .bind(job_key(candidate))
+    .bind(INTERACTIVE_PRIORITY)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -391,12 +394,13 @@ async fn refresh_draft(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error
     let requeued = sqlx::query(
         "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
                          locked_by = null, lease_expires_at = null, updated_at = now(),
-                         priority = 300,
+                         priority = $2,
                          payload = payload || '{\"course\": true, \"refreshed\": true}'
          where idempotency_key = $1 and state in ('done', 'failed')
            and not (payload ? 'refreshed')",
     )
     .bind(job_key(candidate))
+    .bind(INTERACTIVE_PRIORITY)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -420,6 +424,9 @@ pub struct Check {
     pub task: String,
     /// `queued`, `running` or `done`.
     pub state: String,
+    /// While the check waits for a sandbox as interactive work: how many interactive verify jobs
+    /// are ready ahead of its draft's ([`AHEAD_SQL`]). `None` for a draft queued as batch work.
+    pub ahead: Option<i64>,
     pub outcome: Option<String>,
     pub detail: Option<String>,
     /// The step running now, or the step that failed, in the engine's words.
@@ -526,6 +533,17 @@ pub async fn settle(
     Ok(())
 }
 
+/// How many interactive verify jobs are ready ahead of the job `$1` in claim order
+/// (`jobs::claim_within`), while that job is queued as interactive work; no row otherwise. Only the
+/// few interactive jobs are read (`jobs_ready`).
+pub const AHEAD_SQL: &str = "select (
+        select count(*) from jobs a
+        where a.state = 'queued' and a.priority < 0 and a.kind = 'verify'
+          and a.run_after <= now()
+          and (a.priority, a.run_after, a.id) < (me.priority, me.run_after, me.id))
+    from jobs me
+    where me.idempotency_key = $1 and me.state = 'queued' and me.priority < 0";
+
 async fn describe(
     pool: &PgPool,
     blobs: Option<&dyn BlobStore>,
@@ -574,10 +592,21 @@ async fn describe(
     } else {
         "queued"
     };
+    // A check without a run waits for its own draft. The task's reference is shared and was
+    // usually verified long before.
+    let ahead = if state == "queued" {
+        sqlx::query_scalar(AHEAD_SQL)
+            .bind(job_key(row.candidate_id))
+            .fetch_optional(pool)
+            .await?
+    } else {
+        None
+    };
     Ok(Check {
         id: row.id,
         task: row.task.clone(),
         state: state.into(),
+        ahead,
         outcome: row.outcome.clone(),
         detail: row.detail.clone(),
         step,

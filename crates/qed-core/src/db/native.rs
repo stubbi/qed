@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::db::jobs::INTERACTIVE_PRIORITY;
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +127,9 @@ pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Er
         .await
 }
 
+/// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
+/// screen, so its verify job is interactive (`jobs::INTERACTIVE_PRIORITY`), and so is the queued
+/// job of a draft sent again.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
@@ -166,6 +170,14 @@ pub async fn enqueue(
     .fetch_optional(&mut *tx)
     .await?
     {
+        sqlx::query(
+            "update jobs set priority = $2, updated_at = now()
+             where idempotency_key = $1 and state = 'queued' and priority > $2",
+        )
+        .bind(format!("verify:{id}:native"))
+        .bind(INTERACTIVE_PRIORITY)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         return Ok((id, false));
     }
@@ -191,11 +203,12 @@ pub async fn enqueue(
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "insert into jobs (kind, payload, idempotency_key, cost_class)
-         values ('verify', $1, $2, 'S')",
+        "insert into jobs (kind, payload, idempotency_key, cost_class, priority)
+         values ('verify', $1, $2, 'S', $3)",
     )
     .bind(json!({"candidate":id,"via":"native"}))
     .bind(format!("verify:{id}:native"))
+    .bind(INTERACTIVE_PRIORITY)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

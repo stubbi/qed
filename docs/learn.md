@@ -176,11 +176,12 @@ task's hash, so they count for the earlier version only.
 Only `solved` counts. ADR 0014 explains why nothing the learner writes can make a fixed check
 pass. A solution counts for the version of the task it solved: editing any field that decides the
 outcome, or the course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A
-certificate records the toolchain its tasks were checked with. Course checks run at a lower
-priority than the registry's own work. Messages are shown with line numbers counted from the
-learner's first line. Faults are retried by the worker and the check waits meanwhile; a draft
-whose every attempt faulted is queued again when someone sends it. Learners' proofs are never
-published.
+certificate records the toolchain its tasks were checked with. Course checks are interactive work:
+they run before the registry's own work, which keeps a turn (docs/verification.md, "Interactive
+checks"). While a check waits, the page says how many checks are ahead of it. Messages are shown
+with line numbers counted from the learner's first line. Faults are retried by the worker and the
+check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
+Learners' proofs are never published.
 
 ## Questions, registry traces and pull requests
 

@@ -418,7 +418,22 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
 
     let (r, queued) = get_json(&site, &format!("{COURSE}/checks/{id}"), &guest).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_ne!(queued["state"], "done");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    // A learner waits at the screen: the check goes before batch work, with nothing ahead.
+    assert_eq!(queued["ahead"], 0, "{queued}");
+    assert_eq!(
+        queued["ahead_text"],
+        "No check is ahead of yours. Checks run before QED's other work."
+    );
+    let priority: i32 = sqlx::query_scalar(
+        "select j.priority from learner_checks c
+         join jobs j on j.idempotency_key = 'verify:' || c.candidate_id || ':native'
+         where c.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(priority, qed_core::db::jobs::INTERACTIVE_PRIORITY);
     assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-store");
     let (stranger, _) = get_json(&site, &format!("{COURSE}/checks/{id}"), "").await;
     assert_eq!(stranger.status, StatusCode::NOT_FOUND);
@@ -478,11 +493,14 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         .bind(candidate)
         .execute(&db.pool)
         .await?;
-    // A job ends `failed` after an error on its last attempt.
-    sqlx::query("update jobs set state = 'failed', attempts = 5 where idempotency_key = $1")
-        .bind(format!("verify:{candidate}:native"))
-        .execute(&db.pool)
-        .await?;
+    // A job ends `failed` after an error on its last attempt. This one was queued as batch work,
+    // as course checks were before they became interactive.
+    sqlx::query(
+        "update jobs set state = 'failed', attempts = 5, priority = 300 where idempotency_key = $1",
+    )
+    .bind(format!("verify:{candidate}:native"))
+    .execute(&db.pool)
+    .await?;
     post(
         &site,
         &format!("{COURSE}/checks"),
@@ -498,6 +516,15 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     .fetch_one(&db.pool)
     .await?;
     assert_eq!((state.as_str(), job.as_str()), ("queued", "queued"));
+    let priority: i32 = sqlx::query_scalar("select priority from jobs where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:native"))
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(
+        priority,
+        qed_core::db::jobs::INTERACTIVE_PRIORITY,
+        "a draft queued again is interactive"
+    );
 
     // One address makes at most 20 guests an hour, whatever cookie it sends.
     let mut limited = false;
