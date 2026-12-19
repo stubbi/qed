@@ -4,6 +4,8 @@ Lean 4 NDJSON export format (version 3.1.0), using the exporter library of the s
 
   qed-export [--describe-out FILE] [--also NAME]... MODULE...   the export, on standard output
   qed-export --all MODULE...                                     every declaration of the environment
+  qed-export --delta MODULE                                      one module's delta export (QedDelta.lean)
+  qed-export --library MODULE...                                 the delta export of every module of a closure
 
 A module's own declarations are those the module itself adds to the environment (all of them,
 private and auxiliary ones included), in the order of their names, so that two runs on the same
@@ -27,8 +29,11 @@ imported without their environment extensions, and nothing is pretty-printed. QE
 with its own code and with the kernels.
 
 This file is a template: `@IMPORTS@` and `@OPEN@` are filled in per toolchain by deploy/lean/build.sh.
+`--delta` and `--library` are QedDelta.lean's, which build.sh builds for toolchains before v4.36; for
+later ones it builds a QedDelta that says so and exits 2.
 -/
 @IMPORTS@
+import QedDelta
 import Lean.DocString
 open Lean @OPEN@
 
@@ -98,6 +103,8 @@ def describe (env : Environment) (names : Array Name) (h : IO.FS.Handle) : IO Un
 
 def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
+  if args.head? == some "--delta" || args.head? == some "--library" then
+    return ← QedDelta.main args
   let rec parse (args : List String) (describeOut : Option String) (all : Bool) (also mods : Array Name) :
       Except String (Option String × Bool × Array Name × Array Name) :=
     match args with
