@@ -98,8 +98,12 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     // with its final project and record. Served 99,477 bytes after it (the file 90,065 bytes
     // before and 99,422 after; 17,486 to 19,570 bytes with gzip -9). No rule was left unused.
     // 99,977 until the Lean versions page (/toolchains) added its rules, 1,061 bytes of the file.
-    // Served 100,974 bytes after it (20,102 bytes with gzip -9); the budget is that and about 150.
-    assert!(css.bytes < 101_125, "stylesheet: {} bytes", css.bytes);
+    // Served 100,974 bytes after it (20,102 bytes with gzip -9).
+    // 101,125 until the theorem page and the run page were laid out like a repository's (design.md,
+    // Theorem page, Run page): tabs, menus, the About sidebar, grouped run steps. The file was
+    // 99,892 bytes before and 107,448 after, with the replaced theorem and step rules deleted
+    // (19,904 to 21,588 bytes with gzip -9).
+    assert!(css.bytes < 108_000, "stylesheet: {} bytes", css.bytes);
     // The site script loads, deferred, since the hero field has the suggestions of every other
     // search field. Served 33,765 bytes then, most of it for other pages. 34,000 until search
     // inside a project (readable addresses) sent the project with suggestions and kept it in the

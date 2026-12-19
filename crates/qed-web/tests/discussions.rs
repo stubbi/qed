@@ -44,8 +44,9 @@ async fn signed_in_accounts_discuss_results_and_fork_statements() {
     let me = format!("__Host-qed-workspace={secret}");
     let slug = "mathlib/Nat.exists_infinite_primes";
     let address = "/leanprover-community/mathlib4/Nat.exists_infinite_primes";
-    let page = a.get(address).await;
+    let page = a.get(&format!("{address}?tab=discussion")).await;
     assert!(page.body.contains("Start a discussion") && !page.body.contains("href=\"/d/"));
+    let page = a.get(address).await;
     assert!(
         page.body
             .contains("/workspace?fork=mathlib/Nat.exists_infinite_primes")
@@ -77,7 +78,7 @@ async fn signed_in_accounts_discuss_results_and_fork_statements() {
     let replied = post(&a, &at, "body=Yes.", &me).await;
     assert_eq!(replied.status, StatusCode::SEE_OTHER);
     assert!(a.get(&at).await.body.contains("<p>Yes.</p>"));
-    let page = a.get(address).await;
+    let page = a.get(&format!("{address}?tab=discussion")).await;
     assert!(page.body.contains("A shorter proof?"));
     assert!(page.body.contains("2 comments"));
 

@@ -570,3 +570,43 @@ mod tests {
         assert!(prefix_range("d88c56cz").is_none());
     }
 }
+
+/// What a run's page needs to know beyond the run: its project's address, and the run of the same
+/// project (or, without a project, the same candidate) that started before it.
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct RunContext {
+    pub project_address: Option<String>,
+    pub has_previous: bool,
+    pub previous_toolchain: Option<String>,
+}
+
+/// The context of run `id`. A run QED has not recorded as a verification has none.
+pub async fn context(pool: &PgPool, id: Uuid) -> Result<RunContext, sqlx::Error> {
+    let found: Option<RunContext> = sqlx::query_as(
+        "with me as (
+            select v.id, v.started_at, v.candidate_id, coalesce(b.project_id, c.project_id) as project_id
+            from verifications v
+            left join builds b on b.id = v.build_id
+            left join candidates c on c.id = v.candidate_id
+            where v.id = $1)
+         select p.address as project_address, prev.id is not null as has_previous,
+                prev.toolchain as previous_toolchain
+         from me
+         left join projects p on p.id = me.project_id
+         left join lateral (
+            select v2.id, coalesce(e.toolchain, b2.toolchain) as toolchain
+            from verifications v2
+            left join builds b2 on b2.id = v2.build_id
+            left join candidates c2 on c2.id = v2.candidate_id
+            left join environments e on e.id = coalesce(v2.environment_id, b2.environment_id)
+            where v2.visibility = 'public' and v2.id <> me.id and v2.started_at < me.started_at
+              and (coalesce(b2.project_id, c2.project_id) = me.project_id
+                   or (me.project_id is null and v2.candidate_id = me.candidate_id))
+            order by v2.started_at desc
+            limit 1) prev on true",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.unwrap_or_default())
+}

@@ -498,7 +498,7 @@ async fn every_link_uses_the_new_addresses() {
     // The owner and the repository above the name.
     let place = r
         .body
-        .split("<p class=\"qa-label rc-where\">")
+        .split("<p class=\"th-crumb\">")
         .nth(1)
         .and_then(|p| p.split("</p>").next())
         .expect("the theorem's place");
