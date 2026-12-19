@@ -73,8 +73,6 @@ else
     envs+=("${name%.json}")
   done
 fi
-# TEMPORARY, to be reverted: measure v4.36.0's kernels on its own Init and Lean (stubbi/qed#299).
-[[ " ${envs[*]-} " == *" v4.36.0-core "* ]] || envs+=(v4.36.0-core)
 if ((${#envs[@]} == 0)); then
   echo "no core environment changed; nothing to qualify"
   exit 0
