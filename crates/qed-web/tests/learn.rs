@@ -254,6 +254,14 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
         c.episodes.len()
     )));
     assert!(course.body.contains(&format!(">{tasks} tasks solved<")));
+    // The description promises video only once the course file has one.
+    let video = c.episodes.iter().any(|e| e.released());
+    let neutral = format!(
+        "content=\"A free Lean 4 course in {} episodes with tasks QED checks.",
+        c.episodes.len()
+    );
+    assert_eq!(course.body.contains(&neutral), !video);
+    assert_eq!(course.body.contains("content=\"A free video course"), video);
     // Status words: nothing out is a row without a link; tasks without a video say so.
     assert!(course.body.contains(
         "<span class=\"lr-row off\"><span class=\"lr-code\">0.0</span><span class=\"lr-t\">Why learn Lean now</span><span class=\"lr-st\">Not out yet</span></span>"
@@ -758,6 +766,11 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     course_page_for_a_guest(&page.body, "0.1", "Play, 6 min");
     assert!(page.body.contains("<span class=\"lr-st v\">6 min</span>"));
     assert!(page.body.contains("A free video course in 1 episode<"));
+    // This course's one episode has its video, so the description may say so.
+    assert!(
+        page.body
+            .contains("content=\"A free video course on Lean 4 with exercises QED checks.")
+    );
     assert!(page.body.contains(">1 task solved<"));
     // The holder is fetched only for the course page's hero.
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;

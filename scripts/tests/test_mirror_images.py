@@ -140,6 +140,19 @@ class Pulls(unittest.TestCase):
                     self.assertIn(job["permissions"].get("packages"), ("read", "write"), f"{file} {name}")
         self.assertGreaterEqual(found, 5)
 
+    def test_every_job_logs_in_to_ghcr_before_docker_pulls(self):
+        # The step memory run unpacks production's verifier image from ghcr.io/stubbi.
+        found = 0
+        for file, name, job in jobs():
+            runs = [step.get("run", "") for step in job.get("steps", [])]
+            for i, run in enumerate(runs):
+                if re.search(r"\bdocker (create|pull|run)\b", run):
+                    found += 1
+                    login = [r for r in runs[:i] if re.search(r"docker login ghcr\.io ", r)]
+                    self.assertTrue(login, f"{file} {name} pulls with docker before it logs in to ghcr.io")
+                    self.assertIn(job["permissions"].get("packages"), ("read", "write"), f"{file} {name}")
+        self.assertGreaterEqual(found, 1)
+
     def test_every_reference_to_a_copy_names_its_pinned_digest(self):
         texts = [json.dumps(w) for w in WORKFLOWS.values()]
         texts += [code(p) for p in DOCKERFILES + pipeline_scripts()]

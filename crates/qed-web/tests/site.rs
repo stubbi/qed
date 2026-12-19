@@ -165,6 +165,23 @@ async fn the_site_the_api_and_mcp() {
         assert!(r.body.starts_with("# "), "{md} is not markdown");
     }
 
+    // llms.txt names every section an agent may need (AGENTS.md, Search and agents), and each
+    // link answers.
+    let llms = a.get("/llms.txt").await.body;
+    for section in [
+        "/explore?q=prime",
+        "/connect.md",
+        "/about.md",
+        "/learn/lean-4-from-scratch",
+        "/press",
+    ] {
+        assert!(
+            llms.contains(&format!("https://qedsquare.com{section}")),
+            "llms.txt lacks {section}"
+        );
+        assert_eq!(a.get(section).await.status, StatusCode::OK, "{section}");
+    }
+
     // Sitemaps list only listed theorems, and robots.txt points at them.
     let r = a.get("/robots.txt").await;
     assert!(
