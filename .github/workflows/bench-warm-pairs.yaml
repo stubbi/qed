@@ -1,0 +1,185 @@
+# One-off measurement, no gate: how many Left to Solve pairs one CPU core checks when the library
+# stays loaded, against today's `qed-verify run` of a pair and ADR 0055's single-use sandboxes
+# (docs/measurements/warm-pair-throughput.md). It reads production's verifier and library images
+# and changes nothing. It runs when dispatched, and on a push to a branch other than main that
+# changes its own files; a commit message with [build] only builds the warm programs, one with
+# [smoke] runs every part on a few pairs.
+name: Bench warm pairs
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: full, smoke (a few pairs) or build (the warm programs only)
+        type: choice
+        options: [full, smoke, build]
+        default: full
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/bench-warm-pairs.yaml
+      - scripts/bench/warm-pairs/**
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Production's pins on 19 Dec 2026 (stubbi/cloud deploy/apps/qed, kustomization.yaml and
+  # worker.yaml): the verifier of main-20261219182439-4d90a21 and the Formal Conjectures library.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
+  ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  ENVID: v4.33.1-fc-9097e2f9
+  # The commit of the 66,260-pair Left to Solve batch (ADR 0045).
+  OMA_COMMIT: 44812125158ab5f428fa97e5b8f7c693a711495a
+  # The lean4lean commit the verifier image builds qed-lean4lean from (deploy/verify/Dockerfile).
+  LEAN4LEAN_COMMIT: 8a3735aa0b6674445a04ec48a75fdbdd3343020a
+  MODE: ${{ inputs.mode || (contains(github.event.head_commit.message, '[build]') && 'build') || (contains(github.event.head_commit.message, '[smoke]') && 'smoke') || 'full' }}
+
+jobs:
+  # Today's path: `qed-verify run` of each pair in one container, and ADR 0055's single-use model,
+  # each step a fresh process that imports what it reads.
+  baseline:
+    if: ${{ inputs.mode != 'build' && !contains(github.event.head_commit.message, '[build]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          scripts/free-runner-disk.sh
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+      - name: Install runsc and the timer
+        run: bash scripts/bench/warm-pairs/setup.sh "$RUNNER_TEMP/out"
+      - name: Pull the verifier and the library
+        run: bash scripts/bench/warm-pairs/pull.sh /mnt/b/env
+      - name: Sample the pairs
+        run: |
+          n=200; [[ "$MODE" == smoke ]] && n=24
+          python3 scripts/bench/warm-pairs/bench.py sample --repo /mnt/b/oma --commit "$OMA_COMMIT" \
+            --env-dir "/mnt/b/env/$ENVID" --out /mnt/b/data --pairs "$n"
+          python3 scripts/bench/warm-pairs/bench.py envjson --verify "$VERIFY" \
+            --env-dir "/mnt/b/env/$ENVID" --env-image "$ENVIMG" --out /mnt/b/data/env-fc.json
+          chmod 644 /mnt/b/data/env-fc.json
+      - name: Baseline, qed-verify run, runc
+        timeout-minutes: 45
+        run: |
+          n=20; [[ "$MODE" == smoke ]] && n=2
+          python3 scripts/bench/warm-pairs/bench.py baseline --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --out "$RUNNER_TEMP/out" --timer "$RUNNER_TEMP/timer" --pairs "$n"
+      - name: Single-use steps, runc
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          n=20; [[ "$MODE" == smoke ]] && n=2
+          python3 scripts/bench/warm-pairs/bench.py single --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --out "$RUNNER_TEMP/out" --timer "$RUNNER_TEMP/timer" --pairs "$n" --runtime runc
+      - name: Single-use steps, runsc
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          n=10; [[ "$MODE" == smoke ]] && n=1
+          python3 scripts/bench/warm-pairs/bench.py single --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --out "$RUNNER_TEMP/out" --timer "$RUNNER_TEMP/timer" --pairs "$n" --runtime runsc
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          cp /mnt/b/data/sample.json "$RUNNER_TEMP/out/" || true
+          python3 scripts/bench/warm-pairs/bench.py summary --out "$RUNNER_TEMP/out"
+          rm -rf "$RUNNER_TEMP/out/runs" "$RUNNER_TEMP/out/single-work"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: warm-pairs-baseline
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+
+  # The warm path: the library imported once per process, then pair after pair.
+  warm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          scripts/free-runner-disk.sh
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+      - name: Install runsc and the timer
+        run: bash scripts/bench/warm-pairs/setup.sh "$RUNNER_TEMP/out"
+      - name: Pull the verifier and the library
+        run: |
+          if [[ "$MODE" == build ]]; then docker pull -q "$VERIFY"; exit 0; fi
+          bash scripts/bench/warm-pairs/pull.sh /mnt/b/env
+      - name: Build the warm programs
+        run: python3 scripts/bench/warm-pairs/bench.py build --verify "$VERIFY" --work /mnt/b/warm --lean4lean "$LEAN4LEAN_COMMIT"
+      - name: Sample the pairs
+        if: ${{ env.MODE != 'build' }}
+        run: |
+          n=200; [[ "$MODE" == smoke ]] && n=24
+          python3 scripts/bench/warm-pairs/bench.py sample --repo /mnt/b/oma --commit "$OMA_COMMIT" \
+            --env-dir "/mnt/b/env/$ENVID" --out /mnt/b/data --pairs "$n"
+      - name: Warm, one process, runc
+        if: ${{ env.MODE != 'build' }}
+        timeout-minutes: 30
+        run: |
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runc --procs 1 \
+            --pairs "$(cat /mnt/b/data/pairs/count)"
+      - name: Warm, one process per vCPU, runc
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        timeout-minutes: 20
+        run: |
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runc --procs "$(nproc)" \
+            --pairs "$(cat /mnt/b/data/pairs/count)" --memory 10g
+      - name: Zygote, fork after import, runc
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        timeout-minutes: 15
+        run: |
+          n=40; [[ "$MODE" == smoke ]] && n=6
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runc --procs 1 \
+            --pairs "$n" --fork
+      - name: Warm, one process, runsc
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        timeout-minutes: 30
+        run: |
+          n=200; [[ "$MODE" == smoke ]] && n=12
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runsc --procs 1 --pairs "$n"
+      - name: Warm, one process per vCPU, runsc
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        timeout-minutes: 20
+        run: |
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runsc --procs "$(nproc)" \
+            --pairs "$(cat /mnt/b/data/pairs/count)" --memory 10g
+      - name: Zygote, fork after import, runsc
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        timeout-minutes: 15
+        run: |
+          n=20; [[ "$MODE" == smoke ]] && n=4
+          python3 scripts/bench/warm-pairs/bench.py warm --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
+            --data /mnt/b/data --bin /mnt/b/warm/bin --out "$RUNNER_TEMP/out" --runtime runsc --procs 1 \
+            --pairs "$n" --fork
+      - name: Summary
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        run: |
+          cp /mnt/b/data/sample.json /mnt/b/data/imports.txt "$RUNNER_TEMP/out/" || true
+          python3 scripts/bench/warm-pairs/bench.py summary --out "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && env.MODE != 'build' }}
+        with:
+          name: warm-pairs-warm
+          path: ${{ runner.temp }}/out
+          retention-days: 30
