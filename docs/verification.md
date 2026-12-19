@@ -1313,13 +1313,17 @@ run whose kernels named the module's hash, in the module's scope. A re-check is 
 when its run passed, and a rejection only when a counted kernel rejected; a run that failed
 otherwise records nothing. A run is the check of one module. A run of a module the scope holds
 already (the same file in another namespace) is recorded against it, with its check, its imports
-and its namespace's names, and a retry of a recorded run gets what it recorded.
+and its namespace's names, and a retry of a recorded run gets what it recorded. A run recorded as
+a re-check makes no module, also when its re-check is recorded while the module is.
 
 **Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
 the submission's own Lean module. A namespace binds each name, and each display name (the name
 without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
 namespace print alike and a public binding never changes what a private one resolves to. A name
-lookup reads the name's one binding on its key and checks its scope.
+lookup reads the name's one binding on its key and checks its scope. A record binds its names in
+display-name order, so two records into one namespace never wait on each other in a cycle. A
+declaration name or library constant name the registry indexes is at most 1,024 bytes; a longer
+one refuses the module by name.
 
 **Scopes.** A public run makes public entries; a private run makes entries private to its
 requester. The scope comes from the sealed verification, never from the caller. A public run
