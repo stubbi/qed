@@ -187,6 +187,30 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
+    /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
+    /// command of ADR 0056 (decisions 5 and 12). Exit 0 when the kernel accepted every declaration
+    /// and every rule held, 1 when it did not, 2 when the request was refused before the kernel
+    /// read it, 3 when `QED_EXPORT_CHECKS` does not name the environment.
+    ExportCheck {
+        #[arg(long)]
+        env: PathBuf,
+        /// The counted kernel, by its name in the environment (`lean-4.33.1`).
+        #[arg(long)]
+        kernel: String,
+        /// The request, JSON.
+        #[arg(long)]
+        request: PathBuf,
+        /// The library image digest the worker checks this environment against.
+        #[arg(long)]
+        image_digest: String,
+        /// The SHA-256 of that image's library name table.
+        #[arg(long)]
+        name_table_sha256: String,
+        /// CPU seconds the kernel has after it gets the request (decision 4).
+        #[arg(long, default_value_t = qed_verify::kernel_export::KERNEL_CPU_SECONDS)]
+        cpu_seconds: u64,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -360,6 +384,31 @@ fn main() -> anyhow::Result<()> {
         // Single-threaded, without the runtime: all its address space is for the parse.
         pipeline::analyze::child_main();
     }
+    if let Cmd::ExportCheck {
+        env,
+        kernel,
+        request,
+        image_digest,
+        name_table_sha256,
+        cpu_seconds,
+    } = &cli.cmd
+    {
+        let code = match export_check(
+            env,
+            kernel,
+            request,
+            image_digest,
+            name_table_sha256,
+            *cpu_seconds,
+        ) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("export-check: {e:#}");
+                64
+            }
+        };
+        std::process::exit(code);
+    }
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
@@ -374,9 +423,58 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
+/// `qed-verify export-check`: see [`Cmd::ExportCheck`].
+fn export_check(
+    env: &std::path::Path,
+    kernel: &str,
+    request: &std::path::Path,
+    image_digest: &str,
+    name_table_sha256: &str,
+    cpu_seconds: u64,
+) -> anyhow::Result<i32> {
+    use qed_verify::kernel_export::{self as ke, Verdict};
+    let env = qed_verify::env::Environment::read(env)?;
+    if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "code": "export_checks_off",
+                "message": format!(
+                    "checks of submitted exports are off for {}: {} does not name it",
+                    env.id,
+                    ke::SWITCH
+                ),
+            })
+        );
+        return Ok(3);
+    }
+    let spec = env
+        .kernels
+        .iter()
+        .find(|k| k.name == kernel && k.counts)
+        .ok_or_else(|| anyhow::anyhow!("{} has no counted kernel {kernel}", env.id))?;
+    let request: ke::KernelRequest = serde_json::from_slice(&std::fs::read(request)?)?;
+    let pool = ke::Pool {
+        environment: env.id.clone(),
+        image_digest: image_digest.into(),
+        name_table_sha256: name_table_sha256.into(),
+    };
+    let limits = ke::Limits {
+        cpu_seconds,
+        wall_seconds: 4 * cpu_seconds,
+    };
+    let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(match outcome.verdict {
+        Verdict::Accepted => 0,
+        Verdict::Refused => 2,
+        _ => 1,
+    })
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) | Cmd::ExportCheck { .. } => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {

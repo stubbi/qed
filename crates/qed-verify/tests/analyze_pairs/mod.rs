@@ -150,6 +150,7 @@ fi"#
         standard_axioms_only,
         family: Some(name.into()),
         own: false,
+        export_input: None,
     };
     let env = Environment {
         id: "v4.33.1-fake".into(),

@@ -31,7 +31,17 @@
    "note": "the toolchain's own kernel replays the run's whole import closure into an empty environment",
    "toolchain_dir": "/opt/lean/v4.33.1",
    "family": "lean",
-   "own": true
+   "own": true,
+   "export_input": {
+    "argv": [
+     "/opt/qed-export/v4.33.1/bin/qed-leanchecker-export"
+    ],
+    "parser": {
+     "source": "stubbi/qed",
+     "path": "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean",
+     "sha256": "71734f1551e8b92cfa9bd40f0a90baf40646aa48ec05aa5d394619ca48412cb8"
+    }
+   }
   },
   {
    "name": "lean4lean-4.33.1",

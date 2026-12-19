@@ -22,6 +22,9 @@ GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
 RELEASE = "scripts/release-images.sh"
+EXPORT_VERDICTS = "deploy/lean/export-input/export-verdicts.sh"
+LEANCHECKER_EXPORT = "deploy/lean/export-input/leanchecker/QedLeancheckerExport.lean"
+LEANCHECKER_FORM = "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean"
 REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
@@ -574,6 +577,54 @@ MUTATIONS = [
      "test_check_production"),
     ("a stall hides a release that did not arrive", PRODUCTION,
      '  problems+=("$*")', '  problem "$*"', "test_check_production"),
+    # The export input of the counted kernels (ADR 0056, decision 5)
+    ("the export verdicts pass an export input that passes a case it must fail", EXPORT_VERDICTS,
+     '[ "$status" -eq 1 ] || fail "it did not fail with exit 1"', ":", "test_export_verdicts"),
+    ("the export verdicts pass a failure that names nothing", EXPORT_VERDICTS,
+     'grep -qF "$what" || fail "it did not name $what"', 'true', "test_export_verdicts"),
+    ("the export verdicts pass a refusal without the kernel's error", EXPORT_VERDICTS,
+     "grep -qF \"already been declared '$what'\" || fail", "true || fail", "test_export_verdicts"),
+    ("the export verdicts take any refusal of an input as malformed", EXPORT_VERDICTS,
+     '[ "$status" -eq 2 ] || fail "it did not refuse the input with exit 2"',
+     '[ "$status" -ne 0 ] || fail "it did not refuse the input with exit 2"', "test_export_verdicts"),
+    ("the export verdicts ignore how an export input writes the input back", EXPORT_VERDICTS,
+     'cmp -s "$tmp/case.input" "$tmp/rewritten" || fail', 'true || fail', "test_export_verdicts"),
+    ("the export verdicts pass an export input that is not ready first", EXPORT_VERDICTS,
+     '= ready ] || fail', '= ready ] || true', "test_export_verdicts"),
+    ("the export verdicts leave out the forged recursor of an entry", EXPORT_VERDICTS,
+     "check fails QedB.rec QedOnIndB QedIndB --forge-rec QedB.rec\n", "", "test_export_verdicts"),
+    ("the export verdicts leave out a name outside the closure", EXPORT_VERDICTS,
+     "check fails QedO1.w QedO1\n", "", "test_export_verdicts"),
+    ("the export verdicts leave out the image change", EXPORT_VERDICTS,
+     "check fails QedLibX.x QedLibX\n", "", "test_export_verdicts"),
+    ("the export verdicts leave out the pool of another closure", EXPORT_VERDICTS,
+     'check malformed "a pool of another closure" QedD3\n', "", "test_export_verdicts"),
+    ("the export verdicts run the cases without the forged modules", EXPORT_VERDICTS,
+     "forge value QedBad QedBad.t False\n", "", "test_export_verdicts"),
+    ("the export input's build does not check what it built", "deploy/lean/export-input/build.sh",
+     '    sh "$here/export-verdicts.sh"', '    true "$here/export-verdicts.sh"', "test_export_input_wiring"),
+    ("the image does not build the export input", "deploy/verify/Dockerfile",
+     "sh /src/deploy/lean/export-input/build.sh leanchecker", "true /src/deploy/lean/export-input/build.sh leanchecker",
+     "test_export_input_wiring"),
+    ("the export input adds a name the environment holds", LEANCHECKER_EXPORT,
+     "      if (env.find? ci.name).isSome then\n", "      if false then\n", "test_export_input_wiring"),
+    ("the export input leaves out a copy whatever its proof", LEANCHECKER_EXPORT,
+     "        if sameCopy d.constants[0]! prev then\n", "        if true then\n", "test_export_input_wiring"),
+    ("the export input adds an entry's inductive block without the kernel", LEANCHECKER_EXPORT,
+     "      | .block .. => env ← replayed env d.constants\n", "      | .block .. => pure ()\n",
+     "test_export_input_wiring"),
+    ("the export input lets the kernel add a constant the unit does not declare", LEANCHECKER_EXPORT,
+     "    unless want.contains n do\n", "    unless true do\n", "test_export_input_wiring"),
+    ("the export input does not write the unit back", LEANCHECKER_EXPORT,
+     "  unless written == p.lines do\n", "  unless true do\n", "test_export_input_wiring"),
+    ("the export input takes a pool for any closure", LEANCHECKER_EXPORT,
+     "      unless sameModules closure (moduleNames s) do\n", "      unless true do\n", "test_export_input_wiring"),
+    ("the export input reads an inductive block it has not checked", LEANCHECKER_FORM,
+     '      ofExcept "inductive block" (checkBlock ts cs rs)\n', "", "test_export_input_wiring"),
+    ("the export input reads unsafe definitions", LEANCHECKER_FORM,
+     '      unless (← strField o "safety") == "safe" do\n', '      unless true do\n', "test_export_input_wiring"),
+    ("the export input reads a unit for another Lean", LEANCHECKER_FORM,
+     "  unless lines[0]? == some metaLine do\n", "  unless true do\n", "test_export_input_wiring"),
 ]
 
 

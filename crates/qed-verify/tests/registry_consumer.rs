@@ -555,6 +555,7 @@ fn environment(root: &Path) -> Result<(Environment, ToolchainManifest, RegistryB
             standard_axioms_only: false,
             family: None,
             own: counts,
+            export_input: None,
         });
     }
     let exporter = toolchain_dir.join("bin/qed-export");

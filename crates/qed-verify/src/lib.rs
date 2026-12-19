@@ -12,6 +12,7 @@ pub mod comparator_derivation;
 pub mod env;
 pub mod export;
 pub mod group;
+pub mod kernel_export;
 mod lake_archive_readback;
 pub mod lake_capture;
 pub mod libraries;

@@ -71,6 +71,38 @@ pub struct KernelSpec {
     /// The toolchain's own checker, which every listed declaration needs.
     #[serde(default)]
     pub own: bool,
+    /// The kernel's export input (ADR 0056, decision 5), for checks of submitted exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_input: Option<ExportInputSpec>,
+}
+
+/// How a counted kernel reads a kernel input (`qed.kernel-input/v1`,
+/// deploy/lean/export-input/README.md): the command of a cold slot and of the one-shot step, to
+/// which a slot that imports before its lease adds `--pool` or `--generic` and its modules, and
+/// the parser it reads the canonical form with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportInputSpec {
+    pub argv: Vec<String>,
+    pub parser: ParserSpec,
+}
+
+/// A parser of the canonical form: the source file in stubbi/qed that holds it, and that file's
+/// SHA-256. Two counted kernels with the same parser count as one family (decision 5, rule 2;
+/// `qed_core::listing::enough`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParserSpec {
+    pub source: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+impl ParserSpec {
+    /// The parser's identity in a step's outputs: `stubbi/qed:<path>@sha256:<hex>`.
+    pub fn id(&self) -> String {
+        format!("{}:{}@sha256:{}", self.source, self.path, self.sha256)
+    }
 }
 
 /// Where a capable module kernel's command takes module names (ADR 0026): one per process by
@@ -527,6 +559,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: true,
+            export_input: None,
         }];
         e.comparator = Some(ComparatorSpec {
             lake: tc.join("bin/lake"),
@@ -606,6 +639,46 @@ mod tests {
                 "/opt/qed-export/v4.33.1/bin/qed-leanchecker",
                 "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"
             ]
+        );
+    }
+
+    /// ADR 0056, decision 5, rule 2: the environment names each counted kernel's export input
+    /// parser by the SHA-256 of its source file, and the file in the repository is that file. No
+    /// two counted kernels name one parser. A library profile keeps each kernel's export input.
+    #[test]
+    fn the_export_inputs_name_their_parsers_by_hash() {
+        use sha2::{Digest, Sha256};
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut parsers = std::collections::BTreeSet::new();
+        let mut named = 0;
+        for k in core.kernels.iter().filter(|k| k.counts) {
+            let Some(e) = &k.export_input else { continue };
+            named += 1;
+            assert_eq!(e.parser.source, "stubbi/qed");
+            let bytes = std::fs::read(root.join(&e.parser.path)).unwrap();
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes)),
+                e.parser.sha256,
+                "{}: {} has changed; name its new SHA-256 in the environment file",
+                k.name,
+                e.parser.path
+            );
+            assert!(parsers.insert(e.parser.id()), "{} shares a parser", k.name);
+            assert!(!e.argv.is_empty());
+        }
+        assert!(named >= 1);
+        let (_, library) = core.library_profile().unwrap();
+        for (l, c) in library.iter().zip(&core.kernels) {
+            assert_eq!(l.export_input, c.export_input);
+        }
+        assert!(
+            core.kernels
+                .iter()
+                .all(|k| k.counts || k.export_input.is_none())
         );
     }
 

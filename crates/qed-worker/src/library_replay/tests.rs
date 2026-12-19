@@ -107,6 +107,7 @@ fn environment(root: &Path) -> (Environment, Reference) {
         standard_axioms_only: false,
         family: Some(name.into()),
         own,
+        export_input: None,
     };
     let env = Environment {
         id: "v4.33.1-fc-test".into(),

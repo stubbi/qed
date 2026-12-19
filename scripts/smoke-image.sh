@@ -105,6 +105,7 @@ for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron
   test -x /opt/lean/v4.36.0/bin/$k
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
+test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report

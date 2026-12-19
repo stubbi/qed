@@ -46,6 +46,31 @@ pub struct CountedKernel {
     /// The toolchain's own checker.
     pub own: bool,
     pub standard_axioms_only: bool,
+    /// The parser the kernel read a submitted export with, when it read one (ADR 0056,
+    /// decision 5, rule 2). Two kernels that read with one parser count as one family.
+    pub parser: Option<String>,
+}
+
+impl CountedKernel {
+    /// Whether this kernel counts as independent of `own`: of another family, and, when both
+    /// read a submitted export, with another parser.
+    fn independent_of(&self, own: &CountedKernel) -> bool {
+        self.family != own.family
+            && !matches!((&self.parser, &own.parser), (Some(a), Some(b)) if a == b)
+    }
+}
+
+/// The listing rule over the kernels that accepted: the toolchain's own checker, and one that is
+/// not and is independent of every own checker that accepted.
+fn own_and_independent(accepted: &[&CountedKernel]) -> bool {
+    accepted.iter().any(|k| k.own)
+        && accepted.iter().any(|k| {
+            !k.own
+                && accepted
+                    .iter()
+                    .filter(|o| o.own)
+                    .all(|o| k.independent_of(o))
+        })
 }
 
 /// The counting kernels that accepted a passing run, read from its steps. None, when the run took
@@ -76,6 +101,11 @@ pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
                 .get("standard_axioms_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            parser: s
+                .outputs
+                .get("parser")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         })
         .collect()
 }
@@ -218,20 +248,14 @@ fn auxiliary_last(last: &str) -> bool {
 }
 
 /// Whether the accepting kernels meet the listing rule: the toolchain's own checker and one of
-/// another family.
+/// another family. Kernels that read a submitted export with one parser are one family
+/// (ADR 0056, decision 5, rule 2).
 pub fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
     let accepted: Vec<&CountedKernel> = kernels
         .iter()
         .filter(|k| checks.get(&k.name) == Some(&KernelCheck::Accepted))
         .collect();
-    accepted.iter().any(|k| k.own)
-        && accepted.iter().any(|k| {
-            !k.own
-                && accepted
-                    .iter()
-                    .filter(|o| o.own)
-                    .all(|o| o.family != k.family)
-        })
+    own_and_independent(&accepted)
 }
 
 /// Judge a declaration that rests on `axioms`, from a passing run whose counting kernels are
@@ -253,15 +277,7 @@ pub fn judge(axioms: &[String], kernels: &[CountedKernel]) -> Judgement {
         .iter()
         .filter(|k| kernels_map.get(&k.name) == Some(&KernelCheck::Accepted))
         .collect();
-    let own = accepted.iter().any(|k| k.own);
-    let other_family = accepted.iter().any(|k| {
-        !k.own
-            && accepted
-                .iter()
-                .filter(|o| o.own)
-                .all(|o| o.family != k.family)
-    });
-    let enough = own && other_family;
+    let enough = own_and_independent(&accepted);
     // A kernel declines only declarations with other axioms, so a standard one was accepted by all.
     let status = if axioms.iter().any(|a| a == "sorryAx") {
         "incomplete"
@@ -288,6 +304,7 @@ mod tests {
             family: family.into(),
             own,
             standard_axioms_only: std_only,
+            parser: None,
         }
     }
 
@@ -398,5 +415,50 @@ mod tests {
             k("kernel:con-leche", "con", false, true),
         ];
         assert_eq!(judge(&ax(&["Demo.big"]), &declined).status, "unchecked");
+    }
+
+    fn reading(mut kernel: CountedKernel, parser: &str) -> CountedKernel {
+        kernel.parser = Some(parser.into());
+        kernel
+    }
+
+    #[test]
+    fn kernels_that_read_an_export_with_one_parser_are_one_family() {
+        let lean =
+            "stubbi/qed:deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean@sha256:aa";
+        let l4l = "stubbi/qed:deploy/lean/export-input/lean4lean/QedLean4leanForm.lean@sha256:bb";
+        let own_parsers = vec![
+            reading(k("kernel:lean-4.33.1", "lean", true, false), lean),
+            reading(k("kernel:lean4lean-4.33.1", "lean4lean", false, false), l4l),
+        ];
+        assert_eq!(judge(&[], &own_parsers).status, "verified");
+        let one_parser = vec![
+            reading(k("kernel:lean-4.33.1", "lean", true, false), lean),
+            reading(
+                k("kernel:lean4lean-4.33.1", "lean4lean", false, false),
+                lean,
+            ),
+        ];
+        assert_eq!(
+            judge(&[], &one_parser).status,
+            "unchecked",
+            "two kernels behind one parser are one family"
+        );
+        let checks: BTreeMap<String, KernelCheck> = one_parser
+            .iter()
+            .map(|k| (k.name.clone(), KernelCheck::Accepted))
+            .collect();
+        assert!(!enough(&checks, &one_parser));
+        let checks: BTreeMap<String, KernelCheck> = own_parsers
+            .iter()
+            .map(|k| (k.name.clone(), KernelCheck::Accepted))
+            .collect();
+        assert!(enough(&checks, &own_parsers));
+        // A kernel that compiled from source names no parser and is judged by its family alone.
+        let mixed = vec![
+            reading(k("kernel:lean-4.33.1", "lean", true, false), lean),
+            k("kernel:lean4lean-4.33.1", "lean4lean", false, false),
+        ];
+        assert_eq!(judge(&[], &mixed).status, "verified");
     }
 }

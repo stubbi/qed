@@ -102,6 +102,13 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     sha256sum bin/*; \
     rm -rf .git
 
+# The export input of the counted kernel lean-4.33.1 (ADR 0056, decision 5): Lean's kernel behind a
+# reader of the canonical form, for checks of submitted exports. It is a binary of its own, so that
+# the keyed binaries (deploy/verify/keyed-binaries.sha256) do not change. The build stops unless it
+# gives every case of deploy/lean/export-input/export-verdicts.sh its verdict. Nothing runs it until
+# QED_EXPORT_CHECKS names an environment.
+RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh leanchecker /opt/qed-export-input/v4.33.1
+
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
 # produce. The worker reads them, with the toolchains, from this image's /opt
@@ -142,6 +149,7 @@ COPY --from=lean /opt/lean/v4.36.0 /opt/lean/v4.36.0
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
+COPY --from=lean /opt/qed-export-input/v4.33.1/bin/qed-leanchecker-export /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
 COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
