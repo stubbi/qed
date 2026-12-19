@@ -165,8 +165,9 @@ fn resolve(word: &str, links: &HashMap<String, String>, uses: &[String]) -> Opti
     None
 }
 
-/// A docstring as HTML: paragraphs, inline code, bold, italics and links. Markup outside that is
-/// shown as text.
+/// A docstring as HTML: paragraphs, headings, lists, code blocks, inline code, bold and links.
+/// Raw HTML and markup outside that are shown as text. Headings become bold lines, so that an
+/// author's `#` never adds to the page's outline.
 pub fn docstring(md: &str) -> String {
     let mut html = String::new();
     for para in md.split("\n\n") {
@@ -174,31 +175,59 @@ pub fn docstring(md: &str) -> String {
         if p.is_empty() {
             continue;
         }
-        let lines: Vec<&str> = p.lines().collect();
-        if lines
-            .iter()
-            .all(|l| l.trim_start().starts_with("* ") || l.trim_start().starts_with("- "))
-        {
-            html.push_str("<ul>");
-            for l in lines {
-                let item = l.trim_start()[2..].trim();
-                html.push_str(&format!("<li>{}</li>", inline(item)));
-            }
-            html.push_str("</ul>");
-        } else if p.starts_with("```") {
+        if p.starts_with("```") {
             let body = p.trim_start_matches('`').trim_end_matches('`');
             let body = body.split_once('\n').map(|(_, b)| b).unwrap_or(body);
             html.push_str(&format!(
                 "<pre class=\"lean\">{}</pre>",
                 esc(body.trim_end())
             ));
-        } else if let Some(h) = p.strip_prefix("## ").or_else(|| p.strip_prefix("# ")) {
-            html.push_str(&format!("<p><b>{}</b></p>", inline(h)));
+            continue;
+        }
+        let (head, rest) = match p.split_once('\n') {
+            Some((h, r)) => (h, r.trim()),
+            None => (p, ""),
+        };
+        let (p, lines) = match heading(head) {
+            Some(h) => {
+                html.push_str(&format!("<p><strong>{}</strong></p>", inline(h)));
+                if rest.is_empty() {
+                    continue;
+                }
+                (rest, rest.lines().collect::<Vec<_>>())
+            }
+            None => (p, p.lines().collect()),
+        };
+        if lines.iter().all(|l| list_item(l).is_some()) {
+            html.push_str("<ul>");
+            for l in lines {
+                html.push_str(&format!("<li>{}</li>", inline(list_item(l).unwrap_or(l))));
+            }
+            html.push_str("</ul>");
         } else {
             html.push_str(&format!("<p>{}</p>", inline(&p.replace('\n', " "))));
         }
     }
     html
+}
+
+/// The text of a Markdown heading line (`# A` to `###### A`).
+fn heading(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let hashes = t.len() - t.trim_start_matches('#').len();
+    (1..=6)
+        .contains(&hashes)
+        .then(|| t[hashes..].strip_prefix(' '))
+        .flatten()
+        .map(str::trim)
+}
+
+/// The text of a list item line (`* a`, `- a`).
+fn list_item(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    t.strip_prefix("* ")
+        .or_else(|| t.strip_prefix("- "))
+        .map(str::trim)
 }
 
 fn inline(s: &str) -> String {
@@ -215,7 +244,7 @@ fn inline(s: &str) -> String {
         if let Some(r) = rest.strip_prefix("**")
             && let Some(end) = r.find("**")
         {
-            out.push_str(&format!("<b>{}</b>", esc(&r[..end])));
+            out.push_str(&format!("<strong>{}</strong>", esc(&r[..end])));
             rest = &r[end + 2..];
             continue;
         }
@@ -432,8 +461,30 @@ mod tests {
         let h = docstring("Euclid's **theorem**: `n ≤ p`.\n\nSecond <b>");
         assert_eq!(
             h,
-            "<p>Euclid&#39;s <b>theorem</b>: <code>n ≤ p</code>.</p><p>Second &lt;b&gt;</p>"
+            "<p>Euclid&#39;s <strong>theorem</strong>: <code>n ≤ p</code>.</p><p>Second &lt;b&gt;</p>"
         );
+    }
+
+    #[test]
+    fn docstrings_render_headings_and_lists() {
+        let md =
+            "**Alias** of `foo`.\n\n### Heading\nMore text.\n\n* one\n* two\n\n<script>x</script>";
+        let h = docstring(md);
+        assert!(
+            h.starts_with("<p><strong>Alias</strong> of <code>foo</code>.</p>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("<p><strong>Heading</strong></p><p>More text.</p>"),
+            "{h}"
+        );
+        assert!(h.contains("<ul><li>one</li><li>two</li></ul>"), "{h}");
+        assert!(
+            h.contains("&lt;script&gt;") && !h.contains("<script>"),
+            "{h}"
+        );
+        assert!(!h.contains("###") && !h.contains("**"), "{h}");
+        assert_eq!(docstring("#hashtag"), "<p>#hashtag</p>");
     }
 
     #[test]

@@ -498,7 +498,7 @@ async fn every_link_uses_the_new_addresses() {
     // The owner and the repository above the name.
     let place = r
         .body
-        .split("<p class=\"qa-label rc-where\">")
+        .split("<p class=\"th-crumb\">")
         .nth(1)
         .and_then(|p| p.split("</p>").next())
         .expect("the theorem's place");
@@ -635,6 +635,16 @@ async fn runs_live_at_short_addresses() {
         r.body
     );
     assert!(!r.body.contains("/v/"), "{path} links a /v/ address");
+    // Each run is named as on its own page and on a theorem's Runs tab.
+    let titled = [
+        "First verification",
+        "Re-check",
+        "New commit",
+        "Verification",
+    ]
+    .iter()
+    .any(|t| r.body.contains(&format!("href=\"/runs/d88c56c2\">{t}</a>")));
+    assert!(titled, "{path} names no run: {}", r.body);
     db.drop().await;
 }
 
@@ -787,7 +797,11 @@ async fn a_project_has_its_own_search() {
         .get(&format!("/explore?q={}&project={mathlib}", q(&own)))
         .await;
     assert!(
-        r.body.contains(&format!("href=\"/{mathlib}/{own}\"")),
+        // The name is encoded as a path segment: a Lean name may hold `'`.
+        r.body.contains(&format!(
+            "href=\"{}\"",
+            qed_core::address::theorem_path(mathlib, &own)
+        )),
         "{}",
         r.body
     );
