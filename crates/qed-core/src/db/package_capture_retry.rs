@@ -1,5 +1,9 @@
 //! Durable recovery of a failed public package capture. This ledger records
 //! operational attempts only; every recapture uses the existing ordinary verifier.
+//!
+//! A capture the capture policy refused (`crate::refusal::CAPTURE_POLICY`) is refused again for
+//! the same source, inputs and build profile, so its row ends `refused` with the verifier it was
+//! refused under. No recapture of it is scheduled under that verifier; under another, one is.
 
 use crate::{
     db::registry::CandidateInput,
@@ -22,10 +26,14 @@ const MAX_TICK: i64 = 4;
 pub struct RetryProfile<'a> {
     pub policy: &'a RegistryPolicy,
     pub profile_sha256: &'a str,
+    /// The verifier the worker runs (`qed_worker::refusal::verifier`): what a refusal is recorded
+    /// under, and what a refused row is compared with.
+    pub verifier: &'a str,
 }
 impl RetryProfile<'_> {
     fn validate(&self) -> anyhow::Result<()> {
         ensure!(is_sha256(self.profile_sha256), "invalid recapture profile");
+        ensure!(is_sha256(self.verifier), "invalid recapture verifier");
         Ok(())
     }
 }
@@ -38,6 +46,8 @@ pub struct CaptureAttempt<'a> {
     pub rule: &'a RegistrySourceRule,
     /// True if independently checked capture bytes exist in the local run.
     pub materializing: bool,
+    /// True if the capture step is a refusal by the capture policy (`crate::refusal::of_step`).
+    pub refused: bool,
 }
 
 /// Called in the transaction recording the passing proof, before completing
@@ -60,12 +70,14 @@ pub async fn record_attempt(
     )?;
     let (state, outcome, delay) = if attempt.materializing {
         ("materializing", "uploading", MATERIALIZATION_SECS)
+    } else if attempt.refused {
+        ("refused", "refused", 0)
     } else {
         ("retry_due", "capture_fault", BACKOFF_SECS)
     };
     Ok(sqlx::query_scalar(
-        "insert into registry_package_capture_retries(candidate_id,input_generation,environment_id,policy_sha256,review_sha256,store_id,profile_sha256,project_key,commit,licence,verification_id,state,last_outcome,due_at)
-        select $1,$2,$3,$4,$5,$6,$7,r.project_key,r.commit,$10,$11,$13,$14,clock_timestamp()+make_interval(secs=>$15)
+        "insert into registry_package_capture_retries(candidate_id,input_generation,environment_id,policy_sha256,review_sha256,store_id,profile_sha256,project_key,commit,licence,verification_id,state,last_outcome,due_at,refused_under)
+        select $1,$2,$3,$4,$5,$6,$7,r.project_key,r.commit,$10,$11,$13,$14,clock_timestamp()+make_interval(secs=>$15),case when $13='refused' then $17 end
         from registry_package_public_runs r
         join verifications v on v.id=r.verification_id and v.candidate_id=$1 and v.candidate_input_generation=$2 and v.environment_id=$3
         join runs n on n.id=r.run_id and n.job_id=$12
@@ -74,11 +86,14 @@ pub async fn record_attempt(
         join registry_package_active_policy a on a.singleton and a.enabled and a.source_policy_sha256=$4 and a.store_id=$6 and $5=any(a.source_review_sha256) and a.signing_key_sha256=$16
         where r.verification_id=$11 and r.project_key=$8 and r.commit=$9 and v.attestation->'claim'->>'conditional'='false'
           and exists(select 1 from jsonb_array_elements(v.attestation->'steps') s where s->>'name'='capture:registry-package' and s->>'counts'='false'
-             and s->>'verdict'=case when $13='materializing' then 'ok' else 'fault' end)
+             and s->>'verdict'=case when $13='materializing' then 'ok' else 'fault' end
+             and ($13<>'refused' or s->'outputs'->>'refusal_policy' is not null))
         on conflict(candidate_id,input_generation,environment_id,policy_sha256,review_sha256,store_id,profile_sha256)
-        do update set verification_id=excluded.verification_id,state=excluded.state,last_outcome=excluded.last_outcome,due_at=excluded.due_at,retry_job_id=null,updated_at=clock_timestamp()
+        do update set verification_id=excluded.verification_id,state=excluded.state,last_outcome=excluded.last_outcome,due_at=excluded.due_at,refused_under=excluded.refused_under,retry_job_id=null,updated_at=clock_timestamp()
         where (registry_package_capture_retries.state in ('materializing','retry_due','recapture_queued')
-          or (registry_package_capture_retries.state='exhausted' and excluded.state='materializing' and registry_package_capture_retries.verification_id<>excluded.verification_id))
+          or (registry_package_capture_retries.state='exhausted' and excluded.state='materializing' and registry_package_capture_retries.verification_id<>excluded.verification_id)
+          or (registry_package_capture_retries.state='refused' and registry_package_capture_retries.verification_id<>excluded.verification_id
+            and (excluded.state='materializing' or registry_package_capture_retries.refused_under is distinct from $17)))
           and (registry_package_capture_retries.retry_job_id is null or registry_package_capture_retries.retry_job_id=$12)
         returning id")
         .bind(attempt.input.id).bind(attempt.input.generation).bind(attempt.environment)
@@ -86,6 +101,7 @@ pub async fn record_attempt(
         .bind(profile.profile_sha256).bind(claim.key()).bind(&attempt.rule.commit).bind(&attempt.rule.licence)
         .bind(attempt.verification_id).bind(attempt.job_id).bind(state).bind(outcome).bind(delay as f64)
         .bind(crate::sha256_hex(profile.policy.log_key.as_bytes()))
+        .bind(profile.verifier)
         .fetch_optional(conn).await?)
 }
 
@@ -183,6 +199,8 @@ async fn mark(
 /// Once per minute, recheck and advance at most four due rows. A deterministic
 /// idempotency key and an atomic job+ledger transaction prevent duplicate
 /// recaptures even if a response is lost. No ordinary candidate state is edited.
+/// A refused row is due once the verifier is another than the one it was refused
+/// under, and then gets one recapture, outside the retry budget, per verifier.
 pub async fn schedule(pool: &PgPool, profile: RetryProfile<'_>) -> anyhow::Result<RetryTick> {
     profile.validate()?;
     let mut result = RetryTick::default();
@@ -192,11 +210,12 @@ pub async fn schedule(pool: &PgPool, profile: RetryProfile<'_>) -> anyhow::Resul
     let due: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select q.id,q.candidate_id from registry_package_capture_retries q
          where q.policy_sha256=$1 and q.store_id=$2 and q.profile_sha256=$3 and q.review_sha256=any($4)
-           and q.state in ('materializing','retry_due','recapture_queued') and q.due_at<=statement_timestamp()
-           and (q.state<>'recapture_queued' or exists(select 1 from jobs j where j.id=q.retry_job_id and j.state in ('done','failed')))
+           and ((q.state in ('materializing','retry_due','recapture_queued') and q.due_at<=statement_timestamp()
+             and (q.state<>'recapture_queued' or exists(select 1 from jobs j where j.id=q.retry_job_id and j.state in ('done','failed'))))
+             or (q.state='refused' and q.refused_under is distinct from $6))
          order by q.due_at,q.id limit $5")
         .bind(&profile.policy.policy_sha256).bind(&profile.policy.store_sha256).bind(profile.profile_sha256)
-        .bind(&profile.policy.review_digests).bind(MAX_TICK).fetch_all(pool).await?;
+        .bind(&profile.policy.review_digests).bind(MAX_TICK).bind(profile.verifier).fetch_all(pool).await?;
     for (id, candidate) in due {
         let mut tx = pool.begin().await?;
         // Lock in the same order as record::record, then recheck the due row.
@@ -206,10 +225,11 @@ pub async fn schedule(pool: &PgPool, profile: RetryProfile<'_>) -> anyhow::Resul
             .await?;
         let row: Option<RetryRow> = sqlx::query_as(
             "select q.input_generation,q.environment_id,q.retries,q.state,q.last_outcome from registry_package_capture_retries q
-             where q.id=$1 and q.state in ('materializing','retry_due','recapture_queued') and q.due_at<=clock_timestamp()
-               and (q.state<>'recapture_queued' or exists(select 1 from jobs j where j.id=q.retry_job_id and j.state in ('done','failed')))
+             where q.id=$1 and ((q.state in ('materializing','retry_due','recapture_queued') and q.due_at<=clock_timestamp()
+               and (q.state<>'recapture_queued' or exists(select 1 from jobs j where j.id=q.retry_job_id and j.state in ('done','failed'))))
+               or (q.state='refused' and q.refused_under is distinct from $2))
              for update")
-            .bind(id).fetch_optional(&mut *tx).await?;
+            .bind(id).bind(profile.verifier).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { continue };
         let class: Option<String> = sqlx::query_scalar(
             "select cost_class from registry_package_current_capture_retries where id=$1 and signing_key_sha256=$2",
@@ -235,7 +255,10 @@ pub async fn schedule(pool: &PgPool, profile: RetryProfile<'_>) -> anyhow::Resul
             result.recovered += 1;
             continue;
         }
-        if row.retries >= MAX_RETRIES {
+        // A refusal under another verifier gets one recapture under this one, whatever the
+        // retries a transient fault used.
+        let refused = row.state == "refused";
+        if !refused && row.retries >= MAX_RETRIES {
             mark(&mut tx, id, "exhausted", "exhausted").await?;
             tx.commit().await?;
             result.exhausted += 1;
@@ -250,18 +273,40 @@ pub async fn schedule(pool: &PgPool, profile: RetryProfile<'_>) -> anyhow::Resul
             tx.commit().await?;
             continue;
         }
-        let next = row.retries + 1;
-        let key = format!("registry-recapture:{id}:{next}");
+        let (next, key) = if refused {
+            (
+                row.retries,
+                format!("registry-recapture:{id}:refused:{}", profile.verifier),
+            )
+        } else {
+            (
+                row.retries + 1,
+                format!("registry-recapture:{id}:{}", row.retries + 1),
+            )
+        };
         let payload = serde_json::json!({"candidate":candidate,"input_generation":row.input_generation,"environment":row.environment_id,"registry_capture_retry":id});
-        let job: Uuid = sqlx::query_scalar(
+        let insert = if refused {
             "insert into jobs(kind,payload,priority,idempotency_key,max_attempts,cost_class)
-             values('verify',$1,250,$2,1,$3) returning id",
-        )
-        .bind(payload)
-        .bind(key)
-        .bind(class)
-        .fetch_one(&mut *tx)
-        .await?;
+             values('verify',$1,250,$2,1,$3)
+             on conflict (idempotency_key) where idempotency_key is not null do nothing returning id"
+        } else {
+            "insert into jobs(kind,payload,priority,idempotency_key,max_attempts,cost_class)
+             values('verify',$1,250,$2,1,$3) returning id"
+        };
+        let job: Option<Uuid> = sqlx::query_scalar(insert)
+            .bind(payload)
+            .bind(key)
+            .bind(class)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // The one recapture of a refusal under this verifier was already made, and a worker
+        // under another verifier refused it since: a rollout. It ends here.
+        let Some(job) = job else {
+            mark(&mut tx, id, "exhausted", "exhausted").await?;
+            tx.commit().await?;
+            result.exhausted += 1;
+            continue;
+        };
         let previous = if row.state == "materializing" {
             "interrupted"
         } else if row.state == "recapture_queued" {

@@ -1,8 +1,10 @@
 //! Re-verification sweeps: when an environment changes (a new Lean or Mathlib release, a new kernel
 //! profile), and a random sample every day, candidates are verified again. Candidates whose last
 //! run ended in a fault, which is no verdict, are tried again every six hours and when a new worker
-//! or verifier starts. A sweep enqueues verify jobs; their runs are new verifications beside the
-//! old ones, and nothing earlier is changed. Housekeeping schedules them ([`schedule`]).
+//! or verifier starts, except those whose inputs QED's input policy refused under the verifier
+//! that runs the sweep (`qed_core::refusal`). A sweep enqueues verify jobs; their runs are new
+//! verifications beside the old ones, and nothing earlier is changed. Housekeeping schedules them
+//! ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use qed_core::db::registry::CandidateInput;
@@ -102,10 +104,31 @@ pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
 /// asking. One attempt per sweep, so a fault that persists costs one run every six hours. Returns
 /// how many were queued.
 pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
+    retry_faults_under(pool, sweep, limit, None).await
+}
+
+/// [`retry_faults`], leaving out each candidate whose current inputs were refused by the input
+/// policy (`qed_core::refusal::INPUT_POLICY`) under `verifier`, the verifier the sweeping worker
+/// runs (`crate::refusal::verifier`): they would be refused again. A refusal under another policy
+/// or verifier leaves nothing out, so a new one runs each refused candidate once more, and its
+/// refusal then counts. Every other fault is tried again as before. `None` leaves nothing out.
+pub async fn retry_faults_under(
+    pool: &sqlx::PgPool,
+    sweep: &str,
+    limit: i64,
+    verifier: Option<&str>,
+) -> anyhow::Result<usize> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "select id from candidates where source_id <> 'verification-requests' and state = 'fault' order by updated_at limit $1",
+        "select c.id from candidates c
+         where c.source_id <> 'verification-requests' and c.state = 'fault'
+           and not exists (select 1 from input_refusals r
+               where r.candidate_id = c.id and r.input_generation = c.input_generation
+                 and r.policy = $2 and r.verifier = $3)
+         order by c.updated_at limit $1",
     )
     .bind(limit)
+    .bind(qed_core::refusal::INPUT_POLICY)
+    .bind(verifier)
     .fetch_all(pool)
     .await?;
     let mut n = 0;
@@ -114,10 +137,16 @@ pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyho
         // Under the candidate's lock, which `learn::retry_fault` also takes, so a learner's
         // resubmission and this sweep never both queue a run.
         let Some(row) = sqlx::query(
-            "select cost_class, payload, input_generation from candidates
-             where id = $1 and source_id <> 'verification-requests' and state = 'fault' for update",
+            "select cost_class, payload, input_generation from candidates c
+             where id = $1 and source_id <> 'verification-requests' and state = 'fault'
+               and not exists (select 1 from input_refusals r
+                   where r.candidate_id = c.id and r.input_generation = c.input_generation
+                     and r.policy = $2 and r.verifier = $3)
+             for update",
         )
         .bind(c)
+        .bind(qed_core::refusal::INPUT_POLICY)
+        .bind(verifier)
         .fetch_optional(&mut *tx)
         .await?
         else {
@@ -175,7 +204,9 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
     if reason == "faults" {
-        let n = retry_faults(&app.pool, &format!("sweep-{}", job.id), 200).await?;
+        let verifier = crate::refusal::verifier(app);
+        let sweep = format!("sweep-{}", job.id);
+        let n = retry_faults_under(&app.pool, &sweep, 200, Some(&verifier)).await?;
         tracing::info!(reason, enqueued = n, "sweep");
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());

@@ -511,6 +511,24 @@ limit, and starts with reason `killed`, mean the limit is too low.
   memory kill, and then ended with 128. runsc 20261012.0 reports a memory kill so under the systemd
   cgroup driver, and the runtime gives 128 to failures of its own too. The step's
   `kubernetes_timing` lists each attempt's limit and exit code.
+- **Refused inputs.** A fault whose step has the output `refusal_policy` is a refusal: QED's input
+  policy decided it from the inputs alone, and the same inputs under the same verifier are refused
+  again (docs/verification.md, "Refusals"). Its job ends at its first attempt, and the fault sweep
+  leaves its candidate out until the verifier changes. Projects that pin ProofWidgets are refused
+  at `fetch:dependencies` for `widget/package-lock.json.trace`. A refusal is no outage, and needs a
+  change to the policy or to the project. A release that changes the policy ships a new verify
+  image, so the next sweep runs each refused candidate once more. The refusals under the input
+  policy:
+
+  ```sql
+  select r.verifier, count(*), max(r.recorded_at) from input_refusals r
+  join candidates c on c.id = r.candidate_id and c.input_generation = r.input_generation
+  where c.state = 'fault' group by r.verifier;
+  ```
+
+  A capture the capture policy refused ends `refused` in `registry_package_capture_retries`, and
+  `qed_registry_capture_outcomes_total{outcome="refused"}` counts it. The proof's pass stands. A new
+  verifier schedules one more capture of it.
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". The alert counts `cause="storage"` of

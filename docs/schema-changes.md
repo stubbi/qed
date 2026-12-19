@@ -3,6 +3,19 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0440_input_refusals.sql (engine, 19 Dec 2026)
+
+A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,
+"Refusals"). New table `input_refusals`: one row per candidate's inputs (`candidate_id`,
+`input_generation`), policy and verifier, with the verification that was refused. The worker writes
+it in the transaction that records the run, and ends the job instead of trying it again. The fault
+sweep leaves out a candidate whose current inputs have a row under the input policy and its own
+verifier. On `registry_package_capture_retries`, the new state and outcome `refused` and the new
+column `refused_under` (the verifier, required in that state): the ledger schedules a recapture of
+a refused row only under another verifier, once. Writer: worker. No verdict, run, candidate or
+attestation changes. The previous binary reads neither and runs refused candidates again, as
+before.
+
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 
 - New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
