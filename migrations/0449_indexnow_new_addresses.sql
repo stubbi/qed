@@ -7,4 +7,5 @@ select t.id
 from theorems t
 join projects p on p.id = t.project_id
 where t.visibility = 'public' and p.visibility = 'public' and t.first_verified_at is not null
+  and t.status in ('verified', 'conditional')
 on conflict (theorem_id) do nothing;
