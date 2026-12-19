@@ -905,10 +905,26 @@ async fn no_theorem(st: &AppState, project: &str, name: &str) -> Result<ApiError
 pub async fn theorem_json_at(st: &AppState, path: &str) -> Result<r::TheoremRecord, ApiError> {
     use qed_core::read::resolve::{Resolved, resolve};
     let given = path.trim();
-    let path = given.strip_prefix(st.cfg.origin.as_str()).unwrap_or(given);
+    let example = "leanprover-community/mathlib4/Nat.Prime.two_le";
+    // A whole URL counts on QED's host in any of the spellings the site answers on.
+    let path = match util::own_page(st, given) {
+        util::Page::Own(path) => path,
+        util::Page::Elsewhere => {
+            return Err(ApiError::not_found(
+                format!("{given} is not an address on QED."),
+                format!(
+                    "Give a theorem page's address on {}, or its path such as {example}.",
+                    st.cfg.origin
+                ),
+            )
+            .mcp(format!(
+                "Give path as a theorem page's address, such as {example}, or call search_theorems."
+            )));
+        }
+        util::Page::NotUrl => given,
+    };
     let path = path.split(['?', '#']).next().unwrap_or("");
     let path = path.trim_start_matches('/');
-    let example = "leanprover-community/mathlib4/Nat.Prime.two_le";
     let not_found = |message: String| {
         ApiError::not_found(
             message,

@@ -255,6 +255,42 @@ pub fn canonical_json(v: &serde_json::Value) -> String {
     out
 }
 
+/// What a URL or path someone gave says about where it points.
+pub(crate) enum Page<'a> {
+    /// The path of a page on QED's own host.
+    Own(&'a str),
+    /// A URL on another host.
+    Elsewhere,
+    /// Not a URL.
+    NotUrl,
+}
+
+/// Read `subject` as a URL: `https://qedsquare.com/o/r/X`, or `qedsquare.com/o/r/X` without the
+/// scheme. QED's host counts with or without `www.`, and so does the retired host of the official
+/// site. A subject without a scheme whose first segment is not QED's host is not a URL: it may be
+/// a slug such as `mathlib/Nat.Prime.two_le`.
+pub(crate) fn own_page<'a>(st: &crate::state::AppState, subject: &'a str) -> Page<'a> {
+    let (rest, scheme) = match subject.split_once("://") {
+        Some((_, rest)) => (rest, true),
+        None => (subject, false),
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let own = host == st.cfg.host.to_ascii_lowercase()
+        || (st.cfg.host == "qedsquare.com" && host == "qed.so");
+    match (own, scheme) {
+        (true, _) if path.starts_with('/') => Page::Own(path),
+        (true, _) => Page::Own("/"),
+        (false, true) => Page::Elsewhere,
+        (false, false) => Page::NotUrl,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

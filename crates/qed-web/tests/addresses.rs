@@ -873,11 +873,16 @@ async fn the_api_finds_theorems_by_their_page_path() {
         assert_eq!(v["url"], format!("https://qedsquare.com{path}"));
         assert_eq!(v["badge"], format!("https://qedsquare.com/badge{path}.svg"));
 
-        // MCP takes the same path, with or without its leading slash, or the whole URL.
+        // MCP takes the same path, with or without its leading slash, or the whole URL on any
+        // host spelling the site answers on.
         for given in [
             path.clone(),
             path[1..].to_string(),
             format!("https://qedsquare.com{path}"),
+            format!("https://www.qedsquare.com{path}"),
+            format!("http://qedsquare.com{path}"),
+            format!("https://qed.so{path}"),
+            format!("qedsquare.com{path}"),
         ] {
             let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "get_theorem", "arguments": {"path": given}}});
@@ -919,6 +924,29 @@ async fn the_api_finds_theorems_by_their_page_path() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(json(&r)["path"], "/stubbi/qed-examples/Registry.total");
+
+    // A URL on another host is not read as a path on QED.
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_theorem", "arguments": {"path": "https://example.com/stubbi/qed-examples/Registry.total"}}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    let e = &json(&r)["result"]["structuredContent"]["error"];
+    assert_eq!(e["code"], "not_found", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("is not an address on QED")),
+        "{e}"
+    );
 
     // A project's page, a missing name and an unknown path each say what went wrong.
     for (path, says) in [

@@ -2454,42 +2454,6 @@ struct Finding<'a> {
     subject: &'a str,
 }
 
-/// What a learner's subject says about where it points.
-enum Page<'a> {
-    /// The path of a page on QED's own host.
-    Own(&'a str),
-    /// A URL on another host.
-    Elsewhere,
-    /// Not a URL.
-    NotUrl,
-}
-
-/// Read `subject` as a URL: `https://qedsquare.com/o/r/X`, or `qedsquare.com/o/r/X` without the
-/// scheme. QED's host counts with or without `www.`, and so does the retired host of the official
-/// site. A subject without a scheme whose first segment is not QED's host is not a URL: it may be
-/// a slug such as `mathlib/Nat.Prime.two_le`.
-fn own_page<'a>(st: &AppState, subject: &'a str) -> Page<'a> {
-    let (rest, scheme) = match subject.split_once("://") {
-        Some((_, rest)) => (rest, true),
-        None => (subject, false),
-    };
-    let (authority, path) = match rest.find(['/', '?', '#']) {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    let own = host == st.cfg.host.to_ascii_lowercase()
-        || (st.cfg.host == "qedsquare.com" && host == "qed.so");
-    match (own, scheme) {
-        (true, _) if path.starts_with('/') => Page::Own(path),
-        (true, _) => Page::Own("/"),
-        (false, true) => Page::Elsewhere,
-        (false, false) => Page::NotUrl,
-    }
-}
-
 /// The slug of the entry a learner names: the address of its page (`…/{owner}/{repo}/{name}`, or
 /// the old `…/t/{project}/{name}`), its slug (`{project}/{name}`), or its Lean name when one
 /// public entry has it. `Err` is the reply to send.
@@ -2501,10 +2465,10 @@ async fn entry_slug(
     let subject = subject.trim();
     // A page's address: a URL on QED's own host, with or without its scheme, or a path from the
     // site's root. A URL on another host names no entry of QED.
-    let path = match own_page(st, subject) {
-        Page::Own(path) => Some(path),
-        Page::Elsewhere => return Ok(None),
-        Page::NotUrl => subject.starts_with('/').then_some(subject),
+    let path = match util::own_page(st, subject) {
+        util::Page::Own(path) => Some(path),
+        util::Page::Elsewhere => return Ok(None),
+        util::Page::NotUrl => subject.starts_with('/').then_some(subject),
     };
     if let Some(path) = path {
         let path = path.split(['?', '#']).next().unwrap_or("");
