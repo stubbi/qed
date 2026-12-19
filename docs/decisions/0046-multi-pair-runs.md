@@ -576,7 +576,8 @@ stops the rollout.
 ## Related work
 
 - Depends on ADR 0023 (merged) for challenge reuse across groups, and on #195 (run 48000618986)
-  and #190 for the batch pod's memory and the import measurements of step 5.
+  and #190 for the batch pod's memory and the import measurements of step 5. #195 measured one
+  pair's counted kernels, so case B also waits for a memory measurement beyond one pair (step 3).
 - ADR 0025 (#171): groups keep its decision 4 for each member command (a sandbox per command, the
   same network and admission rules, files moved under gVisor). Its pair p50 under 120 s is a
   latency budget for one pair; groups trade a pair's latency for cost and form only from a queue
