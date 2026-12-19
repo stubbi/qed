@@ -346,10 +346,15 @@ Three facts follow.
     is claimed, and keeps its record. Only a worker whose attempts may have more than the attempt
     that made the root stuck claims the extra attempt (`reopened_from_bytes`,
     `db::library_replay::claim`), so a worker still under the old setting cannot use it up at the
-    old memory, which would let a new worker give it another, and so on. A root that faults again
-    is stuck again, with its attempts counted (`faulted on each of its 4 attempts`), until the
-    most rises again: one attempt per rise, so the configuration cannot make a root run without
-    end. A root of several targets is split as before (decision 8), its halves first.
+    old memory, which would let a new worker give it another, and so on. Such a worker, as after
+    the setting was lowered again, lists the root as stuck, waiting for an attempt with more than
+    that memory: it holds no verify jobs and keeps no room for it. A root that faults again is
+    stuck again, with its attempts counted (`faulted on each of its 4 attempts`). If that attempt
+    too faulted only for want of memory, the next rise of the most gives it one more: one attempt
+    per rise, so the configuration cannot make a root run without end. If it faulted otherwise,
+    or its record has no steps (an error on QED's own side, or a run abandoned after its
+    interruptions: `RootEvidence::of`), no rise reopens it, and its way back is a new key. A root
+    of several targets is split as before (decision 8), its halves first.
 
     Since each rise gives exactly one attempt, a rise is made only once whatever made the root
     fault is fixed. For the roots below that means: the nodes' `vm.max_map_count` is raised on

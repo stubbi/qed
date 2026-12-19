@@ -383,11 +383,12 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
         .await
         .unwrap();
     let runs = MAX_INTERRUPTIONS + MAX_ATTEMPTS;
-    assert!(
-        reason.starts_with(&format!(
-            "the root's run was cut off without a record {runs} times"
-        )),
-        "{reason}"
+    assert_eq!(
+        reason,
+        format!(
+            "the root's run was cut off without a record {runs} times, the last time when its \
+             worker stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts"
+        )
     );
     assert!(
         sqlx::query_scalar::<_, String>(crate::db::runs::RUNNING_SQL)
@@ -395,6 +396,34 @@ async fn a_root_whose_worker_stopped_is_taken_over_and_ends() {
             .await
             .unwrap()
             .is_empty()
+    );
+    // Given one more attempt (`reopen`), the root counts it in the reason when that attempt's
+    // worker stops too.
+    sqlx::query("update library_replays set reopened = 1, reopened_from_bytes = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_after_now(&pool).await;
+    assert_eq!(
+        claim(&pool, &a.row(), Uuid::new_v4(), "w-reopened", 60)
+            .await
+            .unwrap(),
+        Some(MAX_ATTEMPTS + 1)
+    );
+    sqlx::query(expire).execute(&pool).await.unwrap();
+    assert_eq!(
+        end_abandoned(&pool, &image_sha(), &kernels_sha())
+            .await
+            .unwrap(),
+        1
+    );
+    let reason: String = sqlx::query_scalar("select reason from library_replays")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        reason.ends_with(&format!("on the last of {} attempts", MAX_ATTEMPTS + 1)),
+        "{reason}"
     );
 }
 

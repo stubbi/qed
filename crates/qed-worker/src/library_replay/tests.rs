@@ -1451,8 +1451,9 @@ async fn a_root_stuck_for_memory_runs_again_when_an_attempt_may_have_more() {
     };
 
     // Once a worker whose attempts may have more gave `Other` one more attempt, a worker under
-    // the old setting does not use it up: with mixed settings that would give the root one
-    // attempt at the old memory after another.
+    // the old setting, or a lower one, does not use it up: with mixed settings that would give the
+    // root one attempt at the old memory after another. It lists `Other` as stuck, waiting for an
+    // attempt with more memory, so it holds no jobs and keeps no room for it.
     let sha: String =
         sqlx::query_scalar("select modules_sha256 from library_replays where root = 'Other'")
             .fetch_one(&pool)
@@ -1484,12 +1485,29 @@ async fn a_root_stuck_for_memory_runs_again_when_an_attempt_may_have_more() {
         .unwrap(),
         "a root with an attempt left is not given another"
     );
-    assert_eq!(run_all(&app, &rt).await, 0);
-    assert_eq!(
-        other(pool.clone()).await,
-        ("fault".into(), 3, 1, Some(10 << 30))
-    );
-    assert_eq!(plan_row(&pool, &rt).await.0, "pending");
+    let eight = ReplayTuning {
+        memory: vec![8 << 30],
+        runs: 1,
+    };
+    for (tuning, most) in [(ten.clone(), 10240), (eight, 8192)] {
+        let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), tuning).await;
+        assert_eq!(run_all(&app, &rt).await, 0);
+        assert_eq!(
+            other(pool.clone()).await,
+            ("fault".into(), 3, 1, Some(10 << 30))
+        );
+        let (state, _, _, stuck) = plan_row(&pool, &rt).await;
+        assert_eq!(state, "stuck");
+        assert_eq!(
+            stuck[0]["why"],
+            format!(
+                "waits for an attempt with more than 10240 MiB, the memory of the attempt after \
+                 which it got one more; an attempt of this worker may have {most} MiB"
+            )
+        );
+        assert!(!rt.holds(&env));
+        assert_eq!(rt.reserved(), 0);
+    }
 
     // A worker whose attempts may have 12 GiB runs it, at 12 GiB, which `Other` does not fit.
     // That worker and the old one then leave it stuck: each rise gives one attempt.
@@ -1874,15 +1892,37 @@ fn a_survey_gives_a_root_stuck_for_memory_one_more_attempt_with_more() {
         assert!(s.to_reopen.is_empty(), "{how}");
         assert_eq!(s.stuck.len(), 1, "{how}");
     }
-    // A root given one more attempt that no worker of this memory may claim (`db::claim`) waits
-    // for one that may: it is neither given another nor stuck.
-    let mut given = row(&one, "fault", 3, Some(fault_record("memory", 28)));
-    given.reopened = 1;
-    given.reopened_from_bytes = Some(28 << 30);
-    given.claimable = false;
-    let s = survey(&raised, &[given], &none);
-    assert!(s.to_reopen.is_empty() && s.stuck.is_empty() && s.due.is_empty());
-    assert_eq!((s.left, s.runnable), (1, 0));
+    // A root given one more attempt that this worker may not claim (`db::claim`), as after the
+    // most was lowered again, is stuck until a worker whose attempts may have more claims it: it
+    // holds no jobs and keeps no room, whether it faulted, waits for room, or its worker stopped.
+    let now = chrono::Utc::now();
+    for (state, attempts) in [("fault", 3), ("waiting", 3), ("running", 4)] {
+        let mut given = row(&one, state, attempts, Some(fault_record("memory", 28)));
+        given.reopened = 1;
+        given.reopened_from_bytes = Some(28 << 30);
+        given.claimable = false;
+        given.live = false;
+        assert_eq!(waits_for_memory(&given, 29 << 30), None, "{state}");
+        for (worker, most) in [(&rt, 20480), (&raised, 28672)] {
+            let s = survey(worker, std::slice::from_ref(&given), &none);
+            assert!(s.to_reopen.is_empty() && s.due.is_empty(), "{state}");
+            assert_eq!((s.left, s.runnable, s.live), (0, 0, 0), "{state}");
+            assert_eq!(
+                s.stuck[0]["why"],
+                format!(
+                    "waits for an attempt with more than 28672 MiB, the memory of the attempt \
+                     after which it got one more; an attempt of this worker may have {most} MiB"
+                ),
+                "{state}"
+            );
+            assert_eq!(state_of(&s, false, now), "stuck", "{state}");
+            assert_eq!(reserve_of(&s, false, now, 4), 0, "{state}");
+        }
+        if state == "running" {
+            given.live = true;
+            assert_eq!(waits_for_memory(&given, 20 << 30), None, "a live run");
+        }
+    }
     // A reopened root that faults again at the most is stuck, with its four attempts.
     let mut again = row(&one, "fault", 4, Some(fault_record("memory", 28)));
     again.reopened = 1;

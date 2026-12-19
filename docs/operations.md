@@ -462,10 +462,19 @@ limit, and starts with reason `killed`, mean the limit is too low.
   last record: each step's verdict, exit code, what ended a fault (`memory`, `exit_128`, `time`),
   and the memory limit of each run in the cluster (ADR 0048). A `fail` is final and stops the
   replay; its way back is a new key. A root of several targets that runs out of memory or time is
-  split into halves (`split: true`); a root that cannot be split and faulted on its 3 attempts is
-  `stuck`, with why, and no set can be sealed under this key. Its way back is a new key too; where
-  it ran out of memory, raise the last amount of `QED_LIBRARY_REPLAY_MEMORY`, `QED_RUN_MEMORY` and
-  the LimitRange of `qed-verify` before that. The plan is `stalled` when no root ended for six
+  split into halves (`split: true`); a root that cannot be split and faulted on each of its
+  attempts is `stuck`, with why, and no set can be sealed under this key while it is. A root stuck
+  for want of memory (out of memory, exit code 128, or no room in the cluster for the memory it
+  asked for) needs no new key (ADR 0048, decision 11): raise the last amount of
+  `QED_LIBRARY_REPLAY_MEMORY` above what its last attempt had, with `QED_RUN_MEMORY` and the
+  LimitRange of `qed-verify`, and the worker gives it one attempt more at the new most, once per
+  rise. Each rise spends that
+  attempt, so raise only once whatever made the root fault is fixed, and do not change the key as
+  well: a new key replays the whole image. A new key is the way back only for a root stuck for
+  another reason, such as a time limit or a last attempt that ended without steps. A worker whose
+  attempts may have no more than the attempt after which the root got one more, as after the
+  memory was lowered again, lists it as stuck until a worker that may runs it. The plan is
+  `stalled` when no root ended for six
   hours, across worker restarts and releases: the held jobs run without a set until one does. A
   worker that starts after no worker wrote the plan for ten minutes gives the replay six hours
   from its start. Look at the roots' `room_waits` and

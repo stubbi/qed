@@ -309,8 +309,8 @@ pub async fn end_abandoned(
     .bind(kernels_sha256)
     .execute(pool)
     .await?;
-    let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
-        "select run_id, root, modules_sha256, interruptions from library_replays
+    let rows: Vec<(Uuid, String, String, i32, i32)> = sqlx::query_as(
+        "select run_id, root, modules_sha256, interruptions, reopened from library_replays
          where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
            and lease_expires_at < now() and attempts >= $3 + reopened and interruptions >= $4",
     )
@@ -321,11 +321,12 @@ pub async fn end_abandoned(
     .fetch_all(pool)
     .await?;
     let mut ended = put_back.rows_affected();
-    for (run_id, root, modules_sha256, interruptions) in rows {
+    for (run_id, root, modules_sha256, interruptions, reopened) in rows {
         let reason = format!(
             "the root's run was cut off without a record {} times, the last time when its worker \
-             stopped renewing the lease on the last of {MAX_ATTEMPTS} attempts",
-            interruptions + 1
+             stopped renewing the lease on the last of {} attempts",
+            interruptions + 1,
+            MAX_ATTEMPTS + reopened
         );
         let record = serde_json::json!({
             "schema": ABANDONED_SCHEMA, "root": root,

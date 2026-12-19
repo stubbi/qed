@@ -831,8 +831,9 @@ pub struct LibraryReplayCurrent {
 pub struct LibraryReplayPlan {
     /// pending: roots are left and the environment's verify jobs wait for the set. stalled: roots
     /// are left, but none ended for six hours, so the jobs run without a set until one does.
-    /// stuck: a root faulted on each attempt and cannot be split, so no set can be sealed under
-    /// this key; the other roots still run and the jobs run without a set. failed: a root was
+    /// stuck: a root faulted on each attempt and cannot be split, or waits for an attempt with
+    /// more memory than the worker's may have, so no set can be sealed under this key while it
+    /// does; the other roots still run and the jobs run without a set. failed: a root was
     /// rejected. sealed: a set covers the image.
     #[schemars(extend("enum" = ["pending", "stalled", "stuck", "failed", "sealed"]))]
     pub state: String,
@@ -866,7 +867,8 @@ pub struct LibraryReplayPlan {
     pub updated_at: String,
 }
 
-/// A root that faulted on each of its attempts and cannot be split.
+/// A root that faulted on each of its attempts and cannot be split, or waits for an attempt with
+/// more memory than the worker's may have.
 #[derive(Serialize, JsonSchema)]
 pub struct LibraryReplayStuckRoot {
     pub root: String,
@@ -929,7 +931,7 @@ pub struct LibraryReplayRoot {
     pub run_after: String,
     /// True when the root was split into two halves, which replace it in the plan.
     pub split: bool,
-    /// Why the root stays a fault under this key, when the worker found it stuck; null otherwise.
+    /// Why the root is stuck under this key, when the worker found it so; null otherwise.
     pub stuck: Option<String>,
     /// What the root's last record says of its steps; null before its first record.
     pub evidence: Option<LibraryReplayEvidence>,

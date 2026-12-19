@@ -292,7 +292,8 @@ static STUCK: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         Opts::new(
             "qed_library_replay_stuck",
             "1 for each root of the library replay QED_LIBRARY_REPLAY names that faulted on each \
-             of its attempts and cannot be split: no set can be sealed under its key",
+             of its attempts and cannot be split, or waits for an attempt with more memory than \
+             this worker's may have: no set can be sealed under its key while it does",
         ),
         &["environment", "root"],
     )
@@ -419,7 +420,8 @@ struct Survey {
     /// Roots that faulted for want of memory on each of their attempts and cannot be split, now
     /// that an attempt may have more: with the memory their last attempt had, and why.
     to_reopen: Vec<(Root, u64, String)>,
-    /// Roots that faulted for good and cannot be split: `{root, modules_sha256, why}`.
+    /// Roots that faulted for good and cannot be split, or wait for an attempt with more memory
+    /// than this worker's may have ([`waits_for_memory`]): `{root, modules_sha256, why}`.
     stuck: Vec<serde_json::Value>,
     states: BTreeMap<&'static str, i64>,
     failed: bool,
@@ -481,8 +483,10 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
 /// fault with no attempt left that the worker does not split, whose last attempt faulted for want
 /// of memory alone (out of memory, exit code 128, or no room in the cluster, never a time limit),
 /// with less memory than an attempt may have now (ADR 0048, decision 11). Each such attempt asks
-/// for the most (`ReplayTuning::memory_for`), so a root that faults again is stuck until the most
-/// rises again.
+/// for the most (`ReplayTuning::memory_for`), so a root that faults again for want of memory is
+/// stuck until the most rises again. One whose last record has no steps, as after an error on
+/// QED's own side or a run abandoned after its interruptions ([`RootEvidence::of`]), or that
+/// faulted otherwise, is not given another.
 fn reopen_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option<(u64, String)> {
     if row.outcome.state != "fault" || row.live || row.attempts < db::MAX_ATTEMPTS + row.reopened {
         return None;
@@ -507,6 +511,28 @@ fn reopen_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Optio
             tuning.most() >> 20
         ),
     ))
+}
+
+/// The memory of the attempt after which [`db::reopen`] gave `row` one more, when the root has
+/// that attempt left and only a worker whose attempts may have more than that memory claims it
+/// ([`db::claim`]), while this worker's may have no more than `most`, as after the most was
+/// lowered again; `None` otherwise. Such a root is stuck for this worker: it holds no verify jobs
+/// and keeps no room.
+fn waits_for_memory(row: &db::RootRow, most: u64) -> Option<u64> {
+    let from = u64::try_from(row.reopened_from_bytes?).ok()?;
+    let last = db::MAX_ATTEMPTS + row.reopened;
+    let (left, next) = match row.outcome.state.as_str() {
+        "waiting" | "fault" => (row.attempts < last, row.attempts + 1),
+        "running" if !row.live => {
+            let keeps = row.interruptions < db::MAX_INTERRUPTIONS;
+            (
+                keeps || row.attempts < last,
+                row.attempts + i32::from(!keeps),
+            )
+        }
+        _ => return None,
+    };
+    (left && next > db::MAX_ATTEMPTS && from >= most).then_some(from)
 }
 
 /// Why `root`, a fault with no attempt left, stays a fault under its key.
@@ -584,6 +610,18 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
             _ => "fault",
         };
         *s.states.entry(state).or_default() += 1;
+        if let Some(from) = waits_for_memory(r, rt.tuning.most()) {
+            s.stuck.push(serde_json::json!({
+                "root": root.root, "modules_sha256": sha,
+                "why": format!(
+                    "waits for an attempt with more than {} MiB, the memory of the attempt after \
+                     which it got one more; an attempt of this worker may have {} MiB",
+                    from >> 20,
+                    rt.tuning.most() >> 20
+                ),
+            }));
+            continue;
+        }
         match state {
             "pass" => {}
             "fail" => s.failed = true,
@@ -614,8 +652,7 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
                         "root": root.root, "modules_sha256": sha, "why": stuck_reason(root, r),
                     }));
                 } else {
-                    // Waits out the backoff after a fault, or, given one more attempt for more
-                    // memory than this worker's attempts may have, waits for a worker whose may.
+                    // Waits out the backoff after a fault.
                     s.left += 1;
                 }
             }
@@ -811,8 +848,9 @@ pub(crate) async fn claim_due(
         "failed" if !rows.is_empty() => tracing::error!(environment = %id.environment,
             "a root of the library replay failed; no run in this image lists, and no more roots run"),
         "stuck" => tracing::error!(environment = %id.environment, stuck = ?s.stuck,
-            "a root of the library replay faulted on each of its attempts and cannot be split; no \
-             set can be sealed under this key, the verify jobs held for the replay run without \
+            "a root of the library replay faulted on each of its attempts and cannot be split, or \
+             waits for an attempt with more memory than this worker's may have; no set can be \
+             sealed under this key while it does, the verify jobs held for the replay run without \
              one, and the other roots still run"),
         "stalled" => tracing::warn!(environment = %id.environment,
             progress = ?s.progress_at.or(s.started_at),

@@ -365,7 +365,9 @@ run's room held back from verify jobs.
   name, the toolchain, the SHA-256 of `qed-modcheck`, each counted module kernel with its command
   and the SHA-256 of its binary, and the version of QED's own rules that run and judge a root,
   `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is
-  final; a fault is tried again, three attempts in all; a wait for room uses no attempt, and each
+  final; a fault is tried again, three attempts in all, and a root stuck for want of memory gets
+  one more each time the most memory an attempt may have rises above what its last attempt had
+  (ADR 0048, decision 11); a wait for room uses no attempt, and each
   wait since the root's last record doubles the one before, from a minute up to fifteen. A run cut
   off without a record for a reason outside the root is an interruption: a worker told to stop puts
   the root back; a killed worker's root is taken over when its lease runs out, or put back by a
@@ -383,7 +385,8 @@ run's room held back from verify jobs.
   of time, memory or stack, and lean4lean's `deep recursion: <loop>` and
   `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
   message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
-  any line wins over a stop. A root that faulted on each of its attempts and is not split is stuck:
+  any line wins over a stop. A root that faulted on each of its attempts and is neither split nor
+  given one more is stuck:
   no set can cover the image under its key, and the held verify jobs run without one. The other
   roots still run, so that one pass finds every root that does not pass. A root that failed wrongly
   keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
