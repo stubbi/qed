@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 #
-# Qualifies each core environment that a change adds or edits, in the verify image built from that
-# change (docs/verification.md, "Kernels per toolchain"). In each one:
+# Qualifies each core environment that a change adds or edits, or whose kernels a changed pin of
+# deploy/verify/Dockerfile builds, in the verify image built from that change (docs/verification.md,
+# "Kernels per toolchain"; ADR 0052, decision 3, steps 2, 4 and 5). In each one:
 #
-# - every counted kernel of the environment must accept the release's own `Init`, exported by
-#   qed-export (`qed-verify env-replay --root Init`); the log shows each kernel's time and memory;
+# - every counted kernel of the environment must accept the release's own `Init` and `Lean`, each
+#   exported by qed-export (`qed-verify env-replay --root Init`, then `--root Lean`); the log shows
+#   each kernel's verdict, time and memory on both. Advisory kernels run and are shown, and do not
+#   decide;
 # - the attack corpus must pass (`crates/qed-verify/tests/attacks.rs`): no attack passes, and the
 #   good pair passes with every counted kernel and the comparator;
 # - the statement corpus must pass (`crates/qed-verify/tests/statements.rs`).
 #
 # Both corpora are built with the Rust image of the verify image's own build stage. Everything runs
-# in the verify image with no network and a read-only root. The Init replay runs as the step user.
+# in the verify image with no network and a read-only root. The replays run as the step user.
 # The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
 # check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
 # CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The environments run
@@ -34,11 +37,36 @@ base="$2"
 head="$3"
 dir=deploy/verify/environments
 
+# Each pin of deploy/verify/Dockerfile that builds a kernel, an exporter or a comparator, and the
+# core environments that run what it builds. Every `ARG LEAN…` of the Dockerfile must be here.
+pins="LEAN_4_33_1_SHA256 v4.33.1-core
+LEAN_4_35_0_SHA256 v4.35.0-core
+LEAN_4_36_0_SHA256 v4.36.0-core v4.33.1-core
+LEAN_4_37_1_SHA256 v4.37.1-core
+LEAN4EXPORT_COMMIT v4.33.1-core
+LEAN4LEAN_COMMIT v4.33.1-core
+LEAN4LEAN_V4_35_0_COMMIT v4.35.0-core
+LEAN4LEAN_V4_35_0_READER v4.35.0-core"
+dockerfile=deploy/verify/Dockerfile
+# The value of the pin $1 in the Dockerfile at commit $2, empty when it has none.
+pin() { git show "$2:$dockerfile" 2>/dev/null | sed -n "s/^ARG $1=//p"; }
+while IFS= read -r name; do
+  grep -q "^$name " <<<"$pins" || fail "$dockerfile pins $name, and no core environment is named for it here"
+done < <(sed -n 's/^ARG \(LEAN[A-Z0-9_]*\)=.*/\1/p' "$dockerfile")
+
 envs=()
 if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
   while IFS= read -r path; do
     [[ "$path" =~ ^$dir/env-(v[0-9]+\.[0-9]+\.[0-9]+-core)\.json$ ]] && envs+=("${BASH_REMATCH[1]}")
   done < <(git diff --name-only --diff-filter=AM "$base" "$head" -- "$dir")
+  while read -r name named; do
+    [[ "$(pin "$name" "$base")" == "$(pin "$name" "$head")" ]] && continue
+    for env in $named; do
+      [[ -f "$dir/env-$env.json" ]] || fail "the pin $name changed, and $dir/env-$env.json is not in this checkout"
+      echo "$name changed; it builds kernels of $env"
+      [[ " ${envs[*]-} " == *" $env "* ]] || envs+=("$env")
+    done
+  done <<<"$pins"
 else
   for path in "$dir"/env-v*-core.json; do
     name="${path##*/env-}"
@@ -97,25 +125,36 @@ with_bwrap --entrypoint /usr/bin/bwrap "$ref" --unshare-pid --unshare-ipc --unsh
 # does not carry (pods get theirs from Kubernetes), so these run without bubblewrap, as the step user.
 unsandboxed=(n10_dependency_adds_false)
 
-# Writes the Init replay, the attack corpus and the statement corpus of <env> to $work/logs.
+# The module roots each environment's kernels replay, with the release's qed-export: `Init`, then
+# `Lean`, which imports it (ADR 0052, decision 3, steps 2 and 5).
+roots=(Init Lean)
+
+# Writes the replays, the attack corpus and the statement corpus of <env> to $work/logs.
 qualify() {
-  local env="$1" file="/opt/qed/environments/env-$1.json" status=0
+  local env="$1" file="/opt/qed/environments/env-$1.json" status=0 root
   # Cargo runs a test binary in its crate's directory, and Lean names a module by its path from
   # there.
   local corpus=(--env "QED_TEST_ENV=$file" --workdir /src/crates/qed-verify)
-  # The image's shell runs the replay and prints its record.
-  # shellcheck disable=SC2016
-  as_step --entrypoint /bin/sh "$ref" -c '
-    status=0
-    qed-verify env-replay --env "$1" --root Init --out /tmp/replay.json --blobs /tmp/blobs \
-      --sandbox none >&2 || status=$?
-    cat /tmp/replay.json
-    exit "$status"' qualify "$file" >"$work/logs/$env.replay.json" 2>"$work/logs/$env.replay.log" || return 1
-  # A pass needs every counted kernel; this also needs every kernel the environment names, each
-  # with its own step and an accepting verdict.
-  jq -e --slurpfile e "$dir/env-$env.json" '.result == "pass" and
-    ([.steps[] | select(.kind == "kernel") | .name] | sort) == ([$e[0].kernels[].name | "kernel:" + .] | sort) and
-    all(.steps[] | select(.kind == "kernel"); .verdict == "ok")' "$work/logs/$env.replay.json" >/dev/null || return 1
+  for root in "${roots[@]}"; do
+    # The image's shell runs the replay and prints its record.
+    # shellcheck disable=SC2016
+    as_step --entrypoint /bin/sh "$ref" -c '
+      status=0
+      qed-verify env-replay --env "$1" --root "$2" --out /tmp/replay.json --blobs /tmp/blobs \
+        --sandbox none >&2 || status=$?
+      cat /tmp/replay.json
+      exit "$status"' qualify "$file" "$root" >"$work/logs/$env.$root.replay.json" \
+      2>"$work/logs/$env.$root.replay.log" || return 1
+    # Every counted kernel that reads the export must accept it, each in a step of its own: the
+    # counted steps that ran must be exactly those kernels. A counted kernel of another input
+    # replays a run's import closure, so it is not applicable here, and the corpora check it. An
+    # advisory kernel may reject or fault: it is shown in the log and decides nothing.
+    jq -e --slurpfile e "$dir/env-$env.json" '.result == "pass" and
+      ([.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable") | .name]
+        | sort) == ([$e[0].kernels[] | select(.counts and .input == "export") | "kernel:" + .name] | sort)
+      and all(.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable");
+        .verdict == "ok")' "$work/logs/$env.$root.replay.json" >/dev/null || return 1
+  done
   with_bwrap "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
     "${unsandboxed[@]/#/--skip=}" >>"$work/logs/$env.tests.log" 2>&1 || return 1
   as_step "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact \
@@ -140,18 +179,22 @@ for i in "${!envs[@]}"; do
 done
 
 for env in "${envs[@]}"; do
-  echo "::group::$env: Init replay log"
-  cat "$work/logs/$env.replay.log" 2>/dev/null || true
-  echo "::endgroup::"
+  for root in "${roots[@]}"; do
+    echo "::group::$env: $root replay log"
+    cat "$work/logs/$env.$root.replay.log" 2>/dev/null || true
+    echo "::endgroup::"
+  done
   echo "::group::$env: attack and statement corpora"
   cat "$work/logs/$env.tests.log" 2>/dev/null || true
   echo "::endgroup::"
-  # Each step of the Init replay: verdict, wall and CPU time, peak memory, and what it recorded.
-  jq -r --arg env "$env" '.steps[] | "\($env) Init \(.name): \(.verdict), counts \(.counts), "
-    + "\(.wall_ms / 1000 | floor) s wall, \(.cpu_ms / 1000 | floor) s CPU, "
-    + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs | tojson)"' \
-    "$work/logs/$env.replay.json" 2>/dev/null || echo "$env: no Init replay record"
+  # Each step of each replay: verdict, wall and CPU time, peak memory, and what it recorded.
+  for root in "${roots[@]}"; do
+    jq -r --arg env "$env" --arg root "$root" '.steps[] | "\($env) \($root) \(.name): \(.verdict), counts \(.counts), "
+      + "\(.wall_ms / 1000 | floor) s wall, \(.cpu_ms / 1000 | floor) s CPU, "
+      + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs | tojson)"' \
+      "$work/logs/$env.$root.replay.json" 2>/dev/null || echo "$env: no $root replay record"
+  done
   grep -E '^test result:' "$work/logs/$env.tests.log" 2>/dev/null | sed "s/^/$env /" || true
 done
 ((${#failed[@]} == 0)) || fail "qualification failed in ${failed[*]}"
-echo "ok: ${envs[*]} accept their own Init with every counted kernel and pass the attack and statement corpora"
+echo "ok: ${envs[*]} accept their own ${roots[*]} with every counted kernel and pass the attack and statement corpora"

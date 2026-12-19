@@ -1,4 +1,5 @@
-"""scripts/qualify-environments.sh qualifies each added or changed core environment in the image.
+"""scripts/qualify-environments.sh qualifies each added or changed core environment in the image,
+and each one whose kernels a changed pin of the Dockerfile builds.
 
 Docker is a stand-in: it builds no binary, and answers for the Init replay and the corpora as the
 image would, from the environment files of the scratch repository.
@@ -6,6 +7,7 @@ image would, from the environment files of the scratch repository.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -36,19 +38,27 @@ if [[ "$*" == *'--entrypoint /usr/bin/bwrap'* ]]; then
 fi
 if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
   [[ "$*" == *'--user 65534:65534'* && "$*" == *'--cap-drop ALL'* && "$*" != *'SYS_ADMIN'* ]] || exit 64
+  root="${*: -1}"
+  file="${*: -2:1}"
   env="${file##*/env-}"; env="${env%.json}"
-  echo "replay log of $env" >&2
-  jq --arg env "$env" --arg reject "${REJECT:-}" --arg missing "${MISSING:-}" '
-    [.kernels[] | select("\($env):\(.name)" != $missing)
+  echo "replay log of $env $root" >&2
+  # REJECT, FAULT and MISSING name <env>:<kernel>, in every replay, or <env>:<root>:<kernel>. A
+  # kernel that does not read the export is not applicable to a replay, as in qed-verify.
+  jq --arg env "$env" --arg root "$root" --arg reject "${REJECT:-}" --arg fault "${FAULT:-}" \
+    --arg missing "${MISSING:-}" '
+    def hit($v): $v == "\($env):\(.name)" or $v == "\($env):\($root):\(.name)";
+    [.kernels[] | select(hit($missing) | not)
       | {name: "kernel:\(.name)", kind: "kernel", counts: .counts, wall_ms: 61000, cpu_ms: 60000,
          peak_memory_bytes: 600000000,
-         verdict: (if "\($env):\(.name)" == $reject then "rejected" else "ok" end), outputs: {}}] as $k
-    | {result: (if any($k[]; .verdict != "ok") then "fail" else "pass" end),
+         verdict: (if .input != "export" then "not_applicable" elif hit($reject) then "rejected"
+                   elif hit($fault) then "fault" else "ok" end), outputs: {}}] as $k
+    | {result: (if any($k[]; .counts and (.verdict == "rejected" or .verdict == "fault")) then "fail"
+                else "pass" end),
        steps: ([{name: "export:environment", kind: "export", counts: true, wall_ms: 9000, cpu_ms: 8000,
                  peak_memory_bytes: 1, verdict: "ok", outputs: {export_sha256: "e"}}] + $k)}' \
-    "$ENVS/env-$env.json" >"$WORK/replay-$env.json"
-  cat "$WORK/replay-$env.json"
-  [[ "$(jq -r .result "$WORK/replay-$env.json")" == pass ]] || exit 1
+    "$ENVS/env-$env.json" >"$WORK/replay-$env-$root.json"
+  cat "$WORK/replay-$env-$root.json"
+  [[ "$(jq -r .result "$WORK/replay-$env-$root.json")" == pass ]] || exit 1
   [[ "${EXIT_AFTER_RECORD:-}" != "$env" ]] || exit 3
   exit 0
 fi
@@ -70,7 +80,20 @@ echo "test result: ok. 60 passed; 0 failed"
 
 
 def environment(version, kernels=("lean-default", "nanoda")):
-    return json.dumps({"id": f"v{version}-core", "kernels": [{"name": k, "counts": True} for k in kernels]})
+    """An environment file with `kernels`: each a name, counted and on the export, or a tuple of a
+    name, whether it counts and its input."""
+    kernels = [(k, True, "export") if isinstance(k, str) else k for k in kernels]
+    return json.dumps({"id": f"v{version}-core",
+                       "kernels": [{"name": k, "counts": c, "input": i} for k, c, i in kernels]})
+
+
+def repin(name, value):
+    """A change of the Dockerfile that sets the pin `name` to `value`."""
+    def change(text):
+        pinned, n = re.subn(rf"^ARG {name}=\S*$", f"ARG {name}={value}", text, flags=re.M)
+        assert n == 1, name
+        return pinned
+    return change
 
 
 class QualifyEnvironments(unittest.TestCase):
@@ -98,13 +121,16 @@ class QualifyEnvironments(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(self, envs, remove=()):
+    def commit(self, envs, remove=(), dockerfile=None):
         for version, text in envs.items():
             path = self.repo / ENVS / f"env-v{version}-core.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         for version in remove:
             (self.repo / ENVS / f"env-v{version}-core.json").unlink()
+        if dockerfile:
+            path = self.repo / "deploy/verify/Dockerfile"
+            path.write_text(dockerfile(path.read_text()))
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", "change")
         return self.git("rev-parse", "HEAD")
@@ -129,8 +155,10 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.qualified(), ["v4.35.0-core", "v4.37.1-core"])
         for env in ("v4.35.0-core", "v4.37.1-core"):
-            self.assertIn(f"{env} Init kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB, {{}}", result.stdout)
-            self.assertIn(f"replay log of {env}", result.stdout)
+            for root in ("Init", "Lean"):
+                self.assertIn(f"{env} {root} kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB, {{}}",
+                              result.stdout)
+                self.assertIn(f"replay log of {env} {root}", result.stdout)
             self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
         calls = self.calls.read_text()
         self.assertIn("--user 0:0", next(c for c in calls.splitlines() if "--skip=n10_dependency_adds_false" in c))
@@ -194,6 +222,90 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertNotIn("v4.37.1-core", result.stderr)
         self.assertIn("test n01 ... FAILED", result.stdout)
 
+    def test_replays_init_and_lean_in_each_environment(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The shell's script spans lines; its arguments follow it.
+        replays = re.findall(r'exit "\$status" qualify (\S+) (\S+)$', self.calls.read_text(), re.M)
+        self.assertEqual(replays, [("/opt/qed/environments/env-v4.35.0-core.json", "Init"),
+                                   ("/opt/qed/environments/env-v4.35.0-core.json", "Lean")])
+        self.assertIn("ok: v4.35.0-core accept their own Init Lean with every counted kernel", result.stdout)
+
+    def test_a_kernel_that_rejects_lean_fails_the_qualification(self):
+        head = self.commit({"4.35.0": environment("4.35.0"), "4.37.1": environment("4.37.1")})
+        result = self.qualify(self.base, head, REJECT="v4.37.1-core:Lean:nanoda")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.37.1-core", result.stderr)
+        self.assertIn("v4.37.1-core Init kernel:nanoda: ok", result.stdout)
+        self.assertIn("v4.37.1-core Lean kernel:nanoda: rejected", result.stdout)
+
+    def test_an_advisory_kernel_that_faults_or_rejects_decides_nothing(self):
+        kernels = ("lean-default", "nanoda", ("nanoda-4.36", False, "export"), ("con-ron-4.36", False, "export"))
+        head = self.commit({"4.33.1": environment("4.33.1", kernels)})
+        result = self.qualify(self.base, head, FAULT="v4.33.1-core:nanoda-4.36", REJECT="v4.33.1-core:Lean:con-ron-4.36")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v4.33.1-core Init kernel:nanoda-4.36: fault, counts false", result.stdout)
+        self.assertIn("v4.33.1-core Lean kernel:con-ron-4.36: rejected, counts false", result.stdout)
+
+    def test_an_advisory_kernel_does_not_stand_in_for_a_counted_one_that_did_not_run(self):
+        kernels = ("lean-default", "nanoda", ("nanoda-4.36", False, "export"))
+        head = self.commit({"4.33.1": environment("4.33.1", kernels)})
+        result = self.qualify(self.base, head, MISSING="v4.33.1-core:Lean:nanoda")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.33.1-core", result.stderr)
+
+    def test_a_counted_kernel_that_replays_a_runs_closure_is_left_to_the_corpora(self):
+        kernels = (("lean-4.33.1", True, "fresh"), ("lean4lean-4.33.1", True, "fresh"), ("nanoda-4.36", False, "export"))
+        head = self.commit({"4.33.1": environment("4.33.1", kernels)})
+        result = self.qualify(self.base, head, FAULT="v4.33.1-core:nanoda-4.36")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v4.33.1-core Init kernel:lean-4.33.1: not_applicable, counts true", result.stdout)
+        self.assertIn("v4.33.1-core test result: ok. 60 passed; 0 failed", result.stdout)
+
+    def test_qualifies_the_environments_whose_kernels_a_changed_pin_builds(self):
+        base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0", "4.37.1")})
+        lean4lean = self.commit({}, dockerfile=repin("LEAN4LEAN_V4_35_0_COMMIT", "0" * 40))
+        result = self.qualify(base, lean4lean)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.qualified(), ["v4.35.0-core"])
+        self.assertIn("LEAN4LEAN_V4_35_0_COMMIT changed; it builds kernels of v4.35.0-core", result.stdout)
+        toolchain = self.commit({}, dockerfile=repin("LEAN_4_36_0_SHA256", "0" * 64))
+        result = self.qualify(lean4lean, toolchain)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.qualified(), ["v4.33.1-core", "v4.36.0-core"])
+        both = self.commit({"4.33.1": environment("4.33.1", ("lean-default", "nanoda", "con-ron"))},
+                           dockerfile=repin("LEAN4LEAN_COMMIT", "1" * 40))
+        result = self.qualify(toolchain, both)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.qualified(), ["v4.33.1-core"])
+
+    def test_a_pin_that_names_no_environment_fails_the_qualification(self):
+        def add(text):
+            return text.replace("ARG LEAN4LEAN_COMMIT=", f"ARG LEAN4LEAN_V4_37_1_COMMIT={'0' * 40}\nARG LEAN4LEAN_COMMIT=", 1)
+        head = self.commit({}, dockerfile=add)
+        result = self.qualify(self.base, head)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pins LEAN4LEAN_V4_37_1_COMMIT, and no core environment is named for it here", result.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_a_changed_pin_whose_environment_is_missing_fails_the_qualification(self):
+        head = self.commit({}, dockerfile=repin("LEAN_4_37_1_SHA256", "0" * 64))
+        result = self.qualify(self.base, head)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("env-v4.37.1-core.json is not in this checkout", result.stderr)
+
+    def test_the_dockerfile_pins_every_kernel_of_the_environments_it_names(self):
+        # Every pin this repository's Dockerfile has is named for an environment.
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        script = (ROOT / "scripts/qualify-environments.sh").read_text()
+        table = script.split('pins="', 1)[1].split('"', 1)[0].splitlines()
+        named = {line.split()[0]: line.split()[1:] for line in table}
+        self.assertEqual(sorted(named), sorted(re.findall(r"^ARG (LEAN[A-Z0-9_]*)=", dockerfile, re.M)))
+        for envs in named.values():
+            for env in envs:
+                self.assertTrue((ROOT / ENVS / f"env-{env}.json").is_file(), env)
+
     def test_ci_qualifies_in_the_verify_image_it_just_built(self):
         ci = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())
         steps = ci["jobs"]["image"]["steps"]
@@ -202,6 +314,7 @@ class QualifyEnvironments(unittest.TestCase):
         qualify = steps[names.index("Qualify the changed core environments")]
         self.assertGreater(names.index(qualify["name"]), build)
         self.assertEqual(qualify["if"], "steps.inputs.outputs.build == 'true' && matrix.image == 'verify'")
+        self.assertGreaterEqual(qualify["timeout-minutes"], 90)
         self.assertEqual(qualify["env"]["TAG"], "${{ steps.build.outputs.tag }}")
         self.assertEqual(qualify["run"],
                          'scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"')

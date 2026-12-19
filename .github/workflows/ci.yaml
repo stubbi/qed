@@ -206,7 +206,8 @@ jobs:
       matrix:
         image: [web, worker, verify]
     runs-on: ubuntu-24.04
-    # The verify image builds four Lean toolchains' tools and qed-verify, and loads about 7 GB.
+    # The verify image builds four Lean toolchains' tools and qed-verify, and loads about 15.3 GB
+    # uncompressed.
     # The optional library qualification uses the same loaded verifier image.
     timeout-minutes: ${{ matrix.image == 'verify' && 150 || 90 }}
     permissions:
@@ -262,11 +263,12 @@ jobs:
           scripts/smoke-image.sh "$IMAGE" "ghcr.io/stubbi/qed-$IMAGE:$tag" "$SHA" "$tag"
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
 
-      # A core environment that is added or changed must accept its release's own Init with every
-      # kernel and pass the attack and statement corpora in the image just built.
+      # A core environment that is added or changed, or whose kernels a changed pin of the
+      # Dockerfile builds, must accept its release's own Init and Lean with every counted kernel and
+      # pass the attack and statement corpora in the image just built.
       - name: Qualify the changed core environments
         if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
-        timeout-minutes: 60
+        timeout-minutes: 90
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           SHA: ${{ github.sha }}
