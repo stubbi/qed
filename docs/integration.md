@@ -107,7 +107,7 @@ and on one that applied 0101 to 0202 before it existed (`a_database_migrated_bef
 - Steps from `run_steps`, a running step's output from `run_log_chunks`, finished logs from the
   blob store by SHA-256. The readers of tables that never existed (`verification_steps`,
   `verification_step_logs`) are gone; fixtures keep their steps in the attestation.
-- `/v/{id}` takes a run id too: a run that is not sealed is shown and followed by server-sent
+- `/runs/{id}` takes a run id too: a run that is not sealed is shown and followed by server-sent
   events; once sealed it redirects to its verification. The submission page links a run in
   progress.
 - Kernel strips read the engine's step names (`kernel:lean-default`, `kernel:lean-4.33.1`), `ok`,

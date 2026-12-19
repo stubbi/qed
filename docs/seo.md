@@ -6,7 +6,7 @@ research behind these choices is in [distribution.md](distribution.md).
 ## What is indexed
 
 Only listed theorems and the pages that describe the registry. Everything else carries
-`noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/v/…`),
+`noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/runs/…`),
 theorems that failed or have no passing run, Explore with a query or a filter, statement search
 results, discussions, the workspace, sign-in and settings pages, and error pages. Robots.txt allows every crawler, so that they can read the `noindex`.
 `crates/qed-web/tests/site.rs` checks both lists on every run, checks that no listed page links to
@@ -52,7 +52,7 @@ minutes so that the index and its shards agree. Every theorem URL has a `lastmod
 
 ## Open Graph images
 
-`/og/site.png` and `/og/t/{project}/{name}.png` are drawn as SVG and rendered
+`/og/site.png` and `/og/{owner}/{repo}/{name}.png` are drawn as SVG and rendered
 to PNG with resvg, using the site's own fonts, and kept in memory by theorem and run date. Both use the
 document shell's charcoal and warm white. A theorem card has the wordmark, the owner and
 repository, the Lean name, the start of the statement, the six kernel squares with their
@@ -79,8 +79,10 @@ pages whose status, statement or visibility changed (`seo::send_changed_pages`, 
 - When IndexNow refuses, the rows stay; the next round after the claim runs out sends them, after
   `Retry-After` on a 429 and ten minutes otherwise. A change during a round queues its row again
   with a newer time, and the round leaves it.
-- A re-check that changes only the date queues nothing. Pages listed before the migration were not
-  queued; the sitemaps carry them.
+- A re-check that changes only the date queues nothing. Pages listed before migration 0444 were
+  not queued; the sitemaps carry them.
+- Migration 0449 queued every listed public theorem once, when theorem pages moved to readable
+  addresses (#359), so that IndexNow learns each new canonical address.
 - `/metrics` shows `qed_indexnow_queued` (counted up to 100,000) and `qed_indexnow_oldest_seconds`.
   A lasting refusal other than 429 (a key file IndexNow cannot read, a host it does not accept)
   holds the oldest rows and everything behind them, so an alert on `qed_indexnow_oldest_seconds`

@@ -68,7 +68,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         .await
         .expect("review");
     }
-    let path = qed_web::util::slug_path(&slug);
+    let path = theorem_page(&db.pool, &slug).await;
 
     let r = a.get(&format!("/doi/{DOI}")).await;
     assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
@@ -129,7 +129,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         r.headers
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("/v/{vid}").as_str())
+        Some(qed_core::address::run_path(vid).as_str())
     );
     // SEC2-03: a newer passing run with a declaration of that name and statement counts only in
     // the theorem's own project, and only without `sorry`.
@@ -177,7 +177,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
             r.headers
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some(format!("/v/{vid}").as_str()),
+            Some(qed_core::address::run_path(vid).as_str()),
             "a decoy in the same project: {same_project}, axioms {axioms:?}"
         );
     }
@@ -202,7 +202,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         r.body
     );
 
-    let page = a.get(&path).await;
+    let page = a.get(&theorem_page(&db.pool, &slug).await).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains(&format!("https://doi.org/{DOI}")));
     assert!(page.body.contains("name=\"DC.identifier\""));
@@ -287,7 +287,7 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
         .unwrap();
     let a = app_seeded(&pool, |_| {}).await;
     let page = a
-        .get(&format!("/t/{project}/{}", qed_web::util::seg(&name)))
+        .get(&theorem_page(&pool, &format!("{project}/{name}")).await)
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
@@ -377,7 +377,7 @@ async fn an_axiom_is_not_listed_as_a_definition() {
         .unwrap();
     let a = app_seeded(&pool, |_| {}).await;
     let page = a
-        .get(&format!("/t/{project}/{}", qed_web::util::seg(&name)))
+        .get(&theorem_page(&pool, &format!("{project}/{name}")).await)
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(

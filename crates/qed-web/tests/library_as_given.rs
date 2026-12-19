@@ -180,9 +180,11 @@ async fn an_unchecked_theorem_says_its_library_was_not_replayed() {
     );
 
     let page = |project: String, name: String| {
-        let uri = qed_web::util::theorem_path(&project, &name);
-        let a = &a;
-        async move { a.get(&uri).await.body }
+        let (a, pool) = (&a, &pool);
+        async move {
+            let uri = theorem_page(pool, &format!("{project}/{name}")).await;
+            a.get(&uri).await.body
+        }
     };
     let library_page = page(library.0.clone(), library.1.clone()).await;
     assert!(

@@ -14,6 +14,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
+| `GET /api/v1/theorems/by-path/{path}` | The same theorem, by its page's `path` without the leading `/`, such as `leanprover-community/mathlib4/Nat.Prime.two_le`. Every theorem in a response carries `path` next to `url` |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `GET /api/v1/modules/{key}` | One module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url`. Optional `verification_id` reads one exact record. |
 | `POST /api/v1/modules/find` | The same record, looked up by what its key is made from: `environment`, `module`, `source_sha256`, `imports` and, optionally, `lean_sha256` and `environment_image` |
@@ -453,6 +454,11 @@ It gives counts and times only and names no private run.
   the last day whose job still names it. Only the last day's claims are read, so a worker running
   since before the day counts in `last_day` too, and a worker whose claims were all put back or
   taken over is missed. Every release starts a new worker.
+- `indexnow` says whether the site sends changed theorem pages to IndexNow, how many wait
+  (counted up to 100,000) and how long the oldest has waited. A page IndexNow refuses stays
+  queued, so a small `oldest_queued_seconds` while `enabled` means pages are being taken. It is
+  strong evidence, not proof: a page queued again starts its wait anew, and a long ingest's pages
+  arrive already some minutes old. Both counts are 0 while `enabled` is false.
 
 Ready jobs with no run ending for hours, or many abandoned runs with worker starts between
 releases, mean that QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
