@@ -616,9 +616,7 @@ async fn over_the_cap_a_check_waits_and_ends_at_its_deadline() {
     };
     let site = site(&db.pool, true).await;
     let (auth, owner) = token(&db.pool, "alice", "a").await;
-    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(1), None)
-        .await
-        .expect("a cap of 1");
+    set_limits(&db.pool, owner, &[(Limit::ExportChecksInFlight, 1)]).await;
     let bytes = export("t").into_bytes();
     assert_eq!(
         put(&site.app, &auth, &bytes).await.status,
@@ -637,7 +635,19 @@ async fn over_the_cap_a_check_waits_and_ends_at_its_deadline() {
     let wait = (deadline - created).num_seconds();
     assert!((59..=61).contains(&wait), "waits {wait} s");
 
-    // Its deadline passes with the first still in flight.
+    // A worker runs the first, so the second waits for the cap, not for room; its deadline passes
+    // with the first still in flight.
+    let job = qed_core::db::jobs::claim(
+        &db.pool,
+        "w",
+        &[qed_core::export_check::JOB_KIND.to_string()],
+        &["S".to_string(), "L".to_string()],
+        60,
+    )
+    .await
+    .unwrap()
+    .expect("the first check's job");
+    assert_eq!(job.kind, qed_core::export_check::JOB_KIND);
     sqlx::query("update export_checks set deadline = now() - interval '1 second' where id = $1")
         .bind(Uuid::parse_str(second["id"].as_str().unwrap()).unwrap())
         .execute(&db.pool)
@@ -853,9 +863,7 @@ async fn intake_throughput() {
     };
     let site = site(&db.pool, true).await;
     let (auth, owner) = token(&db.pool, "alice", "a").await;
-    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(10_000), None)
-        .await
-        .unwrap();
+    set_limits(&db.pool, owner, &[(Limit::ExportChecksInFlight, 10_000)]).await;
     let bytes = export("t").into_bytes();
     assert_eq!(
         put(&site.app, &auth, &bytes).await.status,
@@ -875,9 +883,7 @@ async fn intake_throughput() {
     let single = SINGLE as f64 / t.elapsed().as_secs_f64();
 
     let (client_auth, client) = client(&db.pool, "c").await;
-    qed_core::db::export_checks::set_limits(&db.pool, client, Some(10_000), None)
-        .await
-        .unwrap();
+    set_limits(&db.pool, client, &[(Limit::ExportChecksInFlight, 10_000)]).await;
     assert_eq!(
         put(&site.app, &client_auth, &bytes).await.status,
         StatusCode::CREATED
@@ -1175,9 +1181,12 @@ async fn a_source_is_stored_only_for_a_check_made() {
     };
     let site = site(&db.pool, true).await;
     let (client_auth, client_id) = client(&db.pool, "c").await;
-    qed_core::db::export_checks::set_limits(&db.pool, client_id, None, Some(0))
-        .await
-        .unwrap();
+    set_limits(
+        &db.pool,
+        client_id,
+        &[(Limit::KernelSecondsPast30sPerMonth, 0)],
+    )
+    .await;
     let bytes = export("t").into_bytes();
     assert_eq!(
         put(&site.app, &client_auth, &bytes).await.status,
@@ -1267,9 +1276,7 @@ async fn two_sends_of_one_batch_make_one_check_per_item() {
     };
     let site = site(&db.pool, true).await;
     let (auth, owner) = client(&db.pool, "c").await;
-    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(100), None)
-        .await
-        .unwrap();
+    set_limits(&db.pool, owner, &[(Limit::ExportChecksInFlight, 100)]).await;
     let bytes = export("t").into_bytes();
     assert_eq!(
         put(&site.app, &auth, &bytes).await.status,
@@ -1346,9 +1353,7 @@ async fn polls_count_against_the_account_and_never_against_its_check_requests() 
         ],
     )
     .await;
-    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(100), None)
-        .await
-        .unwrap();
+    set_limits(&db.pool, owner, &[(Limit::ExportChecksInFlight, 100)]).await;
     let bytes = export("t").into_bytes();
     assert_eq!(
         put(&site.app, &alice, &bytes).await.status,

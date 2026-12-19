@@ -168,8 +168,8 @@ from the command line. Larger exports go through `PUT /api/v1/exports/{sha256}` 
 
 The answer `export_checks_off` means QED does not take checks in that environment yet: send the
 source with `push_native_draft` instead. An account has 4 checks in flight; one more waits as
-`queued` for at most 60 s and then ends with `in_flight_cap`. `uploads_busy` means send it again
-after `Retry-After`.
+`queued` for 60 s and then ends with `in_flight_cap`, unless QED's cluster has no room, when it
+keeps its place. `uploads_busy` means send it again after `Retry-After`.
 
 Each client address can send 300 MCP requests a minute; a request with a QED access token also
 counts against its account, 300 a minute by default. `get_account_limits` (or

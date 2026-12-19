@@ -30,7 +30,7 @@ use qed_core::blob::BlobStore;
 use qed_core::db::checks as db;
 use qed_core::db::export_checks::{self as runs, CreateError};
 use qed_core::db::registry_entries as registry;
-use qed_core::export_check::{self as kind, Serving, Stored, Via};
+use qed_core::export_check::{self as kind, Serving, Stored, Via, Visibility};
 use qed_core::registry_entries::{self as closure_rules, Scope, Sizes};
 use qed_source::check::{
     self as rules, CheckRequest, ExportSummary, MAX_EXPORT_BYTES, Refusal, Scanner,
@@ -222,21 +222,32 @@ pub async fn authenticate(
     ip: &str,
 ) -> Result<Owner, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
-    // Only unknown tokens count against an address, as for drafts; a known token's requests count
-    // against its account (`crate::account_limits`).
+    // As for drafts (`native::authenticate`): authentications count against the address, unknown
+    // tokens and accounts not raised past the default API limit alike; a raised account counts
+    // against its own limits alone. A token found to be no one's a moment ago was counted then.
+    if state.callers.refused(token) {
+        return Err(unauthenticated());
+    }
     if !crate::account_limits::failures_allowed(&state.limiter, ip) {
         return Err(ApiError::limited(
             &crate::account_limits::failures_decision(&state.limiter, ip),
-            "failed authentications a minute",
+            "authentication requests a minute",
         ));
     }
-    match owner_of(&state.db, token).await? {
-        Some(owner) => Ok(owner),
-        None => {
-            crate::account_limits::count_failure(&state.limiter, ip);
-            Err(unauthenticated())
-        }
+    let Some(owner) = owner_of(&state.db, token).await? else {
+        crate::account_limits::count_failure(&state.limiter, ip);
+        return Err(unauthenticated());
+    };
+    if crate::account_limits::counts_per_address(
+        state,
+        owner.id,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+    )
+    .await
+    {
+        crate::account_limits::count_failure(&state.limiter, ip);
     }
+    Ok(owner)
 }
 
 /// The account a current token belongs to, of either kind.
@@ -771,7 +782,9 @@ async fn within_closure(
         declarations: export.declarations,
         modules: 0,
     };
-    let scope = Scope::of(request.fields.visibility.as_str(), owner);
+    // Every check is private until ADR 0056's Work 9 (`export_checks::create` stores it so), so its
+    // closure is read as a private one's: the account's own entries and every public one.
+    let scope = Scope::of(Visibility::Private.as_str(), owner);
     registry::closure(
         &st.db,
         scope,
