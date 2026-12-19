@@ -120,7 +120,10 @@ def canonicalOrder (ds : Array Decl) : Array Decl := Id.run do
   let deps : Array (Array Nat) := ds.mapIdx fun i d => Id.run do
     let mut out : Array Nat := #[]
     for ci in d.constants do
-      for n in ci.getUsedConstants do
+      let exprs := #[ci.type] ++ (ci.value? (allowOpaque := true)).toArray ++ (match ci with
+        | .recInfo r => r.rules.toArray.map (·.rhs)
+        | _ => #[])
+      for n in exprs.flatMap (·.getUsedConstants) do
         if let some j := owner[n]? then
           if j != i && !out.contains j then out := out.push j
     return out
