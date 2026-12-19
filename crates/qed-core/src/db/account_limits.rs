@@ -310,8 +310,18 @@ pub async fn drafts_window(pool: &PgPool, account: Uuid) -> Result<(i64, u64), s
     Ok((made, reset.ceil().max(0.0) as u64))
 }
 
-pub async fn usage(pool: &PgPool, account: Uuid) -> Result<Usage, sqlx::Error> {
+/// What `account` used of the limits counted from rows; the batch counts only with `batch`, for an
+/// account with a grant, and 0 without.
+pub async fn usage(pool: &PgPool, account: Uuid, batch: bool) -> Result<Usage, sqlx::Error> {
     let (drafts_last_hour, _) = drafts_window(pool, account).await?;
+    if !batch {
+        return Ok(Usage {
+            drafts_last_hour,
+            batch_items_last_hour: 0,
+            batch_bytes_last_hour: 0,
+            batch_items_in_flight: 0,
+        });
+    }
     let (batch_items_last_hour, batch_bytes_last_hour): (i64, i64) =
         sqlx::query_as(super::verification_batches::RECENT)
             .bind(account)
@@ -346,6 +356,10 @@ pub enum Error {
     OutOfBounds(Limit, i64),
     #[error("QED has no account {0}: give its id or its handle, such as alice or github:alice")]
     NoAccount(String),
+    #[error(
+        "{0} matches accounts whose handles differ only in case; give the exact handle or the id"
+    )]
+    Ambiguous(String),
     #[error("QED has no plan {0}; plans are added by a migration")]
     NoPlan(String),
     #[error("name who makes the change (--by, or QED_OPERATOR)")]
@@ -400,16 +414,33 @@ pub async fn resolve(pool: &PgPool, text: &str) -> Result<Target, Error> {
             .fetch_optional(pool)
             .await?
     } else {
-        let bare = text.trim_start_matches('@').to_lowercase();
+        let bare = text.trim_start_matches('@');
         let handle = if bare.contains(':') {
-            bare
+            bare.to_string()
         } else {
             format!("qed:{bare}")
         };
-        sqlx::query_as("select id, handle from identities where lower(handle) = $1")
-            .bind(handle)
+        // The handle as given; else the one handle that differs from it only in case. Handles are
+        // unique only as written, so two may differ only in case: then the id decides.
+        let exact = sqlx::query_as("select id, handle from identities where handle = $1")
+            .bind(&handle)
             .fetch_optional(pool)
-            .await?
+            .await?;
+        match exact {
+            Some(found) => Some(found),
+            None => {
+                let mut found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+                    "select id, handle from identities where lower(handle) = lower($1) limit 2",
+                )
+                .bind(&handle)
+                .fetch_all(pool)
+                .await?;
+                if found.len() > 1 {
+                    return Err(Error::Ambiguous(text.into()));
+                }
+                found.pop()
+            }
+        }
     };
     found
         .map(|(id, handle)| Target::Account { id, handle })
@@ -536,6 +567,7 @@ pub async fn set_in(
                     .fetch_one(&mut **tx)
                     .await?;
             record(tx, None, Some(plan), by, Some(&old), &new, None).await?;
+            mirror_clients(tx, None).await?;
             Ok(Changed {
                 old: Some(old),
                 new,
@@ -595,9 +627,35 @@ pub async fn set_in(
                 change.note.as_deref(),
             )
             .await?;
+            mirror_clients(tx, Some(*id)).await?;
             Ok(Changed { old, new })
         }
     }
+}
+
+/// Copy the batch limits in force into the grant's own columns of `verification_clients`, for
+/// `account`'s grant, or for every grant when a plan changed. No current code reads those columns
+/// (migration 0457); a replica on older code does during a rollout, and then enforces the same
+/// limits. An account without a grant has no row, and nothing changes for it.
+pub(crate) async fn mirror_clients(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    account: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update verification_clients v
+         set (items_per_hour, in_flight, bytes_per_hour) = (
+             select coalesce(a.batch_items_per_hour, p.batch_items_per_hour),
+                    coalesce(a.batch_items_in_flight, p.batch_items_in_flight),
+                    coalesce(a.batch_bytes_per_hour, p.batch_bytes_per_hour)
+             from (select v.owner_id as id) x
+             left join account_limits a on a.account_id = x.id
+             join limit_plans p on p.name = coalesce(a.plan, 'default'))
+         where $1::uuid is null or v.owner_id = $1",
+    )
+    .bind(account)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// The account's row as JSON, without `updated_at`; with `lock`, taken for update.
@@ -658,6 +716,7 @@ pub async fn reset(
     .fetch_one(&mut *tx)
     .await?;
     record(&mut tx, Some(account), None, by, old.as_ref(), &new, note).await?;
+    mirror_clients(&mut tx, Some(account)).await?;
     tx.commit().await?;
     Ok(Changed { old, new })
 }

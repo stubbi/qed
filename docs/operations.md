@@ -134,7 +134,11 @@ is a new row of `limit_plans`.
 0 refuses the action. The largest value of each is in its column's check; `limits set` refuses a
 value outside it before it writes anything. A request without a credential counts against its
 address, as before: 600 reads a minute, 300 MCP requests a minute, sign-in attempts and witness
-runs. Those protect the site, not an account.
+runs. Those protect the site, not an account. A request with a credential counts against its
+account and, as before, against its address too, so that a few accounts on one address get no
+more from it than before. Only an account whose `api_requests_per_minute` (for the API) or
+`mcp_requests_per_minute` (for MCP) is above the default counts against its own limits alone: the
+way to let one client past an address's 600 reads a minute is to raise its account.
 
 **Batch access is a grant, and a limit is a separate step.** Only an account with an enabled
 verification client grant can send batches (`issue-verification-token`, `docs/api.md`). Granting
@@ -154,14 +158,17 @@ kubectl -n qed exec deploy/qed-worker -- qed-worker issue-verification-token \
   --owner <account-id> --environment <environment-id> --by "the owner" --out - > qedv-token
 kubectl -n qed exec deploy/qed-worker -- qed-worker limits set verification-run \
   --batch-items-per-hour 100000 --batch-items-in-flight 2000 \
-  --batch-bytes-per-hour 10737418240 \
+  --batch-bytes-per-hour 10737418240 --api-requests-per-minute 6000 \
   --note "verification run and throughput benchmark, 100,000 items an hour" --by "the owner"
 kubectl -n qed exec deploy/qed-worker -- qed-worker limits show verification-run
 ```
 
 The first command grants access and leaves the limits alone; the second raises them. Raise the
 items in flight and the bytes with the items: at 100,000 items an hour, 10 in flight or 100 MiB
-an hour would refuse the batches first. `limits set` prints each value before and after.
+an hour would refuse the batches first. Raise the API requests too: every batch post, status poll
+and evidence read with the credential counts against `api_requests_per_minute`, and 100,000 items
+an hour read one by one is about 1,700 a minute. Above the default, the account's requests no
+longer count against its address. `limits set` prints each value before and after.
 `limits reset verification-run --note "run over" --by "the owner"` takes the account back to its
 plan. The account reads its own limits and use at `GET /api/v1/account/limits`.
 
@@ -208,7 +215,10 @@ order by id desc limit 20;
 ```
 
 `verification_clients.items_per_hour`, `in_flight` and `bytes_per_hour` are read by nothing since
-0457; migration 0457 copied each client's values into `account_limits`.
+0457; migration 0457 copied each client's values into `account_limits`. `limits set`, `limits
+reset` and `issue-verification-token` copy the batch limits in force back into them, so a replica
+on older code during a rollout enforces the same values. The SQL above does not; while a replica
+on code older than 0457 still serves, update the three columns with it.
 
 ## Configuration of `qed-worker`
 

@@ -481,6 +481,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a theorem's proof connections")
         .with_raw_output_schema(output::<qed_core::db::native_graph::Graph>())
         .with_annotations(read_only("Read a theorem's proof connections")),
+        Tool::new(
+            "get_account_limits",
+            "The limits of the account in the HTTP Authorization header (a QED access token or a verification credential): requests a minute over the API and MCP, new drafts an hour, batch items for an account with batch access, and what the account used of each where QED counts it. Every account gets the plan default unless QED's operator raised a limit for it.",
+            input::<NoArgs>(),
+        )
+        .with_title("Read your account's limits")
+        .with_raw_output_schema(output::<r::AccountLimits>())
+        .with_annotations(read_only("Read your account's limits")),
     ]
 }
 
@@ -817,6 +825,11 @@ impl QedMcp {
             "get_native_proof_graph" => {
                 let args: NativeProofArgs = read_args(name, args)?;
                 done(proof_graph::load(st, args.release_id, &args.name).await?)
+            }
+            "get_account_limits" => {
+                let _: NoArgs = read_args(name, args)?;
+                let headers = headers.ok_or_else(crate::native::unauthenticated)?;
+                done(crate::account_limits::reply(st, headers, ip).await?)
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),

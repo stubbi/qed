@@ -191,16 +191,23 @@ pub async fn read_limits(
 ) -> Response {
     let ip = client_ip(req.headers(), peer, st.cfg.trust_proxy);
     if let Some(account) = st.callers.account(&st, req.headers(), &ip).await {
-        let d = crate::account_limits::hit(
+        // A read also counts against its address, as before, unless the account was raised.
+        let reads = (req.method() == Method::GET || req.method() == Method::HEAD).then_some((
+            ratelimit::READ,
+            ip.as_str(),
+            "reads a minute",
+        ));
+        let counted = crate::account_limits::request(
             &st,
             account,
             qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+            reads,
         )
         .await;
-        if !d.allowed {
-            return ApiError::account_limited(&d, "API requests a minute").into_response();
-        }
-        return with_limit_headers(next.run(req).await, &d);
+        return match counted {
+            Ok(d) => with_limit_headers(next.run(req).await, &d),
+            Err(limited) => limited.into_response(),
+        };
     }
     if req.method() == Method::GET || req.method() == Method::HEAD {
         let d = st.limiter.hit(ratelimit::READ, &ip);

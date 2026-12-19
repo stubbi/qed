@@ -85,7 +85,19 @@ impl Callers {
     }
 }
 
-/// The failed authentications an address may make a minute: as many as it may make reads.
+impl Callers {
+    /// Whether `token` belongs to no account, as looked up within the last 30 s. That lookup
+    /// already counted against its address, so a handler refuses it without counting it again.
+    pub(crate) fn refused(&self, token: &str) -> bool {
+        let key = qed_core::sha256_hex(token.as_bytes());
+        self.seen.lock().is_ok_and(|seen| {
+            seen.get(&key)
+                .is_some_and(|(at, account)| account.is_none() && at.elapsed() < CALLER_TTL)
+        })
+    }
+}
+
+/// The authentications an address may make a minute: as many as it may make reads.
 fn failures(ip: &str) -> (ratelimit::Limit, String) {
     (ratelimit::READ, format!("native-auth:{ip}"))
 }
@@ -102,7 +114,8 @@ pub(crate) fn failures_decision(limiter: &RateLimiter, ip: &str) -> Decision {
     limiter.peek(limit, &key)
 }
 
-/// Count one failed authentication of `ip`.
+/// Count one authentication of `ip`: a failed one, or one of an account not raised past the
+/// default.
 pub(crate) fn count_failure(limiter: &RateLimiter, ip: &str) {
     let (limit, key) = failures(ip);
     limiter.hit(limit, &key);
@@ -123,10 +136,53 @@ fn window(limits: &Limits, limit: Limit) -> Option<ratelimit::Limit> {
     })
 }
 
+/// Whether a request of an account with `limits` also counts against its address, as every
+/// request did before limits per account: unless the operator raised `limit` for it past the
+/// built-in default. A few accounts on one address then get no more from it than before, and a
+/// raised account, such as the throughput benchmark's, gets what it was given.
+pub(crate) fn per_address(limits: &Limits, limit: Limit) -> bool {
+    limits.get(limit) <= limit.default_value()
+}
+
+/// [`per_address`] for `account`, read through the cache.
+pub(crate) async fn counts_per_address(st: &AppState, account: Uuid, limit: Limit) -> bool {
+    per_address(&db::effective_or_default(&st.db, account).await, limit)
+}
+
+/// Count one request of `account` against `limit`, at the account's limit; and against the
+/// address's window `address` (`ratelimit::READ` or `MCP`, its address, what it counts) unless the
+/// account was raised past the default ([`per_address`]). The answer is the account's.
+pub(crate) async fn request(
+    st: &AppState,
+    account: Uuid,
+    limit: Limit,
+    address: Option<(ratelimit::Limit, &str, &str)>,
+) -> Result<Decision, ApiError> {
+    let limits = db::effective_or_default(&st.db, account).await;
+    if let Some((window, ip, what)) = address
+        && per_address(&limits, limit)
+    {
+        let d = st.limiter.hit(window, ip);
+        if !d.allowed {
+            return Err(ApiError::limited(&d, what));
+        }
+    }
+    let d = count(st, &limits, account, limit);
+    if d.allowed {
+        Ok(d)
+    } else {
+        Err(ApiError::account_limited(&d, limit.what()))
+    }
+}
+
 /// Count one request of `account` against `limit`'s window, at the account's limit.
 pub(crate) async fn hit(st: &AppState, account: Uuid, limit: Limit) -> Decision {
     let limits = db::effective_or_default(&st.db, account).await;
-    match window(&limits, limit) {
+    count(st, &limits, account, limit)
+}
+
+fn count(st: &AppState, limits: &Limits, account: Uuid, limit: Limit) -> Decision {
+    match window(limits, limit) {
         Some(w) => st.limiter.hit(w, &account.to_string()),
         None => Decision {
             allowed: true,
@@ -138,7 +194,8 @@ pub(crate) async fn hit(st: &AppState, account: Uuid, limit: Limit) -> Decision 
 }
 
 /// Count one MCP request: against its account, at the account's limit, when it carries a current
-/// credential; else against its address, as before.
+/// credential, and against its address as before unless the account was raised; else against its
+/// address alone.
 pub(crate) async fn mcp(
     st: &AppState,
     headers: Option<&HeaderMap>,
@@ -151,12 +208,13 @@ pub(crate) async fn mcp(
     let what = "MCP requests a minute";
     match account {
         Some(account) => {
-            let d = hit(st, account, Limit::McpRequestsPerMinute).await;
-            if d.allowed {
-                Ok(d)
-            } else {
-                Err(ApiError::account_limited(&d, what))
-            }
+            request(
+                st,
+                account,
+                Limit::McpRequestsPerMinute,
+                Some((ratelimit::MCP, ip, what)),
+            )
+            .await
         }
         None => {
             let d = st.limiter.hit(ratelimit::MCP, ip);
@@ -212,10 +270,13 @@ pub(crate) async fn draft(st: &AppState, account: Uuid) -> Result<Decision, ApiE
 async fn account_of(st: &AppState, headers: &HeaderMap, ip: &str) -> Result<Uuid, ApiError> {
     match crate::native::bearer(headers) {
         Some(token) if token.starts_with("qedv_") => {
+            if st.callers.refused(token) {
+                return Err(crate::native::unauthenticated());
+            }
             if !failures_allowed(&st.limiter, ip) {
                 return Err(ApiError::limited(
                     &failures_decision(&st.limiter, ip),
-                    "failed authentications a minute",
+                    "authentication requests a minute",
                 ));
             }
             match qed_core::db::verification_batches::owner(&st.db, token).await {
@@ -241,10 +302,22 @@ pub(crate) async fn get(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let account = account_of(&st, &headers, &ip).await?;
+    let body = reply(&st, &headers, &ip).await?;
+    Ok(crate::native::no_store(StatusCode::OK, body))
+}
+
+/// The answer of `GET /api/v1/account/limits` and of the MCP tool `get_account_limits`.
+pub(crate) async fn reply(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: &str,
+) -> Result<r::AccountLimits, ApiError> {
+    let account = account_of(st, headers, ip).await?;
     let limits = db::effective(&st.db, account).await?;
-    let usage = db::usage(&st.db, account).await?;
     let batch_access = db::has_batch_grant(&st.db, account).await?;
+    let usage = db::usage(&st.db, account, batch_access).await?;
+    // The batch limits apply to an account with a grant; without one, nothing is counted.
+    let batch = |used: i64| batch_access.then_some(used);
     let windowed = |limit: Limit| {
         window(&limits, limit).map(|w| i64::from(st.limiter.count(w, &account.to_string())))
     };
@@ -273,15 +346,15 @@ pub(crate) async fn get(
             drafts_per_hour: value(Limit::DraftsPerHour, Some(usage.drafts_last_hour)),
             batch_items_per_hour: value(
                 Limit::BatchItemsPerHour,
-                Some(usage.batch_items_last_hour),
+                batch(usage.batch_items_last_hour),
             ),
             batch_bytes_per_hour: value(
                 Limit::BatchBytesPerHour,
-                Some(usage.batch_bytes_last_hour),
+                batch(usage.batch_bytes_last_hour),
             ),
             batch_items_in_flight: value(
                 Limit::BatchItemsInFlight,
-                Some(usage.batch_items_in_flight),
+                batch(usage.batch_items_in_flight),
             ),
             check_requests_per_minute: value(Limit::CheckRequestsPerMinute, None),
             export_checks_in_flight: value(Limit::ExportChecksInFlight, None),
@@ -289,5 +362,5 @@ pub(crate) async fn get(
             upload_bytes_per_day: value(Limit::UploadBytesPerDay, None),
         },
     };
-    Ok(crate::native::no_store(StatusCode::OK, body))
+    Ok(body)
 }

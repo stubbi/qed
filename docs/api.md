@@ -30,7 +30,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
 | `GET /api/v1/accounts/{handle}` | A profile: a QED account (`kind: account`) or a GitHub owner with verified results (`github_owner`). The fields the owner wrote (`biography`, `affiliation`, `location`, `website`, `orcid`; their words, not a verdict), `followers`, `following`, the counts `verified`, `conditional` and `uses`, `last_checked`, `pinned` results (each in the shape of a theorem list's items, with `status`, `first_verified_at` and `last_verified_at`), `avatar_url`, `canonical_url`, `joined` (accounts) and `claimed_by` (the account that claimed a GitHub owner, which stays `github_owner`). `404` when there is no such account or owner |
 | `PUT /api/v1/account/profile` | Edit your own profile. Needs a QED access token. Send all five text fields (`biography` up to 160 characters, `affiliation` 100, `location` 60, `website` one https address, `orcid` with a correct check digit); an empty string clears one. `422` names the field and saves nothing. Answers with the saved profile. Access tokens have no scopes: any `qed_` token that can push drafts can also write the profile of its account |
-| `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet). `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
+| `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet, and for the batch limits without batch access). MCP: `get_account_limits`. `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
 | `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
@@ -541,14 +541,16 @@ ratelimit-reset: 51
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
 - Each client address can send 600 reads a minute and 120 witness runs an hour. A request with a
-  current QED access token or verification credential counts against its account instead, whatever
+  current QED access token or verification credential also counts against its account, whatever
   its method: 600 API requests a minute, 300 MCP requests a minute and 20 new drafts an hour by
   default, the same for every account. QED's operator may raise an account's limits;
-  `GET /api/v1/account/limits` shows yours and what you used. Rate-limited responses carry
+  `GET /api/v1/account/limits` (MCP: `get_account_limits`) shows yours and what you used. A
+  request of an account raised past the default counts against its own limits only; any other
+  also counts against its address, as without a credential. Rate-limited responses carry
   `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, with the account's own limit when
   the request had a credential. A 429 adds `Retry-After`. Each server process counts the limits a
   minute on its own, so with two replicas a client can get up to twice one of those. New drafts and
-  batch items are counted from what QED stored, so those hold across replicas. Failed
-  authentications count against the address, 600 a minute.
+  batch items are counted from what QED stored, so those hold across replicas. Authentications
+  count against the address, 600 a minute, except those of a raised account.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 

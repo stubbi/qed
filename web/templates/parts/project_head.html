@@ -1,0 +1,17 @@
+{#- A project's header, as a theorem's: where it lives, its name with its status, its description,
+    and the tabs. The page sets runs_tab. -#}
+    <header class="th-head">
+      <p class="th-crumb">{% for p in shell.place.parts %}{% if let Some(h) = p.1 %}<a href="{{ h }}">{{ p.0 }}</a>{% else %}<span>{{ p.0 }}</span>{% endif %}{% if !loop.last %}<span aria-hidden="true">/</span>{% endif %}{% endfor %}</p>
+      <div class="th-top">
+        <div class="th-id">
+          <h1 id="h-name">{{ shell.place.name }}{% if let Some(p) = shell.pill %} <span class="th-pill{% if p.1 %} cond{% endif %}"><i aria-hidden="true"></i>{{ p.0 }}</span>{% endif %}</h1>
+          {%- if let Some(d) = shell.description %}
+          <p class="th-desc" title="From the project's authors"><span class="sr-only">The authors' description: </span>{{ d }}</p>
+          {%- endif %}
+        </div>
+      </div>
+      <nav class="th-tabs" aria-label="Project">
+        <a href="{{ shell.project_href }}"{% if !runs_tab %} aria-current="page"{% endif %}>Results <span class="th-n">{{ shell.results_n }}</span></a>
+        <a href="{{ shell.runs_href }}"{% if runs_tab %} aria-current="page"{% endif %}>Runs <span class="th-n">{{ shell.runs_n }}</span></a>
+      </nav>
+    </header>

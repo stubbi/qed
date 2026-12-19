@@ -527,16 +527,13 @@ pub async fn issue(
         };
         limits::set_in(&mut tx, &target, &change, grant.by).await?;
     }
-    // The grant's own limit columns are read by no current code. They get the account's limits,
-    // within their bounds, for a replica on older code during a rollout.
-    let current = limits::load(&mut *tx, grant.owner).await?;
-    let mirror = |l: Limit| current.get(l).clamp(1, l.max());
-    let narrow = |l: Limit| i32::try_from(mirror(l)).unwrap_or(i32::MAX);
-    sqlx::query("insert into verification_clients(owner_id,environments,items_per_hour,in_flight,bytes_per_hour,enabled) values($1,$2,$3,$4,$5,true)
-        on conflict(owner_id) do update set environments=excluded.environments,items_per_hour=excluded.items_per_hour,in_flight=excluded.in_flight,bytes_per_hour=excluded.bytes_per_hour,enabled=true")
+    // The grant's own limit columns are read by no current code: they get the account's limits
+    // (`account_limits::mirror_clients`), for a replica on older code during a rollout.
+    sqlx::query("insert into verification_clients(owner_id,environments,items_per_hour,in_flight,bytes_per_hour,enabled) values($1,$2,0,0,0,true)
+        on conflict(owner_id) do update set environments=excluded.environments,enabled=true")
         .bind(grant.owner).bind(grant.environments)
-        .bind(narrow(Limit::BatchItemsPerHour)).bind(narrow(Limit::BatchItemsInFlight)).bind(mirror(Limit::BatchBytesPerHour))
         .execute(&mut *tx).await?;
+    limits::mirror_clients(&mut tx, Some(grant.owner)).await?;
     let issued = sqlx::query_as("insert into verification_client_tokens(owner_id,token_sha256,expires_at) values($1,$2,clock_timestamp()+interval '30 days') returning id,expires_at")
         .bind(grant.owner).bind(token_sha256).fetch_one(&mut *tx).await?;
     tx.commit().await?;

@@ -171,9 +171,9 @@ source with `push_native_draft` instead. An account has 4 checks in flight; one 
 `queued` for at most 60 s and then ends with `in_flight_cap`. `uploads_busy` means send it again
 after `Retry-After`.
 
-Each client address can send 300 MCP requests a minute; a request with a QED access token counts
-against its account instead, 300 a minute by default. `GET /api/v1/account/limits` shows the
-account's limits. A refused call returns `isError` with code `rate_limited`.
+Each client address can send 300 MCP requests a minute; a request with a QED access token also
+counts against its account, 300 a minute by default. `get_account_limits` (or
+`GET /api/v1/account/limits`) shows the account's limits and what it used. A refused call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 
@@ -271,6 +271,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `get_native_proof_graph` | Read connections among released theorems |
+| `get_account_limits` | Your account's limits and what it used |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.
