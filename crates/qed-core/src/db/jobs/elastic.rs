@@ -278,7 +278,8 @@ mod tests {
     use serde_json::Value;
 
     // Test the exact claim statement against a large ready tie, parked backlog
-    // and a no-room non-verify claim on the production indexes.
+    // and a no-room non-verify claim on the production indexes. The interactive
+    // band reads only its own few jobs, before the batch backlog of each class.
     #[tokio::test]
     async fn elastic_claims_only_read_eligible_index_ranges() -> anyhow::Result<()> {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -301,13 +302,20 @@ mod tests {
             super::super::NewJob::new("sweep", serde_json::json!({})),
         )
         .await?;
+        sqlx::query(
+            "insert into jobs (kind, state, cost_class, priority)
+             select 'verify', 'queued', 'S', -100 from generate_series(1, 3)",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query("analyze jobs").execute(&pool).await?;
-        for (kinds, classes) in [
-            (&["sweep"][..], &["M", "L", "S"][..]),
-            (&["verify"][..], &["M", "L", "S"][..]),
+        for (kinds, classes, band) in [
+            (&["sweep"][..], &["M", "L", "S"][..], Band::Batch),
+            (&["verify"][..], &["M", "L", "S"][..], Band::Batch),
+            (&["verify"][..], &["M", "L", "S"][..], Band::Interactive),
         ] {
             let mut tx = pool.begin().await?;
-            let (low, high) = Band::Batch.priorities();
+            let (low, high) = band.priorities();
             let plan: Value = sqlx::query_scalar(&format!(
                 "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
             ))
@@ -326,10 +334,12 @@ mod tests {
             let candidate_buffers = candidates["Shared Hit Blocks"].as_u64().unwrap()
                 + candidates["Shared Read Blocks"].as_u64().unwrap();
             eprintln!(
-                "elastic eligible index ranges {kinds:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
+                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
             );
+            // The interactive band may also be read along `jobs_ready`: either way, few blocks.
             assert!(
-                plan.to_string().contains("jobs_ready_class_kind_ordered"),
+                band == Band::Interactive
+                    || plan.to_string().contains("jobs_ready_class_kind_ordered"),
                 "{plan}"
             );
             assert!(

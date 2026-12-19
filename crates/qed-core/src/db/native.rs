@@ -129,7 +129,7 @@ pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Er
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive (`jobs::INTERACTIVE_PRIORITY`), and so is any queued
-/// verify job of a draft sent again.
+/// verify job of a draft sent again before its verdict.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
@@ -162,25 +162,29 @@ pub async fn enqueue(
     .await?;
 
     let key = format!("{project_id}/{}", revision.id());
-    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
-        "select id from candidates where source_id = 'native' and external_id = $1 and owner_id = $2",
+    if let Some((id, state)) = sqlx::query_as::<_, (Uuid, String)>(
+        "select id, state from candidates
+         where source_id = 'native' and external_id = $1 and owner_id = $2",
     )
     .bind(&key)
     .bind(owner.id)
     .fetch_optional(&mut *tx)
     .await?
     {
-        // Sent again while queued: whichever verify job the draft waits for is interactive now,
-        // its own or one a sweep queued after a fault (`retry_faults`).
-        sqlx::query(
-            "update jobs set priority = $2, updated_at = now()
-             where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1
-               and priority > $2",
-        )
-        .bind(id.to_string())
-        .bind(INTERACTIVE_PRIORITY)
-        .execute(&mut *tx)
-        .await?;
+        // Sent again before its verdict: whichever verify job the draft waits for is interactive
+        // now, its own or one a sweep queued after a fault (`retry_faults`). A draft with its
+        // verdict waits for nothing, so a sweep that verifies it again stays batch work.
+        if matches!(state.as_str(), "new" | "queued" | "running" | "fault") {
+            sqlx::query(
+                "update jobs set priority = $2, updated_at = now()
+                 where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1
+                   and priority > $2",
+            )
+            .bind(id.to_string())
+            .bind(INTERACTIVE_PRIORITY)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         return Ok((id, false));
     }

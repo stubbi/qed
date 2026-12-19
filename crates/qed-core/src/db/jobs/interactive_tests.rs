@@ -267,10 +267,10 @@ async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checks and drafts queued before they became interactive move ahead once, and so does any job
-/// of a draft or reference that an open learner check waits for. Batch work, a sweep's or a
-/// retry's job of a draft nobody waits for, and running and ended jobs keep their priority, and a
-/// second run of the migration changes nothing.
+/// Checks and drafts queued before they became interactive move ahead once. Batch work, a sweep's
+/// or a retry's job of a draft, even one an open learner check names (a check nobody reads stays
+/// open), and running and ended jobs keep their priority, and a second run of the migration
+/// changes nothing.
 #[tokio::test]
 async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
     let Some(pool) = crate::db::testdb::pool().await else {
@@ -301,7 +301,7 @@ async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    // Open: drafts 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
+    // Open and abandoned: draft 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
     for (draft, reference, settled) in [(0, Some(1), false), (2, None, true)] {
         sqlx::query(
             "insert into learner_checks (learner_id, course, task, theorem, statement_sha256,
@@ -393,15 +393,15 @@ async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
             add("sweep", "queued", 300, json!({"reason": "faults"})).await,
             300,
         ),
-        (add("verify", "queued", 150, swept(0)).await, -100),
-        (add("verify", "queued", 200, swept(1)).await, -100),
+        (add("verify", "queued", 150, swept(0)).await, 150),
+        (add("verify", "queued", 200, swept(1)).await, 200),
         (add("verify", "queued", 150, swept(2)).await, 150),
         (add("verify", "queued", 150, swept(3)).await, 150),
         (add("verify", "running", 150, swept(0)).await, 150),
     ];
     let migration = include_str!("../../../../../migrations/0438_interactive_jobs.sql");
     let moved = sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-    assert_eq!(moved.rows_affected(), 5);
+    assert_eq!(moved.rows_affected(), 3);
     for (id, want) in cases {
         let priority: i32 = sqlx::query_scalar("select priority from jobs where id = $1")
             .bind(id)

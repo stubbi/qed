@@ -443,6 +443,42 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(done["outcome"], "solved", "{done}");
 
+    // A sweep verifies the draft again in a new environment; the draft keeps its verdict. Sending
+    // the same file again waits for nothing, so the sweep's job stays batch work.
+    let solved: Uuid = sqlx::query_scalar("select candidate_id from learner_checks where id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    let resweep = format!("verify:{solved}:sweep-env:generation-1");
+    sqlx::query(
+        "insert into jobs (kind, payload, priority, idempotency_key, cost_class)
+         values ('verify', $1, 200, $2, 'S')",
+    )
+    .bind(json!({"candidate": solved, "input_generation": 1, "environment": "next"}))
+    .bind(&resweep)
+    .execute(&db.pool)
+    .await?;
+    let resent = post(
+        &site,
+        &format!("{COURSE}/checks"),
+        &guest,
+        &[("task", "1.1.1"), ("proof", proof)],
+    )
+    .await;
+    assert_eq!(resent.status, StatusCode::ACCEPTED, "{}", resent.body);
+    let priority: i32 = sqlx::query_scalar("select priority from jobs where idempotency_key = $1")
+        .bind(&resweep)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(priority, 200, "a draft with its verdict is not raised");
+    let (_, repeat) = get_json(
+        &site,
+        &format!("{COURSE}/checks/{}", id_of(&resent)?),
+        &guest,
+    )
+    .await;
+    assert_eq!(repeat["state"], "done", "{repeat}");
+
     // A proof that leans on sorry does not count.
     let sorry = post(
         &site,
@@ -527,8 +563,8 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     );
 
     // It faults again, after a run. The fault sweep (`retry_faults`) queues it under its own key
-    // as batch work, since no check was open, and the draft is `queued`. The page says so, with
-    // no steps of the earlier run.
+    // as batch work, and the draft is `queued`. The page says so, with no steps of the earlier
+    // run.
     sqlx::query(
         "insert into runs (id, candidate_id, kind, state, visibility, result, finished_at)
          values (gen_random_uuid(), $1, 'project', 'finished', 'private', 'fault', now())",

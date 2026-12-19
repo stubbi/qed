@@ -5,18 +5,18 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 ## 0438_interactive_jobs.sql (engine, 19 Dec 2026)
 
-- Queued verify jobs that a person waits for move to priority -100
-  (`jobs::INTERACTIVE_PRIORITY`): the jobs `native::enqueue` queued (`payload.via` `native`),
-  course checks (`payload.course` true), and any job of a draft or reference that an open learner
-  check waits for, such as one the fault sweep queued. Course checks were queued at 300 and drafts
-  at 100. Running and ended jobs, and a sweep's job of a draft nobody waits for, keep their
-  priority. A job already below zero is left alone, so a second run changes nothing. Only queued
-  verify jobs are read, about 7,900 in production. No verdict, run or candidate changes.
 - New partial index `jobs_verify_ended` on `jobs (finished_at) include (priority)` for verify jobs
   that ended (`done` or `failed`): the claim reads whether the last one was interactive
-  (`jobs::BATCH_TURN`) in one backward step. Built in the migration's transaction, as
-  `jobs_running_group`, so writes to `jobs` wait for the build. A test fails when the read scans
-  the ended jobs. Writer: worker and site.
+  (`jobs::BATCH_TURN`) in one backward step. Built first, in the migration's transaction, as
+  `jobs_running_group`: writes to `jobs` wait for the build, and the migration holds that lock
+  before the row locks of the update, so a draft sent meanwhile cannot deadlock with it. A test
+  fails when the read scans the ended jobs.
+- Queued verify jobs that a person waits for move to priority -100
+  (`jobs::INTERACTIVE_PRIORITY`): the jobs `native::enqueue` queued (`payload.via` `native`) and
+  course checks (`payload.course` true). Course checks were queued at 300 and drafts at 100.
+  Running and ended jobs, and a sweep's or a retry's job of a draft, keep their priority. A job
+  already below zero is left alone, so a second run changes nothing. Only queued verify jobs are
+  read, about 7,900 in production. No verdict, run or candidate changes. Writer: worker and site.
 
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 

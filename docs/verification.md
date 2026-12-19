@@ -1650,16 +1650,16 @@ waits without using an attempt ("Waiting for room").
 
 A person waits at the screen for some runs: a course check, and a draft sent from the
 workspace, the API or the MCP server. `native::enqueue` queues their verify jobs at
-`jobs::INTERACTIVE_PRIORITY` (-100). When the same draft is sent again, any queued verify job
-of it becomes interactive, its own or one a sweep queued. The fault sweep (`retry_faults`)
-queues a draft's next attempt as interactive work while an open learner check waits for it, and
-as batch work otherwise: a draft nobody waits for would put its retry ahead of new checks. A
-priority below zero marks a job interactive. Batch work is queued at zero or more, from
+`jobs::INTERACTIVE_PRIORITY` (-100). When the same draft is sent again before its verdict, any
+queued verify job of it becomes interactive, its own or one a sweep queued; a sweep that verifies
+a draft with its verdict again stays batch work. The fault sweep (`retry_faults`) queues a
+draft's next attempt as batch work: nobody is known to watch it, since a learner's check stays
+open until its page is read again, and a draft that always faults would otherwise take a slot
+ahead of new checks on every sweep. A priority below zero marks a job interactive. Batch work is queued at zero or more, from
 50 for an operator's `submit-project` to 300 for a sweep job; the registry's at 100.
 `prioritize-batch` takes 0 to 1000. Course checks were queued at 300 until 19 Dec 2026, behind
 every ready registry job. With about three runs at once and 25 batch runs an hour, a learner
-waited 2,070 s and more. Migration 0438 moved the ones still queued to -100, with the queued
-jobs of drafts that open learner checks wait for.
+waited 2,070 s and more. Migration 0438 moved the ones still queued to -100.
 
 The elastic claim takes a ready interactive job before batch work of every class, and lends it an
 idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first

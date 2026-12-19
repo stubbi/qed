@@ -100,9 +100,9 @@ pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
 /// job is still working on, at most `limit`, the longest waiting first. A fault says the
 /// infrastructure failed, so once it is fixed the candidate gets its verdict without anyone
 /// asking. One attempt per sweep, so a fault that persists costs one run every six hours. The
-/// attempt is batch work, unless an open learner check waits for the draft: then it is interactive
-/// (`jobs::INTERACTIVE_PRIORITY`). A draft sent again later is raised by `native::enqueue`.
-/// Returns how many were queued.
+/// attempt is batch work, whoever sent the candidate: nobody is known to watch it, and a draft that
+/// always faults would otherwise take a slot ahead of new checks on every sweep. Someone who sends
+/// the draft again makes the attempt interactive (`native::enqueue`). Returns how many were queued.
 pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "select id from candidates where source_id <> 'verification-requests' and state = 'fault' order by updated_at limit $1",
@@ -136,21 +136,7 @@ pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyho
         if busy {
             continue;
         }
-        // A learner's check waits for its draft and the task's reference, which may have
-        // faulted. Open checks are few (`learner_checks_open`).
-        let waited: bool = sqlx::query_scalar(
-            "select exists (select 1 from learner_checks
-                where settled_at is null and (candidate_id = $1 or reference_id = $1))",
-        )
-        .bind(c)
-        .fetch_one(&mut *tx)
-        .await?;
-        let priority = if waited {
-            jobs::INTERACTIVE_PRIORITY
-        } else {
-            150
-        };
-        let (mut j, input) = verify_job(&row, c, sweep, priority, None)?;
+        let (mut j, input) = verify_job(&row, c, sweep, 150, None)?;
         j.max_attempts = 1;
         let queued = sqlx::query(
             "insert into jobs (kind, payload, priority, idempotency_key, max_attempts, cost_class)

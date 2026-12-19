@@ -234,11 +234,12 @@ async fn background_sweeps_do_not_run_private_verification_requests_again() {
     );
 }
 
-/// A fault retry is batch work, unless an open learner check waits for the draft or for the
-/// task's reference: then it is interactive, as the check was, and does not wait behind the
-/// registry's backlog. A settled check waits for nothing.
+/// A fault retry is batch work, even for a draft or reference that an open learner check names:
+/// a check stays open until its page is read again, so an open check of a draft in fault is one
+/// nobody reads (a guest's stays open for good). Otherwise a draft that always faults would take a
+/// slot ahead of new checks on every sweep.
 #[tokio::test]
-async fn a_fault_retry_is_interactive_while_a_learner_waits() {
+async fn a_fault_retry_is_batch_work_even_for_an_abandoned_check() {
     let Some(pool) = pool().await else {
         return;
     };
@@ -266,7 +267,7 @@ async fn a_fault_retry_is_interactive_while_a_learner_waits() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    // Open: draft 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
+    // Open and abandoned: draft 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
     for (draft, reference, settled) in [(0, Some(1), false), (2, None, true)] {
         sqlx::query(
             "insert into learner_checks (learner_id, course, task, theorem, statement_sha256,
@@ -288,8 +289,7 @@ async fn a_fault_retry_is_interactive_while_a_learner_waits() {
             .unwrap(),
         4
     );
-    let interactive = qed_core::db::jobs::INTERACTIVE_PRIORITY;
-    for (draft, want) in drafts.iter().zip([interactive, interactive, 150, 150]) {
+    for draft in &drafts {
         let (priority, state): (i32, String) = sqlx::query_as(
             "select j.priority, c.state from jobs j join candidates c on c.id = $1
              where j.kind = 'verify' and j.payload->>'candidate' = $1::text",
@@ -298,6 +298,6 @@ async fn a_fault_retry_is_interactive_while_a_learner_waits() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((priority, state.as_str()), (want, "queued"), "{draft}");
+        assert_eq!((priority, state.as_str()), (150, "queued"), "{draft}");
     }
 }
