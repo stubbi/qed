@@ -469,10 +469,13 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",
             "summary": "Queue verification of a private QED revision",
+            "description": "A revision QED already verified under the current verifier, as yours or in public, is answered at once from that verification: the draft names it in `reused_from` and has no run of its own. `fresh=true` runs it anyway.",
             "security": [{"qedAccessToken": []}],
-            "parameters": [path_param("project", "slug")],
+            "parameters": std::iter::once(path_param("project", "slug"))
+                .chain(query_params::<crate::native::PushQuery>()).collect::<Vec<_>>(),
             "requestBody": request(native_revision),
             "responses": with(json!({"200": json_body("Existing draft", native_draft.clone()),
+                                      "201": json_body("New draft answered from an identical verification", native_draft.clone()),
                                       "202": json_body("Queued draft", native_draft.clone()),
                                       "401": err("A current QED access token is required"),
                                       "422": err("Unsupported toolchain or invalid revision")}))
@@ -504,7 +507,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": json_body("Published revision and link", native_publication),
                                       "401": err("A current QED access token is required"),
                                       "404": err("Draft not found"),
-                                      "409": err("The passing verification changed or this revision was already published"),
+                                      "409": err("The passing verification changed, this revision was already published, or the draft was answered from an identical verification and needs a fresh run"),
                                       "422": err("This verification had no theorem QED can list")}))
         }},
         "/api/v1/native/search": {"get": {

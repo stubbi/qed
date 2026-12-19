@@ -75,7 +75,10 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 Every tool has `destructiveHint: false`. Authenticate draft and publish tools with
 `Authorization: Bearer <QED access token>` in the client's HTTP configuration.
 A token stays in the request header. Use the same revision JSON as `qed snapshot` for
-`push_native_draft` and pass the verification ID from `get_native_draft` to publish.
+`push_native_draft` and pass the verification ID from `get_native_draft` to publish. A revision
+QED already verified under the current verifier, as yours or in public, is answered at once and
+names that verification in `reused_from`; such a draft needs `fresh: true` and a run of its own
+before it can be published.
 
 The examples send two headers, the content type and the `Accept` that streamable HTTP asks for:
 

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::api::ApiError;
+use crate::api::{ApiError, ApiQuery};
 use crate::filters;
 use crate::ratelimit;
 use crate::state::{AppState, Shared};
@@ -104,6 +104,12 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
             "QED could not confirm the evidence for this revision.",
             "View the draft status and contact QED support if this persists.",
         ),
+        Reused => ApiError::new(
+            StatusCode::CONFLICT,
+            "reused_verification",
+            "An identical earlier verification answered this draft; a release needs a run of the draft's own.",
+            "Upload the same revision again with ?fresh=true, wait for its run to pass, then publish that verification.",
+        ),
         Database(error) => error.into(),
     }
 }
@@ -144,18 +150,30 @@ fn reply(draft: native::Draft) -> DraftReply {
     }
 }
 
+/// `?fresh=true`: run the revision even when an identical earlier verification could answer it
+/// (docs/verification.md, "Identical inputs").
+#[derive(Deserialize, Default, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PushQuery {
+    /// Run the revision even when an identical earlier verification could answer it.
+    #[serde(default)]
+    fresh: bool,
+}
+
 pub(crate) async fn push(
     State(state): State<Shared>,
     Owner(owner): Owner,
     Path(project): Path<String>,
+    ApiQuery(query): ApiQuery<PushQuery>,
     body: Result<Json<Revision>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(revision) = body.map_err(body_error)?;
-    let (body, created) = push_reply(&state, &owner, &project, &revision).await?;
-    let status = if created {
-        StatusCode::ACCEPTED
-    } else {
-        StatusCode::OK
+    let (body, created) = push_reply(&state, &owner, &project, &revision, query.fresh).await?;
+    // A new draft answered from an identical verification is finished already.
+    let status = match (created, body.draft.reused_from.is_some()) {
+        (true, true) => StatusCode::CREATED,
+        (true, false) => StatusCode::ACCEPTED,
+        (false, _) => StatusCode::OK,
     };
     let location = HeaderValue::from_str(&body.status_url).ok();
     let mut response = no_store(status, body);
@@ -170,12 +188,17 @@ pub(crate) async fn push_reply(
     owner: &native::Account,
     project: &str,
     revision: &Revision,
+    fresh: bool,
 ) -> Result<(DraftReply, bool), ApiError> {
     let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
     if !limit.allowed {
         return Err(ApiError::limited(&limit, "draft uploads an hour"));
     }
-    let (id, created) = native::enqueue(&state.db, owner, project, revision)
+    let reuse = match fresh {
+        true => native::Reuse::Never,
+        false => native::Reuse::Allowed,
+    };
+    let (id, created) = native::enqueue_with(&state.db, owner, project, revision, reuse)
         .await
         .map_err(api_error)?;
     Ok((draft_reply(state, owner.id, id).await?, created))

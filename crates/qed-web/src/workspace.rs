@@ -332,9 +332,15 @@ pub(crate) async fn push(
         .await;
     }
     let result = match source_revision(&form) {
-        Ok(revision) => native::enqueue(&state.db, &owner, form.project.trim(), &revision)
-            .await
-            .map_err(api_error),
+        Ok(revision) => native::enqueue_with(
+            &state.db,
+            &owner,
+            form.project.trim(),
+            &revision,
+            native::Reuse::Allowed,
+        )
+        .await
+        .map_err(api_error),
         Err(error) => Err(error),
     };
     match result {

@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::db::input_cache;
 use crate::db::jobs::{interactive_active, share_priority};
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
@@ -28,6 +29,8 @@ pub enum Error {
     NoListableTheorems,
     #[error("the stored native verification does not match the revision")]
     InvalidEvidence,
+    #[error("this draft's verdict was reused from an identical earlier verification")]
+    Reused,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -118,6 +121,21 @@ pub struct Draft {
     pub run_id: Option<Uuid>,
     pub verification_id: Option<Uuid>,
     pub release_id: Option<Uuid>,
+    /// Set when an identical earlier verification answered the draft and it has no run of its own
+    /// (docs/verification.md, "Identical inputs"): that verification, its attestation and its date.
+    #[sqlx(skip)]
+    pub reused_from: Option<input_cache::ReusedVerification>,
+}
+
+/// Whether a new draft may be answered from an identical earlier verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reuse {
+    /// When the owner, or the public, has a verdict of the same exact inputs under the current
+    /// verifier (`input_cache::lookup_source`).
+    Allowed,
+    /// Never: a request for a fresh run, or a course draft, which `learn::submit` shares itself.
+    /// A draft answered from the cache earlier gets a run of its own.
+    Never,
 }
 
 /// The Lean releases registered by QED's verifier.
@@ -142,24 +160,33 @@ pub const OWNER_ACTIVE: &str = concat!(
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
-/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`.
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. Never answered from the cache
+/// ([`enqueue_with`]).
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
     project: &str,
     revision: &Revision,
 ) -> Result<(Uuid, bool), Error> {
-    let active: i64 = sqlx::query_scalar(OWNER_ACTIVE)
-        .bind(owner.id)
-        .fetch_one(pool)
-        .await?;
-    let priority = share_priority(active, OWNER_SHARE);
-    enqueue_at(pool, owner, project, revision, priority, &json!({})).await
+    enqueue_with(pool, owner, project, revision, Reuse::Never).await
+}
+
+/// [`enqueue`], answered at once from an identical earlier verification when `reuse` allows it
+/// (docs/verification.md, "Identical inputs").
+pub async fn enqueue_with(
+    pool: &PgPool,
+    owner: &Account,
+    project: &str,
+    revision: &Revision,
+    reuse: Reuse,
+) -> Result<(Uuid, bool), Error> {
+    draft_at(pool, owner, project, revision, None, &json!({}), reuse).await
 }
 
 /// [`enqueue`] at the interactive `priority` the caller chose, with `extra` in the payload of the
 /// draft's verify jobs. A course check chooses by its learner's share, not the course's, which
-/// owns every course draft, and asks for what the course's rules follow (`learn::submit`).
+/// owns every course draft, and asks for what the course's rules follow (`learn::submit`). Never
+/// answered from the cache: `learn::submit` shares course drafts itself.
 ///
 /// A draft sent again before its verdict waits for whichever verify job of it is queued, its own
 /// or one a sweep queued after a fault (`retry_faults`): each is raised to `priority`. A draft
@@ -172,6 +199,38 @@ pub async fn enqueue_at(
     revision: &Revision,
     priority: i32,
     extra: &Value,
+) -> Result<(Uuid, bool), Error> {
+    draft_at(
+        pool,
+        owner,
+        project,
+        revision,
+        Some(priority),
+        extra,
+        Reuse::Never,
+    )
+    .await
+}
+
+/// The owner's share priority ([`OWNER_SHARE`]).
+async fn owner_priority(tx: &mut PgConnection, owner: Uuid) -> Result<i32, sqlx::Error> {
+    let active: i64 = sqlx::query_scalar(OWNER_ACTIVE)
+        .bind(owner)
+        .fetch_one(tx)
+        .await?;
+    Ok(share_priority(active, OWNER_SHARE))
+}
+
+/// A draft at `priority`, or at the owner's share priority when `None`, which is read only when a
+/// job is queued.
+async fn draft_at(
+    pool: &PgPool,
+    owner: &Account,
+    project: &str,
+    revision: &Revision,
+    priority: Option<i32>,
+    extra: &Value,
+    reuse: Reuse,
 ) -> Result<(Uuid, bool), Error> {
     if !is_name(project) {
         return Err(Error::InvalidName);
@@ -212,6 +271,14 @@ pub async fn enqueue_at(
     .fetch_optional(&mut *tx)
     .await?
     {
+        let priority = match priority {
+            Some(p) => p,
+            None => owner_priority(&mut tx, owner.id).await?,
+        };
+        // A fresh request for a draft the cache answered gives it a run of its own.
+        if reuse == Reuse::Never && input_cache::reused_from(&mut tx, id).await?.is_some() {
+            queue(&mut tx, id, priority, extra).await?;
+        }
         sqlx::query(
             "update jobs set priority = case when $4 then least(priority, $2) else priority end,
                              payload = payload || $3, updated_at = now()
@@ -237,33 +304,77 @@ pub async fn enqueue_at(
         return Err(Error::UnsupportedToolchain);
     }
 
+    // One indexed read of the owner's and the public scope (ADR 0055 decision 7). A draft's
+    // result is private to its owner; a release of it needs a run of its own (`publish`).
+    let hit = match reuse {
+        Reuse::Allowed => {
+            let asker = input_cache::Asker::Private(owner.id);
+            input_cache::lookup_source(&mut tx, asker, revision).await?
+        }
+        Reuse::Never => None,
+    };
     let id: Uuid = sqlx::query_scalar(
         "insert into candidates
-             (source_id, external_id, kind, project_id, owner_id, payload, state, visibility, cost_class)
-         values ('native', $1, 'build', $2, $3, $4, 'queued', 'private', 'S') returning id",
+             (source_id, external_id, kind, project_id, owner_id, payload, state, reason, visibility,
+              cost_class)
+         values ('native', $1, 'build', $2, $3, $4, $5, $6, 'private', 'S') returning id",
     )
     .bind(key)
     .bind(project_id)
     .bind(owner.id)
     .bind(json!({"spec":{"kind":"source","revision":revision}}))
+    .bind(hit.as_ref().map_or("queued", input_cache::Hit::state))
+    .bind(hit.as_ref().and_then(|hit| hit.reason.as_deref()))
     .fetch_one(&mut *tx)
     .await?;
+    match &hit {
+        Some(hit) => input_cache::answer(&mut tx, id, hit).await?,
+        None => {
+            let priority = match priority {
+                Some(p) => p,
+                None => owner_priority(&mut tx, owner.id).await?,
+            };
+            queue(&mut tx, id, priority, extra).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok((id, true))
+}
+
+/// Queue the verify job of draft `id`, the first or, for a draft answered from the cache, its
+/// own run.
+async fn queue(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    priority: i32,
+    extra: &Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into jobs (kind, payload, idempotency_key, cost_class, priority)
-         values ('verify', $1 || $4, $2, 'S', $3)",
+         values ('verify', $1 || $4, $2, 'S', $3)
+         on conflict (idempotency_key) where idempotency_key is not null do nothing",
     )
     .bind(json!({"candidate":id,"via":"native"}))
     .bind(format!("verify:{id}:native"))
     .bind(priority)
     .bind(extra)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok((id, true))
+    sqlx::query(
+        "update candidates set state = 'queued', reason = null, updated_at = now()
+         where id = $1 and state <> 'queued'",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn draft(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Draft, Error> {
-    sqlx::query_as(
+    let mut connection = pool.acquire().await?;
+    // A draft answered from the cache has no run until a fresh request queues one; its
+    // verification is the one that answered it.
+    let mut draft: Draft = sqlx::query_as(
         "select c.id, p.name as project, c.payload #>> '{spec,revision,revision}' as revision,
                 c.state, c.reason, r.id as run_id, r.verification_id, l.id as release_id
          from candidates c join projects p on p.id = c.project_id
@@ -278,9 +389,16 @@ pub async fn draft(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Draft, Error>
     )
     .bind(id)
     .bind(owner)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await?
-    .ok_or(Error::DraftMissing)
+    .ok_or(Error::DraftMissing)?;
+    if draft.run_id.is_none() {
+        draft.reused_from = input_cache::reused_from(&mut connection, id).await?;
+        if let Some(reused) = &draft.reused_from {
+            draft.verification_id = Some(reused.verification_id);
+        }
+    }
+    Ok(draft)
 }
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
@@ -340,6 +458,11 @@ pub async fn publish(
             Err(Error::AlreadyPublished)
         };
     }
+    // A reused verdict is the earlier draft's evidence, not a run of this one. Publishing needs a
+    // run of its own, which a fresh request queues.
+    if input_cache::reused_from(&mut tx, draft_id).await?.is_some() {
+        return Err(Error::Reused);
+    }
     if state != "verified" {
         return Err(Error::VerificationChanged);
     }
@@ -373,6 +496,8 @@ pub async fn publish(
     .bind(json!(results))
     .fetch_one(&mut *tx)
     .await?;
+    // Public now: anyone who sends the same revision may be answered from it.
+    input_cache::make_public(&mut tx, verification_id).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -494,9 +619,12 @@ pub async fn preview(
 ) -> Result<Vec<ReleasedTheorem>, Error> {
     let mut connection = pool.acquire().await?;
     let attestation: Value = sqlx::query_scalar(
-        "select v.attestation from verifications v join candidates c on c.id = v.candidate_id
-         join projects p on p.id = c.project_id
-         where c.id = $1 and c.owner_id = $2 and p.owner_id = $2 and v.id = $3
+        "select v.attestation from candidates c join projects p on p.id = c.project_id
+         join verifications v on v.id = $3
+         where c.id = $1 and c.owner_id = $2 and p.owner_id = $2
+           and (v.candidate_id = c.id
+                or exists (select 1 from input_cache_hits h
+                           where h.candidate_id = c.id and h.verification_id = v.id))
            and c.source_id = 'native' and c.visibility = 'private'
            and v.visibility = 'private' and v.result = 'pass' and v.runner = 'qed'",
     )

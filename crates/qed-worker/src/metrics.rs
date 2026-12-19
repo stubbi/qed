@@ -1130,10 +1130,19 @@ mod tests {
         let unknown = super::render();
         assert!(unknown.contains("qed_verify_run_slots -1"));
         assert!(!unknown.contains("qed_verify_left_behind{"));
-        assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
-        assert!(text.contains("qed_module_reuse_total{outcome=\"reused\"} 1"));
-        assert!(text.contains("qed_modules_recorded_total{visibility=\"public\"} 2"));
-        assert!(text.contains("qed_module_rebuilds_total{bytes=\"different\"} 1"));
+        // Other tests in this process run verifications too (`input_cache::tests`), so the
+        // counters of runs and modules are at least what this test added.
+        let at_least = |sample: &str, n: u64| {
+            let value = text
+                .lines()
+                .find_map(|l| l.strip_prefix(sample)?.strip_prefix(' '))
+                .and_then(|v| v.parse::<u64>().ok());
+            assert!(value >= Some(n), "{sample}: {value:?}");
+        };
+        at_least("qed_runs_total{result=\"pass\"}", 1);
+        at_least("qed_module_reuse_total{outcome=\"reused\"}", 1);
+        at_least("qed_modules_recorded_total{visibility=\"public\"}", 2);
+        at_least("qed_module_rebuilds_total{bytes=\"different\"}", 1);
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
         assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));

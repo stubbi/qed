@@ -1510,6 +1510,70 @@ takes the revision file written by the CLI. The candidate form for a private wor
 evidence and declarations. Publication creates a separate public listing from sealed evidence.
 Draft candidates and runs stay private while verification is in progress.
 
+### Identical inputs
+
+A native draft whose exact inputs QED already verified under the same verifier is answered at once
+from that verification instead of running again (ADR 0055, decision 7; ADR 0025, decision 3;
+`qed_core::db::input_cache`, `qed_worker::input_cache`, migration 0442). The draft gets a record of
+its own, `input_cache_hits`, beside its candidate, in the transaction that makes it: no job, no
+run, no new verdict and nothing copied. Its status names the verification that answered it, with
+that verification's attestation digest and date, as `reused_from`; its state is that
+verification's `verified` or `failed`. The attestation stays the only proof.
+
+**The key** is the SHA-256 (canonical JSON, schema `qed.input-cache/v1`) of a prefix and the
+input. The input is the revision's digest, which binds the toolchain pin, every byte of the source
+and the citation; for a pair, its `replay_input_sha256`, which binds every challenge file, the
+solution, the target, its module, the candidate and expected names and the style, and leaves out
+only the request's IDs and provenance, which no step reads. The prefix is what the worker that
+would run the input has:
+
+- the verifier: the SHA-256 of the worker's own binary, which runs the pipeline, decides each
+  step's verdict, analyses the exports and seals the attestation (`verifier_sha256`); its version;
+  the verify image by digest; every worker and Kubernetes Job setting that can change what a run
+  does, from step limits to each fast path's selector (`input_cache::settings` lists every field
+  by name, so a new setting does not compile until it is placed); the versions of the policies
+  that may refuse inputs (`qed.input-policy/1`, `qed.registry-capture-policy/1`, "Refusals");
+- the environment: its whole descriptor (toolchain, packages, images by digest, kernel profile,
+  each kernel's arguments, version, counted or advisory policy and axiom policy, the comparator,
+  the step limit); the SHA-256 of each tool binary the worker reads; the reference table's digest
+  (`evidence.reference_sha256`); the library image's identity, with its `kernels_sha256`; and the
+  sealed library replay set a run names (ADR 0048);
+- the request: a source, a course draft, which also records the module graph and closure hashes,
+  or a pair.
+
+The worker binary's digest changes with every release (the image embeds its commit), so every
+release starts the cache empty. ADR 0052's defect records are not built; a known defect is fixed
+by a new kernel or verifier binary, which is a new key.
+
+**Which verifier is current.** Every live worker publishes its prefix for each route it serves
+(`input_cache_workers`, on each housekeeping pass, removed when it stops). A draft is answered only
+while every worker seen in the last two minutes names the same prefix for its route. During a
+rollout, or with a worker whose settings differ, nothing is answered.
+
+**Which verdicts answer.** A sealed pass or fail of an ordinary QED run (`runner: qed`) of a source
+or a pair, recorded by the worker in the transaction that records the run, after checking that the
+attestation names this worker's binary, environment, profile and reference. A fault, a refusal
+among them, is never cached and never answers. A private base capture or dependency trial writes
+nothing. A later pass or fail of the same candidate removes its earlier rows: a recheck that fails
+withdraws the earlier pass from the cache, as it withdraws a release. The latest verdict answers.
+
+**Who may be answered.** This follows ADR 0025 decision 3. A request whose result stays private to
+its owner, a native draft, is answered from the owner's own verifications of any visibility and
+from public ones. A request whose result would be public is answered from public verifications
+only, the owner's own private ones included, and a draft answered from the cache cannot be
+published: a release needs a run of the draft's own. A verification is public when its candidate is,
+or once its own draft is published. The lookup reads two scopes only, each by an exact digest of
+the scope and the key (`owner_sha256`, `public_sha256`), and never another owner's private scope:
+another account's private verdict gives the same statements, plan, rows and answer as no verdict at
+all. The course's drafts belong to the course's identity and are shared among learners as before
+(docs/learn.md); a shared course draft whose verdict was made under another verifier than the
+current one is queued again once when a learner sends it.
+
+**What never takes an answer.** `fresh=true` on the upload (`fresh` in MCP), which runs the
+revision and gives an answered draft a run of its own; the course's own drafts; every job the
+worker claims, sweeps and rechecks included: the worker records verdicts and never answers from
+the cache. Pairs sent as verification batches are recorded but not yet answered from the cache.
+
 ## Publication sources
 
 A client publishes a batch item that passed from a public GitHub repository and commit that hold

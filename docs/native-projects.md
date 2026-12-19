@@ -106,6 +106,11 @@ qed publish <draft-id> --verification <verification-id> --token-file alice-token
 qed clone <release-id> restored-proof
 ```
 
+A revision you, or anyone publicly, already verified under QED's current verifier is answered at
+once from that verification: status names it in `reused_from`, and nothing runs. To publish such a
+draft, upload it again with `?fresh=true` so that it gets a run of its own (docs/verification.md,
+"Identical inputs").
+
 The publish command takes the verification ID shown by status. The public release page
 shows the exact revision, the listed theorem statements and axioms, and the attestation.
 A public release is a separate record. Draft status and run steps remain owner-only.

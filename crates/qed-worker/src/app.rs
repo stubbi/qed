@@ -766,6 +766,15 @@ pub(crate) async fn keep_house(
                 }
             }));
         }
+        // What this worker verifies with, for the site's identical-input cache (ADR 0055).
+        match keeper.bounded(crate::input_cache::publish(&app)).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::warn!(error = %format!("{e:#}"), "publishing the cache routes failed")
+            }
+            None => tracing::warn!("publishing the cache routes took too long; trying again"),
+        }
+        keeper.progress();
         if serve {
             match keeper.bounded(crate::sweep::schedule(&app)).await {
                 Some(Ok(n)) if n > 0 => tracing::info!(queued = n, "re-verification sweeps queued"),
@@ -855,6 +864,8 @@ pub async fn shut_down(
             }
         }
     };
+    // Answers from the cache must not name this worker's verifier once it stops.
+    let _ = tokio::time::timeout(RELEASE_WAIT, crate::input_cache::forget(app)).await;
     let late = tokio::time::timeout(grace, drained).await.is_err();
     if late {
         tracing::warn!("jobs still running after the grace period go back to the queue");

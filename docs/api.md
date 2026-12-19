@@ -195,8 +195,8 @@ Published revisions have a public source download and evidence link.
 
 | Endpoint | Result |
 | --- | --- |
-| `POST /api/v1/native/projects/{project}/drafts` | Queue verification of a private revision. A repeated upload returns the existing draft. |
-| `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification. |
+| `POST /api/v1/native/projects/{project}/drafts` | Queue verification of a private revision (`202`). A repeated upload returns the existing draft (`200`). A revision QED already verified under the current verifier, as yours or in public, is answered at once from that verification (`201`): the draft's `reused_from` names it with its attestation digest and date, and the draft has no run of its own. `?fresh=true` runs it anyway, and gives an answered draft its own run. A release needs a draft's own run (`409 reused_verification` otherwise). See docs/verification.md, "Identical inputs". |
+| `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification, or the earlier one that answered it (`reused_from`). |
 | `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
 | `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
 | `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement or the account. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
