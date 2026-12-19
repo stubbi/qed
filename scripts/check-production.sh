@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
 #
-# Checks the public version and database health even before the first image hand-off.
-# Compares production with main's latest release when a hand-off exists. It reads the newest release
-# the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment image-handoff)
-# and the commit that $SITE/api/v1/version reports. It passes when production runs that commit or
-# a later one, and while the release is younger than LAG_MINUTES. It fails when production still
-# runs an older commit LAG_MINUTES after the hand-off, or does not answer; GitHub then notifies
-# the repository's watchers of the failed run.
+# Checks the public version and database health even before the first image hand-off, then
+# whether production works through its queue, then whether it keeps up with main's latest release.
+#
+# From $SITE/api/v1/status it finds verify jobs that have been ready for over two hours while no
+# run of any visibility ended with a result in two hours. A job held for a library replay is not
+# ready, so a backlog released when a replay ends has two hours to start ending runs. Jobs of the
+# cost classes in PARKED_CLASSES (comma-separated; XL when unset, the class QED_CLASSES parks in
+# stubbi/cloud) never run, so they do not count as ready. A release whose status lacks these
+# fields is reported and not judged. Worker restarts and library replays are not judged here
+# (docs/operations.md, "No run ends").
+#
+# Then it compares production with main's latest release when a hand-off exists. It reads the
+# newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment
+# image-handoff) and the commit that $SITE/api/v1/version reports. It passes when production runs
+# that commit or a later one, and while the release is younger than LAG_MINUTES. It finds a problem
+# when production still runs an older commit LAG_MINUTES after the hand-off.
+#
+# It fails at once when $SITE/api/v1/version does not answer with a commit. Otherwise it runs every
+# check and then fails once, naming each problem it found, so a stall never hides a release that
+# did not arrive. GitHub then notifies the repository's watchers of the failed run.
 #
 #   GH_TOKEN=<token> QED_PRODUCTION=held|live scripts/check-production.sh
 #
@@ -19,6 +32,7 @@ set -euo pipefail
 SITE="${SITE:-https://qedsquare.com}"
 LAG_MINUTES="${LAG_MINUTES:-60}"
 QED_PRODUCTION="${QED_PRODUCTION:-held}"
+PARKED_CLASSES="${PARKED_CLASSES-XL}"
 now="${NOW:-$(date -u +%s)}"
 [[ "$QED_PRODUCTION" == held || "$QED_PRODUCTION" == live ]] || {
   echo "FAIL: QED_PRODUCTION is '$QED_PRODUCTION'; use held or live" >&2
@@ -39,34 +53,92 @@ problem() {
   exit 1
 }
 
+# What the checks found; `finish` fails once with all of it.
+problems=()
+found() {
+  problems+=("$*")
+}
+finish() {
+  ((${#problems[@]} == 0)) || problem "${problems[*]}"
+  exit 0
+}
+
 version="$(curl -fsS --max-time 10 --retry 2 "$SITE/api/v1/version" 2>/dev/null)" ||
   problem "$SITE/api/v1/version does not answer."
 running="$(jq -r '.commit // empty' <<<"$version" 2>/dev/null || true)"
 [[ "$running" =~ ^[0-9a-f]{40}$ ]] ||
   problem "$SITE/api/v1/version names no commit: $(head -c 200 <<<"$version")"
 
-curl -fsS --max-time 10 --retry 2 "$SITE/healthz" >/dev/null 2>&1 ||
-  problem "$SITE/healthz does not answer successfully. Check the web service and database."
+healthy=" and its database health check passes"
+curl -fsS --max-time 10 --retry 2 "$SITE/healthz" >/dev/null 2>&1 || {
+  healthy=""
+  found "$SITE/healthz does not answer successfully. Check the web service and database."
+}
 
-last="$(bash "$(dirname "${BASH_SOURCE[0]}")/last-deploy.sh" image-handoff images.yaml success)" ||
-  problem "Unable to read the releases recorded in image-handoff."
-if [[ -z "$last" ]]; then
-  say "ok: production runs ${running:0:7} and its database health check passes. The Images workflow has not handed off a release yet, so release freshness cannot be compared."
-  exit 0
-fi
-read -r _ released written <<<"$last"
-age=$(((now - $(date -u -d "$written" +%s)) / 60))
+# A line when production has stopped working through its queue.
+stalls() {
+  jq -r --argjson now "$now" --arg site "$SITE" --arg parked_classes "$PARKED_CLASSES" '
+  def at: if . == null then null else fromdateiso8601 end;
+  ($parked_classes | split(",") | map(select(. != ""))) as $parked
+  | select(.queue.verify != null and .runs != null)
+  | [.queue.verify.classes[] | select(.cost_class | IN($parked[]) | not)] as $classes
+  | ([$classes[].ready] | add // 0) as $ready
+  | ([$classes[] | select(.ready > 0 and .oldest_ready_since != null) | .oldest_ready_since]
+     | min_by(at)) as $oldest
+  | (.runs.last_finished_at | at) as $last
+  | select($ready > 0 and $oldest != null and $now - ($oldest | at) > 7200
+           and ($last == null or $now - $last > 7200))
+  | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
+    + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
+    + (if .queue.verify.held > 0 then
+         " \(.queue.verify.held) verify jobs are held for a library replay, which keeps a run for its roots while it is pending: with room for one run, no other verify job runs until the replay ends."
+       else "" end)
+    + " Check the worker log, worker_starts and runs in \($site)/api/v1/status, and the Jobs in qed-verify."
+'
+}
 
-if [[ "$running" == "$released" ]]; then
-  say "ok: production runs ${running:0:7}, main's latest release, handed off $age minutes ago."
-  exit 0
+if ! status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)"; then
+  found "$SITE/api/v1/status does not answer. Check the web service's log and the database."
+elif ! stalled="$(stalls <<<"$status")"; then
+  found "$SITE/api/v1/status answered with something the check cannot read: $(head -c 200 <<<"$status")"
+else
+  while IFS= read -r line; do
+    [[ -z "$line" ]] || found "$line"
+  done <<<"$stalled"
+  if jq -e '.runs.last_hour.ended != null and .queue.verify != null and .worker_starts != null' \
+    <<<"$status" >/dev/null; then
+    say "$([[ -z "$stalled" ]] && echo ok || echo status): $(jq -r '
+      "runs in the last hour: \(.runs.last_hour.ended) ended (\(.runs.last_hour.public_pass) public pass, \(.runs.last_hour.public_fail) public fail, \(.runs.last_hour.fault) fault), \(.runs.last_hour.abandoned) abandoned;"
+      + " \(.runs.running) running; verify jobs: \(.queue.verify.ready) ready, \(.queue.verify.held) held, \(.queue.verify.delayed) delayed;"
+      + " \(.worker_starts.last_day) worker starts in the last day."' <<<"$status")"
+  else
+    say "note: $SITE/api/v1/status has no run counts, verify jobs or worker starts in this release, so the check cannot tell whether runs have stalled."
+  fi
 fi
-if git merge-base --is-ancestor "$released" "$running" 2>/dev/null; then
-  say "ok: production runs ${running:0:7}, which is later than the last recorded release ${released:0:7}."
-  exit 0
-fi
-if ((age < LAG_MINUTES)); then
-  say "ok: production runs ${running:0:7}; ${released:0:7} was handed off $age minutes ago and has until $LAG_MINUTES minutes."
-  exit 0
-fi
-problem "production runs ${running:0:7}, but main's latest release ${released:0:7} was handed off $age minutes ago (limit $LAG_MINUTES). Look at the hand-off pull request in stubbi/cloud, its CI, the merge train and the Deploy workflow (docs/deployment.md)."
+
+# Whether production runs main's latest release.
+freshness() {
+  local last released written age
+  last="$(bash "$(dirname "${BASH_SOURCE[0]}")/last-deploy.sh" image-handoff images.yaml success)" || {
+    found "Unable to read the releases recorded in image-handoff."
+    return
+  }
+  if [[ -z "$last" ]]; then
+    say "ok: production runs ${running:0:7}$healthy. The Images workflow has not handed off a release yet, so release freshness cannot be compared."
+    return
+  fi
+  read -r _ released written <<<"$last"
+  age=$(((now - $(date -u -d "$written" +%s)) / 60))
+  if [[ "$running" == "$released" ]]; then
+    say "ok: production runs ${running:0:7}, main's latest release, handed off $age minutes ago."
+  elif git merge-base --is-ancestor "$released" "$running" 2>/dev/null; then
+    say "ok: production runs ${running:0:7}, which is later than the last recorded release ${released:0:7}."
+  elif ((age < LAG_MINUTES)); then
+    say "ok: production runs ${running:0:7}; ${released:0:7} was handed off $age minutes ago and has until $LAG_MINUTES minutes."
+  else
+    found "production runs ${running:0:7}, but main's latest release ${released:0:7} was handed off $age minutes ago (limit $LAG_MINUTES). Look at the hand-off pull request in stubbi/cloud, its CI, the merge train and the Deploy workflow (docs/deployment.md)."
+  fi
+}
+
+freshness
+finish

@@ -8,6 +8,7 @@
 
 mod batch;
 mod library_root;
+mod project_export_prestage;
 mod runsc;
 
 use std::collections::BTreeMap;
@@ -120,6 +121,8 @@ impl Http for UrlHttp {
     }
 }
 
+type StepFixture = fn(&Path, &Value) -> (i32, String);
+
 struct FakeCluster {
     volumes: PathBuf,
     staging: Arc<MemoryStaging>,
@@ -127,6 +130,9 @@ struct FakeCluster {
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
+    /// When set, a step's Job runs this instead of a sandbox, as [`Self::simulate`] does, but it
+    /// also sees the pod: a fixture that checks the step's mounts or writes its standard output.
+    step_fixture: Option<StepFixture>,
     deleted: Mutex<Vec<String>>,
     /// When set, a step's Job runs no process and no sandbox: this writes on the volume what the
     /// step would and returns its exit code. `collect` Jobs still run `qed-verify collect`.
@@ -181,6 +187,9 @@ impl FakeCluster {
     }
 
     fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
+        if let Some(fixture) = self.step_fixture {
+            return fixture(vol, pod);
+        }
         if let Some(runsc) = &self.runsc {
             return runsc.run(vol, pod);
         }
@@ -388,6 +397,7 @@ fn setup_with(
         jobs: Mutex::new(vec![]),
         read_only,
         runsc,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,
@@ -435,6 +445,7 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: Some(step),
         after_batch: None,
@@ -1814,6 +1825,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
         &paths,
         &[],
         false,
+        false,
         None,
         &mut warm,
         &mut measurement,
@@ -2924,6 +2936,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
+        step_fixture: None,
         deleted: Mutex::new(vec![]),
         simulate: None,
         after_batch: None,

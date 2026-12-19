@@ -14,6 +14,15 @@ lower-case last part, how many listed public theorems name it), refreshed with t
 worker only reads it and the site has MAINTAIN on it. Search and the statement lookup read both.
 Writer: the site. Derived from `declarations`; no verdict, run or attestation changes.
 
+## 0436_runs_finished.sql (engine, 19 Dec 2026)
+
+- New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
+  `finished_at` is set. `GET /api/v1/status` counts the runs of every visibility that ended in the
+  last hour and day (only public runs by verdict), and reads when the last run ended with a result
+  (`qed_core::read::registry::RUNS_SQL`).
+  Without the index each call reads all of `runs`, which keeps every run. A test fails when the
+  counts scan the table. Reader: site.
+
 ## 0434_job_interruptions.sql (engine, 19 Dec 2026)
 
 New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because

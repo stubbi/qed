@@ -1,12 +1,56 @@
-"""Behaviour of scripts/check-production.sh, the check that production keeps up with main."""
+"""Behaviour of scripts/check-production.sh, the check that production works through its queue
+and keeps up with main."""
 
 import json
 import unittest
+from datetime import datetime, timezone
 
 from support import Scratch
 
 HANDED_OFF = "2026-12-02T10:00:00Z"
 HANDED_OFF_EPOCH = 1796205600
+
+
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def verify_class(cost_class, ready=0, held=0, delayed=0, oldest_ready_since=None):
+    return {
+        "cost_class": cost_class,
+        "ready": ready,
+        "held": held,
+        "delayed": delayed,
+        "oldest_ready_since": oldest_ready_since,
+    }
+
+
+def healthy(now):
+    """What /api/v1/status answers while runs end and the queue moves, at `now`."""
+    classes = [verify_class("M", ready=3, delayed=1, oldest_ready_since=iso(now - 600))]
+    return {
+        "database": "ok",
+        "queue": {
+            "jobs": [{"kind": "verify", "state": "queued", "count": 4}],
+            "oldest_queued": iso(now - 600),
+            "failed_last_day": 0,
+            "verify": {"ready": 3, "held": 0, "delayed": 1, "classes": classes},
+        },
+        "workers": [{"name": "worker-a", "last_locked_at": iso(now - 60)}],
+        "runs": {
+            "last_hour": {"ended": 6, "public_pass": 4, "public_fail": 1, "fault": 0, "abandoned": 0},
+            "last_day": {"ended": 120, "public_pass": 90, "public_fail": 7, "fault": 2, "abandoned": 3},
+            "running": 2,
+            "last_finished_at": iso(now - 300),
+        },
+        "worker_starts": {"last_hour": 0, "last_day": 1, "first_seen": [iso(now - 5 * 3600)]},
+        "candidates": [],
+        "last_verification_at": None,
+        "verifications_last_day": 0,
+        "log_head": None,
+        "fixtures": False,
+        "library_replays": [],
+    }
 
 
 class ProductionCheck(unittest.TestCase):
@@ -18,6 +62,8 @@ class ProductionCheck(unittest.TestCase):
         self.later = self.s.commit({"crates/a.rs": "c"})
         self.s.state = {"deployments": [], "writer_runs": {}}
         self.body = self.s.dir / "version.json"
+        self.status_body = self.s.dir / "status.json"
+        self.status = healthy
         self.serve(self.released)
 
     def record(self, sha, state="success", written=HANDED_OFF):
@@ -43,16 +89,30 @@ class ProductionCheck(unittest.TestCase):
         self.body.write_text(json.dumps({"version": "0.1.0", "commit": commit, "images": {}}))
 
     def check(self, minutes_later, mode="live", **env):
+        now = HANDED_OFF_EPOCH + minutes_later * 60
+        status = self.status(now)
+        self.status_body.write_text(status if isinstance(status, str) else json.dumps(status))
         return self.s.run(
             "check-production.sh",
             env={
                 "QED_PRODUCTION": mode,
                 "LAG_MINUTES": "60",
-                "NOW": str(HANDED_OFF_EPOCH + minutes_later * 60),
+                "NOW": str(now),
                 "FAKE_CURL_BODY": str(self.body),
+                "FAKE_CURL_STATUS_BODY": str(self.status_body),
                 **env,
             },
         )
+
+    def with_status(self, change):
+        """Serve the healthy status at each check's time, changed by `change(status, now)`."""
+
+        def status(now):
+            body = healthy(now)
+            change(body, now)
+            return body
+
+        self.status = status
 
     def assertPasses(self, result, text):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -70,7 +130,9 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1), "names no commit")
 
     def test_fails_database_health_with_or_without_a_handoff(self):
-        self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
+        result = self.check(1, FAKE_CURL_HEALTH_FAIL="1")
+        self.assertFails(result, "healthz does not answer")
+        self.assertNotIn("health check passes", result.stdout)
         self.record(self.released)
         self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
 
@@ -121,6 +183,163 @@ class ProductionCheck(unittest.TestCase):
 
     def test_refuses_an_unknown_mode(self):
         self.assertEqual(self.check(1, mode="maybe").returncode, 2)
+
+    # Whether production works through its queue, from /api/v1/status.
+
+    def test_reports_the_runs_and_the_queue_while_they_move(self):
+        self.record(self.released)
+        result = self.check(300)
+        self.assertPasses(
+            result, "runs in the last hour: 6 ended (4 public pass, 1 public fail, 0 fault), 0 abandoned"
+        )
+        self.assertIn("verify jobs: 3 ready, 0 held, 1 delayed", result.stdout)
+        self.assertIn("1 worker starts in the last day", result.stdout)
+        self.assertIn("main's latest release", result.stdout)
+
+    def test_fails_when_ready_jobs_see_no_run_end_for_two_hours(self):
+        def stalled(last_run_minutes, ready_minutes=180):
+            def change(body, now):
+                body["runs"]["last_finished_at"] = iso(now - last_run_minutes * 60)
+                body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - ready_minutes * 60)
+
+            return change
+
+        self.with_status(stalled(119))
+        self.assertPasses(self.check(1), "runs in the last hour")
+        self.with_status(stalled(121))
+        result = self.check(1)
+        self.assertFails(result, "3 verify jobs are ready, the oldest since")
+        self.assertIn("no run of any visibility has ended with a result", result.stdout)
+        self.assertIn("over 2 hours ago", result.stdout)
+        self.record(self.released)
+        self.assertFails(self.check(300), "3 verify jobs are ready")
+
+    def test_a_burst_after_an_idle_queue_or_a_seal_is_no_stall(self):
+        # No run ended for hours because nothing was ready; jobs came 10 minutes ago, or a replay
+        # released its held jobs.
+        def burst(ready_minutes):
+            def change(body, now):
+                body["runs"]["last_finished_at"] = iso(now - 6 * 3600)
+                body["queue"]["verify"] = {
+                    "ready": 6000,
+                    "held": 0,
+                    "delayed": 0,
+                    "classes": [verify_class("M", ready=6000, oldest_ready_since=iso(now - ready_minutes * 60))],
+                }
+
+            return change
+
+        self.with_status(burst(10))
+        self.assertPasses(self.check(1), "verify jobs: 6000 ready")
+        self.with_status(burst(119))
+        self.assertPasses(self.check(1), "verify jobs: 6000 ready")
+        # Two hours later with still no run ended, it is a stall.
+        self.with_status(burst(121))
+        self.assertFails(self.check(1), "6000 verify jobs are ready")
+
+    def test_fails_when_ready_jobs_never_saw_a_run_end(self):
+        def never(body, now):
+            body["runs"]["last_finished_at"] = None
+            body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - 3 * 3600)
+
+        self.with_status(never)
+        self.assertFails(self.check(1), "has ended with a result yet.")
+        # Jobs that came a minute ago into a new deployment are no stall.
+        self.with_status(lambda body, now: body["runs"].update(last_finished_at=None))
+        self.assertPasses(self.check(1), "runs in the last hour")
+
+    def test_held_delayed_and_parked_jobs_are_no_stall(self):
+        def quiet_queue(body, now):
+            body["runs"]["last_finished_at"] = iso(now - 10 * 3600)
+            body["queue"]["verify"] = {
+                "ready": 2,
+                "held": 6000,
+                "delayed": 4,
+                "classes": [
+                    verify_class("M", held=6000, delayed=4),
+                    verify_class("XL", ready=2, oldest_ready_since=iso(now - 3 * 86400)),
+                ],
+            }
+
+        self.with_status(quiet_queue)
+        self.assertPasses(self.check(1), "verify jobs: 2 ready, 6000 held, 4 delayed")
+        self.assertFails(self.check(1, PARKED_CLASSES="S"), "2 verify jobs are ready")
+        self.assertFails(self.check(1, PARKED_CLASSES=""), "2 verify jobs are ready")
+        self.assertPasses(self.check(1, PARKED_CLASSES="L,XL"), "runs in the last hour")
+
+    def test_worker_starts_are_data_and_not_judged(self):
+        # Every release starts a new worker; QedWorkerRestarting in stubbi/cloud reads restarts.
+        self.with_status(
+            lambda body, now: body.update(
+                worker_starts={
+                    "last_hour": 2,
+                    "last_day": 5,
+                    "first_seen": [iso(now - m * 60) for m in (10, 40, 70, 100, 110)],
+                }
+            )
+        )
+        self.assertPasses(self.check(1), "5 worker starts in the last day")
+
+    @staticmethod
+    def stalled(body, now):
+        body["runs"]["last_finished_at"] = iso(now - 5 * 3600)
+        body["queue"]["verify"]["classes"][0]["oldest_ready_since"] = iso(now - 5 * 3600)
+
+    def test_reports_the_status_with_a_stall(self):
+        self.with_status(self.stalled)
+        result = self.check(1)
+        self.assertFails(result, "3 verify jobs are ready")
+        self.assertIn("status: runs in the last hour", result.stdout)
+
+    def test_a_stall_does_not_hide_a_release_that_did_not_arrive(self):
+        self.with_status(self.stalled)
+        self.record(self.released)
+        self.serve(self.older)
+        result = self.check(61)
+        self.assertFails(result, "3 verify jobs are ready")
+        self.assertIn("main's latest release", result.stdout)
+        self.assertIn("handed off 61 minutes ago", result.stdout)
+        self.assertEqual(result.stdout.count("FAIL:"), 1, result.stdout)
+        # A healthy status leaves the release alone to fail.
+        self.status = healthy
+        result = self.check(61)
+        self.assertFails(result, "handed off 61 minutes ago")
+        self.assertNotIn("verify jobs are ready", result.stdout)
+
+    def test_names_held_jobs_when_runs_stall(self):
+        def holding(held):
+            def change(body, now):
+                self.stalled(body, now)
+                body["queue"]["verify"]["held"] = held
+
+            return change
+
+        self.with_status(holding(6000))
+        self.assertFails(self.check(1), "6000 verify jobs are held for a library replay, which keeps a run")
+        self.with_status(holding(0))
+        self.assertNotIn("held for a library replay", self.check(1).stdout)
+
+    def test_reports_a_stall_without_failing_while_qed_is_held(self):
+        self.with_status(self.stalled)
+        self.assertPasses(self.check(1, mode="held"), "held: 3 verify jobs are ready")
+
+    def test_reports_a_status_without_the_counts_and_does_not_judge_it(self):
+        def older_release(body, now):
+            for key in ("runs", "worker_starts"):
+                del body[key]
+            del body["queue"]["verify"]
+
+        self.with_status(older_release)
+        self.record(self.released)
+        result = self.check(300)
+        self.assertPasses(result, "note: https://qedsquare.com/api/v1/status has no run counts")
+        self.assertIn("main's latest release", result.stdout)
+
+    def test_fails_when_the_status_does_not_answer_or_is_not_json(self):
+        self.assertFails(self.check(1, FAKE_CURL_STATUS_FAIL="1"), "api/v1/status does not answer")
+        self.assertPasses(self.check(1, mode="held", FAKE_CURL_STATUS_FAIL="1"), "held:")
+        self.status = lambda now: "<html>"
+        self.assertFails(self.check(1), "answered with something the check cannot read: <html>")
 
 
 if __name__ == "__main__":
