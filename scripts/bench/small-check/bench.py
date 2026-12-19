@@ -344,6 +344,37 @@ def fc_inputs(args, ind):
     return text, body, [m for m, _ in local], lib_imports, local
 
 
+def full_imports(args):
+    """The library's own roots that exist in the image, from `--imports`."""
+    lib = Path(args.env_dir) / "lib" / "lean"
+    have = [m for m in args.imports.split(",") if (lib / (m.replace(".", "/") + ".olean")).exists()]
+    print("full imports:", have, "of", args.imports, flush=True)
+    return have
+
+
+def fcfull(b, args):
+    """`import Mathlib` and the Formal Conjectures root, cold and warm page cache."""
+    ind = b.out / "fcfull-in"
+    ind.mkdir(exist_ok=True)
+    mods = full_imports(args)
+    (ind / "Full.lean").write_text("".join(f"import {m}\n" for m in mods))
+    for d in [ind, *ind.rglob("*")]:
+        os.chmod(d, 0o755 if d.is_dir() else 0o644)
+    m = [(Path(args.env_dir), FC_ROOT, "ro"), (ind, "/in", "ro")]
+    e = [("LEAN_PATH", f"{FC_ROOT}/lib/lean:{TC33}/lib/lean"), ("LEAN_SYSROOT", TC33)]
+    lib = Path(args.env_dir) / "lib" / "lean"
+    olean = sum(p.stat().st_size for p in lib.rglob("*.olean"))
+    b.note(kind="sizes", runtime="host", rep=0, sizes={"library .olean bytes": olean,
+                                                         "imports": mods})
+    for rep in range(args.reps):
+        for rt in RUNTIMES:
+            drop_caches()
+            b.box(rt, "import Mathlib and FC root, cold page cache", [LEAN33, "/in/Full.lean"], m, e,
+                  rep=rep)
+            b.box(rt, "import Mathlib and FC root, warm page cache", [LEAN33, "/in/Full.lean"], m, e,
+                  rep=rep)
+
+
 def fc(b, args):
     env_dir = Path(args.env_dir)
     ind = b.out / "fc-in"
@@ -561,12 +592,17 @@ def cr(b, args):
     results = {"label": label}
     (work / "runsc-help.txt").write_text("\n".join(
         runsc(c, "--help")[0].stderr + runsc(c, "--help")[0].stdout for c in ("checkpoint", "restore")))
-    if args.env_dir:
+    if args.env_dir and args.imports:
+        lib_imports, local = full_imports(args), []
+        body = "theorem qed_probe : True := trivial\n"
+    if args.env_dir and not args.imports:
         cind = work / "in"
         cind.mkdir()
         _, body, local, lib_imports, _ = fc_inputs(args, cind)
+    if args.env_dir:
         lean = LEAN33
         envs = [f"LEAN_PATH=/work:{FC_ROOT}/lib/lean:{TC33}/lib/lean", f"LEAN_SYSROOT={TC33}"]
+        (Path(args.scratch) / "fc-work-runc-0").mkdir(parents=True, exist_ok=True)
         # The challenge's compiled module from the phases above: run data, mounted after restore.
         extra = [(Path(args.env_dir), FC_ROOT, "ro"), (Path(args.scratch) / "fc-work-runc-0", "/work", "ro")]
         modlist, extras = ",".join(["Lean", *lib_imports]), ",".join(local)
@@ -788,7 +824,7 @@ def summarize(out):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("mode", choices=["core", "fc", "cr", "summary"])
+    a.add_argument("mode", choices=["core", "fc", "fcfull", "cr", "summary"])
     a.add_argument("--verify")
     a.add_argument("--timer")
     a.add_argument("--out", required=True)
@@ -802,6 +838,8 @@ def main():
     a.add_argument("--ckpt-dir", default="/mnt/b/ckpt")
     a.add_argument("--parallel", type=int, default=3)
     a.add_argument("--scratch", default="/mnt/b/scratch")
+    a.add_argument("--imports", default="",
+                   help="cr and fcfull: these library modules instead of the solution's")
     a.add_argument("--simple", action="store_true",
                    help="checkpoint a process that only waits (no frontend API)")
     args = a.parse_args()
@@ -818,6 +856,8 @@ def main():
                                    capture_output=True, text=True, check=True).stdout.splitlines()
     if args.mode == "fc":
         fc(b, args)
+    elif args.mode == "fcfull":
+        fcfull(b, args)
     elif args.mode == "cr":
         cr(b, args)
 

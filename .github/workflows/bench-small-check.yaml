@@ -54,7 +54,7 @@ jobs:
           print(imps)
           PY
   core:
-    if: ${{ !contains(github.event.head_commit.message, '[discover]') && !contains(github.event.head_commit.message, '[fc-only]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[discover]') && !contains(github.event.head_commit.message, '[fc-only]') && !contains(github.event.head_commit.message, '[fcfull]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -130,6 +130,7 @@ jobs:
           du -sh "/mnt/b/env/$ENVID"
           df -h / /mnt
       - name: Fetch the Formal Conjectures solution
+        if: ${{ !contains(github.event.head_commit.message, '[fcfull]') }}
         run: |
           set -eux
           git init -q /mnt/b/oma
@@ -177,15 +178,24 @@ jobs:
           mkdir -p "/mnt/b/oma/$(dirname "$proof")"
           git -C /mnt/b/oma show "HEAD:$proof" > "/mnt/b/oma/$proof"
           wc -c "/mnt/b/oma/$proof"; head -12 "/mnt/b/oma/$proof"
+      - name: Import all of Mathlib and the Formal Conjectures root, native and runsc
+        if: ${{ contains(github.event.head_commit.message, '[fcfull]') }}
+        timeout-minutes: 60
+        run: python3 scripts/bench/small-check/bench.py fcfull --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --imports Mathlib,FormalConjectures.Util.ProblemImports --reps 2
+      - name: Checkpoint and restore a waiting process with all of Mathlib and FC imported
+        if: ${{ !cancelled() && contains(github.event.head_commit.message, '[fcfull]') }}
+        timeout-minutes: 40
+        run: python3 scripts/bench/small-check/bench.py cr --simple --label fcfull-wait --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --imports Mathlib,FormalConjectures.Util.ProblemImports --parallel 2
       - name: Formal Conjectures phases, native and runsc
+        if: ${{ !contains(github.event.head_commit.message, '[fcfull]') }}
         timeout-minutes: 100
         run: python3 scripts/bench/small-check/bench.py fc --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --reps 2
       - name: Checkpoint and restore a waiting process with Mathlib and FC imported
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[fcfull]') }}
         timeout-minutes: 30
         run: python3 scripts/bench/small-check/bench.py cr --simple --label fc-wait --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
       - name: Checkpoint and restore a process with Mathlib and FC imported that then elaborates
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[fcfull]') }}
         timeout-minutes: 30
         run: python3 scripts/bench/small-check/bench.py cr --label fc-elab --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
       - name: Summary
