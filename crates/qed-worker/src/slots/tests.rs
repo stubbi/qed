@@ -776,3 +776,65 @@ fn a_record_names_the_leases_its_steps_were_served_under() {
     assert!(leases_of(&[bad]).is_err());
     assert!(leases_of(&[job]).unwrap().is_empty());
 }
+
+/// With `QED_MAX_RUNS` the slots leave room for that many runs, by the last reading of the room
+/// for runs: none before the first reading, none that would leave fewer runs, and a ready one goes
+/// when a reading shows fewer.
+#[tokio::test]
+async fn slots_leave_room_for_the_capped_runs() {
+    use crate::room::{ResourceRoom, Room};
+    let cluster = Arc::new(FakeSlots::default());
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = Arc::new(
+        Slots::new(
+            settings(),
+            pod_settings(),
+            cluster.clone(),
+            leases,
+            BTreeMap::new(),
+        )
+        .keep_runs(4),
+    );
+    let p = plan("true");
+    let spec = slots.pool_of(&p);
+    assert!(slots.take(&spec).is_none(), "the pool is in use");
+    slots.refill_once().await.unwrap();
+    assert!(
+        cluster.made().is_empty(),
+        "no slot before the first reading"
+    );
+    // A run needs 1 CPU and a slot 500m; the quota allows 6 CPU.
+    let cpu = |left_behind: i64| {
+        let r = ResourceRoom {
+            hard: 6000,
+            left_behind,
+            need: 1000,
+            runs: ((6000 - left_behind) / 1000) as u32,
+        };
+        Some(Room {
+            runs: r.runs,
+            by_resource: BTreeMap::from([("requests.cpu".to_string(), r)]),
+        })
+    };
+    // Room for four runs and no slot beside them.
+    slots.note_room(cpu(2000));
+    slots.refill_once().await.unwrap();
+    assert!(cluster.made().is_empty(), "a slot would leave three runs");
+    // Room for four runs and one slot.
+    slots.note_room(cpu(1500));
+    slots.refill_once().await.unwrap();
+    for _ in 0..200 {
+        if slots.ready_in(&spec) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(slots.ready_in(&spec), 1);
+    assert_eq!(cluster.made().len(), 1);
+    // A reading that leaves three runs: the ready slot goes.
+    slots.note_room(cpu(2500));
+    slots.refill_once().await.unwrap();
+    assert_eq!(slots.ready_in(&spec), 0);
+    assert_eq!(cluster.deleted().len(), 1);
+}

@@ -489,8 +489,24 @@ pub struct Slots {
     owner: String,
     /// What one run holds against the quotas: the room the pools leave for runs.
     run_need: BTreeMap<String, i64>,
+    /// With `QED_MAX_RUNS`, the runs whose room slots always leave ([`Slots::keep_runs`]).
+    kept_runs: Option<u32>,
+    /// The last reading of the room for runs, for [`Slots::kept_runs`].
+    run_room: Mutex<RunRoom>,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
+}
+
+/// The room for runs as the worker last read it (`crate::room::room`), with the slots this process
+/// held then: slots it made since are not in the reading yet.
+#[derive(Debug, Clone, Default)]
+enum RunRoom {
+    #[default]
+    Unread,
+    Read {
+        room: Option<crate::room::Room>,
+        held: usize,
+    },
 }
 
 impl Slots {
@@ -509,9 +525,60 @@ impl Slots {
             leases,
             owner: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             run_need,
+            kept_runs: None,
+            run_room: Mutex::new(RunRoom::Unread),
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
+    }
+
+    /// Leave room for `runs` runs at all times (`QED_MAX_RUNS`): a slot is made only where the
+    /// last reading of the room for runs, with this slot and those made since, still holds that
+    /// many, and ready slots go while it holds fewer. Without it, slots leave room for one run
+    /// besides what the quotas hold.
+    pub fn keep_runs(mut self, runs: u32) -> Slots {
+        self.kept_runs = Some(runs);
+        self
+    }
+
+    /// A reading of the room for runs (`crate::room::room`); slots count in it as left behind.
+    pub fn note_room(&self, room: Option<crate::room::Room>) {
+        let held = self.pools().values().map(PoolState::held).sum();
+        *self.run_room.lock().unwrap_or_else(|e| e.into_inner()) = RunRoom::Read { room, held };
+    }
+
+    /// Whether `more` slots beyond those held now leave room for the kept runs, and whether the
+    /// slots held now already take some of it. Before the first reading nothing is made.
+    fn kept_room(&self, kept: u32, held_now: usize, more: usize) -> (bool, bool) {
+        let reading = self
+            .run_room
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let RunRoom::Read { room, held } = reading else {
+            return (false, false);
+        };
+        // No quota limits a run: slots take nothing runs need.
+        let Some(room) = room else {
+            return (true, false);
+        };
+        let slot = self.settings.need();
+        // Slots made since the reading take more; slots gone since give back.
+        let since = held_now as i64 - held as i64;
+        let runs_with = |extra: i64| {
+            room.by_resource
+                .iter()
+                .map(|(k, r)| {
+                    let taken = slot.get(k).copied().unwrap_or(0) * extra;
+                    ((r.hard - r.left_behind - taken).max(0) / r.need.max(1)) as u64
+                })
+                .min()
+                .unwrap_or(u64::MAX)
+        };
+        (
+            runs_with(since + more as i64) >= u64::from(kept),
+            runs_with(since) < u64::from(kept),
+        )
     }
 
     /// The pool a plan's step takes a slot of.
@@ -917,10 +984,16 @@ impl Slots {
         let quotas = self.cluster.quotas().await.unwrap_or_default();
         let free = free_of(&quotas);
         let slot = self.settings.need();
-        let pressed = self
-            .run_need
-            .iter()
-            .any(|(k, need)| free.get(k).is_some_and(|f| f < need));
+        let held_now: usize = self.pools().values().map(PoolState::held).sum();
+        let pressed = match self.kept_runs {
+            // The kept runs' room, from the last reading.
+            Some(kept) => self.kept_room(kept, held_now, 0).1,
+            // One run's room besides what the quotas hold.
+            None => self
+                .run_need
+                .iter()
+                .any(|(k, need)| free.get(k).is_some_and(|f| f < need)),
+        };
         if pressed {
             // Runs need the room: one ready slot goes each round, from the pool with the most.
             let mut pools = self.pools();
@@ -939,15 +1012,22 @@ impl Slots {
             return Ok(());
         }
         let mut free = free;
-        let mut held: usize = self.pools().values().map(PoolState::held).sum();
+        let mut held = held_now;
         for (id, short) in plans {
             for _ in 0..short {
-                // A new slot only where the quotas leave room for it and for one run besides
-                // (ADR 0018, decision 4), and within the worker's own bound.
+                // A new slot only where the quotas leave room for it and for the runs (ADR 0018,
+                // decision 4): one besides those running, or with `QED_MAX_RUNS` that many in
+                // all; and within the worker's own bound.
+                let besides = match self.kept_runs {
+                    Some(_) => 0,
+                    None => 1,
+                };
                 let room = slot.iter().all(|(k, need)| match free.get(k) {
-                    Some(f) => *f >= need + self.run_need.get(k).copied().unwrap_or(0),
+                    Some(f) => *f >= need + besides * self.run_need.get(k).copied().unwrap_or(0),
                     None => true,
-                });
+                }) && self
+                    .kept_runs
+                    .is_none_or(|kept| self.kept_room(kept, held_now, held - held_now + 1).0);
                 if !room || held >= self.settings.max {
                     return Ok(());
                 }

@@ -81,6 +81,10 @@ pub struct Config {
     pub interactive: crate::lane::Settings,
     /// Slots, the ready sandboxes of ADR 0055 (`crate::slots`); off by default.
     pub slots: crate::slots::Settings,
+    /// The most verify runs at once across workers, batch and interactive together, whatever room
+    /// the quotas leave (`QED_MAX_RUNS`, `crate::room::lease_of`). Slots are not runs and do not
+    /// count against it. `None`, the default, leaves the runs to the quotas as before.
+    pub max_runs: Option<u32>,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
@@ -1038,6 +1042,7 @@ impl Config {
             elastic_classes,
             interactive: crate::lane::Settings::from_vars(&var)?,
             slots: crate::slots::Settings::from_vars(&var)?,
+            max_runs: crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

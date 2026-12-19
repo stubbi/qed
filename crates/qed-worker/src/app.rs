@@ -142,6 +142,10 @@ impl App {
                         Arc::new(crate::slots::PgLeases(pool.clone())),
                         crate::kube::spec::run_need(&k.settings)?,
                     );
+                    let slots = match config.max_runs {
+                        Some(runs) => slots.keep_runs(runs),
+                        None => slots,
+                    };
                     k = k.with_slots(Arc::new(slots));
                 }
                 let k = Arc::new(k);
@@ -698,6 +702,9 @@ async fn measure_room(
     }) {
         Ok(measured) => {
             crate::metrics::room_read(chrono::Utc::now().timestamp());
+            if let Some(slots) = k.slots() {
+                slots.note_room(measured.clone());
+            }
             reading.read(now, measured)
         }
         Err(error) => {
@@ -712,10 +719,7 @@ async fn measure_room(
     crate::metrics::room(measured.as_ref());
     // A library replay that has roots left holds one run's room, which verify jobs leave free.
     let reserved = app.library_replay.as_ref().map_or(0, |rt| rt.reserved());
-    let lease = match &measured {
-        Some(r) => crate::room::Lease::Within(r.runs.saturating_sub(reserved)),
-        None => crate::room::Lease::Any,
-    };
+    let lease = crate::room::lease_of(measured.as_ref(), app.config.max_runs, reserved);
     crate::metrics::lease_budget(lease.budget());
     room.send_replace(lease);
     (measured, reserved)

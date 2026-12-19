@@ -253,6 +253,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         elastic_classes: None,
         interactive: Default::default(),
         slots: Default::default(),
+        max_runs: None,
         lease_secs,
         shutdown_grace_secs: 1,
         adopt_secs: 0,

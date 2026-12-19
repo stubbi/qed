@@ -903,6 +903,13 @@ measurement stands for a minute; after that, and when no quota limits what a run
 not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
 more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
+`QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
+leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
+lets the quota grow for slots while the runs stay within what the cluster's node budget allows
+(stubbi/cloud#435). Slots are no runs: what they hold of the quota is left behind, which lowers the
+quotas' room but never the cap. With the cap set, slots in turn leave room for that many runs (see
+"Slots").
+
 **Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
 none is refused. After each reading the room loop writes one row per cost class it takes to
 `room_readings`, and nothing else (`jobs::note_room`): since when the quotas have left room for no
@@ -1052,7 +1059,11 @@ attach, a frame that does not check out, an exit that disagrees, a lost claim) t
 the pod deleted, and the step runs as a Job. A command that reaches the slot's CPU, wall or memory
 limit also runs again as a Job, with the step's own limits. Pools are keyed by role, environment,
 kernel, binary, import closure, images, RuntimeClass and size; each keeps a few ready slots while it
-is used, within the room the quotas leave for runs.
+is used, within the room the quotas leave for runs. Without `QED_MAX_RUNS` a slot is made only where
+the quotas leave room for it and for one run more. With it, a slot is made only where the last
+reading of the room (`room::room`, slots counted as left behind) still holds that many runs with
+the slot and those made since. A ready slot goes each round while a reading holds fewer, and none
+is made before the first reading.
 
 **The record.** A step a slot served has `sandbox: "slot:gvisor-qed"` and `outputs.slot` with the
 pool, the pod, the lease and its generation, and the times to ready, of the round trip and from exit
