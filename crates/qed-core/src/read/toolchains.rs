@@ -19,6 +19,8 @@ pub const WINDOW_DAYS: i64 = 180;
 /// do not move the queue.
 pub const MIN_ACCOUNT_AGE_DAYS: i64 = 7;
 
+/// Requested rows shown, most asked for first.
+pub const MAX_REQUESTED: usize = 50;
 /// Unsupported rows shown, most asked for first.
 pub const MAX_UNSUPPORTED: usize = 20;
 
@@ -29,9 +31,10 @@ pub enum State {
     Serving,
     /// Served, with no run and no ask within the window.
     Dormant,
-    /// Not served; enough accounts asked for it.
+    /// Not served and wanted: enough accounts asked for it. QED adds wanted releases in the order
+    /// they were asked for; nothing in this module adds one.
     Onboarding,
-    /// Not served; fewer than [`WANTED_AT_ACCOUNTS`] accounts asked.
+    /// Not served; at least one and fewer than [`WANTED_AT_ACCOUNTS`] accounts asked.
     Requested,
     /// Asked for, and not a release QED would serve.
     Unsupported,
@@ -86,7 +89,8 @@ struct DemandRow {
     last_ask: DateTime<Utc>,
 }
 
-/// Every served toolchain, then every toolchain people asked for in the window, in display order.
+/// Every served toolchain, then the toolchains people asked for in the window, in display order:
+/// wanted, requested (at most [`MAX_REQUESTED`]), unsupported (at most [`MAX_UNSUPPORTED`]).
 /// `listed`, `last_run` and so Dormant lag the refresh of `web_toolchain_stats`.
 pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
     // One row per toolchain: the core environment (no packages) if there is one, else the newest.
@@ -167,19 +171,21 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
             toolchain: env.toolchain,
         });
     }
+    out.sort_by(|a, b| order(a).cmp(&order(b)));
     // Asks outside the window are gone from the page, refused strings included.
-    let mut unsupported = Vec::new();
+    let (mut wanted, mut requested, mut unsupported) = (Vec::new(), Vec::new(), Vec::new());
     for (asked, d) in &demand {
-        let asked = asked.clone();
-        if served.contains(&asked) {
+        if served.contains(asked) {
             continue;
         }
-        let (name, kind) = classify(&asked);
+        let (name, kind) = classify(asked);
         let accounts = d.accounts;
         let (state, reason) = match kind {
             ToolchainKind::Unsupported(why) => (State::Unsupported, Some(why.to_string())),
             _ if accounts >= WANTED_AT_ACCOUNTS => (State::Onboarding, None),
-            // An ask in the window, even from an anonymous or young account, is shown.
+            // Only asks from accounts old enough show a release: a new account alone cannot
+            // fill the page.
+            _ if accounts == 0 => continue,
             _ => (State::Requested, None),
         };
         let row = Toolchain {
@@ -198,23 +204,20 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
             last_run: None,
             toolchain: name,
         };
-        if state == State::Unsupported {
-            unsupported.push((d.last_ask, row));
-        } else {
-            out.push(row);
+        match state {
+            State::Onboarding => wanted.push((d.last_ask, row)),
+            State::Requested => requested.push((d.last_ask, row)),
+            _ => unsupported.push((d.last_ask, row)),
         }
     }
-    // The strings are free text from anyone, so the page shows the most asked for only.
-    unsupported.sort_by(|(at_a, a), (at_b, b)| {
-        (b.accounts_asking, at_b, &b.toolchain).cmp(&(a.accounts_asking, at_a, &a.toolchain))
-    });
-    out.extend(
-        unsupported
-            .into_iter()
-            .take(MAX_UNSUPPORTED)
-            .map(|(_, r)| r),
-    );
-    out.sort_by(|a, b| order(a).cmp(&order(b)));
+    // Requested and unsupported strings come from anyone, so the page shows the most asked for.
+    for (rows, cap) in [
+        (wanted, usize::MAX),
+        (requested, MAX_REQUESTED),
+        (unsupported, MAX_UNSUPPORTED),
+    ] {
+        out.extend(by_demand(rows).take(cap));
+    }
     Ok(out)
 }
 
@@ -253,20 +256,19 @@ fn version_key(version: &str) -> Option<(u64, u64, u64, u64)> {
     parts.next().is_none().then_some(key)
 }
 
-/// Served first (newest version first), then wanted ones by accounts, then the unsupported.
-/// Within a group, versions go in the numeric order described above and unparseable text last.
+/// Rows asked for, most accounts first, then the latest ask, then by name.
+fn by_demand(mut rows: Vec<(DateTime<Utc>, Toolchain)>) -> impl Iterator<Item = Toolchain> {
+    rows.sort_by(|(at_a, a), (at_b, b)| {
+        (b.accounts_asking, at_b, &a.toolchain).cmp(&(a.accounts_asking, at_a, &b.toolchain))
+    });
+    rows.into_iter().map(|(_, r)| r)
+}
+
+/// Served toolchains: serving before dormant, newest version first. Versions go in the numeric
+/// order described above and unparseable text last.
 fn order(t: &Toolchain) -> impl Ord {
-    let group = match t.state {
-        State::Serving => 0,
-        State::Dormant => 1,
-        State::Onboarding => 2,
-        State::Requested => 3,
-        State::Unsupported => 4,
-    };
-    let accounts = if group >= 2 { t.accounts_asking } else { 0 };
     (
-        group,
-        std::cmp::Reverse(accounts),
+        t.state == State::Dormant,
         std::cmp::Reverse(version_key(&t.version)),
         t.toolchain.clone(),
     )
@@ -409,21 +411,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_young_account_ask_is_listed_as_requested() {
+    async fn a_release_asked_for_only_by_young_or_anonymous_accounts_is_not_listed() {
         let Some(pool) = testdb::pool().await else {
             return;
         };
-        ask(&pool, "leanprover/lean4:v4.99.0", 1, 2).await;
+        ask(&pool, "leanprover/lean4:v4.99.0", 3, 2).await;
         record_demand(&pool, "leanprover/lean4:v4.98.0", None, "native")
             .await
             .unwrap();
+        ask(&pool, "leanprover/lean4:v4.97.0", 1, 30).await;
         let l = list(&pool).await.unwrap();
-        let t = find(&l, "v4.99.0");
-        assert_eq!(
-            (t.state, t.accounts_asking, t.accounts_needed),
-            (State::Requested, 0, 3)
-        );
-        assert_eq!(find(&l, "v4.98.0").state, State::Requested);
+        let versions: Vec<_> = l.iter().map(|t| t.version.as_str()).collect();
+        assert_eq!(versions, ["v4.97.0"]);
+        assert_eq!((l[0].state, l[0].accounts_needed), (State::Requested, 2));
+    }
+
+    #[tokio::test]
+    async fn requested_rows_are_capped_by_accounts_then_latest_ask() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        for i in 0..MAX_REQUESTED + 3 {
+            ask(&pool, &format!("leanprover/lean4:v4.{}.0", 100 + i), 1, 30).await;
+        }
+        ask(&pool, "leanprover/lean4:v5.0.0", 2, 30).await;
+        // The oldest one-account row gets the newest ask.
+        sqlx::query(
+            "update toolchain_demand set at = now() + interval '1 minute'
+             where toolchain = 'leanprover/lean4:v4.100.0'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let l = list(&pool).await.unwrap();
+        assert_eq!(l.len(), MAX_REQUESTED);
+        assert!(l.iter().all(|t| t.state == State::Requested));
+        assert_eq!(l[0].version, "v5.0.0");
+        assert_eq!(l[1].version, "v4.100.0");
     }
 
     #[tokio::test]
