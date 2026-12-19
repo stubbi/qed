@@ -1,6 +1,7 @@
 import Lean.Environment
 import Lean.Util.Path
 import Lean.Util.ReplaceExpr
+import Lean.Util.FoldConsts
 import QedLeancheckerForm
 
 open Lean QedLeancheckerForm
@@ -21,6 +22,7 @@ writes them with code of its own.
 
 The first form writes one kernel input to standard output. The submission is the module
 `SUBMISSION`'s constants; each `ENTRY` module is one `entries` unit before it, in the order given.
+Each unit's declarations come in the canonical form's order (`canonicalOrder`).
 The input's imports are the imports of those modules that are not entries, in order, each once.
 Every expression loses its metadata and every `let` is written as dependent, as `lean4export`
 writes them. `--copy` marks a theorem of an entry unit as a copy; `--leave-out` leaves a constant
@@ -108,6 +110,36 @@ def declsOf (o : DumpOptions) (consts : Array ConstantInfo) : Except String (Arr
     | .axiomInfo _ | .quotInfo _ => throw s!"{ci.name} is an axiom or a quotient, which the canonical form does not have"
   return (out, copies)
 
+/-- `ds` in the canonical form's order (docs/export-format.md): each declaration after every
+declaration of the unit it uses, and of those that are ready the least name first. A module's
+constants come in the order of its environment's map, which is not that order. -/
+def canonicalOrder (ds : Array Decl) : Array Decl := Id.run do
+  let mut owner : Std.HashMap Name Nat := {}
+  for i in List.range ds.size do
+    for ci in ds[i]!.constants do owner := owner.insert ci.name i
+  let deps : Array (Array Nat) := ds.mapIdx fun i d => Id.run do
+    let mut out : Array Nat := #[]
+    for ci in d.constants do
+      for n in ci.getUsedConstants do
+        if let some j := owner[n]? then
+          if j != i && !out.contains j then out := out.push j
+    return out
+  let mut done : Array Bool := Array.replicate ds.size false
+  let mut out : Array Decl := #[]
+  for _ in List.range ds.size do
+    let mut pick : Option Nat := none
+    for i in List.range ds.size do
+      if done[i]! || !(deps[i]!.all (done[·]!)) then continue
+      match pick with
+      | some j => if Name.lt ds[i]!.name ds[j]!.name then pick := some i
+      | none => pick := some i
+    match pick with
+    | some i =>
+      done := done.set! i true
+      out := out.push ds[i]!
+    | none => return out ++ (List.range ds.size |>.filter (!done[·]!) |>.map (ds[·]!)).toArray
+  return out
+
 def dump (sub : Name) (entries : Array Name) (o : DumpOptions) : IO UInt32 := do
   let mut imports : Array Name := #[]
   let mut units : Array (String × Array Nat × Array String) := #[]
@@ -115,7 +147,11 @@ def dump (sub : Name) (entries : Array Name) (o : DumpOptions) : IO UInt32 := do
     let (imps, consts) ← moduleConstants m
     for i in imps do
       unless entries.contains i.module || imports.contains i.module do imports := imports.push i.module
-    let (decls, copies) ← IO.ofExcept (declsOf o consts)
+    let (decls, _) ← IO.ofExcept (declsOf o consts)
+    let decls := canonicalOrder decls
+    let copies := (List.range decls.size).toArray.filter fun i => match decls[i]! with
+      | .thm v => o.copies.contains v.name
+      | _ => false
     let lines ← IO.ofExcept (write decls)
     units := units.push (if m == sub then "submission" else "entries", copies, lines)
   let stdout ← IO.getStdout
