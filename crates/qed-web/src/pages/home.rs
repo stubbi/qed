@@ -1,8 +1,9 @@
-//! The registry home: native search and the verified-only database count.
+//! The registry home: native search and the verified-only database count. Signed in, `/` is the
+//! account's home instead (`feed.rs`).
 
 use askama::Template;
-use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::extract::{RawQuery, State};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use qed_core::read::{registry, theorems};
 
@@ -98,31 +99,42 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     posters
 }
 
-pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    // Signed in, the mark leads Home. Only a request with a session cookie asks the database.
+pub async fn get(State(st): State<Shared>, RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
+    // Signed in, `/` is the account's home. Only a request with a session cookie asks the database.
     if crate::workspace::cookie_digest(&st, &headers).is_some()
-        && crate::auth::current(&st, &headers).await.is_some()
+        && let Some(account) = crate::auth::current(&st, &headers).await
     {
-        let mut r =
-            axum::response::IntoResponse::into_response(axum::response::Redirect::to("/home"));
-        r.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("private, no-store"),
-        );
-        return r;
+        let q = super::feed::HomeQuery::parse(q.as_deref());
+        return per_session(super::feed::page(&st, &account, &q).await, false);
     }
-    match inner(&st, &headers).await {
+    let r = match inner(&st, &headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, "/"),
+    };
+    per_session(r, true)
+}
+
+/// `/` answers differently once someone signs in, so no cache may give one visit's page to
+/// another: the answer varies by cookie, and a signed-out page is checked again before each use.
+/// The signed-in home keeps its own `private, no-store`.
+fn per_session(mut r: Response, signed_out: bool) -> Response {
+    let h = r.headers_mut();
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Accept-Encoding, Cookie"),
+    );
+    if signed_out {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
+    r
 }
 
 async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
     let c = st.counts().await?;
     let listed = c.verified + c.conditional;
-    let description = "QED is the registry of Lean-verified results. Search exact statements, their assumptions and the evidence of each verification.";
-    let mut meta = Meta::new(st, "/", "The proof registry", description);
-    meta.og_title = "The proof registry · QED".into();
+    let description = "QED is the registry of verified Lean 4 proofs. Search exact Lean statements, their assumptions and the evidence of each verification.";
+    let mut meta = Meta::new(st, "/", "The registry of verified Lean proofs", description);
+    meta.og_title = "QED, the registry of verified Lean proofs".into();
     meta.markdown = Some("/index.md".into());
     let meta = meta.ld(serde_json::json!({
         "@context": "https://schema.org",

@@ -79,6 +79,8 @@ struct EntryRow {
     attestation: serde_json::Value,
     run_id: Uuid,
     logs: Json<Vec<StepLog>>,
+    /// The record a publication's entry seals instead of the attestation (ADR 0045).
+    record: Option<serde_json::Value>,
 }
 
 const PAGE_SIZE: i64 = 64;
@@ -102,9 +104,12 @@ pub async fn blob_hashes(
                                      'bytes', s.log_stored_bytes) order by s.idx)
                               from run_steps s where s.run_id = r.id and s.state = 'done'
                                 and s.log_sha256 is not null),
-                             '[]'::jsonb) as logs
+                             '[]'::jsonb) as logs,
+                    p.record
              from log_entries e join verifications v on v.id = e.verification_id
-             join runs r on r.id = v.run_id and r.verification_id = v.id and r.state = 'finished'
+             left join publication_records p on p.verification_id = v.id
+             join runs r on r.id = v.run_id and r.state = 'finished'
+                  and r.verification_id = coalesce(p.private_verification_id, v.id)
              where e.seq > $1 and e.seq <= $2 order by e.seq limit $3",
         )
         .bind(after)
@@ -152,10 +157,28 @@ fn referenced_objects(row: EntryRow) -> anyhow::Result<Vec<String>> {
     let att: Attestation = serde_json::from_value(row.attestation)
         .ok()
         .with_context(|| format!("entry {} has an unsupported attestation", row.seq))?;
+    // A publication's entry seals its record, which names the attestation the public verification
+    // carries; the private run's entry sealed the attestation itself, and both reference the same
+    // objects.
+    let sealed = match row.record {
+        None => row.attestation_sha256.clone(),
+        Some(record) => {
+            let record: crate::publication::PublicationRecord =
+                serde_json::from_value(record).ok().with_context(|| {
+                    format!("entry {} has an unsupported publication record", row.seq)
+                })?;
+            ensure!(
+                record.sha256()? == row.attestation_sha256 && record.names(&att),
+                "entry {} does not match its publication record",
+                row.seq
+            );
+            att.attestation_sha256.clone()
+        }
+    };
     ensure!(
         att.schema == SCHEMA
             && att.check_seal()
-            && att.attestation_sha256 == row.attestation_sha256
+            && att.attestation_sha256 == sealed
             && att.attestation_sha256 == row.verification_seal
             && att.run.run_id.parse::<Uuid>().ok() == Some(row.run_id),
         "entry {} does not match its sealed verification",
@@ -234,9 +257,52 @@ mod tests {
             attestation: attestation.clone(),
             run_id: run,
             logs: Json(logs),
+            record: None,
         };
         let expected = vec![crate::sha256_hex(&att.canonical_bytes()?), log_hash.clone()];
         assert_eq!(referenced_objects(row(vec![]))?, expected);
+        // A publication's entry seals a record that names the attestation: the same objects.
+        let record = crate::publication::PublicationRecord {
+            schema: crate::publication::RECORD_SCHEMA.into(),
+            attestation_sha256: att.attestation_sha256.clone(),
+            repository: "https://github.com/o/r".into(),
+            commit: "a".repeat(40),
+            files: match &att.subject {
+                crate::attestation::Subject::Pair(p) => p
+                    .inputs
+                    .iter()
+                    .map(|i| crate::publication::PublishedFile {
+                        path: i.path.clone(),
+                        role: i.role.clone(),
+                        blob: "c".repeat(40),
+                        sha256: i.sha256.clone(),
+                    })
+                    .collect(),
+                _ => vec![],
+            },
+            licence: crate::publication::PublishedLicence {
+                path: "LICENSE".into(),
+                blob: "b".repeat(40),
+                spdx: "MIT".into(),
+            },
+            notice: None,
+            checked_at: "2026-12-13T10:00:00Z".into(),
+        };
+        let published =
+            |record: &crate::publication::PublicationRecord| -> anyhow::Result<EntryRow> {
+                Ok(EntryRow {
+                    attestation_sha256: record.sha256()?,
+                    record: Some(serde_json::to_value(record)?),
+                    ..row(vec![])
+                })
+            };
+        assert_eq!(referenced_objects(published(&record)?)?, expected);
+        let mut other = record.clone();
+        other.attestation_sha256 = "0".repeat(64);
+        assert!(referenced_objects(published(&other)?).is_err());
+        let mut sealed_elsewhere = published(&record)?;
+        sealed_elsewhere.attestation_sha256 = att.attestation_sha256.clone();
+        assert!(referenced_objects(sealed_elsewhere).is_err());
         assert_eq!(
             referenced_objects(row(vec![StepLog {
                 idx,

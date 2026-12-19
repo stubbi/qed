@@ -54,3 +54,90 @@ holder's statement about AI tools is stored and shown as theirs.
 - If the worker is down, checks wait in the queue and the page says so; nothing is marked solved.
 - The stylesheet budget rises from 80,000 to 88,000 bytes for the course's styles (2.3 kB
   gzipped), recorded in `tests/landing.rs`.
+
+## Amendment, 18 Dec 2026: tasks judged by their requirements
+
+A Lean task now has fixed Lean before and after the region the learner edits, names the task
+fixes (`expect`), constants of the task the learner defines (`varies`) and requirements (`clean`,
+`forbid`, an expected `error`, `equivalent`, `sorry`, `contains`, `plan_of`, `min_theorems`). The
+site builds one file from them and QED verifies it as before. `qed_core::learn_rules::evaluate`
+decides the outcome from what the verification recorded: the declarations of the export with
+their hashes, axioms and the constants they use, the kernels that accepted the run, and Lean's
+build log. The site writes the outcome of a check. It writes no verdict.
+
+**Why the region cannot make a fixed check pass.** The learner's text comes before the course's
+lines that follow it and can change what Lean makes of them. QED does not trust the place of a
+declaration in the file, the words of Lean's messages, or what the text seems to declare. It
+trusts the kernel-checked export, and it refuses text it cannot judge.
+
+*Fixed declarations are pinned by value.* Each expected name must be in the export under exactly
+that name, with the exported type it has in the task's reference file. QED builds the reference
+from the fixed parts and, in the learner's place, `sorry` when the region is a proof, otherwise
+the task's hidden `solution` (the starter when a task has none), never from the learner's text
+(corrected 18 Dec 2026: an earlier wording said the reference used the starter; docs/learn.md
+and `Task::reference_region` build it from the solution). A type hash names the
+constants it mentions and does not follow them. A region could declare a fixed definition first
+with another value, prove the fixed theorem about it, and then end with `#exit` or open a
+namespace so that the course's own copies never count. So QED also compares what the expected
+declaration depends on. When nothing varies, its `statement_sha256` must equal the reference's.
+That hash covers the closure of the constants its type mentions, values of definitions included.
+Every expected or reached constant of the reference other than a theorem, such as a definition,
+an inductive type or a constructor, must also have the reference's `closure_sha256`. That hash
+follows everything the constant refers to, transitively, the file's unlisted constants included
+(a definition by well-founded recursion is `f._unary ⟨a, b⟩`, and a region could declare its own
+`f._unary`). An inductive type's closure covers its constructors, in their order. Its
+`statement_sha256` and its constructors' do not: Lean's references inside an inductive block leave
+out the block itself. A theorem is compared by its type, since its proof may differ. When a task
+lets the learner define some constants (`varies`), every other constant of the reference that the
+expected declaration reaches through its uses is compared this way. A fixed definition or
+inductive type therefore may not rest on a constant that varies. A closure hash missing on either
+side is a fault, never a pass. A plan is kept only when each of its theorems has the same
+`statement_sha256` in the project, so a definition of the plan cannot be changed under its name.
+
+*Axioms are counted for every declaration.* `sorry` or an axiom beyond `propext`,
+`Classical.choice` and `Quot.sound` in any declaration of the file leaves the check unsolved.
+
+*An equivalence cannot refer to itself.* The course's proposition is `def qed_statement : Prop :=
+(…)`, placed before the region. The file ends with `theorem qed_same : qed_statement ↔ type_of%
+@T`, and `type_of%` takes the type of the learner's theorem `T` itself. The verifier hashes an
+expression from the hashes of its parts, so QED computes the only type `qed_same` may have from
+the recorded type of `T` and compares. A test in `qed-verify` holds this computation to the
+verifier's. `T` must not reach `qed_statement` or `qed_same` through any constant of the file
+(below): a theorem stated as the course's proposition is equivalent to it by `Iff.rfl` and
+says nothing. An equivalence task never allows `sorry`.
+
+*Messages can be forged, so an error task only deletes lines.* A learner can write the expected
+error with `fail`, `throwError` or `logErrorAt`, or print text that looks like one. A task that
+asks for an error therefore takes only the starter with lines deleted, as the video teaches; the
+site refuses any new line. Of the remaining messages, only the first from the learner's first
+line onward counts, and it must be the expected error inside the learner's lines.
+
+*What a declaration uses is followed through every constant of the file.* The verifier leaves out
+of the listed declarations the names Lean gives its own constants (`mk`, `rec`, `match_1`,
+`proof_1`, private names and others; `qed_core::listing::auxiliary`, which the verifier and the
+course share). A learner can give a helper such a name, as with `instance (priority := low)
+Foo.mk`, Mathlib's `alias` or `irreducible_def`. So the job of a course draft asks the verifier
+for the module graph: every constant the file's own module adds, unlisted ones included, with the
+constants it refers to directly (docs/verification.md). The verifier takes the module's constants
+from the describe file. The export step writes it in its sandbox and runs no learner code.
+`forbid` refuses a check when any declaration of the file reaches a forbidden constant through the
+graph. An equivalence is refused when the learner's theorem reaches `qed_statement` or
+`qed_same`. When the graph is missing, does not hold a listed declaration, or was cut at the
+verifier's budget, both rules end in a fault: QED fails closed and follows nothing by guesswork.
+
+*Metaprogramming is refused where a requirement reads the log or the closure.* For `clean`,
+`error`, `equivalent` and `forbid`, the region may not hold, outside comments and string
+literals, `set_option`, `#guard_msgs`, `nolint`, macros, syntax, notation, elaborators,
+`run_cmd` and its kin, `run_tac`, `by_elab`, `#eval`, `initialize`, `attribute`, Mathlib's
+`notation3`, `simproc`, `dsimproc` and `declare_simp_like_tactic`, or an attribute that hooks into
+the elaborator. Each can hide a warning, write a message, or declare what the text does not show.
+Tasks that read the log (`clean`, `error`) also refuse `native_decide`, `implemented_by`, `extern`
+and `unsafe`: code Lean runs or links in place of what the kernel checks.
+
+A task must ask for something: expected names, an error, an equivalence, a plan or a number of
+theorems. The course refuses a Lean task with none of them, and `learn::submit` refuses such a
+check.
+
+*Open.* Nothing known in these rules. A follow-up hardening of the verifier: fault on any
+constant of an export that does not come from the toolchain and is not described in the run's
+modules or packages.

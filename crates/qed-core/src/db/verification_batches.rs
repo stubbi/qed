@@ -20,6 +20,15 @@ pub enum Error {
     UnsupportedEnvironment,
     #[error("source repository is not supported")]
     UnsupportedRepository,
+    /// An item cannot be published: its key, then why.
+    #[error("item {0} cannot be published: it {1}")]
+    NotEligible(String, String),
+    /// An item was already requested for publication from another source.
+    #[error("item {0} was already requested for publication from {1}")]
+    SourceConflict(String, String),
+    /// An item has no publication to withdraw.
+    #[error("item {0} has not been requested for publication")]
+    NotPublished(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -48,7 +57,7 @@ struct Client {
     bytes_per_hour: i64,
 }
 
-fn token_hash(token: &str) -> Result<String, Error> {
+pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
         .strip_prefix("qedv_")
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -137,6 +146,9 @@ pub struct ItemStatus {
     pub started_at: Option<DateTime<Utc>>,
     pub latest_started_at: Option<DateTime<Utc>>,
     pub attempts: i32,
+    /// Set while the item is queued because QED's cluster had no room for its run, or has room for
+    /// no run: when that wait began. `reason` says what is full. A wait uses no attempt.
+    pub waiting_for_room_since: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub verification_id: Option<Uuid>,
     pub attribution: String,
@@ -145,6 +157,9 @@ pub struct ItemStatus {
     pub requested_polarity: Option<String>,
     pub polarity: Option<String>,
     pub matches_requested_claim: Option<bool>,
+    /// Null until the item is requested for publication (ADR 0045).
+    #[sqlx(skip)]
+    pub publication: Option<super::batch_publications::Publication>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -155,7 +170,7 @@ pub struct BatchStatus {
 
 /// Serialize admission and operator changes per client across replicas without
 /// giving the website UPDATE privileges on client grants or credentials.
-async fn client_lock(
+pub(super) async fn client_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: Uuid,
 ) -> Result<(), Error> {
@@ -164,6 +179,30 @@ async fn client_lock(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// The client a current credential belongs to, with the client's lock taken in `tx`. The
+/// credential is checked again under the lock, as `submit` does, so a revocation is never missed.
+pub(super) async fn locked_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token: &str,
+) -> Result<Uuid, Error> {
+    const CURRENT: &str = "select t.owner_id from verification_client_tokens t join verification_clients c on c.owner_id=t.owner_id where t.token_sha256=$1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()";
+    let token_sha256 = token_hash(token)?;
+    let owner: Uuid = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    client_lock(tx, owner).await?;
+    let still: Option<Uuid> = sqlx::query_scalar(CURRENT)
+        .bind(&token_sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if still != Some(owner) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(owner)
 }
 
 pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
@@ -246,9 +285,19 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into candidates(id,source_id,external_id,kind,owner_id,payload,state,visibility,cost_class) values ($1,'verification-requests',$2,$3,$4,$5,'queued','private',$6)")
             .bind(candidate).bind(candidate.to_string()).bind(kind).bind(client.owner_id)
             .bind(json!({"environment":item.environment,"spec":spec,"expected_polarity":expected})).bind(class).execute(&mut *tx).await?;
-        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority) values ('verify',$1,$2,$3,120) returning id")
+        // A statement pair may join a pair group of this account in its environment (ADR 0046).
+        let group = matches!(
+            &item.input,
+            Input::Pair {
+                comparison: Comparison::Statement { .. },
+                ..
+            }
+        );
+        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority,group_owner,group_environment) values ('verify',$1,$2,$3,120,$4,$5) returning id")
             .bind(json!({"candidate":candidate,"via":"verification-batch"}))
-            .bind(format!("verify:{candidate}:batch")).bind(class).fetch_one(&mut *tx).await?;
+            .bind(format!("verify:{candidate}:batch")).bind(class)
+            .bind(group.then_some(client.owner_id)).bind(group.then_some(&item.environment))
+            .fetch_one(&mut *tx).await?;
         let origin = item
             .origin
             .as_ref()
@@ -264,10 +313,12 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
 
 pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus, Error> {
     let owner = owner(pool, token).await?;
-    let items: Vec<ItemStatus> = sqlx::query_as("select i.client_key as key, c.id, c.payload->>'environment' as environment,
+    use crate::db::jobs::{room_hold_why, room_reading, room_wait_since};
+    let items: Vec<ItemStatus> = sqlx::query_as(concat!("select i.client_key as key, c.id, c.payload->>'environment' as environment,
         case when j.state in ('done','failed') then 'finished' else j.state end as state,
         case when j.state in ('done','failed') then case when j.state = 'done' and r.result in ('pass','fail') then r.result else 'fault' end end as verdict,
-        c.reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
+        coalesce(", room_hold_why!(), ", c.reason) as reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
+        ", room_wait_since!(), " as waiting_for_room_since,
         case when j.state in ('done','failed') then j.updated_at end as finished_at,
         case when j.state in ('done','failed') then r.verification_id end as verification_id,
         case when jsonb_array_length(i.contributors) > 0 then 'reported' else 'none' end as attribution, i.contributors, i.origin,
@@ -278,13 +329,19 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         from verification_batches b join verification_batch_items i on i.batch_id = b.id
         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
         join jobs j on j.id = i.job_id
+        ", room_reading!(), "
         left join lateral (select min(started_at) as started_at, max(started_at) as latest_started_at from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private') first on true
         left join lateral (select started_at, result, verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
-        where b.id = $1 and b.owner_id = $2 order by i.ordinal")
+        where b.id = $1 and b.owner_id = $2 order by i.ordinal"))
         .bind(id).bind(owner).fetch_all(pool).await?;
     if items.is_empty() {
         return Err(Error::Missing);
+    }
+    let mut items = items;
+    let mut shown = super::batch_publications::for_batch(pool, id).await?;
+    for item in &mut items {
+        item.publication = shown.remove(&item.key);
     }
     Ok(BatchStatus { id, items })
 }
@@ -302,15 +359,28 @@ pub async fn evidence(
     batch: Uuid,
     item: Uuid,
 ) -> Result<Evidence, Error> {
+    evidence_for_attempt(pool, token, batch, item, None).await
+}
+
+/// With a verification id, read that finished attempt even if its job is waiting for a retry.
+/// Without one, read the latest finished attempt of a completed item, as before.
+pub async fn evidence_for_attempt(
+    pool: &PgPool,
+    token: &str,
+    batch: Uuid,
+    item: Uuid,
+    verification: Option<Uuid>,
+) -> Result<Evidence, Error> {
     let owner = owner(pool, token).await?;
     let result: Evidence = sqlx::query_as("select v.id as verification_id, v.attestation_sha256, v.attestation
         from verification_batches b join verification_batch_items i on i.batch_id = b.id
         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
-        join jobs j on j.id = i.job_id and j.state in ('done','failed')
-        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
-        join verifications v on v.id = r.verification_id and v.visibility = 'private'
+        join jobs j on j.id = i.job_id and (j.state in ('done','failed') or $4::uuid is not null)
+        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null
+            and ($4::uuid is null or verification_id = $4) order by finished_at desc, id desc limit 1) r on true
+        join verifications v on v.id = r.verification_id and v.candidate_id = c.id and v.visibility = 'private'
         where b.id = $1 and b.owner_id = $2 and i.candidate_id = $3")
-        .bind(batch).bind(owner).bind(item).fetch_optional(pool).await?.ok_or(Error::Missing)?;
+        .bind(batch).bind(owner).bind(item).bind(verification).fetch_optional(pool).await?.ok_or(Error::Missing)?;
     let att: crate::attestation::Attestation =
         serde_json::from_value(result.attestation.clone()).map_err(anyhow::Error::from)?;
     if !att.check_seal() || att.attestation_sha256 != result.attestation_sha256 {
@@ -376,6 +446,23 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
     .rows_affected() == 1;
     tx.commit().await?;
     Ok(changed)
+}
+
+/// Operator-only: give the queued jobs of one batch `priority` (lower runs first, and a batch
+/// item is queued at 120). Running and ended jobs keep theirs; a job of the batch queued again
+/// later keeps the new one. Returns how many jobs changed. A qualification cohort uses it to run
+/// ahead of a backlog of its own class (ADR 0047). It changes when a run starts, never a verdict.
+pub async fn set_queued_priority(pool: &PgPool, batch: Uuid, priority: i32) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "update jobs j set priority = $2, updated_at = now()
+         from verification_batch_items i
+         where i.batch_id = $1 and j.id = i.job_id and j.state = 'queued'",
+    )
+    .bind(batch)
+    .bind(priority)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 #[cfg(test)]
@@ -554,6 +641,44 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
+        assert_eq!(status.items[0].waiting_for_room_since, None);
+        // While the quotas leave room for no run, the item says so; when the room comes back, it no
+        // longer does.
+        let all: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        crate::db::jobs::note_room(&pool, &all, Some("full"), 25.0)
+            .await
+            .unwrap();
+        let held = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        assert!(held.items[0].waiting_for_room_since.is_some());
+        assert_eq!(
+            held.items[0].reason.as_deref(),
+            Some("waiting for room in QED's cluster: full")
+        );
+        crate::db::jobs::note_room(&pool, &all, None, 25.0)
+            .await
+            .unwrap();
+        let back = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        assert_eq!(back.items[0].waiting_for_room_since, None);
+        assert_eq!(back.items[0].reason, None);
+        // A run the cluster had no room for leaves the item queued, says since when it waits and
+        // why, and uses no attempt.
+        let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        crate::db::jobs::claim(&pool, "w", &["verify".to_string()], &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::db::jobs::wait_for_room(&pool, job, "w", "exceeded quota: qed-verify", 0, 3600)
+            .await
+            .unwrap()
+            .unwrap();
+        let waiting = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        let item = &waiting.items[0];
+        assert_eq!((item.state.as_str(), item.attempts), ("queued", 0));
+        assert!(item.waiting_for_room_since.is_some());
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("waiting for room in QED's cluster: exceeded quota: qed-verify")
+        );
         let run = Uuid::new_v4();
         crate::db::runs::create_run(
             &pool,
@@ -611,6 +736,10 @@ mod tests {
         .unwrap();
         let finished = super::status(&pool, &tokens[0], a.0).await.unwrap();
         let item = &finished.items[0];
+        assert_eq!(
+            item.waiting_for_room_since, None,
+            "a finished item waits for nothing"
+        );
         assert_eq!(item.verdict.as_deref(), Some("pass"));
         assert_eq!(item.polarity.as_deref(), Some("disproof"));
         assert_eq!(item.matches_requested_claim, Some(false));
@@ -618,6 +747,150 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    /// A statement pair's job carries its account and environment, the key a pair group claims
+    /// by (ADR 0046); a same-name pair's job carries none.
+    #[tokio::test]
+    async fn only_a_statement_pair_gets_a_group_key() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','groups','Groups') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "d".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let statement = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut named = batch();
+        named.request_id = "5e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let mut value = serde_json::to_value(&named).unwrap();
+        value["items"][0]["input"]["comparison"] =
+            json!({"kind": "same_name", "module": "Stmt", "theorems": ["main"]});
+        let named: Batch = serde_json::from_value(value).unwrap();
+        let named = submit(&pool, &token, &named).await.unwrap().0;
+        let key = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+                    "select j.group_owner, j.group_environment from jobs j
+                     join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(key(statement).await, (Some(owner), Some("test".into())));
+        assert_eq!(key(named).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn an_operator_moves_the_queued_jobs_of_one_batch_ahead() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','cohort','Cohort') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let token = format!("qedv_{}", "c".repeat(64));
+        issue(
+            &pool,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 10,
+                in_flight: 10,
+                bytes_per_hour: 1_000_000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        // The backlog first, then the cohort, each one item in class M at the batch priority.
+        let backlog = submit(&pool, &token, &batch()).await.unwrap().0;
+        let mut later = batch();
+        later.request_id = "4e5b7247-030f-435a-8b56-3641e59461b0".into();
+        let cohort = submit(&pool, &token, &later).await.unwrap().0;
+        let job = |batch: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Uuid, i32)>(
+                    "select j.id, j.priority from jobs j join verification_batch_items i on i.job_id = j.id where i.batch_id = $1",
+                )
+                .bind(batch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let (backlog_job, before) = job(backlog).await;
+        let (cohort_job, _) = job(cohort).await;
+        assert_eq!(before, 120);
+        // The production worker's credentials can do it.
+        let worker = crate::db::roles::as_role(&pool, "qed_worker_access").await;
+        assert_eq!(set_queued_priority(&worker, cohort, 110).await.unwrap(), 1);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            job(backlog).await.1,
+            120,
+            "another batch keeps its priority"
+        );
+        let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        let kinds = ["verify".to_string()];
+        let first = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.id, cohort_job,
+            "the cohort runs ahead of the older backlog"
+        );
+        // A running job keeps its priority, and an unknown batch changes nothing.
+        assert_eq!(set_queued_priority(&worker, cohort, 50).await.unwrap(), 0);
+        assert_eq!(job(cohort).await.1, 110);
+        assert_eq!(
+            set_queued_priority(&worker, Uuid::new_v4(), 50)
+                .await
+                .unwrap(),
+            0
+        );
+        let next = crate::db::jobs::claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, backlog_job);
     }
 
     #[test]

@@ -291,7 +291,11 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
-        page.body.contains("author's docstring"),
+        page.body
+            .contains("title=\"From the docstring in the source\"")
+            && page
+                .body
+                .contains("<span class=\"sr-only\">Docstring: </span>"),
         "the page labels it"
     );
     let ld = page
@@ -315,7 +319,12 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
         ))
         .await;
     assert!(rows.body.contains(claim), "the search lists it");
-    assert!(rows.body.contains("author's docstring"), "the row's label");
+    assert!(
+        rows.body.contains(
+            "title=\"From the docstring in the source\"><span class=\"sr-only\">Docstring: </span>"
+        ),
+        "the row's label"
+    );
     assert!(!rows.body.contains("the author's title"), "the row's label");
     db.drop().await;
 }

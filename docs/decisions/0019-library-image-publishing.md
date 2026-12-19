@@ -3,6 +3,7 @@
 Status: proposed, 6 Dec 2026. Extends ADR 0008 and the worker-side library volume contract.
 Amended by ADR 0021 on 7 Dec (the profile the worker binds a library to).
 A source build and a live gVisor qualification are still required before admitting a digest.
+ADR 0033 permits one layout-only repack of an already signed source-built digest.
 
 ## Context
 

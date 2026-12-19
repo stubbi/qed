@@ -281,7 +281,9 @@ impl Printer<'_> {
                 .saturating_add(self.count(body)),
             Expr::App(f, a) => self.count(f).saturating_add(self.count(a)),
             Expr::MData(i) | Expr::Proj(_, _, i) => self.count(i),
-            Expr::BVar(_) | Expr::Sort(_) | Expr::Const(_) | Expr::NatLit(_) | Expr::StrLit(_) => 0,
+            Expr::BVar(_) | Expr::Sort(_) | Expr::Const(..) | Expr::NatLit(_) | Expr::StrLit(_) => {
+                0
+            }
         };
         self.counts.insert(e, n);
         n
@@ -322,12 +324,12 @@ impl Printer<'_> {
     }
 
     fn is_const(&self, s: Sub, name: &str) -> bool {
-        matches!(self.x.expr(self.strip(s).0), Expr::Const(n) if self.x.name_str(*n) == name)
+        matches!(self.x.expr(self.strip(s).0), Expr::Const(n, _) if self.x.name_str(*n) == name)
     }
 
     fn head_const(&self, s: Sub) -> Option<&str> {
         match self.x.expr(s.0) {
-            Expr::Const(n) => Some(self.x.name_str(*n)),
+            Expr::Const(n, _) => Some(self.x.name_str(*n)),
             _ => None,
         }
     }
@@ -584,7 +586,7 @@ impl Printer<'_> {
             _ => return false,
         };
         let infos = match self.x.expr(f.0) {
-            Expr::Const(n) => self.binder_infos(*n, args.len()),
+            Expr::Const(n, _) => self.binder_infos(*n, args.len()),
             _ => vec![0; args.len()],
         };
         args.iter()
@@ -675,7 +677,7 @@ impl Printer<'_> {
                 } => t = *body,
                 Expr::MData(i) => t = *i,
                 Expr::App(f, _) => t = *f,
-                Expr::Const(n) => return Some(self.x.name_str(*n)),
+                Expr::Const(n, _) => return Some(self.x.name_str(*n)),
                 _ => return None,
             }
         }
@@ -698,7 +700,7 @@ impl Printer<'_> {
             };
             if ready {
                 let m = match *self.x.expr(e) {
-                    Expr::Const(n) => self.run.contains(self.x.name_str(n)),
+                    Expr::Const(n, _) => self.run.contains(self.x.name_str(n)),
                     _ => children.iter().any(|c| self.mentions[c]),
                 };
                 self.mentions.insert(e, m);
@@ -720,7 +722,7 @@ impl Printer<'_> {
                     format!("#{k}")
                 }
             }
-            Expr::Const(n) => rooted(self.const_name(n), scope),
+            Expr::Const(n, _) => rooted(self.const_name(n), scope),
             Expr::Sort(l) => sort(self.x, l),
             Expr::NatLit(k) => self.x.literal(k).to_string(),
             Expr::StrLit(k) => format!("{:?}", self.x.literal(k)),
@@ -747,7 +749,7 @@ impl Printer<'_> {
     /// implicit, strict implicit or an instance.
     fn app(&mut self, f: Sub, args: &[Sub], scope: &mut Scope, tail: bool) -> String {
         let infos = match self.x.expr(f.0) {
-            Expr::Const(n) => self.binder_infos(*n, args.len()),
+            Expr::Const(n, _) => self.binder_infos(*n, args.len()),
             _ => vec![0; args.len()],
         };
         let mut out = self.at(f, scope, MAX_PREC, false);
@@ -1044,7 +1046,7 @@ impl Printer<'_> {
             }
         }
         let ty = match self.x.expr(head) {
-            Expr::Const(n) => self.x.const_type_by_name(self.x.name_str(*n)),
+            Expr::Const(n, _) => self.x.const_type_by_name(self.x.name_str(*n)),
             Expr::BVar(k) => {
                 let k = *k as usize;
                 match k.checked_sub(depth) {
@@ -1109,7 +1111,7 @@ impl Printer<'_> {
                 }
                 Expr::Proj(_, _, s) => stack.push((*s, k)),
                 Expr::MData(i) => stack.push((*i, k)),
-                Expr::Const(_) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
+                Expr::Const(..) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
             }
         }
         false

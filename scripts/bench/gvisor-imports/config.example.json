@@ -1,0 +1,76 @@
+{
+  "ociVersion": "1.0.0",
+  "process": {
+    "user": {
+      "uid": 65534,
+      "gid": 65534
+    },
+    "args": [
+      "/opt/lean/v4.33.1/bin/lean",
+      "/var/tmp/gvisor-imports/work/in/ring.lean"
+    ],
+    "cwd": "/tmp",
+    "env": [
+      "PATH=/opt/lean/v4.33.1/bin:/usr/bin:/bin",
+      "LEAN_PATH=/opt/lean/v4.33.1/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/batteries/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/Qq/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/aesop/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/proofwidgets/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/importGraph/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/LeanSearchClient/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/plausible/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/packages/mathlib/.lake/build/lib/lean:/opt/env/v4.33.1-fc-9097e2f9/workspace/.lake/build/lib/lean",
+      "LEAN_SYSROOT=/opt/lean/v4.33.1",
+      "LANG=C.UTF-8",
+      "HOME=/tmp"
+    ]
+  },
+  "root": {
+    "path": "/",
+    "readonly": true
+  },
+  "hostname": "step",
+  "mounts": [
+    {
+      "destination": "/proc",
+      "type": "proc",
+      "source": "proc"
+    },
+    {
+      "destination": "/tmp",
+      "type": "bind",
+      "source": "/var/tmp/gvisor-imports/tmp",
+      "options": [
+        "rbind",
+        "rw"
+      ]
+    },
+    {
+      "destination": "/opt/env/v4.33.1-fc-9097e2f9",
+      "type": "bind",
+      "source": "/var/tmp/gvisor-imports/env/opt/env/v4.33.1-fc-9097e2f9",
+      "options": [
+        "rbind",
+        "ro"
+      ]
+    },
+    {
+      "destination": "/var/tmp/gvisor-imports/work",
+      "type": "bind",
+      "source": "/var/tmp/gvisor-imports/work",
+      "options": [
+        "rbind",
+        "rw"
+      ]
+    }
+  ],
+  "linux": {
+    "namespaces": [
+      {
+        "type": "pid"
+      },
+      {
+        "type": "ipc"
+      },
+      {
+        "type": "uts"
+      },
+      {
+        "type": "mount"
+      }
+    ]
+  }
+}

@@ -5,13 +5,36 @@
 //! and seals the attestation; [`local`] runs one step on this machine in a bubblewrap sandbox.
 
 pub mod analysis;
+pub mod batch;
 pub mod collect;
 pub mod comparator;
+pub mod comparator_derivation;
 pub mod env;
 pub mod export;
+pub mod group;
+mod lake_archive_readback;
+pub mod lake_capture;
 pub mod libraries;
+pub mod library_replay;
 pub mod local;
+pub mod package_build;
+pub mod package_producer;
+pub mod package_view;
 pub mod pipeline;
 pub mod pretty;
+pub mod registry_artifacts;
+pub mod registry_build;
+pub mod registry_delivery;
+pub mod registry_toolchain;
+pub mod reuse;
+pub mod source_check;
+pub mod source_inventory;
 pub mod spec;
+pub mod telemetry;
 pub mod transfer;
+pub mod wire;
+
+pub mod dependency_coverage;
+pub mod import_observation;
+
+pub mod import_coverage;

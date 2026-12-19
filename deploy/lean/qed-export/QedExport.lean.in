@@ -139,7 +139,13 @@ def main (args : List String) : IO UInt32 := do
   if let some f := describeOut then
     IO.FS.withFile f .write fun h => describe env own h
   M.run env do
-    initState env []
+    -- The upstream exporters omit unsafe constants by default. A describe
+    -- file inventories all the own constants, including these unchecked
+    -- definitions. Keep their actual safety tags in the paired raw export;
+    -- the trusted verifier excludes them from listing and export-kernel input.
+    -- Without a describe file (for example the toolchain reference export),
+    -- retain the existing export behavior.
+    initState env (if describeOut.isSome then ["--export-unsafe"] else [])
     dumpMetadata
     for c in own ++ also do
       modify (fun st => { st with noMDataExprs := {} })

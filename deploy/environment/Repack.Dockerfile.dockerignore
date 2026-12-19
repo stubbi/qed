@@ -1,0 +1,9 @@
+**
+!deploy/
+!deploy/environments/
+!deploy/environments/merge-libraries.sh
+!deploy/environments/v4.33.1-fc-9097e2f9/
+!deploy/environments/v4.33.1-fc-9097e2f9/pins.tsv
+!deploy/environment/
+!deploy/environment/Repack.Dockerfile
+!deploy/environment/repack.sh

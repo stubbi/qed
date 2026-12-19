@@ -219,6 +219,34 @@ struct NativeProofArgs {
     name: String,
 }
 
+/// Arguments of `get_module`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleArgs {
+    /// The module's key, 64 lowercase hexadecimal digits, as a module record or a run's build step
+    /// (module_key) gives it.
+    pub key: String,
+}
+
+/// Arguments of `get_profile`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileArgs {
+    /// A QED account handle or a GitHub login, such as leanprover-community. A leading @ is fine.
+    pub handle: String,
+}
+
+/// Arguments of `get_feed`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeedArgs {
+    /// all (the default) lists results verified anywhere in QED. following and you need a QED access token in the HTTP Authorization header.
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: Option<String>,
+    /// next_cursor from a previous call with the same tab.
+    pub after: Option<String>,
+}
+
 /// Arguments of a tool that takes none.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -252,6 +280,30 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::StatementMatches>())
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
+            "find_module",
+            "Has QED compiled this Lean module already? Give the environment id, the module name, the SHA-256 of its source file, and imports: the compiled SHA-256 of each module compiled before it in the same run, in build order (empty for the first). lean_sha256 and environment_image are optional. module holds the record when QED has one: a compiled module that a QED run built in a sandbox and every counted kernel of that run replayed, with its status (kernels_accepted or unchecked: what the kernels did, nothing more), the date of that run in verification.finished_at, its attestation and compiled.url to download the file. A module is a building block for theorems: it may declare axioms or contain sorry, and a module record proves nothing by itself. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
+            input::<crate::modules::FindModuleBody>(),
+        )
+        .with_title("Has QED compiled this module?")
+        .with_raw_output_schema(output::<r::ModuleMatch>())
+        .with_annotations(read_only("Has QED compiled this module?")),
+        Tool::new(
+            "resolve_package",
+            "Find currently admitted public Lean dependency packages by exact repository key, Git commit, source directory and toolchain manifest SHA-256. The results give verified status and date, signed evidence coordinates, exact immutable manifests and stock Lake endpoint prefixes. If ambiguous, select the exact result; a cache hit is not itself proof verification. No matches does not mean the source is invalid.",
+            input::<crate::packages::ResolvePackage>(),
+        )
+        .with_title("Resolve a checked Lean package")
+        .with_raw_output_schema(output::<crate::packages::ResolvePackageResponse>())
+        .with_annotations(read_only("Resolve a checked Lean package")),
+        Tool::new(
+            "get_module",
+            "One module record by its key: the compiled module's SHA-256, size and download URL, its status, the date of the run behind it, and the verification and attestation whose build step compiled it. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
+            input::<ModuleArgs>(),
+        )
+        .with_title("Get a module record")
+        .with_raw_output_schema(output::<r::ModuleRecord>())
+        .with_annotations(read_only("Get a module record")),
+        Tool::new(
             "get_theorem",
             "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. QED checked the Lean statement only.",
             input::<TheoremArgs>(),
@@ -275,6 +327,22 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Get a verification run")
         .with_raw_output_schema(output::<r::VerificationRecord>())
         .with_annotations(read_only("Get a verification run")),
+        Tool::new(
+            "get_profile",
+            "A profile by handle: a QED account or a GitHub owner with verified results. Returns what the owner wrote about themselves (biography, affiliation, location, website, ORCID iD; their words, not QED's), how many results QED verified for them, how many are conditional, how often other results use them, the date of the last run, pinned results with the status and run dates of each, and the canonical address. Use it to find out who stands behind a project or to cite an owner.",
+            input::<ProfileArgs>(),
+        )
+        .with_title("Get a profile")
+        .with_raw_output_schema(output::<r::Profile>())
+        .with_annotations(read_only("Get a profile")),
+        Tool::new(
+            "get_feed",
+            "What changed in QED, newest first, 20 events to a page: results first verified (the newest two with the status and run dates of each), projects checked again (with the run and whether it passed) and new followers. tab all needs no token and shows the whole registry. tab following (what the owners you follow did) and tab you (your own projects and who followed you) need a QED access token in the HTTP Authorization header. Pass next_cursor as after for the next page. Use it to see what is new since your last look.",
+            input::<FeedArgs>(),
+        )
+        .with_title("Get the feed")
+        .with_raw_output_schema(output::<r::Feed>())
+        .with_annotations(read_only("Get the feed")),
         Tool::new(
             "get_step_log",
             "The output of one step of a verification run, as plain text with line numbers counted from 1. Returns at most max_lines lines from start_line; more says whether lines follow.",
@@ -530,6 +598,20 @@ impl QedMcp {
                 };
                 done(api::find_statement_json(st, &b).await?)
             }
+            "find_module" => {
+                let viewer = crate::modules::viewer(st, headers).await?;
+                let a: crate::modules::FindModuleBody = read_args(name, args)?;
+                done(crate::modules::find_json(st, &a, viewer).await?)
+            }
+            "resolve_package" => {
+                let a: crate::packages::ResolvePackage = read_args(name, args)?;
+                done(crate::packages::resolve_json(st, &a).await?)
+            }
+            "get_module" => {
+                let viewer = crate::modules::viewer(st, headers).await?;
+                let a: ModuleArgs = read_args(name, args)?;
+                done(crate::modules::module_json(st, &a.key, viewer).await?)
+            }
             "search_native_proofs" => {
                 let query = read_args(name, args)?;
                 done(crate::native_discovery::find(st, query).await?)
@@ -541,6 +623,14 @@ impl QedMcp {
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::fields_json(st).await?)
+            }
+            "get_profile" => {
+                let a: ProfileArgs = read_args(name, args)?;
+                done(api::profile_json(st, &a.handle).await?)
+            }
+            "get_feed" => {
+                let a: FeedArgs = read_args(name, args)?;
+                done(api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip).await?)
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;

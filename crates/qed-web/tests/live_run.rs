@@ -275,3 +275,96 @@ async fn a_live_run_is_finished_only_once_recorded() {
 
     db.drop().await;
 }
+
+#[tokio::test]
+async fn live_step_indices_and_logs_stay_fixed_when_a_gap_fills() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = &db.pool;
+    let a = app(pool).await;
+    let env: String = sqlx::query_scalar("select id from environments order by id limit 1")
+        .fetch_one(pool)
+        .await
+        .expect("a seeded environment");
+    let run = Uuid::new_v4();
+    dbruns::create_run(pool, run, None, None, "pair", "qed", &env)
+        .await
+        .expect("create run");
+
+    // The first kernel can start while the export is still waiting for its inputs.
+    dbruns::step_started(pool, run, 3, "kernel:module", StepKind::Kernel, &[])
+        .await
+        .expect("start kernel");
+    assert!(
+        dbruns::append_log(pool, run, 3, 1, b"Module kernel output\n")
+            .await
+            .expect("kernel log")
+    );
+    let update = qed_web::pages::run::live_update(pool, run)
+        .await
+        .expect("live update");
+    assert_eq!(update.data["steps"][0]["index"], 4);
+    assert_eq!(update.data["steps"][0]["name"], "Kernel: module");
+    let page = a.get(&format!("/v/{run}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("id=\"step-4\""));
+    assert!(page.body.contains(&format!("/v/{run}/steps/4/log.txt")));
+    let log = a.get(&format!("/v/{run}/steps/4/log.txt")).await;
+    assert_eq!(log.status, StatusCode::OK);
+    assert!(log.body.contains("Module kernel output"));
+    let log = a
+        .get(&format!("/api/v1/verifications/{run}/steps/4/log"))
+        .await;
+    assert_eq!(log.status, StatusCode::OK);
+    assert!(log.body.contains("Module kernel output"));
+
+    dbruns::step_started(pool, run, 2, "export:solution", StepKind::Export, &[])
+        .await
+        .expect("start export");
+    assert!(
+        dbruns::append_log(pool, run, 2, 1, b"Solution export output\n")
+            .await
+            .expect("export log")
+    );
+    dbruns::step_finished(pool, run, &step(3, "kernel:module", StepKind::Kernel))
+        .await
+        .expect("finish kernel");
+    let update = qed_web::pages::run::live_update(pool, run)
+        .await
+        .expect("live update");
+    let steps = update.data["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["index"], 3);
+    assert_eq!(steps[0]["name"], "Export: solution");
+    assert_eq!(steps[0]["status"], "running");
+    assert_eq!(steps[1]["index"], 4);
+    assert_eq!(steps[1]["name"], "Kernel: module");
+    assert_eq!(steps[1]["status"], "passed");
+
+    let page = a.get(&format!("/v/{run}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.find("id=\"step-3\"").expect("export anchor")
+            < page.body.find("id=\"step-4\"").expect("kernel anchor")
+    );
+    let log = a.get(&format!("/v/{run}/steps/4/log.txt")).await;
+    assert_eq!(log.status, StatusCode::OK);
+    assert!(log.body.contains("Module kernel output"));
+    let log = a.get(&format!("/v/{run}/steps/3/log.txt")).await;
+    assert_eq!(log.status, StatusCode::OK);
+    assert!(log.body.contains("Solution export output"));
+    let log = a
+        .get(&format!("/api/v1/verifications/{run}/steps/4/log"))
+        .await;
+    assert_eq!(log.status, StatusCode::OK);
+    assert!(log.body.contains("Module kernel output"));
+    let missing = a
+        .get(&format!("/api/v1/verifications/{run}/steps/2/log"))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.body.contains("available step indices"));
+
+    db.drop().await;
+}

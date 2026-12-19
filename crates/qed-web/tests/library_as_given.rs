@@ -1,6 +1,6 @@
 //! A theorem whose run took its library's compiled modules as given (ADR 0021) is `unchecked`.
-//! Its API note and its page say that QED has not replayed the library, which the run's
-//! accepting kernels would otherwise contradict. Needs `DATABASE_URL`.
+//! Its API note and its page say that the run names no replay of the library by the same kernels,
+//! which the run's accepting kernels would otherwise contradict. Needs `DATABASE_URL`.
 
 mod common;
 
@@ -43,6 +43,8 @@ fn run(input: &str, packages: BTreeMap<String, String>) -> Value {
     };
     let a = Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: "library-test".into(),
             external_id: "x-1".into(),
@@ -168,7 +170,7 @@ async fn an_unchecked_theorem_says_its_library_was_not_replayed() {
     };
     let library_note = note(library.0.clone(), library.1.clone()).await;
     assert!(
-        library_note.contains("QED has not replayed that library"),
+        library_note.contains("The run names no replay of that library by the same kernels"),
         "{library_note}"
     );
     let core_note = note(core.0.clone(), core.1.clone()).await;
@@ -184,11 +186,13 @@ async fn an_unchecked_theorem_says_its_library_was_not_replayed() {
     };
     let library_page = page(library.0.clone(), library.1.clone()).await;
     assert!(
-        library_page.contains("QED has not replayed that library, so QED does not list it"),
+        library_page.contains(
+            "The run names no replay of that library by the same kernels, so QED does not list it"
+        ),
         "{library_page}"
     );
     let core_page = page(core.0.clone(), core.1.clone()).await;
     assert!(core_page.contains("Fewer kernels accepted it"));
-    assert!(!core_page.contains("replayed that library"));
+    assert!(!core_page.contains("replay of that library"));
     db.drop().await;
 }

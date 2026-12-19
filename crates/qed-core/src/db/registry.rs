@@ -338,6 +338,20 @@ pub async fn pass_environment<'e, E: sqlx::PgExecutor<'e>>(
     .await?)
 }
 
+/// Whether QED's own runs already gave these inputs a verdict, pass or fail. A later run of them
+/// re-checks QED's build, so it compiles every module from source (ADR 0023).
+pub async fn has_verdict(pool: &PgPool, input: CandidateInput) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from verifications
+                        where candidate_id = $1 and candidate_input_generation = $2
+                          and runner = 'qed' and result in ('pass', 'fail'))",
+    )
+    .bind(input.id)
+    .bind(input.generation)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Start a run if these inputs are still runnable. `None` means the job was superseded or its
 /// candidate is skipped or parked. Otherwise return whether the run is in another environment.
 pub async fn begin_run(
@@ -415,41 +429,6 @@ pub async fn candidate(pool: &PgPool, id: Uuid) -> anyhow::Result<Candidate> {
     .bind(id)
     .fetch_one(pool)
     .await?)
-}
-
-/// An entry of a source's catalogue: a problem, a section, a statement. It is a description, never a
-/// verdict.
-#[derive(Debug, Clone, Copy)]
-pub struct CatalogueRow<'a> {
-    pub external_id: &'a str,
-    pub kind: &'a str,
-    pub parent: Option<&'a str>,
-    pub title: Option<&'a str>,
-    pub data: &'a Value,
-    pub content_sha256: Option<&'a str>,
-}
-
-pub async fn upsert_catalogue_item(
-    pool: &PgPool,
-    source_id: &str,
-    c: &CatalogueRow<'_>,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "insert into catalogue_items (source_id, external_id, kind, parent_external_id, title, data, content_sha256)
-         values ($1, $2, $3, $4, $5, $6, $7)
-         on conflict (source_id, external_id) do update set kind = excluded.kind, parent_external_id = excluded.parent_external_id,
-             title = excluded.title, data = excluded.data, content_sha256 = excluded.content_sha256, updated_at = now()",
-    )
-    .bind(source_id)
-    .bind(c.external_id)
-    .bind(c.kind)
-    .bind(c.parent)
-    .bind(c.title)
-    .bind(c.data)
-    .bind(c.content_sha256)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 pub async fn cursor(pool: &PgPool, source_id: &str) -> anyhow::Result<Value> {
@@ -609,17 +588,21 @@ mod tests {
     /// existed takes 0004 on the next start.
     #[tokio::test]
     async fn a_database_migrated_before_0004_takes_it() {
-        let Some(pool) = crate::db::testdb::pool().await else {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
         };
-        sqlx::raw_sql(
-            "drop index projects_repo_key; alter table projects drop column repo_key;
-             delete from _sqlx_migrations where version = 4;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let pool = crate::db::testdb::bare_pool_at(&url).await;
+        // Reproduce the actual old migration set instead of removing a column
+        // from today's schema (later migrations may legitimately depend on it).
+        let mut old = sqlx::migrate!("../../migrations");
+        old.migrations = std::borrow::Cow::Owned(
+            old.iter()
+                .filter(|m| m.version <= 202 && m.version != 4)
+                .cloned()
+                .collect(),
+        );
+        old.run(&pool).await.unwrap();
         crate::db::migrate(&pool).await.unwrap();
         let n: i64 = sqlx::query_scalar(
             "select count(*) from information_schema.columns where table_name = 'projects' and column_name = 'repo_key' and table_schema = current_schema()",

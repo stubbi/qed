@@ -11,6 +11,10 @@ use crate::util;
 // Set after the signed release and its anonymous downloads have been checked.
 const PUBLISHED_CLI_VERSION: Option<&str> = None;
 const FIXTURE_CLI_VERSION: &str = "0.0.0-fixture";
+/// When `/connect` was first published and last changed, for its `TechArticle`. Update
+/// `DOCS_MODIFIED` with a change to `connect.html` that changes what it says.
+const DOCS_PUBLISHED: &str = "2026-12-06";
+const DOCS_MODIFIED: &str = "2026-12-06";
 
 #[derive(Template)]
 #[template(path = "about.html")]
@@ -24,10 +28,10 @@ pub async fn about(State(st): State<Shared>) -> Response {
     let meta = Meta::new(
         &st,
         "/about",
-        "About QED",
-        "Publish verified Lean results on QED, read the source and evidence for a revision, and reproduce its verification.",
+        "How QED verifies Lean proofs",
+        "What a QED verification checks and what it does not: the sandboxed build, the export, the replay through Lean kernels, the axiom check and the signed log.",
     );
-    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "AboutPage", "name": "About QED", "url": st.cfg.url("/about")}));
+    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "AboutPage", "name": "How QED verifies Lean proofs", "url": st.cfg.url("/about")}));
     html(
         &AboutPage {
             meta,
@@ -107,10 +111,21 @@ pub async fn connect(State(st): State<Shared>) -> Response {
     let c = st.counts().await.unwrap_or_default();
     let listed = c.verified + c.conditional;
     let description = "Connect an agent to QED over MCP or the REST API, download the CLI and the registry's files, or repeat a run as a witness. Reading needs no key.";
-    let meta = Meta::new(&st, "/connect", "Connect your agent", description).ld(serde_json::json!({
+    let meta = Meta::new(&st, "/connect", "Connect your agent over MCP and the API", description).ld(serde_json::json!({
         "@context": "https://schema.org",
         "@graph": [
-            {"@type": "TechArticle", "name": "Connect your agent to QED", "url": st.cfg.url("/connect")},
+            {
+                "@type": "TechArticle",
+                "name": "Connect your agent to QED",
+                "headline": "Connect your agent to QED over MCP and the API",
+                "description": description,
+                "url": st.cfg.url("/connect"),
+                "image": st.cfg.url("/og/site.png"),
+                "author": {"@id": st.cfg.url("/#org")},
+                "publisher": {"@id": st.cfg.url("/#org")},
+                "datePublished": DOCS_PUBLISHED,
+                "dateModified": DOCS_MODIFIED,
+            },
             {
                 "@type": "Dataset",
                 "@id": st.cfg.url("/connect#data"),

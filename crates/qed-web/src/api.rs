@@ -8,8 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, stats, suggest, theorems,
-    verifications,
+    self, fields, kernels, library_replay, log as qlog, registry, runs, search, stats, suggest,
+    theorems, verifications,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -155,7 +155,7 @@ type ApiResult = Result<Response, ApiError>;
 
 /// The note of an `unchecked` theorem whose run took a library's compiled modules as given
 /// (ADR 0021): its counted kernels accepted it, so the generic note would contradict them.
-const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. QED has not replayed that library. So it counts none of the run's kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md). A later run that names a passing replay of the library can list it. kernel_verdicts shows what each kernel of this run did.";
+const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. The run names no replay of that library by the same kernels, so QED counts none of its kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md, docs/decisions/0048-library-environment-replay.md). A later run that names a sealed replay of the library by its kernels can list it. kernel_verdicts shows what each kernel of this run did.";
 
 fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();
@@ -199,8 +199,39 @@ const PARAMS: &[(&str, &[&str])] = &[
         &["statement", "type_sha256", "statement_sha256", "limit"],
     ),
     ("/log/entries", &["after", "limit"]),
+    ("/feed", &["tab", "after"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
     ("/suggest", &["q"]),
+    (
+        "/packages/resolve",
+        &[
+            "repository",
+            "commit",
+            "subdirectory",
+            "toolchain_manifest_sha256",
+            "build_profile_sha256",
+            "limit",
+        ],
+    ),
+    (
+        "/packages/{manifest}/{transport}/objects/{kind}",
+        &[
+            "path",
+            "module",
+            "input_hash",
+            "lake_hash",
+            "verification_id",
+            "attestation_sha256",
+            "observer",
+            "target",
+        ],
+    ),
+    ("/modules/{key}", &["verification_id"]),
+    ("/modules/{key}/compiled", &["verification_id"]),
+    (
+        "/verification-batches/{id}/items/{item}/verification",
+        &["verification_id", "report"],
+    ),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -575,6 +606,26 @@ pub struct TheoremItem {
     pub summary: String,
 }
 
+/// Where a reused build step's module came from (ADR 0023). A public run reuses only public
+/// records, so the earlier run's pages are public too.
+pub fn reused_from(st: &AppState, s: &runs::Step) -> Option<r::ReusedFrom> {
+    let (attestation_sha256, verification) = s.reused_from()?;
+    Some(reused_from_ref(st, attestation_sha256, verification))
+}
+
+fn reused_from_ref(
+    st: &AppState,
+    attestation_sha256: String,
+    verification: Option<Uuid>,
+) -> r::ReusedFrom {
+    r::ReusedFrom {
+        attestation_sha256,
+        verification,
+        url: verification.map(|v| st.cfg.url(&format!("/v/{v}"))),
+        api_url: verification.map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
+    }
+}
+
 /// A run another record points to.
 #[derive(Serialize, JsonSchema)]
 pub struct VerificationRef {
@@ -723,6 +774,12 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             .into_iter()
             .map(|t| r::NameSuggestion {
                 url: st.cfg.url(&util::theorem_path(&t.project, &t.name)),
+                project_name: crate::pages::profile::overview::project_name(
+                    "",
+                    &t.project_name,
+                    t.repo_url.as_deref(),
+                    true,
+                ),
                 project: t.project,
                 name: t.name,
                 status: t.status,
@@ -831,6 +888,24 @@ pub async fn theorem_json(
         }
         _ => "QED has not finished a run of this theorem, so it is not listed.".to_string(),
     };
+    // Only a pair's run builds challenge modules, so only a pair's can have reused one.
+    let reused_modules = match t.verification_id {
+        // A pair's record has a polarity; a project's theorem has none.
+        Some(v) if t.kind.as_deref() == Some("pair") || t.polarity.is_some() => {
+            read::verifications::reused_modules(&st.db, v).await?
+        }
+        _ => vec![],
+    }
+    .into_iter()
+    .map(|m| r::ReusedModule {
+        module: m.module,
+        reused_from: reused_from_ref(st, m.attestation_sha256, m.verification),
+    })
+    .collect();
+    let (reported_credit, published_from) = match t.candidate_id {
+        Some(c) => published(st, c).await?,
+        None => (Vec::new(), None),
+    };
     let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
         let p = up.get(key).and_then(|p| p.as_str())?;
         Some(r::PairFile {
@@ -932,6 +1007,8 @@ pub async fn theorem_json(
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
         }),
+        reported_credit,
+        published_from,
         repository: r::Repository {
             name: t.project_name.clone(),
             url: t.repository(),
@@ -974,6 +1051,7 @@ pub async fn theorem_json(
                     .collect(),
             })
             .collect(),
+        reused_modules,
         badge: st.cfg.url(&format!(
             "/badge/{}/{}.svg",
             util::seg(&t.project_slug),
@@ -1043,6 +1121,12 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
+    let publication = qed_core::db::batch_publications::record_of(&st.db, v.id)
+        .await?
+        .map(|(record, record_sha256)| r::PublicationEvidence {
+            record,
+            record_sha256,
+        });
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
     let ks = if sealed {
         kernels::from_json(&v.kernels)
@@ -1098,11 +1182,13 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
                     "/api/v1/verifications/{}/steps/{}/log",
                     v.id, s.index
                 )),
+                reused_from: reused_from(st, s),
             })
             .collect(),
         declarations: v.declarations,
         attestation_sha256: v.attestation_sha256.clone(),
         attestation: v.attestation.clone(),
+        publication,
         log: r::LogPosition {
             seq: v.log_seq,
             entry_sha256: v.entry_sha256.clone(),
@@ -1146,6 +1232,49 @@ async fn verification_or_run(
         }
         other => other,
     }
+}
+
+/// The reported credit and the confirmed source of a published item's public candidate (ADR
+/// 0045); nothing for any other candidate.
+pub async fn published(
+    st: &AppState,
+    candidate: Uuid,
+) -> Result<(Vec<r::ReportedCredit>, Option<r::PublishedFrom>), sqlx::Error> {
+    use qed_core::db::batch_publications as p;
+    let credit = p::credits(&st.db, candidate)
+        .await?
+        .into_iter()
+        .map(|c| r::ReportedCredit {
+            url: (c.provider == "github" && qed_core::read::owners::valid_login(&c.handle))
+                .then(|| format!("https://github.com/{}", c.handle)),
+            claimed_by_url: c
+                .claimed_by
+                .as_ref()
+                .map(|h| st.cfg.url(&qed_core::read::owners::page(h))),
+            provider: c.provider,
+            handle: c.handle,
+            reported_by: c.reported_by,
+        })
+        .collect();
+    let from = p::confirmed_source(&st.db, candidate).await?.map(|s| {
+        let file = |path: &str| util::source_url(&s.repository, &s.commit, path, None);
+        r::PublishedFrom {
+            licence_url: s.licence_path.as_deref().and_then(file),
+            notice: match (&s.notice_path, &s.notice_text) {
+                (Some(path), Some(text)) => Some(r::RepositoryNotice {
+                    url: file(path),
+                    path: path.clone(),
+                    text: text.clone(),
+                }),
+                _ => None,
+            },
+            checked_at: s.checked_at.as_ref().map(util::rfc3339),
+            licence: s.licence.clone(),
+            repository: s.repository.clone(),
+            commit: s.commit.clone(),
+        }
+    });
+    Ok((credit, from))
 }
 
 /// A public, sealed verification by id, with errors for people and agents.
@@ -1208,13 +1337,39 @@ pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFi
     out
 }
 
-/// The spec a run checked, as the worker read it from the candidate.
+/// The spec a run checked: the candidate's, as the worker read it, with the source, external id
+/// and origin the run's attestation names. They differ for a published batch item, whose public
+/// verification carries the batch's run (ADR 0045); a witness that runs this spec then reproduces
+/// the attested subject.
 fn spec_of(v: &verifications::Verification) -> Option<Value> {
-    v.candidate_payload
+    let mut spec = v
+        .candidate_payload
         .as_ref()
         .and_then(|p| p.get("spec"))
         .filter(|s| s.is_object())
-        .cloned()
+        .cloned()?;
+    let subject = v
+        .attestation
+        .get("subject")
+        .filter(|s| s.get("kind").and_then(Value::as_str) == Some("pair"));
+    if let (Some(subject), Some(map)) = (subject, spec.as_object_mut())
+        && map.get("kind").and_then(Value::as_str) == Some("pair")
+    {
+        for key in ["source", "external_id"] {
+            if let Some(value) = subject.get(key) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+        match subject.get("origin").filter(|o| !o.is_null()) {
+            Some(origin) => {
+                map.insert("origin".into(), origin.clone());
+            }
+            None => {
+                map.remove("origin");
+            }
+        }
+    }
+    Some(spec)
 }
 
 /// The environment a run used, as its attestation records it: the environment record, and each
@@ -1306,8 +1461,9 @@ pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String,
     let Some(s) = steps.iter().find(|s| s.index == n) else {
         return Err(ApiError::not_found(
             format!("Verification {id} has no step {n}."),
-            format!("Steps are numbered 1 to {}.", steps.len()),
-        ));
+            "Call GET /api/v1/verifications/{id} for the available step indices.",
+        )
+        .mcp("Call get_verification for the available step indices."));
     };
     let Some(log) = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await? else {
         return Err(ApiError::not_found(
@@ -1440,7 +1596,7 @@ pub async fn entries_json(
     Ok(r::LogEntryPage {
         entries: es.iter().map(entry_json).collect(),
         next_after: next,
-        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it.",
+        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it. An entry that seals a publication holds the SHA-256 of the publication record its verification shows, and that record names the attestation.",
     })
 }
 
@@ -1449,6 +1605,11 @@ pub fn entry_json(e: &qlog::Entry) -> r::LogEntry {
         seq: e.seq,
         prev: e.prev.clone(),
         attestation_sha256: e.attestation_sha256.clone(),
+        seals: if e.publication {
+            "publication"
+        } else {
+            "attestation"
+        },
         entry_sha256: e.entry_sha256.clone(),
         verification_id: e.verification_id,
         result: e.result.clone(),
@@ -1566,6 +1727,7 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let q = registry::queue(&st.db).await?;
     let c = st.counts().await?;
     let head = qlog::latest_head(&st.db).await?;
+    let replays = library_replay::status(&st.db).await?;
     let mut resp = Json(r::Status {
         database: "ok",
         counts: c,
@@ -1602,11 +1764,60 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         verifications_last_day: q.verifications_last_day,
         log_head: head.as_ref().map(|h| head_json(&st, h)),
         fixtures: st.has_fixtures(),
+        library_replays: replays.iter().map(library_replay_json).collect(),
     })
     .into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
+}
+
+fn replay_roots(roots: &[(String, i64)]) -> Vec<r::LibraryReplayStateCount> {
+    roots
+        .iter()
+        .map(|(state, count)| r::LibraryReplayStateCount {
+            state: state.clone(),
+            count: *count,
+        })
+        .collect()
+}
+
+fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
+    let c = &i.current;
+    r::LibraryReplay {
+        environment: i.environment.clone(),
+        image_sha256: i.image_sha256.clone(),
+        current: r::LibraryReplayCurrent {
+            kernels_sha256: c.counts.kernels_sha256.clone(),
+            roots: replay_roots(&c.counts.roots),
+            sealed: c.set_sha256.is_some(),
+            set_sha256: c.set_sha256.clone(),
+            updated_at: util::rfc3339(&c.counts.updated_at),
+            not_passed: c
+                .not_passed
+                .iter()
+                .map(|n| r::LibraryReplayRoot {
+                    root: n.root.clone(),
+                    state: n.state.clone(),
+                    attempts: n.attempts,
+                    interruptions: n.interruptions,
+                    reason: n.reason.clone(),
+                    started_at: util::rfc3339(&n.started_at),
+                    finished_at: n.finished_at.as_ref().map(util::rfc3339),
+                    updated_at: util::rfc3339(&n.updated_at),
+                })
+                .collect(),
+        },
+        older: i
+            .older
+            .iter()
+            .map(|k| r::LibraryReplayKey {
+                kernels_sha256: k.kernels_sha256.clone(),
+                roots: replay_roots(&k.roots),
+                updated_at: util::rfc3339(&k.updated_at),
+            })
+            .collect(),
+    }
 }
 
 /// `GET /api/openapi.json`
@@ -1823,4 +2034,367 @@ pub async fn get_find_statement(
     ApiQuery(b): ApiQuery<FindBody>,
 ) -> ApiResult {
     ok(find_statement_json(&st, &b).await?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profiles and the feed.
+
+impl From<crate::pages::PageError> for ApiError {
+    fn from(e: crate::pages::PageError) -> Self {
+        use crate::pages::PageError;
+        match e {
+            PageError::NotFound { what, hint, .. } => ApiError::not_found(what, hint),
+            PageError::BadRequest(m) => {
+                ApiError::bad_request(m, "Check the request and send it again.")
+            }
+            PageError::Db(e) => e.into(),
+        }
+    }
+}
+
+fn set(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The profile of `handle` as the API returns it: an account's or a GitHub owner's.
+pub async fn profile_json(st: &Shared, handle: &str) -> Result<r::Profile, ApiError> {
+    use crate::pages::profile::resolve;
+    let missing = || {
+        ApiError::not_found(
+            format!("QED has no profile called {handle}."),
+            "A profile exists for each QED account and for each GitHub owner with a verified result. Search with search_theorems or GET /api/v1/theorems?q= to find the owner.",
+        )
+    };
+    let handle = handle.trim_start_matches('@').to_ascii_lowercase();
+    let resolved = |r: Result<_, crate::pages::PageError>| match r {
+        Err(crate::pages::PageError::NotFound { .. }) => Err(missing()),
+        other => other.map_err(ApiError::from),
+    };
+    let who = match resolved(resolve(st, &handle, false).await)? {
+        Ok(who) => who,
+        // The page has another address: the login in the case GitHub writes it, or the account's
+        // handle. Resolve that one; it cannot redirect again.
+        Err(login) => match resolved(resolve(st, &login.to_ascii_lowercase(), false).await)? {
+            Ok(who) => who,
+            Err(_) => return Err(missing()),
+        },
+    };
+    let owner = who.avatar_owner();
+    let avatar_url = crate::avatar::url(st, &owner)
+        .await
+        .map(|path| st.cfg.url(&path));
+    let followers = qed_core::db::follows::followers_of(&st.db, who.identity, &who.login).await?;
+    let following = match &who.account {
+        Some(a) => Some(qed_core::db::follows::following_count(&st.db, a.id).await?),
+        None => None,
+    };
+    let pinned = match &who.account {
+        Some(a) => {
+            let ids = qed_core::db::profiles::eligible_pins(&st.db, a.id).await?;
+            qed_core::read::owners::results(&st.db, &ids)
+                .await?
+                .iter()
+                .map(|(row, _)| item(st, row))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let f = &who.fields;
+    let github = match &who.account {
+        Some(a) => a.github.clone(),
+        None => Some(who.login.clone()),
+    };
+    Ok(r::Profile {
+        handle: who.login.to_ascii_lowercase(),
+        kind: if who.account.is_some() {
+            "account"
+        } else {
+            "github_owner"
+        },
+        display_name: who.name(),
+        biography: set(&f.biography),
+        affiliation: set(&f.affiliation),
+        location: set(&f.location),
+        website: f.website.clone(),
+        orcid: f.orcid.clone(),
+        github,
+        canonical_url: st.cfg.url(&who.page),
+        avatar_url,
+        claimed: !matches!(who.standing, crate::pages::profile::Standing::Unclaimed),
+        claimed_by: match &who.standing {
+            crate::pages::profile::Standing::ClaimedBy(h) => Some(h.clone()),
+            _ => None,
+        },
+        joined: who.account.as_ref().map(|a| util::rfc3339(&a.created_at)),
+        followers,
+        following,
+        verified: who.summary.verified,
+        conditional: who.summary.conditional,
+        uses: who.summary.uses,
+        last_checked: who.summary.last_checked.as_ref().map(util::rfc3339),
+        pinned,
+    })
+}
+
+/// `GET /api/v1/accounts/{handle}`.
+pub async fn get_account(State(st): State<Shared>, Path(handle): Path<String>) -> ApiResult {
+    ok(profile_json(&st, &handle).await?)
+}
+
+/// `PUT /api/v1/account/profile`: replace the five text fields of the account the token belongs
+/// to. The pinned results stay as they are.
+pub async fn put_profile(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    body: Result<
+        Json<qed_core::db::profiles::ProfileInput>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> ApiResult {
+    use qed_core::db::profiles::{self, FieldError};
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let account = crate::native::authenticate(&st, Some(&headers), &ip).await?;
+    let Json(input) = body.map_err(crate::native::body_error)?;
+    let fail = |e: FieldError| {
+        let field = e.field();
+        let status = if e == FieldError::Store {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        let message = e.to_string();
+        let next = "Correct the field and send the whole body again; nothing was saved.";
+        let mut err = if status == StatusCode::SERVICE_UNAVAILABLE {
+            ApiError::unavailable(&message, "Send the request again in a moment.")
+        } else {
+            ApiError::new(status, "invalid", &message, next)
+        };
+        if !field.is_empty() {
+            err.fields.push(r::FieldError {
+                field: field.to_string(),
+                code: "invalid".into(),
+                message,
+                next: next.into(),
+            });
+        }
+        err
+    };
+    let fields = profiles::validate(&input).map_err(fail)?;
+    profiles::save(&st.db, account.id, &fields)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "saving a profile failed");
+            fail(FieldError::Store)
+        })?;
+    let mut resp = Json(profile_json(&st, &account.name).await?).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
+}
+
+/// The tabs of the feed.
+pub const FEED_TABS: [&str; 3] = ["following", "all", "you"];
+
+/// Events in one page of the feed.
+const FEED_PAGE: i64 = 20;
+
+fn feed_event(st: &AppState, e: &read::feed::Event) -> r::FeedEvent {
+    use read::feed::Event;
+    let base = |kind, summary: String| r::FeedEvent {
+        kind,
+        at: util::rfc3339(&e.at()),
+        summary,
+        owner: None,
+        project: None,
+        repo_url: None,
+        run_day: None,
+        count: None,
+        more_than: None,
+        first: Vec::new(),
+        verification: None,
+        passed: None,
+        toolchain: None,
+        by: None,
+        by_url: None,
+    };
+    let named = |owner: &str, project: &str, repo_url: &Option<String>| {
+        crate::pages::profile::overview::project_name(owner, project, repo_url.as_deref(), true)
+    };
+    match e {
+        Event::Verified {
+            owner,
+            project,
+            repo_url,
+            run_day,
+            count,
+            more_than,
+            first,
+            ..
+        } => {
+            let n = if *more_than {
+                format!("More than {} new results", util::n(*count))
+            } else {
+                util::plural(*count, "new result", "new results")
+            };
+            r::FeedEvent {
+                owner: set(owner),
+                project: Some(project.clone()),
+                repo_url: repo_url.clone(),
+                run_day: Some(run_day.to_string()),
+                count: Some(*count),
+                more_than: Some(*more_than),
+                first: first.iter().map(|t| item(st, t)).collect(),
+                ..base(
+                    "verified",
+                    format!(
+                        "{n} verified in {} on {run_day}.",
+                        named(owner, project, repo_url)
+                    ),
+                )
+            }
+        }
+        Event::CheckedAgain {
+            owner,
+            project,
+            repo_url,
+            run_id,
+            passed,
+            toolchain,
+            ..
+        } => r::FeedEvent {
+            owner: set(owner),
+            project: Some(project.clone()),
+            repo_url: repo_url.clone(),
+            verification: Some(verification_ref(st, *run_id)),
+            passed: Some(*passed),
+            toolchain: toolchain.clone(),
+            ..base(
+                "checked_again",
+                format!(
+                    "QED checked {} again{}. {}",
+                    named(owner, project, repo_url),
+                    toolchain
+                        .as_deref()
+                        .map(|t| format!(" with {}", util::lean_version(t)))
+                        .unwrap_or_default(),
+                    if *passed {
+                        "It passed."
+                    } else {
+                        "It did not pass."
+                    }
+                ),
+            )
+        },
+        Event::Followed { by, .. } => r::FeedEvent {
+            by: Some(by.clone()),
+            by_url: Some(st.cfg.url(&qed_core::read::owners::page(by))),
+            ..base("followed", format!("{by} followed you."))
+        },
+    }
+}
+
+/// One page of the feed in `tab`. `following` and `you` are about an account, so they need its
+/// token; `all` needs none.
+pub async fn feed_json(
+    st: &Shared,
+    tab: Option<&str>,
+    after: Option<&str>,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+) -> Result<r::Feed, ApiError> {
+    use read::feed::{Cursor, Scope};
+    let tab: &'static str = match tab.filter(|t| !t.is_empty()).unwrap_or("all") {
+        "following" => "following",
+        "all" => "all",
+        "you" => "you",
+        other => {
+            return Err(ApiError::bad_request(
+                format!("tab {other:?} is not a feed tab."),
+                format!("Use tab={}. The default is all.", FEED_TABS.join(", tab=")),
+            )
+            .suggest(
+                FEED_TABS
+                    .iter()
+                    .filter(|t| other.is_empty() || t.contains(other) || other.contains(*t))
+                    .map(|t| Value::String((*t).into()))
+                    .collect(),
+            ));
+        }
+    };
+    let cursor = match after {
+        None | Some("") => None,
+        Some(a) => Some(Cursor::parse(a).ok_or_else(|| {
+            ApiError::bad_request(
+                "after is not a cursor this feed gave out.",
+                "Pass the next_cursor of the previous page unchanged, or leave after out for the first page.",
+            )
+        })?),
+    };
+    let scope = match tab {
+        "all" => Scope::All,
+        _ => {
+            let account = crate::native::authenticate(st, headers, ip)
+                .await
+                .map_err(|mut e| {
+                    if e.code == "authentication_required" {
+                        e.message = format!(
+                            "The {tab} tab is about your account, so it needs a QED access token."
+                        );
+                        e.next = "Send the token in the Authorization header as Bearer, or use tab=all, which needs none.".into();
+                    }
+                    e
+                })?;
+            if tab == "following" {
+                Scope::Following(account.id)
+            } else {
+                Scope::You(account.id)
+            }
+        }
+    };
+    let (events, next) = read::feed::events(&st.db, scope, cursor.as_ref(), FEED_PAGE).await?;
+    Ok(r::Feed {
+        tab,
+        events: events.iter().map(|e| feed_event(st, e)).collect(),
+        next_cursor: next.map(|c| c.to_string()),
+    })
+}
+
+/// `GET /api/v1/feed?tab=following|all|you&after=`.
+pub async fn get_feed(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    ApiQuery(q): ApiQuery<FeedQuery>,
+) -> ApiResult {
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let feed = feed_json(
+        &st,
+        q.tab.as_deref(),
+        q.after.as_deref(),
+        Some(&headers),
+        &ip,
+    )
+    .await?;
+    let mut resp = Json(&feed).into_response();
+    let cache = if feed.tab == "all" {
+        "public, max-age=30"
+    } else {
+        "private, no-store"
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    Ok(resp)
+}
+
+/// Query of `GET /api/v1/feed`.
+#[derive(Deserialize, JsonSchema)]
+pub struct FeedQuery {
+    /// `following`, `all` or `you`. Default `all`. `following` and `you` need an access token.
+    #[schemars(extend("enum" = ["following", "all", "you"]))]
+    pub tab: Option<String>,
+    /// `next_cursor` of the previous page.
+    pub after: Option<String>,
 }

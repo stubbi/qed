@@ -6,7 +6,7 @@ use qed_core::db::native;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use common::{TOOLCHAIN, app, fresh_db};
+use common::{TOOLCHAIN, app, check_head, fresh_db};
 
 #[tokio::test]
 async fn native_uploads_are_private_and_idempotent() -> anyhow::Result<()> {
@@ -170,7 +170,9 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     let symbolic: Value = serde_json::from_str(&symbolic.body)?;
     assert_eq!(symbolic["items"][0]["name"], "⊕");
     assert_eq!(symbolic["capped"], false);
-    assert_eq!(site.get(&proof_path).await.status, StatusCode::OK);
+    check_head(&proof_path, &site.get(&proof_path).await, true);
+    let release_path = format!("/r/{release}");
+    check_head(&release_path, &site.get(&release_path).await, true);
 
     db.drop().await;
     Ok(())

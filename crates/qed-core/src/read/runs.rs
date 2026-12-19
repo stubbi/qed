@@ -106,6 +106,22 @@ pub struct Step {
     pub raw: serde_json::Value,
 }
 
+impl Step {
+    /// For a build step that used a module an earlier run compiled (ADR 0023): that run's
+    /// attestation SHA-256, and its verification when the step names it.
+    pub fn reused_from(&self) -> Option<(String, Option<Uuid>)> {
+        let get = |k: &str| {
+            self.outputs
+                .iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        let from = get(crate::module::REUSED_FROM).filter(|s| crate::module::is_sha256(s))?;
+        let verification = get(crate::module::REUSED_VERIFICATION).and_then(|v| v.parse().ok());
+        Some((from.to_string(), verification))
+    }
+}
+
 fn ordinal_of(r: &serde_json::Value) -> Option<i64> {
     ji64(r, "ordinal")
         .or_else(|| ji64(r, "position"))
@@ -197,6 +213,12 @@ fn step_from(index: usize, v: &serde_json::Value) -> Step {
 /// (`kernel:lean-default`), `kind`, `state`, `verdict`, `counts`, times in milliseconds, memory in
 /// bytes, the command as a list, and the log's digest and sizes.
 fn engine_step(index: usize, run: Option<Uuid>, v: &serde_json::Value) -> Step {
+    // Parallel steps may start out of order. Their indices and log links must not move when a
+    // missing earlier step appears. Older records without idx keep their display position.
+    let index = ji64(v, "idx")
+        .and_then(|idx| usize::try_from(idx).ok())
+        .and_then(|idx| idx.checked_add(1))
+        .unwrap_or(index);
     let key = jstr(v, "name").unwrap_or_else(|| format!("step-{index}"));
     let name = match key.split_once(':') {
         Some((kind, rest)) => format!("{}: {rest}", title_case(kind)),
@@ -330,11 +352,16 @@ pub async fn steps(
     attestation: &serde_json::Value,
 ) -> Result<Vec<Step>, sqlx::Error> {
     // `verification_id` is a run's own id while the run is not sealed (verifications::unsealed_run).
-    let run: Option<Uuid> =
-        sqlx::query_scalar("select id from runs where verification_id = $1 or id = $1 limit 1")
-            .bind(verification_id)
-            .fetch_optional(pool)
-            .await?;
+    // A published item's public verification has the private run it carries (ADR 0045).
+    let run: Option<Uuid> = sqlx::query_scalar(
+        "select id from runs where verification_id = $1 or id = $1
+            or id = (select v.run_id from publication_records p
+                     join verifications v on v.id = p.verification_id where p.verification_id = $1)
+         limit 1",
+    )
+    .bind(verification_id)
+    .fetch_optional(pool)
+    .await?;
     if let Some(run) = run {
         let steps = run_steps(pool, run).await?;
         if !steps.is_empty() {
@@ -586,6 +613,26 @@ mod tests {
         assert_eq!(s[1].status, StepStatus::Failed);
         assert_eq!(s[1].seconds, Some(15.2));
         assert_eq!(s[1].name, "Compile");
+    }
+
+    #[test]
+    fn engine_indices_are_stable_and_legacy_stages_use_their_position() {
+        let att = serde_json::json!({"steps": [
+            {"idx": 3, "name": "kernel:module", "kind": "kernel", "verdict": "ok"}
+        ]});
+        assert_eq!(steps_from_attestation(&att)[0].index, 4);
+        let att = serde_json::json!({"steps": [
+            {"idx": 2, "name": "export:solution", "kind": "export", "verdict": "ok"},
+            {"idx": 3, "name": "kernel:module", "kind": "kernel", "verdict": "ok"}
+        ]});
+        let steps = steps_from_attestation(&att);
+        assert_eq!(steps[0].index, 3);
+        assert_eq!(steps[1].index, 4);
+
+        let legacy = serde_json::json!({"run": {"stages": [
+            {"stage": "compile", "ok": true, "idx": 3}
+        ]}});
+        assert_eq!(steps_from_attestation(&legacy)[0].index, 1);
     }
 
     #[test]

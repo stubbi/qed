@@ -8,8 +8,9 @@
 # argument; the Dockerfile clones it at a pinned commit). The results are <out dir>/bin/qed-export
 # and <out dir>/bin/qed-modcheck, the module check and root writer of the module-replay profile.
 # Before v4.36 there is also <out dir>/bin/qed-leanchecker: the toolchain's own LeanChecker.lean
-# with the module lookup of deploy/lean/replay, which these toolchains' profiles replay modules with
-# (docs/decisions/0022-module-lookup-without-a-scan.md).
+# with the module lookup and the shared import of deploy/lean/replay, which these toolchains'
+# profiles replay modules with (docs/decisions/0022-module-lookup-without-a-scan.md,
+# 0026-kernel-replay-imports-once.md).
 set -eu
 toolchain=$1
 out=$2
@@ -80,5 +81,6 @@ cp .lake/build/bin/qed-modcheck bin/qed-modcheck
 if [ -n "${checker:-}" ]; then
   cp ".lake/build/bin/$checker" "bin/$checker"
   sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"
+  sh "$here/replay/same-verdicts.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"
 fi
 sha256sum bin/*

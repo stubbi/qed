@@ -37,7 +37,8 @@ pub struct Account {
     pub name: String,
 }
 
-pub(super) fn is_name(name: &str) -> bool {
+/// Whether `name` has the form of a handle: 2 to 39 lowercase letters, numbers or single hyphens.
+pub fn is_name(name: &str) -> bool {
     (2..=39).contains(&name.len())
         && !name.starts_with('-')
         && !name.ends_with('-')
@@ -762,6 +763,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         };
         let dependent = DeclarationRow {
             name: "logic.dependent".into(),
@@ -769,6 +771,7 @@ mod tests {
             uses: vec!["logic.proof".into(), "True".into()],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
             ..theorem.clone()
         };
         let declarations = [theorem, dependent];

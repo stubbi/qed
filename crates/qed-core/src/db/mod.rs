@@ -5,15 +5,27 @@
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
 pub mod accounts;
+pub mod avatars;
 pub mod backup;
+pub mod batch_publications;
+pub mod dependency_base_capture;
+pub mod dependency_evidence;
 pub mod discussions;
 pub mod follows;
 pub mod jobs;
 pub mod learn;
+pub mod library_replay;
+pub mod library_requests;
 pub mod log;
 pub mod lookup;
+pub mod modules;
 pub mod native;
 pub mod native_graph;
+pub mod package_admission;
+pub mod package_artifacts;
+pub mod package_capture_retry;
+pub mod private_dependencies;
+pub mod profiles;
 pub mod record;
 pub mod registry;
 #[cfg(test)]
@@ -216,7 +228,7 @@ pub(crate) mod testdb {
             .expect_err("a database never migrated is not ready");
         let msg = format!("{e:#}");
         assert!(
-            msg.contains("lacks migrations 1, 2, 3, 4, 5, 101")
+            msg.contains("lacks migrations 1, 2, 3, 4, 5, 6, 101")
                 && msg.contains("qed-worker migrate"),
             "{msg}"
         );

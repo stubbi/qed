@@ -49,6 +49,35 @@ pub struct PairSpec {
     pub theorem_names: Vec<String>,
 }
 
+impl PairSpec {
+    /// Deterministic identity of the exact pair inputs to the verifier, independent of request
+    /// IDs and provenance metadata. The challenge order and every source byte, module, path and
+    /// comparison field are included. The rollout policy binds the environment separately.
+    pub fn replay_input_sha256(&self) -> Result<String, qed_core::canonical::CanonicalError> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            schema: &'static str,
+            challenge: &'a [SourceFile],
+            solution: &'a SourceFile,
+            target: &'a str,
+            target_module: &'a str,
+            candidates: &'a [String],
+            style: PairStyle,
+            theorem_names: &'a [String],
+        }
+        qed_core::canonical::sha256_of_serializable(&Input {
+            schema: "qed.pair-replay-input/v1",
+            challenge: &self.challenge,
+            solution: &self.solution,
+            target: &self.target,
+            target_module: &self.target_module,
+            candidates: &self.candidates,
+            style: self.style,
+            theorem_names: &self.theorem_names,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSpec {
     pub source: String,
@@ -144,6 +173,46 @@ pub fn check_challenge_module(module: &str, env_roots: &BTreeSet<String>) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_fingerprint_binds_ordered_files_and_comparison_fields() {
+        let p: PairSpec = serde_json::from_value(serde_json::json!({
+            "source": "requests", "external_id": "one",
+            "challenge": [
+                {"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"},
+                {"module":"Extra","path":"Extra.lean","text":"def a := 1"}
+            ],
+            "solution": {"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target": "T", "target_module": "Statement", "candidates": ["S"]
+        })).unwrap();
+        let digest = p.replay_input_sha256().unwrap();
+        assert_eq!(
+            digest,
+            "c9f663ea1afa3c44ce93dbdef377c0c20c97bb8dc7a3dea2e7e9f3a32d73a9fd"
+        );
+        let changes: [fn(&mut PairSpec); 11] = [
+            |p: &mut PairSpec| p.challenge.swap(0, 1),
+            |p: &mut PairSpec| p.challenge[0].text.push(' '),
+            |p: &mut PairSpec| p.challenge[0].module.push('A'),
+            |p: &mut PairSpec| p.solution.path.push('A'),
+            |p: &mut PairSpec| p.solution.text.push(' '),
+            |p: &mut PairSpec| p.solution.module.push('A'),
+            |p: &mut PairSpec| p.target.push('A'),
+            |p: &mut PairSpec| p.target_module.push('A'),
+            |p: &mut PairSpec| p.candidates.push("T".into()),
+            |p: &mut PairSpec| p.style = PairStyle::SameName,
+            |p: &mut PairSpec| p.theorem_names.push("T".into()),
+        ];
+        for change in changes {
+            let mut different = p.clone();
+            change(&mut different);
+            assert_ne!(different.replay_input_sha256().unwrap(), digest);
+        }
+        let mut another_request = p.clone();
+        another_request.external_id = "two".into();
+        another_request.source = "other-source".into();
+        assert_eq!(another_request.replay_input_sha256().unwrap(), digest);
+    }
 
     #[test]
     fn module_names_become_safe_paths() {
