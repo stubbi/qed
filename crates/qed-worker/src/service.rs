@@ -97,6 +97,9 @@ async fn serve_until_stopped(
         let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
         Ok::<_, anyhow::Error>((app, trust))
     };
+    // Read before anything starts, so that a wrong value stops the worker at once.
+    let export_checks = qed_core::export_check::Serving::from_env()?;
+    let check_runs = qed_worker::check_run::runs_at_once(&|name| std::env::var(name).ok())?;
     let (app, trust) = tokio::select! {
         biased;
         signal = shutdown.wait() => {
@@ -167,7 +170,16 @@ async fn serve_until_stopped(
     }
 
     let (cancel, cancelled) = watch::channel(false);
-    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
+    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled.clone());
+    // Checks of submitted exports, only where `QED_EXPORT_CHECKS` names an environment (ADR 0056).
+    qed_worker::check_run::start(
+        &app,
+        export_checks,
+        check_runs,
+        stopped.clone(),
+        cancelled,
+        &mut job_loops,
+    );
 
     let drained = async {
         if serve {

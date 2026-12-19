@@ -473,6 +473,7 @@ pub async fn resolve_owner(
     let kind = match &att.subject {
         Subject::Pair(_) => "pair",
         Subject::Project(_) | Subject::Source(_) => "project",
+        Subject::Export(_) => "export",
     };
     anyhow::ensure!(
         serde_json::to_value(&att).ok().as_ref() == Some(&raw)

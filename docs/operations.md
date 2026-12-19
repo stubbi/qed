@@ -39,6 +39,13 @@ qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          (ADR 0047); in production, run it in the qed-worker pod.
                                          Below zero is for checks a person waits for
                                          (docs/verification.md, "Interactive checks")
+qed-worker export-check-limits <account-id> [--in-flight <0 to 10000>] [--kernel-budget-hours <h>]
+                                         set an account's cap on checks of submitted exports in
+                                         flight (4 without a setting) and its monthly kernel-CPU
+                                         budget for checks that ask for kernel_time "batch" (0
+                                         hours without a setting). The owner's decision per
+                                         account (docs/verification.md, "Checks of submitted
+                                         exports")
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
@@ -120,6 +127,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_INTERACTIVE_RESERVED_RUNS` | `0` | Runs held for checks a person waits for (ADR 0055, decision 1), 0 to 32, across workers: course checks and drafts sent from the workspace, the API or MCP. Batch verify work leases the room less this many runs, a batch run taken up after a stop (ADR 0053) included; checks may take any free run. A held run stays empty while no check waits, so each costs batch work a run unless the `qed-verify` quota grows by a run with it. 0 holds none: checks borrow free slots as before. See "Room held for checks" in verification.md |
+| `QED_EXPORT_CHECKS` | unset (off) | Environment ids, separated by commas, in which QED checks submitted exports instead of compiling (ADR 0056). Unset or empty names none: the intake refuses every such request with `export_checks_off` and the worker starts no check loop. Name an environment only once ADR 0056's qualification gate passed for it and its reader, slots and kernels' export input are in the build. See "Checks of submitted exports" in verification.md |
+| `QED_EXPORT_CHECK_RUNS` | `4` | Checks of submitted exports one worker runs at once, 1 to 64. Only read while `QED_EXPORT_CHECKS` names an environment |
 | `QED_STEP_MEMORY_BY_ENVIRONMENT` | the measured table | What each step of a standalone source that imports nothing requests, by environment and role: `<environment>:<build\|export\|kernel>=<memory>,…` (512Mi to 64Gi each) replaces the measured table in `crates/qed-worker/src/step_memory.rs` (1Gi for each role in `v4.36.0-core` and `v4.33.1-core`; a request below `QED_STEP_MEMORY_MIN` is raised to it), `off` turns it off. Other runs, roles and environments keep `QED_STEP_MEMORY`. A step over its request runs once more at `QED_STEP_MEMORY`, then faults. See "Step memory by environment" in verification.md |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 25 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |

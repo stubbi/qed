@@ -76,6 +76,124 @@ pub struct SourceSubject {
     pub manifest_sha256: String,
 }
 
+/// A submitted export, checked without a build (ADR 0056; the run kind `export`). Only inputs: two
+/// checks of the same export with the same request have the same subject digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSubject {
+    /// The Lean module the export declares, as its header names it.
+    pub module: String,
+    /// The export as the client sent it (`sha256/<hex>` in the blob store).
+    pub submitted: crate::export_check::Stored,
+    /// QED's canonical form of the export's own declarations, which the counted kernels read.
+    pub canonical: CanonicalExport,
+    /// The source as the client sent it; shown to people, never read by a check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::export_check::Stored>,
+    /// The library modules the header imports, by name.
+    pub library_modules: Vec<String>,
+    /// The registry modules the header imports, by hash.
+    pub imports: Vec<crate::export_check::Import>,
+    /// The library the export is checked against, taken as given (ADR 0058).
+    pub library: ExportLibrary,
+    /// What the request asks of the export: a pair's target, a challenge's statements, or nothing
+    /// more than the module.
+    pub asks: crate::export_check::Subject,
+    /// The library constant's `closure_sha256` or the statement entry's `entry_sha256` that a pair's
+    /// target resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha256: Option<String>,
+    pub namespace: String,
+    pub visibility: crate::export_check::Visibility,
+}
+
+/// QED's canonical form of a submitted export (`qed.canonical-export/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalExport {
+    pub sha256: String,
+    pub bytes: u64,
+    pub form: String,
+}
+
+/// The library image a check of a submitted export rests on: its digest, the SHA-256 of its name
+/// table, and the basis `given`, never a replay (ADR 0056, decision 5; ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportLibrary {
+    pub image: String,
+    pub name_table_sha256: String,
+    pub basis: String,
+}
+
+/// The only basis of a check of a submitted export's library.
+pub const LIBRARY_GIVEN: &str = "given";
+
+/// How a check of a submitted export ran (ADR 0056, decisions 4, 10 and 12): what is not an input,
+/// so not in the subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportCheckRecord {
+    /// The check, as `export_checks.id`.
+    pub check: String,
+    /// Where the request came from: `rest`, `batch`, `mcp` or `cli`.
+    pub via: String,
+    /// The kernel time asked for: `check` (30 s of CPU per counted kernel) or `batch`.
+    pub kernel_time: String,
+    /// Every attempt of the counted kernels, in order; the last decided the run.
+    pub attempts: Vec<ExportAttempt>,
+    /// The advisory steps' mode: `full`, or `trimmed` while the backlog passed an hour.
+    pub advisory: String,
+    /// When the requester had the counted result: `at_seal` until the journal of ADR 0056
+    /// decision 5 is built.
+    pub counted_result: String,
+    /// For a known-declarations run: each entry it reused, with the run and kernel results that
+    /// accepted it. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reused: Vec<ReusedEntry>,
+}
+
+/// One attempt of a check's counted kernels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportAttempt {
+    pub number: u8,
+    /// `lane` (a warm slot) or `batch` (one-shot step pods).
+    pub path: String,
+    /// Why it ran on that path: `request`, `batch_item`, `no_slot`, `lane_fault` or
+    /// `lane_time_limit`.
+    pub why: String,
+    /// The CPU each counted kernel could use, in seconds.
+    pub cpu_limit_s: u64,
+    pub kernels: Vec<ExportKernel>,
+}
+
+/// How one counted kernel of an attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportKernel {
+    /// The step's name, `kernel:<name>`.
+    pub name: String,
+    /// `accepted`, `rejected`, `time_limit` or `fault`.
+    pub end: String,
+    pub cpu_ms: u64,
+    pub wall_ms: u64,
+    /// The slot pool it ran in, on the lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+/// An entry a known-declarations run reused, and the counted kernel results that accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusedEntry {
+    pub entry_sha256: String,
+    /// The verification whose counted kernels accepted it.
+    pub verification: String,
+    pub kernels: Vec<ReusedKernel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusedKernel {
+    pub kernel: String,
+    pub binary_sha256: String,
+    /// The `qed.kernel-build/v1` identity.
+    pub kernel_build_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub repo: String,
@@ -88,6 +206,7 @@ pub enum Subject {
     Pair(PairSubject),
     Project(ProjectSubject),
     Source(SourceSubject),
+    Export(ExportSubject),
 }
 
 impl Subject {
@@ -96,6 +215,7 @@ impl Subject {
             Subject::Pair(p) => &p.source,
             Subject::Project(p) => &p.source,
             Subject::Source(_) => "native",
+            Subject::Export(_) => "export",
         }
     }
 
@@ -104,6 +224,7 @@ impl Subject {
             Subject::Pair(p) => &p.external_id,
             Subject::Project(p) => &p.external_id,
             Subject::Source(s) => &s.revision_sha256,
+            Subject::Export(e) => &e.canonical.sha256,
         }
     }
 
@@ -306,6 +427,10 @@ pub struct Attestation {
     pub evidence: Evidence,
     pub claim: Claim,
     pub run: RunInfo,
+    /// How a check of a submitted export ran (the run kind `export`). Left out of every other
+    /// kind, so that earlier attestations keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_check: Option<ExportCheckRecord>,
     #[serde(default)]
     pub attestation_sha256: String,
 }
@@ -462,6 +587,7 @@ pub(crate) mod tests {
                 host: "local".into(),
                 limits: BTreeMap::new(),
             },
+            export_check: None,
             attestation_sha256: String::new(),
         }
     }

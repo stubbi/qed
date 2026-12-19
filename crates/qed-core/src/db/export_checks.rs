@@ -733,18 +733,25 @@ pub async fn end_claimed(
     if !jobs::lock_running(tx, claim.job, claim.worker, claim.locked_at).await? {
         return Ok(false);
     }
-    let owner: Option<Uuid> = sqlx::query_scalar(
-        "select owner_id from export_checks where id = $1 and job_id = $2 and state = 'started'
+    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select owner_id, run_id from export_checks where id = $1 and job_id = $2
+           and state = 'started'
          for update",
     )
     .bind(id)
     .bind(claim.job)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(owner) = owner else {
+    let Some((owner, run)) = row else {
         return Ok(false);
     };
     settle_in(tx, id, None).await?;
+    // A run that ends without a verification (a refusal after it opened, a fault) is abandoned.
+    if end.verification_id.is_none()
+        && let Some(run) = run
+    {
+        abandon_run(tx, run).await?;
+    }
     let code = match (&end.code, &end.reader_code) {
         (_, Some(reader)) => Some(reader.clone()),
         (Some(c), None) => Some(c.as_str().to_string()),
@@ -884,6 +891,177 @@ pub async fn expire_queued(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(ended.len() as u64)
 }
 
+/// Open the run of check `id` under `claim`: a `runs` row of kind `export` for its job, whose
+/// directory and step pods are `qed-run-<id>` (the reaper keeps them while it runs). A run an
+/// earlier claim left is abandoned first. `None` when the claim lost its job.
+pub async fn open_run(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    check: &Check,
+    subject_sha256: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    let mut tx = pool.begin().await?;
+    if !hold(&mut tx, claim).await? {
+        return Ok(None);
+    }
+    let held: Option<Option<Uuid>> = sqlx::query_scalar(
+        "select run_id from export_checks where id = $1 and job_id = $2 and state = 'started'
+         for update",
+    )
+    .bind(check.id)
+    .bind(claim.job)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(earlier) = held else {
+        return Ok(None);
+    };
+    if let Some(earlier) = earlier {
+        abandon_run(&mut tx, earlier).await?;
+    }
+    let r = &check.request;
+    let run: Uuid = sqlx::query_scalar(
+        "insert into runs (id, candidate_id, job_id, kind, environment_id, subject_sha256,
+                           owner_id, visibility)
+         values (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7) returning id",
+    )
+    .bind(r.candidate)
+    .bind(claim.job)
+    .bind(crate::export_check::RUN_KIND)
+    .bind(&r.environment)
+    .bind(subject_sha256)
+    .bind(check.owner)
+    .bind(r.visibility.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("update export_checks set run_id = $2, updated_at = now() where id = $1")
+        .bind(check.id)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(run))
+}
+
+async fn abandon_run(tx: &mut PgConnection, run: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update runs set state = 'abandoned', finished_at = now(), updated_at = now()
+         where id = $1 and state in ('running', 'suspended')",
+    )
+    .bind(run)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Record check `id`'s sealed attestation `a` as the verification of its run `run`, append it to
+/// the log, finish the run and end the check as `end` says, all in one transaction under `claim`.
+/// `None`, and nothing written, when the claim lost its job.
+pub async fn record(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    id: Uuid,
+    run: Uuid,
+    a: &crate::attestation::Attestation,
+    end: &End,
+) -> anyhow::Result<Option<Uuid>> {
+    use crate::attestation::Subject;
+    anyhow::ensure!(
+        a.check_seal(),
+        "the attestation of check {id} is not sealed"
+    );
+    let Subject::Export(subject) = &a.subject else {
+        anyhow::bail!("the attestation of check {id} is not of the kind export");
+    };
+    let mut tx = pool.begin().await?;
+    if !jobs::lock_running(&mut tx, claim.job, claim.worker, claim.locked_at).await? {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select owner_id, candidate_id from export_checks
+         where id = $1 and job_id = $2 and state = 'started' and run_id = $3",
+    )
+    .bind(id)
+    .bind(claim.job)
+    .bind(run)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((owner, candidate)) = row else {
+        return Ok(None);
+    };
+    let kernels: Vec<Value> = a
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                crate::run::StepKind::Kernel | crate::run::StepKind::Compare
+            )
+        })
+        .map(|s| {
+            json!({"name": s.name, "verdict": s.verdict.as_str(), "counts": s.counts,
+                "version": s.outputs.get("version"), "from": s.outputs.get("from"),
+                "seconds": s.wall_ms / 1000})
+        })
+        .collect();
+    let stats = json!({
+        "wall_ms": a.steps.iter().map(|s| s.wall_ms).sum::<u64>(),
+        "cpu_ms": a.steps.iter().map(|s| s.cpu_ms).sum::<u64>(),
+        "peak_memory_bytes": a.steps.iter().map(|s| s.peak_memory_bytes).max().unwrap_or(0),
+        "declarations": a.evidence.declarations.count,
+    });
+    let subject_sha256 = a.subject.digest()?;
+    let vid: Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, environment_id, verifier_version, started_at,
+                                    finished_at, result, reason, kernels, stats, attestation,
+                                    attestation_sha256, kind, runner, subject_sha256, run_id,
+                                    visibility, owner_id)
+         values ($1, $2, $3, $4::timestamptz, $5::timestamptz, $6, $7, $8, $9, $10, $11, $12, $13,
+                 $14, $15, $16, $17)
+         returning id",
+    )
+    .bind(candidate)
+    .bind(&a.environment.id)
+    .bind(&a.environment.verifier)
+    .bind(&a.run.started_at)
+    .bind(&a.run.finished_at)
+    .bind(a.claim.result.as_str())
+    .bind((!a.claim.reason.is_empty()).then(|| a.claim.reason.clone()))
+    .bind(Value::Array(kernels))
+    .bind(&stats)
+    .bind(serde_json::to_value(a)?)
+    .bind(&a.attestation_sha256)
+    .bind(crate::export_check::RUN_KIND)
+    .bind(&a.run.runner)
+    .bind(&subject_sha256)
+    .bind(run)
+    .bind(subject.visibility.as_str())
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    super::record::append_log(&mut tx, vid, &a.attestation_sha256).await?;
+    sqlx::query(
+        "update runs set state = 'finished', result = $2, verification_id = $3,
+                subject_sha256 = $4, finished_at = now(), updated_at = now()
+         where id = $1 and state = 'running'",
+    )
+    .bind(run)
+    .bind(a.claim.result.as_str())
+    .bind(vid)
+    .bind(&subject_sha256)
+    .execute(&mut *tx)
+    .await?;
+    let end = End {
+        run_id: Some(run),
+        verification_id: Some(vid),
+        ..end.clone()
+    };
+    if !end_claimed(&mut tx, claim, id, &end).await? {
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(vid))
+}
+
 /// End, as faults, the started checks whose job ended without ending them: a job that failed after
 /// its last attempt, or one finished by hand. Each settles its reservation in full and starts the
 /// account's queued checks. Says how many ended.
@@ -909,6 +1087,14 @@ pub async fn end_lost(pool: &PgPool) -> anyhow::Result<u64> {
             continue;
         }
         settle_in(&mut tx, id, None).await?;
+        let run: Option<Uuid> =
+            sqlx::query_scalar("select run_id from export_checks where id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if let Some(run) = run {
+            abandon_run(&mut tx, run).await?;
+        }
         sqlx::query(
             "update export_checks set state = 'ended', outcome = 'fault', code = 'fault',
                     reason = 'QED could not finish the check: its worker stopped too often or failed',

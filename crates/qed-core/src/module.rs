@@ -527,6 +527,7 @@ mod tests {
                 host: "h".into(),
                 limits: BTreeMap::new(),
             },
+            export_check: None,
             attestation_sha256: String::new(),
         }
         .seal()

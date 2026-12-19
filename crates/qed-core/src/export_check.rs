@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub mod budget;
 pub mod defects;
+pub mod reuse;
 pub mod rules;
 
 /// The kind of a run, a verification and a step plan of this path (`runs.kind`, `verifications.kind`).
