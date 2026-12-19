@@ -1844,11 +1844,7 @@ mod tests {
             )
         );
         // Roots done: the replay keeps nothing, and the job has the room.
-        app.library_replay
-            .as_ref()
-            .unwrap()
-            .pending
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        app.library_replay.as_ref().unwrap().roots_done();
         let (measured, reserved) =
             measure_room(&app, &kube, &mut reading, &room, Duration::from_secs(5)).await;
         assert_eq!(*lease.borrow(), crate::room::Lease::Within(1));

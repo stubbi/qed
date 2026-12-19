@@ -12,7 +12,13 @@ no attempt of its root, up to a cap of its own, and a root reads lean4lean's err
 reads qed-leanchecker's (decision 4). Amended again 14 Dec 2026: a root's kernel steps mount the
 root's empty `scratch` directory (decision 2), under `RULES` 3 (decision 3). Amended 15 Dec 2026:
 a root's step that the cluster's runtime ended with exit code 128 runs again as after a memory
-kill (decision 2), under `RULES` 4 (decision 3).
+kill (decision 2), under `RULES` 4 (decision 3). Amended 19 Dec 2026: a root's steps ask for the
+memory of its attempt, 10, 16 and 20 GiB by default, and a shared step no longer falls back to one
+process per target (decision 2); a root of several targets that runs out of memory or time is split
+into halves (decision 8); a root stuck on a fault no longer stops the other roots (decision 4); up
+to `QED_LIBRARY_REPLAY_RUNS` roots run at once, waits for room back off, and a replay in which no
+root ends for six hours no longer holds the queue (decisions 7 and 9); the status shows each root's
+step evidence and the worker's plan (decision 10). All under `RULES` 5 (decision 3).
 
 ## Context
 
@@ -88,25 +94,35 @@ Three facts follow.
      of v4.33.1-fc-9097e2f9 faulted before it ran: "the step names no path under
      /var/lib/qed/work" (14 Dec 2026). Local runs have no such check, so the roots had passed
      there.
-   - `check:modules` and each kernel step that uses all of the step memory (10 GiB) run once
-     more with 16 GiB, the most the LimitRange of namespace qed-verify allows a container
-     (`library_replay::ROOT_RETRY_MEMORY_BYTES`), before the step counts as a fault. The retry
-     shares the run's 20 GiB with the root's other kernel step and waits for it to end. A retry
-     the cluster has no room for is an interruption (decision 4). In `shared` mode the retry runs
-     inside the same executor call, before ADR 0026's fallback to one process per module, and
-     that fallback gets what is left of the step's 30 minutes after the 10 GiB attempt, the wait
-     and the 16 GiB attempt. With less left than the executor can enforce, no fallback runs and the
-     step is a fault. A step that ends with exit code 128, no signal, and no reason but `Error`
-     runs again in the same way (`local::RUNTIME_ERROR_EXIT`). runsc 20261012.0, which the
-     cluster runs under the systemd cgroup driver, reports a memory kill so, without `OOMKilled`
-     (google/gvisor#14905). The step's record says it ended with 128
-     (`earlier_attempt_runtime_error_exit_bytes`, `runtime_error_exit` in the fallback's
-     evidence), never that it ran out of memory, and a last attempt that ends so is a fault.
-     Root 18 may need it: in
-     `FormalConjectures.ErdosProblems.«231»` a `decide +kernel` proof over all 3^8 words made
-     both kernels grow past 5.1 GiB at 110 to 150 MiB per CPU-second, still growing when a
-     5.25 GiB limit ended them. Its peak is not measured. The kernels' commands and binaries stay
-     as they are.
+   - `check:modules` and each kernel step ask for the memory of the root's attempt
+     (`QED_LIBRARY_REPLAY_MEMORY`, one to three amounts, by default `10Gi,16Gi,20Gi` for the
+     first, second and third attempt; a shorter list repeats its last amount), bounded by the
+     run's memory and at least `QED_STEP_MEMORY_MIN`. The worker refuses to start with an amount above
+     `QED_RUN_MEMORY`: a root's steps share a run's volume on one node. A step that runs out of
+     its memory is a fault, and the root's next attempt asks for more. So is a step that ends
+     with exit code 128, no signal, and no reason but `Error` (`local::RUNTIME_ERROR_EXIT`):
+     runsc 20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory
+     kill so, without `OOMKilled` (google/gvisor#14905). The step's record says it ended with 128,
+     never that it ran out of memory. A kernel step in `shared` mode does not fall back to one
+     process per target (ADR 0026): within the 30 minutes left of the step that fallback could not
+     replay a root of 64 Formal Conjectures modules at 25 to 30 s each under gVisor, and it was
+     judged without its log. A root of several targets is split instead (decision 8).
+
+     From 14 to 19 Dec 2026 a step used all of the step memory (10 GiB) before it ran once more
+     with 16 GiB within the same attempt, and a shared step then fell back. Root
+     `FormalConjectures.ErdosProblems.«184»..FormalConjectures.ErdosProblems.«246»` (57 modules)
+     ended with 128 at 16 GiB on each of its three attempts (15 Dec 2026). Measured on 19 Dec 2026
+     on a GitHub runner, natively, without gVisor, with the production verifier image 2d769da4 and
+     environment image ab24a654 (branch `bench/fc-replay-memory`, run 50412326087): every module
+     of that root but `«231»` peaks at 5.7 to 6.2 GiB of resident memory, mostly the mapped
+     imports, in about 2.4 s; `«231»` peaks at 13.17 GiB in qed-leanchecker (76 s) and 12.80 GiB
+     in qed-lean4lean (69 s), and both exit 0. One shared process for all 57 modules peaks at
+     13.16 GiB (qed-leanchecker, 105 s) and 12.80 GiB (qed-lean4lean, 106 s). Under runsc the
+     same work went past 16 GiB, so gVisor adds more than 3 GiB here. 20 GiB, the run's memory in
+     production, fits one cpx52 node (22.3 GiB allocatable); the LimitRange of qed-verify allows
+     it from stubbi/cloud's change of 19 Dec 2026. Whether 20 GiB is enough under gVisor is not
+     measured yet; a root that still runs out at 20 GiB is split, and only `«231»`'s own root can
+     then be stuck. The kernels' commands and binaries stay as they are.
 3. **Binding.** A replay is keyed by the image's digest and `kernels_sha256`, the SHA-256 of
    `qed.library-replay-kernels/v1`: the profile's name, the toolchain and its Lean hash, the
    SHA-256 of `qed-modcheck`, each counted module kernel's descriptor (name, family, version,
@@ -120,11 +136,15 @@ Three facts follow.
    for the image to be replayed again. Version 4 runs a step that ended with exit code 128 again
    as after a memory kill (decision 2). Under version 3 the runtime ended the kernel step of root
    `FormalConjectures.ErdosProblems.«184»..`, which holds «231», with 128 on each of its three
-   attempts, and the replay ended there for good (15 Dec 2026). A row of `library_replays` is one
+   attempts, and the replay ended there for good (15 Dec 2026). Version 5 asks for each attempt's
+   memory, drops the shared fallback (decision 2) and splits roots (decision 8); under version 4
+   the same root ended with 128 at 16 GiB on each attempt. A row of `library_replays` is one
    root: image, kernels, root, the SHA-256 of its modules. Running a root again with the same key
-   reuses the row. Its record, `qed.library-replay/v2`, is in the blob store under its SHA-256. It
-   names the attempt it ends and how many runs of the root were cut off before it (decision 4),
-   so a sealed set shows how each root passed.
+   reuses the row. Its record, `qed.library-replay/v3`, is in the blob store under its SHA-256. It
+   names the attempt it ends, how many runs of the root were cut off before it (decision 4), and
+   the memory its steps asked for (`memory_bytes`), so a sealed set shows how each root passed.
+   The memory amounts are not part of the key: they decide how much a step may use, never what a
+   step that ends decides.
 4. **States.** A root ends `pass`, `fail` or `fault`. A pass or a fail is final (a trigger refuses
    changes), so a root fails only on a verdict its log shows (`pipeline::library_replay`):
    `qed-modcheck`'s refusal, or, from a kernel that exits 1, a `(kernel)` error other than the
@@ -166,16 +186,26 @@ Three facts follow.
    - its worker is killed, and the next takes the root over when the lease runs out, or, if the
      next replays the image under other kernels, puts the root back, so that the reaper frees
      the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
-   - the cluster has no room for a step's 16 GiB retry (decision 2), which the root would meet
-     again on its next run.
+   - the cluster has no room for a step's retry with more memory than it asked for, which the
+     root would meet again on its next run. Since 19 Dec 2026 a root's step asks for its attempt's
+     memory from the start (decision 2). When no node has the memory for a step that asks for
+     more than the step memory (the scheduler says `Insufficient memory`), the wait is such an
+     interruption, since no node may ever have that much free; once the root's interruptions are
+     used, the attempt ends as a fault for want of memory, with `refused_memory_bytes` and the
+     refused steps in its record, and a root of several targets is split (decision 8). A quota's
+     refusal, and a node's want of CPU, pods or volumes, stay waits for room, whatever the step
+     asked for. A crash beside a refusal is the step's own fault, and the root is not split for
+     it.
 
    Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
    (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
    uses an attempt, and a root whose worker stops on its last attempt ends as a fault. A stop the
    worker was told of, or saw under other kernels, never uses an attempt, and still counts. A root
    that itself stops the worker therefore ends in a recorded fault after 43 runs. Each of those
-   runs ends in a worker restart, and each restart abandons the worker's other runs, at most two
-   while the replay holds a run's room; each abandoned verify job uses one of its five attempts.
+   runs ends in a worker restart, and each restart abandons the worker's other runs: the other
+   roots it runs, each an interruption of its own, and its verify jobs. From stubbi/qed#310 on, a
+   verify job's lost lease is an interruption too and uses no attempt for the job's first 20
+   (`db::jobs::MAX_INTERRUPTIONS`), and letting a held job go never uses one.
 
    The cap is a backstop for worker restarts, whose cause is not known yet. Restarts did not end
    the replays of 13 to 15 Dec 2026. Under `RULES` 1 and 2 every kernel step of a root faulted
@@ -189,10 +219,19 @@ Three facts follow.
    minutes root 18 reaches it 1 time in 7. So a replay with roots of that length waits for the
    restarts' cause to be fixed, and runs with `shared` roots of a few minutes (decision 6).
 
-   A failed root stops the replay: no run in the image can list. So does a root that
-   faulted on each of its three attempts, since no set can cover the plan without it: the replay
-   ends without a set, no other root runs, and the job loops leave it no room. Its rows stay, and
-   a later plan whose roots coincide (another `N` or mode) reuses them.
+   A failed root stops the replay: no run in the image can list, no other root runs, and the job
+   loops leave it no room. A root that faulted on each of its three attempts and is not split
+   (decision 8) is stuck: no set can cover the plan without it under this key, so the held verify
+   jobs run without one (decision 7). Since 19 Dec 2026 the other roots still run, so that one
+   pass finds every root that does not pass instead of one per key; before, the replay ended
+   there. Its rows stay, and a later plan whose roots coincide (another `N` or mode) reuses them.
+
+   Each wait for room since a root's last record doubles the one before, from a minute up to 15
+   minutes (`db::library_replay::MAX_ROOM_WAIT_SECS`), and the record starts the waits again. A
+   wait at the step memory uses no attempt however often it comes: a full cluster says nothing
+   about the root, and turning waits into faults would let a busy day make a root stuck for good.
+   What bounds the cost of waiting is decision 7: a replay in which no root ends for six hours
+   holds no job, and holds room only for the roots that run (decision 9).
 
    A root that failed wrongly, by a fault in a kernel, in `qed-modcheck` or in QED's own rules,
    keeps its row and its record, which show what ran. No command changes a root's verdict or runs
@@ -213,21 +252,78 @@ Three facts follow.
    database holds that set and no root of the replay failed.
 6. **Off until asked.** `QED_LIBRARY_REPLAY` is off. Set to
    `<environment>:<image-sha256>:<per-module|shared>:<modules-per-root>`, it replays that one
-   admitted image, one root at a time, each as a run of its own: step pods under gVisor in
-   `qed-verify`, with the step limit and the run memory of a run, and a step memory of 10 GiB
-   that a root's step may raise to 16 GiB once (decision 2). While roots are left the job loops
-   lease one run fewer, so the replay does not wait behind the verification queue. Naming the digest
+   admitted image, up to `QED_LIBRARY_REPLAY_RUNS` roots at a time (decision 9), each as a run of
+   its own: step pods under gVisor in `qed-verify`, with the step limit and the run memory of a
+   run, and the memory of the root's attempt (decision 2). While roots can run the job loops lease
+   that many runs fewer, so the replay does not wait behind the verification queue. Naming the digest
    keeps a newly admitted image from being replayed before stubbi/cloud asks for it. Runs name a
    sealed set whether or not the setting is on.
-7. **The queue waits for the replay.** While roots are left, none failed and no set is sealed, a
+7. **The queue waits for the replay.** While the replay is pending (roots are left, none failed or
+   is stuck, no set is sealed, and a root ended within the last six hours), a
    verify job whose run would take its compiled modules from the image is put back before its run
    begins, without using an attempt (`db::library_replay::hold_job`). A run there would name no
    replay and list nothing, and would have to run again to list. The job and its queued candidate
-   say why. When the set is sealed, or the replay ends without one (a failed root, or a root that
-   faulted on each attempt, decision 4), the worker makes those jobs due
-   at once (`release_holds`). A held job is claimed again after six hours at most and held again
-   while the replay goes on. A worker that runs no replay of its environment lets it go when it
-   starts. Jobs of other environments run as before.
+   say why. When the set is sealed, a root fails or is stuck (decision 4), or the replay stalls
+   (no root ended with a record for six hours since the last did, since the first row of the plan
+   was written, and since the worker's loop began or last wrote a record), the worker makes those
+   jobs due at once (`release_holds`). The clock reads the rows of the plan's roots and of the
+   roots split into them, not another plan's under the same key; a `fail` of any plan under the
+   key stops the replay, since `seal` refuses a set while one exists. A worker whose loop begins
+   while the plan is in use (a worker wrote it within ten minutes under the same mode and bound,
+   as before a restart or a release) goes on with the clock that plan shows: the last root that
+   ended, or its first row. Only after a longer stop, or under a new plan, does the clock begin at
+   the worker's start; otherwise each release would give a replay in which no root ends six more
+   hours of held jobs. A stalled replay
+   goes on, and holds jobs again once a root ends. A held job is claimed again after six hours at
+   most and held again while the replay is pending. A worker that runs no replay of its
+   environment lets it go when it starts. Jobs of other environments run as before.
+8. **A root that runs out of memory or time is split** (19 Dec 2026). A root of several targets is
+   replaced in the plan by its two halves (`library_replay::halves`) when its last attempt faulted
+   only for want of memory or time (every step that faulted ran out of memory, ended with exit
+   code 128, or reached its time limit, and none rejected; `RootEvidence::resource_fault`), and
+   it has no attempt left, its steps already had the most an attempt may have, or a step reached
+   its time limit, which more memory does not lift. The halves are its targets in order, cut where
+   the two sides hold the nearest to half of its modules, each named as `split` names a root. The
+   split is recorded once (`library_replay_splits`, `migrations/0435_library_replay_resilience.sql`);
+   the worker computes the halves again from the root (`library_replay::expand`), and a half may
+   be split in turn. The split root's row stays a fault. Only a fail stands in the way of a set,
+   so passing halves cover its modules, and every module still needs exit 0 from both counted
+   kernels under the same key. A root of one target is never split: a kernel target is a prefix
+   (ADR 0022), so no name replays part of its modules. It is stuck after its three attempts, with
+   why (`its one module cannot be split`). For the root of 15 Dec 2026 the split does not help
+   `«231»` itself, which needs its memory alone, but its 56 other modules pass in their halves at
+   their first attempt instead of running again with it.
+9. **Roots run side by side** (19 Dec 2026). `QED_LIBRARY_REPLAY_RUNS` (1 by default, at most 32)
+   roots run at once, each a task of the replay loop with a run of its own, the same attempts,
+   interruptions and splits as one root alone, and a run's room each. The loop claims while fewer
+   rows run under a lease than that many, counting its own tasks too, so one worker never runs
+   more. The job loops leave the replay one run of room for each root that runs or could run now
+   (no row yet, waiting for room, or a fault past its backoff), up to that many; none while every
+   root left waits out a fault's backoff, and none once a set is sealed or a root failed. While
+   no root ended for six hours (the stall clock of decision 7), stuck or not, only the roots that
+   run hold room, so a root that waits for a node with its memory free does not hold the queue's
+   room for every environment. A root this
+   worker's task still runs is not claimed again by it, though its lease ran out. A panic in a
+   root's task goes on up the replay loop, which stops the worker as a panic in any of its loops
+   does; the task's lease renewal ends with it, and the next worker takes the root over once the
+   lease runs out. At one
+   root at a time the replay of the pinned image takes 16 to 38 hours; with `k` roots at once it
+   takes about `1/k` of that, while `k` runs' room is held back from the queue. A `k` at or above
+   the runs the namespace's ResourceQuota admits leaves verify jobs of other environments no room
+   until the set is sealed, and roots past the quota wait for room. Production raises the quota
+   with `k`: the cluster autoscaler adds up to 16 cpx52 nodes. On stop the loop claims nothing more and waits for its roots, which a cancel puts back.
+10. **The status says where the replay stands** (19 Dec 2026). The worker writes its plan for the
+    image on each pass of its loop (`library_replay_plans`): the state (`pending`, `stalled`,
+    `stuck`, `failed`, `sealed`), the roots after splits, how many were split and are left, the
+    stuck roots with why, the runs at once, the memory of each attempt, when the replay started
+    and when a root last ended. `GET /api/v1/status` shows it with the verify jobs held for the
+    replay and, for each root that has not passed, its module count, waits for room, when it may
+    run again, whether it was split or is stuck, and what its last record says of each step that
+    ran: verdict, exit code and signal, wall time, the peak memory where the executor measured it,
+    what ended a fault (memory, exit 128, time), and for each run in the cluster its memory limit
+    and how its container ended (`library_replay::RootEvidence`). No log, path, node or URL is
+    shown. The gauges `qed_library_replay_stuck{environment,root}` and
+    `qed_library_replay_pending_seconds{environment}` say the same to the alerts.
 
 ## What the replay takes as given
 
@@ -263,10 +359,17 @@ elaborates; no kernel check in QED reads it.
   38 hours of the replay (decision 7). The other two runs' room serves jobs of other
   environments, and is idle when there are none. A pair that ran during the replay would name no
   set and run again to list; held, it runs once, after the set is sealed, and lists. Running
-  several roots at once in the idle room would shorten the pause; that waits for one root's time
-  and memory under gVisor to be measured.
+  several roots at once (decision 9) shortens the pause in proportion, once the quota has room
+  for them.
 - A run recorded before the set exists names none and stays unlisted. Its listing needs a
-  re-verification after the set is sealed.
+  re-verification after the set is sealed. The worker does not queue those runs again by itself
+  when the set is sealed (considered 19 Dec 2026). A verification batch item shows the state and
+  verdict of its own job and that job's latest run: running that job again would turn finished
+  items back to `queued` under clients that already read them, a change to ADR 0045's contract,
+  and a new job of the candidate would list in the registry but leave the item, and the
+  publication that the seal decides again (`requeue_waiting`), on the old run. Which runs to
+  repeat, and at what pace beside the queue, is a decision of its own. Holding the jobs (decision
+  7) keeps most such runs from happening; for the rest the way is a resubmission.
 - Any change to a counted kernel binary, to `qed-modcheck`, to a counted kernel's descriptor or to
   the profile's name is a new replay of the whole image, and the queue in the image waits for it
   (decision 7). A run recorded meanwhile, such as the daily sample sweep's re-run of a listed

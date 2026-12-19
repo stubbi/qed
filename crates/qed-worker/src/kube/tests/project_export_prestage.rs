@@ -74,6 +74,7 @@ impl Fixture {
             simulate: None,
             after_batch: None,
             ends_128: Mutex::default(),
+            no_room_above: Mutex::default(),
         });
         let mut settings = spec::test_settings(&work);
         settings.stage_codec = codec;

@@ -190,6 +190,160 @@ fn generated_libraries_split_correctly() {
     }
 }
 
+/// A root's halves keep every property of a root [`check`] asks for: they cover its modules
+/// exactly, each half's targets replay exactly its modules, and each is named as `split` names a
+/// root. The cut leaves the two sides as near to half of the modules as the targets allow.
+fn check_halves(all: &[String], root: &Root) -> Option<[Root; 2]> {
+    let got = halves(root)?;
+    let mut seen: Vec<&String> = got.iter().flat_map(|h| &h.modules).collect();
+    seen.sort();
+    assert_eq!(seen, root.modules.iter().collect::<Vec<_>>(), "{root:?}");
+    let mut targets: Vec<&String> = got.iter().flat_map(|h| &h.targets).collect();
+    assert_eq!(targets.len(), root.targets.len());
+    targets.dedup();
+    assert_eq!(targets, root.targets.iter().collect::<Vec<_>>(), "in order");
+    for h in &got {
+        assert!(h.declares_nothing.is_none() && !h.targets.is_empty());
+        assert!(h.modules.windows(2).all(|w| w[0] < w[1]), "{h:?} sorted");
+        let mut replayed: Vec<&String> = h.targets.iter().flat_map(|t| under(all, t)).collect();
+        replayed.sort();
+        assert_eq!(replayed, h.modules.iter().collect::<Vec<_>>(), "{}", h.root);
+        match h.targets.as_slice() {
+            [one] => assert_eq!(&h.root, one),
+            [first, .., last] => assert_eq!(h.root, format!("{first}..{last}")),
+            [] => unreachable!(),
+        }
+    }
+    // No other cut between targets is nearer to half.
+    let sizes: Vec<usize> = root.targets.iter().map(|t| under(all, t).len()).collect();
+    let off = |cut: usize| (2 * sizes[..cut].iter().sum::<usize>()).abs_diff(root.modules.len());
+    let chosen = got[0].targets.len();
+    assert!(
+        (1..sizes.len()).all(|cut| off(chosen) <= off(cut)),
+        "{sizes:?}: cut at {chosen}"
+    );
+    Some(got)
+}
+
+/// The Formal Conjectures shape of the root that ran out of memory on 15 Dec 2026: a root of
+/// consecutive leaf modules in a directory too large for one root, one of them with a module
+/// under it. It splits in two near-equal halves, and those in turn, down to roots of one target.
+#[test]
+fn a_root_of_several_targets_splits_into_halves() {
+    let mut modules = names(&["FC.Erdos.«231».Variants"]);
+    modules.extend((100..300).map(|n| format!("FC.Erdos.«{n}»")));
+    modules.sort();
+    let roots = check(&modules, 64);
+    let root = roots
+        .iter()
+        .find(|r| r.modules.contains(&"FC.Erdos.«231»".to_string()))
+        .unwrap();
+    assert!(root.targets.len() > 32, "{root:?}");
+    let [a, b] = check_halves(&modules, root).expect("halves");
+    assert!(
+        a.modules.len().abs_diff(b.modules.len()) <= 2,
+        "{a:?} {b:?}"
+    );
+    // Each half splits again, until a root has one target.
+    let mut left = vec![a, b];
+    let mut singles = 0;
+    while let Some(r) = left.pop() {
+        match check_halves(&modules, &r) {
+            Some([x, y]) => left.extend([x, y]),
+            None => {
+                assert_eq!(r.targets.len(), 1, "{r:?}");
+                singles += 1;
+            }
+        }
+    }
+    assert_eq!(singles, root.targets.len());
+    // `«231»` with the module under it is one target: a kernel target is a prefix, so no name
+    // replays one of its two modules alone.
+    let t231 = split(&modules, 2)
+        .into_iter()
+        .find(|r| r.targets == ["FC.Erdos.«231»"])
+        .expect("its own root");
+    assert_eq!(t231.modules.len(), 2);
+    assert!(halves(&t231).is_none());
+}
+
+#[test]
+fn a_root_of_one_target_or_an_umbrella_has_no_halves() {
+    let modules = names(&["A", "A.X", "A.Y", "B"]);
+    let roots = check(&modules, 1);
+    let umbrella = roots.iter().find(|r| r.root == "=A").unwrap();
+    assert!(halves(umbrella).is_none());
+    let one = roots.iter().find(|r| r.root == "A.X").unwrap();
+    assert!(halves(one).is_none());
+    let whole = &check(&modules, 3)[0];
+    assert_eq!(whole.targets, names(&["A"]));
+    assert!(halves(whole).is_none(), "{whole:?}");
+    // A root whose targets do not cover its modules exactly is none `split` made.
+    let mut odd = check(&modules, 100).remove(0);
+    odd.modules.push("C".into());
+    assert!(halves(&odd).is_none());
+}
+
+/// Generated trees: every root of several targets has halves that keep the plan's properties.
+#[test]
+fn generated_roots_split_into_halves_correctly() {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut split_some = 0;
+    for _ in 0..200 {
+        let mut modules = Vec::new();
+        for _ in 0..(1 + next(80)) {
+            let depth = 1 + next(3);
+            let name: Vec<String> = (0..depth).map(|_| format!("P{}", next(6))).collect();
+            modules.push(name.join("."));
+        }
+        modules.sort();
+        modules.dedup();
+        let max = 1 + next(30) as usize;
+        for root in check(&modules, max) {
+            match check_halves(&modules, &root) {
+                Some(_) => split_some += 1,
+                None => assert!(root.targets.len() < 2, "{root:?}"),
+            }
+        }
+    }
+    assert!(split_some > 50, "{split_some}");
+}
+
+/// A plan with split roots: each is replaced by its halves where it stood, a split half by its
+/// own, and every module stays in exactly one root.
+#[test]
+fn a_plan_expands_its_split_roots_in_place() {
+    let modules: Vec<String> = (0..12).map(|n| format!("M.N{n:02}")).collect();
+    let plan = check(&modules, 4);
+    assert_eq!(plan.len(), 3);
+    let key = |r: &Root| (r.root.clone(), r.modules_sha256());
+    assert_eq!(expand(&plan, &BTreeSet::new()), plan, "nothing split");
+    let [a, b] = halves(&plan[1]).unwrap();
+    let [aa, ab] = halves(&a).unwrap();
+    let splits = BTreeSet::from([key(&plan[1]), key(&a)]);
+    let got = expand(&plan, &splits);
+    assert_eq!(
+        got,
+        vec![plan[0].clone(), aa, ab, b, plan[2].clone()],
+        "in the plan's order"
+    );
+    let mut seen: Vec<&String> = got.iter().flat_map(|r| &r.modules).collect();
+    seen.sort();
+    assert_eq!(seen, modules.iter().collect::<Vec<_>>());
+    // A split recorded for a root of one target, or for modules that are not the root's, changes
+    // nothing.
+    let single = check(&modules, 1);
+    let odd = BTreeSet::from([key(&single[0]), (plan[0].root.clone(), "0".repeat(64))]);
+    assert_eq!(expand(&single, &odd), single);
+    assert_eq!(expand(&plan, &odd), plan);
+}
+
 fn touch(p: &Path) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, b"x").unwrap();
