@@ -71,8 +71,13 @@ What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-w
   expression; it stops at the first limit of decision 1 the bytes pass (16 MiB, 1 MiB a line,
   20,000 new declarations, 256 imports, expressions nested deeper than 16,384 levels, JSON nested
   deeper than 32 levels), before it reads further;
-- an account streams one upload at a time, within 120 s, and two at most stream in one site
-  process, the MCP tool's inline export included; an account uploads at most its bytes a day;
+- an account streams as many uploads at once as its `export_uploads_at_once` (1 by default), two
+  at most stream in one site process, the MCP tool's inline export included, and an upload waits
+  up to 5 s for both; an upload takes at most 120 s and sends at least 256 KiB in every 5 s, and
+  one QED stops reading for either, or that breaks off, is charged its declared length (16 MiB
+  without one) against the account's bytes a day, so holding a slot is never free; an account
+  uploads at most its bytes a day, each check's source counted the first time the account sends
+  it;
 - it refuses a body that starts like a compiled module (`olean`), and a request with any field it
   does not know, so no compiled file reaches QED by this path;
 - it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
@@ -84,8 +89,15 @@ names an export its own account uploaded, and every limit of decision 1 is appli
 the export with the registry closure of its imports, summed from the sizes each registry module
 recorded (`db::registry_entries::closure`). Its namespace must be its account's: the first part is
 the account's name, and no other account holds the namespace in the registry
-(`namespace_not_owned`), so a check cannot bind names where another account's do. The source is
-stored for display once the check is made, and never compiled or read by any step. The worker then reads the stored export again with QED's reader, resolves every
+(`namespace_not_owned`), so a check cannot bind names where another account's do. Its `module` is
+the one the export's header names (`module_mismatch`), as the record and the reuse key name it. A
+pair's target entry is read in the scope the check is made in, as its imports are: a statement
+entry the account may see (`target_unknown`, `target_not_statement`). The source is stored for
+display once the check is made, once per account by its SHA-256 (`check_sources`), and never
+compiled or read by any step; it stays in the blob store, which deletes nothing, because a sealed
+check's record names it and its page shows it. The check is made and recorded, with its
+`Idempotency-Key` or its batch item, in a task of its own, so a client that goes away mid-request
+leaves nothing half done. The worker then reads the stored export again with QED's reader, resolves every
 name against the library's name table and the registry, and has the counted kernels check the
 declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
 submitted and say that QED checked the export, never that it compiled the source.

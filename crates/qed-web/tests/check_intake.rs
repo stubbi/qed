@@ -14,6 +14,7 @@ use qed_core::db::account_limits::Limit;
 use qed_core::db::native;
 use qed_core::export_check::Serving;
 use qed_web::checks::Checks;
+use qed_web::checks::Floor;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -1020,40 +1021,82 @@ fn held(
     }))
 }
 
+/// No floor: a held upload keeps its slot until released or its deadline.
+const NO_FLOOR: Floor = Floor {
+    window: Duration::from_secs(60),
+    bytes: 0,
+};
+
+/// Set `owner`'s `export_uploads_at_once`, as QED's owner does in `account_limits`.
+async fn set_uploads_at_once(pool: &sqlx::PgPool, owner: Uuid, n: i32) {
+    sqlx::query(
+        "insert into account_limits (account_id, export_uploads_at_once) values ($1, $2)
+         on conflict (account_id) do update set export_uploads_at_once = $2",
+    )
+    .bind(owner)
+    .bind(n)
+    .execute(pool)
+    .await
+    .expect("uploads at once");
+}
+
+/// A held upload of `bytes` by `auth`, running until `release`; returns once it started.
+async fn holding(
+    site: &Site,
+    auth: &str,
+    bytes: &[u8],
+) -> (
+    tokio::task::JoinHandle<common::Resp>,
+    Arc<tokio::sync::Notify>,
+) {
+    let (started, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let app = App {
+        router: site.app.router.clone(),
+    };
+    let (sha256, auth) = (sha(bytes), auth.to_string());
+    let body = held(
+        Bytes::from(bytes.to_vec()),
+        started.clone(),
+        release.clone(),
+    );
+    let task = tokio::spawn(async move { put_stream(&app, &auth, &sha256, body).await });
+    started.notified().await;
+    (task, release)
+}
+
 #[tokio::test]
-async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_deadline() {
+async fn an_account_uploads_as_many_at_once_as_its_limit_and_waits_for_its_own_slot() {
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
     let site = site_with(&db.pool, true, |c| {
         c.uploads = Arc::new(tokio::sync::Semaphore::new(1));
-        c.upload_wait = Duration::from_millis(200);
+        c.upload_wait = Duration::from_millis(300);
+        c.upload_floor = NO_FLOOR;
     })
     .await;
-    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
     let (bob, _) = token(&db.pool, "bob", "b").await;
-    let slow = export("slow").into_bytes();
-    let (started, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    let holder = {
-        let app = App {
-            router: site.app.router.clone(),
-        };
-        let (sha256, alice) = (sha(&slow), alice.clone());
-        let body = held(Bytes::from(slow.clone()), started.clone(), release.clone());
-        tokio::spawn(async move { put_stream(&app, &alice, &sha256, body).await })
-    };
-    started.notified().await;
+    let (holder, release) = holding(&site, &alice, export("slow").as_bytes()).await;
 
-    // The same account again, by upload and by MCP: busy at once.
+    // The same account again, by upload and by MCP: it waits for its own slot, then is told when
+    // the upload in its way likely ends, here its deadline, as it gave no length.
     let other = export("other").into_bytes();
+    let t = Instant::now();
     let r = put(&site.app, &alice, &other).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert_eq!(code(&r), "uploads_busy");
-    assert!(r.headers.contains_key("retry-after"));
+    assert!(
+        t.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        t.elapsed()
+    );
+    let retry: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry >= 60, "Retry-After {retry}");
     let mut arguments = check(&sha(&other), "alice/mcp-1");
     arguments["export"] = json!(export("other"));
     arguments.as_object_mut().unwrap().remove("export_sha256");
@@ -1067,7 +1110,7 @@ async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_dead
     let r = put(&site.app, &bob, &other).await;
     assert_eq!(code(&r), "uploads_busy", "{}", r.body);
     assert!(
-        t.elapsed() >= Duration::from_millis(150),
+        t.elapsed() >= Duration::from_millis(250),
         "{:?}",
         t.elapsed()
     );
@@ -1084,8 +1127,59 @@ async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_dead
         StatusCode::CREATED
     );
 
-    // A sender that stops sending loses its slot at the deadline, long before the idle timeout.
-    let site = reopen(&site, |c| c.upload_deadline = Duration::from_millis(300)).await;
+    // The account's slot frees within the wait: the next upload goes on.
+    let (holder, release) = holding(&site, &alice, export("slow-2").as_bytes()).await;
+    let next = {
+        let app = App {
+            router: site.app.router.clone(),
+        };
+        let alice = alice.clone();
+        tokio::spawn(async move { put(&app, &alice, export("next").as_bytes()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.notify_one();
+    assert_eq!(holder.await.unwrap().status, StatusCode::CREATED);
+    let next = next.await.unwrap();
+    assert_eq!(next.status, StatusCode::CREATED, "{}", next.body);
+
+    // Raised to 2: two at once; a third waits, then is told to come back.
+    let site = reopen(&site, |c| {
+        c.uploads = Arc::new(tokio::sync::Semaphore::new(4));
+        c.upload_wait = Duration::from_millis(300);
+        c.upload_floor = NO_FLOOR;
+    })
+    .await;
+    set_uploads_at_once(&db.pool, alice_id, 2).await;
+    let (one, release_one) = holding(&site, &alice, export("one").as_bytes()).await;
+    let (two, release_two) = holding(&site, &alice, export("two").as_bytes()).await;
+    let r = put(&site.app, &alice, export("three").as_bytes()).await;
+    assert_eq!(code(&r), "uploads_busy", "{}", r.body);
+    assert!(r.body.contains("2 exports"), "{}", r.body);
+    release_one.notify_one();
+    release_two.notify_one();
+    assert_eq!(one.await.unwrap().status, StatusCode::CREATED);
+    assert_eq!(two.await.unwrap().status, StatusCode::CREATED);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_slow_or_stuck_upload_loses_its_slot_and_is_charged() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    // An upload must send 64 KiB every 200 ms; a held one sends a few hundred bytes, then nothing.
+    let site = site_with(&db.pool, true, |c| {
+        c.upload_floor = Floor {
+            window: Duration::from_millis(200),
+            bytes: 64 << 10,
+        };
+    })
+    .await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    let small = export("small").into_bytes();
+    let day = i64::from(16 << 20) + 4 * small.len() as i64;
+    set_limits(&db.pool, alice_id, &[(Limit::UploadBytesPerDay, day)]).await;
     let stuck = export("stuck").into_bytes();
     let (started, never) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -1100,13 +1194,53 @@ async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_dead
     )
     .await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.body);
-    assert_eq!(code(&r), "upload_timeout");
-    assert!(r.body.contains("took longer"), "{}", r.body);
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-    assert_eq!(
-        put(&site.app, &alice, &stuck).await.status,
-        StatusCode::CREATED
+    assert_eq!(code(&r), "upload_too_slow");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    // Charged 16 MiB, as it gave no length, which leaves the day too little for the next upload.
+    let charged: Vec<(i64, String)> =
+        sqlx::query_as("select bytes, reason from check_upload_charges where owner_id = $1")
+            .bind(alice_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(charged, vec![(16 << 20, "upload_too_slow".to_string())]);
+    let r = put(
+        &site.app,
+        &alice,
+        export(&"x".repeat(8 * small.len())).as_bytes(),
+    )
+    .await;
+    assert_eq!(code(&r), "upload_budget", "{}", r.body);
+
+    // A sender that keeps a slow pace but passes the deadline loses its slot too, and is charged
+    // the length it gave.
+    let site = reopen(&site, |c| {
+        c.upload_floor = NO_FLOOR;
+        c.upload_deadline = Duration::from_millis(300);
+    })
+    .await;
+    let (bob, bob_id) = token(&db.pool, "bob", "b").await;
+    let (started, never) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
     );
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/exports/{}", sha(&stuck)))
+        .header("host", "qedsquare.com")
+        .header("authorization", &bob)
+        .header("content-length", "100000")
+        .body(held(Bytes::from(stuck.clone()), started, never))
+        .unwrap();
+    let response = site.app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let charged: Vec<(i64, String)> =
+        sqlx::query_as("select bytes, reason from check_upload_charges where owner_id = $1")
+            .bind(bob_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(charged, vec![(100_000, "upload_timeout".to_string())]);
     db.drop().await;
 }
 
@@ -1245,6 +1379,25 @@ async fn the_sweep_removes_unused_uploads_and_old_keys() {
         .execute(&db.pool)
         .await
         .unwrap();
+    // The check's source row and a stopped upload's charge, a week old, go too; a charge of today
+    // stays.
+    sqlx::query("update check_sources set created_at = now() - interval '8 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let alice_id: Uuid = sqlx::query_scalar("select owner_id from check_sources")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into check_upload_charges (owner_id, bytes, reason, created_at)
+         values ($1, 10, 'upload_too_slow', now() - interval '8 days'),
+                ($1, 10, 'upload_too_slow', now())",
+    )
+    .bind(alice_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     // As the site runs it, with the site's privileges.
     let web = common::web_pool(&db.pool).await;
     let swept = qed_core::db::checks::sweep(&web).await.unwrap();
@@ -1252,7 +1405,9 @@ async fn the_sweep_removes_unused_uploads_and_old_keys() {
         swept,
         qed_core::db::checks::Swept {
             exports: 1,
-            requests: 1
+            requests: 1,
+            sources: 1,
+            charges: 1,
         }
     );
     let left: Vec<String> = sqlx::query_scalar("select sha256 from check_exports order by sha256")
@@ -1304,6 +1459,7 @@ async fn two_sends_of_one_batch_make_one_check_per_item() {
         qed_web::config::Config::for_tests("unused"),
     );
     st.checks = site.checks();
+    let st = Arc::new(st);
     let (a, b) = tokio::join!(
         qed_web::checks::make_batch_checks(&st, owner, id),
         qed_web::checks::make_batch_checks(&st, owner, id),
@@ -1535,13 +1691,30 @@ async fn an_accounts_checks_are_read_by_an_index() {
 }
 
 /// What a run of `owner` registered, as the worker records it after a pass: a sealed verification,
-/// the namespace, a module of `entries` entries (the first with two names) and its `made` check.
-/// Returns the verification and the module's key.
+/// the namespace, a module of `entries` entries numbered from `from` (the first with two names),
+/// statement entries when `statement`, and its `made` check. Returns the verification and the
+/// module's key.
 async fn registered(
     pool: &sqlx::PgPool,
     owner: Uuid,
     namespace: &str,
     entries: i32,
+) -> (Uuid, String) {
+    registered_with(pool, owner, namespace, 0, entries, false).await
+}
+
+/// The hash of entry `n` of [`registered`].
+fn entry_key(n: i32) -> String {
+    format!("{n:064x}")
+}
+
+async fn registered_with(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    namespace: &str,
+    from: i32,
+    entries: i32,
+    statement: bool,
 ) -> (Uuid, String) {
     let v: Uuid = sqlx::query_scalar(
         "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
@@ -1549,7 +1722,7 @@ async fn registered(
          values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'export', 'private', $2)
          returning id",
     )
-    .bind("f".repeat(64))
+    .bind(sha(format!("run {namespace}").as_bytes()))
     .bind(owner)
     .fetch_one(pool)
     .await
@@ -1562,7 +1735,7 @@ async fn registered(
     .fetch_one(pool)
     .await
     .expect("namespace");
-    let key = "d".repeat(64);
+    let key = sha(format!("module {namespace}").as_bytes());
     let m: i64 = sqlx::query_scalar(
         "insert into registry_modules (module_sha256, environment_id, image_digest, lean_module,
              imports, namespace_id, owner_id, visibility, own_bytes, own_lines, own_declarations,
@@ -1578,7 +1751,7 @@ async fn registered(
     .bind(owner)
     .bind(i64::from(entries))
     .bind(v)
-    .bind("f".repeat(64))
+    .bind(sha(format!("run {namespace}").as_bytes()))
     .fetch_one(pool)
     .await
     .expect("module");
@@ -1587,12 +1760,12 @@ async fn registered(
              insert into registry_entries (entry_sha256, scope_owner, environment_id, kind, levels,
                  form, lines, lines_sha256, entry_refs, closure_sha256, axioms, statement, copy)
              select lpad(to_hex(g), 64, '0'), $1, $2, 'theorem', '{}', 'qed.entry/v1', 'x',
-                    repeat('a', 64), '{}', repeat('b', 64), '{}', false, false
-             from generate_series(0, $4 - 1) g
+                    repeat('a', 64), '{}', repeat('b', 64), '{}', $6, false
+             from generate_series($5, $5 + $4 - 1) g
              returning id, entry_sha256
          ), listed as (
              insert into registry_module_entries (module_id, position, entry_id)
-             select $3, ('x' || right(entry_sha256, 8))::bit(32)::int, id from e
+             select $3, ('x' || right(entry_sha256, 8))::bit(32)::int - $5, id from e
          )
          insert into registry_constants (entry_id, position, name, kind, type_sha256)
          select id, 0, 'Sol.t' || ('x' || right(entry_sha256, 8))::bit(32)::int, 'theorem',
@@ -1606,6 +1779,8 @@ async fn registered(
     .bind(ENV)
     .bind(m)
     .bind(entries)
+    .bind(from)
+    .bind(statement)
     .execute(pool)
     .await
     .expect("entries");
@@ -1713,6 +1888,32 @@ async fn an_ended_check_names_the_module_and_entries_it_registered() {
     assert_eq!(listed[1]["names"], json!(["Sol.t1"]));
     assert_eq!(listed[0]["kind"], "theorem");
     assert_eq!(listed[0]["statement"], false);
+    // A check of an export is private until Work 9: no address of its verification, which would
+    // answer 404.
+    assert!(one.get("verification_url").is_none(), "{one}");
+
+    // Another account's check that names this run (as no real one can) reads none of its
+    // private module.
+    let (bob, _) = token(&db.pool, "bob", "b").await;
+    assert_eq!(
+        put(&site.app, &bob, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let theirs = post(&site.app, &bob, &check(&sha(&bytes), "bob/run-1")).await;
+    let theirs = body(&theirs)["id"].as_str().unwrap().to_string();
+    end(&db.pool, &theirs, "pass", Some(v)).await;
+    let r = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{theirs}"),
+            &[("authorization", &bob)],
+            None,
+        )
+        .await;
+    let other = body(&r);
+    assert!(other["registry_module"].is_null(), "{other}");
+    assert_eq!(other["entries"], json!([]));
 
     let r = site
         .app
@@ -1760,5 +1961,207 @@ async fn an_ended_check_names_the_module_and_entries_it_registered() {
         qed_core::db::checks::ENTRIES_LISTED as usize
     );
     assert_eq!(item["entries"][0]["entry_sha256"], "0".repeat(64));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_request_dropped_after_its_check_is_made_still_records_it() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let hold = Arc::new(qed_web::checks::Pause::default());
+    let site = site_with(&db.pool, true, |c| {
+        c.pause_after_create = Some(hold.clone())
+    })
+    .await;
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    // A keyed request, dropped once its check is made, before the key records it.
+    let request = check(&sha(&bytes), "alice/pr-1");
+    let sent = {
+        let app = App {
+            router: site.app.router.clone(),
+        };
+        let (alice, request) = (alice.clone(), request.clone());
+        tokio::spawn(async move { post_keyed(&app, &alice, "k-1", &request).await })
+    };
+    hold.reached.notified().await;
+    sent.abort();
+    assert!(sent.await.is_err_and(|e| e.is_cancelled()));
+    hold.release.add_permits(1000);
+    // The key still records the check: the same request again answers it, and makes none.
+    let mut again = None;
+    for _ in 0..50 {
+        let r = post_keyed(&site.app, &alice, "k-1", &request).await;
+        if r.status == StatusCode::OK {
+            again = Some(r);
+            break;
+        }
+        assert_eq!(code(&r), "check_in_progress", "{}", r.body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "the key never recorded its check");
+    assert_eq!(count(&db.pool, "export_checks").await, 1);
+
+    // A batch dropped once its first item's check is made: every item is made and settled.
+    let (client_auth, _) = client(&db.pool, "c").await;
+    assert_eq!(
+        put(&site.app, &client_auth, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let hold_batch = Arc::new(qed_web::checks::Pause::default());
+    let site = reopen(&site, |c| c.pause_after_create = Some(hold_batch.clone())).await;
+    let sent = {
+        let app = App {
+            router: site.app.router.clone(),
+        };
+        let (auth, request) = (
+            client_auth.clone(),
+            batch(vec![item("a", &sha(&bytes)), item("b", &sha(&bytes))]),
+        );
+        tokio::spawn(async move { send(&app, &auth, &request).await })
+    };
+    hold_batch.reached.notified().await;
+    sent.abort();
+    assert!(sent.await.is_err_and(|e| e.is_cancelled()));
+    hold_batch.release.add_permits(1000);
+    let mut settled = 0i64;
+    for _ in 0..50 {
+        settled = sqlx::query_scalar(
+            "select count(*) from verification_batch_checks where settled_at is not null",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if settled == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(settled, 2);
+    assert_eq!(count(&db.pool, "export_checks").await, 3);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_check_names_the_module_its_export_was_made_of_and_a_target_it_may_see() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    let (_, bob_id) = token(&db.pool, "bob", "b").await;
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    // The header names Submission.
+    let mut other = check(&sha(&bytes), "alice/pr-1");
+    other["module"] = json!("Other");
+    let r = post(&site.app, &alice, &other).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(code(&r), "module_mismatch");
+
+    let pair = |hash: &str| {
+        let mut p = check(&sha(&bytes), "alice/pr-2");
+        p["target"] = json!({"entry": hash});
+        p["expected_names"] = json!(["OMA.solution"]);
+        p
+    };
+    // An entry QED does not hold, and another account's private statement entry: the same answer.
+    let r = post(&site.app, &alice, &pair(&entry_key(7))).await;
+    assert_eq!(code(&r), "target_unknown", "{}", r.body);
+    registered_with(&db.pool, bob_id, "bob/run-1", 100, 1, true).await;
+    let r = post(&site.app, &alice, &pair(&entry_key(100))).await;
+    assert_eq!(code(&r), "target_unknown", "{}", r.body);
+    // The account's own entry that is no statement entry.
+    registered_with(&db.pool, alice_id, "alice/run-1", 200, 1, false).await;
+    let r = post(&site.app, &alice, &pair(&entry_key(200))).await;
+    assert_eq!(code(&r), "target_not_statement", "{}", r.body);
+    assert_eq!(count(&db.pool, "export_checks").await, 0);
+    // Its own statement entry.
+    registered_with(&db.pool, alice_id, "alice/run-2", 300, 1, true).await;
+    let r = post(&site.app, &alice, &pair(&entry_key(300))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_idempotency_key_belongs_to_the_account_that_sent_it() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let (bob, _) = token(&db.pool, "bob", "b").await;
+    let bytes = export("t").into_bytes();
+    for auth in [&alice, &bob] {
+        assert_eq!(
+            put(&site.app, auth, &bytes).await.status,
+            StatusCode::CREATED
+        );
+    }
+    let request = check(&sha(&bytes), "alice/pr-1");
+    let first = post_keyed(&site.app, &alice, "shared", &request).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    let first = body(&first)["id"].as_str().unwrap().to_string();
+    // Bob with Alice's key and her very request: never her check; her namespace is hers.
+    let r = post_keyed(&site.app, &bob, "shared", &request).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(code(&r), "namespace_not_owned");
+    // With his own namespace, the key makes his own check.
+    let r = post_keyed(&site.app, &bob, "shared", &check(&sha(&bytes), "bob/pr-1")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_ne!(body(&r)["id"].as_str().unwrap(), first);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_checks_source_counts_against_the_days_bytes_once() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    let bytes = export("t").into_bytes();
+    let source = "theorem t : True := trivial".to_string();
+    let bigger = format!("{source}\n-- {}", "x".repeat(1000));
+    // Room for the export, the source and a little more, never for the bigger source.
+    let day = (bytes.len() + source.len() + 100) as i64;
+    set_limits(&db.pool, alice_id, &[(Limit::UploadBytesPerDay, day)]).await;
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let with = |namespace: &str, text: &str| {
+        let mut c = check(&sha(&bytes), namespace);
+        c["source"] = json!(text);
+        c
+    };
+    let r = post(&site.app, &alice, &with("alice/pr-1", &source)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    // The same source again adds nothing.
+    let r = post(&site.app, &alice, &with("alice/pr-2", &source)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let r = post(&site.app, &alice, &with("alice/pr-3", &bigger)).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_eq!(code(&r), "upload_budget");
+    let sources: Vec<i64> =
+        sqlx::query_scalar("select bytes from check_sources where owner_id = $1")
+            .bind(alice_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(sources, vec![source.len() as i64]);
+    assert_eq!(count(&db.pool, "export_checks").await, 2);
     db.drop().await;
 }

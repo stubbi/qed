@@ -503,7 +503,7 @@ pub fn document(origin: &str) -> Value {
             "put": {
                 "tags": ["checks"], "operationId": "uploadExport",
                 "summary": "Upload a delta export you compiled, to be checked",
-                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends one upload at a time, within 120 s, and up to its upload_bytes_per_day (1 GiB by default, upload_budget; GET /api/v1/account/limits). QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
+                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends as many uploads at once as its export_uploads_at_once (1 by default), each within 120 s and at least 256 KiB in every 5 s, and up to its upload_bytes_per_day (1 GiB by default, upload_budget; GET /api/v1/account/limits). An upload QED stops reading for its time or pace, or that breaks off, counts its Content-Length, or 16 MiB without one, against that budget. QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
                 "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
                 "parameters": [path_param("sha256", "SHA-256 of the export's bytes, 64 lowercase hexadecimal digits")],
                 "requestBody": {"required": true, "content": {"application/x-ndjson": {"schema": {"type": "string"}}}},
@@ -511,10 +511,10 @@ pub fn document(origin: &str) -> Value {
                                           "200": json_body("Already uploaded by this account", export_reply.clone()),
                                           "401": err("A current QED access token or verification client credential is required"),
                                           "403": err("QED takes no checks of submitted exports (export_checks_off)"),
-                                          "408": err("The upload sent nothing for 30 s, or took longer than 120 s (upload_timeout)"),
+                                          "408": err("The upload took longer than 120 s (upload_timeout) or sent less than 256 KiB in 5 s (upload_too_slow); it counts against the account's bytes a day"),
                                           "413": err("Over a limit while it streamed (export_too_large, export_line_too_long)"),
                                           "422": err("Not an export QED takes: export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
-                                          "429": err("This account is sending another upload, or QED reads as many as it can (uploads_busy, with Retry-After); the account's API requests a minute or upload bytes a day are used (rate_limited, upload_budget)"),
+                                          "429": err("This account sends as many uploads as it may at once, or QED reads as many as it can, for 5 s (uploads_busy, with Retry-After the seconds until a slot likely frees); the account's API requests a minute or upload bytes a day are used (rate_limited, upload_budget)"),
                                           "503": err("QED could not store the upload")}))
             },
             "get": {
@@ -543,8 +543,8 @@ pub fn document(origin: &str) -> Value {
                                           "403": err("QED takes no checks of submitted exports in this environment (export_checks_off), or the namespace belongs to another account (namespace_not_owned)"),
                                           "409": err("A request with this Idempotency-Key is making its check now (check_in_progress)"),
                                           "413": err("The source is over 256 KiB (source_too_large)"),
-                                          "422": err("export_not_uploaded, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
-                                          "429": err("The account used its check requests for this window, or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
+                                          "422": err("export_not_uploaded, module_mismatch, target_unknown, target_not_statement, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
+                                          "429": err("The account used its check requests for this window, a new source passes its upload bytes a day (upload_budget), or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
                                           "503": err("An active defect record affects the environment (environment_defect), or the database did not answer")}))
             },
             "get": {

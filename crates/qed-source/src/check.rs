@@ -1184,6 +1184,29 @@ mod tests {
         assert!(serde_json::from_value::<CheckRequest>(v).is_err());
     }
 
+    /// #355's review: a pair whose `statements` hold its own target would let the reader's pin take
+    /// `OMA.solution := sorry` as the target's proof. A request is a pair or a challenge, never
+    /// both, so it is refused before anything is read.
+    #[test]
+    fn a_request_whose_statements_hold_its_own_target_is_refused() {
+        for target in [
+            serde_json::json!({"constant": "OMA.solution"}),
+            serde_json::json!({"entry": "c".repeat(64)}),
+        ] {
+            let mut v = serde_json::to_value(request()).unwrap();
+            v["target"] = target;
+            v["statements"] = serde_json::json!(["OMA.solution"]);
+            let r: CheckRequest = serde_json::from_value(v).unwrap();
+            let refused = r.validate().unwrap_err();
+            assert_eq!(refused.code, "invalid_check");
+            assert!(
+                refused.message.contains("never both"),
+                "{}",
+                refused.message
+            );
+        }
+    }
+
     #[test]
     fn invalid_requests_say_which_field() {
         type Change = Box<dyn Fn(&mut CheckRequest)>;

@@ -450,16 +450,94 @@ pub async fn namespace(
     })
 }
 
-/// The bytes of the exports the account uploaded in the last day.
+/// The bytes `owner` used of its daily upload budget: exports uploaded, sources new to the account
+/// and uploads charged because QED stopped reading them, all in the last day.
 pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
     let bytes: i64 = sqlx::query_scalar(
-        "select coalesce(sum(bytes), 0)::bigint from check_exports
-         where owner_id = $1 and uploaded_at > now() - interval '1 day'",
+        "select (select coalesce(sum(bytes), 0) from check_exports
+                  where owner_id = $1 and uploaded_at > now() - interval '1 day')
+              + (select coalesce(sum(bytes), 0) from check_sources
+                  where owner_id = $1 and created_at > now() - interval '1 day')
+              + (select coalesce(sum(bytes), 0) from check_upload_charges
+                  where owner_id = $1 and created_at > now() - interval '1 day')",
     )
     .bind(owner)
     .fetch_one(pool)
     .await?;
     Ok(bytes.max(0) as u64)
+}
+
+/// Whether `owner` has sent the source `sha256` before, so it adds nothing to the budget.
+pub async fn source_known(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from check_sources where owner_id = $1 and sha256 = $2)",
+    )
+    .bind(owner)
+    .bind(sha256)
+    .fetch_one(pool)
+    .await
+}
+
+/// Record that a check of `owner` stores the source `source`. True when it is new to the account,
+/// so the caller stores its bytes; false when the account sent it before.
+pub async fn record_source(
+    pool: &PgPool,
+    owner: Uuid,
+    source: &Stored,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "insert into check_sources (owner_id, sha256, bytes) values ($1, $2, $3)
+         on conflict (owner_id, sha256) do nothing",
+    )
+    .bind(owner)
+    .bind(&source.sha256)
+    .bind(source.bytes as i64)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Forget a source whose bytes could not be stored, so the next check that sends it stores them.
+pub async fn forget_source(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from check_sources where owner_id = $1 and sha256 = $2")
+        .bind(owner)
+        .bind(sha256)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Charge `owner` `bytes` of its daily upload budget for an upload QED stopped reading, and why:
+/// `upload_too_slow`, `upload_timeout` or `upload_broken`.
+pub async fn charge_upload(
+    pool: &PgPool,
+    owner: Uuid,
+    bytes: u64,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("insert into check_upload_charges (owner_id, bytes, reason) values ($1, $2, $3)")
+        .bind(owner)
+        .bind(bytes.clamp(1, qed_source::check::MAX_EXPORT_BYTES) as i64)
+        .bind(reason)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// How many exports `owner` may upload at once to one site process: its `export_uploads_at_once`
+/// in `account_limits`, else its plan's (1 on `default`).
+pub async fn uploads_at_once(pool: &PgPool, owner: Uuid) -> Result<usize, sqlx::Error> {
+    let n: i32 = sqlx::query_scalar(&format!(
+        "select coalesce(a.export_uploads_at_once, p.export_uploads_at_once)
+         from (select $1::uuid as id) x
+         left join account_limits a on a.account_id = x.id
+         join limit_plans p on p.name = coalesce(a.plan, '{}')",
+        super::account_limits::DEFAULT_PLAN
+    ))
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    Ok(n.max(1) as usize)
 }
 
 /// How long an upload no check used, and a check request's idempotency key, are kept.
@@ -470,6 +548,8 @@ pub const RETENTION_DAYS: i32 = 7;
 pub struct Swept {
     pub exports: u64,
     pub requests: u64,
+    pub sources: u64,
+    pub charges: u64,
 }
 
 /// Remove uploads older than [`RETENTION_DAYS`] that no check and no pending batch item names, and
@@ -497,7 +577,29 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(Swept { exports, requests })
+    // Only the last day counts against the budget, and a source older than the rows counts once
+    // more if sent again. The bytes stay in the blob store, which deletes nothing: a sealed check's
+    // record names its source and its page shows it.
+    let sources = sqlx::query(
+        "delete from check_sources where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let charges = sqlx::query(
+        "delete from check_upload_charges where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(Swept {
+        exports,
+        requests,
+        sources,
+        charges,
+    })
 }
 
 /// What an `Idempotency-Key` on `POST /api/v1/checks` found.

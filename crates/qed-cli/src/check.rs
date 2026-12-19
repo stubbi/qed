@@ -25,6 +25,14 @@ const POLL: Duration = Duration::from_secs(2);
 /// How often a request QED answered as busy is sent again, waiting 1, 2, 4, … s (or what QED's
 /// `Retry-After` says, at most 30 s) in between.
 const BUSY_TRIES: u32 = 7;
+/// The longest the CLI waits between two tries: as long as an upload may take on QED's side.
+const MAX_PAUSE: Duration = Duration::from_secs(120);
+
+/// How long to wait before the next try: the server's `Retry-After` or the CLI's own backoff,
+/// whichever is longer, at most [`MAX_PAUSE`].
+fn pause(retry_after: Option<Duration>, backoff: Duration) -> Duration {
+    retry_after.unwrap_or_default().max(backoff).min(MAX_PAUSE)
+}
 
 #[derive(Args, Debug, Default)]
 pub(crate) struct CheckArgs {
@@ -206,10 +214,14 @@ fn print(server: &str, check: &Value) -> Result<()> {
         "Check {id}: {state}{}",
         outcome.map(|o| format!(", {o}")).unwrap_or_default()
     );
-    if let Some(v) = check["verification_id"].as_str() {
+    println!(
+        "Status: {}/api/v1/checks/{id}",
+        server.trim_end_matches('/')
+    );
+    if let Some(module) = check["registry_module"]["module_sha256"].as_str() {
         println!(
-            "Verification: {}/api/v1/verifications/{v}",
-            server.trim_end_matches('/')
+            "Registered: module {module}, {} entries",
+            check["registry_module"]["entry_count"]
         );
     }
     if let Some(reason) = check["reason"].as_str() {
@@ -258,7 +270,7 @@ async fn retry_busy(build: impl Fn() -> reqwest::RequestBuilder) -> Result<Value
         if !busy {
             return refusal(status, &error);
         }
-        let pause = after.unwrap_or(wait).min(Duration::from_secs(30));
+        let pause = pause(after, wait);
         eprintln!(
             "QED is busy ({code}); trying again in {} s",
             pause.as_secs()
@@ -521,5 +533,16 @@ mod tests {
         let err = retry_busy(|| client.get(&url)).await.unwrap_err();
         assert!(err.to_string().contains("slow down"), "{err}");
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A short Retry-After never cuts the backoff short, and a long one is waited out, up to the
+    /// longest an upload may take.
+    #[test]
+    fn the_cli_waits_the_longer_of_retry_after_and_its_backoff() {
+        let s = Duration::from_secs;
+        assert_eq!(pause(Some(s(2)), s(8)), s(8));
+        assert_eq!(pause(Some(s(20)), s(1)), s(20));
+        assert_eq!(pause(None, s(4)), s(4));
+        assert_eq!(pause(Some(s(500)), s(1)), MAX_PAUSE);
     }
 }

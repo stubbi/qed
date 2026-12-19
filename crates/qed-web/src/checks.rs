@@ -14,8 +14,9 @@
 //! Everything is off unless `QED_EXPORT_CHECKS` names the environment: requests then end with
 //! `export_checks_off` and nothing is recorded.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +38,8 @@ use qed_source::check::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{ApiError, ApiQuery};
@@ -49,19 +51,33 @@ use qed_core::db::account_limits::{Limit as AccountLimit, Limits as AccountLimit
 /// Uploads one process streams at once. Each holds at most one line of the export (1 MiB) and its
 /// parsed values (`MAX_LINE_VALUES`, a few MiB), the depth of each expression (4 bytes each), and
 /// what the blob store needs to send it, at most the export (16 MiB): two keep the site's 256 MiB
-/// well clear. Each account streams one upload at a time.
+/// well clear. Each account streams as many at once as its `export_uploads_at_once` allows (1 by
+/// default).
 pub const UPLOADS: usize = 2;
-/// How long an upload may send nothing before QED stops reading it.
-pub const UPLOAD_IDLE: Duration = Duration::from_secs(30);
 /// How long a whole upload may take: 16 MiB at 140 KB a second. Well under the proxy's 600 s, so
 /// a slow sender frees its slot.
 pub const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
-/// How long an upload waits for one of the process's slots before it is told to come back.
+/// How long an upload waits for one of its account's slots and one of the process's before it is
+/// told to come back.
 pub const UPLOAD_WAIT: Duration = Duration::from_secs(5);
+/// The slowest upload QED keeps reading: at least [`Floor::bytes`] in every [`Floor::window`], so a
+/// slow sender loses its slot within seconds. 256 KiB in 5 s; the last, shorter window of an
+/// upload needs nothing.
+pub const UPLOAD_FLOOR: Floor = Floor {
+    window: Duration::from_secs(5),
+    bytes: 256 << 10,
+};
 /// The body of `POST /api/v1/checks`: the source (256 KiB) as JSON escapes it, and the rest.
 pub const MAX_REQUEST_BYTES: usize = 2 << 20;
 /// Sources of one batch stored at once.
 const SOURCE_PUTS: usize = 8;
+
+/// The least an upload must send in each window of its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Floor {
+    pub window: Duration,
+    pub bytes: u64,
+}
 
 fn per_minute(name: &'static str, limit: u32) -> Limit {
     Limit {
@@ -81,11 +97,40 @@ pub struct Checks {
     pub staging: PathBuf,
     /// The process's upload slots ([`UPLOADS`]).
     pub uploads: Arc<Semaphore>,
-    /// The accounts streaming an upload in this process, one each.
-    pub uploading: Arc<Mutex<HashSet<Uuid>>>,
-    /// [`UPLOAD_WAIT`] and [`UPLOAD_DEADLINE`]; tests shorten them.
+    /// The uploads this process reads, by account.
+    pub uploading: Arc<Uploads>,
+    /// [`UPLOAD_WAIT`], [`UPLOAD_DEADLINE`] and [`UPLOAD_FLOOR`]; tests change them.
     pub upload_wait: Duration,
     pub upload_deadline: Duration,
+    pub upload_floor: Floor,
+    /// Tests only: where a check made waits after its creation, before it is recorded, to show
+    /// that a request dropped then still records it.
+    pub pause_after_create: Option<Arc<Pause>>,
+}
+
+/// A point a test holds the intake at: `reached` each time it gets there, then it waits for a
+/// permit of `release`.
+pub struct Pause {
+    pub reached: Notify,
+    pub release: Semaphore,
+}
+
+impl Default for Pause {
+    fn default() -> Pause {
+        Pause {
+            reached: Notify::new(),
+            release: Semaphore::new(0),
+        }
+    }
+}
+
+async fn pause(st: &AppState) {
+    if let Some(p) = &st.checks.pause_after_create {
+        p.reached.notify_one();
+        if let Ok(permit) = p.release.acquire().await {
+            permit.forget();
+        }
+    }
 }
 
 impl Default for Checks {
@@ -102,9 +147,11 @@ impl Checks {
             store: None,
             staging: std::env::temp_dir(),
             uploads: Arc::new(Semaphore::new(UPLOADS)),
-            uploading: Arc::new(Mutex::new(HashSet::new())),
+            uploading: Arc::new(Uploads::default()),
             upload_wait: UPLOAD_WAIT,
             upload_deadline: UPLOAD_DEADLINE,
+            upload_floor: UPLOAD_FLOOR,
+            pause_after_create: None,
         }
     }
 
@@ -325,67 +372,175 @@ pub fn read(state: &AppState) -> Result<(), ApiError> {
     }
 }
 
-/// One of the process's upload slots, and the account's one upload at a time, until dropped.
-pub struct Slot {
-    _permit: OwnedSemaphorePermit,
-    _account: Uploading,
+/// The uploads a process reads: whose, since when, how long each said it is and how much of it
+/// came, so that a busy answer can say when a slot is likely to free.
+#[derive(Default)]
+pub struct Uploads {
+    table: Mutex<HashMap<u64, Upload>>,
+    next: AtomicU64,
+    freed: Notify,
 }
 
-struct Uploading {
-    set: Arc<Mutex<HashSet<Uuid>>>,
+struct Upload {
     owner: Uuid,
+    started: Instant,
+    declared: Option<u64>,
+    read: Arc<AtomicU64>,
 }
 
-impl Drop for Uploading {
-    fn drop(&mut self) {
-        self.set
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.owner);
+impl Uploads {
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Upload>> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-fn uploads_busy(message: &str) -> ApiError {
+/// When an upload that `read` of `declared` bytes in `elapsed` is likely to end: at the rate it
+/// has kept, and at its `deadline` at the latest, or then when it said no length.
+pub fn ends_in(
+    elapsed: Duration,
+    declared: Option<u64>,
+    read: u64,
+    deadline: Duration,
+) -> Duration {
+    let latest = deadline.saturating_sub(elapsed);
+    match declared {
+        Some(total) if read > 0 && total >= read => {
+            let projected = elapsed.mul_f64(total as f64 / read as f64);
+            projected.saturating_sub(elapsed).min(latest)
+        }
+        _ => latest,
+    }
+}
+
+/// The seconds until the first of `uploads` likely ends, at least 1: the `Retry-After` of a busy
+/// answer.
+fn retry_after<'a>(
+    uploads: impl Iterator<Item = &'a Upload>,
+    deadline: Duration,
+    now: Instant,
+) -> u64 {
+    uploads
+        .map(|u| {
+            ends_in(
+                now.saturating_duration_since(u.started),
+                u.declared,
+                u.read.load(Ordering::Relaxed),
+                deadline,
+            )
+        })
+        .min()
+        .map_or(1, |d| d.as_secs_f64().ceil() as u64)
+        .max(1)
+}
+
+/// One of the account's upload slots and one of the process's, until dropped.
+pub struct Slot {
+    _permit: OwnedSemaphorePermit,
+    entry: Entry,
+}
+
+impl Slot {
+    /// The count of bytes read, which a busy answer reads to say when this upload ends.
+    fn progress(&self) -> &AtomicU64 {
+        &self.entry.read
+    }
+}
+
+struct Entry {
+    uploads: Arc<Uploads>,
+    id: u64,
+    read: Arc<AtomicU64>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.uploads.table().remove(&self.id);
+        self.uploads.freed.notify_waiters();
+    }
+}
+
+fn uploads_busy(message: String, retry: u64) -> ApiError {
     let mut e = ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
         "uploads_busy",
         message,
-        "Send the upload again in a few seconds.",
+        "Send the upload again after Retry-After seconds.",
     );
-    e.header("retry-after", "2".into());
+    e.header("retry-after", retry.to_string());
     e
 }
 
-/// Take a slot for an upload of `owner`'s: at once if the account streams nothing else here, and
-/// within [`UPLOAD_WAIT`] for one of the process's [`UPLOADS`].
-pub async fn slot(st: &AppState, owner: Uuid) -> Result<Slot, ApiError> {
-    let account = {
-        let mut set = st
-            .checks
-            .uploading
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !set.insert(owner) {
+/// Take a slot for an upload of `owner`'s that says it is `declared` bytes long: one of the
+/// account's `export_uploads_at_once` in this process (1 by default) and one of the process's
+/// [`UPLOADS`], waiting up to [`UPLOAD_WAIT`] for both. Busy answers say when a slot likely frees.
+pub async fn slot(st: &AppState, owner: Uuid, declared: Option<u64>) -> Result<Slot, ApiError> {
+    let at_once = db::uploads_at_once(&st.db, owner).await?;
+    let uploads = &st.checks.uploading;
+    let deadline = st.checks.upload_deadline;
+    let give_up = Instant::now() + st.checks.upload_wait;
+    let entry = loop {
+        let freed = uploads.freed.notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        let retry = {
+            let mut table = uploads.table();
+            if table.values().filter(|u| u.owner == owner).count() < at_once {
+                let id = uploads.next.fetch_add(1, Ordering::Relaxed);
+                let read = Arc::new(AtomicU64::new(0));
+                table.insert(
+                    id,
+                    Upload {
+                        owner,
+                        started: Instant::now(),
+                        declared,
+                        read: read.clone(),
+                    },
+                );
+                break Entry {
+                    uploads: uploads.clone(),
+                    id,
+                    read,
+                };
+            }
+            retry_after(
+                table.values().filter(|u| u.owner == owner),
+                deadline,
+                Instant::now(),
+            )
+        };
+        if tokio::time::timeout_at(give_up, freed).await.is_err() {
             return Err(uploads_busy(
-                "This account is sending another export to QED now; it sends one at a time.",
+                format!(
+                    "This account is sending {at_once} export{} to QED now, as many as it may at once.",
+                    if at_once == 1 { "" } else { "s" }
+                ),
+                retry,
             ));
         }
-        Uploading {
-            set: st.checks.uploading.clone(),
-            owner,
-        }
     };
-    let permit = tokio::time::timeout(
-        st.checks.upload_wait,
-        st.checks.uploads.clone().acquire_owned(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| uploads_busy("QED is reading as many exports as it can at once."))?;
+    let permit =
+        match tokio::time::timeout_at(give_up, st.checks.uploads.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                let retry = {
+                    let table = uploads.table();
+                    retry_after(
+                        table
+                            .values()
+                            .filter(|u| !Arc::ptr_eq(&u.read, &entry.read)),
+                        deadline,
+                        Instant::now(),
+                    )
+                };
+                return Err(uploads_busy(
+                    "QED is reading as many exports as it can at once.".into(),
+                    retry,
+                ));
+            }
+        };
     Ok(Slot {
         _permit: permit,
-        _account: account,
+        entry,
     })
 }
 
@@ -489,21 +644,36 @@ pub async fn put_export(
         return Err(refused(rules::too_large()));
     }
     let left = budget(&st, owner.id, declared.unwrap_or(0)).await?;
-    let _slot = slot(&st, owner.id).await?;
+    let slot = slot(&st, owner.id, declared).await?;
     let deadline = st.checks.upload_deadline;
-    let (summary, file) = tokio::time::timeout(
+    let received = tokio::time::timeout(
         deadline,
-        receive(&st.checks.staging, request, left),
+        receive(
+            &st.checks.staging,
+            request,
+            left,
+            st.checks.upload_floor,
+            slot.progress(),
+        ),
     )
-    .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            "upload_timeout",
-            format!("The upload took longer than {} s.", deadline.as_secs()),
-            "Send the export again from a faster connection; 16 MiB must arrive within the time.",
-        )
-    })??;
+    .await;
+    let (summary, file) = match received {
+        Ok(Ok(received)) => received,
+        Ok(Err(Failed::Refused(e))) => return Err(e),
+        Ok(Err(Failed::Stopped(e, reason))) => {
+            charge(&st, owner.id, declared, reason).await;
+            return Err(e);
+        }
+        Err(_) => {
+            charge(&st, owner.id, declared, "upload_timeout").await;
+            return Err(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                format!("The upload took longer than {} s.", deadline.as_secs()),
+                "Send the export again from a faster connection; 16 MiB must arrive within the time. The upload counted against this account's bytes a day.",
+            ));
+        }
+    };
     if summary.sha256 != sha256 {
         return Err(ApiError::bad_request(
             format!(
@@ -570,7 +740,7 @@ pub async fn upload_inline(
     }
     budget(st, owner.id, export.len() as u64).await?;
     // The same slot as an upload: the scan parses a line at a time, and one at once per account.
-    let _slot = slot(st, owner.id).await?;
+    let _slot = slot(st, owner.id, Some(export.len() as u64)).await?;
     let mut scanner = Scanner::new();
     scanner.feed(export.as_bytes()).map_err(refused)?;
     let summary = scanner.finish().map_err(refused)?;
@@ -595,13 +765,38 @@ pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<Check
     Ok(reply(check))
 }
 
+/// Why an upload was not taken: refused for what it is, or stopped for how it came, which is
+/// charged against the account's budget ([`charge`]) with the reason.
+enum Failed {
+    Refused(ApiError),
+    Stopped(ApiError, &'static str),
+}
+
+impl From<ApiError> for Failed {
+    fn from(e: ApiError) -> Failed {
+        Failed::Refused(e)
+    }
+}
+
+/// Charge `owner` for an upload QED stopped reading: its declared length, or 16 MiB without one,
+/// so holding a slot with a slow or broken upload is never free.
+async fn charge(st: &AppState, owner: Uuid, declared: Option<u64>, reason: &str) {
+    let bytes = declared.unwrap_or(MAX_EXPORT_BYTES);
+    if let Err(e) = db::charge_upload(&st.db, owner, bytes, reason).await {
+        tracing::error!(%owner, error = %e, "charging a stopped upload failed");
+    }
+}
+
 /// Read an upload into a staging file through the scanner, which refuses it at the first limit,
-/// and at `budget` bytes, what the account may still upload today.
+/// and at `budget` bytes, what the account may still upload today. An upload that sends less than
+/// `floor.bytes` in any `floor.window` is stopped, and `progress` counts the bytes read.
 async fn receive(
     staging: &std::path::Path,
     request: Request,
     budget: u64,
-) -> Result<(ExportSummary, tempfile::NamedTempFile), ApiError> {
+    floor: Floor,
+    progress: &AtomicU64,
+) -> Result<(ExportSummary, tempfile::NamedTempFile), Failed> {
     let unavailable = |e: std::io::Error| {
         tracing::error!(error = %e, "staging an upload failed");
         ApiError::unavailable(
@@ -617,35 +812,56 @@ async fn receive(
     let mut scanner = Scanner::new();
     let mut body = request.into_body().into_data_stream();
     let mut read = 0u64;
+    let mut window_end = Instant::now() + floor.window;
+    let mut in_window = 0u64;
     loop {
-        let next = tokio::time::timeout(UPLOAD_IDLE, body.next())
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "upload_timeout",
-                    format!("The upload sent nothing for {} s.", UPLOAD_IDLE.as_secs()),
-                    "Send the export again in one request.",
-                )
-            })?;
+        while Instant::now() >= window_end {
+            if in_window < floor.bytes {
+                return Err(Failed::Stopped(
+                    ApiError::new(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "upload_too_slow",
+                        format!(
+                            "The upload sent {in_window} bytes in {} s; QED reads an upload that sends at least {} bytes every {} s.",
+                            floor.window.as_secs_f64(),
+                            floor.bytes,
+                            floor.window.as_secs_f64()
+                        ),
+                        "Send the export again in one request from a faster connection. The upload counted against this account's bytes a day.",
+                    ),
+                    "upload_too_slow",
+                ));
+            }
+            window_end += floor.window;
+            in_window = 0;
+        }
+        let next = match tokio::time::timeout_at(window_end, body.next()).await {
+            Ok(next) => next,
+            Err(_) => continue,
+        };
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| {
-            ApiError::bad_request(
-                format!("The upload broke off: {e}."),
-                "Send the export again.",
+            Failed::Stopped(
+                ApiError::bad_request(
+                    format!("The upload broke off: {e}."),
+                    "Send the export again. The upload counted against this account's bytes a day.",
+                ),
+                "upload_broken",
             )
         })?;
         scanner.feed(&chunk).map_err(refused)?;
         read += chunk.len() as u64;
+        in_window += chunk.len() as u64;
+        progress.store(read, Ordering::Relaxed);
         if read > budget {
-            return Err(ApiError::new(
+            return Err(Failed::Refused(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "upload_budget",
                 format!(
                     "The export is larger than the {budget} bytes this account may still upload today."
                 ),
                 "Send it tomorrow, or ask QED to raise this account's budget.",
-            ));
+            )));
         }
         out.write_all(&chunk).await.map_err(unavailable)?;
     }
@@ -663,17 +879,12 @@ pub struct CheckReply {
     pub status_url: String,
     /// Server-sent events of the check's state, until it ends.
     pub events_url: String,
-    /// The sealed verification, once the check ended with one.
-    pub verification_url: Option<String>,
 }
 
 pub fn reply(check: db::Check) -> CheckReply {
     CheckReply {
         status_url: format!("/api/v1/checks/{}", check.id),
         events_url: format!("/api/v1/checks/{}/events", check.id),
-        verification_url: check
-            .verification_id
-            .map(|v| format!("/api/v1/verifications/{v}")),
         check,
     }
 }
@@ -691,7 +902,22 @@ pub async fn admissible(
     let export = db::export(&st.db, owner.id, &request.export_sha256)
         .await?
         .ok_or_else(|| not_uploaded(&request.export_sha256))?;
+    // The record and the reuse key name the module the export's header names, so the request may
+    // not name another.
+    if request.fields.module != export.module {
+        return Err(refused(Refusal {
+            code: "module_mismatch",
+            message: format!(
+                "module is {}, but the export's header names {}.",
+                request.fields.module, export.module
+            ),
+            next:
+                "Send the module the export was made of, as its header (meta.qed.module) names it."
+                    .into(),
+        }));
+    }
     within_closure(st, owner.id, request, &export).await?;
+    target_in_scope(st, owner.id, request).await?;
     Ok(export)
 }
 
@@ -797,8 +1023,38 @@ async fn within_closure(
     Ok(())
 }
 
+/// A pair's target entry is a statement entry the account may see, read in the scope its check is
+/// made in, as its imports are: the account's own entries and every public one.
+async fn target_in_scope(
+    st: &AppState,
+    owner: Uuid,
+    request: &CheckRequest,
+) -> Result<(), ApiError> {
+    let Some(rules::Target::Entry(hash)) = &request.fields.target else {
+        return Ok(());
+    };
+    let scope = Scope::of(Visibility::Private.as_str(), owner);
+    match registry::find_entry(&st.db, scope, hash).await? {
+        Some(entry) if entry.statement => Ok(()),
+        Some(_) => Err(refused(Refusal {
+            code: "target_not_statement",
+            message: format!("The entry {hash} is no statement entry."),
+            next: "Name a statement entry: a theorem of a challenge's statements.".into(),
+        })),
+        None => Err(refused(Refusal {
+            code: "target_unknown",
+            message: format!(
+                "No statement entry {hash} that this account may see is in QED's registry."
+            ),
+            next:
+                "Name the entry_sha256 of a statement entry, as its challenge's check answered it."
+                    .into(),
+        })),
+    }
+}
+
 /// A check's source as the check records it: its SHA-256 and size. The bytes are stored once the
-/// check is made ([`store_source`]), so a refused request stores nothing.
+/// check is made ([`save_source`]), so a refused request stores nothing.
 fn source_of(source: &str) -> Stored {
     Stored {
         sha256: qed_core::sha256_hex(source.as_bytes()),
@@ -806,48 +1062,151 @@ fn source_of(source: &str) -> Stored {
     }
 }
 
-/// Store a check's source, for display, after its check was made. No step compiles or reads it,
-/// so a failure is logged and the check stands.
-async fn store_source(st: &AppState, check: Uuid, source: &str) {
+/// A source new to the account counts against its upload bytes of the last day, before its check
+/// is made; one it sent before adds nothing.
+async fn source_budget(st: &AppState, owner: Uuid, source: &Stored) -> Result<(), ApiError> {
+    if !db::source_known(&st.db, owner, &source.sha256).await? {
+        budget(st, owner, source.bytes).await?;
+    }
+    Ok(())
+}
+
+/// Record a made check's source for its account. True when the account had not sent it before, so
+/// its bytes are to be stored ([`store_source`]).
+async fn record_source(st: &AppState, owner: Uuid, check: Uuid, source: &Stored) -> bool {
+    match db::record_source(&st.db, owner, source).await {
+        Ok(new) => new,
+        Err(e) => {
+            tracing::error!(%check, error = %e, "recording a check's source failed");
+            false
+        }
+    }
+}
+
+/// Store a source for display after its check was made. No step compiles or reads it, so a
+/// failure is logged, the source is forgotten for the account so a later check stores it, and the
+/// check stands.
+async fn store_source(st: &AppState, owner: Uuid, check: Uuid, source: &str) {
     let Some(store) = st.checks.store.as_ref() else {
         return;
     };
     if let Err(e) = store.put(source.as_bytes().to_vec()).await {
         tracing::error!(%check, error = %e, "storing a check's source failed");
+        let sha256 = qed_core::sha256_hex(source.as_bytes());
+        if let Err(e) = db::forget_source(&st.db, owner, &sha256).await {
+            tracing::error!(%check, error = %e, "forgetting a source not stored failed");
+        }
+    }
+}
+
+/// [`record_source`], then [`store_source`] when it is new.
+async fn save_source(st: &AppState, owner: Uuid, check: Uuid, source: &str) {
+    if record_source(st, owner, check, &source_of(source)).await {
+        store_source(st, owner, check, source).await;
     }
 }
 
 /// Check everything intake checks, make the check and store its source. Returns the check.
 pub async fn submit(
-    st: &AppState,
+    st: &Shared,
     owner: &Owner,
     request: &CheckRequest,
     via: Via,
 ) -> Result<CheckReply, ApiError> {
+    submit_keyed(st, owner, request, via, None).await
+}
+
+/// [`submit`] with `key`, the request's `Idempotency-Key`: the key records the check made, or is released when
+/// none was. Once intake has passed, the check is made, recorded and its source stored in a task of
+/// its own, so a client that goes away mid-request leaves no check unrecorded.
+pub async fn submit_keyed(
+    st: &Shared,
+    owner: &Owner,
+    request: &CheckRequest,
+    via: Via,
+    key: Option<&str>,
+) -> Result<CheckReply, ApiError> {
+    let release = |e: ApiError| async {
+        if let Some(key) = key
+            && let Err(failed) = db::keyed_failed(&st.db, owner.id, key).await
+        {
+            tracing::error!(error = %failed, "releasing an idempotency key failed");
+        }
+        e
+    };
+    let made = match intake(st, owner, request, via).await {
+        Ok(made) => made,
+        Err(e) => return Err(release(e).await),
+    };
+    let task = {
+        let (st, owner, key) = (st.clone(), owner.id, key.map(str::to_string));
+        let source = request.fields.source.clone();
+        tokio::spawn(async move {
+            let created = match runs::create(&st.db, &st.checks.serving, &made).await {
+                Ok(created) => created,
+                Err(e) => {
+                    if let Some(key) = &key
+                        && let Err(failed) = db::keyed_failed(&st.db, owner, key).await
+                    {
+                        tracing::error!(error = %failed, "releasing an idempotency key failed");
+                    }
+                    return Err(not_created(e));
+                }
+            };
+            pause(&st).await;
+            if let Some(key) = &key {
+                db::keyed_made(&st.db, owner, key, created.id()).await?;
+            }
+            save_source(&st, owner, created.id(), &source).await;
+            let check = db::get(&st.db, owner, created.id())
+                .await?
+                .ok_or_else(missing)?;
+            Ok::<_, ApiError>(reply(check))
+        })
+    };
+    task.await.map_err(|e| {
+        tracing::error!(error = %e, "making a check failed");
+        ApiError::unavailable(
+            "QED could not make the check.",
+            "Send it again in a minute.",
+        )
+    })?
+}
+
+/// The checks intake makes before a check: the rate, every limit, and the source's bytes.
+async fn intake(
+    st: &AppState,
+    owner: &Owner,
+    request: &CheckRequest,
+    via: Via,
+) -> Result<kind::Request, ApiError> {
     check_request(st, owner.id).await?;
     let export = admissible(st, owner, request).await?;
-    let made = db::request(
-        owner.id,
-        request,
-        &export,
-        source_of(&request.fields.source),
-        via,
-    );
-    let created = runs::create(&st.db, &st.checks.serving, &made)
-        .await
-        .map_err(not_created)?;
-    store_source(st, created.id(), &request.fields.source).await;
-    let check = db::get(&st.db, owner.id, created.id())
-        .await?
-        .ok_or_else(missing)?;
-    Ok(reply(check))
+    let source = source_of(&request.fields.source);
+    source_budget(st, owner.id, &source).await?;
+    Ok(db::request(owner.id, request, &export, source, via))
 }
 
 /// Make the checks of a batch's pending check items, after the batch was recorded or sent again.
 /// Each item is claimed first, so two sends of one request make one check per item. Checks are
 /// made one at a time, on one connection; the sources of those made are then stored a few at a
-/// time. A refusal of the run kind (`environment_defect`, `kernel_budget`) is the item's answer.
-pub async fn make_batch_checks(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
+/// time. A refusal of the run kind (`environment_defect`, `kernel_budget`) is the item's answer,
+/// and so is a source past the account's bytes a day. It runs in a task of its own, so a client
+/// that goes away mid-request leaves no item made and unsettled.
+pub async fn make_batch_checks(st: &Shared, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
+    let st = st.clone();
+    tokio::spawn(async move { make_batch(&st, owner, batch).await })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "making a batch's checks failed");
+            ApiError::unavailable(
+                "QED could not make the batch's checks.",
+                "Send the same batch request again; it makes each check once.",
+            )
+        })?
+}
+
+async fn make_batch(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
     let claimed = db::claim(&st.db, owner, batch).await?;
     let mut made: Vec<(Uuid, String)> = Vec::new();
     for item in claimed {
@@ -866,11 +1225,27 @@ pub async fn make_batch_checks(st: &AppState, owner: Uuid, batch: Uuid) -> Resul
             continue;
         };
         let source = source_of(&item.request.fields.source);
-        let request = db::request(owner, &item.request, &export, source, Via::Batch);
+        if let Err(e) = source_budget(st, owner, &source).await {
+            if e.code != "upload_budget" {
+                return Err(e);
+            }
+            db::settle(
+                &st.db,
+                batch,
+                item.ordinal,
+                Err(("upload_budget", &e.message, &e.next)),
+            )
+            .await?;
+            continue;
+        }
+        let request = db::request(owner, &item.request, &export, source.clone(), Via::Batch);
         match runs::create(&st.db, &st.checks.serving, &request).await {
             Ok(created) => {
+                pause(st).await;
                 db::settle(&st.db, batch, item.ordinal, Ok(created.id())).await?;
-                made.push((created.id(), item.request.fields.source));
+                if record_source(st, owner, created.id(), &source).await {
+                    made.push((created.id(), item.request.fields.source));
+                }
             }
             Err(CreateError::Refused(r)) => {
                 db::settle(
@@ -899,7 +1274,7 @@ pub async fn make_batch_checks(st: &AppState, owner: Uuid, batch: Uuid) -> Resul
     }
     futures::stream::iter(made)
         .for_each_concurrent(SOURCE_PUTS, |(check, source)| async move {
-            store_source(st, check, &source).await;
+            store_source(st, owner, check, &source).await;
         })
         .await;
     Ok(())
@@ -942,16 +1317,10 @@ pub async fn post(
     }
     let digest = qed_core::sha256_hex(&serde_json::to_vec(&request).unwrap_or_default());
     match db::keyed(&st.db, owner.id, key, &digest).await? {
-        db::Keyed::Make => match submit(&st, &owner, &request, via).await {
-            Ok(reply) => {
-                db::keyed_made(&st.db, owner.id, key, reply.check.id).await?;
-                Ok(made(StatusCode::ACCEPTED, reply))
-            }
-            Err(e) => {
-                db::keyed_failed(&st.db, owner.id, key).await?;
-                Err(e)
-            }
-        },
+        db::Keyed::Make => Ok(made(
+            StatusCode::ACCEPTED,
+            submit_keyed(&st, &owner, &request, via, Some(key)).await?,
+        )),
         db::Keyed::Made(id) => Ok(made(StatusCode::OK, check_reply(&st, &owner, id).await?)),
         db::Keyed::InProgress => {
             let mut e = ApiError::new(
@@ -1124,4 +1493,35 @@ pub async fn events(
     };
     let events = crate::live::follow(&st.changes, slot, vec![id], "check", read, allowed);
     Ok(crate::live::respond(events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A busy answer's `Retry-After` is when the first upload in the way likely ends: at the rate
+    /// it kept, by its deadline at the latest, and by its deadline when it gave no length.
+    #[test]
+    fn a_busy_answer_says_when_an_upload_likely_ends() {
+        let s = Duration::from_secs;
+        let deadline = s(120);
+        // Half of 1 MiB in 10 s: 10 s more.
+        assert_eq!(ends_in(s(10), Some(1 << 20), 512 << 10, deadline), s(10));
+        // No length: its deadline.
+        assert_eq!(ends_in(s(10), None, 512 << 10, deadline), s(110));
+        // Nothing read yet: its deadline.
+        assert_eq!(ends_in(s(1), Some(1 << 20), 0, deadline), s(119));
+        // Slower than its deadline allows: the deadline.
+        assert_eq!(ends_in(s(100), Some(16 << 20), 1 << 20, deadline), s(20));
+        let now = Instant::now();
+        let upload = |ago: u64, declared: Option<u64>, read: u64| Upload {
+            owner: Uuid::nil(),
+            started: now - s(ago),
+            declared,
+            read: Arc::new(AtomicU64::new(read)),
+        };
+        let uploads = [upload(10, Some(1 << 20), 512 << 10), upload(5, None, 1)];
+        assert_eq!(retry_after(uploads.iter(), deadline, now), 10);
+        assert_eq!(retry_after([].iter(), deadline, now), 1);
+    }
 }
