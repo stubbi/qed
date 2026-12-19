@@ -8,7 +8,8 @@ re-verification rules of `docs/verification.md` (decision 7). Touches the trust 
 (decisions 3, 6, 7 and 8) and needs a second reviewer. Amended 19 Dec 2026: lean4lean for v4.33.1
 moved from `61ff34d` to `8a3735a` in place, before steps 4 to 6 exist ("Before the defect
 records"). Amended again 19 Dec 2026 (stubbi/qed#299): the lean4lean that Lean ships from v4.35.0
-is not built for the release (decision 3), and v4.36.0's counted one is owed a record.
+is not built for the release, the nanoda of v4.35.0 runs as advisory (decision 3), and v4.36.0's
+counted lean4lean is owed a record.
 
 ## Context
 
@@ -115,7 +116,11 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
    and it lacks lean4lean's fixes `ba5cc53` and `8a3735a` (`docs/verification.md`, "Lean v4.35.0,
    v4.36.0 and v4.37.1"). So lean4lean counts on T only as QED's build of the last commit that
    targets T, and where no commit targets T, as for v4.37.1, no lean4lean counts. Every other
-   kernel that starts runs as advisory. Counting a kernel built for
+   kernel that starts runs as advisory. The owner decided on 19 Dec 2026 that nanoda 0.4.19, which
+   v4.35.0 ships, runs as advisory too: the replay of step 5 ended it by SIGKILL at 14.4 GB on
+   v4.35.0's own `Lean`, and it lacks nanoda_lib's later fixes `14a85b7`, `2dbe93c` and `c1155e8`.
+   v4.35.0 counts Lean's kernel and its paranoid mode, lean4lean, con-leche and con-ron, which meet
+   step 4's rule with the toolchain's own checker and kernels of two other families. Counting a kernel built for
    another toolchain, where the definitions its built-in support relies on are unchanged, is left
    open: no test is known that would catch a constant missing from such a list.
 4. Run the attack corpus and the good fixtures on the proposed profile. The gate passes when every

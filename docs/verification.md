@@ -1226,7 +1226,7 @@ statement and ends in a fault, never in a rejection of the solution.
 Each environment has a measured kernel profile. Only counted kernels decide the result. Advisory
 kernels run, and their verdicts are in the attestation, but they do not decide.
 
-### Lean v4.35.0, v4.36.0 and v4.37.1: `v4.35-six`, `v4.36-six`, `v4.37-five`
+### Lean v4.35.0, v4.36.0 and v4.37.1: `v4.35-five`, `v4.36-six`, `v4.37-five`
 
 Each of these releases bundles six kernels. Each kernel runs on the export, in its own step:
 `leanchecker --from-export` (Lean's kernel), `leanchecker-paranoid`, `lean4lean --import`, `nanoda`,
@@ -1235,7 +1235,7 @@ the number of counted kernels:
 
 | Profile | Counted | Advisory |
 | --- | --- | --- |
-| `v4.35-six` | Lean's kernel and its paranoid mode, nanoda, con-leche and con-ron of v4.35.0; lean4lean `b3ad4b3`, which QED builds for v4.35.0 | `lean4lean-bundle`, the lean4lean v4.35.0 ships |
+| `v4.35-five` | Lean's kernel and its paranoid mode, con-leche and con-ron of v4.35.0; lean4lean `b3ad4b3`, which QED builds for v4.35.0 | nanoda 0.4.19 and `lean4lean-bundle`, the lean4lean v4.35.0 ships |
 | `v4.36-six` | the six kernels v4.36.0 ships | none |
 | `v4.37-five` | Lean's kernel and its paranoid mode, nanoda, con-leche and con-ron of v4.37.1 | `lean4lean-bundle`, the lean4lean v4.37.1 ships |
 
@@ -1268,6 +1268,17 @@ decision 3). So:
   records"). On `v4.36-six` the listing rule holds without lean4lean, so that record changes no
   listing. digama0/lean4lean `d0d21c1`, its master, targets v4.36.0 and has both fixes, and
   `arena-v4.36.0` (`932afa1`) has the export reader on `23fd034`, the commit before it.
+
+**nanoda on v4.35.0.** nanoda 0.4.19, which v4.35.0 ships, runs as advisory (the owner's decision,
+19 Dec 2026). The qualification's replay of v4.35.0's own `Lean` ended it by SIGKILL at 14.4 GB, on
+a runner with 16 GB, where nanoda 0.4.31 of v4.37.1 took 930 MiB (below). Its nanoda_lib commit,
+`3a24072`, also lacks three fixes to the checks of inductive types and `Quot` that came later:
+`2dbe93c` (the field count of a restored nested inductive), `14a85b7` (a restored recursor is
+checked in the current environment) and `c1155e8` (the `Quot` and unique temporary name checks).
+v4.35.0 then counts five kernels: Lean's kernel and its paranoid mode, lean4lean `b3ad4b3`,
+con-leche and con-ron. They meet the listing rule of ADR 0052 decision 3 step 4: the toolchain's own
+checker, and kernels of two other families. A declaration that rests on an axiom outside the
+standard three, which the con kernels decline, still has Lean's kernel and lean4lean.
 
 nanoda, con-leche and con-ron are built at the commit each release's `src/CMakeLists.txt` pins:
 
@@ -1353,7 +1364,7 @@ and peak memory:
 | export | 16 s, 15 s, 961 MiB | 40 s, 38 s, 2,416 MiB | 24 s, 16 s, 995 MiB | 53 s, 43 s, 2,478 MiB |
 | `leanchecker` | 57 s, 57 s, 744 MiB | 122 s, 122 s, 1,452 MiB | 55 s, 54 s, 735 MiB | 117 s, 117 s, 1,464 MiB |
 | `leanchecker-paranoid` | 68 s, 68 s, 768 MiB | 144 s, 144 s, 1,593 MiB | 61 s, 61 s, 779 MiB | 141 s, 141 s, 1,630 MiB |
-| `nanoda` | 19 s, 34 s, 410 MiB | killed at 14,427 MiB after 136 s | 21 s, 38 s, 489 MiB | 50 s, 88 s, 930 MiB |
+| `nanoda`, advisory on v4.35.0 | 19 s, 34 s, 410 MiB | killed at 14,427 MiB after 136 s | 21 s, 38 s, 489 MiB | 50 s, 88 s, 930 MiB |
 | lean4lean `b3ad4b3` | 82 s, 82 s, 732 MiB | 166 s, 159 s, 1,435 MiB | | |
 | `con-leche --jobs=2` | 34 s, 63 s, 476 MiB | 82 s, 123 s, 1,078 MiB | 18 s, 36 s, 451 MiB | 36 s, 72 s, 867 MiB |
 | `con-ron --jobs=2` | 17 s, 30 s, 599 MiB | 34 s, 58 s, 1,259 MiB | 11 s, 21 s, 407 MiB | 24 s, 42 s, 765 MiB |
@@ -1364,8 +1375,9 @@ Every other kernel accepted. The kernels left out 522 and 3,039 partial declarat
 that rests on a non-standard axiom. nanoda 0.4.19, which v4.35.0 ships, was ended by SIGKILL on
 `Lean` at 14.4 GB, close to the runner's 16 GB, with no QED memory limit set. In an earlier run
 with v4.37.1's replay beside it, the same happened at 9.4 GB. nanoda 0.4.31 of v4.37.1 took 930 MiB on
-the same library. A counted kernel that faults on `Lean` fails the qualification, so `v4.35-six`
-does not qualify as it stands. The attack and statement corpora passed in both environments.
+the same library. A counted kernel that faults on `Lean` fails the qualification, so v4.35.0
+would not qualify with nanoda counted. The attack and statement corpora passed in both
+environments.
 
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
@@ -2009,6 +2021,6 @@ Results are in [engine-status.md](engine-status.md).
   them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
   as given (ADR 0005).
-- A kernel bug shared by every counted kernel would pass. Six counted kernels on v4.35.0 and v4.36.0,
-  and five on v4.37.1, make that unlikely; for v4.33.1 the counted set is two (Lean's kernel and
+- A kernel bug shared by every counted kernel would pass. Six counted kernels on v4.36.0, and five
+  on v4.35.0 and v4.37.1, make that unlikely; for v4.33.1 the counted set is two (Lean's kernel and
   lean4lean), which is weaker, and the attestation says so.

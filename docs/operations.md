@@ -617,17 +617,18 @@ Serving one takes one pull request:
    Name each new `ARG LEAN…` pin's environments in the `pins` table of
    `scripts/qualify-environments.sh`, which fails on a pin it has no line for.
 5. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
-   its paths, versions, nanoda's version and the profile `v<major>.<minor>-six` or
-   `v<major>.<minor>-five`, and the release's lean4lean as `lean4lean-bundle` with `counts: false`.
+   its paths, versions, nanoda's version and the profile `v<major>.<minor>-<n>`, named for its n
+   counted kernels, and the release's lean4lean as `lean4lean-bundle` with `counts: false`.
 6. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
    to `SMOKE_ORDER` in `scripts/tests/mutate.py` and to the count in
    `the_verify_images_environments_name_its_paths` (`crates/qed-verify/src/env.rs`).
 7. Open the pull request. The verify image job builds the image, smoke-tests it and qualifies the
-   new environment. Add the `qed-modcheck` SHA-256 that the build log prints, and that of QED's
-   lean4lean build, to `deploy/verify/keyed-binaries.sha256`.
+   new environment. Add the `qed-modcheck` SHA-256 that the build log prints to
+   `deploy/verify/keyed-binaries.sha256`.
 8. Record the qualification's `Init` and `Lean` measurements in `docs/verification.md`, "Kernels per
    toolchain". If any counted kernel rejects or faults on `Init` or `Lean`, or the corpus fails,
-   the release is not added.
+   the release is not added. The owner may instead make a kernel that faults advisory, when the
+   others still meet the listing rule, as for nanoda on v4.35.0.
 
 The worker reads every environment file in the image, so the release is served once the image is
 deployed.
