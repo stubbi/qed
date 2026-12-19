@@ -126,8 +126,11 @@ pub struct Runtime {
     /// Verify jobs of the environment wait for the replay: roots are left, none failed or is
     /// stuck, no set is sealed, and a root ended within [`STALL`].
     pub pending: AtomicBool,
-    /// Runs of room the job loops leave to the replay's roots.
+    /// Runs of room the job loops leave to the replay's roots while it is pending, and once it no
+    /// longer holds jobs (stuck, stalled, failed or sealed). The loop sets both with
+    /// [`Runtime::pending`]; [`Runtime::reserved`] reads the one `pending` selects.
     reserve: AtomicU32,
+    reserve_released: AtomicU32,
     /// A set covers the image; nothing is left to seal.
     pub sealed: AtomicBool,
     /// The roots, by name and modules, that this worker's tasks run now. The loop does not claim
@@ -179,13 +182,16 @@ impl Runtime {
             pending: AtomicBool::new(true),
             // Until the loop first looks, as much room as it may use.
             reserve: AtomicU32::new(tuning.runs),
+            reserve_released: AtomicU32::new(tuning.runs),
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
         }))
     }
 
-    /// A replay of `env`'s library image with roots left, for tests of what it holds.
+    /// A replay of `env`'s library image with roots left, for tests of what it holds. It keeps one
+    /// run of room while it is pending, and none once a test sets `pending` false, as when its
+    /// roots are done.
     #[cfg(test)]
     pub(crate) fn pending_for(env: &Environment) -> Arc<Runtime> {
         let image = env.images.get("environment").cloned().unwrap_or_default();
@@ -213,6 +219,7 @@ impl Runtime {
             plan: vec![],
             pending: AtomicBool::new(true),
             reserve: AtomicU32::new(1),
+            reserve_released: AtomicU32::new(0),
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
@@ -224,7 +231,11 @@ impl Runtime {
     /// while every root left waits out the backoff after a fault. While the replay has stalled,
     /// only the roots that run now hold room.
     pub fn reserved(&self) -> u32 {
-        self.reserve.load(Ordering::SeqCst)
+        if self.pending.load(Ordering::SeqCst) {
+            self.reserve.load(Ordering::SeqCst)
+        } else {
+            self.reserve_released.load(Ordering::SeqCst)
+        }
     }
 
     /// Whether a verify job in `env` waits for this replay: `env` takes its compiled modules from
@@ -616,7 +627,6 @@ pub(crate) async fn claim_due(
     let now = Utc::now();
     let state = state_of(&s, sealed, now);
     let holding = state == "pending";
-    rt.pending.store(holding, Ordering::SeqCst);
     let runs = rt.tuning.runs as usize;
     let reserve = if sealed || s.failed {
         0
@@ -628,6 +638,8 @@ pub(crate) async fn claim_due(
         s.runnable.min(runs)
     };
     rt.reserve.store(reserve as u32, Ordering::SeqCst);
+    rt.reserve_released.store(reserve as u32, Ordering::SeqCst);
+    rt.pending.store(holding, Ordering::SeqCst);
 
     let states: Vec<(&str, i64)> = s.states.iter().map(|(k, v)| (*k, *v)).collect();
     crate::metrics::library_replay(&id.environment, &states, sealed);
@@ -785,8 +797,9 @@ async fn seal(app: &App, rt: &Runtime) -> anyhow::Result<bool> {
         return Ok(false);
     };
     app.blobs.put(qed_core::canonical::to_vec_of(&set)?).await?;
-    rt.pending.store(false, Ordering::SeqCst);
     rt.reserve.store(0, Ordering::SeqCst);
+    rt.reserve_released.store(0, Ordering::SeqCst);
+    rt.pending.store(false, Ordering::SeqCst);
     rt.sealed.store(true, Ordering::SeqCst);
     tracing::info!(environment = %id.environment, set = %set.sha256()?, first,
         roots = set.records.len(), "library replay set sealed; runs in this image can list");
