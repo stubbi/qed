@@ -2713,6 +2713,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qed-search-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "hex",
+ "qed-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "qed-source"
 version = "0.1.0"
 dependencies = [

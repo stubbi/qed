@@ -197,7 +197,11 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     }
     let Some(t) = found else {
         let filters = qed_core::read::search::Filters::default();
-        let near = qed_core::read::search::search(&st.db, name, &filters, None, 3).await?;
+        let typed: String = name
+            .chars()
+            .take(qed_core::read::search::QUERY_CHARS)
+            .collect();
+        let near = qed_core::read::search::search(&st.db, &typed, &filters, None, 3).await?;
         let mut links: Vec<(String, String)> = near
             .rows
             .iter()

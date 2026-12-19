@@ -232,9 +232,9 @@ pub fn document(origin: &str) -> Value {
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
-            "description": "Only verified and conditional theorems are returned. With q, results are ranked: q matches the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches. Symbols and common words also match the tokens Lean names use for them, such as ≤ and le or divides and dvd. Quoted words must stand together and -word leaves a word out. When nothing matches, QED corrects misspelt words and says so in corrected_query. Without q, theorems come newest first. Both page by keyset cursor.",
+            "description": "Only verified and conditional theorems are returned. With q, results are ranked: q matches the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches by words. Symbols and common words also match the tokens Lean names use for them, such as ≤ and le or divides and dvd. Quoted words must stand together and -word leaves a word out. A Lean statement or part of one also finds theorems whose statements name the same constants, ranked higher the more of its rarer constants they name; up to 1,000 such matches are added. When nothing matches, QED corrects misspelt words and says so in corrected_query. Without q, theorems come newest first. Both page by keyset cursor.",
             "parameters": [
-                query("q", "Words, a Lean name or part of one", json!({"type": "string", "maxLength": 300})),
+                query("q", "Words, a Lean name or part of one, in at most 300 characters; a longer q gets 400", json!({"type": "string", "maxLength": 300})),
                 query("as_typed", "true searches q only as written, without correcting a misspelt word", json!({"type": "boolean", "default": false})),
                 query("field", "A field id from /api/v1/fields, such as mathematics/number-theory", json!({"type": "string"})),
                 query("status", "verified or conditional", json!({"type": "string", "enum": ["verified", "conditional"]})),

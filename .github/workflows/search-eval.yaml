@@ -1,0 +1,101 @@
+# Measures the registry's search on MathlibQR and a statement set, on the pinned corpus
+# (scripts/search-eval.sh, docs/research/search-evaluation.md). It runs on a push to any branch that
+# changes search, the shapes or the benchmark, so a pull request that changes them carries before
+# and after numbers in the run's summary and artifact. It gates nothing: no merge waits for it,
+# so it has no pull_request trigger and the merge train does not read it.
+name: Search eval
+
+on:
+  push:
+    paths:
+      - .github/workflows/search-eval.yaml
+      - scripts/search-eval.sh
+      - crates/qed-search-eval/**
+      - crates/qed-core/src/read/constants.rs
+      - crates/qed-core/src/read/explore.rs
+      - crates/qed-core/src/read/query.rs
+      - crates/qed-core/src/read/search.rs
+      - crates/qed-core/src/read/shapes.rs
+      - crates/qed-core/src/read/statement.rs
+      - crates/qed-core/src/read/stats.rs
+      - crates/qed-core/src/read/suggest.rs
+      - crates/qed-core/src/db/record.rs
+      - migrations/**
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  eval:
+    name: eval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read # pulls the Postgres image below from ghcr.io with this job's token
+    services:
+      postgres:
+        # The image of ci.yaml, the major version production runs: the copy in
+        # scripts/ci/mirrored-images.txt.
+        image: ghcr.io/stubbi/qed-mirror/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+        env:
+          POSTGRES_USER: qed
+          POSTGRES_PASSWORD: qed
+          POSTGRES_DB: qed
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qed -d qed"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgres://qed:qed@localhost:5432/qed
+      # An optimised build without the release profile's link-time optimisation, which costs
+      # more compilation than the run saves.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      # Full text alone, then with the structural lane at the weight search uses. To compare
+      # weights, run the script with `--structural 0,1,2,4,8` (docs/research/search-evaluation.md).
+      - name: Measure
+        run: scripts/search-eval.sh "$RUNNER_TEMP/search-eval"
+
+      - name: Summarise
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/search-eval/report.md" ]]; then
+            cat "$RUNNER_TEMP/search-eval/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: search-eval
+          path: |
+            ${{ runner.temp }}/search-eval/report.md
+            ${{ runner.temp }}/search-eval/records.jsonl
+            ${{ runner.temp }}/search-eval/NOTICE
+          if-no-files-found: ignore
+          retention-days: 30

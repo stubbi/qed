@@ -68,7 +68,7 @@ When two of these pull in different directions, the earlier one wins.
 | `web/` | Templates, the stylesheet, the few scripts, images |
 | `deploy/` | Container images, `deploy/<image>/Dockerfile`; the Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`) |
 | `scripts/` | Build, release and check scripts of the pipeline (`docs/deployment.md`); `scripts/tests` tests them |
-| `.github/workflows/` | CI, Images (publishes `main`), Merge train, Production check |
+| `.github/workflows/` | CI, Images (publishes `main`), Merge train, Production check, Search eval (measures search, gates nothing) |
 | `docs/` | Architecture, decisions (`docs/decisions/NNNN-*.md`), operations |
 
 ## Commands
