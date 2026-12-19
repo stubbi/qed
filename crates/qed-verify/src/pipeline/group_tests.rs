@@ -192,6 +192,7 @@ fn context<'a>(
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         library_replay: None,
+        analyzer: &IN_PROCESS,
         modules: None,
     }
 }

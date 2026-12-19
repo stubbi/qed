@@ -3,6 +3,22 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0441_interactive_lane.sql (engine, 19 Dec 2026)
+
+- New partial index `jobs_interactive_ready` on `jobs (priority, cost_class, run_after)` for queued
+  interactive verify jobs (priority below 0): while room is held for checks and the rest of the
+  room is full, a claim takes a check alone (`jobs::CLAIM_INTERACTIVE`) and reads them in claim
+  order and no batch row. Built in the migration's transaction, as `jobs_verify_ended`, before the
+  triggers. A test fails when that claim reads 100 or more blocks beside 100,000 queued batch jobs.
+- New trigger `jobs_notify_interactive`: a write that makes an interactive verify job queued
+  notifies `qed_interactive_job` with the job's id. The worker's one listener wakes its job loops.
+- New triggers `candidates_notify_check`, `jobs_notify_check` and `run_steps_notify_check`: a change
+  of state of a private candidate, of its interactive verify job, or of a step of its private run
+  notifies `qed_check` with the candidate's id. The site's one listener wakes the event streams of
+  `/learn/{course}/checks/{id}/events` and `/api/v1/native/drafts/{id}/events`. A payload holds an
+  id and nothing of the candidate. No row changes. Writer: worker and site; listeners: worker and
+  site.
+
 ## 0440_input_refusals.sql (engine, 19 Dec 2026)
 
 A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,

@@ -221,6 +221,7 @@ async fn replay_on(
         pair_readers_prestage_canary: false,
         modules: None,
         library_replay: None,
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
     };
     let record = run_library_root(&ctx, &the_root(), &"0".repeat(64), memory)
         .await
@@ -579,6 +580,7 @@ fn root_context<'a>(
         run_id: "0f6b1d2e".into(),
         runner: "qed".into(),
         operated_by: "qed".into(),
+        analyzer: &qed_verify::pipeline::IN_PROCESS,
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay: false,

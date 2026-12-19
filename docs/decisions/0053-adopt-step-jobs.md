@@ -64,7 +64,10 @@ finished step's result and outputs were.
    (`jobs.resume_run`), and the job loops claim such jobs before any other ready job of their
    classes, so that the room the suspended run holds goes back to it: before interactive checks
    (stubbi/qed#319) and on batch work's turn too, but only within the verify budget or the room
-   budget, as any verify job. A job that resumes a run never leads or joins a pair group. The
+   budget, as any verify job. With runs held for checks (`QED_INTERACTIVE_RESERVED_RUNS`, ADR
+   0055), a resumed check may take any run within that budget, and a resumed batch run only batch
+   work's part of it: it counts as batch work, so a held run stays free for a check a person
+   waits for. A job that resumes a run never leads or joins a pair group. The
    reaper and the room count a suspended run as running. An expiry that uses an attempt (the job
    has used its interruptions) abandons the run instead: each attempt is a run of its own (ADR
    0025, decision 4). With `QED_ADOPT_SECS=0` nothing changes from today.
@@ -293,7 +296,8 @@ finished step's result and outputs were.
   Postgres, the verify path end to end: a worker stops mid-run (`app::release_held`), and the next
   one records the run once under its id with a fresh run's verdict and step Jobs. The database
   tests check suspension, claims that take such jobs first (before interactive checks, within the
-  budget), taking up, abandoning, expiry, an expiry that uses an attempt, the claim's mark, that a
+  budget, a resumed check while batch work holds its part, a resumed batch run never in a run held
+  for checks), taking up, abandoning, expiry, an expiry that uses an attempt, the claim's mark, that a
   claim whose lease ran out takes up no run, makes none, completes nothing and waits for no room,
   and the journal. `kube/cluster.rs` checks against a mock API server that only a pod a Job owns
   by UID counts, for its node and its end too, that a Job of the same name with another UID is not

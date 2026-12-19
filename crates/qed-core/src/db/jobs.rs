@@ -21,9 +21,11 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 mod elastic;
-pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
+pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic, claim_elastic_reserving};
 mod group;
 pub use group::{GroupKey, claim_group, group_key, leave_group, requeue_alone};
+mod lane;
+pub use lane::{CHECK_CHANNEL, INTERACTIVE_CHANNEL};
 
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
@@ -258,9 +260,16 @@ const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
 const CLAIM_BATCH: &str = claim_sql!("and priority >= 0");
 /// A job that takes up a suspended run. It goes before every other job of its classes,
-/// interactive ones too, within the same budget: it can be adopted only until `QED_ADOPT_SECS`
-/// after its worker stopped, and its run holds its volume and step Jobs until then (ADR 0053).
+/// interactive ones too, whenever there is room for it: it can be adopted only until
+/// `QED_ADOPT_SECS` after its worker stopped, and its run holds its volume and step Jobs until then
+/// (ADR 0053).
 pub(crate) const CLAIM_RESUME: &str = claim_sql!("and resume_run is not null");
+/// [`CLAIM_RESUME`] for checks alone, while batch work holds its whole part of the room: a resumed
+/// batch run counts against batch work's part, so the room held for checks stays theirs.
+pub(crate) const CLAIM_RESUME_CHECK: &str =
+    claim_sql!("and resume_run is not null and priority < 0");
+// Only interactive verify jobs, along `jobs_interactive_ready` (migration 0441).
+const CLAIM_INTERACTIVE: &str = claim_sql!("and kind = 'verify' and priority < 0");
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
@@ -274,27 +283,52 @@ pub async fn claim_within(
     lease_secs: i64,
     verify_budget: Option<i64>,
 ) -> anyhow::Result<Option<Job>> {
+    claim_within_reserving(pool, worker, kinds, classes, lease_secs, verify_budget, 0).await
+}
+
+/// [`claim_within`] with `for_checks` of `verify_budget` held for interactive jobs (ADR 0055,
+/// decision 1; docs/verification.md, "Room held for checks"): a batch verify job is taken only
+/// while fewer than `verify_budget - for_checks` batch verify runs run, and an interactive one while
+/// fewer than `verify_budget` verify runs run, as in [`claim_within`]. Zero holds nothing, which is
+/// [`claim_within`]. A check still borrows any slot batch work leaves, under the same rules.
+pub async fn claim_within_reserving(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &[String],
+    lease_secs: i64,
+    verify_budget: Option<i64>,
+    for_checks: i64,
+) -> anyhow::Result<Option<Job>> {
+    anyhow::ensure!(for_checks >= 0, "negative room for checks");
     let asked = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     // An unbounded fixed-class claim also participates in the shared lock.
     lock_claim(&mut tx).await?;
-    let within = match verify_budget {
-        // Read the count after the lock, so it sees every claim committed under it.
-        Some(budget) => {
-            sqlx::query_scalar(
-                "select count(distinct coalesce(run_group, id)) < $1 from jobs
-                 where state = 'running' and kind = 'verify'",
-            )
-            .bind(budget)
-            .fetch_one(&mut *tx)
-            .await?
-        }
-        None => true,
+    let (within, batch_within) = if let Some(budget) = verify_budget {
+        // Read the counts after the lock, so they see every claim committed under it.
+        sqlx::query_as(
+            "select count(distinct coalesce(run_group, id)) < $1,
+                    count(distinct coalesce(run_group, id)) filter (where priority >= 0) < $2
+             from jobs where state = 'running' and kind = 'verify'",
+        )
+        .bind(budget)
+        .bind(budget - for_checks)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        (true, true)
     };
-    // A job that takes up a suspended run is a verify job, and goes first within the budget:
-    // before interactive work, and on batch work's turn too.
+    // A job that takes up a suspended run is a verify job, and goes first whenever there is room
+    // for it: before interactive work, and on batch work's turn too. A resumed batch run takes
+    // only batch work's part of the room; the rest is held for checks (ADR 0053, decision 1).
+    let resume = if batch_within {
+        CLAIM_RESUME
+    } else {
+        CLAIM_RESUME_CHECK
+    };
     if within
-        && let Some(row) = sqlx::query(CLAIM_RESUME)
+        && let Some(row) = sqlx::query(resume)
             .bind(worker)
             .bind(kinds)
             .bind(lease_secs as f64)
@@ -307,6 +341,9 @@ pub async fn claim_within(
     }
     let statements: &[&str] = if !within {
         &[CLAIM_WITHOUT_VERIFY]
+    } else if !batch_within {
+        // The rest of the room is held for checks: a check, else work that is not a run.
+        &[CLAIM_INTERACTIVE, CLAIM_WITHOUT_VERIFY]
     } else if kinds.iter().any(|k| k == "verify") && batch_turn(&mut tx).await? {
         &[CLAIM_BATCH, CLAIM_ANY]
     } else {
@@ -1999,6 +2036,149 @@ mod tests {
                 assert_eq!(claim().await.unwrap().id, check);
                 assert_eq!(claim().await.unwrap().id, overflow);
             }
+        }
+    }
+
+    /// A suspended run of `job`, of `candidate`, which the job takes up when it is claimed.
+    async fn suspended(pool: &PgPool, candidate: Uuid, job: Uuid) -> Uuid {
+        let run = Uuid::new_v4();
+        crate::db::runs::create_run(pool, run, Some(candidate), Some(job), "pair", "qed", "e")
+            .await
+            .unwrap();
+        sqlx::query("update runs set state = 'suspended', suspended_at = now() where id = $1")
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("update jobs set resume_run = $2, run_after = now() where id = $1")
+            .bind(job)
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+        run
+    }
+
+    /// A verify claim of classes S and M within a room of 3 runs, `held` of them for checks, by
+    /// the elastic claim or the fixed-class one.
+    async fn claim_held(pool: &PgPool, elastic: bool, held: i64) -> Option<Job> {
+        let kinds = ["verify".to_string()];
+        if elastic {
+            let classes = ElasticClasses::new(&std::collections::BTreeMap::from([
+                ("S".into(), 1),
+                ("M".into(), 6),
+            ]))
+            .unwrap();
+            claim_elastic_reserving(pool, "w", &kinds, &classes, 60, Some(3), held)
+                .await
+                .unwrap()
+                .map(|c| c.job)
+        } else {
+            let classes = ["S".to_string(), "M".to_string()];
+            claim_within_reserving(pool, "w", &kinds, &classes, 60, Some(3), held)
+                .await
+                .unwrap()
+        }
+    }
+
+    /// Two batch runs of a room of 3 with one run held for checks: batch work holds its whole
+    /// part. `jobs` other than the first two are not due.
+    async fn batch_at_its_share(pool: &PgPool, elastic: bool, jobs: &[(Uuid, Uuid)]) -> [Uuid; 2] {
+        sqlx::query("update jobs set run_after = now() + interval '1 hour'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut running = [Uuid::nil(); 2];
+        for (i, (_, id)) in jobs[..2].iter().enumerate() {
+            ready(pool, *id).await;
+            running[i] = claim_held(pool, elastic, 1).await.unwrap().id;
+            assert_eq!(running[i], *id);
+        }
+        running
+    }
+
+    /// While batch work holds its whole part of the room, a check whose worker stopped is taken up
+    /// before every other check, by both claim paths, in the run held for checks: its run waits
+    /// only `QED_ADOPT_SECS`. Here the other check is in its sender's share (-100) and the resumed
+    /// one past it (-50), so the bands alone would take the other first.
+    #[tokio::test]
+    async fn a_checks_run_is_resumed_first_when_batch_work_is_at_its_share() {
+        for elastic in [false, true] {
+            let Some(pool) = crate::db::testdb::pool().await else {
+                eprintln!("DATABASE_URL not set; skipped");
+                return;
+            };
+            let jobs = verify_jobs(&pool, &["a", "b", "resumes", "backlog"]).await;
+            batch_at_its_share(&pool, elastic, &jobs).await;
+            let (candidate, id) = jobs[2];
+            sqlx::query("update jobs set priority = $2, cost_class = 'S' where id = $1")
+                .bind(id)
+                .bind(OVERFLOW_PRIORITY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let run = suspended(&pool, candidate, id).await;
+            ready(&pool, jobs[3].1).await;
+            let mut other = NewJob::new("verify", json!({"via": "native", "course": true}));
+            other.cost_class = "S";
+            other.priority = INTERACTIVE_PRIORITY;
+            other.run_after = Some(Utc::now() - chrono::Duration::hours(1));
+            let other = enqueue(&pool, other).await.unwrap();
+            let first = claim_held(&pool, elastic, 1).await.unwrap();
+            assert_eq!(
+                (first.id, first.resume_run),
+                (id, Some(run)),
+                "elastic {elastic}"
+            );
+            assert!(
+                claim_held(&pool, elastic, 1).await.is_none(),
+                "the room is full; elastic {elastic}"
+            );
+            assert!(complete(&pool, id, "w").await.unwrap());
+            assert_eq!(
+                claim_held(&pool, elastic, 1).await.map(|j| j.id),
+                Some(other),
+                "elastic {elastic}"
+            );
+        }
+    }
+
+    /// A batch run whose worker stopped is taken up only within batch work's part of the room, by
+    /// both claim paths: the run held for checks (`QED_INTERACTIVE_RESERVED_RUNS`) stays free for
+    /// a check. Once a batch run ends, it goes first again, before the rest of batch work.
+    #[tokio::test]
+    async fn a_resumed_batch_run_leaves_the_run_held_for_checks() {
+        for elastic in [false, true] {
+            let Some(pool) = crate::db::testdb::pool().await else {
+                eprintln!("DATABASE_URL not set; skipped");
+                return;
+            };
+            let jobs = verify_jobs(&pool, &["a", "b", "resumes", "backlog"]).await;
+            let running = batch_at_its_share(&pool, elastic, &jobs).await;
+            let (candidate, id) = jobs[2];
+            let run = suspended(&pool, candidate, id).await;
+            ready(&pool, jobs[3].1).await;
+            assert!(
+                claim_held(&pool, elastic, 1).await.is_none(),
+                "the held run stays free for checks; elastic {elastic}"
+            );
+            let mut check = NewJob::new("verify", json!({"via": "native", "course": true}));
+            check.cost_class = "S";
+            check.priority = INTERACTIVE_PRIORITY;
+            let check = enqueue(&pool, check).await.unwrap();
+            assert_eq!(
+                claim_held(&pool, elastic, 1).await.map(|j| j.id),
+                Some(check),
+                "elastic {elastic}"
+            );
+            assert!(claim_held(&pool, elastic, 1).await.is_none());
+            assert!(complete(&pool, running[0], "w").await.unwrap());
+            let resumed = claim_held(&pool, elastic, 1).await.unwrap();
+            assert_eq!(
+                (resumed.id, resumed.resume_run),
+                (id, Some(run)),
+                "elastic {elastic}"
+            );
         }
     }
 

@@ -119,6 +119,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives. `qed-worker serve` takes it as its own: it keeps `.qed-worker.json` there and removes what earlier workers left (see "Health") |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
+| `QED_INTERACTIVE_RESERVED_RUNS` | `0` | Runs held for checks a person waits for (ADR 0055, decision 1), 0 to 32, across workers: course checks and drafts sent from the workspace, the API or MCP. Batch verify work leases the room less this many runs, a batch run taken up after a stop (ADR 0053) included; checks may take any free run. A held run stays empty while no check waits, so each costs batch work a run unless the `qed-verify` quota grows by a run with it. 0 holds none: checks borrow free slots as before. See "Room held for checks" in verification.md |
+| `QED_STEP_MEMORY_BY_ENVIRONMENT` | the measured table | What each step of a standalone source that imports nothing requests, by environment and role: `<environment>:<build\|export\|kernel>=<memory>,…` (512Mi to 64Gi each) replaces the measured table in `crates/qed-worker/src/step_memory.rs` (1Gi for each role in `v4.36.0-core` and `v4.33.1-core`; a request below `QED_STEP_MEMORY_MIN` is raised to it), `off` turns it off. Other runs, roles and environments keep `QED_STEP_MEMORY`. A step over its request runs once more at `QED_STEP_MEMORY`, then faults. See "Step memory by environment" in verification.md |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 25 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
 | `QED_ADOPT_SECS` | 1800 | With the Kubernetes executor, how long the run of a job whose worker stopped (told to, or killed, once its lease ran out) waits to be taken up with its step Jobs and volume (ADR 0053). The next worker that claims the job resumes the run under its id: each attempt of a step that ended is read from the run's journal, and each step Job that still runs is followed and used if it exits 0, when its identity matches the attempt a fresh run would make; anything else runs again. Kept step Jobs stay `QED_ADOPT_SECS` after they end, besides the ordinary time to live. A suspended run that nobody took up is abandoned after this long, and the reaper removes what it left. 0 turns adoption off: a stop deletes its runs' Jobs and volumes as before. At most 86400 |
@@ -128,6 +130,9 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080`. It answers from the start, before the database and the environments (see "Health") |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
+| `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
+| `QED_ANALYSES_AT_ONCE` | 1 | Analysis children at once. Raise it only when this many times `QED_ANALYSIS_MEMORY_MIB` fits in the container's memory limit beside the worker's own (see "Memory") |
 | `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
@@ -226,6 +231,15 @@ versions. A table added by a later migration is readable by the site and writabl
 worker by default. A migration that adds a table the site writes grants it there; one that adds
 an evidence table revokes the worker's writes.
 
+Each worker and each site process holds one connection of its own pool for `LISTEN`: the worker's
+on `qed_interactive_job`, the site's on `qed_check` (migration 0441). Neither adds a connection to the budget of `max_connections`. Notifications need
+no privilege, and the triggers that send them run as the role whose write fires them. `LISTEN`
+needs none either: any role that can connect, the signer's included, can hear the ids of queued
+interactive jobs and of private candidates whose state changed, and when. The ids give no access
+to what they name. The worker's listener reads no payload and could do without it; the tests tell
+their own notifications from those of other tests by it. The site's streams need the candidate's
+id: without it every open stream would read its check again on each change of any check.
+
 ## Metrics
 
 | Metric | Type | Labels |
@@ -259,6 +273,10 @@ an evidence table revokes the worker's writes.
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
 | `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots` less the run a library replay keeps while it has roots left (ADR 0048); 0 before the first reading; -1 when leasing is not limited. At 0 with `qed_verify_run_slots` at 1, the replay keeps the one run the quotas leave, and the queued verify jobs say so |
+| `qed_interactive_notifications_total` | counter | Notifications of a queued interactive verify job the worker's listener received |
+| `qed_interactive_listening` | gauge | 1 while the worker listens for new interactive verify jobs, 0 while its job loops only look every 2 s |
+| `qed_step_memory_sized_total` | counter | `environment`, `role`: steps of a small source run that requested their role's memory from the step memory table |
+| `qed_step_memory_retries_total` | counter | `environment`, `role`: such steps that ran once more at `QED_STEP_MEMORY`, ended for memory or by a runtime error that may be such an end |
 | `qed_worker_start_time_seconds` | gauge | When this worker process started |
 | `qed_worker_starts_total` | counter | `reason`: starts of a worker on this pod's work volume, this one included, by why it started (see "Health"). Every reason is exposed at zero from start-up |
 | `qed_worker_loop_progress_timestamp_seconds` | gauge | `loop`: when each loop last made a pass: `housekeeping`, `room`, and `jobs-<class>` or `jobs-elastic`. A job loop whose slots are all busy still passes every 30 seconds |
@@ -299,6 +317,15 @@ within the hour (`increase(qed_worker_task_panics_total{task!~"job|loop"}[1h]) >
 `/healthz` does not show as unhealthy. Gate the queue-based ones on a fresh snapshot
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
+Warn when the step memory table is too small, `QedStepMemoryTooSmall`: for one environment and
+role, at least three sized steps ran once more within an hour and they are more than 5 % of the
+sized steps (`sum by (environment, role) (increase_pure(qed_step_memory_retries_total[1h])) >= 3
+and sum by (environment, role) (increase_pure(qed_step_memory_retries_total[1h])) / sum by
+(environment, role) (increase_pure(qed_step_memory_sized_total[1h])) > 0.05`). A retry costs the
+check the time of one more step, never its verdict; a proof can make its own build need more, so
+one retry alone does not warn. Raise the role's entry in `QED_STEP_MEMORY_BY_ENVIRONMENT`, or set
+it to `off`, and measure again with the Step memory workflow. The worker exposes each environment
+and role of the table at zero from start-up.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
 which means records that runs could not use or a registry they could not read. Warn when
 `max by (setting, reason) (qed_fast_path_inactive) > 0` for 15 minutes: a pin moved without the
@@ -404,15 +431,29 @@ What the worker process holds, from the code, with production's `QED_CLASSES` (`
 
 - The reference constants of each loaded environment, for the whole process.
 - Per running step, the first 4 MiB and the last 1 MiB of its log.
-- One export analysis at a time (`EXPORT_READS`): both exports of a pair parsed at once, 229 MiB
-  at peak for the Formal Conjectures pair's 70 and 83 MB exports, and an export kept in the blob
-  store read whole into memory, up to `QED_KEEP_EXPORTS_UP_TO`.
+- One export read at a time (`EXPORT_READS`): an export kept in the blob store, read whole into
+  memory, up to `QED_KEEP_EXPORTS_UP_TO`; a project's or a library's exports; and, when
+  `QED_DEPENDENCY_TRIAL` or `QED_DEPENDENCY_BASE_CAPTURE` runs, the pair's exports they read.
 - Per run that copies files in, one multipart upload to the staging bucket: up to four 16 MiB
   parts in flight and an 8 MiB read buffer. Copies back stream to files.
 - Each compiled module stored for reuse, read whole, one at a time.
 
+A pair's analysis parses both of its exports at once, 229 MiB at peak for the Formal Conjectures
+pair's 70 and 83 MB exports, and the files its export kernels check take one more parse of the
+solution's export. With `QED_ANALYSIS=child` this runs in `qed-worker analyze`, a child process of
+the worker's binary, up to `QED_ANALYSES_AT_ONCE` at a time, each with `QED_ANALYSIS_MEMORY_MIB`
+of address space. A pair whose parse needs more faults with a reason that names the limit. What a
+child used goes back to the system when it exits. The children count against the worker
+container's memory limit. On cgroup v2, Kubernetes 1.28 and later set `memory.oom.group`, so the
+kernel ends every process of a container that runs out of memory, the worker too; a child's
+`oom_score_adj` of 1000 only matters where it picks one process. What keeps a child from taking the
+worker with it is its address space: `QED_ANALYSES_AT_ONCE` times `QED_ANALYSIS_MEMORY_MIB`, plus
+the worker's own resident size and a kept export, must fit in the limit. In stubbi/cloud's
+2048Mi, one child of 1 GiB leaves the worker 1 GiB.
+
 glibc keeps memory freed by one thread in that thread's arena for reuse, and the worker has a
-runtime thread per core, so the resident size grows past what is in use. stubbi/cloud sets
+runtime thread per core, so the resident size grows past what is in use. With the analysis in the
+worker, the worker restarted every 15 to 35 minutes on 19 December 2026. stubbi/cloud sets
 `MALLOC_ARENA_MAX=2`. `qed_worker_resident_memory_bytes{at="peak"}` near the container's memory
 limit, and starts with reason `killed`, mean the limit is too low.
 
