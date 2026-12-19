@@ -17,6 +17,10 @@ use super::{LISTED, LISTED_SQL, like_escape};
 /// another word or a filter.
 pub const MATCH_CAP: i64 = 2000;
 
+/// The longest query search takes, in characters, as the API documents it for `q`. Full text
+/// reads every word of a query, so a longer one holds a connection for seconds.
+pub const QUERY_CHARS: usize = 300;
+
 /// How much the structural lane counts in a score: a theorem whose statement names every constant
 /// a query mentions gains this much, about as much as a strong word match. Tuned on the dev split
 /// of `crates/qed-search-eval` (docs/research/search-evaluation.md).

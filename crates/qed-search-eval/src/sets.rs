@@ -9,9 +9,9 @@
 //!   libraries' notation (`{p : ℕ} : Nat.Prime p → 2 ≤ p`), the way a person or an agent asks
 //!   whether something has been proved. Chosen by the SHA-256 of their names, so every run asks
 //!   the same ones.
-//! - Long queries: no answer, timed only. As long as a search box takes and as long as the
-//!   structural lane reads, of words that end many names, of names, of LaTeX commands whose
-//!   braces never close, and of notation, so that the lanes' limits are measured.
+//! - Long queries: no answer, timed only. As long as search takes (`search::QUERY_CHARS`), of
+//!   words that end many names, of names, of LaTeX commands whose braces never close, and of
+//!   notation, so that the lanes' limits are measured.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -191,9 +191,8 @@ pub fn statements(theorems: &[Theorem], library: &str, n: usize) -> Vec<Item> {
 
 /// The set of [`long_queries`].
 pub const LONG: &str = "long queries";
-/// The longest `q` the API documents (`openapi.rs`), and the most the structural lane reads
-/// (`constants::mentions`).
-pub const LONG_LENGTHS: [usize; 2] = [300, 4000];
+/// The longest query search takes; the API refuses a longer `q`.
+pub const LONG_LENGTHS: [usize; 1] = [qed_core::read::search::QUERY_CHARS];
 const LONG_VARIANTS: usize = 4;
 
 /// Queries without an answer, to time: each kind at each of [`LONG_LENGTHS`], in

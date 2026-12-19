@@ -414,6 +414,17 @@ pub async fn theorem_page(
 ) -> Result<TheoremPage, ApiError> {
     let limit = limit_of(req.limit, default_limit)?;
     let q = some(&req.q).unwrap_or("").to_string();
+    let chars = q.chars().count();
+    if chars > search::QUERY_CHARS {
+        return Err(ApiError::bad_request(
+            format!(
+                "q has {chars} characters; search takes at most {}.",
+                search::QUERY_CHARS
+            ),
+            "Shorten q to a name or a few words, or send a Lean statement to POST /api/v1/statements/find.",
+        )
+        .mcp("Shorten query to a name or a few words, or call find_statement with a Lean statement."));
+    }
     if let Some(s) = some(&req.status)
         && !read::LISTED.contains(&s)
     {
@@ -1096,7 +1107,8 @@ pub async fn nearby(
         project: project.map(String::from),
         ..Default::default()
     };
-    let r = search::search(&st.db, name, &filters, None, 3).await?;
+    let name: String = name.chars().take(search::QUERY_CHARS).collect();
+    let r = search::search(&st.db, &name, &filters, None, 3).await?;
     Ok(r.rows
         .iter()
         .map(|x| json!(theorem_ref(st, &x.project_slug, &x.name)))
