@@ -372,26 +372,22 @@ mod tests {
             (&["verify"][..], &["M", "L", "S"][..], Band::Interactive),
         ] {
             let mut tx = pool.begin().await?;
-            let (low, high) = band.priorities();
-            let plan: Value = sqlx::query_scalar(&format!(
-                "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
-            ))
-            .bind("w")
-            .bind(kinds)
-            .bind(60.0)
-            .bind(classes)
-            .bind(low)
-            .bind(high)
-            .fetch_one(&mut *tx)
-            .await?;
+            // A connection's first claim also reads the catalog rows that the update's triggers,
+            // foreign keys and index support functions need, and those grow with every schema
+            // the other tests add to the same database. The first claim is undone; the second
+            // is measured, and reads only what the claim itself reads.
+            sqlx::query("savepoint first").execute(&mut *tx).await?;
+            let first = explain_claim(&mut tx, kinds, classes, band).await?;
+            sqlx::query("rollback to savepoint first")
+                .execute(&mut *tx)
+                .await?;
+            let plan = explain_claim(&mut tx, kinds, classes, band).await?;
             let root = &plan[0]["Plan"];
-            let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
-                + root["Shared Read Blocks"].as_u64().unwrap();
-            let candidates = &root["Plans"][0];
-            let candidate_buffers = candidates["Shared Hit Blocks"].as_u64().unwrap()
-                + candidates["Shared Read Blocks"].as_u64().unwrap();
+            let buffers = blocks(root);
+            let candidate_buffers = blocks(&root["Plans"][0]);
             eprintln!(
-                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
+                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks, {} on the connection's first claim",
+                blocks(&first[0]["Plan"])
             );
             // The interactive band may also be read along `jobs_ready`: either way, few blocks.
             assert!(
@@ -401,7 +397,7 @@ mod tests {
             );
             assert!(
                 candidate_buffers < 100 && buffers < 200,
-                "{buffers} total, {candidate_buffers} candidate blocks: {plan}"
+                "{buffers} total, {candidate_buffers} candidate blocks: {plan}\nthe first claim: {first}"
             );
             tx.rollback().await?;
         }
@@ -416,5 +412,31 @@ mod tests {
         eprintln!("elastic active count: {buffers} shared blocks");
         assert!(buffers < 100, "{plan}");
         Ok(())
+    }
+
+    /// `explain (analyze, buffers)` of [`ELASTIC_CLAIM`] in `tx`: it takes a job.
+    async fn explain_claim(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        kinds: &[&str],
+        classes: &[&str],
+        band: Band,
+    ) -> anyhow::Result<Value> {
+        let (low, high) = band.priorities();
+        Ok(sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
+        ))
+        .bind("w")
+        .bind(kinds)
+        .bind(60.0)
+        .bind(classes)
+        .bind(low)
+        .bind(high)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// The shared blocks a plan node read, from the cache or not.
+    fn blocks(node: &Value) -> u64 {
+        node["Shared Hit Blocks"].as_u64().unwrap() + node["Shared Read Blocks"].as_u64().unwrap()
     }
 }
