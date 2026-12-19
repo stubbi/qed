@@ -97,7 +97,7 @@ Three facts follow.
    - `check:modules` and each kernel step ask for the memory of the root's attempt
      (`QED_LIBRARY_REPLAY_MEMORY`, one to three amounts, by default `10Gi,16Gi,20Gi` for the
      first, second and third attempt; a shorter list repeats its last amount), bounded by the
-     run's memory and at least the step memory. The worker refuses to start with an amount above
+     run's memory and at least `QED_STEP_MEMORY_MIN`. The worker refuses to start with an amount above
      `QED_RUN_MEMORY`: a root's steps share a run's volume on one node. A step that runs out of
      its memory is a fault, and the root's next attempt asks for more. So is a step that ends
      with exit code 128, no signal, and no reason but `Error` (`local::RUNTIME_ERROR_EXIT`):

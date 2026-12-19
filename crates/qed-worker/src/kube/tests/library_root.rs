@@ -388,8 +388,8 @@ async fn each_step_of_a_library_root_asks_for_its_attempts_memory() {
         (20 << 30, "20480Mi"),
         // No more than the run's memory, which the steps of a root share on one node.
         (24 << 30, "20480Mi"),
-        // No less than the step memory.
-        (4 << 30, "10240Mi"),
+        // Less than the step memory, as asked: no less than `QED_STEP_MEMORY_MIN`.
+        (4 << 30, "4096Mi"),
     ] {
         for shared in [true, false] {
             let (record, seen, setup) =

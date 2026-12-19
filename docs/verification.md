@@ -324,7 +324,7 @@ run's room held back from verify jobs.
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
   The module check and each kernel step ask for the memory of the root's attempt
   (`QED_LIBRARY_REPLAY_MEMORY`: 10, 16 and 20 GiB by default), bounded by the run's memory and at
-  least the step memory. A step that runs out of it is a fault, and so is one that ends with exit
+  least `QED_STEP_MEMORY_MIN`. A step that runs out of it is a fault, and so is one that ends with exit
   code 128, no signal, and no reason but `Error`: runsc 20261012.0, which the cluster runs under the
   systemd cgroup driver, reports a memory kill so. Its record says it ended with 128, never that it
   ran out of memory. A `shared` kernel step does not fall back to one process per target (ADR
