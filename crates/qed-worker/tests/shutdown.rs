@@ -274,6 +274,8 @@ async fn serve_finishes_its_job_on_sigterm_and_keeps_house_meanwhile() {
     worker.wait_for_exit(WAIT).await;
     assert_eq!(queue.state(queue.first).await, ("done".into(), 1));
     assert_eq!(queue.interruptions(queue.first).await, 0);
+    // The draining worker claimed nothing.
+    assert_eq!(queue.state(queue.second).await, ("queued".into(), 0));
 
     let mut next = Worker::start(&queue.url, "drain", 15);
     next.wait_for_exit(WAIT * 2).await;
@@ -281,6 +283,40 @@ async fn serve_finishes_its_job_on_sigterm_and_keeps_house_meanwhile() {
     assert_eq!(queue.interruptions(queue.first).await, 0);
     assert_eq!(queue.state(queue.second).await, ("done".into(), 1));
     assert_eq!(queue.interruptions(queue.second).await, 1);
+    queue.drop().await;
+}
+
+/// A second SIGTERM ends a long wait for running jobs: the worker puts back what still runs, as
+/// at the end of the grace period, and exits.
+#[tokio::test]
+async fn a_second_sigterm_cuts_the_wait_short_and_puts_back_the_job() {
+    let Some(queue) = Queue::prepare().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let started = blocking_environment(dir.path());
+    let verify = enqueue_pair(&queue.pool).await;
+    let mut worker = Worker::start_in(dir, &queue.url, "serve", 600, false);
+    timeout(WAIT, async {
+        while !started.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the local build did not start");
+
+    worker.signal(libc::SIGTERM);
+    worker.wait_for_stop("SIGTERM").await;
+    let second = Instant::now();
+    worker.signal(libc::SIGTERM);
+    worker.wait_for_exit(WAIT).await;
+    assert!(second.elapsed() < WAIT);
+    drop(worker);
+
+    // Back without using an attempt, as at the end of the grace period.
+    assert_eq!(queue.state(verify).await, ("queued".into(), 0));
+    assert_eq!(queue.interruptions(verify).await, 1);
     queue.drop().await;
 }
 
