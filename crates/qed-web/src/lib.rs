@@ -18,6 +18,7 @@ pub mod downloads;
 mod filters;
 pub mod identity;
 mod lean_messages;
+pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod modules;
@@ -120,6 +121,7 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/native/projects/{project}/drafts", post(native::push))
         .route("/native/drafts/{id}", get(native::status))
+        .route("/native/drafts/{id}/events", get(native::events))
         .route("/native/drafts/{id}/runs/{run}", get(native::run))
         .route("/native/drafts/{id}/publish", post(native::publish))
         .route("/native/search", get(native_discovery::get))
@@ -225,6 +227,10 @@ pub fn app(st: Shared) -> Router {
         .route("/learn/{slug}/watched", post(pages::learn::watched))
         .route("/learn/{slug}/checks", post(pages::learn::submit))
         .route("/learn/{slug}/checks/{id}", get(pages::learn::check))
+        .route(
+            "/learn/{slug}/checks/{id}/events",
+            get(pages::learn::check_events),
+        )
         .route("/learn/{slug}/quiz", post(pages::learn::quiz))
         .route("/learn/{slug}/answers", post(pages::learn::answers))
         .route("/learn/{slug}/findings", post(pages::learn::findings))

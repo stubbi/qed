@@ -197,6 +197,7 @@ Published revisions have a public source download and evidence link.
 | --- | --- |
 | `POST /api/v1/native/projects/{project}/drafts` | Queue verification of a private revision. A repeated upload returns the existing draft. |
 | `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification. |
+| `GET /api/v1/native/drafts/{id}/events` | Follow your draft as server-sent events: a `draft` event with what the status answers, at once and on each change, until the draft is verified, failed, a fault or skipped (30 minutes at most). |
 | `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
 | `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
 | `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement or the account. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
