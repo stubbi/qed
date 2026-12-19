@@ -161,7 +161,7 @@ for the tactics it used.
 An agent without a local Lean environment sends source to the compile path (ADR 0056 decision 9,
 ADR 0055's interactive tier), which returns Lean's messages. It can put `exact?` in that source and
 read Lean's "Try this" in the messages. Decision 4 would serve that agent in fewer round trips, and
-is not recommended now.
+the owner chose not to build it now.
 
 ### 2. Lemma search from goal states
 
@@ -244,7 +244,7 @@ in place of the sealed replay's key, and ship it. `find_imports` reads that tabl
 and the indexer's module graph until then.
 
 The one-database rule holds: the index lives in Postgres. A trie in qed-web's memory is added only
-if Work 4's times miss the target the owner sets (question 4).
+if Work 4's times miss the target the owner chose (decision 2, "Latency").
 
 **Left out of the index.**
 
@@ -300,11 +300,13 @@ the agent's compile.
 Items come in the order of that table. Within a class, fewer new goals come first, then more keys
 matched that are not wildcards (a more specific lemma first), then the fused rank of the text lanes
 for the goal and `query` (words and constants today, the dense lane once its gate passes, fused by
-reciprocal rank as ADR 0054 decision 4 has it), then the use count. Whether the text lanes join the
-default ranking is owner question 4. Results with the same `statement_sha256` collapse into one
+reciprocal rank as ADR 0054 decision 4 has it), then the use count. The owner chose on 19 Dec 2026
+that the text lanes join the default ranking only if the fused call beats the matcher alone on Work
+4's paired interval, and that #340's constants lane fused with the conclusion match becomes the
+default if #340 shows it keeps recall. Results with the same `statement_sha256` collapse into one
 item that names the others; a library constant leads it. At most 3 items come from one namespace
-(chosen here), so an account cannot fill the list with wrappers of library lemmas. Every item with
-a `step` carries `checked: "none"` and the note "Lean has not checked this step." Odds that a step
+(chosen here), so an account cannot fill the list with wrappers of library lemmas. Every item with a
+`step` carries `checked: "none"` and the note "Lean has not checked this step." Odds that a step
 closes the goal would need outcomes that QED does not record (decision 7), so the first version
 gives a class and a rank.
 
@@ -356,8 +358,9 @@ is bounded:
 p95 on MathlibQR, and 444 and 830 ms on Lean statements as text, with the constants lane (eval
 runner, run 50480527776). The conclusion matcher's own times are measured in Work 1. Work 4's gate
 bounds the matcher alone, and the fused call at today's p95 plus a stated overhead, within one run,
-since the runner's speed varies between runs. In production the same two bounds apply to the
-lanes' times that metrics record per request. The target is owner question 4.
+since the runner's speed varies between runs. In production the same two bounds apply to the lanes'
+times that metrics record per request. The owner chose these two bounds, in the eval and in
+production, on 19 Dec 2026.
 
 ### 3. Minimal imports
 
@@ -412,13 +415,13 @@ sample for ADR 0056's choice of pools.
 A wrong answer costs the agent a compile. It cannot change a verdict: QED's check reads the header
 the submission names.
 
-### 4. Hosted search steps (owner question, with the second reviewer)
+### 4. Hosted search steps (not now, with the second reviewer)
 
-QED would run `exact?` or `apply?` for an agent's goal in a ready build sandbox of ADR 0055
-decision 2 and return the steps that Lean's elaborator accepted there. Recommendation: not now
-(owner question 3). An agent without local Lean can already put `exact?` in a source on the compile
-path and read Lean's "Try this" (decision 1). If it is built, these conditions hold, and the second
-reviewer reads its design and pull requests.
+QED would run `exact?` or `apply?` for an agent's goal in a ready build sandbox of ADR 0055 decision
+2 and return the steps that Lean's elaborator accepted there. The owner chose not now on 19 Dec
+2026. An agent without local Lean can already put `exact?` in a source on the compile path and read
+Lean's "Try this" (decision 1). If it is built, these conditions hold, and the second reviewer reads
+its design and pull requests.
 
 - **Input.** `environment`; `imports`, library modules only, since a sandbox imports compiled
   modules and registry entries are exports; and the goal as one `example` whose hypotheses are its
@@ -611,11 +614,11 @@ cites as answers.
 
 **Agents: Work 5.** A benchmark of whole proofs.
 
-- **Problem set (owner question 1).** Recommended: 200 Left to Solve pairs in
-  `v4.33.1-fc-9097e2f9`, drawn by hash from those QED verified, from pull requests opened after the
-  training cutoff of the model under test, in strata by proof length and import count, and 50 more
-  as a dev slice for the tool texts. Each has a verified proof, so it can be solved. The pairs'
-  Lean files are Apache-2.0, credited to the solver each proof header names (`docs/sources.md`).
+- **Problem set.** The owner chose on 19 Dec 2026: 200 Left to Solve pairs in `v4.33.1-fc-9097e2f9`,
+  drawn by hash from those QED verified, from pull requests opened after the training cutoff of the
+  model under test, in strata by proof length and import count, and 50 more as a dev slice for the
+  tool texts. Each has a verified proof, so it can be solved. The pairs' Lean files are Apache-2.0,
+  credited to the solver each proof header names (`docs/sources.md`).
 - **No leaked answers.** Arm B searches an index that leaves out the 250 pairs' solutions, every
   entry whose `statement_sha256` equals a problem's target statement, and every entry from the
   same Left to Solve problem's pull requests. Neither arm has web access or a copy of Left to
@@ -625,12 +628,13 @@ cites as answers.
 - **Arms.** A: the agent with Lean and the environment, without QED's tools. B: A with the skill,
   `find_lemmas` and `find_imports`. If decision 4 is built: an arm without local Lean, which sends
   source to the compile path, with and without `try_steps`.
-- **Rules.** The same model and prompt in every arm, apart from the skill. Per problem: one
-  attempt, at most 20 minutes, 1 million tokens in and out together, and 40 compiles (caps chosen
-  here; owner question 2). Two arms of 200 at the cap use at most 400 million tokens. At
-  Anthropic's prices for Claude Opus 5.5 on 19 Dec 2026 ($4 per million input tokens, $20 per
-  million output tokens), that is at most $8,000 if every token were output, and $2,240 if 90%
-  were input read without the prompt cache.
+- **Rules.** The same model and prompt in every arm, apart from the skill. Per problem: one attempt,
+  at most 20 minutes, 1 million tokens in and out together, and 40 compiles (caps chosen here). The
+  owner chose on 19 Dec 2026 Claude Opus 5.5 at up to 1 million tokens per problem, one full run at
+  Work 5, and another only when a step claims a gain. Two arms of 200 at the cap use at most 400
+  million tokens. At Anthropic's prices for Claude Opus 5.5 on 19 Dec 2026 ($4 per million input
+  tokens, $20 per million output tokens), that is at most $8,000 if every token were output, and
+  $2,240 if 90% were input read without the prompt cache.
 - **Measures.** Solve rate: a pass on ADR 0056's check, or on the compile path until that ships.
   Per problem: wall time, tokens in and out, local compile CPU seconds, compiles, QED calls and
   their server time.
@@ -747,7 +751,8 @@ maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 - A QED tactic inside Lean that calls `find_lemmas`. Adding its package to a project changes the
   project's imports.
 - How minimal imports change the share of ADR 0056 submissions that find a warm pool (decision 3).
-- Whether hosted steps are built, and whether they are paid (owner question 3).
+- Whether hosted steps are built later, if Work 5 shows a gain, and whether they are paid
+  (decision 4).
 
 ## Work
 
