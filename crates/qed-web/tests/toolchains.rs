@@ -26,7 +26,7 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
     assert!(page.contains("<title>Lean versions QED checks · QED</title>"));
     assert!(page.contains("<h1>Lean versions</h1>"));
     assert!(page.contains(
-        "QED checks a proof with the kernels of the Lean release it pins. Each release has its own kernels, and a release that people pin is added. This page lists every release QED checks or has been asked to check."
+        "QED checks a proof with the kernels of the Lean release it pins. Each release has its own kernels. This page lists the releases QED checks and the ones people asked for."
     ));
     assert_eq!(
         attr(page, "<meta name=\"description\" content=\""),
@@ -40,7 +40,7 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
     );
     for (id, name) in [
         ("checked", "Checked"),
-        ("adding", "Being added"),
+        ("wanted", "Wanted"),
         ("asked", "Asked for"),
     ] {
         assert!(page.contains(&format!("<h2 id=\"{id}\">{name}")), "{name}");
@@ -49,7 +49,7 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
             "no link to {name}"
         );
     }
-    assert!(page.contains("No release is being added now."));
+    assert!(page.contains("No release is wanted now."));
     assert!(page.contains("No other release has been asked for."));
 
     // v4.36.0: six kernels decide, each named as text, the newest served release.
@@ -69,9 +69,17 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
     assert_eq!(v436.matches("class=\"k acc\"").count(), 12, "{v436}");
 
     assert!(
-        page.contains("3 accounts at least 7 days old ask for it within 180 days"),
+        page.contains("A release is wanted when 3 accounts at least 7 days old ask for it within 180 days. QED adds wanted releases in the order they were asked for."),
         "the rail names the account age"
     );
+    for promise in [
+        "is added when",
+        "being added",
+        "next in line",
+        "runs start cold",
+    ] {
+        assert!(!page.contains(promise), "{promise}");
+    }
     assert!(page.contains("Advisory kernels do not decide. Their verdicts are recorded."));
     assert!(
         !page.contains("title=\"")
@@ -140,7 +148,7 @@ async fn toolchains_page_shows_requested_release_and_accounts_needed() {
     };
     seed(&db.pool).await;
     // Accounts old enough to count: two ask for v4.30.0, one for v4.38.0-rc1, three for v4.34.1.
-    // A young account asks for v4.29.0 and so does not count. A nightly is not checked.
+    // A young account asks for v4.29.0, which so is not listed. A nightly is not checked.
     for (toolchain, accounts, age) in [
         ("leanprover/lean4:v4.30.0", 2, 30),
         ("leanprover/lean4:v4.38.0-rc1", 1, 30),
@@ -171,40 +179,36 @@ async fn toolchains_page_shows_requested_release_and_accounts_needed() {
     let asked = between(page, "<h2 id=\"asked\">", "</section>");
     let v430 = between(asked, "v4.30.0", "</li>");
     assert!(
-        v430.contains("2 accounts asked. 1 more needed to add it."),
+        v430.contains("2 accounts asked. 1 more makes it wanted."),
         "{v430}"
     );
     assert!(!asked.contains("href=\"/workspace\""), "{asked}");
     assert!(asked.contains("href=\"/connect#cli\""), "{asked}");
     let rc = between(asked, "v4.38.0-rc1", "</li>");
     assert!(
-        rc.contains("1 account asked. 2 more needed to add it."),
+        rc.contains("1 account asked. 2 more make it wanted."),
         "{rc}"
     );
-    let young = between(asked, "v4.29.0", "</li>");
     assert!(
-        young.contains("Asked for. 3 more accounts needed to add it."),
-        "{young}"
+        !page.contains("v4.29.0"),
+        "a young account alone lists a release"
     );
     assert!(!asked.contains("No other release has been asked for."));
     // The most asked for comes first.
     assert!(asked.find("v4.30.0") < asked.find("v4.38.0-rc1"));
 
-    let adding = between(page, "<h2 id=\"adding\">", "</section>");
-    assert!(adding.contains("v4.34.1"), "{adding}");
-    assert!(
-        adding.contains("3 accounts asked. It is next in line to be added."),
-        "{adding}"
-    );
-    assert!(!page.contains("No release is being added now."));
+    let wanted = between(page, "<h2 id=\"wanted\">", "</section>");
+    assert!(wanted.contains("v4.34.1"), "{wanted}");
+    assert!(wanted.contains("3 accounts asked.</span>"), "{wanted}");
+    assert!(!page.contains("No release is wanted now."));
 
     let not = between(page, "<h2 id=\"not\">", "</section>");
     assert!(not.contains("nightly-2026-11-01"), "{not}");
     assert!(not.contains("Nightly toolchains are not"), "{not}");
 
     // The counts in the page's index match the lists.
-    assert!(page.contains("href=\"#asked\">Asked for <span class=\"rc-count\">3</span>"));
-    assert!(page.contains("href=\"#adding\">Being added <span class=\"rc-count\">1</span>"));
+    assert!(page.contains("href=\"#asked\">Asked for <span class=\"rc-count\">2</span>"));
+    assert!(page.contains("href=\"#wanted\">Wanted <span class=\"rc-count\">1</span>"));
     assert!(page.contains("href=\"#not\">Not checked <span class=\"rc-count\">1</span>"));
     db.drop().await;
 }

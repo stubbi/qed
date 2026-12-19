@@ -54,7 +54,7 @@ struct Page {
     meta: Meta,
     chrome: Chrome,
     checked: Vec<Checked>,
-    adding: Vec<Asked>,
+    wanted: Vec<Asked>,
     asked: Vec<Asked>,
     not_checked: Vec<Asked>,
     any_advisory: bool,
@@ -126,7 +126,7 @@ pub async fn get(State(st): State<Shared>) -> Response {
         meta,
         chrome: Chrome::new(&st, "toolchains"),
         checked: Vec::new(),
-        adding: Vec::new(),
+        wanted: Vec::new(),
         asked: Vec::new(),
         not_checked: Vec::new(),
         any_advisory: false,
@@ -141,11 +141,8 @@ pub async fn get(State(st): State<Shared>) -> Response {
                 page.any_advisory |= row.advisory > 0;
                 page.checked.push(row);
             }
-            Stage::Onboarding => page.adding.push(Asked {
-                text: format!(
-                    "{}. It is next in line to be added.",
-                    accounts_asked(t.accounts_asking)
-                ),
+            Stage::Onboarding => page.wanted.push(Asked {
+                text: format!("{}.", accounts_asked(t.accounts_asking)),
                 version: t.version,
             }),
             Stage::Requested => page.asked.push(Asked {
@@ -240,17 +237,11 @@ fn accounts_asked(n: i64) -> String {
     }
 }
 
-/// What a requested release still needs. An ask from an account too young to count still shows
-/// the release, with no accounts counted yet.
+/// What a requested release still needs to be wanted. The read model lists a requested release
+/// only once an account old enough asked, so `asking` is at least 1.
 fn needed(asking: i64, more: i64) -> String {
-    if asking == 0 {
-        format!(
-            "Asked for. {more} more {} needed to add it.",
-            if more == 1 { "account" } else { "accounts" }
-        )
-    } else {
-        format!("{}. {more} more needed to add it.", accounts_asked(asking))
-    }
+    let verb = if more == 1 { "makes" } else { "make" };
+    format!("{}. {more} more {verb} it wanted.", accounts_asked(asking))
 }
 
 /// A reason from the read model as a sentence, in this page's words: QED checks a release.
@@ -269,10 +260,10 @@ mod tests {
 
     #[test]
     fn asks_read_in_whole_sentences() {
-        assert_eq!(needed(2, 1), "2 accounts asked. 1 more needed to add it.");
-        assert_eq!(needed(1, 2), "1 account asked. 2 more needed to add it.");
-        assert_eq!(needed(0, 3), "Asked for. 3 more accounts needed to add it.");
-        assert_eq!(needed(0, 1), "Asked for. 1 more account needed to add it.");
+        assert_eq!(needed(2, 1), "2 accounts asked. 1 more makes it wanted.");
+        assert_eq!(needed(1, 2), "1 account asked. 2 more make it wanted.");
+        assert_eq!(format!("{}.", accounts_asked(3)), "3 accounts asked.");
+        assert_eq!(format!("{}.", accounts_asked(1)), "1 account asked.");
         assert_eq!(
             sentence("nightly toolchains are not served"),
             "Nightly toolchains are not checked."

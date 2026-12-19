@@ -614,9 +614,10 @@ pub struct FieldList {
 pub enum ToolchainState {
     /// An environment serves it and it ran or was asked for in the window.
     Serving,
-    /// Not served; enough accounts asked for it.
+    /// Not served and wanted: enough accounts asked for it. QED adds wanted releases in the order
+    /// they were asked for.
     Onboarding,
-    /// Not served; fewer accounts asked than make it wanted.
+    /// Not served; at least one account old enough asked, and fewer than make it wanted.
     Requested,
     /// Served, with no run and no ask in the window.
     Dormant,

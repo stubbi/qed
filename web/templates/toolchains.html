@@ -4,10 +4,10 @@
     <header class="rc-head qa-gutter">
       <p class="qa-label">Registry</p>
       <h1>Lean versions</h1>
-      <p class="qa-lead">QED checks a proof with the kernels of the Lean release it pins. Each release has its own kernels, and a release that people pin is added. This page lists every release QED checks or has been asked to check. <span class="qa-square" aria-hidden="true"></span></p>
+      <p class="qa-lead">QED checks a proof with the kernels of the Lean release it pins. Each release has its own kernels. This page lists the releases QED checks and the ones people asked for. <span class="qa-square" aria-hidden="true"></span></p>
       <nav class="tc-nav" aria-label="Lean versions by state">
         <a href="#checked">Checked <span class="rc-count">{{ checked.len() }}</span></a>
-        <a href="#adding">Being added <span class="rc-count">{{ adding.len() }}</span></a>
+        <a href="#wanted">Wanted <span class="rc-count">{{ wanted.len() }}</span></a>
         <a href="#asked">Asked for <span class="rc-count">{{ asked.len() }}</span></a>
         {%- if !not_checked.is_empty() %}
         <a href="#not">Not checked <span class="rc-count">{{ not_checked.len() }}</span></a>
@@ -25,7 +25,7 @@
         <ul class="tc-list">
         {%- for t in checked %}
           <li><details id="{{ t.version }}">
-            <summary><span class="tc-v">{{ t.version }}</span>{% if t.latest %}<span class="rc-tag ok">Latest</span>{% endif %}<span class="tc-ks"><span class="strip" role="img" aria-label="{{ t.names }}">{% for _ in 0..t.deciding %}<i class="k acc"></i>{% endfor %}{% for _ in 0..t.advisory %}<i class="k acc adv"></i>{% endfor %}</span>{{ t.summary }}</span><span class="tc-end"><span>{{ t.listed }} {{ t.listed_unit }}</span><span>{% if let Some(r) = t.last_run %}last run <time datetime="{{ r.2 }}" title="{{ r.1 }}">{{ r.0 }}</time>{% else %}no run yet{% endif %}</span></span>{% if t.dormant %}<span class="tc-note">Not used for {{ window_days }} days; runs start cold.</span>{% endif %}</summary>
+            <summary><span class="tc-v">{{ t.version }}</span>{% if t.latest %}<span class="rc-tag ok">Latest</span>{% endif %}<span class="tc-ks"><span class="strip" role="img" aria-label="{{ t.names }}">{% for _ in 0..t.deciding %}<i class="k acc"></i>{% endfor %}{% for _ in 0..t.advisory %}<i class="k acc adv"></i>{% endfor %}</span>{{ t.summary }}</span><span class="tc-end"><span>{{ t.listed }} {{ t.listed_unit }}</span><span>{% if let Some(r) = t.last_run %}last run <time datetime="{{ r.2 }}" title="{{ r.1 }}">{{ r.0 }}</time>{% else %}no run yet{% endif %}</span></span>{% if t.dormant %}<span class="tc-note">Not used for {{ window_days }} days.</span>{% endif %}</summary>
             <div class="rc-scroll">
               <table class="rc-cmp">
                 <caption class="sr-only">Kernels of Lean {{ t.version }}</caption>
@@ -44,13 +44,13 @@
         {%- endif %}
       </section>
 
-      <section class="rc-sec" aria-labelledby="adding">
-        <h2 id="adding">Being added</h2>
-        {%- if adding.is_empty() %}
-        <p class="rc-muted">No release is being added now.</p>
+      <section class="rc-sec" aria-labelledby="wanted">
+        <h2 id="wanted">Wanted</h2>
+        {%- if wanted.is_empty() %}
+        <p class="rc-muted">No release is wanted now.</p>
         {%- else %}
         <ul class="tc-list">
-        {%- for t in adding %}
+        {%- for t in wanted %}
           <li class="tc-row"><span class="tc-v">{{ t.version }}</span><span class="rc-muted">{{ t.text }}</span></li>
         {%- endfor %}
         </ul>
@@ -87,7 +87,8 @@
       <section class="rc-sec" aria-labelledby="tc-about">
         <h2 id="tc-about">About</h2>
         <p>A proof is checked by the kernels of the release in its <code>lean-toolchain</code> file. Its page names them.</p>
-        <p>A release is added when {{ wanted_at }} accounts at least {{ min_age_days }} days old ask for it within {{ window_days }} days. A release nobody used for {{ window_days }} days still runs on request.</p>
+        <p>A release is wanted when {{ wanted_at }} accounts at least {{ min_age_days }} days old ask for it within {{ window_days }} days. QED adds wanted releases in the order they were asked for.</p>
+        <p>A release nobody used for {{ window_days }} days still runs on request.</p>
         <p><a href="/about#checks">How QED checks a proof</a></p>
       </section>
       <section class="rc-sec" aria-labelledby="tc-squares">
