@@ -105,6 +105,16 @@ async fn serve_until_stopped(
         }
         result = startup => result?,
     };
+    // What this worker verifies with, for the site's identical-input cache (ADR 0055): known to
+    // the site before the worker takes a job, then kept current in a loop of its own.
+    tokio::select! {
+        biased;
+        signal = shutdown.wait() => {
+            tracing::info!(signal, "stopping during startup");
+            return Ok(Stop::Signal(signal));
+        }
+        () = qed_worker::input_cache::publish_first(&app) => {}
+    }
 
     // The repositories declared in configuration: new or changed ones get a run.
     if serve {
@@ -124,6 +134,15 @@ async fn serve_until_stopped(
     core.spawn(app::housekeeping(app.clone(), stopped.clone(), serve));
     // Side loops start again after a panic, and the worker goes on verifying.
     let mut side = JoinSet::new();
+    {
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "cache-routes",
+            stopped.clone(),
+            move || qed_worker::input_cache::publish_loop(app.clone(), stopped.clone()),
+        ));
+    }
     if app.config.metrics_addr.is_some() {
         let (app, stopped) = (app.clone(), stopped.clone());
         side.spawn(health::respawning(

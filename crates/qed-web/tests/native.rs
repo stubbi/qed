@@ -114,7 +114,14 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         "theorem Discovery.fixtureProof : True := trivial".into(),
         None,
     )?;
-    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let (draft, _) = native::enqueue_with(
+        &db.pool,
+        &account,
+        "source-project",
+        &revision,
+        native::Reuse::Never,
+    )
+    .await?;
     let verification: Uuid = sqlx::query_scalar(
         "insert into verifications
             (candidate_id, verifier_version, started_at, finished_at, result,
@@ -267,6 +274,222 @@ async fn the_workspace_uses_the_sign_in_session_and_stays_on_the_qed_origin() ->
     assert!(private.body.contains("@alice / research"));
     assert!(private.body.contains(revision.id()));
     assert!(!private.body.contains("Publish this revision"));
+
+    // A worker verified it under the current verifier: the same revision in another project is
+    // answered from that verification, says so, and offers no publication but a run of its own.
+    use qed_core::db::input_cache as cache;
+    let prefix = cache::prefix(
+        &json!({"binary_sha256": "v1"}),
+        &json!({"descriptor_sha256": "e"}),
+        cache::Request::Source { course: false },
+    )?;
+    cache::publish_routes(
+        &db.pool,
+        "w",
+        &"a".repeat(64),
+        &[(cache::source_route(TOOLCHAIN, false), prefix.clone())].into(),
+    )
+    .await?;
+    let first: uuid::Uuid = draft.trim_start_matches("/workspace/drafts/").parse()?;
+    let mut tx = db.pool.begin().await?;
+    let verification: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, attestation, attestation_sha256)
+         values ($1, 'test', now(), now(), 'pass', '{}', repeat('c', 64)) returning id",
+    )
+    .bind(first)
+    .fetch_one(&mut *tx)
+    .await?;
+    let key = cache::key(&prefix, &cache::source_input(revision.id())?)?;
+    cache::supersede(&mut tx, first).await?;
+    assert!(cache::record(&mut tx, verification, &key).await?);
+    sqlx::query("update candidates set state = 'verified' where id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let again = body.replace("project=research", "project=teaching");
+    let pushed = site
+        .req("POST", "/workspace/drafts", &headers, Some(&again))
+        .await;
+    assert_eq!(pushed.status, StatusCode::SEE_OTHER, "{}", pushed.body);
+    let reused = pushed.headers[header::LOCATION].to_str()?.to_string();
+    let page = site.req("GET", &reused, &[("cookie", &cookie)], None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Answered from an earlier verification"));
+    assert!(page.body.contains(&verification.to_string()));
+    assert!(page.body.contains("Run it again"));
+    assert!(!page.body.contains("Publish this revision"));
+    let fresh = format!("{reused}/fresh");
+    let foreign = site
+        .req(
+            "POST",
+            &fresh,
+            &[("origin", "https://example.test"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    let ran = site
+        .req(
+            "POST",
+            &fresh,
+            &[("origin", "https://qedsquare.com"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(ran.status, StatusCode::SEE_OTHER, "{}", ran.body);
+    assert_eq!(ran.headers[header::LOCATION].to_str()?, reused);
+    let page = site.req("GET", &reused, &[("cookie", &cookie)], None).await;
+    assert!(page.body.contains("Waiting for a worker."), "{}", page.body);
+    assert!(!page.body.contains("Run it again"));
+    let id = reused.trim_start_matches("/workspace/drafts/");
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from jobs where idempotency_key = 'verify:' || $1 || ':native'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(jobs, 1);
+    db.drop().await;
+    Ok(())
+}
+
+/// Over the API and MCP, a revision QED verified already is answered from that verification, and
+/// `?fresh=true` or `fresh: true` runs it: a new draft runs, and a draft that was answered gets a
+/// run of its own (docs/verification.md, "Identical inputs").
+#[tokio::test]
+async fn the_api_and_mcp_answer_identical_revisions_and_run_fresh_ones() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the native API test");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let owner = format!("qed_{}", "a".repeat(64));
+    native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(owner.as_bytes())).await?;
+    let authorization = format!("Bearer {owner}");
+    let headers = [
+        ("authorization", authorization.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )?;
+    let body = serde_json::to_string(&revision)?;
+    let push =
+        |project: &str, query: &str| format!("/api/v1/native/projects/{project}/drafts{query}");
+    let jobs = |id: Value| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from jobs where idempotency_key = 'verify:' || $1 || ':native'",
+            )
+            .bind(id.as_str().unwrap_or_default().to_string())
+            .fetch_one(&pool)
+            .await
+        }
+    };
+
+    let first = site
+        .req("POST", &push("research", ""), &headers, Some(&body))
+        .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    let first: Uuid =
+        serde_json::from_value(serde_json::from_str::<Value>(&first.body)?["id"].clone())?;
+
+    // A worker verifies it under the verifier every live worker names.
+    use qed_core::db::input_cache as cache;
+    let prefix = cache::prefix(
+        &json!({"binary_sha256": "v1"}),
+        &json!({"descriptor_sha256": "e"}),
+        cache::Request::Source { course: false },
+    )?;
+    cache::publish_routes(
+        &db.pool,
+        "w",
+        &"a".repeat(64),
+        &[(cache::source_route(TOOLCHAIN, false), prefix.clone())].into(),
+    )
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    let verification: Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, attestation, attestation_sha256)
+         values ($1, 'test', now(), now(), 'pass', '{}', repeat('c', 64)) returning id",
+    )
+    .bind(first)
+    .fetch_one(&mut *tx)
+    .await?;
+    let key = cache::key(&prefix, &cache::source_input(revision.id())?)?;
+    cache::supersede(&mut tx, first).await?;
+    assert!(cache::record(&mut tx, verification, &key).await?);
+    sqlx::query("update candidates set state = 'verified' where id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // The same revision in another project is answered at once: 201, and no job.
+    let answered = site
+        .req("POST", &push("teaching", ""), &headers, Some(&body))
+        .await;
+    assert_eq!(answered.status, StatusCode::CREATED, "{}", answered.body);
+    let answered: Value = serde_json::from_str(&answered.body)?;
+    assert_eq!(answered["state"], "verified");
+    assert_eq!(
+        answered["reused_from"]["verification_id"],
+        verification.to_string()
+    );
+    assert_eq!(jobs(answered["id"].clone()).await?, 0);
+
+    // `?fresh=true` runs it in a third project: 202, and its job.
+    let fresh = site
+        .req(
+            "POST",
+            &push("reading", "?fresh=true"),
+            &headers,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(fresh.status, StatusCode::ACCEPTED, "{}", fresh.body);
+    let fresh: Value = serde_json::from_str(&fresh.body)?;
+    assert_eq!(fresh["state"], "queued");
+    assert!(fresh["reused_from"].is_null(), "{fresh}");
+    assert_eq!(jobs(fresh["id"].clone()).await?, 1);
+
+    // And gives the answered draft a run of its own: the same draft (200), queued, with its job.
+    let again = site
+        .req(
+            "POST",
+            &push("teaching", "?fresh=true"),
+            &headers,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let again: Value = serde_json::from_str(&again.body)?;
+    assert_eq!(again["id"], answered["id"]);
+    assert_eq!(again["state"], "queued");
+    assert!(again["reused_from"].is_null(), "{again}");
+    assert_eq!(jobs(again["id"].clone()).await?, 1);
+
+    // MCP answers the same way, and `fresh: true` gives the answered draft its run.
+    let arguments = json!({"project": "notes", "revision": revision});
+    let mcp = mcp_call(&site, &owner, "push_native_draft", arguments).await?;
+    assert_eq!(mcp["state"], "verified", "{mcp}");
+    assert_eq!(
+        mcp["reused_from"]["verification_id"],
+        verification.to_string()
+    );
+    assert_eq!(jobs(mcp["id"].clone()).await?, 0);
+    let arguments = json!({"project": "notes", "revision": revision, "fresh": true});
+    let mcp_fresh = mcp_call(&site, &owner, "push_native_draft", arguments).await?;
+    assert_eq!(mcp_fresh["id"], mcp["id"]);
+    assert_eq!(mcp_fresh["state"], "queued");
+    assert!(mcp_fresh["reused_from"].is_null(), "{mcp_fresh}");
+    assert_eq!(jobs(mcp["id"].clone()).await?, 1);
     db.drop().await;
     Ok(())
 }

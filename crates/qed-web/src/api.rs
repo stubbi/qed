@@ -201,6 +201,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/feed", &["tab", "after"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
+    ("/native/projects/{project}/drafts", &["fresh"]),
     ("/suggest", &["q"]),
     (
         "/packages/resolve",
@@ -2546,5 +2547,35 @@ mod status_tests {
             said.contains(&format!("at most {WORKER_STARTS_SHOWN}.")),
             "{said:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every query parameter the OpenAPI document names for an `/api/v1` operation is one
+    /// [`super::known_params`] lets through, so a documented parameter is never refused.
+    #[test]
+    fn every_documented_query_parameter_is_accepted() {
+        let doc = crate::openapi::document("https://qedsquare.com");
+        let mut missing = Vec::new();
+        for (path, operations) in doc["paths"].as_object().into_iter().flatten() {
+            let Some(route) = path.strip_prefix("/api/v1") else {
+                continue;
+            };
+            let allowed: &[&str] = super::PARAMS
+                .iter()
+                .find(|(p, _)| *p == route)
+                .map(|(_, a)| *a)
+                .unwrap_or(&[]);
+            for operation in operations.as_object().into_iter().flatten().map(|(_, o)| o) {
+                for parameter in operation["parameters"].as_array().into_iter().flatten() {
+                    let name = parameter["name"].as_str().unwrap_or_default();
+                    if parameter["in"] == "query" && !allowed.contains(&name) {
+                        missing.push(format!("{path} ?{name}"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "refused but documented: {missing:?}");
     }
 }

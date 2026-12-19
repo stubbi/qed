@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::testdb;
 
-const WEB: &str = "qed_web_access";
-const WORKER: &str = "qed_worker_access";
+pub(crate) const WEB: &str = "qed_web_access";
+pub(crate) const WORKER: &str = "qed_worker_access";
 const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
@@ -64,7 +64,7 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 35] = [
+const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("avatars", &["insert", "update", "delete"]),
@@ -75,6 +75,7 @@ const WEB_WRITES: [(&str, &[&str]); 35] = [
     ("follows", &["insert", "delete"]),
     ("identities", &["insert", "update"]),
     ("indexnow_queue", &["insert", "update", "delete"]),
+    ("input_cache_hits", &["insert"]),
     ("jobs", &["insert", "update"]),
     ("learner_answers", &["insert", "update"]),
     ("learner_checks", &["insert", "update"]),
@@ -129,10 +130,12 @@ const WEB_INSERTS_COLUMNS: [(&str, &[&str]); 5] = [
 ];
 
 /// Columns the site updates by column only: when a client asked again for an item that a source
-/// refused for what GitHub showed (ADR 0045), and the account a follow points at and its handle.
-const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 2] = [
+/// refused for what GitHub showed (ADR 0045), the account a follow points at and its handle, and
+/// the public scope of a cached verdict whose draft it publishes (ADR 0055 decision 7).
+pub(crate) const WEB_UPDATES_COLUMNS: [(&str, &[&str]); 3] = [
     ("batch_publications", &["requested_at"]),
     ("follows", &["handle", "identity_id"]),
+    ("input_cache", &["public_sha256"]),
 ];
 
 /// Whether the site may `privilege` on `table`.
@@ -154,7 +157,7 @@ pub(crate) async fn as_role(pool: &PgPool, role: &str) -> PgPool {
 }
 
 /// The SQLSTATE a statement fails with, or `None` when it succeeds.
-async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
+pub(crate) async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
     match sqlx::query(sql).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(e)) => e.code().map(|c| c.to_string()),
@@ -162,7 +165,7 @@ async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
     }
 }
 
-const DENIED: Option<&str> = Some("42501");
+pub(crate) const DENIED: Option<&str> = Some("42501");
 
 /// One verification and its log entry, numbered `i`.
 async fn one_entry(pool: &PgPool, i: u32) -> Uuid {

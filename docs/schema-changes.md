@@ -3,6 +3,25 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0442_input_cache.sql (engine, 19 Dec 2026)
+
+A cache for identical inputs (ADR 0055 decision 7, ADR 0025 decision 3; docs/verification.md,
+"Identical inputs"). Additive: three new tables, no verdict or attestation changes.
+
+- `input_cache_workers`: one row per live worker, its binary's SHA-256 and, per route
+  (`source:<toolchain>`, `course:<toolchain>`, `pair:<environment>`), the prefix of the key it would
+  verify under. Writer: the worker, before it takes its first job and then every 15 seconds,
+  removed when it stops. Reader: site.
+- `input_cache`: verdicts that may answer a later identical input, one row per verification, found
+  only by a digest of a scope and the key (`owner_sha256`, `public_sha256`). Writer: the worker, in
+  the transaction that records a pass or fail; it removes a candidate's rows when it records a
+  later pass or fail of it, and queues a run of every draft a removed row answered. The site
+  updates `public_sha256` only (column grant), when it publishes the verification's draft. Reader:
+  site.
+- `input_cache_hits`: a draft answered from the cache, pointing at the verification that answered
+  it, with its attestation digest and date. Writer: the site (insert only), in the transaction that
+  makes the draft; a later run of the draft leaves the row as history. Reader: site and worker.
+
 ## 0441_interactive_lane.sql (engine, 19 Dec 2026)
 
 - New partial index `jobs_interactive_ready` on `jobs (priority, cost_class, run_after)` for queued

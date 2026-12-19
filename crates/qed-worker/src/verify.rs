@@ -811,6 +811,7 @@ pub(crate) async fn record_run(
     );
     let att = &out.attestation;
     record_intent.check_attestation(att)?;
+    let ordinary = matches!(record_intent, record::RecordIntent::Ordinary);
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
@@ -846,6 +847,23 @@ pub(crate) async fn record_run(
             record::insert_module_graph(&mut tx, recorded.verification_id, &none).await?;
         }
         (None, false) => {}
+    }
+    // The verdict may answer later identical inputs (ADR 0055 decision 7), and supersedes the
+    // candidate's earlier ones. A private trial or capture changes nothing there.
+    if ordinary {
+        let key = crate::input_cache::run_key(app, &p.spec, env, p.reference_sha256, course, att)
+            .unwrap_or_else(|error| {
+                tracing::warn!(run = %run_id, %error, "no key for the identical-input cache");
+                None
+            });
+        crate::input_cache::record(
+            &mut tx,
+            input.id,
+            recorded.verification_id,
+            att,
+            key.as_deref(),
+        )
+        .await?;
     }
     // A durable marker commits with the ordinary proof. A savepoint isolates
     // any capture bookkeeping error from the proof verdict itself.

@@ -332,9 +332,15 @@ pub(crate) async fn push(
         .await;
     }
     let result = match source_revision(&form) {
-        Ok(revision) => native::enqueue(&state.db, &owner, form.project.trim(), &revision)
-            .await
-            .map_err(api_error),
+        Ok(revision) => native::enqueue_with(
+            &state.db,
+            &owner,
+            form.project.trim(),
+            &revision,
+            native::Reuse::Allowed,
+        )
+        .await
+        .map_err(api_error),
         Err(error) => Err(error),
     };
     match result {
@@ -399,9 +405,19 @@ struct DraftView {
     chrome: Chrome,
     handle: String,
     draft: native::Draft,
+    /// The identical earlier verification that answered the draft, while it has no run of its
+    /// own (docs/verification.md, "Identical inputs").
+    reused: Option<Reused>,
     steps: Vec<Step>,
     theorems: Vec<native::ReleasedTheorem>,
     error: Option<String>,
+}
+
+struct Reused {
+    verification: Uuid,
+    attestation: String,
+    day: String,
+    iso: String,
 }
 
 async fn draft_view(
@@ -421,8 +437,15 @@ async fn draft_view(
     } else {
         Vec::new()
     };
+    let reused = draft.reused_from.as_ref().map(|r| Reused {
+        verification: r.verification_id,
+        attestation: r.attestation_sha256.clone(),
+        day: crate::util::day(&r.verified_at),
+        iso: r.verified_at.to_rfc3339(),
+    });
     let theorems = if draft.state == "verified"
         && draft.release_id.is_none()
+        && reused.is_none()
         && let Some(verification) = draft.verification_id
     {
         native::preview(&state.db, owner.id, id, verification)
@@ -444,6 +467,7 @@ async fn draft_view(
         chrome: Chrome::new(state, "workspace"),
         handle: owner.name.clone(),
         draft,
+        reused,
         steps,
         theorems,
         error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
@@ -485,10 +509,51 @@ pub(crate) async fn publish(
     };
     match native::publish(&state.db, owner.id, id, form.verification_id).await {
         Ok(release) => private(Redirect::to(&format!("/r/{release}")).into_response()),
-        Err(error) => match draft_view(&state, &headers, id, Some(api_error(error))).await {
+        Err(error) => {
+            let error = match error {
+                native::Error::Reused => ApiError::new(
+                    StatusCode::CONFLICT,
+                    "reused_verification",
+                    "An identical earlier verification answered this draft; a release needs a run of the draft's own.",
+                    "Choose Run it again on this page, wait for the run to pass, then publish it.",
+                ),
+                error => api_error(error),
+            };
+            match draft_view(&state, &headers, id, Some(error)).await {
+                Ok(response) => response,
+                Err(error) => browser_error(&state, &path, error),
+            }
+        }
+    }
+}
+
+/// "Run it again": a draft answered from an identical earlier verification gets a run of its own,
+/// which a publication needs.
+pub(crate) async fn run_again(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let path = format!("{PATH}/drafts/{id}");
+    if let Err(error) = verify_origin(&state, &headers) {
+        return browser_error(&state, &path, error);
+    }
+    let owner = match account(&state, &headers).await {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return private(Redirect::to(SIGN_IN).into_response()),
+        Err(error) => return browser_error(&state, &path, error),
+    };
+    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
+    if !limit.allowed {
+        let error = ApiError::limited(&limit, "draft uploads an hour");
+        return match draft_view(&state, &headers, id, Some(error)).await {
             Ok(response) => response,
             Err(error) => browser_error(&state, &path, error),
-        },
+        };
+    }
+    match native::run_again(&state.db, &owner, id).await {
+        Ok(_) => private(Redirect::to(&path).into_response()),
+        Err(error) => browser_error(&state, &path, api_error(error)),
     }
 }
 

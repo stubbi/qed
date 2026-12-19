@@ -101,6 +101,10 @@ enum Action {
         toolchain: Option<String>,
         #[command(flatten)]
         citation: Cite,
+        /// Run the revision even when an identical earlier verification could answer it, and give
+        /// a draft answered that way a run of its own, which publishing needs.
+        #[arg(long)]
+        fresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -190,6 +194,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             revision,
             toolchain,
             citation,
+            fresh,
             json,
         } => {
             let citation = citation.into();
@@ -202,7 +207,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 );
                 read_revision(&revision)?
             };
-            hosted::push(server, token, &project, &revision, json).await
+            hosted::push(server, token, &project, &revision, fresh, json).await
         }
         Action::Submit { batch, json } => {
             let request = if batch.as_os_str() == "-" {

@@ -965,6 +965,8 @@ pub async fn shut_down(
             }
         }
     };
+    // Answers from the cache must not name this worker's verifier once it stops.
+    let _ = tokio::time::timeout(RELEASE_WAIT, crate::input_cache::forget(app)).await;
     let late = tokio::time::timeout(grace, drained).await.is_err();
     if late {
         tracing::warn!("jobs still running after the grace period go back to the queue");

@@ -1002,7 +1002,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "version_exists", "unavailable_release", "authentication_required", "invalid_body", "verification_changed", "unsupported_toolchain", "no_listable_theorems"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "version_exists", "unavailable_release", "authentication_required", "invalid_body", "verification_changed", "unsupported_toolchain", "no_listable_theorems", "reused_verification"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,
