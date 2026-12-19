@@ -1414,6 +1414,16 @@ async fn loading_a_closure_checks_every_hash() {
             .execute(&fx.pool)
             .await
             .unwrap();
+        // Read again: the closure carries each module's image as it was read.
+        let c = closure(
+            &fx.pool,
+            Scope::Owner(a),
+            std::slice::from_ref(&y.module_sha256),
+            export(1),
+            &Limits::INITIAL,
+        )
+        .await
+        .unwrap();
         load(&fx.pool, &c).await.unwrap();
     }
 }
