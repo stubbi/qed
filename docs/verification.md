@@ -1379,6 +1379,27 @@ the same library. A counted kernel that faults on `Lean` fails the qualification
 would not qualify with nanoda counted. The attack and statement corpora passed in both
 environments.
 
+**v4.36.0 on `Init` and `Lean`.** CI run 50501666895 replayed v4.36.0's own `Init` and `Lean` the
+same way, once, to measure its nanoda. Its profile, `v4.36-six`, is unchanged. Wall time, CPU time
+and peak memory:
+
+| Step | v4.36.0 `Init` | v4.36.0 `Lean` |
+| --- | --- | --- |
+| export | 13 s, 11 s, 950 MiB | 34 s, 30 s, 2,400 MiB |
+| `leanchecker` | 49 s, 49 s, 735 MiB | 112 s, 112 s, 1,446 MiB |
+| `leanchecker-paranoid` | 58 s, 58 s, 768 MiB | 136 s, 136 s, 1,600 MiB |
+| `nanoda`, counted | 16 s, 30 s, 465 MiB | killed at 14,582 MiB after 136 s |
+| lean4lean the release ships, counted | 70 s, 70 s, 671 MiB | 147 s, 142 s, 1,381 MiB |
+| `con-leche --jobs=2` | 38 s, 67 s, 575 MiB | 96 s, 142 s, 1,421 MiB |
+| `con-ron --jobs=2` | 47 s, 81 s, 1,042 MiB | 193 s, 255 s, 2,826 MiB |
+
+nanoda 0.4.17 (nanoda_lib `4c544ed`), which counts on `v4.36-six`, was ended by SIGKILL on `Lean`
+as nanoda 0.4.19 of v4.35.0 was. Every other kernel accepted both. The attack and statement corpora
+passed. A run's export holds the closure of its own declarations, not the whole of `Lean`, and which
+declarations take nanoda's memory is not measured. The qualification runs v4.36.0 again when a
+change edits its environment file or a pin that builds its kernels, and that run fails while nanoda
+counts there.
+
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
 The v4.36 kernels cannot give a sound verdict on a v4.33.1 export, measured on the full v4.33.1
