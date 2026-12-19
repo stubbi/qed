@@ -157,6 +157,14 @@ impl Queue {
             .unwrap()
     }
 
+    async fn interruptions(&self, id: Uuid) -> i32 {
+        sqlx::query_scalar("select interruptions from jobs where id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn wait_for_first_claim(&self) {
         timeout(WAIT, async {
             while self.state(self.first).await.0 != "running" {
@@ -220,6 +228,59 @@ async fn assert_drains(command: &str, number: libc::c_int, signal: &str) {
 
     assert_eq!(queue.state(queue.first).await, ("done".into(), 1));
     assert_eq!(queue.state(queue.second).await, ("queued".into(), 0));
+    queue.drop().await;
+}
+
+/// 19 Dec 2026: each release restarted the worker, which gave its jobs 25 seconds and then put
+/// them back, so every deploy cut off every run under way. Production now gives them minutes to
+/// end (stubbi/cloud deploy/apps/qed/worker.yaml). The worker keeps house while they drain: a job
+/// of a worker that died meanwhile goes back once its lease ran out, as it would at any other
+/// time, and `/healthz` and the queue snapshot stay current. The job that ran when the stop came
+/// ends once, on the attempt it was claimed for, with no interruption, and the next worker,
+/// started after this one exited, runs only the job that went back.
+#[tokio::test]
+async fn serve_finishes_its_job_on_sigterm_and_keeps_house_meanwhile() {
+    let Some(queue) = Queue::prepare().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let lock = queue.block_sweep().await;
+    let mut worker = Worker::start(&queue.url, "serve", 60);
+    queue.wait_for_first_claim().await;
+
+    worker.signal(libc::SIGTERM);
+    worker.wait_for_stop("SIGTERM").await;
+    // A job of a worker that died: its lease ran out while this one drains.
+    sqlx::query(
+        "update jobs set state = 'running', locked_by = 'worker-gone', locked_at = now(),
+                attempts = 1, lease_expires_at = now() - interval '1 second'
+         where id = $1",
+    )
+    .bind(queue.second)
+    .execute(&queue.pool)
+    .await
+    .unwrap();
+    // Housekeeping passes every 15 seconds.
+    timeout(Duration::from_secs(25), async {
+        while queue.state(queue.second).await.0 != "queued" {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the draining worker put back the job whose lease ran out");
+    assert_eq!(queue.state(queue.first).await, ("running".into(), 1));
+
+    lock.commit().await.unwrap();
+    worker.wait_for_exit(WAIT).await;
+    assert_eq!(queue.state(queue.first).await, ("done".into(), 1));
+    assert_eq!(queue.interruptions(queue.first).await, 0);
+
+    let mut next = Worker::start(&queue.url, "drain", 15);
+    next.wait_for_exit(WAIT * 2).await;
+    assert_eq!(queue.state(queue.first).await, ("done".into(), 1));
+    assert_eq!(queue.interruptions(queue.first).await, 0);
+    assert_eq!(queue.state(queue.second).await, ("done".into(), 1));
+    assert_eq!(queue.interruptions(queue.second).await, 1);
     queue.drop().await;
 }
 

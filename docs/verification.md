@@ -922,7 +922,13 @@ hold only against the jobs it kept back, at a cost that does not grow with the h
 is open in stubbi/qed#177.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
-`QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
+`QED_SHUTDOWN_GRACE_SECS` to end. Housekeeping and the metrics go on meanwhile, so `/healthz`, the
+queue snapshot, the lease expiry and the reaper stay current however long that takes. Production
+gives the jobs minutes, enough for a run that had just started (stubbi/cloud
+`deploy/apps/qed/worker.yaml`): what a run did is kept whole only on the worker that ran it. A run
+taken up by the next worker repeats the steps that run in the worker's own process, and, after a
+release that moved the verifier pin, every step, since each step's identity names the image.
+When the grace period ends, the worker aborts the rest and puts their jobs back without using
 an attempt: queued at once, their candidates queued with the reason `the worker stopped before the
 run ended; the run starts again` (`jobs::release_held`). Their runs are suspended, and keep their
 step Jobs and volumes for the next worker ("Taking up a run"). With `QED_ADOPT_SECS` at 0, or for a

@@ -166,8 +166,13 @@ async fn serve_until_stopped(
         ));
     }
 
+    // A stop ends the claims at once. Housekeeping and the side loops go on while the jobs that
+    // run drain, which may take minutes in production (stubbi/cloud deploy/apps/qed/worker.yaml):
+    // `/healthz`, the queue snapshot the alerts read, the lease expiry and the reaper stay current
+    // until the worker puts back what still runs.
+    let (stop_claims, claims_stopped) = watch::channel(false);
     let (cancel, cancelled) = watch::channel(false);
-    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
+    let mut job_loops = app::take_jobs(&app, claims_stopped, cancelled);
 
     let drained = async {
         if serve {
@@ -178,7 +183,7 @@ async fn serve_until_stopped(
     };
     let why =
         health::wait_for_stop(&HEALTH, shutdown.wait(), &mut job_loops, &mut core, drained).await?;
-    let _ = stop.send(true);
+    let _ = stop_claims.send(true);
     if serve {
         HEALTH.stopped(why.marker());
     }
@@ -196,6 +201,7 @@ async fn serve_until_stopped(
         serve,
     )
     .await;
+    let _ = stop.send(true);
     Ok(why)
 }
 
