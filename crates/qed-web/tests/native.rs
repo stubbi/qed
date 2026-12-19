@@ -149,7 +149,8 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     .bind(json!(results))
     .fetch_one(&db.pool)
     .await?;
-    let proof_path = format!("/r/{release}/theorems/Discovery.fixtureProof");
+    // A release lives at its project's address, pinned by `?release=`.
+    let proof_path = format!("/alice/source-project/Discovery.fixtureProof?release={release}");
 
     let result = site
         .get("/explore?q=Discovery.fixtureProof&partial=1")
@@ -172,8 +173,51 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert_eq!(symbolic["items"][0]["name"], "⊕");
     assert_eq!(symbolic["capped"], false);
     check_head(&proof_path, &site.get(&proof_path).await, true);
-    let release_path = format!("/r/{release}");
-    check_head(&release_path, &site.get(&release_path).await, true);
+    let release_path = format!("/alice/source-project?release={release}");
+    let page = site.get(&release_path).await;
+    check_head(&release_path, &page, true);
+    assert!(
+        page.body.contains(&format!(
+            "<link rel=\"canonical\" href=\"https://qedsquare.com{}\"",
+            release_path.replace('&', "&amp;")
+        )),
+        "{release_path} is its own canonical address"
+    );
+    assert!(page.body.contains(&proof_path.replace('&', "&amp;")));
+    // Without `release`, the address shows the latest release; another project's release or a
+    // name the release does not list is not found there.
+    let latest = site.get("/alice/source-project").await;
+    check_head("/alice/source-project", &latest, true);
+    assert!(latest.body.contains(&format!("/r/{release}/source.json")));
+    for missing in [
+        format!("/alice/source-project?release={}", Uuid::nil()),
+        "/alice/source-project?release=nope".to_string(),
+        format!("/alice/source-project/Nothing.here?release={release}"),
+        "/alice/other-project".to_string(),
+    ] {
+        assert_eq!(
+            site.get(&missing).await.status,
+            StatusCode::NOT_FOUND,
+            "{missing}"
+        );
+    }
+
+    // The old addresses move there with 308, and the source stays where it was.
+    for (old, new) in [
+        (format!("/r/{release}"), release_path.clone()),
+        (
+            format!("/r/{release}/theorems/Discovery.fixtureProof"),
+            proof_path.clone(),
+        ),
+    ] {
+        let moved = site.get(&old).await;
+        assert_eq!(moved.status, StatusCode::PERMANENT_REDIRECT, "{old}");
+        assert_eq!(moved.headers[header::LOCATION], new.as_str(), "{old}");
+    }
+    let unknown = site.get(&format!("/r/{}", Uuid::nil())).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let source = site.get(&format!("/r/{release}/source.json")).await;
+    assert_eq!(source.status, StatusCode::OK);
 
     db.drop().await;
     Ok(())

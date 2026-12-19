@@ -409,6 +409,8 @@ struct DraftView {
     draft: native::Draft,
     steps: Vec<Step>,
     theorems: Vec<native::ReleasedTheorem>,
+    /// The page of the draft's published release.
+    release: Option<String>,
     error: Option<String>,
 }
 
@@ -439,6 +441,12 @@ async fn draft_view(
     } else {
         Vec::new()
     };
+    let release = match draft.release_id {
+        Some(release) => native::release_address(&state.db, release)
+            .await?
+            .map(|address| crate::native::release_path(&address, release)),
+        None => None,
+    };
     let path = format!("{PATH}/drafts/{id}");
     let status = error.as_ref().map_or(StatusCode::OK, |e| e.status);
     let page = DraftView {
@@ -454,6 +462,7 @@ async fn draft_view(
         draft,
         steps,
         theorems,
+        release,
         error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
     };
     Ok(private(html_status(&page, Some("noindex, follow"), status)))
@@ -491,8 +500,18 @@ pub(crate) async fn publish(
         Ok(None) => return private(Redirect::to(SIGN_IN).into_response()),
         Err(error) => return browser_error(&state, &path, error),
     };
-    match native::publish(&state.db, owner.id, id, form.verification_id).await {
-        Ok(release) => private(Redirect::to(&format!("/r/{release}")).into_response()),
+    let published = match native::publish(&state.db, owner.id, id, form.verification_id).await {
+        Ok(release) => native::release_address(&state.db, release)
+            .await
+            .map(|address| (release, address))
+            .map_err(native::Error::from),
+        Err(error) => Err(error),
+    };
+    match published {
+        Ok((release, Some(address))) => {
+            private(Redirect::to(&crate::native::release_path(&address, release)).into_response())
+        }
+        Ok((_, None)) => browser_error(&state, &path, api_error(native::Error::InvalidEvidence)),
         Err(error) => match draft_view(&state, &headers, id, Some(api_error(error))).await {
             Ok(response) => response,
             Err(error) => browser_error(&state, &path, error),

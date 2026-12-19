@@ -859,11 +859,11 @@ async fn body(
                     .proofs
                     .into_iter()
                     .map(|p| NativeCard {
-                        href: crate::proof_graph::path(p.release_id, &p.name),
+                        href: crate::proof_graph::path(&p.address, p.release_id, &p.name),
                         name_html: marked(&p.name, &terms, true),
                         statement: util::clip(list_statement(&p.statement), 300),
                         project: format!("{} / {}", p.account, p.project),
-                        release: format!("/r/{}", p.release_id),
+                        release: crate::native::release_path(&p.address, p.release_id),
                         date: util::day(&p.verified_at),
                         date_iso: util::rfc3339(&p.verified_at),
                         conditional: p.status == "conditional",

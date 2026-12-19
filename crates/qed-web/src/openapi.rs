@@ -15,6 +15,7 @@ use crate::responses as r;
 pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/theorems"),
     ("get", "/api/v1/theorems/{project}/{name}"),
+    ("get", "/api/v1/theorems/by-path/{path}"),
     ("get", "/api/v1/verifications/{id}"),
     ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
     ("get", "/api/v1/verifications/{id}/files/{name}"),
@@ -252,7 +253,13 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/theorems/{project}/{name}": {"get": {
             "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment and runs",
             "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded")],
-            "responses": with(json!({"200": ok("The theorem", record), "404": err("QED has no theorem by that name in that project")}))
+            "responses": with(json!({"200": ok("The theorem", record.clone()), "404": err("QED has no theorem by that name in that project")}))
+        }},
+        "/api/v1/theorems/by-path/{path}": {"get": {
+            "tags": ["theorems"], "operationId": "getTheoremByPath", "summary": "One theorem by the address of its page",
+            "description": "The same record as getTheorem, for the theorem whose page is at path: a theorem's path field without its leading slash, such as leanprover-community/mathlib4/Nat.Prime.two_le. The path resolves as the site does: the longest prefix that is a project's address names the project, and the rest is the Lean name.",
+            "parameters": [path_param("path", "A theorem page's path without the leading slash, each segment percent-encoded; slashes separate the segments")],
+            "responses": with(json!({"200": ok("The theorem", record), "404": err("No theorem has its page at that path")}))
         }},
         "/api/v1/verifications/{id}": {"get": {
             "tags": ["verifications"], "operationId": "getVerification", "summary": "One verification run with its steps, attestation and files",

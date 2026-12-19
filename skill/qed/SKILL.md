@@ -55,7 +55,7 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    statement to `find_statement`. When nothing matches, QED corrects misspelt words and names the query it searched in
    `corrected_query`; pass `as_typed: true` to search only as written. Filter with `field` and
    `status`; page with `cursor`.
-3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
+3. Call `get_theorem` (`path`, or `project` and `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
 ## While proving: search first, compile last

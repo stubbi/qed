@@ -447,7 +447,10 @@ async fn the_site_the_api_and_mcp() {
         .split(".route(")
         .skip(1)
         .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
-        .map(|p| format!("/api/v1{}", p.replace("{*name}", "{name}")))
+        .map(|p| {
+            let p = p.replace("{*name}", "{name}").replace("{*path}", "{path}");
+            format!("/api/v1{p}")
+        })
         .chain(["/api/v1/version".to_string()])
         .collect();
     assert_eq!(
@@ -458,6 +461,10 @@ async fn the_site_the_api_and_mcp() {
         let concrete = path
             .replace("{project}", "mathlib")
             .replace("{name}", "Nat.exists_infinite_primes")
+            .replace(
+                "{path}",
+                "leanprover-community/mathlib4/Nat.exists_infinite_primes",
+            )
             .replace("{id}", &vid)
             .replace("{n}", "1")
             .replace("{seq}", "1")

@@ -192,15 +192,18 @@ fn release_id(server: &str, reference: &str) -> Result<String> {
         (url.origin() == base.origin() || retained)
             && url.username().is_empty()
             && url.password().is_none()
-            && url.query().is_none()
             && url.fragment().is_none(),
         "give a release URL on the configured QED server"
     );
-    let id = url
-        .path()
-        .strip_prefix("/r/")
-        .context("use a QED release page URL")?;
-    Ok(uuid::Uuid::parse_str(id)
+    // A release's page is its project's address with `?release={id}`; the old `/r/{id}` still
+    // names it.
+    let pinned: Vec<_> = url.query_pairs().collect();
+    let id = match (url.path().strip_prefix("/r/"), pinned.as_slice()) {
+        (Some(id), []) => id.to_string(),
+        (None, [(key, id)]) if key == "release" => id.to_string(),
+        _ => anyhow::bail!("use a QED release page URL"),
+    };
+    Ok(uuid::Uuid::parse_str(&id)
         .context("the release URL has an invalid ID")?
         .to_string())
 }
@@ -348,6 +351,30 @@ mod tests {
             .is_err()
         );
         assert!(endpoint("http://qedsquare.com", &["native"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn release_pages_at_project_addresses_name_their_release() -> Result<()> {
+        let id = "77b095ac-87dc-412f-b717-4d5e984480de";
+        let server = "https://qedsquare.com";
+        for page in [
+            format!("https://qedsquare.com/alice/demo?release={id}"),
+            format!("https://qedsquare.com/p/~alice.demo?release={id}"),
+            format!("https://qedsquare.com/alice/demo/Demo.main?release={id}"),
+        ] {
+            assert_eq!(release_id(server, &page)?, id, "{page}");
+        }
+        for page in [
+            "https://qedsquare.com/alice/demo".to_string(),
+            format!("https://qedsquare.com/alice/demo?release={id}&tab=runs"),
+            format!("https://qedsquare.com/alice/demo?version={id}"),
+            format!("https://qedsquare.com/r/{id}?release={id}"),
+            format!("https://example.com/alice/demo?release={id}"),
+            "https://qedsquare.com/alice/demo?release=nope".to_string(),
+        ] {
+            assert!(release_id(server, &page).is_err(), "{page}");
+        }
         assert!(endpoint("http://127.0.0.1:8791", &["native"]).is_ok());
         Ok(())
     }

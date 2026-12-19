@@ -66,6 +66,7 @@ use crate::state::Shared;
 pub fn app(st: Shared) -> Router {
     let api = Router::new()
         .route("/theorems", get(api::list_theorems))
+        .route("/theorems/by-path/{*path}", get(api::get_theorem_by_path))
         .route("/theorems/{project}/{*name}", get(api::get_theorem))
         .route("/verifications/{id}", get(api::get_verification))
         .route("/verifications/{id}/steps/{n}/log", get(api::get_step_log))
@@ -163,9 +164,9 @@ pub fn app(st: Shared) -> Router {
         .route("/", get(pages::home::get))
         .route("/index.md", get(pages::home::markdown_get))
         .route("/t/{project}/{*name}", get(pages::theorem::moved_from_slug))
-        .route("/r/{id}", get(native::page))
+        .route("/r/{id}", get(native::moved))
         .route("/r/{id}/source.json", get(native::download))
-        .route("/r/{id}/theorems/{*name}", get(proof_graph::page))
+        .route("/r/{id}/theorems/{*name}", get(proof_graph::moved))
         .route("/f", get(|| async { moved("/explore") }))
         .route(
             "/f/{*id}",
@@ -417,7 +418,8 @@ async fn root_file(
 
 /// `/{page}/{*rest}`: everything under a first segment that is not a route of its own. In order:
 /// a profile's pictures and files (`avatar/{file}`, `cite.bib`, `cite.json`, `feed.xml`), then the
-/// project, theorem or run list the path names (`qed_core::read::resolve`), then the old addresses
+/// project, theorem or run list the path names (`qed_core::read::resolve`), then a QED project's
+/// published release or a theorem in it (`native::at_path`), then the old addresses
 /// of profile tabs, which moved to `?tab=`. Routes of the site's own pages, such as
 /// `/learn/{slug}`, have a fixed first segment and win over this one.
 async fn under_page(
@@ -449,6 +451,9 @@ async fn under_page(
         Ok(Some(found)) => return resolved(st, &uri, &parts, found, &headers).await,
         Ok(None) => {}
         Err(e) => return pages::PageError::Db(e).render(&st, uri.path()),
+    }
+    if let Some(page) = native::at_path(&st, &uri, &parts).await {
+        return page;
     }
     if let [tab] = rest
         && let Some(sub) = pages::profile::Sub::tab(tab)

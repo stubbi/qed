@@ -2201,6 +2201,26 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
     let v: Value = serde_json::from_str(&r.body)?;
     assert_eq!(v["error"], "no_entry", "{v}");
 
+    // A pasted address without its scheme names the entry on QED's own host only.
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace(
+            "qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+            "propext",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for elsewhere in [
+        "https://example.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+        "https://example.com/t/mathlib/Nat.Prime.two_le",
+    ] {
+        let r = post(&site, &findings, &guest, &trace(elsewhere, "propext")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{elsewhere}: {}", r.body);
+    }
+
     // Without the script, the result is a page.
     let page = post_form(&site, &findings, &guest, &trace(slug, "propext")).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);

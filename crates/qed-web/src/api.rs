@@ -586,6 +586,10 @@ pub struct TheoremItem {
     pub name: String,
     /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
+    /// The theorem's page on the site, from its project's address and its name, such as
+    /// `/leanprover-community/mathlib4/Nat.Prime.two_le`. `url` is this path on QED's origin, and
+    /// `GET /api/v1/theorems/by-path` followed by this path returns the theorem.
+    pub path: String,
     pub url: String,
     pub api_url: String,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
@@ -653,6 +657,10 @@ pub struct TheoremRef {
     pub project: String,
     pub name: String,
     pub slug: String,
+    /// The theorem's page on the site, from its project's address and its name, such as
+    /// `/leanprover-community/mathlib4/Nat.Prime.two_le`. `url` is this path on QED's origin, and
+    /// `GET /api/v1/theorems/by-path` followed by this path returns the theorem.
+    pub path: String,
     pub url: String,
     pub api_url: String,
 }
@@ -668,11 +676,13 @@ pub fn verification_ref(st: &AppState, id: Uuid) -> VerificationRef {
 /// A reference to theorem `name` of the project with slug `project` and address `address`: its
 /// page at the address, its record in the API by slug.
 pub fn theorem_ref(st: &AppState, project: &str, address: &str, name: &str) -> TheoremRef {
+    let path = qed_core::address::theorem_path(address, name);
     TheoremRef {
         project: project.to_string(),
         name: name.to_string(),
         slug: format!("{project}/{name}"),
-        url: st.cfg.url(&qed_core::address::theorem_path(address, name)),
+        url: st.cfg.url(&path),
+        path,
         api_url: st.cfg.url(&format!(
             "/api/v1/theorems/{}/{}",
             util::seg(project),
@@ -696,6 +706,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         project: at.project,
         name: at.name,
         slug: r.slug.clone(),
+        path: at.path,
         url: at.url,
         api_url: at.api_url,
         status: r.status.clone(),
@@ -865,21 +876,75 @@ pub async fn theorem_json(
 ) -> Result<r::TheoremRecord, ApiError> {
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{p}/{name}")).await? else {
-        let near = nearby(st, Some(&p), name).await?;
-        let hint = match near.first() {
-            Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
-            None => String::new(),
-        };
-        return Err(ApiError::not_found(
-            format!("QED has no theorem {name} in {p}."),
-            format!(
-                "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
-                util::q(name)
-            ),
-        )
-        .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
-        .suggest(near));
+        return Err(no_theorem(st, &p, name).await?);
     };
+    record_json(st, t).await
+}
+
+/// What to say when project `project` (a slug) has no theorem `name`: the names nearest to it.
+async fn no_theorem(st: &AppState, project: &str, name: &str) -> Result<ApiError, ApiError> {
+    let near = nearby(st, Some(project), name).await?;
+    let hint = match near.first() {
+        Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
+        None => String::new(),
+    };
+    Ok(ApiError::not_found(
+        format!("QED has no theorem {name} in {project}."),
+        format!(
+            "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
+            util::q(name)
+        ),
+    )
+    .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
+    .suggest(near))
+}
+
+/// The full JSON of the theorem whose page is at `path`: a page path such as
+/// `leanprover-community/mathlib4/Nat.Prime.two_le`, with or without its leading `/`, or the
+/// page's whole URL. It resolves as the site does (`qed_core::read::resolve`). Shared with MCP.
+pub async fn theorem_json_at(st: &AppState, path: &str) -> Result<r::TheoremRecord, ApiError> {
+    use qed_core::read::resolve::{Resolved, resolve};
+    let given = path.trim();
+    let path = given.strip_prefix(st.cfg.origin.as_str()).unwrap_or(given);
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_start_matches('/');
+    let example = "leanprover-community/mathlib4/Nat.Prime.two_le";
+    let not_found = |message: String| {
+        ApiError::not_found(
+            message,
+            format!("A path is a theorem page's address without the origin, such as {example}; search results give it as path. Search with GET /api/v1/theorems?q=."),
+        )
+        .mcp(format!("Give path as a theorem page's address, such as {example}, or call search_theorems."))
+    };
+    let segments = util::segments(path).unwrap_or_default();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match resolve(&st.db, &parts).await? {
+        Some(Resolved::Theorem {
+            project_id, name, ..
+        }) => match theorems::detail_by_project(&st.db, project_id, &name).await? {
+            Some(t) => record_json(st, t).await,
+            None => {
+                let slug: String = sqlx::query_scalar("select slug from projects where id = $1")
+                    .bind(project_id)
+                    .fetch_one(&st.db)
+                    .await?;
+                Err(no_theorem(st, &slug, &name).await?)
+            }
+        },
+        Some(Resolved::Project { address, .. } | Resolved::ProjectRuns { address, .. }) => {
+            Err(not_found(format!(
+                "/{path} is the page of the project {address}, not of a theorem."
+            )))
+        }
+        None => Err(not_found(format!("QED has no page at /{path}."))),
+    }
+}
+
+/// The full JSON of theorem record `t`.
+async fn record_json(
+    st: &AppState,
+    t: theorems::TheoremDetail,
+) -> Result<r::TheoremRecord, ApiError> {
     let listed = read::LISTED.contains(&t.status.as_str());
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
@@ -967,6 +1032,7 @@ pub async fn theorem_json(
         project: at.project,
         name: at.name,
         slug: t.slug.clone(),
+        path: at.path.clone(),
         url: at.url,
         api_url: at.api_url,
         status: t.status.clone(),
@@ -1099,11 +1165,7 @@ pub async fn theorem_json(
             })
             .collect(),
         reused_modules,
-        badge: st.cfg.url(&format!(
-            "/badge/{}/{}.svg",
-            util::seg(&t.project_slug),
-            util::seg(&t.name)
-        )),
+        badge: st.cfg.url(&format!("/badge{}.svg", at.path)),
     })
 }
 
@@ -1164,6 +1226,20 @@ pub async fn get_theorem(
     Path((project, name)): Path<(String, String)>,
 ) -> ApiResult {
     ok(theorem_json(&st, &project, &name).await?)
+}
+
+/// `GET /api/v1/theorems/by-path/{path}`: the theorem whose page is at `path`, the page path
+/// without its leading `/`. The path is read from the request as it came, so an encoded `/` in a
+/// name stays part of the name.
+pub async fn get_theorem_by_path(
+    State(st): State<Shared>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+) -> ApiResult {
+    let path = uri
+        .path()
+        .strip_prefix("/api/v1/theorems/by-path/")
+        .unwrap_or("");
+    ok(theorem_json_at(&st, path).await?)
 }
 
 /// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.

@@ -838,3 +838,111 @@ async fn a_project_has_its_own_search() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     db.drop().await;
 }
+
+/// The API and MCP find a theorem by the path of its page, as the site does, and every theorem
+/// they return carries that path next to its URL.
+#[tokio::test]
+async fn the_api_finds_theorems_by_their_page_path() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let seeded = seed_addresses(&db.pool).await;
+    let json = |r: &Resp| -> serde_json::Value {
+        serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("{e}: {}", r.body))
+    };
+
+    for (path, slug, name) in &seeded {
+        let by_slug = a
+            .get(&format!(
+                "/api/v1/theorems/{}/{}",
+                qed_web::util::seg(slug),
+                qed_web::util::seg(name)
+            ))
+            .await;
+        assert_eq!(by_slug.status, StatusCode::OK, "{path}: {}", by_slug.body);
+        let by_path = a
+            .get(&format!("/api/v1/theorems/by-path/{}", &path[1..]))
+            .await;
+        assert_eq!(by_path.status, StatusCode::OK, "{path}: {}", by_path.body);
+        assert_eq!(by_path.body, by_slug.body, "{path}");
+        let v = json(&by_path);
+        assert_eq!(v["path"], path.as_str());
+        assert_eq!(v["url"], format!("https://qedsquare.com{path}"));
+        assert_eq!(v["badge"], format!("https://qedsquare.com/badge{path}.svg"));
+
+        // MCP takes the same path, with or without its leading slash, or the whole URL.
+        for given in [
+            path.clone(),
+            path[1..].to_string(),
+            format!("https://qedsquare.com{path}"),
+        ] {
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "get_theorem", "arguments": {"path": given}}});
+            let r = a
+                .req(
+                    "POST",
+                    "/mcp",
+                    &[
+                        ("content-type", "application/json"),
+                        ("accept", "application/json, text/event-stream"),
+                    ],
+                    Some(&body.to_string()),
+                )
+                .await;
+            let out = &json(&r)["result"]["structuredContent"];
+            assert_eq!(out["name"], name.as_str(), "{given}: {out}");
+            assert_eq!(out["path"], path.as_str(), "{given}");
+        }
+    }
+
+    // Search results carry the path next to the URL, and the path finds the same theorem.
+    let list = json(&a.get("/api/v1/theorems?limit=5").await);
+    let items = list["items"].as_array().expect("items");
+    assert!(!items.is_empty(), "{list}");
+    for item in items {
+        let path = item["path"].as_str().expect("path");
+        assert_eq!(
+            item["url"],
+            format!("https://qedsquare.com{path}"),
+            "{item}"
+        );
+        let found = json(&a.get(&format!("/api/v1/theorems/by-path{path}")).await);
+        assert_eq!(found["slug"], item["slug"], "{path}");
+    }
+
+    // Owner and repository in another case resolve to the same record.
+    let r = a
+        .get("/api/v1/theorems/by-path/Stubbi/QED-Examples/Registry.total")
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(json(&r)["path"], "/stubbi/qed-examples/Registry.total");
+
+    // A project's page, a missing name and an unknown path each say what went wrong.
+    for (path, says) in [
+        (
+            "stubbi/qed-examples",
+            "is the page of the project stubbi/qed-examples",
+        ),
+        (
+            "stubbi/qed-examples/No.such_name",
+            "QED has no theorem No.such_name",
+        ),
+        ("nobody/nothing/X", "QED has no page at /nobody/nothing/X"),
+    ] {
+        let r = a.get(&format!("/api/v1/theorems/by-path/{path}")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        let e = &json(&r)["error"];
+        assert_eq!(e["code"], "not_found", "{path}");
+        assert!(
+            e["message"].as_str().is_some_and(|m| m.contains(says)),
+            "{path}: {e}"
+        );
+        assert!(
+            e["next"].as_str().is_some_and(|n| !n.is_empty()),
+            "{path}: {e}"
+        );
+    }
+    db.drop().await;
+}
