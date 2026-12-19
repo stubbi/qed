@@ -371,21 +371,10 @@ pub(super) fn push_scored(
         ));
     if structural.on() {
         // The weight of the query's mentions the statement names, as a share of all of them.
-        let (groups, names, weights) = structural.resolved.arrays();
-        b.push(
-            " + coalesce((select sum(x.w) from (
-                  select distinct on (q.g) q.w from unnest(",
-        )
-        .push_bind(groups)
-        .push("::int4[], ")
-        .push_bind(names)
-        .push("::text[], ")
-        .push_bind(weights)
-        .push(
-            "::float8[]) q(g, c, w)
-                  where q.c = any(sh.constants) order by q.g) x), 0) * ",
-        )
-        .push_bind(structural.weight / structural.resolved.total().max(f64::MIN_POSITIVE));
+        b.push(" + ");
+        push_constant_weight(b, structural.resolved);
+        b.push(" * ")
+            .push_bind(structural.weight / structural.resolved.total().max(f64::MIN_POSITIVE));
     }
     b.push(
         ")::float8 as score
@@ -393,6 +382,20 @@ pub(super) fn push_scored(
     );
     if structural.on() {
         b.push(" left join statement_shapes sh on sh.declaration_id = m.decl");
+    }
+    b.push(")");
+}
+
+/// The summed weight of the groups of `resolved` that `sh.constants` names: one array overlap
+/// per group, which the planner evaluates without unnesting anything.
+fn push_constant_weight(b: &mut QueryBuilder<'_, Postgres>, resolved: &Resolved) {
+    b.push("(0");
+    for (names, weight, _) in &resolved.groups {
+        b.push(" + (case when sh.constants && ")
+            .push_bind(names.clone())
+            .push("::text[] then ")
+            .push_bind(*weight)
+            .push("::float8 else 0 end)");
     }
     b.push(")");
 }
@@ -845,25 +848,18 @@ pub async fn find_statement_lanes(
     {
         let resolved = constants::resolve(pool, &constants::mentions(&bare)).await;
         if let Some(rare) = resolved.rare(STRUCTURAL_CAP) {
-            let (groups, names, weights) = resolved.arrays();
-            let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
-                "select t.id, coalesce(d.type_text, '') from statement_shapes s
-                 join theorems t on t.latest_declaration_id = s.declaration_id
-                 join declarations d on d.id = s.declaration_id
-                 where s.constants && $1 and t.status in {LISTED_SQL} and t.visibility = 'public'
-                 order by (select coalesce(sum(x.w), 0) from (
-                     select distinct on (q.g) q.w
-                     from unnest($2::int4[], $3::text[], $4::float8[]) q(g, c, w)
-                     where q.c = any(s.constants) order by q.g) x) desc, t.id
-                 limit $5"
-            ))
-            .bind(rare)
-            .bind(groups)
-            .bind(names)
-            .bind(weights)
-            .bind(STATEMENT_CANDIDATES)
-            .fetch_all(pool)
-            .await?;
+            let mut b: QueryBuilder<Postgres> = QueryBuilder::new(
+                "select t.id, coalesce(d.type_text, '') from statement_shapes sh
+                 join theorems t on t.latest_declaration_id = sh.declaration_id
+                 join declarations d on d.id = sh.declaration_id
+                 where sh.constants && ",
+            );
+            b.push_bind(rare).push(format!(
+                "::text[] and t.status in {LISTED_SQL} and t.visibility = 'public' order by "
+            ));
+            push_constant_weight(&mut b, &resolved);
+            b.push(" desc, t.id limit ").push_bind(STATEMENT_CANDIDATES);
+            let rows: Vec<(Uuid, String)> = b.build_query_as().fetch_all(pool).await?;
             for (id, ty) in rows {
                 if let Some(b) = shapes(&ty) {
                     let s = similarity(&w.strict, &b.strict);

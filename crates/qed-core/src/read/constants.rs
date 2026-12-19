@@ -399,19 +399,6 @@ impl Resolved {
         self.groups.iter().map(|g| g.1).sum()
     }
 
-    /// The groups as three parallel arrays for SQL: group index, constant, weight.
-    pub fn arrays(&self) -> (Vec<i32>, Vec<String>, Vec<f64>) {
-        let (mut g, mut c, mut w) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, (names, weight, _)) in self.groups.iter().enumerate() {
-            for n in names {
-                g.push(i as i32);
-                c.push(n.clone());
-                w.push(*weight);
-            }
-        }
-        (g, c, w)
-    }
-
     /// The constants to find candidates by: the rarest groups while together they name at most
     /// `cap` theorems, so every theorem that names one of them is found. `None` when even the
     /// rarest names more: the query mentions only constants too common to find anything by.
@@ -622,9 +609,6 @@ mod tests {
         );
         assert_eq!(r.rare(1000), Some(vec!["IsClosed".to_string()]));
         assert_eq!(r.rare(100), None);
-        let (g, c, w) = r.arrays();
-        assert_eq!(g, vec![0, 1, 2]);
-        assert_eq!(c[1], "IsClosed");
-        assert!((w.iter().sum::<f64>() - r.total()).abs() < 1e-9);
+        assert!((r.total() - 6.6).abs() < 1e-9);
     }
 }

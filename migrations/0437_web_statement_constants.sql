@@ -22,10 +22,8 @@ cross join lateral unnest(s.constants) as c(name)
 where t.status in ('verified', 'conditional') and t.visibility = 'public'
   and p.visibility = 'public'
 group by c.name;
-create unique index if not exists web_search_constants_key
-    on web_search_constants (name collate "C");
-create index if not exists web_search_constants_last
-    on web_search_constants (last collate "C");
+create unique index if not exists web_search_constants_key on web_search_constants (name);
+create index if not exists web_search_constants_last on web_search_constants (last);
 
 -- Views: the worker only reads them, and the site refreshes them (migrations/0401_access_roles.sql).
 revoke insert, update, delete on web_search_constants from qed_worker_access;

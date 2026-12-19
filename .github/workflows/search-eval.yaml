@@ -69,9 +69,10 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
 
-      # Full text alone, then the structural lane at weights around the one search uses.
+      # Full text alone, then with the structural lane at the weight search uses. To compare
+      # weights, run the script with `--structural 0,1,2,4,8` (docs/research/search-evaluation.md).
       - name: Measure
-        run: scripts/search-eval.sh "$RUNNER_TEMP/search-eval" --structural 0,1,2,4,8
+        run: scripts/search-eval.sh "$RUNNER_TEMP/search-eval"
 
       - name: Summarise
         if: ${{ !cancelled() }}
