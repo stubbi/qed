@@ -98,12 +98,22 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     // with its final project and record. Served 99,477 bytes after it (the file 90,065 bytes
     // before and 99,422 after; 17,486 to 19,570 bytes with gzip -9). No rule was left unused.
     // 99,977 until the Lean versions page (/toolchains) added its rules, 1,061 bytes of the file.
-    // Served 100,974 bytes after it (20,102 bytes with gzip -9); the budget is that and about 150.
-    assert!(css.bytes < 101_125, "stylesheet: {} bytes", css.bytes);
+    // Served 100,974 bytes after it (20,102 bytes with gzip -9).
+    // 101,125 until the theorem page and the run page were laid out like a repository's (design.md,
+    // Theorem page, Run page): tabs, menus, the About sidebar, grouped run steps. The file was
+    // 99,892 bytes before and 107,448 after, with the replaced theorem and step rules deleted
+    // (19,904 to 21,588 bytes with gzip -9). Spaced like the rest of the file and with the Copy
+    // menu's rows, 107,873 (21,334 with gzip -9). With the Lean versions rules beside them, served
+    // 108,949 bytes (21,513 with gzip -9); the budget is that and about 150.
+    assert!(css.bytes < 109_100, "stylesheet: {} bytes", css.bytes);
     // The site script loads, deferred, since the hero field has the suggestions of every other
-    // search field. Served 33,765 bytes then, most of it for other pages.
+    // search field. Served 33,765 bytes then, most of it for other pages. 34,000 until search
+    // inside a project (readable addresses) sent the project with suggestions and kept it in the
+    // explore form: 33,998 bytes before, 34,102 after (10,013 to 10,061 with gzip -9). 34,250
+    // until the theorem page's menus, copy rows and live run labels: 34,279 after, with comments
+    // shortened to make room (10,053 to 9,953 with gzip -9); the budget is that and about 150.
     let site = a.get(script).await;
-    assert!(site.bytes < 34_000, "site script: {} bytes", site.bytes);
+    assert!(site.bytes < 34_450, "site script: {} bytes", site.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(

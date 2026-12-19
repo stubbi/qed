@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 const REPO: &str = "https://github.com/example/catalogue";
 const COMMIT: &str = "c1c9519b0e2a4f3d8b7c6a5e4d3c2b1a09f8e7d6";
 
-async fn record(a: &App, project: &str, name: &str) -> (String, Value) {
-    let path = format!("/t/{project}/{}", qed_web::util::seg(name));
+async fn record(a: &App, pool: &sqlx::PgPool, project: &str, name: &str) -> (String, Value) {
+    let path = theorem_page(pool, &format!("{project}/{name}")).await;
     let page = a.get(&path).await;
     assert_eq!(page.status, StatusCode::OK, "{path}");
     let r = a
@@ -82,10 +82,10 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
                 spec["solution"]["path"].as_str().unwrap().to_string(),
             )
         };
-        let (page, v) = record(&a, project, name).await;
+        let (page, v) = record(&a, &pool, project, name).await;
         assert!(
-            page.contains("<dt>Commit</dt>"),
-            "{name}: the rail names the commit"
+            page.contains(&format!(">{}</a></li>", &commit[..7])),
+            "{name}: the sidebar names the commit"
         );
         assert!(page.contains(&commit[..8]), "{name}: short commit");
         for placeholder in [
@@ -115,9 +115,9 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
         );
         assert!(page.contains(&repo), "{name}: repository");
         let source = page
-            .split("<dt>Source</dt>")
+            .split("<ul class=\"th-facts\">")
             .nth(1)
-            .and_then(|s| s.split("</dd>").next())
+            .and_then(|s| s.split("</ul>").next())
             .expect("proof source");
         assert!(
             source.contains(&proof),

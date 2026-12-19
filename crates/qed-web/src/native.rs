@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use qed_core::db::native;
 use qed_source::Revision;
@@ -495,7 +495,10 @@ pub(crate) struct PublishRequest {
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct PublishReply {
     id: Uuid,
+    /// The release's stable short address, `/r/{id}`, which moves (308) to `page_url`.
     release_url: String,
+    /// The release's page at its project's address, `/{handle}/{project}?release={id}`.
+    page_url: String,
     api_url: String,
 }
 
@@ -521,9 +524,13 @@ pub(crate) async fn publication(
     let id = native::publish(&state.db, owner, draft, verification)
         .await
         .map_err(api_error)?;
+    let address = native::release_address(&state.db, id)
+        .await?
+        .ok_or_else(|| api_error(native::Error::InvalidEvidence))?;
     Ok(PublishReply {
         id,
         release_url: state.cfg.url(&format!("/r/{id}")),
+        page_url: state.cfg.url(&release_path(&address, id)),
         api_url: state.cfg.url(&format!("/api/v1/native/releases/{id}")),
     })
 }
@@ -550,12 +557,19 @@ pub(crate) async fn public_release(
         })
 }
 
+/// The page of release `id` of the QED project at `address`: the project's page with the
+/// release pinned, so that a link names one exact revision and its evidence.
+pub(crate) fn release_path(address: &str, id: Uuid) -> String {
+    format!("{}?release={id}", qed_core::address::project_path(address))
+}
+
 #[derive(Template)]
 #[template(path = "native_release.html")]
 struct ReleasePage {
     meta: crate::pages::Meta,
     chrome: crate::pages::Chrome,
     id: Uuid,
+    address: String,
     account: String,
     project: String,
     published_at: String,
@@ -571,31 +585,46 @@ struct ReleasePage {
 
 impl ReleasePage {
     fn theorem_path(&self, name: &str) -> String {
-        crate::proof_graph::path(self.id, name)
+        crate::proof_graph::path(&self.address, self.id, name)
     }
 }
 
-pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> Response {
-    use crate::pages::{Chrome, Meta, PageError, html};
+/// The 404 page of a release QED does not have.
+fn missing_release(state: &AppState, path: &str) -> Response {
+    crate::pages::PageError::not_found(
+        "QED could not find this release.",
+        "Use the published release link.",
+    )
+    .render(state, path)
+}
+
+/// `/r/{id}`: the old address of a release moves to its project's page (308).
+pub(crate) async fn moved(State(state): State<Shared>, Path(id): Path<Uuid>) -> Response {
     let path = format!("/r/{id}");
+    match native::release_address(&state.db, id).await {
+        Ok(Some(address)) => crate::moved(&release_path(&address, id)),
+        Ok(None) => missing_release(&state, &path),
+        Err(error) => crate::pages::PageError::Db(error).render(&state, &path),
+    }
+}
+
+/// The page of release `id` of the QED project at `address`.
+pub(crate) async fn page(state: &AppState, address: &str, id: Uuid) -> Response {
+    use crate::pages::{Chrome, Meta, PageError, html};
+    let path = release_path(address, id);
     let release = match native::release(&state.db, id).await {
         Ok(Some(release)) => release,
-        Ok(None) => {
-            return PageError::not_found(
-                "QED could not find this release.",
-                "Use the published release link.",
-            )
-            .render(&state, &path);
-        }
-        Err(native::Error::Database(error)) => return PageError::Db(error).render(&state, &path),
+        Ok(None) => return missing_release(state, &path),
+        Err(native::Error::Database(error)) => return PageError::Db(error).render(state, &path),
         Err(error) => return api_error(error).into_response(),
     };
     let Ok(revision) = serde_json::from_value::<Revision>(release.revision) else {
         return api_error(native::Error::InvalidEvidence).into_response();
     };
     let title = format!("{} / {}", release.account, release.project);
+    let download = format!("/r/{id}/source.json");
     let mut meta = Meta::new(
-        &state,
+        state,
         &path,
         &title,
         &format!(
@@ -608,15 +637,16 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         "url": state.cfg.url(&path),
         "datePublished": release.published_at.to_rfc3339(),
         "programmingLanguage": "Lean 4",
-        "codeRepository": state.cfg.url(&format!("{path}/source.json")),
+        "codeRepository": state.cfg.url(&download),
     }));
     if release.withdrawn {
         meta = meta.noindex();
     }
     let page = ReleasePage {
         meta,
-        chrome: Chrome::new(&state, ""),
+        chrome: Chrome::new(state, ""),
         id,
+        address: address.to_string(),
         account: release.account,
         project: release.project,
         published_at: release.published_at.to_rfc3339(),
@@ -624,7 +654,7 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         digest: revision.id().into(),
         toolchain: revision.toolchain().into(),
         citation: revision.citation().cloned(),
-        download: format!("{path}/source.json"),
+        download,
         api: format!("/api/v1/native/releases/{id}"),
         theorems: release.results,
         withdrawn: release.withdrawn,
@@ -651,6 +681,33 @@ pub(crate) async fn download(
         HeaderValue::from_static(r#"attachment; filename="proof.qed.json""#),
     );
     Ok(response)
+}
+
+/// The page a path names in a QED project with published releases: `/{handle}/{project}` shows
+/// a release and `/{handle}/{project}/{name}` a theorem in it. `?release={id}` picks the release,
+/// which must be the project's; without it, the latest. QED projects are private until a release
+/// is published, so `qed_core::read::resolve` does not find them. `None` when the path names no
+/// such page.
+pub(crate) async fn at_path(state: &Shared, uri: &Uri, parts: &[&str]) -> Option<Response> {
+    let [first, project, rest @ ..] = parts else {
+        return None;
+    };
+    let owner = qed_core::address::address_of_path(first)?;
+    let address = format!("{owner}/{project}");
+    let mut release = None;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+        if key == "release" {
+            release = Some(Uuid::parse_str(&value).ok()?);
+        }
+    }
+    let id = match native::release_at(&state.db, &address, release).await {
+        Ok(id) => id?,
+        Err(error) => return Some(crate::pages::PageError::Db(error).render(state, uri.path())),
+    };
+    Some(match rest {
+        [] => page(state, &address, id).await,
+        name => crate::proof_graph::page(state, &address, id, &name.join("/")).await,
+    })
 }
 
 #[cfg(test)]

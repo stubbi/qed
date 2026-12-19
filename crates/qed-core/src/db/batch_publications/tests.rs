@@ -496,7 +496,11 @@ async fn a_pass_with_the_same_bytes_at_the_source_is_published_and_listed() {
     assert_eq!(p.state, "published", "{}", p.message);
     assert_eq!(
         p.theorem.as_deref(),
-        Some("/t/lefttosolve2.open-math-agents/main")
+        Some("/lefttosolve2/open-math-agents/main")
+    );
+    assert_eq!(
+        p.project_address.as_deref(),
+        Some("lefttosolve2/open-math-agents")
     );
     assert_eq!(p.licence.as_deref(), Some("Apache-2.0"));
     let public = p.verification_id.unwrap();
@@ -1887,14 +1891,15 @@ fn every_state_says_what_happened_and_what_to_do() {
     let published = shown(Shown {
         row_state: "published".into(),
         verification_id: Some(Uuid::nil()),
-        theorem: Some("p/main".into()),
+        theorem: Some("main".into()),
+        theorem_address: Some("p/p".into()),
         theorem_status: Some("verified".into()),
         theorem_public: Some(true),
         ..base.clone()
     });
     assert_eq!(
         (published.state.as_str(), published.theorem.as_deref()),
-        ("published", Some("/t/p/main"))
+        ("published", Some("/p/p/main"))
     );
     let not_listed = shown(Shown {
         theorem_status: Some("failed".into()),
@@ -1920,7 +1925,8 @@ fn published_row(base: &Shown) -> Shown {
     Shown {
         row_state: "published".into(),
         verification_id: Some(Uuid::nil()),
-        theorem: Some("p/main".into()),
+        theorem: Some("main".into()),
+        theorem_address: Some("p/p".into()),
         theorem_public: Some(true),
         ..base.clone()
     }

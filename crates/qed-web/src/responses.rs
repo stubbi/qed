@@ -366,6 +366,10 @@ pub struct TheoremRecord {
     pub name: String,
     /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
+    /// The theorem's page on the site, from its project's address and its name, such as
+    /// `/leanprover-community/mathlib4/Nat.Prime.two_le`. `url` is this path on QED's origin, and
+    /// `GET /api/v1/theorems/by-path` followed by this path returns the theorem.
+    pub path: String,
     pub url: String,
     pub api_url: String,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]

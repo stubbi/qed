@@ -128,7 +128,7 @@ fn record_json(st: &AppState, m: Record) -> r::ModuleRecord {
             attestation_sha256: m.attestation_sha256,
             finished_at: crate::util::rfc3339(&m.finished_at),
             step: m.step,
-            url: public.then(|| st.cfg.url(&format!("/v/{}", m.verification_id))),
+            url: public.then(|| st.cfg.url(&qed_core::address::run_path(m.verification_id))),
             api_url,
         },
         key,

@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% block root %}qed-project{% endblock %}
+{% block main %}
+    <article class="rc" aria-labelledby="h-name">
+    <header class="rc-head qa-gutter">
+{% include "parts/project_where.html" %}
+      <h1 id="h-name" class="rc-name"><a href="{{ project_href }}">{{ place.name }}</a></h1>
+      <p class="rc-ev"><span class="rc-muted">Runs, newest first</span></p>
+    </header>
+
+    <div class="rc-body qa-gutter">
+    <div class="rc-main">
+      <section class="rc-sec" aria-labelledby="h-runs">
+        <h2 id="h-runs">Runs</h2>
+        {%- if runs.is_empty() %}
+        <p class="rc-muted">No run yet.</p>
+        {%- else %}
+        <ol class="rc-runs">
+        {%- for r in runs %}
+          <li><a href="{{ r.href }}">{{ r.title }}</a><span class="rc-result {{ r.class }}">{{ r.result }}</span>{{ r.strip|safe }}<time datetime="{{ r.date_iso }}">{{ r.date }}</time><span class="rc-muted">{{ r.detail }}</span></li>
+        {%- endfor %}
+        </ol>
+        {%- endif %}
+        {%- if let Some(h) = next %}
+        <p class="pf-next"><a href="{{ h }}" rel="next">Older runs <span aria-hidden="true">→</span></a></p>
+        {%- endif %}
+      </section>
+    </div>
+    </div>
+    </article>
+{% endblock %}

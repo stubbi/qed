@@ -184,7 +184,8 @@ async fn suggestions_complete_searches_and_names() {
         v["theorems"][0]["url"]
             .as_str()
             .unwrap_or_default()
-            .contains("/t/")
+            .starts_with("https://qedsquare.com/leanprover-community/mathlib4/"),
+        "{v}"
     );
     // Fields by name, and statement search for a statement.
     let v = json(&a, "/api/v1/suggest?q=number%20th").await;

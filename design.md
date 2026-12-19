@@ -31,6 +31,9 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Corner radii | Approved | 2 px for controls, 3 px for containers |
 | Design system | Approved | One set of tokens, radii, control sizes, page heads and patterns for every page; see [Design system](#design-system) |
 | Tabs | Approved | One tab style: the active tab in weight 600 with a 2 px accent underline, inactive tabs muted |
+| Theorem page | Approved | Laid out like a repository: breadcrumb, name with a status pill, the docstring as the description line; tabs Statement, Runs, Uses, Used by, Discussion as links with `?tab=`; the latest run on top of the statement; an About sidebar with dates, Lean, licence, commit and the one Source link, then DOI, Badge and For agents |
+| Theorem menus | Approved | Copy, Cite (BibTeX, APA, RIS, CSL-JSON) and Reproduce (Lake, Check QED's record) as `<details>` menus that work without JavaScript; Escape closes them and returns focus |
+| Run page | Approved | Result and a title from what the run records, a summary row, steps grouped as Build, Kernels and Evidence in plain words with counts or advisory tags; images and digests behind one disclosure |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
@@ -333,6 +336,8 @@ never the value. The hero keeps its own scoped `--qs-*` values. Older names in `
 `--paper` is `--qa-paper`, `--ink-3` and `--line` are `--qa-muted`, `--accent` is `--qa-focus`.
 New rules use the names below.
 The avatar discs and the activity grid are palettes of their own and may share a value with a token.
+The browser chrome takes the page colour `--qa-paper` on every page, the copper home included:
+`theme-color` and the web manifest's theme and background colours are all `#10100f`.
 
 | Token | Value | Use |
 | --- | --- | --- |
