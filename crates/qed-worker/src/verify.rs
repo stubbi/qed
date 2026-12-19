@@ -1329,7 +1329,8 @@ mod tests {
         assert_eq!(
             written,
             vec![
-                (0, "done".to_string(), "first".to_string(), false, 1),
+                // Step 0's live log was marked cut while it ran, and its end keeps the mark.
+                (0, "done".to_string(), "first".to_string(), true, 1),
                 (1, "running".to_string(), String::new(), false, 0),
             ]
         );
