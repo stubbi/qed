@@ -341,6 +341,24 @@ fn same_as_library(decls: &[Decl], lps: &[String], ty: &str, value: Option<&str>
         })
 }
 
+/// Whether a new constant is the same as each of `decls`: the same kind, universe parameters, type
+/// hash and value hash. Only constants with a value can be the same.
+fn same_declaration(
+    decls: &[Decl],
+    kind: Kind,
+    lps: &[String],
+    ty: &str,
+    value: Option<&str>,
+) -> bool {
+    value.is_some()
+        && decls.iter().all(|d| {
+            d.kind == kind.as_str()
+                && d.level_params == lps
+                && d.ty == ty
+                && d.value.as_deref() == value
+        })
+}
+
 /// The parts of name `n` of the export, outermost first.
 fn parts_of(x: &Export, n: u32) -> Vec<NamePart> {
     let mut out = Vec::new();
@@ -744,13 +762,36 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         }
         if !copy {
             let display = pretty::display_name(&c.name);
-            let taken = (display != c.name
-                && table.lookup(&display).map_err(Stop::Fault)?.is_some())
-                || !table
-                    .private_names_displayed_as(&display)
-                    .map_err(Stop::Fault)?
-                    .is_empty()
-                || entry_displays.contains(&display);
+            // The library constants it would print as: a public one of that name, and private
+            // ones of any module that print so.
+            let mut clashing: Vec<Decl> = Vec::new();
+            if display != c.name
+                && let Some(line) = table.lookup(&display).map_err(Stop::Fault)?
+            {
+                clashing.extend(line.decls);
+            }
+            for p in table
+                .private_names_displayed_as(&display)
+                .map_err(Stop::Fault)?
+            {
+                if let Some(line) = table.lookup(&p).map_err(Stop::Fault)? {
+                    clashing.extend(line.decls);
+                }
+            }
+            // Lean realizes some private constants again in each module that needs them (a
+            // match splitter, an equation lemma), under that module's private prefix. Such a
+            // constant prints as the library's and is the same declaration, so the page says
+            // nothing false; any other clash is refused.
+            let realized = display != c.name
+                && !clashing.is_empty()
+                && same_declaration(
+                    &clashing,
+                    c.kind,
+                    &c.level_params,
+                    &hx(&x.type_hash(c)),
+                    x.value_hash(c).map(|v| hx(&v)).as_deref(),
+                );
+            let taken = (!clashing.is_empty() && !realized) || entry_displays.contains(&display);
             if taken {
                 return Err(refuse_at(
                     "display_name_taken",
@@ -1353,6 +1394,23 @@ mod tests {
         assert_eq!(
             refused(&s.read(&w.finish())),
             ("display_name_taken", Some("secret"))
+        );
+        // A private constant Lean realized again: the same as the library's `secret`, which it
+        // prints as. Read, and printed as the library's is.
+        let mut w = sub(&["propext"]);
+        let p = w.c("P", &[]);
+        let pe = w.c("propext", &[]);
+        w.thm("_private.Sub.0.secret", &[], p, pe);
+        let r = reading(s.read(&w.finish()));
+        assert_eq!(r.declarations[0].display, "secret");
+        // The same name with another proof is not the same declaration.
+        let mut w = sub(&["badAx"]);
+        let p = w.c("P", &[]);
+        let bad = w.c("badAx", &[]);
+        w.thm("_private.Sub.0.secret", &[], p, bad);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("display_name_taken", Some("_private.Sub.0.secret"))
         );
         // Private to its own module, under a fresh display name: read.
         let mut w = sub(&["propext"]);

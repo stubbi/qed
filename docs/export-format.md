@@ -262,13 +262,20 @@ it has a code, a message and, where there is one, the constant it is about.
 | `environment_mismatch` | the client's type for an external constant is not the one QED holds |
 | `name_taken` | a new name that the library image declares (outside the one allowed copy of a theorem), or that an entry of the closure has |
 | `private_name` | a new private name whose module part is not the submission's module |
-| `display_name_taken` | a new name whose display name is that of a library constant, a library private constant's display name, or an entry of the closure |
+| `display_name_taken` | a new name whose display name is that of a library constant, a library private constant's display name, or an entry of the closure; except a new private constant that is the same declaration (kind, universe parameters, type hash and value hash) as each library constant it prints as |
 | `declaration_kind` | an `axiom` or `quot` line, or a statement entry that is not a theorem |
 | `unsafe_or_partial` | an unsafe or partial declaration, `_unsafe_rec` included |
 | `axiom_not_allowed` | a closure that rests on an axiom other than `propext`, `Classical.choice` and `Quot.sound`, on `sorryAx` outside a statement entry's proof, or a mention of a statement entry |
 | `native_decide` | `Lean.ofReduceBool` or `Lean.ofReduceNat` in a closure, or a mention of `Lean.reduceBool` or `Lean.reduceNat` |
 | `entry_not_counted` | an imported entry that does not count in this environment |
 | `cyclic` | declarations that mention each other where no kernel can add them in order |
+
+The exception to `display_name_taken` is not in ADR 0056's text. Lean realizes some private
+constants again in each module that needs them, under that module's private prefix: a match
+splitter such as `_private.Init.Data.List.Lemmas.0.List.filter.match_1.splitter`, which other
+modules of `Init` realize too, or an equation lemma. Their author cannot rename them, and without
+the exception the reader refuses `Init.Data.List.Lemmas` itself. Such a constant prints as the
+library's and is the same declaration, so a page that prints it says nothing false.
 
 A table of another image or environment, or a table or export QED cannot read, is no refusal: the
 answer is a fault on QED's side, and the request ends without a verdict. A child that reaches its memory or CPU
