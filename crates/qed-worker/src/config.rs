@@ -77,6 +77,8 @@ pub struct Config {
     /// Reserved class counts plus an opt-in small verify borrower of idle slots.
     /// The exact same reservations must be configured on every claiming worker.
     pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
+    /// The interactive lane and the step memory of small source runs (ADR 0055, `crate::lane`).
+    pub interactive: crate::lane::Settings,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
@@ -1021,6 +1023,7 @@ impl Config {
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
             classes,
             elastic_classes,
+            interactive: crate::lane::Settings::from_vars(&var)?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

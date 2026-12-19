@@ -92,6 +92,21 @@ pub fn app(
 /// A queued pair candidate in environment `room-test` with a verify job; returns the candidate
 /// and the job.
 pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    queued(pool, name, jobs::NewJob::new("verify", json!({}))).await
+}
+
+/// A pair candidate as [`pair`] whose verify job is a check a person waits for: small, and in the
+/// interactive band (`jobs::INTERACTIVE_PRIORITY`).
+pub async fn check(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let job = jobs::NewJob {
+        priority: jobs::INTERACTIVE_PRIORITY,
+        cost_class: "S",
+        ..jobs::NewJob::new("verify", json!({}))
+    };
+    queued(pool, name, job).await
+}
+
+async fn queued(pool: &PgPool, name: &str, mut job: jobs::NewJob<'_>) -> (Uuid, Uuid) {
     sqlx::query(
         "insert into sources (id, name, kind) values ('s', 's', 'library') on conflict do nothing",
     )
@@ -111,11 +126,7 @@ pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
     .fetch_one(pool)
     .await
     .unwrap();
-    let job = jobs::enqueue(
-        pool,
-        jobs::NewJob::new("verify", json!({"candidate": candidate})),
-    )
-    .await
-    .unwrap();
+    job.payload = json!({"candidate": candidate});
+    let job = jobs::enqueue(pool, job).await.unwrap();
     (candidate, job)
 }
