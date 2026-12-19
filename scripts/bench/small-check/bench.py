@@ -250,14 +250,33 @@ def core(b, args):
             for name in inputs:
                 b.box(rt, f"warm-elab {name}", [LEAN36, "--run", "/in/elab.lean", "Init",
                                                  f"/sig", "nowait"],
-                      [(ind, "/in", "ro"), (ind / f"sig-{name}", "/sig", "rw")], rep=rep,
-                      input=name, collect="elab")
+                      [(ind, "/in", "ro"), (ind / f"sig-{name}", "/sig", "rw")],
+                      [("LEAN_SYSROOT", "/opt/lean/v4.36.0")], rep=rep, input=name)
                 try:
                     b.note(kind="elab", name=f"warm-elab {name}", runtime=rt, rep=rep,
                            elab=json.loads((ind / f"sig-{name}" / "elab.json").read_text()))
                     (ind / f"sig-{name}" / "elab.json").unlink()
                 except (OSError, ValueError):
                     pass
+            # What a warm exporter would pay: import Init and the run's compiled module again.
+            work = Path(args.scratch) / f"core-work-{rt}-{rep}"
+            (work / "sig").mkdir(parents=True)
+            (work / "sig" / "input.lean").write_text("theorem qed_probe : True := trivial\n")
+            for d in (work, work / "sig"):
+                os.chmod(d, 0o777)
+            b.box(rt, "lean -o course_P_5_t1 into a work directory",
+                  [LEAN36, "-R", "/in", "-o", "/work/course_P_5_t1.olean", "/in/course_P_5_t1.lean"],
+                  [(ind, "/in", "ro"), (work, "/work", "rw")], rep=rep)
+            b.box(rt, "warm-reimport Init with the course module", [LEAN36, "--run", "/in/elab.lean",
+                                                                    "Init", "/sig", "nowait",
+                                                                    "course_P_5_t1"],
+                  [(ind, "/in", "ro"), (work, "/work", "ro"), (work / "sig", "/sig", "rw")],
+                  [("LEAN_SYSROOT", "/opt/lean/v4.36.0"), ("LEAN_PATH", "/work")], rep=rep)
+            try:
+                b.note(kind="elab", name="warm-reimport Init with the course module", runtime=rt,
+                       rep=rep, elab=json.loads((work / "sig" / "elab.json").read_text()))
+            except (OSError, ValueError):
+                pass
     (b.out / "core-attestations.json").write_text(json.dumps(atts, indent=1))
 
 
@@ -527,7 +546,7 @@ def cr(b, args):
     else:
         course = json.loads(Path(args.course).read_text())
         body = header(course_file(course, "P.5", 1))[2]
-        lean, envs, extra, modlist, head, extras = LEAN36, [], [], "Lean", [], ""
+        lean, envs, extra, modlist, head, extras = LEAN36, ["LEAN_SYSROOT=/opt/lean/v4.36.0"], [], "Lean", [], ""
     (src / "input.lean").write_text(body)
     for d in (work, src):
         os.chmod(d, 0o755)
