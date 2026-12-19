@@ -974,18 +974,6 @@ pub async fn room_waits(pool: &PgPool, classes: &[String]) -> Result<RoomWaits, 
     .await
 }
 
-/// Whether a verify job is ready: queued and due now. A library replay of an image QED takes as
-/// given claims a root only while none is, so that it runs in room the queue leaves free
-/// (ADR 0058). One row at most is read, along the partial index of queued jobs.
-pub async fn verify_ready(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "select exists (select 1 from jobs
-                        where state = 'queued' and kind = 'verify' and run_after <= now())",
-    )
-    .fetch_one(pool)
-    .await
-}
-
 #[derive(sqlx::FromRow)]
 pub struct MetricGroup {
     pub kind: String,

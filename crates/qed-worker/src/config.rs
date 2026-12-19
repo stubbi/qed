@@ -982,6 +982,11 @@ pub struct Environments {
 }
 
 impl Environments {
+    /// Load the environment files `env-*.json` of `dir`. A file may not name a library image
+    /// (`images.environment`): only [`Environments::load_images`] sets one, from an image the
+    /// worker mounts (`QED_ENVIRONMENT_IMAGES`). A run records the basis of its library from that
+    /// image (ADR 0058), so a configuration file alone must not be able to name an image QED
+    /// takes as given over modules it did not build.
     pub fn load(dir: &Path, mounted: bool) -> anyhow::Result<Environments> {
         let mut by_id = BTreeMap::new();
         if dir.is_dir() {
@@ -1000,6 +1005,13 @@ impl Environments {
                 } else {
                     Environment::load(&f)?
                 };
+                anyhow::ensure!(
+                    !env.images.contains_key("environment"),
+                    "environment {} ({}) names a library image; only an image the worker mounts \
+                     (QED_ENVIRONMENT_IMAGES) gives an environment one",
+                    env.id,
+                    f.display()
+                );
                 let (r, sha) = Reference::load(&env.reference)?;
                 anyhow::ensure!(
                     !by_id.contains_key(&env.id),
@@ -1189,6 +1201,49 @@ mod tests {
         let enabled = config(Some("on")).unwrap();
         assert_eq!(enabled.elastic_classes.unwrap().total_slots(), 8);
         assert!(config(Some("true")).is_err());
+    }
+
+    /// Review of #343, round 2, L1: an environment file that names a library image is refused, so
+    /// that only a mounted image (`load_images`) sets `images.environment`, from which a run
+    /// records that QED takes its library as given (ADR 0058). The same file without it loads.
+    #[test]
+    fn an_environment_file_cannot_name_a_library_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("environments");
+        let toolchain = temp.path().join("toolchain");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::create_dir_all(toolchain.join("lib/lean")).unwrap();
+        std::fs::write(toolchain.join("bin/lean"), "").unwrap();
+        let reference = dir.join("reference.json");
+        std::fs::write(
+            &reference,
+            r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
+        )
+        .unwrap();
+        let given = &qed_core::library_basis::GIVEN[0];
+        let write = |images: serde_json::Value| {
+            std::fs::write(
+                dir.join("env-library.json"),
+                serde_json::json!({"id": given.environment, "toolchain": "test",
+                    "toolchain_dir": toolchain, "exporter": toolchain.join("bin/lean"),
+                    "reference": reference, "kernel_profile": "test", "kernels": [],
+                    "images": images})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write(serde_json::json!({
+            "environment": format!("ghcr.io/stubbi/qed-env@sha256:{}", given.image_sha256)
+        }));
+        let refused = Environments::load(&dir, false).err().expect("refused");
+        assert!(
+            refused.to_string().contains("names a library image"),
+            "{refused:#}"
+        );
+        write(serde_json::json!({}));
+        let loaded = Environments::load(&dir, false).unwrap();
+        assert!(loaded.by_id[given.environment].0.images.is_empty());
     }
 
     #[test]

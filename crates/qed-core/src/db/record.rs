@@ -1586,6 +1586,7 @@ mod tests {
         assert_eq!(status, "verified");
         let crate::read::verifications::RunLibrary::Given {
             record,
+            given_now,
             replay_set_sha256,
         } = crate::read::verifications::run_library(&pool, v)
             .await
@@ -1594,6 +1595,7 @@ mod tests {
             panic!("the run's library is taken as given");
         };
         assert_eq!(record.image, crate::library_basis::tests::given_image());
+        assert!(given_now);
         assert!(replay_set_sha256.is_none());
 
         for (name, verdict) in [
@@ -1605,6 +1607,56 @@ mod tests {
             record_run(&pool, pid, &a, &[theorem_row(name, None, "True")]).await;
             assert!(theorem(&pool, name).await.is_none(), "{name}");
         }
+    }
+
+    /// Review of #343, round 2, L2: a run is described by the record its attestation sealed, so
+    /// that a run listed on an image a later change takes out of the table of given images still
+    /// says it took that image as given, and that QED no longer does. A record that names another
+    /// image than the run mounted is no basis, and neither is no record.
+    #[test]
+    fn a_run_is_described_by_the_library_record_it_sealed() {
+        use crate::read::verifications::{RunLibrary, of_attestation};
+        let given = given_library_run(v433(StepVerdict::Ok));
+        assert!(matches!(
+            of_attestation(&given, false),
+            RunLibrary::Given {
+                given_now: true,
+                replay_set_sha256: None,
+                ..
+            }
+        ));
+        // The same run on an image the table no longer names.
+        let gone = format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64));
+        let mut swapped = given.clone();
+        swapped
+            .environment
+            .images
+            .insert("environment".into(), gone.clone());
+        if let Some(l) = swapped.environment.library.as_mut() {
+            l.image = gone.clone();
+        }
+        let RunLibrary::Given {
+            record, given_now, ..
+        } = of_attestation(&swapped, false)
+        else {
+            panic!("the sealed record says the library was taken as given");
+        };
+        assert_eq!(record.image, gone);
+        assert!(!given_now);
+        assert!(
+            crate::listing::library_without_basis(&swapped),
+            "a new run counts nothing"
+        );
+        // A record of another image than the run mounted, or none, is no basis.
+        let mut other = given.clone();
+        other
+            .environment
+            .images
+            .insert("environment".into(), gone.clone());
+        assert_eq!(of_attestation(&other, false), RunLibrary::WithoutBasis);
+        let mut none = given.clone();
+        none.environment.library = None;
+        assert_eq!(of_attestation(&none, false), RunLibrary::WithoutBasis);
     }
 
     /// The set of `local`'s image, as the replay of ADR 0048 sealed it before ADR 0058.

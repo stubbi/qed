@@ -96,10 +96,14 @@ decision covers it.
 5. **The pages and the API say it.** A listed theorem's page says under its kernels, and the API's
    `note` adds: "Every counted kernel checked each declaration of the run's own modules, except a
    theorem identical to one the library declares, which they take from the library. QED takes the
-   library under them, `<environment>`, as given." followed by the sentence of decision 4. Both
-   counted kernels leave such a theorem out of the replay (`QedModules.toReplay`, stubbi/qed#176),
-   so the note does not say they checked every declaration. A run that names a sealed replay set
-   too says both. The theorem and verification records carry `environment.library` (`basis`
+   library under them, `<environment>` at `sha256:<digest>`, as given." followed by the sentence of
+   decision 4. Both counted kernels leave such a theorem out of the replay (`QedModules.toReplay`,
+   stubbi/qed#176), so the note does not say they checked every declaration. A run that names a
+   sealed replay set too says both. A run is described by the record its attestation sealed
+   (`read::verifications::of_attestation`), not by the table alone: a run listed on an image that a
+   later change takes out of `GIVEN` keeps `basis` `given` and its note, which then says that QED
+   took that image as given when it recorded the run and no longer does, and that a new run on it
+   counts no kernel. Its declarations are not called unchecked. The theorem and verification records carry `environment.library` (`basis`
    `given`, `replayed` or `none`, the image, the decision, the replay set when QED holds one, and a
    note). Every run's page names the basis beside its environment, and so does every listed
    theorem's page. `GET /api/v1/status` gives each replayed image's `basis` and what it means.
@@ -234,23 +238,14 @@ ADR 0055, decision 7, keys a reused result by "the sealed replay record the run 
 `given` image the key holds `environment.library` instead, so that no verdict recorded before this
 decision answers a request after it, and none recorded under a basis answers under another.
 
-## Wording for AGENTS.md principle 1
+## AGENTS.md principle 1
 
-ADR 0056 also changes principle 1. This decision changes its first sentence to:
-
-> **Only what we verified.** An entry is public only after a QED verification passed: a sandboxed
-> build, an export of the compiled environment, a replay of the run's own declarations through
-> every kernel QED counts, and an axiom check. Library constants rest on QED's own build of the
-> pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not check
-> them again (ADR 0058).
-
-This pull request does not edit AGENTS.md: stubbi/qed#327 changes principle 1 for both decisions
-and ships separately. `docs/verification.md` takes the second sentence in this change: in "What a
-run may bring", the sentence "The packages were built from source into the environment image and
-rest on the library replay" becomes "The packages were built from source into the environment
-image. Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked
-at build time; QED's counted kernels do not check them again (ADR 0058)", for a `given` image, with
-the replay rule kept for `replayed` ones.
+stubbi/qed#327 merged principle 1 for ADR 0056 and this decision, in its own wording; AGENTS.md
+as merged is the text. Its last sentence is this decision's: "Library constants rest on QED's own
+build of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do
+not check them again (ADR 0058)." This pull request does not edit AGENTS.md. `docs/verification.md`
+says the same of a `given` image, in "What a run may bring", and keeps the replay rule for
+`replayed` ones.
 
 ## Runs recorded before this change
 
@@ -330,8 +325,15 @@ before #176, which ADR 0052 expects no listing to rest on.
   it next"); `relist` for an `environment image` record comes in the next change.
 - Removing an image from `GIVEN` without a replacement works the same way: new runs count no
   kernel, and listings already made stay until `relist` exists.
-- Alert rules on the removed gauges (decision 6) read nothing and can be removed from stubbi/cloud,
-  and so can the retired settings.
+- Alert rules on the removed gauges (decision 6) must change in stubbi/cloud before this release
+  runs. `QedLibraryReplayMissing` fires while `qed_library_replay_expected` is 1 and no
+  `qed_library_replay_set` series exists, and stubbi/cloud holds `qed_library_replay_expected` at 1
+  (`qed-state.yaml`). Without the set gauge it would fire 15 minutes after a worker of this release
+  starts. So the stubbi/cloud change lands first, before the pin of this release: it sets
+  `qed_library_replay_expected` to 0 and drops the three retired settings. That order is safe for
+  the worker running now: it names the sealed set in a run from its own record of the library
+  images it mounts (`library_identities`), not from `QED_LIBRARY_REPLAY`, so without the setting
+  its runs still name the set, and its replay, already sealed, has nothing left to run.
 
 ## For the owner
 
@@ -351,5 +353,5 @@ Answered by the owner on 19 Dec 2026.
 4. **Results recorded before this change.** Answer: "Re-run them". Public candidates run once more
    through the sweep of decision 8; batch items are their client's to submit again ("Runs recorded
    before this change").
-5. **Principle 1.** stubbi/qed#327 changes AGENTS.md principle 1 for this decision and ADR 0056
-   together and ships separately.
+5. **Principle 1.** stubbi/qed#327 merged principle 1 for this decision and ADR 0056; AGENTS.md as
+   merged is the wording.

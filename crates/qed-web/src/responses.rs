@@ -226,9 +226,10 @@ pub struct Environment {
 /// The run's counted kernels replayed the run's own modules on top of it.
 #[derive(Serialize, JsonSchema)]
 pub struct Library {
-    /// `given`: QED takes this library image as given. Library constants rest on QED's own build
-    /// of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do
-    /// not check them again (ADR 0058). `replayed`: every counted kernel of the run also replayed
+    /// `given`: the run's sealed record says QED took this library image as given. Library
+    /// constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
+    /// build time; QED's counted kernels do not check them again (ADR 0058). When QED no longer
+    /// takes the image as given, `note` says so. `replayed`: every counted kernel of the run also replayed
     /// every module of the image, in a replay QED holds (ADR 0048). `none`: neither, so the run's
     /// kernels count for nothing and its declarations are `unchecked` (ADR 0021).
     #[schemars(extend("enum" = ["given", "replayed", "none"]))]

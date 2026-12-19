@@ -77,10 +77,15 @@ pub enum RunLibrary {
     /// The run took no library's compiled modules as given: a core environment, or kernels that
     /// read exports or replay the whole closure. Also a verification QED has no attestation of.
     None,
-    /// QED takes the library image as given and did not check its modules again (ADR 0058).
-    /// `replay_set_sha256` names the replay of the image the run also names, when QED holds it.
+    /// The run's sealed record says QED took the library image as given and did not check its
+    /// modules again (ADR 0058). `given_now` is whether the table of given images
+    /// ([`crate::library_basis::GIVEN`]) still names the image: a run listed on an image that a
+    /// later change took out of the table is still described by what its record says, with a
+    /// note that QED no longer takes the image as given. `replay_set_sha256` names the replay of
+    /// the image the run also names, when QED holds it.
     Given {
         record: crate::library_basis::LibraryRecord,
+        given_now: bool,
         replay_set_sha256: Option<String>,
     },
     /// The run names a replay of its library image by its own kernels that QED holds (ADR 0048).
@@ -103,9 +108,39 @@ impl RunLibrary {
     }
 }
 
-/// What the library run `id` took as given rests on ([`RunLibrary`]). A replay set counts only
-/// when the database holds it and no root of its replay failed, as when the run was recorded
-/// (`db::library_replay::set_holds`).
+/// What the library of the run sealed in `a` rests on ([`RunLibrary`]), with `set_holds` whether
+/// the database holds the replay set the run names. A record of the library taken as given is
+/// read from the attestation, as it was sealed: well formed and naming the image the run mounted.
+/// Whether QED still takes that image as given is the table's answer now (`given_now`).
+pub fn of_attestation(a: &crate::attestation::Attestation, set_holds: bool) -> RunLibrary {
+    if !crate::listing::takes_library_modules(a) {
+        return RunLibrary::None;
+    }
+    let replay_set_sha256 = match &a.library_replay {
+        Some(r) if set_holds && crate::listing::names_library_replay(a) => {
+            Some(r.set_sha256.clone())
+        }
+        _ => None,
+    };
+    let sealed = a
+        .environment
+        .library
+        .clone()
+        .filter(|l| l.valid() && a.environment.images.get("environment") == Some(&l.image));
+    match (sealed, replay_set_sha256) {
+        (Some(record), replay_set_sha256) => RunLibrary::Given {
+            given_now: crate::listing::library_given(a),
+            record,
+            replay_set_sha256,
+        },
+        (None, Some(replay_set_sha256)) => RunLibrary::Replayed { replay_set_sha256 },
+        (None, None) => RunLibrary::WithoutBasis,
+    }
+}
+
+/// What the library run `id` took as given rests on ([`RunLibrary`], [`of_attestation`]). A
+/// replay set counts only when the database holds it and no root of its replay failed, as when
+/// the run was recorded (`db::library_replay::set_holds`).
 pub async fn run_library(pool: &PgPool, id: Uuid) -> Result<RunLibrary, sqlx::Error> {
     let attestation: Option<serde_json::Value> =
         sqlx::query_scalar("select attestation from verifications where id = $1")
@@ -120,26 +155,15 @@ pub async fn run_library(pool: &PgPool, id: Uuid) -> Result<RunLibrary, sqlx::Er
     if !crate::listing::takes_library_modules(&a) {
         return Ok(RunLibrary::None);
     }
-    let replay_set_sha256 = match &a.library_replay {
+    let set_holds = match &a.library_replay {
         Some(r) if crate::listing::names_library_replay(&a) => {
             crate::db::library_replay::set_holds(pool, r)
                 .await
                 .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?
-                .then(|| r.set_sha256.clone())
         }
-        _ => None,
+        _ => false,
     };
-    let given = crate::listing::library_given(&a)
-        .then(|| a.environment.library.clone())
-        .flatten();
-    Ok(match (given, replay_set_sha256) {
-        (Some(record), replay_set_sha256) => RunLibrary::Given {
-            record,
-            replay_set_sha256,
-        },
-        (None, Some(replay_set_sha256)) => RunLibrary::Replayed { replay_set_sha256 },
-        (None, None) => RunLibrary::WithoutBasis,
-    })
+    Ok(of_attestation(&a, set_holds))
 }
 
 /// A module a run used instead of compiling it (ADR 0023): the module, and the attestation and

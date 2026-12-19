@@ -240,8 +240,8 @@ pub(crate) async fn prepare<'a>(
 }
 
 /// Read a verify job's candidate and choose its environment, without making a run. `None` when
-/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted) or
-/// waits for its environment's library replay; the job is then complete, skipped or held.
+/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted); the
+/// job is then complete or skipped. No job waits for a library replay (ADR 0058).
 pub(crate) async fn inspect<'a>(
     app: &'a App,
     job: &jobs::Job,

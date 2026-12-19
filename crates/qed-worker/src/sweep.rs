@@ -331,8 +331,8 @@ fn given_libraries(environments: &crate::config::Environments) -> Vec<(&str, &st
 }
 
 /// Whether a new environment gets an environment sweep. Not one whose counted kernels replay modules
-/// on top of a library's compiled modules (ADR 0021): its runs list nothing until a replay of its
-/// image is sealed (ADR 0048), and a pass there would become the candidate's pass environment
+/// on top of a library's compiled modules (ADR 0021): its runs list only on a basis for the library
+/// (ADR 0058, [`library_given`]), and a pass there would become the candidate's pass environment
 /// (`registry::pass_environment`), so a rejection in the environment of its listing would no longer
 /// take the listing back.
 fn swept(env: &qed_verify::env::Environment) -> bool {
@@ -418,7 +418,54 @@ fn deploy_key(commit: Option<&str>, verify_image: &str) -> String {
 
 #[cfg(test)]
 mod deploy_tests {
-    use super::{deploy_key, environment_sweeps, sweep_toolchain, swept};
+    use super::{deploy_key, environment_sweeps, given_libraries, sweep_toolchain, swept};
+
+    /// Review of #343, round 2: a library environment gets the `library-given` sweep only when
+    /// the table of given images names both its id and the digest of the image it mounts. Another
+    /// image under that id, the given image under another id, and an environment that mounts no
+    /// image get none.
+    #[test]
+    fn only_a_given_environment_and_image_get_the_library_sweep() {
+        let core: qed_verify::env::Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let given = &qed_core::library_basis::GIVEN[0];
+        let image = |digest: &str| format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        let reference = qed_verify::env::Reference {
+            toolchain: core.toolchain.clone(),
+            lean_githash: String::new(),
+            export_sha256: String::new(),
+            constants: Default::default(),
+        };
+        let mut environments = crate::config::Environments {
+            by_id: Default::default(),
+        };
+        let other = "c".repeat(64);
+        for (id, mounted) in [
+            (given.environment, Some(image(given.image_sha256))),
+            ("v4.33.1-fc-other", Some(image(given.image_sha256))),
+            ("v4.33.1-mathlib-other", Some(image(&other))),
+            ("v4.33.1-core", None),
+        ] {
+            let mut env = core.clone();
+            env.id = id.into();
+            if let Some(m) = mounted {
+                env.images.insert("environment".into(), m);
+            }
+            environments
+                .by_id
+                .insert(env.id.clone(), (env, reference.clone(), String::new()));
+        }
+        assert_eq!(
+            given_libraries(&environments),
+            [(given.environment, given.image_sha256)]
+        );
+        // The same id at another digest, as after a rebuild, gets none until the table names it.
+        let swapped = &mut environments.by_id.get_mut(given.environment).unwrap().0;
+        swapped.images.insert("environment".into(), image(&other));
+        assert!(given_libraries(&environments).is_empty());
+    }
 
     #[test]
     fn no_environment_sweep_where_runs_take_a_library_as_given() {

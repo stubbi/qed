@@ -350,7 +350,12 @@ Every library image QED builds from pinned sources is in the table: the only one
 `.github/workflows/library-images.yaml` builds). The core environments have no library image.
 
 The table is code, so a change of what QED trusts is a reviewed change. A rebuilt image has
-another digest and is `replayed` until a change names it. Runs recorded before ADR 0058 have no
+another digest and is `replayed` until a change names it. Pages and the API describe a run by
+the `environment.library` its attestation sealed (`read::verifications::of_attestation`), naming
+the image's digest: a run listed on an image a later change takes out of the table keeps
+`basis` `given`, and its note says that QED took that image as given when it recorded the run,
+no longer does, and that a new run on it counts no kernel. Its listing stays until ADR 0052's
+`relist` exists (ADR 0058, "Consequences"). Runs recorded before ADR 0058 have no
 `environment.library` and count no kernel without a set, at record time and at every read; they
 list only through a new run (ADR 0058, "Runs recorded before this change"). Once for each image in
 the table, a sweep (`library-given`, `qed_worker::sweep::library_given`) queues one new run of each

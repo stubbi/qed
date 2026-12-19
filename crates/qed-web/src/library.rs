@@ -38,9 +38,18 @@ pub async fn of_run(
 /// checked again (`QedModules.toReplay`, docs/verification.md).
 const OWN_MODULES: &str = "Every counted kernel checked each declaration of the run's own modules, except a theorem identical to one the library declares, which they take from the library.";
 
+/// The library image a record names, by its digest: `sha256:<64 hex digits>`.
+fn digest(image: &str) -> String {
+    match qed_core::library_replay::image_sha256(image) {
+        Some(d) => format!("sha256:{d}"),
+        None => image.to_string(),
+    }
+}
+
 /// What a listed record says of its library, under its kernels: `None` when its run took no
-/// library as given. A run on a library QED takes as given that also names a replay of it says
-/// both; no run recorded since ADR 0058 names a replay.
+/// library as given. The note names the image by its digest, as the run's sealed record does. A
+/// run on a library QED took as given that also names a replay of it says both; no run recorded
+/// since ADR 0058 names a replay. A run whose image QED no longer takes as given says so.
 pub fn listed_note(environment: &str, library: &RunLibrary) -> Option<String> {
     let replayed = format!(
         "The same kernels replayed every module of the library under them, {environment}, in a replay QED holds (ADR 0048)."
@@ -49,12 +58,21 @@ pub fn listed_note(environment: &str, library: &RunLibrary) -> Option<String> {
         RunLibrary::None | RunLibrary::WithoutBasis => None,
         RunLibrary::Replayed { .. } => Some(format!("{OWN_MODULES} {replayed}")),
         RunLibrary::Given {
-            replay_set_sha256, ..
+            record,
+            given_now,
+            replay_set_sha256,
         } => {
-            let given = format!(
-                "{OWN_MODULES} QED takes the library under them, {environment}, as given. {}",
-                qed_core::library_basis::GUARANTEE
-            );
+            let image = digest(&record.image);
+            let given = match given_now {
+                true => format!(
+                    "{OWN_MODULES} QED takes the library under them, {environment} at {image}, as given. {}",
+                    qed_core::library_basis::GUARANTEE
+                ),
+                false => format!(
+                    "{OWN_MODULES} QED took the library under them, {environment} at {image}, as given when it recorded this run, and no longer takes that image as given (ADR 0058). {} A new run on that image counts no kernel.",
+                    qed_core::library_basis::GUARANTEE
+                ),
+            };
             Some(match replay_set_sha256 {
                 Some(_) => format!("{given} {replayed}"),
                 None => given,
@@ -68,6 +86,11 @@ pub fn rail(library: &RunLibrary) -> Option<&'static str> {
     match library {
         RunLibrary::None => None,
         RunLibrary::Replayed { .. } => Some("Replayed by the same kernels (ADR 0048)"),
+        RunLibrary::Given {
+            given_now: false, ..
+        } => Some(
+            "Taken as given when recorded: QED's own build, which Lean's kernel checked at build time; QED's counted kernels did not check it again. QED no longer takes this image as given (ADR 0058)",
+        ),
         RunLibrary::Given {
             replay_set_sha256: Some(_),
             ..
@@ -94,6 +117,7 @@ pub fn json(environment: &str, library: &RunLibrary) -> Option<r::Library> {
         RunLibrary::Given {
             record,
             replay_set_sha256,
+            ..
         } => r::Library {
             basis,
             image: Some(record.image.clone()),
@@ -130,8 +154,53 @@ mod tests {
         RunLibrary::Given {
             record: qed_core::library_basis::LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image))
                 .unwrap(),
+            given_now: true,
             replay_set_sha256: replayed.then(|| "a".repeat(64)),
         }
+    }
+
+    /// Review of #343, round 2, L2: a run listed on an image QED no longer takes as given keeps
+    /// its note, which names the image's digest and says that QED no longer takes it as given,
+    /// and its record still says `given`; nothing calls its declarations unchecked.
+    #[test]
+    fn a_run_on_an_image_no_longer_given_keeps_its_note_and_says_so() {
+        let env = "v4.33.1-fc-9097e2f9";
+        let digest = "c".repeat(64);
+        let mut record =
+            qed_core::library_basis::LibraryRecord::of(env, Some(&given_image())).unwrap();
+        record.image = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+        let gone = RunLibrary::Given {
+            record,
+            given_now: false,
+            replay_set_sha256: None,
+        };
+        let note = listed_note(env, &gone).unwrap();
+        assert!(
+            note.contains(&format!(
+                "at sha256:{digest}, as given when it recorded this run"
+            )),
+            "{note}"
+        );
+        assert!(
+            note.contains("no longer takes that image as given"),
+            "{note}"
+        );
+        assert!(!note.contains("unchecked"), "{note}");
+        assert!(
+            rail(&gone)
+                .unwrap()
+                .contains("no longer takes this image as given")
+        );
+        let j = json(env, &gone).unwrap();
+        assert_eq!(j.basis, "given");
+        assert_eq!(j.note, note);
+    }
+
+    fn given_image() -> String {
+        format!(
+            "ghcr.io/stubbi/qed-env@sha256:{}",
+            qed_core::library_basis::GIVEN[0].image_sha256
+        )
     }
 
     /// A record whose library QED takes as given says so, names the image, and never says that
@@ -140,7 +209,10 @@ mod tests {
     fn a_library_taken_as_given_is_named_and_never_called_checked() {
         let env = "v4.33.1-fc-9097e2f9";
         let note = listed_note(env, &given(false)).unwrap();
-        assert!(note.contains("QED takes the library under them, v4.33.1-fc-9097e2f9, as given"));
+        assert!(note.contains(&format!(
+            "QED takes the library under them, v4.33.1-fc-9097e2f9 at sha256:{}, as given",
+            qed_core::library_basis::GIVEN[0].image_sha256
+        )));
         assert!(note.contains(qed_core::library_basis::GUARANTEE));
         let j = json(env, &given(false)).unwrap();
         assert_eq!(j.basis, "given");

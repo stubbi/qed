@@ -773,9 +773,11 @@ async fn a_library_run_counts_its_kernels_only_on_an_image_taken_as_given() {
 }
 
 /// A public candidate whose run passed in the environment of a library QED now takes as given,
-/// but was recorded without a basis for that library, runs once more (ADR 0058): the sweep queues
-/// one job for it, whose run records the basis and lists. A second sweep, or a candidate a verify
-/// job already works on, queues nothing, and a private candidate is left to its client.
+/// but was recorded without a basis for that library, runs once more (ADR 0058): housekeeping
+/// queues one `library-given` sweep for the image, under a key that names it, and that sweep job
+/// queues one verify job for the candidate, whose run records the basis and lists. A second
+/// pass, or a candidate a verify job already works on, queues nothing, and a private candidate is
+/// left to its client.
 #[tokio::test]
 async fn a_public_run_recorded_without_a_basis_runs_once_more() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -826,19 +828,63 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
             .unwrap()
         }
     };
-    assert_eq!(
-        qed_worker::sweep::library_given(&h.pool, given.environment, "s1")
-            .await
-            .unwrap(),
-        1
+    // Housekeeping queues the sweep once for the image, under a key that names it.
+    let key = format!(
+        "sweep:library-given:{}:{}",
+        given.environment, given.image_sha256
     );
+    let keyed = || {
+        let pool = h.pool.clone();
+        let key = key.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from jobs where kind = 'sweep' and idempotency_key = $1
+                 and payload = $2",
+            )
+            .bind(key)
+            .bind(json!({"reason": "library-given", "environment": given.environment}))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    qed_worker::sweep::schedule(&h.app).await.unwrap();
+    qed_worker::sweep::schedule(&h.app).await.unwrap();
+    assert_eq!(keyed().await, 1, "one sweep for the image");
+    // The other sweeps housekeeping queues are not this test's.
+    sqlx::query("delete from jobs where kind = 'sweep' and idempotency_key <> $1")
+        .bind(&key)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let sweep = jobs::claim(
+        &h.pool,
+        &h.app.config.worker_id,
+        &["sweep".to_string()],
+        &["S".to_string()],
+        h.app.config.lease_secs,
+    )
+    .await
+    .unwrap()
+    .expect("the sweep");
+    qed_worker::sweep::run(&h.app, &sweep).await.unwrap();
+    let state: String = sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(sweep.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "done");
     assert_eq!(queued(public).await, 1);
     assert_eq!(queued(private).await, 0, "a private item is its client's");
     assert_eq!(queued(busy).await, 1, "only the job it had");
     assert_eq!(
-        qed_worker::sweep::library_given(&h.pool, given.environment, "s1")
-            .await
-            .unwrap(),
+        qed_worker::sweep::library_given(
+            &h.pool,
+            given.environment,
+            &format!("sweep-{}", sweep.id)
+        )
+        .await
+        .unwrap(),
         0,
         "the same sweep again queues nothing"
     );
