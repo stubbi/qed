@@ -307,9 +307,9 @@ partial def ownConst (ci : ConstantInfo) : M Unit := do
     dumpLine ci
 
 /-- An inductive block: its types, their constructors and the module's recursors for them, in one
-line, after everything they refer to outside the block. The recursors come in the order of the
-module's compiled data, as lean4export writes them: a block's closure hash depends on the order of
-its members. -/
+line, after everything they refer to outside the block. The recursors come in `Name.quickCmp`
+order, hash first, as lean4export writes them (it keeps them in a `NameSet`): a block's closure
+hash depends on the order of its members. -/
 partial def dumpBlock (types : List Name) : M Unit := do
   let ctx ← read
   let mut inds : Array InductiveVal := #[]
@@ -326,6 +326,7 @@ partial def dumpBlock (types : List Name) : M Unit := do
     for r in ctx.recs.getD t #[] do
       unless recNames.contains r do
         recNames := recNames.push r
+  recNames := recNames.qsort (fun a b => Name.quickCmp a b == .lt)
   let mut recs : Array RecursorVal := #[]
   for r in recNames do
     match ctx.own[r]? with

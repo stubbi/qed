@@ -55,9 +55,10 @@ except members of its own inductive block, and except `partial` and `unsafe` def
 mention each other.
 
 An `inductive` line holds the block's types in the order of `all`, their constructors type by type,
-and the module's recursors for them in the order of the module's compiled data, which is the order
-lean4export writes them in. The reader's closure hash of a block depends on the order of its
-members, so the delta export and the whole export must agree on it.
+and the module's recursors for them in the order of Lean's `Name.quickCmp` (by the name's hash,
+then by the name), which is the order lean4export writes them in: it keeps them in a `NameSet`.
+The reader's closure hash of a block depends on the order of its members, so the delta export and
+the whole export must agree on it. For `Lean.Syntax` that order is `rec_2`, `rec`, `rec_1`.
 
 **`extern` lines** stand for constants outside the module:
 
