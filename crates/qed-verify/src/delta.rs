@@ -245,6 +245,10 @@ pub struct Reading {
     pub pin: Option<Pin>,
     /// The deepest expression of the export.
     pub max_depth: u64,
+    /// The `_unsafe_rec` definitions Lean added for its compiler, left out of the canonical
+    /// export.
+    #[serde(default)]
+    pub left_out_unsafe: Vec<String>,
 }
 
 /// The reader's answer.
@@ -679,6 +683,41 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     x.settle_externs(|c| facts.get(&c.name).cloned())
         .map_err(Stop::Fault)?;
 
+    // Lean adds `X._unsafe_rec`, an unsafe definition, for its compiler alone when it defines X by
+    // well-founded recursion. No kernel needs it, and nothing safe may mention it, so it is left
+    // out of the canonical export. The `_unsafe_rec` of a `partial def` X, where X is an opaque,
+    // is refused as decision 4 has it, and so is one that a kept declaration mentions.
+    let mut compiler_only: HashSet<usize> = HashSet::new();
+    for &i in &own {
+        let c = &x.consts[i];
+        let Some(base) = c.name.strip_suffix("._unsafe_rec") else {
+            continue;
+        };
+        let unsafe_def = c.kind == Kind::Def && (c.is_unsafe || c.safety == "unsafe");
+        let by_recursion = x
+            .index_of(base)
+            .is_some_and(|b| x.consts[b].kind == Kind::Def && !x.is_unchecked(b));
+        if unsafe_def && by_recursion {
+            compiler_only.insert(i);
+        }
+    }
+    for &j in &own {
+        if !compiler_only.contains(&j) {
+            for r in x.refs(j).collect::<Vec<_>>() {
+                compiler_only.remove(&r);
+            }
+        }
+    }
+    let left_out_unsafe: Vec<String> = own
+        .iter()
+        .filter(|i| compiler_only.contains(i))
+        .map(|&i| x.consts[i].name.clone())
+        .collect();
+    let own: Vec<usize> = own
+        .into_iter()
+        .filter(|i| !compiler_only.contains(i))
+        .collect();
+
     // The new names.
     let name_index: HashMap<&str, u32> = {
         let mut m = HashMap::new();
@@ -948,6 +987,7 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         declarations,
         pin,
         max_depth,
+        left_out_unsafe,
     })
 }
 
@@ -1580,6 +1620,50 @@ mod tests {
                 "{safety}"
             );
         }
+    }
+
+    #[test]
+    fn compiler_only_unsafe_definitions_are_left_out_and_partial_ones_refused() {
+        let s = setup(&[]);
+        // wf by well-founded recursion; wf, and wf._unsafe_rec for the compiler, which mentions
+        // itself.
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("wf", &[], prop, p);
+        let rec = w.c("wf._unsafe_rec", &[]);
+        w.def_with("wf._unsafe_rec", &[], prop, rec, "unsafe");
+        let text = w.finish();
+        let r = reading(s.read(&text));
+        assert_eq!(r.left_out_unsafe, vec!["wf._unsafe_rec".to_string()]);
+        assert_eq!(r.declarations.len(), 1);
+        assert_eq!(r.canonical.declarations, 1);
+        // A partial def f: an opaque, and loop._unsafe_rec.
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        let f = w.name("loop");
+        w.raw(&format!(
+            r#"{{"opaque":{{"all":[{f}],"isUnsafe":false,"levelParams":[],"name":{f},"type":{prop},"value":{p}}}}}"#
+        ));
+        let rec = w.c("loop._unsafe_rec", &[]);
+        w.def_with("loop._unsafe_rec", &[], prop, rec, "unsafe");
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("unsafe_or_partial", Some("loop._unsafe_rec"))
+        );
+        // A safe definition that mentions wf._unsafe_rec keeps it, and is refused with it.
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("wf", &[], prop, p);
+        let rec = w.c("wf._unsafe_rec", &[]);
+        w.def_with("wf._unsafe_rec", &[], prop, rec, "unsafe");
+        w.def("h", &[], prop, rec);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("unsafe_or_partial", Some("wf._unsafe_rec"))
+        );
     }
 
     #[test]
