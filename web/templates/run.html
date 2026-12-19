@@ -3,7 +3,7 @@
 {% block main %}
     <article class="rn qa-gutter" aria-labelledby="h-run"{% if live %} data-live-run="{{ path }}/events"{% endif %}>
     <header>
-      <p class="th-crumb">{% for c in crumbs %}<a href="{{ c.1 }}"{% if loop.first %} class="th-repo"{% endif %}>{{ c.0 }}</a><span aria-hidden="true">/</span>{% endfor %}<span>Runs</span></p>
+      <p class="th-crumb">{% for c in crumbs %}<a href="{{ c.1 }}"{% if loop.first %} class="th-repo"{% endif %}>{{ c.0 }}</a><span aria-hidden="true">/</span>{% endfor %}{% if let Some(h) = runs_href %}<a href="{{ h }}">Runs</a>{% else %}<span>Runs</span>{% endif %}</p>
       <div class="rn-head"><span class="rc-result {{ result_class }}" id="run-result"><i aria-hidden="true"></i>{{ result }}</span><h1 id="h-run">{{ title }}</h1><span class="rc-muted mono">run {{ short_id }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}</div>
       {%- if let Some(r) = reason %}<p class="rc-note">{{ r }}</p>{% endif %}
       {%- if live %}<p class="rc-caption" id="run-live" role="status">In progress. <span id="run-steps">{{ steps_passed }} of {{ step_count }} steps passed</span>. <a href="{{ path }}">Reload</a> to see how far it has got.</p>{% endif %}
@@ -91,7 +91,7 @@
 
       <details class="rc-more rn-dig">
         <summary>Container images and digests</summary>
-        <dl class="rn-facts">
+        <dl class="rc-facts">
           <dt>Run</dt><dd><code>{{ id }}</code></dd>
           {%- if !subject_detail.is_empty() %}<dt>Commit</dt><dd><code>{{ subject_detail }}</code></dd>{% endif %}
           {%- if !toolchain.is_empty() %}<dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>{% endif %}
@@ -101,9 +101,13 @@
           <dt>{{ a.0 }}</dt><dd><code>{{ a.1 }}</code>{% if let Some(h) = a.2 %} <a href="{{ h }}">JSON</a>{% endif %}</dd>
           {%- endfor %}
         </dl>
+        {%- if !packages.is_empty() %}
+        <h3>Package revisions</h3>
+        <dl class="rc-facts">{% for pk in packages %}<dt>{{ pk.name }}</dt><dd>{% if let Some(h) = pk.href %}<a href="{{ h }}"><code>{{ pk.short }}</code></a>{% else %}<code>{{ pk.short }}</code>{% endif %}</dd>{% endfor %}</dl>
+        {%- endif %}
         {%- for d in digests %}
         <h3><a href="#{{ d.anchor }}">{{ d.label }}</a></h3>
-        <dl class="rn-facts">{% for r in d.rows %}<dt>{{ r.0 }}</dt><dd><code>{{ r.1 }}</code></dd>{% endfor %}</dl>
+        <dl class="rc-facts">{% for r in d.rows %}<dt>{{ r.0 }}</dt><dd><code>{{ r.1 }}</code></dd>{% endfor %}</dl>
         {%- endfor %}
       </details>
 

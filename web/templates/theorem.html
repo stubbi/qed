@@ -16,13 +16,13 @@
           <details class="menu">
             <summary>Copy</summary>
             <ul class="mn-list">
-              <li><button type="button" data-copy-text="{{ statement_text }}">Lean statement <span>{{ statement_text }}</span></button></li>
-              <li><button type="button" data-copy-text="{{ name }}">Lean name <span>{{ name }}</span></button></li>
+              <li><span>Lean statement</span><code>{{ statement_text }}</code><button type="button" data-copy-text="{{ statement_text }}" aria-label="Copy the Lean statement" hidden>Copy</button></li>
+              <li><span>Lean name</span><code>{{ name }}</code><button type="button" data-copy-text="{{ name }}" aria-label="Copy the Lean name" hidden>Copy</button></li>
               {%- if let Some(m) = module %}
-              <li><button type="button" data-copy-text="import {{ m }}">Import line <span>import {{ m }}</span></button></li>
+              <li><span>Import line</span><code>import {{ m }}</code><button type="button" data-copy-text="import {{ m }}" aria-label="Copy the import line" hidden>Copy</button></li>
               {%- endif %}
-              <li><a href="{{ md_href }}" data-copy-url="{{ md_href }}">For an agent (Markdown) <span>statement, status, evidence</span></a></li>
-              <li><button type="button" data-copy-text="{{ url }}">Link <span>{{ url }}</span></button></li>
+              <li><a href="{{ md_href }}" data-copy-url="{{ md_href }}">For an agent (Markdown)</a><code>statement, status, evidence</code></li>
+              <li><span>Link</span><a href="{{ url }}"><code>{{ url }}</code></a><button type="button" data-copy-text="{{ url }}" aria-label="Copy the link" hidden>Copy</button></li>
             </ul>
           </details>
           <details class="menu">
@@ -55,10 +55,10 @@
       </div>
       <nav class="th-tabs" aria-label="Theorem">
         <a href="{{ self.tab_href("statement") }}"{% if tab == Tab::Statement %} aria-current="page"{% endif %}>Statement</a>
-        <a href="{{ self.tab_href("runs") }}"{% if tab == Tab::Runs %} aria-current="page"{% endif %}>Runs <span class="th-n">{{ runs.len() }}</span></a>
+        <a href="{{ self.tab_href("runs") }}"{% if tab == Tab::Runs %} aria-current="page"{% endif %}>Runs <span class="th-n">{{ runs_n }}</span></a>
         <a href="{{ self.tab_href("uses") }}"{% if tab == Tab::Uses %} aria-current="page"{% endif %}>Uses <span class="th-n">{{ deps.len() }}</span></a>
         <a href="{{ self.tab_href("used-by") }}"{% if tab == Tab::UsedBy %} aria-current="page"{% endif %}>Used by <span class="th-n">{{ dependents_total }}</span></a>
-        <a href="{{ self.tab_href("discussion") }}"{% if tab == Tab::Discussion %} aria-current="page"{% endif %}>Discussion <span class="th-n">{{ discussions.len() }}</span></a>
+        <a href="{{ self.tab_href("discussion") }}"{% if tab == Tab::Discussion %} aria-current="page"{% endif %}>Discussion <span class="th-n">{{ discussions_n }}</span></a>
       </nav>
     </header>
 
@@ -68,7 +68,7 @@
       <h2 class="sr-only" id="h-statement">Lean statement</h2>
       <div class="th-box">
         {%- if let Some(l) = latest %}
-        <p class="th-run"><span class="rc-result {{ l.result_class }}"><i aria-hidden="true"></i>{{ l.result_text }}</span><span class="rc-muted">{{ l.kernels_line }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}<span class="th-r"><a href="{{ l.run_href }}" class="mono">run {{ l.run_short }}</a><time datetime="{{ l.when_iso }}" title="{{ l.when_title }}">{{ l.when }}</time><a href="{{ self.tab_href("runs") }}">{{ l.runs_count }} run{% if l.runs_count != 1 %}s{% endif %}</a></span></p>
+        <p class="th-run"><span class="rc-result {{ l.result_class }}"><i aria-hidden="true"></i>{{ l.result_text }}</span><span class="rc-muted">{{ l.kernels_line }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}<span class="th-r"><a href="{{ l.run_href }}" class="mono">run {{ l.run_short }}</a><time datetime="{{ l.when_iso }}" title="{{ l.when_title }}">{{ l.when }}</time><a href="{{ self.tab_href("runs") }}">{{ l.runs_label }}</a></span></p>
         {%- endif %}
         <p class="th-sub"><span>{% if let Some(m) = module_line %}{{ m }}{% endif %}</span><span class="th-r"><button type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button><a href="/workspace?fork={{ slug|urlencode }}">Fork in the editor</a></span></p>
         <pre class="rc-code rc-lean" id="stmt" tabindex="0" aria-label="Lean statement">{{ statement_html|safe }}</pre>
@@ -115,7 +115,7 @@
       {%- else if tab == Tab::Runs %}
       <h2 class="sr-only" id="h-runs">Runs</h2>
       <div class="th-box">
-        <p class="th-run"><b>{{ runs.len() }} run{% if runs.len() != 1 %}s{% endif %}</b></p>
+        <p class="th-run"><b>{% if let Some(l) = latest %}{{ l.runs_label }}{% else %}No runs{% endif %}</b></p>
         <ol class="th-runs">
         {%- for r in runs %}
           <li><span class="rc-result {{ r.result_class }}"><i aria-hidden="true"></i></span><div><a href="{{ r.href }}">{{ r.title }}</a><p class="rc-muted">{{ r.result }} · {{ r.env }} · {{ r.kernels }} {{ r.strip|safe }}{% if !r.commit.is_empty() %} · commit <code>{{ r.commit }}</code>{% endif %}{% if !r.note.is_empty() %} · {{ r.note }}{% endif %}</p></div><span class="rc-muted">{{ r.duration }}</span><time datetime="{{ r.date_iso }}" title="{{ r.date_title }}">{{ r.date }}</time><span class="rc-muted">{% if r.is_latest %}Latest{% endif %}</span></li>

@@ -222,3 +222,61 @@ async fn a_conditional_theorem_says_so_and_keeps_its_axioms() {
     assert!(!page.body.contains("Standard. No extra axioms"));
     db.drop().await;
 }
+
+/// Without JavaScript the Copy menu shows each value whole, as text to select or a link, and no
+/// button that cannot work. The Runs tab draws a square for every kernel of a run.
+#[tokio::test]
+async fn the_copy_menu_works_without_javascript_and_runs_show_every_kernel() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let slug = "mathlib/Nat.exists_infinite_primes";
+    let path = theorem_page(&pool, slug).await;
+    let a = app_seeded(&pool, |_| {}).await;
+    let page = a.get(&path).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let menu = between(&page.body, "<ul class=\"mn-list\">", "</ul>");
+    for b in menu.split("<button").skip(1) {
+        assert!(
+            b.split('>').next().unwrap_or("").contains(" hidden"),
+            "a visible button: {b}"
+        );
+    }
+    assert!(
+        menu.contains("<code>Nat.exists_infinite_primes</code>"),
+        "{menu}"
+    );
+    assert!(menu.contains("data-copy-url="), "the Markdown link");
+    // Every kernel the run records gets a square, the ones that did not run outlined.
+    let kernels: serde_json::Value = sqlx::query_scalar(
+        "select v.kernels from theorems t join verifications v on v.id = t.latest_verification_id
+         where t.slug = $1",
+    )
+    .bind(slug)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut with_gap = kernels;
+    let last = with_gap
+        .as_array_mut()
+        .and_then(|a| a.last_mut())
+        .expect("a kernel");
+    last["verdict"] = serde_json::json!("not_run");
+    sqlx::query(
+        "update verifications set kernels = $2 where id =
+            (select latest_verification_id from theorems where slug = $1)",
+    )
+    .bind(slug)
+    .bind(&with_gap)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let a = app_seeded(&pool, |_| {}).await;
+    let runs = a.get(&format!("{path}?tab=runs")).await;
+    let list = between(&runs.body, "<ol class=\"th-runs\">", "</ol>");
+    assert!(list.contains("<i class=\"k nr\"></i>"), "{list}");
+    db.drop().await;
+}

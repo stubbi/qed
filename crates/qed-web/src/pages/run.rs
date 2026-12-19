@@ -26,6 +26,7 @@ use crate::util;
 /// Logs longer than this are cut on the page; the download has the whole of what QED kept.
 const PAGE_LOG_LINES: usize = 4000;
 
+#[derive(Default)]
 pub struct StepView {
     pub index: usize,
     pub anchor: String,
@@ -102,8 +103,12 @@ pub struct RunPage {
     pub title: String,
     /// The project, and the theorem when the run verified exactly one listed theorem.
     pub crumbs: Vec<(String, String)>,
+    /// The project's runs, which the "Runs" crumb links to.
+    pub runs_href: Option<String>,
     pub groups: Vec<GroupView>,
     pub digests: Vec<DigestView>,
+    /// The package revisions the run's environment records.
+    pub packages: Vec<super::theorem::Pkg>,
     pub commit_short: String,
     pub lean: String,
     /// "2 of 2 accepted · 5 advisory".
@@ -554,9 +559,9 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
     let short_id = util::short(&v.id.to_string(), 8);
     let context = verifications::context(&st.db, v.id).await?;
     let title = run_title(
-        context.previous_toolchain.as_deref(),
+        &History::of(&context),
         v.toolchain.as_deref().unwrap_or(""),
-        !context.has_previous,
+        v.commit.is_some(),
         &v.result,
         v.reason.as_deref(),
     );
@@ -585,11 +590,7 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
                 let (mine, rest): (Vec<StepView>, Vec<StepView>) =
                     views.drain(..).partition(|s| s.group == *g);
                 views = rest;
-                let worst = ["rej", "nov", "run", "nr", "acc"]
-                    .iter()
-                    .find(|c| mine.iter().any(|s| s.class == **c))
-                    .copied()
-                    .unwrap_or("nr");
+                let worst = group_class(&mine);
                 let seconds: f64 = mine.iter().filter_map(|s| s.seconds).sum();
                 let kernels = *g == Group::Kernels;
                 GroupView {
@@ -641,9 +642,14 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
         meta,
         chrome: Chrome::new(st, "explore"),
         title,
+        runs_href: context
+            .project_address
+            .as_deref()
+            .map(qed_core::address::project_runs_path),
         crumbs,
         groups,
         digests,
+        packages: super::theorem::packages_of(v.packages.as_ref()),
         commit_short: v
             .commit
             .as_deref()
@@ -939,35 +945,76 @@ pub fn result_word(r: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// A run's title, from what it records: its first verification, a re-check, a re-check on a new
-/// Lean version, or for a run that did not pass, the reason it recorded.
+/// The class a group of steps shows: a rejection first, then a counted step with no verdict, a
+/// step still running, and a passed step before one that did not run. An advisory step's lack of
+/// verdict never marks its group, since it does not affect the verdict.
+fn group_class(steps: &[StepView]) -> &'static str {
+    let counted = |s: &&StepView| s.tag != Some("advisory");
+    ["rej", "nov", "run", "acc", "nr"]
+        .into_iter()
+        .find(|c| steps.iter().filter(counted).any(|s| s.class == *c))
+        .unwrap_or("nr")
+}
+
+/// What came before a run in its project, as far as a bounded look-up can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum History {
+    /// No earlier public run of the project: provably its first.
+    First,
+    /// An earlier run of the same source, on the toolchain given.
+    SameSource(Option<String>),
+    /// An earlier run of the project, of another source.
+    NewSource,
+    /// The look-up read too few sources to tell.
+    Unknown,
+}
+
+impl History {
+    pub fn of(c: &verifications::RunContext) -> History {
+        if c.has_same {
+            History::SameSource(c.same_toolchain.clone())
+        } else if c.has_earlier {
+            History::NewSource
+        } else if c.window_full {
+            History::Unknown
+        } else {
+            History::First
+        }
+    }
+}
+
+/// A run's title, the same on its page and on every theorem's Runs tab: for a run that did not
+/// pass, the reason it recorded; otherwise what came before it in its project.
 pub fn run_title(
-    prev_toolchain: Option<&str>,
+    history: &History,
     this_toolchain: &str,
-    is_first: bool,
+    has_commit: bool,
     result: &str,
     reason: Option<&str>,
 ) -> String {
-    if !matches!(result, "pass" | "running" | "queued")
-        && let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty())
-    {
-        let line = r.lines().next().unwrap_or(r);
-        return util::clip(line, 90);
+    if !matches!(result, "pass" | "running" | "queued") {
+        return match reason.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => util::clip(r.lines().next().unwrap_or(r), 90),
+            None => "Did not pass".into(),
+        };
     }
-    if is_first {
-        return "First verification".into();
-    }
-    match prev_toolchain {
-        Some(p) if !this_toolchain.is_empty() && !p.is_empty() && p != this_toolchain => {
+    match history {
+        History::First => "First verification".into(),
+        History::SameSource(Some(p))
+            if !this_toolchain.is_empty() && !p.is_empty() && p != this_toolchain =>
+        {
             format!("Re-check on {}", util::lean_version(this_toolchain))
         }
-        _ => "Re-check".into(),
+        History::SameSource(_) => "Re-check".into(),
+        History::NewSource if has_commit => "New commit".into(),
+        History::NewSource | History::Unknown => "Verification".into(),
     }
 }
 
 /// The three groups a run's steps are shown in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Group {
+    #[default]
     Build,
     Kernels,
     Evidence,
@@ -1052,17 +1099,72 @@ mod tests {
     fn run_titles_say_what_the_run_was() {
         let a = "leanprover/lean4:v4.33.1";
         let b = "leanprover/lean4:v4.36.0";
-        assert_eq!(run_title(None, a, true, "pass", None), "First verification");
-        assert_eq!(run_title(Some(a), a, false, "pass", None), "Re-check");
+        let same = |t: &str| History::SameSource(Some(t.to_string()));
         assert_eq!(
-            run_title(Some(a), b, false, "pass", None),
+            run_title(&History::First, a, true, "pass", None),
+            "First verification"
+        );
+        assert_eq!(run_title(&same(a), a, true, "pass", None), "Re-check");
+        assert_eq!(
+            run_title(&same(a), b, true, "pass", None),
             "Re-check on Lean 4.36.0"
         );
         assert_eq!(
-            run_title(Some(a), a, false, "fail", Some("lake build failed\nmore")),
+            run_title(&History::NewSource, a, true, "pass", None),
+            "New commit"
+        );
+        assert_eq!(
+            run_title(&History::NewSource, a, false, "pass", None),
+            "Verification"
+        );
+        assert_eq!(
+            run_title(&same(a), a, true, "fail", Some("lake build failed\nmore")),
             "lake build failed"
         );
-        assert_eq!(run_title(Some(a), a, false, "fail", None), "Re-check");
+        assert_eq!(run_title(&same(a), a, true, "fail", None), "Did not pass");
+    }
+
+    #[test]
+    fn a_group_passes_over_steps_not_run_and_advisory_gaps() {
+        let step = |class: &'static str, tag: Option<&'static str>| StepView {
+            class,
+            tag,
+            ..StepView::default()
+        };
+        assert_eq!(group_class(&[step("nr", None), step("acc", None)]), "acc");
+        assert_eq!(
+            group_class(&[step("acc", Some("counts")), step("nov", Some("advisory"))]),
+            "acc"
+        );
+        assert_eq!(group_class(&[step("acc", None), step("nov", None)]), "nov");
+        assert_eq!(group_class(&[step("acc", None), step("rej", None)]), "rej");
+        assert_eq!(group_class(&[]), "nr");
+    }
+
+    /// A look-up that read too few sources never calls a run the first.
+    #[test]
+    fn only_a_provable_first_run_is_called_first() {
+        let c = |same: bool, earlier: bool, full: bool| verifications::RunContext {
+            has_same: same,
+            has_earlier: earlier,
+            window_full: full,
+            ..Default::default()
+        };
+        assert_eq!(History::of(&c(false, false, false)), History::First);
+        assert_eq!(History::of(&c(false, false, true)), History::Unknown);
+        assert_eq!(History::of(&c(false, true, true)), History::NewSource);
+        assert_eq!(
+            History::of(&c(true, true, false)),
+            History::SameSource(None)
+        );
+        assert_eq!(
+            run_title(&History::Unknown, "", false, "pass", None),
+            "Verification"
+        );
+        assert_eq!(
+            run_title(&History::First, "", false, "fail", None),
+            "Did not pass"
+        );
     }
 
     #[test]

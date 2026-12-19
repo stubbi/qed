@@ -80,7 +80,8 @@ pub struct LatestRun {
     pub when: String,
     pub when_title: String,
     pub when_iso: String,
-    pub runs_count: usize,
+    /// "3 runs", or "50+ runs" when there are more than the tab shows.
+    pub runs_label: String,
 }
 
 /// One citation of the record in four formats, all from the same facts. With a DOI each carries
@@ -106,10 +107,21 @@ pub struct CiteFacts<'a> {
 
 impl Citation {
     pub fn new(f: &CiteFacts) -> Citation {
-        let key = match f.doi {
-            Some(d) => d.rsplit('/').next().unwrap_or(d).to_string(),
-            None => f.key.to_string(),
-        };
+        // A BibTeX key ends at a comma or a brace, and `%` starts a comment: only plain
+        // characters stay.
+        let key: String = match f.doi {
+            Some(d) => d.rsplit('/').next().unwrap_or(d),
+            None => f.key,
+        }
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.:-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
         let link = match f.doi {
             Some(d) => format!("https://doi.org/{d}"),
             None => f.url.to_string(),
@@ -127,9 +139,10 @@ impl Citation {
             f.year,
             f.url
         );
+        let year = if f.year.is_empty() { "n.d." } else { f.year };
         let apa = format!(
-            "{}. ({}). {} [Lean 4 theorem]. QED. {link}",
-            f.author, f.year, f.title
+            "{}. ({year}). {} [Lean 4 theorem]. QED. {link}",
+            f.author, f.title
         );
         let mut ris = format!(
             "TY  - COMP\nTI  - {}\nAU  - {}\nPY  - {}\nPB  - QED\nN1  - {}\n",
@@ -227,11 +240,14 @@ pub struct TheoremPage {
     /// `project/Lean.Name`, for the discussion form and the fork link.
     pub slug: String,
     pub discussions: Vec<super::discussion::ThreadRow>,
+    /// The tab counts: a number, or "50+" past what the tab shows.
+    pub runs_n: String,
+    pub discussions_n: String,
     pub name: String,
     pub name_html: String,
     /// The breadcrumb: the owner, the repository and the directory, each with its page on QED.
     pub crumbs: Vec<(String, Option<String>)>,
-    /// "Verified", "Conditional" or "Disproof verified".
+    /// "Verified", "Conditional", "Disproof verified" or "Conditional disproof".
     pub pill: &'static str,
     /// The first paragraph of the docstring, as plain text.
     pub title: Option<String>,
@@ -554,17 +570,8 @@ fn link_view(l: &TheoremLink) -> LinkView {
             (false, true) => "Verified, conditional",
             (false, false) => "Verified",
         },
-        date: at.as_ref().map(short_day).unwrap_or_default(),
+        date: at.as_ref().map(util::day).unwrap_or_default(),
         date_iso: at.as_ref().map(util::rfc3339).unwrap_or_default(),
-    }
-}
-
-/// `9 Dec`, as rows show a date; the year when it is not this one.
-fn short_day(t: &chrono::DateTime<chrono::Utc>) -> String {
-    if t.format("%Y").to_string() == chrono::Utc::now().format("%Y").to_string() {
-        t.format("%-d %b").to_string()
-    } else {
-        util::day(t)
     }
 }
 
@@ -611,8 +618,25 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     // Every pair's solution is compiled as one module, so a pair's module relates it to nothing.
     let module = t.module.as_deref().filter(|_| !pair);
     let related = theorems::related(&st.db, t.id, &t.name, module, 8).await?;
-    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
+    let mut runs = theorems::runs_limited(
+        &st.db,
+        t.project_id,
+        &t.name,
+        t.verification_id,
+        pair,
+        RUNS_SHOWN as i64 + 1,
+    )
+    .await?;
+    let runs_n = count_label(runs.len(), RUNS_SHOWN);
+    runs.truncate(RUNS_SHOWN);
     let latest_hash = t.type_sha256.clone();
+    let ids: Vec<uuid::Uuid> = runs.iter().map(|r| r.verification_id).collect();
+    let histories: std::collections::HashMap<uuid::Uuid, super::run::History> =
+        qed_core::read::verifications::contexts(&st.db, &ids)
+            .await?
+            .iter()
+            .map(|c| (c.id, super::run::History::of(c)))
+            .collect();
     let run_rows: Vec<RunRow> = runs
         .iter()
         .enumerate()
@@ -632,25 +656,21 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                     format!("{note}. Development fixture")
                 };
             }
-            // Newest first: the run before this one is the next in the list.
-            let previous = runs.get(i + 1);
-            let counted: Vec<Mark> = rm
-                .iter()
-                .filter(|m| m.counts && m.class != "nr")
-                .cloned()
-                .collect();
+            let counted: Vec<Mark> = rm.iter().filter(|m| m.counts).cloned().collect();
             let tally = kernels::tally(&kernels::from_json(&r.kernels));
             RunRow {
                 href: qed_core::address::run_path(r.verification_id),
                 short: util::short(&r.verification_id.simple().to_string(), 7),
                 title: super::run::run_title(
-                    previous.and_then(|p| p.toolchain.as_deref()),
+                    histories
+                        .get(&r.verification_id)
+                        .unwrap_or(&super::run::History::Unknown),
                     r.toolchain.as_deref().unwrap_or(""),
-                    previous.is_none(),
+                    r.commit.is_some(),
                     &r.result,
                     r.reason.as_deref(),
                 ),
-                date: short_day(&r.finished_at),
+                date: util::day(&r.finished_at),
                 date_iso: util::rfc3339(&r.finished_at),
                 date_title: util::when(&r.finished_at),
                 result: label.into(),
@@ -697,7 +717,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             when: util::day(&r.finished_at),
             when_title: row.date_title.clone(),
             when_iso: row.date_iso.clone(),
-            runs_count: runs.len(),
+            runs_label: format!("{runs_n} run{}", if runs.len() == 1 { "" } else { "s" }),
         }
     });
     let deps: Vec<LinkView> = dep_links
@@ -815,33 +835,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .collect(),
             _ => vec![],
         };
-    let packages: Vec<Pkg> = t
-        .packages
-        .as_ref()
-        .and_then(|p| p.as_object())
-        .map(|o| {
-            o.iter()
-                .map(|(k, v)| {
-                    let rev = v
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .or_else(|| v.get("rev").and_then(|r| r.as_str()).map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    let url = v
-                        .get("url")
-                        .and_then(|u| u.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| known_repo(k));
-                    Pkg {
-                        href: url.and_then(|u| util::commit_url(&u, &rev)),
-                        name: k.clone(),
-                        short: util::short(&rev, 12),
-                        rev,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let packages = packages_of(t.packages.as_ref());
     let toolchain = t.toolchain.clone().unwrap_or_default();
     let commit = t.commit();
     let repo = t.repository();
@@ -926,7 +920,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         (_, true) => "challenge and solution files".into(),
         _ => "project".into(),
     };
-    let key = format!("qed:{}:{}", t.project_slug, t.name).replace(['{', '}', ',', ' '], "");
+    let key = format!("qed:{}:{}", t.project_slug, t.name);
     let condition = if conditional {
         format!(", conditional on {}", other_axioms.join(", "))
     } else {
@@ -1058,9 +1052,12 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             date: util::day(&r.completed_at),
         })
         .collect();
-    let discussions = qed_core::db::discussions::on(&st.db, t.id, 20)
-        .await?
+    let listed = qed_core::read::registry::repository_projects(&st.db, t.project_id).await?;
+    let threads = qed_core::db::discussions::on(&st.db, t.id, THREADS_SHOWN as i64 + 1).await?;
+    let discussions_n = count_label(threads.len(), THREADS_SHOWN);
+    let discussions = threads
         .iter()
+        .take(THREADS_SHOWN)
         .map(super::discussion::ThreadRow::from)
         .collect();
     let first_at = t.first_verified_at.or(t.last_verified_at);
@@ -1081,6 +1078,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         path: path.clone(),
         slug: format!("{}/{}", t.project_slug, t.name),
         discussions,
+        discussions_n,
+        runs_n,
         meta,
         chrome: Chrome::new(st, "explore"),
         name: t.name.clone(),
@@ -1089,14 +1088,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         } else {
             super::name_html(&t.name)
         },
-        crumbs: crumbs_of(&t.project_address, &t.project_name),
-        pill: if disproof {
-            "Disproof verified"
-        } else if conditional {
-            "Conditional"
-        } else {
-            "Verified"
-        },
+        crumbs: crumbs_of(&t.project_address, &t.project_name, &listed),
+        pill: pill(disproof, conditional),
         title_html: first_para.as_deref().map(render::docstring),
         title: title_text,
         conditional,
@@ -1198,13 +1191,20 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
 
 /// The breadcrumb of a project's address: its owner's profile, the segments between, and the
 /// project's page. An address under `p/` or a host has no owner on QED: the project alone.
-fn crumbs_of(address: &str, name: &str) -> Vec<(String, Option<String>)> {
+fn crumbs_of(address: &str, name: &str, listed: &[String]) -> Vec<(String, Option<String>)> {
     let project = Some(qed_core::address::project_path(address));
     let segments: Vec<&str> = address.split('/').collect();
     match segments.as_slice() {
         [first, middle @ .., last] if *first != "p" && *first != "src" => {
             let mut out = vec![(first.to_string(), Some(qed_core::read::owners::page(first)))];
-            out.extend(middle.iter().map(|s| (s.to_string(), None)));
+            // A directory links to the Lake project at it, when the repository has one there.
+            out.extend(middle.iter().enumerate().map(|(i, s)| {
+                let prefix = segments[..i + 2].join("/");
+                let page = listed
+                    .contains(&prefix)
+                    .then(|| qed_core::address::project_path(&prefix));
+                (s.to_string(), page)
+            }));
             out.push((last.to_string(), project));
             out
         }
@@ -1322,6 +1322,58 @@ fn is_noise(name: &str) -> bool {
                 | "Eq.trans"
                 | "Eq.symm"
         )
+}
+
+/// The status pill's words. A conditional result says so, a disproof too.
+fn pill(disproof: bool, conditional: bool) -> &'static str {
+    match (disproof, conditional) {
+        (true, true) => "Conditional disproof",
+        (true, false) => "Disproof verified",
+        (false, true) => "Conditional",
+        (false, false) => "Verified",
+    }
+}
+
+/// The runs and threads a tab shows. The page reads one more, so that a full tab says "50+".
+const RUNS_SHOWN: usize = 50;
+const THREADS_SHOWN: usize = 20;
+
+/// A count read with one row more than `shown`: the number, or "{shown}+" when there are more.
+fn count_label(read: usize, shown: usize) -> String {
+    if read > shown {
+        format!("{shown}+")
+    } else {
+        read.to_string()
+    }
+}
+
+/// The package revisions an environment records, each linked to its commit when its repository
+/// is known.
+pub fn packages_of(json: Option<&serde_json::Value>) -> Vec<Pkg> {
+    json.and_then(|p| p.as_object())
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| {
+                    let rev = v
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.get("rev").and_then(|r| r.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    let url = v
+                        .get("url")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| known_repo(k));
+                    Pkg {
+                        href: url.and_then(|u| util::commit_url(&u, &rev)),
+                        name: k.clone(),
+                        short: util::short(&rev, 12),
+                        rev,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn known_repo(pkg: &str) -> Option<String> {
@@ -1593,5 +1645,50 @@ pub async fn markdown_at(st: &Shared, path: &str) -> Result<Option<String>, sqlx
         Ok(page) => Ok(Some(theorem_markdown(st, &t, &page))),
         Err(PageError::Db(e)) => Err(e),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_tab_says_there_are_more() {
+        assert_eq!(count_label(3, 50), "3");
+        assert_eq!(count_label(50, 50), "50");
+        assert_eq!(count_label(51, 50), "50+");
+    }
+
+    #[test]
+    fn a_conditional_disproof_says_it_is_conditional() {
+        assert_eq!(pill(true, true), "Conditional disproof");
+        assert_eq!(pill(true, false), "Disproof verified");
+        assert_eq!(pill(false, true), "Conditional");
+    }
+
+    #[test]
+    fn citations_keep_bibtex_keys_plain_and_apa_dated() {
+        let c = Citation::new(&CiteFacts {
+            key: "qed:x:«a%b #c\\\"d»",
+            title: "t",
+            author: "a",
+            howpublished: "h",
+            note: "n",
+            year: "",
+            doi: None,
+            url: "https://qedsquare.com/x",
+        });
+        let head = c.bibtex.lines().next().unwrap_or_default();
+        assert_eq!(head, "@misc{qed:x:_a_b__c__d_,");
+        assert!(c.apa.contains("(n.d.)"), "{}", c.apa);
+        assert!(!c.apa.contains("()"), "{}", c.apa);
+    }
+
+    #[test]
+    fn directory_crumbs_link_the_projects_that_exist() {
+        let listed = vec!["o/r".to_string(), "o/r/d".to_string()];
+        let crumbs = crumbs_of("o/r/d", "D", &listed);
+        assert_eq!(crumbs[1], ("r".to_string(), Some("/o/r".to_string())));
+        assert_eq!(crumbs_of("o/r/d", "D", &[])[1].1, None);
     }
 }

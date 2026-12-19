@@ -4,32 +4,38 @@
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var all = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
-  // Copy: data-copy="id" copies #id's text, data-copy-text a value, data-copy-url a response.
+  // Copy: data-copy="id" copies #id's text, data-copy-text a value, data-copy-url a response,
+  // written in the click as Safari needs. If that fails, the link is followed.
   var initCopy = function (root) {
     all("[data-copy],[data-copy-text],[data-copy-url]", root).forEach(function (b) {
       var id = b.getAttribute("data-copy"), target = id && document.getElementById(id), url = b.getAttribute("data-copy-url");
       if ((id && !target) || !navigator.clipboard) return;
       b.hidden = false;
-      var label = b.innerHTML, name = b.getAttribute("aria-label");
+      var label = b.innerHTML, name = b.getAttribute("aria-label"), cb = navigator.clipboard;
       var say = function (t) { b.textContent = t; if (name) b.setAttribute("aria-label", t); };
       b.addEventListener("click", function (e) {
         e.preventDefault();
         var text = !target ? b.getAttribute("data-copy-text") : target.classList.contains("log")
           ? all(".ln > span", target).map(function (s) { return s.textContent; }).join("\n")
           : target.textContent;
-        (url ? fetch(url).then(function (r) { return r.text(); }) : Promise.resolve(text)).then(function (t) {
-          return navigator.clipboard.writeText(t);
-        }).then(function () {
+        var got = url && fetch(url).then(function (r) { if (!r.ok) throw r; return r.text(); });
+        (!url ? cb.writeText(text) : window.ClipboardItem
+          ? cb.write([new ClipboardItem({ "text/plain": got.then(function (t) { return new Blob([t], { type: "text/plain" }); }) })])
+          : got.then(function (t) { return cb.writeText(t); })).then(function () {
           say("Copied");
           setTimeout(function () { b.innerHTML = label; if (name) b.setAttribute("aria-label", name); }, 1600);
-        }, function () { say("Copy failed"); });
+        }, function () { if (url && b.href) location.href = b.href; else say("Copy failed"); });
       });
     });
   };
 
-  // details.menu: a click outside or Escape closes it; Escape refocuses its summary.
+  // details.menu closes on a click or focus outside it, and on Escape.
   document.addEventListener("click", function (e) {
     all("details.menu[open]").forEach(function (d) { if (!d.contains(e.target)) d.open = false; });
+  });
+  document.addEventListener("focusout", function (e) {
+    var d = e.target.closest && e.target.closest("details.menu[open]");
+    if (d && e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false;
   });
   document.addEventListener("keydown", function (e) {
     var d = e.key === "Escape" && e.target.closest && e.target.closest("details.menu[open]");
@@ -235,7 +241,6 @@
   openHash(); window.addEventListener("hashchange", openHash);
 
   // Suggestions in the ARIA combobox pattern: searches, theorems, fields and statement search.
-  // Arrows move and copy a search into the field, Enter picks, Escape restores what was typed.
   // pick(kind, value, url): kind is q (search), t (theorem), f (field) or s (statement search).
   var initSuggest = function (input, pick) {
     if (!input || !input.form || !window.fetch || !window.JSON) return;
@@ -286,7 +291,7 @@
       (d.theorems || []).forEach(function (x, i) { theorems[i].project = x.project_name; theorems[i].used = x.used_by; theorems[i].status = x.status; });
       var fields = rows(d.fields, "f", "id", "name");
       var statement = d.statement_search ? [{ kind: "s", value: t, text: "Search by Lean statement", url: d.statement_search }] : [];
-      // At most eight rows: fields and statement search keep their place, theorems give way first.
+      // At most eight rows; theorems give way first.
       var room = 8 - fields.length - statement.length;
       searches = searches.slice(0, Math.min(searches.length, Math.max(room - Math.min(theorems.length, 2), 2)));
       theorems = theorems.slice(0, Math.max(room - searches.length, 0));
@@ -386,7 +391,7 @@
         e.preventDefault();
         if (!shown) { open(true); return; }
         var n = options.length, i = active;
-        // Past the last row the field holds what was typed again, as it does before the first.
+        // Past the last row the field holds what was typed.
         if (e.key === "ArrowDown") i = i + 1 >= n ? -1 : i + 1;
         else i = i < 0 ? n - 1 : i - 1;
         setActive(i);
@@ -561,8 +566,7 @@
     wire();
   }
 
-  // Every other search field: a search runs on explore; a theorem, a field or a statement search
-  // opens its page.
+  // Other search fields: a search runs on explore; a suggestion opens its page.
   all("input[data-suggest]").forEach(function (input) {
     if (xwired && input === xinput) return;
     initSuggest(input, function (kind, value, url) {
@@ -571,8 +575,7 @@
     });
   });
 
-  // "/" from anywhere outside a text field puts the cursor in the page's search field. Shift is
-  // allowed: some keyboard layouts need it to type "/".
+  // "/" outside a text field focuses the search field. Some layouts need Shift for "/".
   document.addEventListener("keydown", function (e) {
     var t = e.target;
     if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
@@ -584,8 +587,7 @@
     field.select();
   });
 
-  // A run in progress follows its steps through server-sent events. When QED has recorded the
-  // run, its page replaces this one.
+  // A live run follows its steps through server-sent events until QED records it.
   var runEl = $("[data-live-run]");
   if (runEl && window.EventSource) {
     var es = new EventSource(runEl.getAttribute("data-live-run"));
@@ -659,7 +661,7 @@
           var doc = res && new DOMParser().parseFromString(res[1], "text/html");
           var next = doc && doc.querySelector("article[aria-labelledby='h-run']");
           if (!next) return finished(url);
-          // Keep focus where the reader was, and keep the live region so the result is announced.
+          // Keep focus, and the live region so the result is announced.
           var active = document.activeElement, holder = null;
           if (active && runEl.contains(active)) holder = active.closest("[id]");
           var hd = $("header", next);
@@ -689,7 +691,7 @@
   }
 })();
 
-// Settings: a live count for the biography and for the pinned results. The pages work without it.
+// Settings: a live count for the biography and the pinned results.
 (function () {
   var bio = document.querySelector("textarea[data-count]");
   if (bio) {
