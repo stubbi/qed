@@ -77,6 +77,24 @@ Writer: the site. Derived from `declarations`; no verdict, run or attestation ch
   already below zero is left alone, so a second run changes nothing. Only queued verify jobs are
   read, about 7,900 in production. No verdict, run or candidate changes. Writer: worker and site.
 
+## 0437_run_adoption.sql (engine, 19 Dec 2026)
+
+A run whose worker stopped may be taken up by the next worker with the step Jobs it left (ADR
+0053). `runs.state` may also be `suspended`: the run of a job put back by a stop or a lease that
+ran out, kept for the job's next claim. New columns `runs.suspended_at` (timestamptz, when it was
+suspended) and `runs.resumes` (integer, default 0, how often it was taken up). New column
+`jobs.resume_run` (uuid): the suspended run a queued job takes up when it is claimed; such jobs are
+claimed first. New columns `library_replays.adopt_until` (timestamptz: until when a root put back by
+a stop keeps its run id) and `library_replays.resumes` (integer, default 0). New table
+`run_step_journal` (`run_id`, `identity_sha256`, `entry` jsonb, `recorded_at`): each attempt of a
+run's steps that ended and whose outputs were copied back and checked, by the SHA-256 of its step
+Job's identity, with the digests of its log and its copy back's index in the staging bucket.
+Housekeeping deletes the entries of runs that no longer run. The state check
+(`runs_state_check`) and the checks that `resumes` is not negative are added `not valid`; the
+three partial indexes (`runs_suspended`, `jobs_resume`, `library_replays_adoptable`) are plain
+builds. Writer: worker. A journal entry stands for an attempt only when a fresh run would make the
+same one; no verdict, record or attestation changes.
+
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 
 - New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
@@ -464,9 +482,10 @@ table relaxed; no column or row is removed.
 | Table | What it holds | Writer |
 | --- | --- | --- |
 | `identities` | People, organisations and agent configurations that own records. Separate from free-text provenance. Nothing writes it yet | site (sign-up, later) |
-| `runs` | One run of the verifier: kind (`pair`, `project`), runner, state (`running`, `finished`, `abandoned`), environment, subject SHA-256, owner, visibility, result, the verification it sealed | worker |
+| `runs` | One run of the verifier: kind (`pair`, `project`), runner, state (`running`, `suspended`, `finished`, `abandoned`), environment, subject SHA-256, owner, visibility, result, the verification it sealed | worker |
 | `run_steps` | Every step of a run as it happens: name, kind, command, image, sandbox, times, CPU, peak memory, exit code, signal, verdict, `counts`, reason, log digest and sizes, `truncated`, outputs (JSON) | worker |
 | `run_log_chunks` | Live log of a running step; deleted when the step's log is stored | worker |
+| `run_step_journal` | The attempts of a running or suspended run's steps that ended, by the SHA-256 of their step Job's identity, with the digests of their log and copy back in the staging bucket (ADR 0053); deleted once the run no longer runs | worker |
 | `blobs` | Index of content-addressed objects (logs, attestations, exports): SHA-256, size, kind | worker |
 | `signing_keys` | Published log signing keys: key id, base64 and PEM public key, retired time | worker |
 | `log_head_anchors` | Each signed head's Rekor entry: URL, entry UUID, log index, integrated time, body, inclusion proof | worker |

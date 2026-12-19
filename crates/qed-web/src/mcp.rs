@@ -914,15 +914,21 @@ pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager>
     )
 }
 
-/// The `server.json` for the official MCP Registry. Generated so that CI can publish it.
+/// QED's name in the official MCP Registry. The registry checks it against the `v=MCPv1` TXT
+/// record on qedsquare.com (stubbi/cloud `deploy/apps/qed/dns.yaml`).
+pub const REGISTRY_NAME: &str = "com.qedsquare/qed";
+
+/// The `server.json` for the official MCP Registry: the entry as it is published there, with this
+/// build's version. Generated so that CI can publish it.
 pub fn server_json(origin: &str) -> Value {
     json!({
         "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-        "name": "so.qed/qed",
+        "name": REGISTRY_NAME,
         "title": "QED",
-        "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
+        "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
         "version": crate::VERSION,
         "websiteUrl": origin,
+        "repository": {"url": "https://github.com/stubbi/qed", "source": "github"},
         "remotes": [{"type": "streamable-http", "url": format!("{origin}/mcp")}]
     })
 }

@@ -235,7 +235,8 @@ async fn the_site_the_api_and_mcp() {
     assert_eq!(r.body.lines().count() as i64, listed);
     let r = a.get("/server.json").await;
     let v: serde_json::Value = serde_json::from_str(&r.body).expect("server.json");
-    assert_eq!(v["name"], "so.qed/qed");
+    assert_eq!(v["name"], "com.qedsquare/qed");
+    assert_eq!(v["repository"]["url"], "https://github.com/stubbi/qed");
     assert_eq!(v["remotes"][0]["url"], "https://qedsquare.com/mcp");
 
     // qed.show redirects permanently to qedsquare.com.

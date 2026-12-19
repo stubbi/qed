@@ -1058,7 +1058,8 @@ pub struct Searched {
 }
 
 /// `POST /explore/searches`: `site.js` reports a search the reader typed and then stayed on. It is
-/// counted when it finds a listed theorem.
+/// counted when it finds a listed theorem by its words as typed, as Explore searches them: without
+/// the structural lane and without a corrected spelling.
 pub async fn searched(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1071,7 +1072,8 @@ pub async fn searched(
     }
     let q: String = s.q.chars().take(300).collect();
     if explore::search_key(&q).is_some() && !is_bot(&headers) {
-        match search::search(&st.db, &q, &search::Filters::default(), None, 1).await {
+        let (none, lexical) = (search::Filters::default(), search::Lanes::LEXICAL);
+        match search::search_lanes(&st.db, &q, &none, None, 1, false, lexical).await {
             Ok(found) if !found.rows.is_empty() && !found.partial => {
                 count_search(&st, &q, &headers, &peer).await
             }

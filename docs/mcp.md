@@ -164,15 +164,17 @@ a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry
 
-The registry identity stays `so.qed/qed` across the website-domain migration.
+The registry lists QED as `com.qedsquare/qed` (`mcp::REGISTRY_NAME`); the
+`v=MCPv1` TXT record on qedsquare.com proves the name. `/server.json` serves the
+entry as published, with the running build's version.
 Existing clients can keep using `https://qed.so/mcp` directly. New clients use
 `https://qedsquare.com/mcp`; returned record links use the canonical origin.
-The ownership proof on `qed.so` remains available.
 
-`qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from
-`QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
-without the database or `QED_SECRET`. No workflow publishes the record yet: publishing is a step
-for the owner, with the registry's `mcp-publisher` tool, once the domain proof is in place.
+`qed-web server-json` prints the record for the official MCP Registry, named `com.qedsquare/qed`,
+from `QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
+without the database or `QED_SECRET`. No workflow publishes the record: the owner publishes it with
+the registry's `mcp-publisher` tool. Version 1.0.0 was published on 6 Dec 2026; the next publish
+carries the build version that `server-json` prints, which sorts above it.
 `QED_MCP_REGISTRY_AUTH` serves the HTTP proof at `/.well-known/mcp-registry-auth` if the owner
 chooses that over the DNS record.
 
@@ -180,14 +182,18 @@ chooses that over the DNS record.
 $ QED_BASE_URL=https://qedsquare.com qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
-  "name": "so.qed/qed",
+  "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
+  "name": "com.qedsquare/qed",
   "remotes": [
     {
       "type": "streamable-http",
       "url": "https://qedsquare.com/mcp"
     }
   ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/stubbi/qed"
+  },
   "title": "QED",
   "version": "2026.12.21553+7d16c6d",
   "websiteUrl": "https://qedsquare.com"

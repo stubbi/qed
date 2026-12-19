@@ -807,8 +807,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             })
             .collect(),
         statement_search: crate::pages::search::looks_like_statement(trimmed).then(|| {
-            st.cfg
-                .url(&format!("/search?mode=statement&q={}", util::q(trimmed)))
+            st.cfg.url(&format!(
+                "/search?mode=statement&statement={}",
+                util::q(trimmed)
+            ))
         }),
     })
 }

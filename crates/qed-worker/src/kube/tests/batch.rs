@@ -156,7 +156,10 @@ fn setup_group_with(
         simulate: None,
         after_batch,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;

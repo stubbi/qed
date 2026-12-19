@@ -19,6 +19,9 @@ const PUBLIC_HOSTS: &[&str] = &[
     "www.qed.show",
 ];
 
+/// The shared IndexNow endpoint; it passes each submission to every engine that takes part.
+pub const INDEXNOW_ENDPOINT: &str = "https://api.indexnow.org/IndexNow";
+
 /// Where the site runs and what it may talk to.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -35,8 +38,13 @@ pub struct Config {
     pub production: bool,
     /// Public keys that sign log heads, as `(key_id, 32-byte public key)`.
     pub log_keys: Vec<(String, [u8; 32])>,
+    /// The IndexNow key (`QED_INDEXNOW_KEY`, or derived from `QED_SECRET`). It is public: the
+    /// site serves it at `/{key}.txt` so that IndexNow can check who sends.
     pub indexnow_key: Option<String>,
+    /// Send changed theorem pages to IndexNow (`QED_INDEXNOW_ENABLED`). Off unless set.
     pub indexnow_enabled: bool,
+    /// Where IndexNow submissions go (`QED_INDEXNOW_ENDPOINT`); tests point it at a fake.
+    pub indexnow_endpoint: String,
     /// Bearer token for `/internal/*`, the hooks the worker calls.
     pub internal_token: Option<String>,
     /// Hosts that answer with a permanent redirect to `origin`.
@@ -160,10 +168,15 @@ impl Config {
             database_url,
             production,
             log_keys,
-            indexnow_key: var("QED_INDEXNOW_KEY"),
+            // IndexNow keys are 8 to 128 characters of [a-zA-Z0-9-]; 32 hex digits of the derived
+            // value are enough to show the submissions come from this site.
+            indexnow_key: var("QED_INDEXNOW_KEY")
+                .or_else(|| derived("indexnow").map(|k| k[..32].to_string())),
             indexnow_enabled: var("QED_INDEXNOW_ENABLED")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(false),
+            indexnow_endpoint: var("QED_INDEXNOW_ENDPOINT")
+                .unwrap_or_else(|| INDEXNOW_ENDPOINT.into()),
             internal_token: var("QED_INTERNAL_TOKEN").or_else(|| derived("internal-token")),
             redirect_hosts,
             trust_proxy: var("QED_TRUST_PROXY")
@@ -201,6 +214,7 @@ impl Config {
             log_keys: vec![(DEV_LOG_KEY_ID.into(), dev.verifying_key().to_bytes())],
             indexnow_key: Some("0123456789abcdef0123456789abcdef".into()),
             indexnow_enabled: false,
+            indexnow_endpoint: INDEXNOW_ENDPOINT.into(),
             internal_token: Some("test-internal-token".into()),
             redirect_hosts: PUBLIC_HOSTS
                 .iter()

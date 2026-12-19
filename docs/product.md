@@ -37,7 +37,7 @@ A researcher works on a Lean project with one or more agents. They connect QED o
 For agents, QED ships as a skill plus the MCP server: one `SKILL.md` that tells an agent when to call
 QED (search before proving, check after proving, cite the record) and how. Anyone doing research that
 touches Lean or formal mathematics loads it; research without formal statements has no use for it.
-It is published wherever agents find skills and MCP servers (the MCP Registry as `so.qed/qed`, skill
+It is published wherever agents find skills and MCP servers (the MCP Registry as `com.qedsquare/qed`, skill
 directories), and ScienceHub notebooks that run Lean use it too.
 
 ## What only QED does

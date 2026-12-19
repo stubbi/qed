@@ -6,6 +6,7 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod adopt;
 mod batch;
 mod course;
 mod library_root;
@@ -144,14 +145,83 @@ struct FakeCluster {
     /// Programs, each with a count of the step Jobs naming it in their command that end with
     /// [`ended_with_128`] and no reason after they ran.
     ends_128: Mutex<Vec<(String, usize)>>,
+    /// Step Jobs kept after they end ([`Cluster::run_kept_job`]), until they are deleted. With
+    /// [`FakeCluster::simulate`] each runs in a task of its own, which outlives the executor that
+    /// made it, as a pod outlives its worker.
+    kept: Mutex<BTreeMap<String, KeptRun>>,
+    /// Programs, by the end of their path, whose kept step Jobs wait to run while they are listed.
+    held: tokio::sync::watch::Sender<Vec<String>>,
     /// The most memory a step Job may have: one whose limit is above it is refused for room, as
     /// when no node had that much free (`true`) or a quota had no room (`false`).
     no_room_above: Mutex<Option<(u64, bool)>>,
+    /// How long deleting a Job and waiting until it is gone takes.
+    remove_takes: Mutex<Duration>,
+}
+
+/// A kept step Job: its spec and, once it ended, its exit code and log.
+/// The UID the fake API server gives the Job `name`.
+fn uid_of(name: &str) -> String {
+    format!("uid-{name}")
+}
+
+/// A Job's spec as the API server stores it: with the selector and the labels it generates from
+/// the Job's name and UID.
+fn stored_spec(job: &Job, uid: &str) -> Value {
+    let name = job.metadata.name.clone().unwrap();
+    let mut spec = serde_json::to_value(job.spec.as_ref().unwrap()).unwrap();
+    spec["selector"] =
+        serde_json::json!({"matchLabels": {"batch.kubernetes.io/controller-uid": uid}});
+    let labels = spec["template"]["metadata"]["labels"]
+        .as_object_mut()
+        .unwrap();
+    for (k, v) in [
+        ("batch.kubernetes.io/job-name", &name),
+        ("job-name", &name),
+        ("batch.kubernetes.io/controller-uid", &uid.to_string()),
+        ("controller-uid", &uid.to_string()),
+    ] {
+        labels.insert(k.into(), Value::String(v.clone()));
+    }
+    spec
+}
+
+struct KeptRun {
+    job: Job,
+    ended: tokio::sync::watch::Receiver<Option<(i32, String)>>,
+    task: tokio::task::AbortHandle,
 }
 
 impl FakeCluster {
     fn job_value(job: &Job) -> Value {
         serde_json::to_value(job).unwrap()
+    }
+
+    /// Refuse a step Job whose memory is above [`FakeCluster::no_room_above`].
+    fn room_for(&self, j: &Value) -> anyhow::Result<()> {
+        let free = *self.no_room_above.lock().unwrap();
+        if let Some((free, node)) = free
+            && j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect"
+            && spec::bytes(
+                j["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+                    .as_str()
+                    .unwrap_or("0"),
+            )? > free
+        {
+            let waited = Duration::from_secs(600);
+            return Err(if node {
+                crate::room::NoRoom::for_no_node(
+                    "no node had room for the step's pod for 10 minutes",
+                    waited,
+                )
+            } else {
+                crate::room::NoRoom::new(
+                    "the cluster refused the step's pod for 10 minutes: exceeded quota",
+                    waited,
+                )
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn names(&self) -> Vec<String> {
@@ -290,29 +360,7 @@ impl Cluster for FakeCluster {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
         let pod = &j["spec"]["template"]["spec"];
-        let free = *self.no_room_above.lock().unwrap();
-        if let Some((free, node)) = free
-            && j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect"
-            && spec::bytes(
-                pod["containers"][0]["resources"]["limits"]["memory"]
-                    .as_str()
-                    .unwrap_or("0"),
-            )? > free
-        {
-            let waited = Duration::from_secs(600);
-            return Err(if node {
-                crate::room::NoRoom::for_no_node(
-                    "no node had room for the step's pod for 10 minutes",
-                    waited,
-                )
-            } else {
-                crate::room::NoRoom::new(
-                    "the cluster refused the step's pod for 10 minutes: exceeded quota",
-                    waited,
-                )
-            }
-            .into());
-        }
+        self.room_for(&j)?;
         let claim = pod["volumes"]
             .as_array()
             .unwrap()
@@ -334,7 +382,7 @@ impl Cluster for FakeCluster {
                 }
                 (code, text)
             } else if let Some(step) = self.simulate {
-                (step(&vol), String::new())
+                (step(&vol), String::from("the step ran\n"))
             } else {
                 self.run_step(&vol, pod)
             };
@@ -361,8 +409,8 @@ impl Cluster for FakeCluster {
                 *left -= usize::from(ends);
                 ends
             });
-        Ok(Ran {
-            outcome: if ends_128 {
+        Ok(ran(
+            if ends_128 {
                 ended_with_128(None)
             } else {
                 Outcome {
@@ -370,12 +418,147 @@ impl Cluster for FakeCluster {
                     ..Default::default()
                 }
             },
-            node: None,
-        })
+            None,
+        ))
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
+        // A Job deleted while its pod runs stops it.
+        if let Some(k) = self.kept.lock().unwrap().remove(name) {
+            k.task.abort();
+        }
         self.deleted.lock().unwrap().push(name.into());
         Ok(())
+    }
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let Some(step) = self.simulate else {
+            return self.run_job(job, wait, log, fast_terminal_poll).await;
+        };
+        self.jobs.lock().unwrap().push(job.clone());
+        let name = job.metadata.name.clone().unwrap();
+        let j = Self::job_value(job);
+        self.room_for(&j)?;
+        let pod = &j["spec"]["template"]["spec"];
+        let claim = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+            .unwrap();
+        let vol = self.volumes.join(claim);
+        anyhow::ensure!(vol.is_dir(), "no volume {claim}");
+        let command: Vec<String> = pod["containers"][0]["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut held = self.held.subscribe();
+        let text = String::from("the step ran\n");
+        let task = tokio::spawn(async move {
+            let _ = held
+                .wait_for(|h| {
+                    !command
+                        .iter()
+                        .any(|a| h.iter().any(|p| a.ends_with(p.as_str())))
+                })
+                .await;
+            let code = tokio::task::spawn_blocking(move || step(&vol))
+                .await
+                .unwrap();
+            let _ = tx.send(Some((code, text)));
+            // The Job stays until it is deleted.
+            std::future::pending::<()>().await;
+        });
+        self.kept.lock().unwrap().insert(
+            name.clone(),
+            KeptRun {
+                job: job.clone(),
+                ended: rx,
+                task: task.abort_handle(),
+            },
+        );
+        self.follow_job(&name, &uid_of(&name), wait, log, fast_terminal_poll)
+            .await
+    }
+    async fn follow_job(
+        &self,
+        name: &str,
+        uid: &str,
+        _wait: Duration,
+        log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        anyhow::ensure!(uid == uid_of(name), "the Job {name} is another Job");
+        let mut ended = self
+            .kept
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|k| k.ended.clone())
+            .ok_or_else(|| anyhow::anyhow!("no Job {name}"))?;
+        let (code, text) = ended
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow::anyhow!("the Job {name} was deleted"))?
+            .clone()
+            .unwrap();
+        let _ = log.send(text.into_bytes()).await;
+        // As the API server reports a kept Job's end: a log it never says is whole.
+        let ended = pod_status_of(&Outcome {
+            exit_code: Some(code),
+            ..Default::default()
+        });
+        let pod = k8s_openapi::api::core::v1::Pod {
+            status: ended.clone(),
+            ..Default::default()
+        };
+        Ok(Ran {
+            outcome: cluster::outcome_of(&pod, 0, true),
+            node: None,
+            ended,
+        })
+    }
+    async fn jobs_of_run(&self, run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        Ok(self
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, k)| k.job.metadata.labels.as_ref().unwrap()["qed.so/run"] == run)
+            .map(|(name, k)| KeptJob {
+                name: name.clone(),
+                uid: uid_of(name),
+                spec: stored_spec(&k.job, &uid_of(name)),
+                annotations: k.job.metadata.annotations.clone().unwrap_or_default(),
+                node: Some("node-a".into()),
+                ended: k.ended.borrow().is_some(),
+            })
+            .collect())
+    }
+    async fn remove_job(&self, name: &str, uid: &str) -> anyhow::Result<()> {
+        // Another Job of that name is not this one's to delete.
+        if uid != uid_of(name) {
+            return Ok(());
+        }
+        let takes = *self.remove_takes.lock().unwrap();
+        tokio::time::sleep(takes).await;
+        self.delete_job(name).await
+    }
+    async fn job_ended(&self, name: &str, uid: &str) -> anyhow::Result<bool> {
+        Ok(uid != uid_of(name)
+            || self
+                .kept
+                .lock()
+                .unwrap()
+                .get(name)
+                .is_none_or(|k| k.ended.borrow().is_some()))
     }
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
@@ -429,7 +612,10 @@ fn setup_with(
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -478,7 +664,10 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         simulate: Some(step),
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -497,6 +686,62 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
 /// A container that ended with exit code 128 and `reason`, as the executor reads the pod. On
 /// 15 Dec 2026 the cluster's runsc, release 20261012.0 under the systemd cgroup driver, reported
 /// memory kills so (google/gvisor#14905): containerd gives such an end the reason `Error`.
+/// A Job's result in the fake: with the status the API server would give its pod for `outcome`.
+fn ran(outcome: Outcome, node: Option<String>) -> Ran {
+    Ran {
+        ended: pod_status_of(&outcome),
+        outcome: Outcome {
+            log_incomplete: true,
+            ..outcome
+        },
+        node,
+    }
+}
+
+/// The status of a pod that ended as `o`, as [`cluster::outcome_of`] reads it: it gives `o`'s
+/// exit code, signal, memory kill, runtime error and deadline again.
+fn pod_status_of(o: &Outcome) -> Option<k8s_openapi::api::core::v1::PodStatus> {
+    let mut status = serde_json::json!({"phase": "Failed"});
+    if o.timed_out {
+        status["reason"] = "DeadlineExceeded".into();
+    }
+    if o.exit_code.is_some() || o.signal.is_some() {
+        let mut terminated = serde_json::json!({
+            "exitCode": o.exit_code.unwrap_or(128 + o.signal.unwrap_or(0))
+        });
+        if o.out_of_memory.is_some() {
+            terminated["reason"] = "OOMKilled".into();
+        } else if let Some(signal) = o.signal {
+            terminated["signal"] = signal.into();
+        } else if o.exit_code == Some(128) && !o.runtime_error_exit {
+            terminated["reason"] = "StartError".into();
+        }
+        status["containerStatuses"] = serde_json::json!([{"name": "step", "ready": false,
+            "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": terminated}}]);
+    }
+    let status: k8s_openapi::api::core::v1::PodStatus = serde_json::from_value(status).unwrap();
+    let pod = k8s_openapi::api::core::v1::Pod {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let again = cluster::outcome_of(&pod, 0, true);
+    let verdict = |o: &Outcome| {
+        (
+            o.exit_code,
+            o.signal,
+            o.out_of_memory.is_some(),
+            o.runtime_error_exit,
+            o.timed_out,
+        )
+    };
+    assert_eq!(
+        verdict(&again),
+        verdict(o),
+        "the fake's pod status for {o:?}"
+    );
+    Some(status)
+}
+
 fn ended_with_128(reason: Option<&str>) -> Outcome {
     let mut terminated = serde_json::json!({"exitCode": 128});
     if let Some(reason) = reason {
@@ -508,6 +753,16 @@ fn ended_with_128(reason: Option<&str>) -> Outcome {
     ))
     .unwrap();
     cluster::outcome_of(&pod, 0, true)
+}
+
+/// Take up the run in `dir` as the `generation`th worker to run it, under the fence of a lease
+/// claimed just now.
+/// The test is the run's only task on `exec`: the registration lasts as long as the executor.
+async fn take_up(exec: &KubeExecutor, dir: &Path, generation: u32) -> anyhow::Result<Adopted> {
+    let registered = exec.fence(dir, Fence::new(120))?;
+    let adopted = exec.adopt(&registered, generation).await?;
+    std::mem::forget(registered);
+    Ok(adopted)
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -642,13 +897,13 @@ impl Cluster for PlacingCluster {
     ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let node = self.nodes.lock().unwrap().remove(0);
-        Ok(Ran {
-            outcome: Outcome {
+        Ok(ran(
+            Outcome {
                 exit_code: Some(0),
                 ..Default::default()
             },
-            node: node.map(String::from),
-        })
+            node.map(String::from),
+        ))
     }
     async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
         Ok(())
@@ -924,8 +1179,8 @@ impl Cluster for HoldingCluster {
                 .send(format!("fixture exit {code}\n").into_bytes())
                 .await;
         }
-        Ok(Ran {
-            outcome: if oom {
+        Ok(ran(
+            if oom {
                 Outcome {
                     signal: Some(9),
                     out_of_memory: Some(0),
@@ -939,8 +1194,8 @@ impl Cluster for HoldingCluster {
                     ..Default::default()
                 }
             },
-            node: Some("node-a".into()),
-        })
+            Some("node-a".into()),
+        ))
     }
     async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
         Ok(())
@@ -959,7 +1214,7 @@ impl Cluster for HoldingCluster {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.placement_fixture.clone())
     }
-    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+    async fn node_of(&self, job: &str, _uid: Option<&str>) -> anyhow::Result<Option<String>> {
         let made = self.made.lock().unwrap().get(job).copied();
         let node = made
             .filter(|t| t.elapsed() >= Duration::from_millis(100))
@@ -2970,7 +3225,10 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
         no_room_above: Mutex::default(),
+        remove_takes: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
@@ -3228,8 +3486,8 @@ impl Cluster for RoomCluster {
         if name.ends_with("-step") {
             tokio::time::sleep(self.successful_step_delay).await;
         }
-        Ok(Ran {
-            outcome: if self.oom_first_step && name.ends_with("-0001-step") {
+        Ok(ran(
+            if self.oom_first_step && name.ends_with("-0001-step") {
                 Outcome {
                     out_of_memory: Some(0),
                     signal: Some(9),
@@ -3241,8 +3499,8 @@ impl Cluster for RoomCluster {
                     ..Default::default()
                 }
             },
-            node: None,
-        })
+            None,
+        ))
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
         self.deleted.lock().unwrap().push(name.into());

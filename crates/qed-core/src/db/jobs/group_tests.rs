@@ -272,7 +272,7 @@ async fn a_cut_off_group_groups_again_until_its_interruptions_are_used() {
             )
             .await;
         }
-        assert_eq!(release_expired(&pool).await.unwrap(), 2);
+        assert_eq!(release_expired(&pool, false).await.unwrap(), 2);
         let used = i32::from(round == MAX_INTERRUPTIONS);
         for job in jobs {
             let (state, attempts): (String, i32) =
@@ -631,7 +631,12 @@ async fn a_mark_to_run_alone_survives_every_way_back_to_the_queue() {
     assert!(matches!(waited, Ok(Some(RoomWait::Queued { .. }))));
     assert!(marked().await, "a wait for room");
     claim_member().await;
-    assert_eq!(release_held(&pool, "w", "stopped", &[]).await.unwrap(), 1);
+    assert_eq!(
+        release_held(&pool, "w", "stopped", &[], false)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(marked().await, "a stopping worker's release");
     claim_member().await;
     edit(
@@ -640,7 +645,7 @@ async fn a_mark_to_run_alone_survives_every_way_back_to_the_queue() {
         member,
     )
     .await;
-    release_expired(&pool).await.unwrap();
+    release_expired(&pool, false).await.unwrap();
     assert!(marked().await, "a lease that ran out");
     claim_member().await;
     assert!(retry_fault(&pool, member, "w", "a fault").await.unwrap());

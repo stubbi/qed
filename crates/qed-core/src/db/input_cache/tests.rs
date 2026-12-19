@@ -1076,7 +1076,7 @@ async fn latency_of_a_repeated_draft() {
             .expect("the draft's job");
         let mut tx = pool.begin().await.unwrap();
         assert!(
-            crate::db::jobs::lock_running(&mut tx, job.id, "w")
+            crate::db::jobs::lock_running(&mut tx, job.id, "w", job.locked_at)
                 .await
                 .unwrap()
         );

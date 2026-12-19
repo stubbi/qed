@@ -48,7 +48,8 @@ fn keys(v: &Value) -> BTreeSet<String> {
 }
 
 /// Search takes `q` up to the 300 characters the API documents, and refuses a longer one with the
-/// next step, over REST and MCP, before it reads a word.
+/// next step, over REST and MCP, before it reads a word. The query is a symbol of three bytes, so
+/// that a limit counted in bytes, or one that refuses 300, fails here.
 #[tokio::test]
 async fn search_refuses_a_query_longer_than_it_takes() {
     let Some(db) = fresh_db().await else {
@@ -56,8 +57,8 @@ async fn search_refuses_a_query_longer_than_it_takes() {
         return;
     };
     let a = app(&db.pool).await;
-    let longest: String = "prime ".repeat(60).chars().take(300).collect();
-    let too_long = format!("{longest}s");
+    let longest = "≤".repeat(300);
+    let too_long = "≤".repeat(301);
     let r = a
         .get(&format!(
             "/api/v1/theorems?q={}",

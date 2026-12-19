@@ -71,13 +71,16 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
     Ok(rows.len())
 }
 
-/// Queue again every row an older [`VERSION`] computed. Returns how many it queued.
+/// Queue again every row an older [`VERSION`] computed. Returns how many it queued. qed-web runs
+/// it at start and then hourly: during a rolling update the replicas of the release before go on
+/// computing queued rows with their own version. A row a newer version computed stays, so that
+/// those replicas do not queue again what the new release computed.
 pub async fn requeue_stale(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "update statement_shapes set pending = true where version <> $1 and not pending",
+    let queued = sqlx::query(
+        "update statement_shapes set pending = true where version < $1 and not pending",
     )
     .bind(VERSION)
     .execute(pool)
-    .await?
-    .rows_affected())
+    .await?;
+    Ok(queued.rows_affected())
 }

@@ -40,11 +40,53 @@ pub struct RunPod {
     pub counts: BTreeMap<String, i64>,
 }
 
+/// A Job of a run as a worker that takes the run up finds it (ADR 0053).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeptJob {
+    pub name: String,
+    pub uid: String,
+    /// Its spec, as the API server returns it.
+    pub spec: serde_json::Value,
+    pub annotations: BTreeMap<String, String>,
+    /// The node of its pod, once the pod is placed: of a pod the Job owns, by its UID.
+    pub node: Option<String>,
+    /// That pod ended: `Succeeded` or `Failed`.
+    pub ended: bool,
+}
+
+/// Whether `pod` is the Job `job`'s, of UID `uid`: the Job controller's own reference to it.
+pub fn owned_by(pod: &Pod, job: &str, uid: &str) -> bool {
+    pod.metadata.owner_references.as_ref().is_some_and(|refs| {
+        refs.iter().any(|r| {
+            r.kind == "Job"
+                && r.api_version == "batch/v1"
+                && r.name == job
+                && r.uid == uid
+                && r.controller == Some(true)
+        })
+    })
+}
+
 /// How a Job's container ended, and the node its pod ran on when it was placed.
 #[derive(Debug, Clone, Default)]
 pub struct Ran {
     pub outcome: Outcome,
     pub node: Option<String>,
+    /// How its container ended, as its pod's status said, when the worker read that: what
+    /// [`outcome_of`] reads. The journal keeps it, so that a worker that takes the run up reads it
+    /// with its own `outcome_of` (ADR 0053).
+    pub ended: Option<k8s_openapi::api::core::v1::PodStatus>,
+}
+
+/// What [`outcome_of`] reads of a pod's status: its reason and its first container's state.
+pub fn ended_status(pod: &Pod) -> Option<k8s_openapi::api::core::v1::PodStatus> {
+    let status = pod.status.as_ref()?;
+    Some(k8s_openapi::api::core::v1::PodStatus {
+        reason: status.reason.clone(),
+        container_statuses: Some(status.container_statuses.as_ref()?.first()?.clone())
+            .map(|c| vec![c]),
+        ..Default::default()
+    })
 }
 
 #[async_trait]
@@ -64,9 +106,52 @@ pub trait Cluster: Send + Sync {
         fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
-    /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
-    /// the run's other pods can go there too; `None` where the cluster cannot say.
-    async fn node_of(&self, _job: &str) -> anyhow::Result<Option<String>> {
+    /// [`Cluster::run_job`], keeping the Job and its pod after it ends, for the caller to delete:
+    /// a step Job stays until its attempt is in the run's journal (ADR 0053). A cluster that
+    /// cannot keep it deletes it as `run_job` does.
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        self.run_job(job, wait, log, fast_terminal_poll).await
+    }
+    /// Follow the Job `name` that exists already, as [`Cluster::run_job`] does once it made its
+    /// Job: send its pod's log to `log` from the start the API keeps, wait at most `wait`, and
+    /// return how it ended. The Job is kept.
+    /// Only the Job of UID `uid` and a pod it owns count: one of the same name made since is
+    /// another Job.
+    async fn follow_job(
+        &self,
+        _name: &str,
+        _uid: &str,
+        _wait: Duration,
+        _log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        anyhow::bail!("this cluster cannot follow a Job another worker made")
+    }
+    /// The Jobs labelled with the run `run`, with their UIDs, specs and annotations, and the nodes
+    /// of the pods they own.
+    async fn jobs_of_run(&self, _run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        anyhow::bail!("this cluster cannot list a run's Jobs")
+    }
+    /// Delete the Job `name` of UID `uid` and wait until neither it nor a pod it owns is left, so
+    /// that nothing it runs still reads or writes the run's volume. A Job of the same name made
+    /// since is another Job: it is not deleted, and its pod does not count.
+    async fn remove_job(&self, name: &str, _uid: &str) -> anyhow::Result<()> {
+        self.delete_job(name).await
+    }
+    /// Whether the pod the Job `name` of UID `uid` owns ended or is gone.
+    async fn job_ended(&self, _name: &str, _uid: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// The node the pod of the Job `job` is placed on, once it is: a pod the Job of UID `uid` owns,
+    /// or without `uid`, one the Job of that name owns now. Read while the Job runs, so that the
+    /// run's other pods can go there too; `None` where the cluster cannot say.
+    async fn node_of(&self, _job: &str, _uid: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
     /// Every Job and volume labelled with a run.
@@ -198,10 +283,40 @@ impl KubeCluster {
     }
 
     async fn the_pod(&self, job: &str) -> anyhow::Result<Option<Pod>> {
-        let lp = ListParams::default().labels(&format!("batch.kubernetes.io/job-name={job}"));
-        Ok(self.pods.list(&lp).await?.items.into_iter().next())
+        self.the_pod_of(job, None).await
     }
 
+    /// The pod of the Job `job`; with `uid`, only one that the Job of that UID owns.
+    async fn the_pod_of(&self, job: &str, uid: Option<&str>) -> anyhow::Result<Option<Pod>> {
+        let lp = ListParams::default().labels(&format!("batch.kubernetes.io/job-name={job}"));
+        Ok(self
+            .pods
+            .list(&lp)
+            .await?
+            .items
+            .into_iter()
+            .find(|p| uid.is_none_or(|uid| owned_by(p, job, uid))))
+    }
+
+    /// The pod the Job `job` of UID `uid` owns; without `uid`, the pod the Job of that name owns
+    /// now. `None` when there is none, or no such Job.
+    async fn owned_pod(&self, job: &str, uid: Option<&str>) -> anyhow::Result<Option<Pod>> {
+        let uid = match uid {
+            Some(uid) => uid.to_string(),
+            None => match self.jobs.get(job).await {
+                Ok(j) => match j.metadata.uid {
+                    Some(uid) => uid,
+                    None => return Ok(None),
+                },
+                Err(e) if gone(&e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            },
+        };
+        self.the_pod_of(job, Some(&uid)).await
+    }
+
+    /// [`Self::wait_owned`] for any pod of the Job, without how it ended: what the tests read.
+    #[cfg(test)]
     async fn wait(
         &self,
         name: &str,
@@ -210,6 +325,22 @@ impl KubeCluster {
         submission: Option<(&Job, &Job)>,
         fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
+        self.wait_owned(name, wait, log, submission, fast_terminal_poll, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::wait`], counting with `owner` only the Job of that UID and a pod it owns, with how
+    /// its container ended ([`ended_status`]).
+    async fn wait_owned(
+        &self,
+        name: &str,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        submission: Option<(&Job, &Job)>,
+        fast_terminal_poll: bool,
+        owner: Option<&str>,
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let mut observed = super::timing::Observed::default();
         if let Some((_, created)) = submission {
             observed.job(created);
@@ -225,10 +356,11 @@ impl KubeCluster {
                 fast_terminal_poll,
                 spread.as_ref(),
                 None,
+                owner,
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
-        Ok(outcome)
+        Ok((outcome, observed.ended.take()))
     }
 
     async fn wait_strict(
@@ -257,6 +389,7 @@ impl KubeCluster {
                 fast_terminal_poll,
                 spread.as_ref(),
                 Some(&mut strict),
+                None,
             )
             .await?;
         let mut timing = observed.finish();
@@ -265,6 +398,7 @@ impl KubeCluster {
         Ok(Ran {
             outcome,
             node: strict.node,
+            ended: observed.ended,
         })
     }
 
@@ -278,6 +412,8 @@ impl KubeCluster {
         fast_terminal_poll: bool,
         spread: Option<&super::first_spread::Readback>,
         mut strict: Option<&mut super::strict_dependency::Readback>,
+        // The UID of the Job followed: only it and a pod it owns count.
+        owner: Option<&str>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -312,11 +448,18 @@ impl KubeCluster {
                 observed.job(&job);
                 (Self::job_failed(&job), pod)
             } else {
-                let failed = self.jobs.get(name).await.ok().and_then(|job| {
+                let job = self.jobs.get(name).await.ok();
+                if let (Some(uid), Some(job)) = (owner, &job) {
+                    anyhow::ensure!(
+                        job.metadata.uid.as_deref() == Some(uid),
+                        "the Job {name} is another Job than the one followed"
+                    );
+                }
+                let failed = job.and_then(|job| {
                     observed.job(&job);
                     Self::job_failed(&job)
                 });
-                (failed, self.the_pod(name).await?)
+                (failed, self.the_pod_of(name, owner).await?)
             };
             match pod {
                 None => {
@@ -448,7 +591,14 @@ impl KubeCluster {
                 observed.job(&job);
                 pod.ok_or_else(|| anyhow::anyhow!("strict dependency terminal Pod absent"))?
             } else {
-                self.pods.get(&pod_name).await?
+                let p = self.pods.get(&pod_name).await?;
+                if let Some(uid) = owner {
+                    anyhow::ensure!(
+                        owned_by(&p, name, uid),
+                        "the pod {pod_name} is not the followed Job's"
+                    );
+                }
+                p
             };
             observed.pod(&p);
             let phase = p
@@ -460,6 +610,7 @@ impl KubeCluster {
                 observed.terminal_status_poll_elapsed_ms =
                     Some(status_poll_started.elapsed().as_millis() as u64);
                 let outcome = outcome_of(&p, started.elapsed().as_millis() as u64, log_eof);
+                observed.ended = ended_status(&p);
                 if let Some(strict) = strict.as_deref_mut() {
                     strict.finish(&p, &outcome)?;
                 }
@@ -914,7 +1065,14 @@ impl Cluster for KubeCluster {
             return result;
         }
         let out = self
-            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .wait_owned(
+                &name,
+                wait,
+                log,
+                Some((job, &created)),
+                fast_terminal_poll,
+                None,
+            )
             .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
@@ -929,15 +1087,165 @@ impl Cluster for KubeCluster {
         if let Err(e) = self.delete_job(&name).await {
             tracing::warn!(job = %name, error = %e, "could not delete a finished Job");
         }
+        let (outcome, ended) = out?;
         Ok(Ran {
-            outcome: out?,
+            outcome,
             node,
+            ended,
         })
     }
 
-    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        // A strict dependency readback deletes its Job by UID; it is never adopted.
+        if super::strict_dependency::selected(job) {
+            return self.run_job(job, wait, log, fast_terminal_poll).await;
+        }
+        let name = job
+            .metadata
+            .name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
+        let created = self
+            .jobs
+            .create(&PostParams::default(), job)
+            .await
+            .map_err(|e| refused(e, "the step's Job"))?;
+        let out = self
+            .wait_owned(
+                &name,
+                wait,
+                log,
+                Some((job, &created)),
+                fast_terminal_poll,
+                None,
+            )
+            .await;
+        let node = self
+            .node_of(&name, created.metadata.uid.as_deref())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
+                None
+            });
+        let (outcome, ended) = out?;
+        Ok(Ran {
+            outcome,
+            node,
+            ended,
+        })
+    }
+
+    async fn follow_job(
+        &self,
+        name: &str,
+        uid: &str,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let job = self.jobs.get(name).await?;
+        anyhow::ensure!(
+            job.metadata.uid.as_deref() == Some(uid),
+            "the Job {name} is another Job than the one adopted"
+        );
+        let out = self
+            .wait_owned(name, wait, log, None, fast_terminal_poll, Some(uid))
+            .await;
+        let node = self.node_of(name, Some(uid)).await.unwrap_or_else(|e| {
+            tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
+            None
+        });
+        let (outcome, ended) = out?;
+        Ok(Ran {
+            outcome,
+            node,
+            ended,
+        })
+    }
+
+    async fn jobs_of_run(&self, run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        let lp = ListParams::default().labels(&format!("qed.so/run={run}"));
+        let mut out = Vec::new();
+        for j in self.jobs.list(&lp).await?.items {
+            let name = j.metadata.name.clone().unwrap_or_default();
+            let uid = j.metadata.uid.clone().unwrap_or_default();
+            // A pod that only carries the Job's name as a label is not its pod.
+            let pod = if uid.is_empty() {
+                None
+            } else {
+                self.the_pod_of(&name, Some(&uid)).await?
+            };
+            let phase = pod
+                .as_ref()
+                .and_then(|p| p.status.as_ref())
+                .and_then(|s| s.phase.clone())
+                .unwrap_or_default();
+            out.push(KeptJob {
+                spec: serde_json::to_value(&j.spec)?,
+                annotations: j.metadata.annotations.clone().unwrap_or_default(),
+                node: pod.and_then(|p| p.spec).and_then(|s| s.node_name),
+                ended: phase == "Succeeded" || phase == "Failed",
+                name,
+                uid,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn remove_job(&self, name: &str, uid: &str) -> anyhow::Result<()> {
+        let dp = DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Foreground),
+            preconditions: Some(kube::api::Preconditions {
+                uid: Some(uid.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match self.jobs.delete(name, &dp).await {
+            Ok(_) => {}
+            // Gone, or the Job of that name is another, made since: its UID fails the
+            // precondition.
+            Err(e) if gone(&e) || matches!(&e, kube::Error::Api(s) if s.code == 409) => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A pod deleted with its Job may run until its grace period ends.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let job_left = match self.jobs.get(name).await {
+                Ok(j) => j.metadata.uid.as_deref() == Some(uid),
+                Err(e) if gone(&e) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if !job_left && self.the_pod_of(name, Some(uid)).await?.is_none() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the Job {name} and its pod were not gone 3 minutes after their deletion"
+            );
+            tokio::time::sleep(self.patience.poll).await;
+        }
+    }
+
+    async fn job_ended(&self, name: &str, uid: &str) -> anyhow::Result<bool> {
+        Ok(match self.the_pod_of(name, Some(uid)).await? {
+            None => true,
+            Some(p) => {
+                let phase = p.status.and_then(|s| s.phase).unwrap_or_default();
+                phase == "Succeeded" || phase == "Failed"
+            }
+        })
+    }
+
+    async fn node_of(&self, job: &str, uid: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(self
-            .the_pod(job)
+            .owned_pod(job, uid)
             .await?
             .and_then(|p| p.spec)
             .and_then(|s| s.node_name))
@@ -2093,5 +2401,152 @@ mod tests {
         assert!(!exceeded_quota(
             "failed quota: qed-verify: must specify limits.memory"
         ));
+    }
+
+    /// An API server with the step Job `qed-x-0001-step` of run `r`, of UID `job`, whose one pod
+    /// on `node-a` names `owner` as its controller, or nothing.
+    fn kept_job_cluster(job: &'static str, owner: Option<&'static str>) -> KubeCluster {
+        use axum::{Json, Router, routing::get};
+        let the_job = move || {
+            json!({"apiVersion": "batch/v1", "kind": "Job",
+                   "metadata": {"name": "qed-x-0001-step", "uid": job,
+                                "labels": {"qed.so/run": "r"}},
+                   "spec": {"template": {"spec": {"containers": [{"name": "step"}]}}},
+                   "status": {}})
+        };
+        let pod = move || {
+            let mut p = json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "qed-x-0001-step-pod",
+                             "labels": {"batch.kubernetes.io/job-name": "qed-x-0001-step"}},
+                "spec": {"nodeName": "node-a", "containers": [{"name": "step"}]},
+                "status": {"phase": "Running"}
+            });
+            if let Some(uid) = owner {
+                p["metadata"]["ownerReferences"] = json!([{"apiVersion": "batch/v1",
+                    "kind": "Job", "name": "qed-x-0001-step", "uid": uid, "controller": true}]);
+            }
+            p
+        };
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs",
+                get(move || async move {
+                    Json(
+                        json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {},
+                                "items": [the_job()]}),
+                    )
+                }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/qed-x-0001-step",
+                get(move || async move { Json(the_job()) }).delete(
+                    move |body: String| async move {
+                        // The API server deletes only the Job of the UID a precondition names.
+                        let asked: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_default();
+                        if asked["preconditions"]["uid"]
+                            .as_str()
+                            .is_some_and(|uid| uid != job)
+                        {
+                            (
+                                axum::http::StatusCode::CONFLICT,
+                                Json(json!({"apiVersion": "v1", "kind": "Status", "metadata": {},
+                                        "status": "Failure", "reason": "Conflict", "code": 409,
+                                        "message": "Precondition failed: UID in precondition"})),
+                            )
+                        } else {
+                            (axum::http::StatusCode::OK, Json(the_job()))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(move || async move {
+                    Json(
+                        json!({"apiVersion": "v1", "kind": "PodList", "metadata": {},
+                                "items": [pod()]}),
+                    )
+                }),
+            );
+        KubeCluster::new(kube::Client::new(api, "test"), "test")
+    }
+
+    /// A worker that takes up a run counts a Job's pod only when the Job owns it by its UID: a pod
+    /// that only carries the Job's name as a label, or that another Job of that name owned, is not
+    /// its pod, and the Job is then not one to follow (ADR 0053).
+    #[tokio::test]
+    async fn a_kept_jobs_pod_is_one_the_job_owns() {
+        let node = |owner| async move {
+            let jobs = kept_job_cluster("job", owner)
+                .jobs_of_run("r")
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].uid, "job");
+            jobs[0].node.clone()
+        };
+        assert_eq!(node(Some("job")).await.as_deref(), Some("node-a"));
+        assert_eq!(node(Some("an-earlier-job")).await, None);
+        assert_eq!(node(None).await, None);
+    }
+
+    /// A Job's pod, how it ended and its node are those of a pod the Job owns by its UID, and a
+    /// removal deletes only the Job of that UID: once another Job of the same name was made, the
+    /// one adopted counts as ended and gone, and the new one's pod is not its pod (ADR 0053).
+    #[tokio::test]
+    async fn a_jobs_end_and_node_are_those_of_a_pod_it_owns() {
+        let name = "qed-x-0001-step";
+        // The Job of that name now is `job`, and the running pod is its own.
+        let cluster = kept_job_cluster("job", Some("job"));
+        assert!(!cluster.job_ended(name, "job").await.unwrap());
+        assert_eq!(
+            cluster.node_of(name, Some("job")).await.unwrap().as_deref(),
+            Some("node-a")
+        );
+        assert_eq!(
+            cluster.node_of(name, None).await.unwrap().as_deref(),
+            Some("node-a")
+        );
+        // The Job adopted was another of that name.
+        assert!(cluster.job_ended(name, "the-adopted-job").await.unwrap());
+        assert_eq!(
+            cluster
+                .node_of(name, Some("the-adopted-job"))
+                .await
+                .unwrap(),
+            None
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cluster.remove_job(name, "the-adopted-job"),
+        )
+        .await
+        .expect("a removal waits for no other Job's pod")
+        .unwrap();
+        // A pod an earlier Job of that name owned is not the Job's now.
+        let earlier = kept_job_cluster("job", Some("an-earlier-job"));
+        assert!(earlier.job_ended(name, "job").await.unwrap());
+        assert_eq!(earlier.node_of(name, None).await.unwrap(), None);
+    }
+
+    /// A Job followed is the one adopted: one of the same name with another UID is not.
+    #[tokio::test]
+    async fn a_job_of_the_same_name_made_since_is_not_followed() {
+        let (log, _messages) = tokio::sync::mpsc::channel(8);
+        let followed = kept_job_cluster("job", Some("job"))
+            .follow_job(
+                "qed-x-0001-step",
+                "the-adopted-job",
+                Duration::from_secs(5),
+                &log,
+                false,
+            )
+            .await;
+        assert!(
+            format!("{:#}", followed.unwrap_err()).contains("another Job"),
+            "a replaced Job"
+        );
     }
 }

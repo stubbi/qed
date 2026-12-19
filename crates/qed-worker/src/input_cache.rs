@@ -95,6 +95,9 @@ pub fn settings(config: &Config, kube: Option<&JobSettings>) -> String {
         elastic_classes: _,
         lease_secs: _,
         shutdown_grace_secs: _,
+        // When a stopped worker's run may be taken up. An adopted step is used only when its Job
+        // is the one this worker would make (`kube::adopt`), so it decides nothing here.
+        adopt_secs: _,
         room_wait_secs: _,
         head_interval_secs: _,
         fast_signing_cadence: _,

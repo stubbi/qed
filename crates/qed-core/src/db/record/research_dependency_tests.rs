@@ -320,7 +320,7 @@ async fn research_dependency_trial_records_only_owner_scoped_sealed_evidence() -
     };
     let f = private_trial_fixture(&pool).await?;
     let mut tx = worker_tx(&pool).await;
-    assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker").await?);
+    assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker", None).await?);
     let row = DeclarationRow {
         name: "solution".into(),
         kind: "theorem".into(),
@@ -446,7 +446,7 @@ async fn private_base_capture_requires_independent_owner_intent() -> anyhow::Res
     assert!(RecordIntent::Ordinary.check_attestation(&a).is_err());
     for owner in [f.other_owner, f.owner] {
         let mut tx = worker_tx(&pool).await;
-        assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker").await?);
+        assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker", None).await?);
         let result = record_with_intent(
             &mut tx,
             f.run,

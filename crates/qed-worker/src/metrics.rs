@@ -537,6 +537,61 @@ pub(crate) fn staging_failures(phase: &str, cause: &str) -> u64 {
     STAGING_FAILURES.with_label_values(&[phase, cause]).get()
 }
 
+static RUNS_TAKEN_UP: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_runs_taken_up_total",
+                "Runs a stopped worker suspended, by what became of them (ADR 0053): resumed by \
+                 the next worker under the same run id, abandoned when claimed (too late, another \
+                 environment, inputs that changed, or step Jobs that could not be read), or \
+                 expired (abandoned by housekeeping after QED_ADOPT_SECS)",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    );
+    for outcome in ["resumed", "abandoned", "expired"] {
+        counter.with_label_values(&[outcome]);
+    }
+    counter
+});
+
+/// Suspended runs that were resumed, abandoned at their claim, or expired.
+pub fn runs_taken_up(outcome: &'static str, n: u64) {
+    RUNS_TAKEN_UP.with_label_values(&[outcome]).inc_by(n);
+}
+
+static STEPS_ADOPTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_step_attempts_adopted_total",
+                "Step attempts a resumed run took from an earlier worker instead of running them \
+                 again (ADR 0053), by source: journal (the attempt had ended and its outputs were \
+                 checked) or job (its step Job was still in the cluster); and orphans, step Jobs \
+                 of a resumed run that no step matched and that were deleted",
+            ),
+            &["from"],
+        )
+        .expect("valid metric"),
+    );
+    for from in ["journal", "job", "orphan"] {
+        counter.with_label_values(&[from]);
+    }
+    counter
+});
+
+/// A step attempt taken from the journal or an adopted Job, or an orphan deleted.
+pub fn step_adopted(from: &'static str) {
+    STEPS_ADOPTED.with_label_values(&[from]).inc();
+}
+
+#[cfg(test)]
+pub(crate) fn steps_adopted(from: &str) -> u64 {
+    STEPS_ADOPTED.with_label_values(&[from]).get()
+}
+
 static LIBRARY_REPLAY_ROOTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     register(
         IntGaugeVec::new(
@@ -589,6 +644,8 @@ pub fn fast_path_inactive(inactive: &[crate::config::InactiveSetting]) {
 /// rather than at its first run.
 pub fn init() {
     LazyLock::force(&RUNS);
+    LazyLock::force(&RUNS_TAKEN_UP);
+    LazyLock::force(&STEPS_ADOPTED);
     LazyLock::force(&RUN_SECONDS);
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&KUBERNETES_PHASE_SECONDS);

@@ -50,6 +50,11 @@ impl Tracker {
             .or_default();
     }
 
+    /// Forget `run`: its task left it without cleaning it up, and nothing of it is tracked.
+    pub(super) fn forget(&self, run: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(run);
+    }
+
     pub(super) fn cleanup<'a>(&'a self, run: &'a str) -> Cleanup<'a> {
         Cleanup { tracker: self, run }
     }
