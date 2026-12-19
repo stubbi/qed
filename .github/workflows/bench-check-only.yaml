@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: full (1,000 pairs) or smoke (24 pairs)
+        description: full (as many pairs as 75 minutes of one runner build) or smoke (24 pairs)
         type: choice
         options: [full, smoke]
         default: full
@@ -45,6 +45,7 @@ jobs:
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       want: ${{ steps.plan.outputs.want }}
+      minutes: ${{ steps.plan.outputs.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,10 +53,13 @@ jobs:
       - id: plan
         name: Plan the shards
         run: |
+          # One shard: pulling the library costs a runner about 14 minutes, so one runner that
+          # builds for 75 minutes measures the most pairs within about two hours of runner time.
+          echo 'shards=[0]' >> "$GITHUB_OUTPUT"
           if [[ "$MODE" == smoke ]]; then
-            echo 'shards=[0]' >> "$GITHUB_OUTPUT"; echo 'want=24' >> "$GITHUB_OUTPUT"
+            echo 'want=24' >> "$GITHUB_OUTPUT"; echo 'minutes=8' >> "$GITHUB_OUTPUT"
           else
-            echo 'shards=[0,1,2,3]' >> "$GITHUB_OUTPUT"; echo 'want=250' >> "$GITHUB_OUTPUT"
+            echo 'want=1000' >> "$GITHUB_OUTPUT"; echo 'minutes=75' >> "$GITHUB_OUTPUT"
           fi
       - name: What QED's public API shows of its runs
         run: python3 scripts/bench/check-only/bench.py discover --out "$RUNNER_TEMP/cohort"
@@ -78,7 +82,7 @@ jobs:
   pairs:
     needs: cohort
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 130
     permissions:
       contents: read
     strategy:
@@ -89,6 +93,7 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ needs.cohort.outputs.shards }}
       WANT: ${{ needs.cohort.outputs.want }}
+      MINUTES: ${{ needs.cohort.outputs.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,16 +119,16 @@ jobs:
           python3 scripts/bench/check-only/bench.py graph --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work
       - name: Build, export and check the pairs
-        timeout-minutes: 45
+        timeout-minutes: 90
         run: |
           python3 scripts/bench/check-only/bench.py pairs --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work --shard "$SHARD" \
-            --shards "$(jq length <<< "$SHARDS")" --want "$WANT" --parallel 4
+            --shards "$(jq length <<< "$SHARDS")" --want "$WANT" --minutes "$MINUTES" --parallel 4
       - name: Counted kernels under gVisor, with memory
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: |
-          n=8; [[ "$MODE" == smoke ]] && n=3
+          n=8; [[ "$MODE" == smoke ]] && n=2
           python3 scripts/bench/check-only/bench.py runsc --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" \
             --data /mnt/b/data --out "$RUNNER_TEMP/out" --work /mnt/b/work --shard "$SHARD" --pairs "$n" \
             --parallel 4

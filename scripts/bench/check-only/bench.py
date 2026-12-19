@@ -45,6 +45,9 @@ CORE_ENV = "/opt/qed/environments/env-v4.33.1-core.json"
 NOFILE = 1048576
 LIBS = {"OMAStatements": ("statements", "S_"), "OMAReductions": ("reductions", "R_")}
 CORE_PREFIXES = {"Init", "Std", "Lean", "Lake"}
+# Wall-time limits in the bench, so one pathological pair cannot take a shard's budget.
+BUILD_LIMIT = 420
+KERNEL_LIMIT = 300
 
 
 def log(*a):
@@ -194,7 +197,8 @@ def header(text):
         else:
             break
         i += 1
-    return imports, [m for m in mods if m != "all"], "\n" * i + "\n".join(lines[i:])
+    mods = [m.replace("\u00ab", "").replace("\u00bb", "") for m in mods if m != "all"]
+    return imports, mods, "\n" * i + "\n".join(lines[i:])
 
 
 def oma_key(path, lib):
@@ -207,6 +211,14 @@ def oma_key(path, lib):
 def target_kind(text):
     m = re.search(r"(?:theorem|lemma)\s+OMA\.(solution|disproof)\b", text)
     return m.group(1) if m else None
+
+
+def top_sets(uses, sets, n=8):
+    counts = {}
+    for u in uses:
+        counts[u] = counts.get(u, 0) + 1
+    top = sorted(counts.items(), key=lambda x: -x[1])[:n]
+    return [{"checks": c, "modules": len(sets[u]), "set": sets[u][:6]} for u, c in top]
 
 
 def cohort(args):
@@ -308,7 +320,9 @@ def cohort(args):
         else:
             c = "pair with challenge modules in the repository"
         cats[c] = cats.get(c, 0) + 1
-        if kind is None or bad:
+        # The batch of ADR 0045 is the pairs whose challenge sits in the repository: ADR 0046's
+        # counts of its challenge builds, modules and sets match those pairs' (the summary).
+        if kind is None or bad or not oma:
             continue
         pairs.append({"proof": p, "kind": kind, "challenge": order, "depth": depth,
                       "header_imports": len(mods), "oma_imports": len(oma),
@@ -352,6 +366,9 @@ def cohort(args):
             "pairs": len(set(pair_set)), "challenge_modules": len({c["set"] for c in chal.values()}),
             "both": len(set(pair_set) | {c["set"] for c in chal.values()})},
         "library_prefixes_in_sets": dict(sorted(prefixes.items(), key=lambda x: -x[1])[:20]),
+        "most_used_direct_sets": {
+            "pairs": top_sets(pair_set, sets), "challenge_modules": top_sets(
+                [c["set"] for c in chal.values()], sets)},
         "solution_header_imports": dist([pr["header_imports"] for pr in pairs]),
         "solution_library_imports_in_closure": dist([len(pr["lib_all"]) for pr in pairs]),
         "solution_registry_closure": dist([len(pr["challenge"]) for pr in pairs]),
@@ -589,6 +606,21 @@ def dumps(o):
 
 
 DECL_KINDS = ("axiom", "def", "thm", "opaque", "quot", "inductive")
+INDEX_KEY = re.compile(rb'"(in|il|ie)":(\d+)')
+
+
+class Lazy:
+    """Objects of an export by index, parsed from their line when first asked for."""
+
+    def __init__(self, lines):
+        self.lines, self.at, self.memo = lines, {}, {}
+
+    def __getitem__(self, i):
+        o = self.memo.get(i)
+        if o is None:
+            o = json.loads(self.lines[self.at[i]])
+            self.memo[i] = o
+        return o
 
 
 def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
@@ -599,45 +631,47 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
     declarations with every name, level and expression they use, and for each constant they refer
     to outside themselves one line with its name, universe parameters and type, whose expressions it
     also holds. Constants that those types mention are named, not declared."""
+    # Index the lines and parse only what a delta reaches: a closure export has hundreds of
+    # thousands of lines, and four workers that parsed all of them would not fit the runner.
     lines = export_path.read_bytes().split(b"\n")
-    names, levels, exprs, decls, meta = {}, {}, {}, [], None
-    for b in lines:
+    names, levels, exprs = Lazy(lines), Lazy(lines), Lazy(lines)
+    by_kind = {b"in": names.at, b"il": levels.at, b"ie": exprs.at}
+    const_decl, const_type, const_lps, meta = {}, {}, {}, None
+    for ln, b in enumerate(lines):
         if not b:
             continue
+        k = INDEX_KEY.search(b)
+        if k:
+            by_kind[k.group(1)][int(k.group(2))] = ln
+            continue
         o = json.loads(b)
-        if "in" in o:
-            names[o["in"]] = o
-        elif "il" in o:
-            levels[o["il"]] = o
-        elif "ie" in o:
-            exprs[o["ie"]] = o
-        elif "meta" in o:
+        if "meta" in o:
             meta = o
-        else:
-            decls.append(o)
-    name_memo = {0: ()}
-
-    def parts(i):
-        if i in name_memo:
-            return name_memo[i]
-        o = names[i]
-        if "str" in o:
-            r = parts(o["str"]["pre"]) + (o["str"]["str"],)
-        else:
-            r = parts(o["num"]["pre"]) + (o["num"]["i"],)
-        name_memo[i] = r
-        return r
-
-    # Each constant of the export: its declaration line and its type.
-    const_decl, const_type, const_lps = {}, {}, {}
-    for di, o in enumerate(decls):
+            continue
         (kind, d), = [(k, v) for k, v in o.items() if k in DECL_KINDS]
         members = [d] if kind != "inductive" else [*d.get("types", []), *d.get("ctors", []),
                                                    *d.get("recs", [])]
         for c in members:
-            const_decl[c["name"]] = di
+            const_decl[c["name"]] = ln
             const_type[c["name"]] = c["type"]
             const_lps[c["name"]] = c.get("levelParams", [])
+    decls = Lazy(lines)
+    decls.at = {ln: ln for ln in set(const_decl.values())}
+    name_memo = {0: ()}
+
+    def parts(i):
+        chain = []
+        while i not in name_memo:
+            chain.append(i)
+            o = names[i]
+            i = (o.get("str") or o.get("num"))["pre"]
+        r = name_memo[i]
+        for j in reversed(chain):
+            o = names[j]
+            r = r + ((o["str"]["str"],) if "str" in o else (o["num"]["i"],))
+            name_memo[j] = r
+        return r
+
     by_parts = {parts(n): n for n in const_decl}
     own = {}
     for line in describe_path.read_text().splitlines():
@@ -690,6 +724,7 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
         for di in decl_ids:
             walk_refs(decls[di], add_name, add_level, roots.append)
         add_exprs(roots, True)
+        own_e = len(need_e)
         # A closure export declares every constant it names, so each external has its type here.
         ext_roots = []
         for c in sorted(ext):
@@ -708,7 +743,8 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
         out = [dumps(meta or {}), dumps({"imports": header_imports.get(m, [])})]
         out += [dumps(remap(names[i], nmf, lvf, exf)) for i in sorted(need_n)]
         out += [dumps(remap(levels[i], nmf, lvf, exf)) for i in sorted(need_l)]
-        out += [dumps(remap(exprs[i], nmf, lvf, exf)) for i in sorted(need_e)]
+        expr_lines = [dumps(remap(exprs[i], nmf, lvf, exf)) for i in sorted(need_e)]
+        out += expr_lines
         out += [dumps({"external": {"name": nmf(c), "levelParams": [nmf(x) for x in const_lps.get(c, [])],
                                     "type": exf(const_type[c]) if c in const_type else None}})
                 for c in sorted(ext)]
@@ -737,6 +773,10 @@ def delta_stats(export_path, describe_path, modules, header_imports, keep=None):
             "bytes": sum(sizes),
             "max_line_bytes": max(sizes),
             "names": len(need_n), "levels": len(need_l), "expressions": len(need_e),
+            # Expressions only the externals' types need, and their bytes: what the types of the
+            # constants a submission names add to its delta.
+            "expressions_for_external_types": len(need_e) - own_e,
+            "expression_bytes": sum(len(x.encode()) + 1 for x in expr_lines),
             "depth": max((depth[x] for x in own_roots if x in depth), default=0),
         }
     closure = {"bytes": export_path.stat().st_size, "lines": sum(1 for b in lines if b)}
@@ -770,6 +810,8 @@ def pairs(args):
     log(f"shard {args.shard}: {len(chosen)} pairs; skipped for a module the image lacks: {skipped}")
     (out / f"shard-{args.shard}.json").write_text(json.dumps({"chosen": len(chosen),
                                                               "skipped": skipped}))
+    # Workers start no pair after the deadline, so the run's runner time stays within its budget.
+    deadline = time.time() + args.minutes * 60
     procs = []
     for k in range(args.parallel):
         chunk = chosen[k::args.parallel]
@@ -779,7 +821,8 @@ def pairs(args):
         procs.append(subprocess.Popen([sys.executable, __file__, "worker", "--verify", args.verify,
                                        "--env-dir", args.env_dir, "--data", args.data,
                                        "--out", args.out, "--work", args.work, "--chunk", str(f),
-                                       "--k", str(k), "--shard", str(args.shard)]))
+                                       "--k", str(k), "--shard", str(args.shard),
+                                       "--deadline", str(deadline)]))
     codes = [p.wait() for p in procs]
     log("workers:", codes)
 
@@ -795,6 +838,8 @@ def worker(args):
     built, seen, kept = {}, set(), 0
     res_file = Path(args.out) / f"pairs-{args.shard}-{args.k}.jsonl"
     for pr in chunk:
+        if time.time() > args.deadline:
+            break
         t0 = time.monotonic()
         rec = {"i": pr["i"], "proof": pr["proof"], "challenge": pr["challenge"],
                "header_imports": pr["header_imports"], "builds": []}
@@ -810,7 +855,8 @@ def worker(args):
             src.write_text(modules[m]["text"])
             os.chmod(src, 0o644)
             r = box.run([LEAN, "-R", "/work/src", "-o", f"/work/olean/{rel}.olean",
-                         f"/work/src/{rel}.lean"], lean_env(args.env_dir, "/work/olean"))
+                         f"/work/src/{rel}.lean"], lean_env(args.env_dir, "/work/olean"),
+                        limit=BUILD_LIMIT)
             built[m] = r.get("exit") == 0
             rec["builds"].append({"module": m, "cpu_s": cpu(r), "wall_s": r.get("wall_s"),
                                   "rss_kib": r.get("rss_kib"), "exit": r.get("exit"),
@@ -826,7 +872,7 @@ def worker(args):
         os.chmod(pdir / "QedSubmission.lean", 0o644)
         env = lean_env(args.env_dir, "/work/olean", f"/work/p{pr['i']}")
         r = box.run([LEAN, "-R", f"/work/p{pr['i']}", "-o", f"/work/p{pr['i']}/QedSubmission.olean",
-                     f"/work/p{pr['i']}/QedSubmission.lean"], env)
+                     f"/work/p{pr['i']}/QedSubmission.lean"], env, limit=BUILD_LIMIT)
         rec["solution_build"] = {"cpu_s": cpu(r), "wall_s": r.get("wall_s"),
                                  "rss_kib": r.get("rss_kib"), "exit": r.get("exit")}
         if r.get("exit") != 0:
@@ -836,7 +882,7 @@ def worker(args):
             continue
         r = box.run([EXPORT, "--describe-out", f"/work/p{pr['i']}/describe.jsonl",
                      *pr["challenge"], "QedSubmission"], env,
-                    stdout=f"/work/p{pr['i']}/export.ndjson")
+                    stdout=f"/work/p{pr['i']}/export.ndjson", limit=BUILD_LIMIT)
         rec["export"] = {"cpu_s": cpu(r), "wall_s": r.get("wall_s"), "rss_kib": r.get("rss_kib"),
                          "exit": r.get("exit")}
         if r.get("exit") != 0:
@@ -868,7 +914,7 @@ def worker(args):
         (pdir / "describe.jsonl").unlink(missing_ok=True)
         rec["kernels"] = {}
         for kname, argv in KERNELS.items():
-            r = box.run([*argv, "QedSubmission"], env, limit=900)
+            r = box.run([*argv, "QedSubmission"], env, limit=KERNEL_LIMIT)
             rec["kernels"][kname] = {"cpu_s": cpu(r), "wall_s": r.get("wall_s"),
                                      "rss_kib": r.get("rss_kib"), "exit": r.get("exit"),
                                      "killed": r.get("killed")}
@@ -886,6 +932,11 @@ def worker(args):
 def append(path, rec):
     with path.open("a") as f:
         f.write(json.dumps(rec) + "\n")
+    if rec.get("status") not in (None, "ok"):
+        log(json.dumps({"i": rec.get("i"), "proof": rec.get("proof"), "status": rec["status"],
+                        "tail": (rec.get("tail") or "")[-700:],
+                        "builds": [b for b in rec.get("builds", []) if b.get("exit")],
+                        "export": rec.get("export")}))
 
 
 def runsc_kernels(args):
@@ -928,11 +979,14 @@ def runsc_kernels(args):
             continue
         row = {"i": r["i"], "proof": r["proof"], "delta_bytes": r["delta"].get("bytes"),
                "declarations": r["delta"].get("declarations"), "runs": []}
-        for runtime in ("runsc", "runc"):
-            for kname, argv in KERNELS.items():
-                for mod in ("QedSubmission", "QedImportOnly"):
-                    row["runs"].append({"runtime": runtime, "kernel": kname, "module": mod,
-                                        **sandboxed(args, work, eid, env, runtime, [*argv, mod])})
+        # Under gVisor each run is repeated: the first sandbox after a while can be slower.
+        for runtime, reps in (("runsc", args.reps), ("runc", 1)):
+            for rep in range(reps):
+                for kname, argv in KERNELS.items():
+                    for mod in ("QedSubmission", "QedImportOnly"):
+                        row["runs"].append({"runtime": runtime, "kernel": kname, "module": mod,
+                                            "rep": rep, **sandboxed(args, work, eid, env, runtime,
+                                                                    [*argv, mod])})
         append(res_file, row)
         log(json.dumps({"i": r["i"], "runs": [(x["runtime"], x["kernel"], x["module"], x.get("cpu_s"),
                                                 x.get("memory_peak_kib")) for x in row["runs"]]}))
@@ -1042,7 +1096,8 @@ def summary(args):
     def deltas(rows):
         return {k: dist([d.get(k) for d in rows]) for k in
                 ("bytes", "lines", "declarations", "external_constants", "external_registry",
-                 "depth", "max_line_bytes")}
+                 "depth", "max_line_bytes", "expressions", "expressions_for_external_types",
+                 "expression_bytes")}
     res["sample"] = {"pairs_tried": len(recs), "statuses": statuses, "shards": shards}
     res["solution_deltas"] = {**deltas([r["delta"] for r in ok]),
                               "header_imports": dist([r["header_imports"] for r in ok])}
@@ -1069,7 +1124,12 @@ def summary(args):
                                "declarations": r["delta"].get("declarations")} for r in worst]
     rs = {}
     for row in runsc:
-        by = {(x["runtime"], x["kernel"], x["module"]): x for x in row["runs"]}
+        by = {}
+        for x in row["runs"]:
+            k = (x["runtime"], x["kernel"], x["module"])
+            # Of the repetitions, the one with the least CPU: the sandbox at its steadiest.
+            if x.get("exit") == 0 and (k not in by or (x.get("cpu_s") or 1e9) < (by[k].get("cpu_s") or 1e9)):
+                by[k] = x
         for runtime in ("runsc", "runc"):
             for kname in KERNELS:
                 full, ctl = by.get((runtime, kname, "QedSubmission")), by.get((runtime, kname, "QedImportOnly"))
@@ -1111,6 +1171,9 @@ def main():
         p.add_argument("--pairs", type=int, default=10)
         p.add_argument("--chunk")
         p.add_argument("--k", type=int, default=0)
+        p.add_argument("--minutes", type=float, default=40)
+        p.add_argument("--deadline", type=float, default=0)
+        p.add_argument("--reps", type=int, default=2)
     args = ap.parse_args()
     {"discover": discover, "cohort": cohort, "prs": prs, "graph": graph, "pairs": pairs,
      "worker": worker, "runsc": runsc_kernels, "summary": summary}[args.cmd](args)

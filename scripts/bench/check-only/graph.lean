@@ -12,7 +12,7 @@ compiled file for it. It reads each module's header only and imports nothing.
 
 open Lean
 
-unsafe def main (args : List String) : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   let roots := (← IO.FS.lines (args.getD 0 "")).filter (· ≠ "")
   let out ← IO.FS.Handle.mk (args.getD 1 "") .write
@@ -27,10 +27,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     if file.toString == "" || !(← file.pathExists) then
       out.putStrLn (Json.compress (Json.mkObj [("module", toJson m), ("missing", toJson true)]))
       continue
-    let (d, region) ← readModuleData file
-    -- Copy the names out before the region that holds them is freed.
+    -- The region stays mapped: freeing it here ended the process with a segmentation fault
+    -- (run 50533255452).
+    let (d, _) ← readModuleData file
     let imports : Array String := d.imports.map (·.module.toString (escape := false))
-    region.free
     out.putStrLn (Json.compress (Json.mkObj [("module", toJson m), ("imports", toJson imports)]))
     todo := todo ++ imports
   out.flush
