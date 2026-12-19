@@ -511,7 +511,33 @@ pub fn compare_with_whole(delta: &Export, whole: &Export) -> Comparison {
             what.push("axioms");
         }
         if !what.is_empty() {
-            out.differ.push(format!("{}: {}", c.name, what.join(", ")));
+            // What a difference comes from: the value, and the constants mentioned whose closure
+            // hashes differ between the two.
+            if delta.value_hash(c) != whole.value_hash(w) {
+                what.push("value");
+            }
+            let mut refs: Vec<String> = Vec::new();
+            for r in delta.refs(i) {
+                let n = &delta.consts[r].name;
+                let other = whole.index_of(n).map(|k| whole.closure_hash(k));
+                if other != Some(delta.closure_hash(r)) {
+                    refs.push(format!("{n} ({})", delta.consts[r].kind.as_str()));
+                }
+            }
+            if !refs.is_empty() {
+                what.push("mentions");
+            }
+            out.differ.push(format!(
+                "{} ({}): {}{}",
+                c.name,
+                c.kind.as_str(),
+                what.join(", "),
+                if refs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", refs.join(", "))
+                }
+            ));
         }
     }
     out
@@ -821,11 +847,14 @@ mod tests {
         // A whole export whose t1 rests on another proof states t2 alike but has other axioms.
         let other = whole_b().replace(r#""str":"ax"}"#, r#""str":"ax2"}"#);
         let c = compare_with_whole(&d, &whole(&other));
-        assert_eq!(c.differ, vec!["t2: axioms".to_string()]);
+        assert_eq!(c.differ, vec!["t2 (theorem): axioms".to_string()]);
         // A whole export whose T is another definition: closure and statement differ.
         let other = whole_b().replacen(r#"{"ie":1,"sort":0}"#, r#"{"ie":1,"sort":1}"#, 1);
         let c = compare_with_whole(&d, &whole(&other));
-        assert_eq!(c.differ, vec!["t2: closure, statement".to_string()]);
+        assert_eq!(
+            c.differ,
+            vec!["t2 (theorem): closure, statement, mentions T (extern), t1 (extern)".to_string()]
+        );
         // An extern whose type is not the library's, and an import the table does not have.
         let wrong = module_b().replacen(
             r#"{"extern":{"levelParams":[],"name":2,"type":1}}"#,
