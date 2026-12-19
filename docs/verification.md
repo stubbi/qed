@@ -487,10 +487,13 @@ standard input, with an empty environment. It answers with the step's verdict, r
 and evidence as JSON on its standard output and exits, so the memory of the parse goes back to
 the system. It has `QED_ANALYSIS_MEMORY_MIB` (1 GiB) of address space and the environment's step
 timeout. A child that runs out of either, crashes or answers with anything else faults the
-`analyze` step with the reason, and the worker goes on. `qed-verify run` does the same
+`analyze` step with the reason (the export kernel steps, when it was writing their files), and the
+worker goes on. A pair whose parse needs more than that memory therefore faults on every attempt,
+where the worker's own process had no such bound; it is never a pass. `qed-verify run` does the same
 (`--analysis child`, `--analysis-memory`); `--analysis in-process` parses in its own process.
 `tests/analyze_child.rs` runs every pair of its fixtures both ways and compares the attestations.
-A project's and a library's exports are parsed in the worker, one at a time.
+A project's and a library's exports are parsed in the worker, one at a time, and so are a pair's
+when the dependency trial or the base capture reads them.
 
 **The run's volume.** Each run has a PersistentVolumeClaim, `qed-run-<id>`, made at its first
 step. It holds the same relative paths as the run's work directory. A step's Job mounts exactly

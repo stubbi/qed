@@ -86,6 +86,7 @@ async fn a_child_analysis_keeps_a_large_pair_out_of_this_process() {
         result: RunResult::Pass,
         // Keeping an export reads it whole on either path; this measures the analysis.
         keep_exports_up_to: 0,
+        reference: Default::default(),
     };
     let root = tempfile::Builder::new()
         .prefix("qed-analyze-memory-")

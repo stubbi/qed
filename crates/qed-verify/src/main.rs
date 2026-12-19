@@ -57,7 +57,8 @@ struct RunArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     steps_at_once: u16,
     /// Where a pair's exports are parsed: `child`, a child process of this binary as in the
-    /// worker, or `in-process`. Both give the same record.
+    /// worker, or `in-process`. Both give the same record, except that a child which runs out of
+    /// its memory or the step's time faults the run.
     #[arg(long, value_enum, default_value_t = Analysis::Child)]
     analysis: Analysis,
     /// The address space of each analysis child, in bytes.

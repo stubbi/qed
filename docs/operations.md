@@ -126,8 +126,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
-| `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step |
-| `QED_ANALYSES_AT_ONCE` | 2 | Analysis children at once |
+| `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
+| `QED_ANALYSES_AT_ONCE` | 1 | Analysis children at once. Raise it only when this many times `QED_ANALYSIS_MEMORY_MIB` fits in the container's memory limit beside the worker's own (see "Memory") |
 | `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
@@ -401,7 +401,8 @@ What the worker process holds, from the code, with production's `QED_CLASSES` (`
 - The reference constants of each loaded environment, for the whole process.
 - Per running step, the first 4 MiB and the last 1 MiB of its log.
 - One export read at a time (`EXPORT_READS`): an export kept in the blob store, read whole into
-  memory, up to `QED_KEEP_EXPORTS_UP_TO`, and a project's or a library's exports, parsed here.
+  memory, up to `QED_KEEP_EXPORTS_UP_TO`; a project's or a library's exports; and, when
+  `QED_DEPENDENCY_TRIAL` or `QED_DEPENDENCY_BASE_CAPTURE` runs, the pair's exports they read.
 - Per run that copies files in, one multipart upload to the staging bucket: up to four 16 MiB
   parts in flight and an 8 MiB read buffer. Copies back stream to files.
 - Each compiled module stored for reuse, read whole, one at a time.
@@ -410,9 +411,14 @@ A pair's analysis parses both of its exports at once, 229 MiB at peak for the Fo
 pair's 70 and 83 MB exports, and the files its export kernels check take one more parse of the
 solution's export. With `QED_ANALYSIS=child` this runs in `qed-worker analyze`, a child process of
 the worker's binary, up to `QED_ANALYSES_AT_ONCE` at a time, each with `QED_ANALYSIS_MEMORY_MIB`
-of address space. The children count against the worker container's memory limit. Each sets its
-`oom_score_adj` to 1000, so the kernel's out-of-memory killer ends a child before the worker. What
-a child used goes back to the system when it exits.
+of address space. A pair whose parse needs more faults with a reason that names the limit. What a
+child used goes back to the system when it exits. The children count against the worker
+container's memory limit. On cgroup v2, Kubernetes 1.28 and later set `memory.oom.group`, so the
+kernel ends every process of a container that runs out of memory, the worker too; a child's
+`oom_score_adj` of 1000 only matters where it picks one process. What keeps a child from taking the
+worker with it is its address space: `QED_ANALYSES_AT_ONCE` times `QED_ANALYSIS_MEMORY_MIB`, plus
+the worker's own resident size and a kept export, must fit in the limit. In stubbi/cloud's
+2048Mi, one child of 1 GiB leaves the worker 1 GiB.
 
 glibc keeps memory freed by one thread in that thread's arena for reuse, and the worker has a
 runtime thread per core, so the resident size grows past what is in use. With the analysis in the

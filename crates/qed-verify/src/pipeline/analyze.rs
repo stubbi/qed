@@ -47,8 +47,11 @@ const SCHEMA: &str = "qed.analysis/v1";
 /// measured pair needs, with the binary's own mappings.
 pub const DEFAULT_MEMORY_BYTES: u64 = 1 << 30;
 
-/// Children at once by default.
-pub const DEFAULT_AT_ONCE: usize = 2;
+/// Children at once by default: one, as the worker parsed one pair at a time before. Children
+/// count against the worker container's memory, and where the kernel ends every process of a
+/// container that runs out (cgroup v2 `memory.oom.group`), the worker goes with them, so
+/// `at_once` times the memory of each must fit beside the worker's own.
+pub const DEFAULT_AT_ONCE: usize = 1;
 
 /// The largest reply the parent reads. A pair's report is a few KiB.
 const MAX_REPLY_BYTES: usize = 16 << 20;
@@ -369,6 +372,8 @@ fn pair_findings(
 #[derive(Serialize)]
 struct Envelope<'a> {
     schema: &'static str,
+    /// The address space the child holds itself to before it reads an export.
+    address_space: u64,
     ask: Ask<'a>,
 }
 
@@ -384,6 +389,7 @@ enum Ask<'a> {
 #[derive(Deserialize)]
 struct Received {
     schema: String,
+    address_space: Option<u64>,
     ask: Value,
 }
 
@@ -418,6 +424,7 @@ impl Child {
     ) -> Result<(Answer, Usage), (String, Usage)> {
         let body = serde_json::to_vec(&Envelope {
             schema: SCHEMA,
+            address_space: self.memory_bytes,
             ask,
         })
         .map_err(|e| {
@@ -465,13 +472,8 @@ impl Child {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let memory = self.memory_bytes;
-        // SAFETY: the closure runs in the child between fork and exec, where only
-        // async-signal-safe calls are sound. `limit_child` makes system calls only (getrlimit,
-        // setrlimit, open, write, close) and allocates nothing.
-        unsafe {
-            cmd.pre_exec(move || limit_child(memory));
-        }
+        // The child limits itself (`limit_self`), so nothing runs between fork and exec and the
+        // standard library can start it without copying this process.
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("the analysis could not start: {e}"))?;
@@ -509,18 +511,16 @@ impl Child {
     }
 }
 
-/// Between fork and exec: at most `memory` bytes of address space, no core file, and first in
-/// line for the kernel's out-of-memory killer. A container that runs out of memory then loses
-/// the child, before the worker.
-fn limit_child(memory: libc::rlim_t) -> std::io::Result<()> {
+/// Hold this process to `memory` bytes of address space, write no core file, and be first in
+/// line for the kernel's out-of-memory killer where it picks one process. A container whose
+/// `memory.oom.group` is set loses all of its processes at once, so the address space is the bound
+/// that keeps a child from taking the worker with it.
+fn limit_self(memory: u64) -> std::io::Result<()> {
     let mut current = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: getrlimit and setrlimit read and write only the `rlimit` values on this stack frame.
-    // open takes a NUL-terminated literal, write a constant buffer of the length given, and close
-    // the descriptor open returned. These are system calls, async-signal-safe, so they are sound
-    // between fork and exec.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
             return Err(std::io::Error::last_os_error());
@@ -539,17 +539,25 @@ fn limit_child(memory: libc::rlim_t) -> std::io::Result<()> {
             rlim_max: 0,
         };
         let _ = libc::setrlimit(libc::RLIMIT_CORE, &no_core);
-        // Raising one's own score needs no privilege. Without /proc the child keeps the worker's.
-        let fd = libc::open(
-            c"/proc/self/oom_score_adj".as_ptr(),
-            libc::O_WRONLY | libc::O_CLOEXEC,
-        );
-        if fd >= 0 {
-            let _ = libc::write(fd, b"1000".as_ptr().cast(), 4);
-            let _ = libc::close(fd);
-        }
     }
+    // Raising one's own score needs no privilege. Without /proc the child keeps the worker's.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     Ok(())
+}
+
+/// This process's peak resident memory since it started this program: VmHWM, which exec resets.
+/// `getrusage` would count what the parent held when it started the child too.
+fn peak_resident_since_exec() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().strip_suffix("kB"))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .map_or_else(peak_rss_self, |kb| kb << 10)
 }
 
 /// Why a child that exited without an answer did.
@@ -620,7 +628,8 @@ async fn read_tail(mut r: impl AsyncRead + Unpin, keep: usize) -> std::io::Resul
 /// and exit. Exits 0 with an answer and 2 without one. A panic exits 101, and a failed allocation
 /// aborts; the parent records each as a fault with the end of standard error.
 pub fn child_main() -> ! {
-    let code = match answer_one(std::io::stdin().lock(), std::io::stdout().lock()) {
+    let input = std::io::stdin().lock();
+    let code = match answer_one(input, std::io::stdout().lock(), limit_self) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("qed analyze: {e:#}");
@@ -630,13 +639,24 @@ pub fn child_main() -> ! {
     std::process::exit(code)
 }
 
-fn answer_one(input: impl Read, mut output: impl Write) -> anyhow::Result<()> {
+/// Read one request from `input`, hold this process to the address space it names with `limit`,
+/// and write the answer to `output`.
+fn answer_one(
+    input: impl Read,
+    mut output: impl Write,
+    limit: impl FnOnce(u64) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let received: Received = serde_json::from_reader(std::io::BufReader::new(input))?;
     anyhow::ensure!(
         received.schema == SCHEMA,
         "the request is in {}, not {SCHEMA}",
         received.schema
     );
+    let address_space = received
+        .address_space
+        .ok_or_else(|| anyhow::anyhow!("the request names no address space"))?;
+    limit(address_space)
+        .map_err(|e| anyhow::anyhow!("the analysis could not limit its memory: {e}"))?;
     let asked: Asked = serde_json::from_value(received.ask)?;
     // The child holds only its own memory, so its parse waits for no other run.
     let turn = ExportReads::own_process();
@@ -648,7 +668,7 @@ fn answer_one(input: impl Read, mut output: impl Write) -> anyhow::Result<()> {
     let usage = Usage {
         wall_ms: ms(started.elapsed()),
         cpu_ms: cpu_ms_self(),
-        peak_memory_bytes: peak_rss_self(),
+        peak_memory_bytes: peak_resident_since_exec(),
     };
     let reply = Reply {
         schema: SCHEMA.into(),
@@ -688,11 +708,13 @@ mod tests {
         };
         let body = serde_json::to_vec(&Envelope {
             schema: SCHEMA,
+            address_space: 1 << 30,
             ask: Ask::Pair(&pair),
         })
         .unwrap();
         let read: Received = serde_json::from_slice(&body).unwrap();
         assert_eq!(read.schema, SCHEMA);
+        assert_eq!(read.address_space, Some(1 << 30));
         let Asked::Pair(back) = serde_json::from_value(read.ask).unwrap() else {
             panic!("not a pair request")
         };
@@ -708,6 +730,7 @@ mod tests {
         };
         let body = serde_json::to_vec(&Envelope {
             schema: SCHEMA,
+            address_space: 1 << 30,
             ask: Ask::Restrict(&restrict),
         })
         .unwrap();
@@ -728,10 +751,42 @@ mod tests {
         let err = answer_one(
             &br#"{"schema":"qed.analysis/v0","ask":{"kind":"restrict","request":{}}}"#[..],
             &mut out,
+            |_| panic!("a request of another schema set a limit"),
         )
         .unwrap_err();
         assert!(err.to_string().contains("qed.analysis/v0"), "{err}");
         assert!(out.is_empty());
+    }
+
+    /// A child limits itself to the address space the request names before it reads an export,
+    /// and refuses a request that names none.
+    #[test]
+    fn a_child_takes_its_limit_from_the_request() {
+        let request = |address_space: &str| {
+            format!(
+                r#"{{"schema":"{SCHEMA}",{address_space}"ask":{{"kind":"restrict","request":{{"export":"/nonexistent/solution.ndjson","scratch":"/nonexistent","limits":{},"standard_axioms_only":false}}}}}}"#,
+                serde_json::to_string(&Limits::default()).unwrap()
+            )
+        };
+        let mut limited = None;
+        let mut out = Vec::new();
+        answer_one(
+            request(r#""address_space":268435456,"#).as_bytes(),
+            &mut out,
+            |m| {
+                limited = Some(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(limited, Some(256 << 20));
+        let reply: Reply = serde_json::from_slice(&out).unwrap();
+        assert!(matches!(reply.answer, Answer::Restrict(Err(_))));
+        let err = answer_one(request("").as_bytes(), Vec::new(), |_| {
+            panic!("a request without an address space set a limit")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("no address space"), "{err}");
     }
 
     /// A child that runs out of memory says so, with the limit, in the step's reason.

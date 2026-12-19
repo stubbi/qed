@@ -80,6 +80,8 @@ pub struct Case {
     pub theorem_names: Vec<String>,
     /// The largest export the run keeps in its blob store.
     pub keep_exports_up_to: u64,
+    /// The toolchain's own constants, by name, as the reference table has them.
+    pub reference: BTreeMap<String, String>,
     pub result: RunResult,
 }
 
@@ -166,13 +168,14 @@ fi"#
         kernels: vec![kernel("all-axioms", false), kernel("standard-axioms", true)],
         comparator: None,
         images: BTreeMap::new(),
-        step_timeout_secs: 60,
+        // Each analysis child has this long; a debug build parses a large export slowly.
+        step_timeout_secs: 1800,
     };
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: "fake".into(),
         export_sha256: String::new(),
-        constants: BTreeMap::new(),
+        constants: case.reference.clone(),
     };
     (env, reference)
 }

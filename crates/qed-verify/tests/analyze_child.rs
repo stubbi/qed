@@ -5,6 +5,8 @@
 
 mod analyze_pairs;
 
+use std::collections::BTreeMap;
+
 use analyze_pairs::*;
 use qed_core::attestation::Attestation;
 use qed_core::run::{RunResult, StepVerdict};
@@ -22,6 +24,7 @@ fn cases() -> Vec<Case> {
         result,
         // As QED_KEEP_EXPORTS_UP_TO is by default.
         keep_exports_up_to: 256 << 20,
+        reference: BTreeMap::new(),
     };
     // `QED.helper` (name 6), unsafe, and `QED.loop` (name 7), partial: the export kernels check
     // the solution without them.
@@ -34,6 +37,10 @@ fn cases() -> Vec<Case> {
     let cheat = r#"{"in":6,"str":{"pre":1,"str":"cheat"}}
 {"axiom":{"name":6,"levelParams":[],"type":4,"isUnsafe":false}}
 {"ie":7,"const":{"name":6,"us":[]}}
+"#;
+    // The axiom `QED.unused : Prop` (name 6), which the theorem does not use.
+    let unused = r#"{"in":6,"str":{"pre":1,"str":"unused"}}
+{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}
 "#;
     // `∀ p : Prop, p → p → p`, expression 8.
     let other = r#"{"ie":7,"bvar":2}
@@ -48,6 +55,21 @@ fn cases() -> Vec<Case> {
             solution(false, unchecked, 4, 6),
             RunResult::Pass,
         ),
+        statement(
+            "an unused axiom",
+            solution(false, unused, 4, 6),
+            RunResult::Pass,
+        ),
+        Case {
+            // A reference table whose `QED.Statement.main` is another declaration: the analysis
+            // reads the table, so a table lost on the way to a child would show here.
+            reference: BTreeMap::from([("QED.Statement.main".into(), "0".repeat(64))]),
+            ..statement(
+                "a forged core declaration",
+                solution(false, "", 4, 6),
+                RunResult::Fail,
+            )
+        },
         statement(
             "another statement",
             solution(false, other, 10, 6),
@@ -163,6 +185,24 @@ async fn each_pair_records_the_same_from_a_child_analysis() {
                     assert_eq!(s.outputs["left_out_partial"], 1, "{k}");
                     assert!(s.outputs.contains_key("checked_export_sha256"), "{k}");
                 }
+            }
+            "an unused axiom" => {
+                let s = step(b, "kernel:standard-axioms");
+                assert_eq!(s.verdict, StepVerdict::Ok, "{}", s.reason);
+                assert_eq!(s.outputs["left_out"], 1);
+                assert!(
+                    !step(b, "kernel:all-axioms")
+                        .outputs
+                        .contains_key("left_out")
+                );
+            }
+            "a forged core declaration" => {
+                assert_eq!(analyze.verdict, StepVerdict::Rejected, "{}", analyze.reason);
+                assert!(
+                    analyze.reason.contains("QED.Statement.main differs"),
+                    "{}",
+                    analyze.reason
+                );
             }
             "another statement" | "a project axiom" => {
                 assert_eq!(analyze.verdict, StepVerdict::Rejected, "{}", analyze.reason);
