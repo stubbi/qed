@@ -6,7 +6,8 @@
 | `qed-verify` | `deploy/verify/Dockerfile` | every step pod | Debian bookworm-slim with `git` and CA certificates, uid 65534 |
 | `qed-verify-env-<id>` | built `FROM qed-verify` | step pods of one environment | `qed-verify` plus the library's compiled modules |
 
-Every base image is pinned by the digest of its multi-platform index. The Lean release tarballs are
+Every base image is pinned by the digest of its multi-platform index and pulled from its
+byte-for-byte copy in `ghcr.io/stubbi/qed-mirror` (docs/deployment.md, "Third-party images"). The Lean release tarballs are
 checked against their SHA-256; lean4export and lean4lean are cloned at pinned commits. Debian
 packages are pinned by version, and apt reads them from the snapshot.debian.org time the Debian base
 was built from (`DEBIAN_SNAPSHOT`), so a pinned version stays available after Debian replaces it.

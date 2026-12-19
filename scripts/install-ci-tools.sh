@@ -7,7 +7,9 @@
 #
 # Tools: actionlint, bubblewrap, buildx, cargo-deny, cosign, hadolint, shellcheck, syft, and python: a virtual
 # environment with the hash-pinned packages of scripts/ci/requirements.txt (PyYAML for the pipeline
-# tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image. The SHA-256 of each archive is the one its release publishes, except shellcheck's,
+# tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image, from
+# its copy in ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt); log in to ghcr.io first.
+# The SHA-256 of each archive is the one its release publishes, except shellcheck's,
 # whose release publishes none; that one was taken from the download on 2 December 2026. Move a
 # pin in a commit of its own that says what changed upstream.
 #
@@ -23,7 +25,7 @@ ACTIONLINT=1.7.12
 ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
 BUILDX=0.39.1
 BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
-BUILDKIT_IMAGE=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+BUILDKIT_IMAGE=ghcr.io/stubbi/qed-mirror/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 CARGO_DENY=0.22.2
 CARGO_DENY_SHA256=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
 COSIGN=3.1.5

@@ -84,6 +84,7 @@ jobs:
       deployments: read # the last release recorded in image-handoff
     outputs:
       publish: ${{ steps.gate.outputs.publish }}
+      rerun: ${{ steps.gate.outputs.rerun }}
     steps:
       # github.sha is the commit this run's OIDC token names, so the commit it may sign.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,6 +101,8 @@ jobs:
           SHA: ${{ github.sha }}
           DEPLOY_WORKFLOW: images.yaml
           DEPLOY_ENVIRONMENT: image-handoff
+          # CI that failed only in GitHub's set-up of its jobs is rerun once by the job rerun-ci.
+          RERUN_SETUP_FAILURES: "true"
           DEPLOY_PATHS: |
             Cargo.toml
             Cargo.lock
@@ -121,6 +124,37 @@ jobs:
             scripts/free-runner-disk.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
+
+  # CI on this commit failed only in GitHub's set-up of its jobs, before any step of their own ran:
+  # a runner, an action or a service container image could not be had (scripts/check-merged-pr.sh).
+  # Reruns the failed jobs once, waits for them, and starts this workflow again when they passed
+  # and the commit is still the tip of main, since a rerun made with this token may start no
+  # workflow_run (scripts/rerun-ci.sh). The gate of that run decides what is published.
+  rerun-ci:
+    name: Rerun CI that failed in set-up
+    needs: gate
+    if: github.ref == 'refs/heads/main' && needs.gate.outputs.rerun != ''
+    runs-on: ubuntu-24.04
+    # The slowest CI job may take 150 minutes.
+    timeout-minutes: 170
+    concurrency:
+      group: images-rerun-ci
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write # reruns the failed CI jobs and starts this workflow on main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Rerun the failed jobs once and start the release when they pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.gate.outputs.rerun }}
+          SHA: ${{ github.sha }}
+        run: scripts/rerun-ci.sh "$RUN" "$SHA"
 
   # Fail before compilation if the existing dispatch installation cannot accept the hand-off.
   # This secret-bearing job checks out no code and requests only the grant the receiver needs.
@@ -253,6 +287,14 @@ jobs:
         if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
         run: scripts/free-runner-disk.sh
 
+      # Before buildx: BuildKit, the Dockerfile frontend and the base images are copies in
+      # ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt), pulled with this job's token.
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
       - name: Install buildx, cosign and syft
         if: steps.gate.outputs.publish == 'true'
         run: scripts/install-ci-tools.sh buildx cosign syft
@@ -261,12 +303,6 @@ jobs:
       - name: Expose the job's cache runtime
         if: steps.gate.outputs.publish == 'true'
         uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
-
-      - name: Log in to ghcr.io
-        if: steps.gate.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
       # The digest that is smoke tested, signed and handed off is the one the registry holds.
       - name: Build, push, smoke test, sign and attest the image
@@ -364,6 +400,14 @@ jobs:
         if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
         run: scripts/free-runner-disk.sh
 
+      # Before buildx: BuildKit, the Dockerfile frontend and the base images are copies in
+      # ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt), pulled with this job's token.
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
       - name: Install buildx, cosign and syft
         if: steps.gate.outputs.publish == 'true'
         run: scripts/install-ci-tools.sh buildx cosign syft
@@ -372,12 +416,6 @@ jobs:
       - name: Expose the job's cache runtime
         if: steps.gate.outputs.publish == 'true'
         uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
-
-      - name: Log in to ghcr.io
-        if: steps.gate.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
       # The digest that is smoke tested, signed and handed off is the one the registry holds.
       - name: Build, push, smoke test, sign and attest the image
@@ -476,6 +514,14 @@ jobs:
         if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
         run: scripts/free-runner-disk.sh
 
+      # Before buildx: BuildKit, the Dockerfile frontend and the base images are copies in
+      # ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt), pulled with this job's token.
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
       - name: Install buildx, cosign and syft
         if: steps.gate.outputs.publish == 'true'
         run: scripts/install-ci-tools.sh buildx cosign syft
@@ -484,12 +530,6 @@ jobs:
       - name: Expose the job's cache runtime
         if: steps.gate.outputs.publish == 'true'
         uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
-
-      - name: Log in to ghcr.io
-        if: steps.gate.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
       # The digest that is smoke tested, signed and handed off is the one the registry holds.
       - name: Build, push, smoke test, sign and attest the image
