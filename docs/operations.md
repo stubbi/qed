@@ -580,17 +580,21 @@ The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparat
 (`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
 primitive fails there first.
 
-CI does this in the verify image for every core environment a pull request adds or changes
+CI does this in the verify image for every core environment a pull request adds or changes, and
+for every one whose kernels a changed `ARG LEAN…` pin of `deploy/verify/Dockerfile` builds
 (`scripts/qualify-environments.sh`, in the job `image (verify)`). It also replays the release's own
-`Init` with every kernel of the environment, and its log gives each kernel's verdict, time and
+`Init` and `Lean` with every kernel of the environment that reads the export. Each counted one must
+accept both; an advisory one may reject or fault. The log gives each kernel's verdict, time and
 memory. The corpora run each step in bubblewrap, so the attacks that check containment are real
 checks. `n10_dependency_adds_false` runs without it: its fetch step needs a network, which
 bubblewrap gives through slirp4netns, and the image does not carry slirp4netns.
 
 ### Add a Lean release
 
-A release from v4.35.0 on ships the six kernels, `LeanExport` and `lake comparator`. Serving one
-takes one pull request:
+A release from v4.35.0 on ships the six kernels, `LeanExport` and `lake comparator`. The lean4lean
+it ships is built from one tag on that tag's own toolchain, so it runs as advisory, and QED counts
+its own build of lean4lean where a lean4lean commit targets the release (ADR 0052, decision 3).
+Serving one takes one pull request:
 
 1. Download `lean-<version>-linux.tar.zst` from the release, measure its SHA-256, and compare it with
    the asset digest GitHub gives (`gh api repos/leanprover/lean4/releases/tags/v<version>`).
@@ -598,20 +602,30 @@ takes one pull request:
    `lean4lean`, `nanoda_bin`, `con-leche` and `con-ron`, and read nanoda's version from the binary
    (`strings bin/nanoda_bin | grep 'nanoda_bin 0'`). Compare `src/lean/LeanExport/Basic.lean` and
    `src/lean/lake/Lake/CLI/Check.lean` with those of the newest release QED serves; a change to
-   either is read before the release is added.
-3. In `deploy/verify/Dockerfile`, add the `LEAN_<version>_SHA256` pin, the version to the download
+   either is read before the release is added. Read the commits that the release's
+   `src/CMakeLists.txt` pins for lean4lean, nanoda_lib, con-leche and con-ron, and record them in
+   `docs/verification.md`, "Kernels per toolchain".
+3. Find the last commit of digama0/lean4lean whose `lean-toolchain` is the release, and check that
+   `ba5cc53` and `8a3735a` are its ancestors. If one exists, find the export reader on upstream's
+   branch `arena-v<version>`, and add a build of the commit with that reader, as for v4.35.0
+   (`LEAN4LEAN_V4_35_0_COMMIT` in `deploy/verify/Dockerfile`). If none exists, the release's own
+   lean4lean runs as advisory and the profile counts five kernels.
+4. In `deploy/verify/Dockerfile`, add the `LEAN_<version>_SHA256` pin, the version to the download
    loop and the `build.sh` loop, and one `COPY` per toolchain directory and per `qed-export` binary.
-4. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
-   its paths, versions, nanoda's version and the profile `v<major>.<minor>-six`.
-5. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
+   Name each new `ARG LEAN…` pin's environments in the `pins` table of
+   `scripts/qualify-environments.sh`, which fails on a pin it has no line for.
+5. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
+   its paths, versions, nanoda's version and the profile `v<major>.<minor>-six` or
+   `v<major>.<minor>-five`, and the release's lean4lean as `lean4lean-bundle` with `counts: false`.
+6. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
    to `SMOKE_ORDER` in `scripts/tests/mutate.py` and to the count in
    `the_verify_images_environments_name_its_paths` (`crates/qed-verify/src/env.rs`).
-6. Open the pull request. The verify image job builds the image, smoke-tests it and qualifies the
-   new environment. Add the `qed-modcheck` SHA-256 that the build log prints to
-   `deploy/verify/keyed-binaries.sha256`.
-7. Record the qualification's `Init` measurements in `docs/verification.md`, "Kernels per
-   toolchain". If any kernel rejects or faults on `Init`, or the corpus fails, the release is not
-   added.
+7. Open the pull request. The verify image job builds the image, smoke-tests it and qualifies the
+   new environment. Add the `qed-modcheck` SHA-256 that the build log prints, and that of QED's
+   lean4lean build, to `deploy/verify/keyed-binaries.sha256`.
+8. Record the qualification's `Init` and `Lean` measurements in `docs/verification.md`, "Kernels per
+   toolchain". If any counted kernel rejects or faults on `Init` or `Lean`, or the corpus fails,
+   the release is not added.
 
 The worker reads every environment file in the image, so the release is served once the image is
 deployed.

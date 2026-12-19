@@ -7,7 +7,8 @@ job classes of ADR 0030. Replaces the one-off profile work of stubbi/qed#258 wit
 re-verification rules of `docs/verification.md` (decision 7). Touches the trust boundary
 (decisions 3, 6, 7 and 8) and needs a second reviewer. Amended 19 Dec 2026: lean4lean for v4.33.1
 moved from `61ff34d` to `8a3735a` in place, before steps 4 to 6 exist ("Before the defect
-records").
+records"). Amended again 19 Dec 2026 (stubbi/qed#299): the lean4lean that Lean ships from v4.35.0
+is not built for the release (decision 3), and v4.36.0's counted one is owed a record.
 
 ## Context
 
@@ -109,8 +110,12 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
    Each kernel binary gets its `qed.kernel-build/v1` identity.
 2. Export T's `Init` and `Lean`, and write T's reference table (`qed-verify reference`).
 3. Choose the counted kernels. A kernel counts on T only if it was built for T. From v4.35.0 on,
-   Lean releases ship their own kernels, exporter and comparator, so each release brings a full
-   counted set. Every other kernel that starts runs as advisory. Counting a kernel built for
+   Lean releases ship their own kernels, exporter and comparator. The lean4lean they ship is not
+   built for T: v4.35.0, v4.36.0 and v4.37.1 build one tag of it with that tag's own toolchain,
+   and it lacks lean4lean's fixes `ba5cc53` and `8a3735a` (`docs/verification.md`, "Lean v4.35.0,
+   v4.36.0 and v4.37.1"). So lean4lean counts on T only as QED's build of the last commit that
+   targets T, and where no commit targets T, as for v4.37.1, no lean4lean counts. Every other
+   kernel that starts runs as advisory. Counting a kernel built for
    another toolchain, where the definitions its built-in support relies on are unchanged, is left
    open: no test is known that would catch a constant missing from such a list.
 4. Run the attack corpus and the good fixtures on the proposed profile. The gate passes when every
@@ -330,7 +335,7 @@ stubbi/qed#298 moved the counted lean4lean of v4.33.1 from `61ff34d` to `8a3735a
 environments, not in a successor (decision 8), and the counted module kernels of v4.33.1 changed
 for stubbi/qed#176 in the same release. Nothing stored changed: every run made before keeps its
 attestation and its status, and its kernel steps name the binaries that ran
-(`binary_sha256`, `version`, `from`). Two records are owed once step 4 exists:
+(`binary_sha256`, `version`, `from`). Three records are owed once step 4 exists:
 
 - `component` kernel, `affects` every lean4lean build of `61ff34d`: each `binary_sha256` stored for
   a kernel step whose lean4lean `version` is `61ff34d`. QED built that commit from 2 Dec 2026
@@ -347,6 +352,14 @@ attestation and its status, and its kernel steps name the binaries that ran
   module-replay runs. A run in a library environment lists only on a sealed
   replay of its image (ADR 0048), and the `61ff34d` lean4lean refused eight Mathlib modules of the
   pinned image, so no listing should fall in this scope; the record makes that checkable.
+- `component` kernel, `affects` the lean4lean that Lean v4.36.0 ships, counted on `v4.36-six`:
+  `binary_sha256` `baaec030a70c78562ced2c75866ab0d2410e81ce680b835179ed16570ad5ef97`, the one every
+  `v4.36.0-core` kernel step named `lean4lean` stores, since the v4.36.0 tarball pin has not changed
+  since 2 Dec 2026 (cf31ba2f). It is Kha/lean4lean `lean4-bundle-4.35` (`456abe5`), whose
+  `Lean4Lean/Inductive/Add.lean` is that of `61ff34d`. `effect` `may_accept`, `source` lean4lean
+  `ba5cc53` and `8a3735a`, `fixed_by` none yet: digama0/lean4lean `d0d21c1` targets v4.36.0 and has
+  both fixes, and QED has no build of it. On `v4.36-six` the listing rule holds without lean4lean,
+  so the record changes no listing. v4.35.0 and v4.37.1 ship the same file and run it as advisory.
 
 Until then, listings made with those binaries stay as they are.
 

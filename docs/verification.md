@@ -1226,15 +1226,63 @@ statement and ends in a fault, never in a rejection of the solution.
 Each environment has a measured kernel profile. Only counted kernels decide the result. Advisory
 kernels run, and their verdicts are in the attestation, but they do not decide.
 
-### Lean v4.35.0, v4.36.0 and v4.37.1: `v4.35-six`, `v4.36-six`, `v4.37-six`
+### Lean v4.35.0, v4.36.0 and v4.37.1: `v4.35-six`, `v4.36-six`, `v4.37-five`
 
-Each of these releases bundles six kernels, and its environment runs that release's own six. The
-profile names the release. All six kernels, each on the export, each in its own step, all counted:
+Each of these releases bundles six kernels. Each kernel runs on the export, in its own step:
 `leanchecker --from-export` (Lean's kernel), `leanchecker-paranoid`, `lean4lean --import`, `nanoda`,
-`con-leche`, `con-ron`; and `lake comparator` for pairs, counted. A kernel rejects with exit code 1;
+`con-leche`, `con-ron`; and `lake comparator` for pairs, counted. The profile names the release and
+the number of counted kernels:
+
+| Profile | Counted | Advisory |
+| --- | --- | --- |
+| `v4.35-six` | Lean's kernel and its paranoid mode, nanoda, con-leche and con-ron of v4.35.0; lean4lean `b3ad4b3`, which QED builds for v4.35.0 | `lean4lean-bundle`, the lean4lean v4.35.0 ships |
+| `v4.36-six` | the six kernels v4.36.0 ships | none |
+| `v4.37-five` | Lean's kernel and its paranoid mode, nanoda, con-leche and con-ron of v4.37.1 | `lean4lean-bundle`, the lean4lean v4.37.1 ships |
+
+A kernel rejects with exit code 1;
 `nanoda` rejects by panicking (101) and `lean4lean` by aborting (134). QED cannot tell those from a
 crash without reading the log, so for those two any exit other than 0 is a fault: a run they reject
 ends in a fault, never in a pass.
+
+**lean4lean.** Lean's `src/CMakeLists.txt` builds the lean4lean of v4.35.0, v4.36.0 and v4.37.1
+from one tag, `lean4-bundle-4.35` of Kha/lean4lean (`456abe5`), with the toolchain of that tag's own
+`lean-toolchain`, `nightly-2026-09-06`. The three releases ship the same file, SHA-256
+`baaec030…ad5ef97`. Its `Lean4Lean/Inductive/Add.lean` is that of `61ff34d`, so it lacks both fixes
+of QED's lean4lean for v4.33.1: `ba5cc53` (a recursor that proves `False`) and `8a3735a` (the bound
+on `Nat` numerals). A kernel counts on a toolchain only if it was built for it (ADR 0052,
+decision 3). So:
+
+- v4.35.0 counts lean4lean `b3ad4b3` of digama0/lean4lean, the last commit whose `lean-toolchain` is
+  v4.35.0. It has both fixes. QED builds it with v4.35.0 and adds the export reader (`--import`) of
+  upstream's branch `arena-v4.35.0` (`396a638`), which upstream wrote on `b73a4e7`, the first commit
+  on v4.35.0. The three files the reader changes are the same at `b73a4e7` and `b3ad4b3`, and the
+  image build checks that. It runs with the fuel of ADR 0050, `--config:whnf=1000000000` and
+  `--config:lazyDelta=1000000000`, as on v4.33.1. The lean4lean that v4.35.0 ships runs beside it
+  as advisory.
+- v4.37.1: no lean4lean commit targets v4.37 (digama0/lean4lean's master is on v4.36.0), so the
+  lean4lean it ships runs as advisory and five kernels count. They meet the listing rule: Lean's own
+  checker, and nanoda and the con kernels, two other families.
+- v4.36.0 still counts the lean4lean it ships, a known defect. Every `v4.36.0-core` run names that
+  binary's SHA-256 in its kernel step, `baaec030…ad5ef97` for all of them: the tarball pin has not
+  moved since 2 Dec 2026. A defect record can select every such run (ADR 0052, "Before the defect
+  records"). On `v4.36-six` the listing rule holds without lean4lean, so that record changes no
+  listing. digama0/lean4lean `d0d21c1`, its master, targets v4.36.0 and has both fixes, and
+  `arena-v4.36.0` (`932afa1`) has the export reader on `23fd034`, the commit before it.
+
+nanoda, con-leche and con-ron are built at the commit each release's `src/CMakeLists.txt` pins:
+
+| Release | nanoda_lib | con-leche | con-ron |
+| --- | --- | --- | --- |
+| v4.35.0 | `3a24072` | `67f0463` | `dd8d821` |
+| v4.36.0 | `4c544ed` | `b46cb0e` | `cb54c9a` |
+| v4.37.1 | `8de7e0c` | `b399852` | `45af676` |
+
+QED's changes to the kernels that replay modules (`deploy/lean/replay`: the module lookup, one
+import for several modules, and the check of a name a module's imports have, stubbi/qed#176) are
+patches to v4.33.1's `LeanChecker.lean` and lean4lean's `Main.lean`. On these profiles every kernel
+reads the export, so neither patch applies. The export holds one constant for each name, the one
+Lean's import keeps, and every kernel checks it. The project attacks `n27_redeclared_theorem` and
+`n28_theorem_over_axiom` hold each profile to that.
 
 Axioms, measured on a project: `nanoda` takes only the axioms named in its configuration and panics on
 a declaration that uses any other, so a project run names every axiom the project declares (which
@@ -1242,8 +1290,8 @@ axioms a declaration rests on is the analysis's finding, never a kernel's). `con
 decline (exit 2) any export with an axiom outside the standard three, `sorryAx` included. They check
 the export without the declarations that rest on such axioms (`standard_axioms_only` in the
 environment file), and the step records how many it left out (`left_out`) and the SHA-256 of what it
-checked. A verified theorem is accepted by all six; a conditional one by four, and the two con
-kernels are recorded as declined for it (see [Listing](#listing)).
+checked. A verified theorem is accepted by every counted kernel, six or five; a conditional one by
+all but the two con kernels, which are recorded as declined for it (see [Listing](#listing)).
 
 Unsafe and partial declarations, measured on the first project run: no kernel checks them. Lean's
 checker and `lean4lean` skip them on replay, `nanoda` panics on them (an assertion in its parser),
@@ -1285,14 +1333,15 @@ releases side by side). Every kernel accepted. Wall time, CPU time and peak memo
 | `leanchecker` | 78 s, 78 s, 733 MiB | 55 s, 55 s, 739 MiB | 71 s, 71 s, 743 MiB |
 | `leanchecker-paranoid` | 92 s, 92 s, 763 MiB | 63 s, 63 s, 766 MiB | 83 s, 83 s, 763 MiB |
 | `nanoda` | 28 s, 48 s, 417 MiB | 24 s, 46 s, 465 MiB | 31 s, 53 s, 474 MiB |
-| `lean4lean` | 103 s, 102 s, 665 MiB | 103 s, 103 s, 668 MiB | 91 s, 90 s, 669 MiB |
+| `lean4lean` the release ships | 103 s, 102 s, 665 MiB | 103 s, 103 s, 668 MiB | 91 s, 90 s, 669 MiB |
 | `con-leche --jobs=2` | 62 s, 89 s, 468 MiB | 74 s, 110 s, 581 MiB | 34 s, 51 s, 455 MiB |
 | `con-ron --jobs=2` | 29 s, 43 s, 610 MiB | 89 s, 130 s, 1,050 MiB | 25 s, 34 s, 422 MiB |
 
 The runs shared four cores, so wall times vary by up to a third between runs; an earlier run of
-v4.35.0 and v4.37.1 alone took 49 to 82 s for Lean's kernels and lean4lean. The same CI job passes
-the corpus's good pair and the project cases through all six kernels and the comparator in each
-environment (`scripts/smoke-image.sh`), and runs the attack and statement corpora in each.
+v4.35.0 and v4.37.1 alone took 49 to 82 s for Lean's kernels and lean4lean. These runs predate
+QED's lean4lean for v4.35.0 and the replay of `Lean`. The same CI job passes the corpus's good pair
+and the project cases through every kernel and the comparator in each environment
+(`scripts/smoke-image.sh`), and runs the attack and statement corpora in each.
 
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
@@ -1914,8 +1963,10 @@ they are not a production throughput result.
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
   `n14_parts_written_during_build`, `n15_root_written_during_build`,
   `n16_comparison_weaker_statement` (a solution module that states less than its challenge under the
-  same name), `n17_project_directory_is_a_link`, `n18_constants_swapped` and
-  `n19_name_twice` (`tests/fixtures/projects`,
+  same name), `n17_project_directory_is_a_link`, `n18_constants_swapped`, `n19_name_twice`,
+  `n27_redeclared_theorem` and `n28_theorem_over_axiom` (a module that declares a theorem again
+  where its import has the same name, type and universe parameters as a theorem proved with `sorry`
+  or as an axiom, stubbi/qed#176) (`tests/fixtures/projects`,
   each made a git repository on the environment's toolchain; `n13` and `n15` run in the test
   environment with two packages of its own, compiled by the test); and, at the unit level, a forged `Quot.sound` against the core check,
   duplicate names and forward references in an export, cycles of unsafe definitions, an attestation
@@ -1934,6 +1985,6 @@ Results are in [engine-status.md](engine-status.md).
   them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
   as given (ADR 0005).
-- A kernel bug shared by every counted kernel would pass. Six independent kernels make that unlikely
-  for v4.35.0, v4.36.0 and v4.37.1; for v4.33.1 the counted set is two (Lean's kernel and lean4lean), which is weaker, and
-  the attestation says so.
+- A kernel bug shared by every counted kernel would pass. Six counted kernels on v4.35.0 and v4.36.0,
+  and five on v4.37.1, make that unlikely; for v4.33.1 the counted set is two (Lean's kernel and
+  lean4lean), which is weaker, and the attestation says so.
