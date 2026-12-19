@@ -1,5 +1,7 @@
 //! Counts of the registry, the repositories behind owners' pages, and the health of the queue.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
@@ -351,6 +353,85 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
         verify,
         runs,
         worker_starts,
+    })
+}
+
+/// For each environment of `$1`: the environment image that its last run to end with a result in
+/// the last day mounted, from that run's attestation. A run mounts the image the worker pins for
+/// its environment now.
+const LAST_IMAGE_SQL: &str = "select e.environment_id,
+            v.attestation #>> '{environment,images,environment}' as image
+     from unnest($1::text[]) as e(environment_id)
+     cross join lateral (
+        select r.verification_id from runs r
+        where r.environment_id = e.environment_id and r.state = 'finished'
+          and r.finished_at > now() - interval '1 day' and r.verification_id is not null
+        order by r.finished_at desc limit 1) r
+     join verifications v on v.id = r.verification_id";
+
+/// Verify jobs held for a library replay now, by environment, as [`VERIFY_SQL`] counts them held.
+const HELD_SQL: &str = "select h.environment_id, count(*) as held
+     from library_replay_holds h join jobs j on j.id = h.job_id and j.run_after = h.until
+     where j.state = 'queued' and j.kind = 'verify' and j.run_after > now()
+     group by h.environment_id";
+
+/// What tells whether the worker still uses a library image: replay rows are never removed, so
+/// the status lists images the worker pinned once and pins no more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayUse {
+    /// Environment → the digest of the image its last run in the last day mounted.
+    pub last_image: HashMap<String, String>,
+    /// Environment → verify jobs held for a library replay now.
+    pub held: HashMap<String, i64>,
+}
+
+/// One library replay as the status lists it, for [`ReplayUse::in_use`].
+#[derive(Debug, Clone, Copy)]
+pub struct ListedReplay<'a> {
+    pub environment: &'a str,
+    pub image_sha256: &'a str,
+    /// When a root under the image's current key last changed.
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ReplayUse {
+    /// Whether the worker still uses each replay's image: the last run of its environment in the
+    /// last day mounted it, or verify jobs of the environment are held for a replay and this is the
+    /// environment's image whose roots changed last (a pending replay changes them; held jobs
+    /// never run, so no run mounts its image). An image the worker no longer pins is neither.
+    pub fn in_use(&self, replays: &[ListedReplay<'_>]) -> Vec<bool> {
+        replays
+            .iter()
+            .map(|r| {
+                let mounted =
+                    self.last_image.get(r.environment).map(String::as_str) == Some(r.image_sha256);
+                let holds = self.held.get(r.environment).is_some_and(|n| *n > 0)
+                    && !replays.iter().any(|o| {
+                        o.environment == r.environment
+                            && (o.updated_at, o.image_sha256) > (r.updated_at, r.image_sha256)
+                    });
+                mounted || holds
+            })
+            .collect()
+    }
+}
+
+/// What [`ReplayUse`] needs for the replays of `environments`.
+pub async fn replay_use(pool: &PgPool, environments: &[String]) -> Result<ReplayUse, sqlx::Error> {
+    let images: Vec<(String, Option<String>)> = sqlx::query_as(LAST_IMAGE_SQL)
+        .bind(environments)
+        .fetch_all(pool)
+        .await?;
+    let held: Vec<(String, i64)> = sqlx::query_as(HELD_SQL).fetch_all(pool).await?;
+    Ok(ReplayUse {
+        last_image: images
+            .into_iter()
+            .filter_map(|(env, image)| {
+                let digest = crate::library_replay::image_sha256(image.as_deref()?)?;
+                Some((env, digest.to_string()))
+            })
+            .collect(),
+        held: held.into_iter().collect(),
     })
 }
 

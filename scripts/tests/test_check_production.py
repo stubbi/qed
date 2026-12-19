@@ -55,11 +55,12 @@ def healthy(now):
     }
 
 
-def replay(roots, not_passed, sealed=False):
+def replay(roots, not_passed, sealed=False, in_use=True, image="a" * 64):
     """A library replay of ENV under its current key, as the status shows it."""
     return {
         "environment": ENV,
-        "image_sha256": "a" * 64,
+        "image_sha256": image,
+        "in_use": in_use,
         "current": {
             "kernels_sha256": "b" * 64,
             "roots": [{"state": state, "count": count} for state, count in roots],
@@ -162,7 +163,9 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1), "names no commit")
 
     def test_fails_database_health_with_or_without_a_handoff(self):
-        self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
+        result = self.check(1, FAKE_CURL_HEALTH_FAIL="1")
+        self.assertFails(result, "healthz does not answer")
+        self.assertNotIn("health check passes", result.stdout)
         self.record(self.released)
         self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
 
@@ -336,6 +339,58 @@ class ProductionCheck(unittest.TestCase):
         result = self.check(1)
         self.assertFails(result, "3 verify jobs are ready")
         self.assertIn("is stuck: root Mathlib.A", result.stdout)
+        self.assertIn("status: runs in the last hour", result.stdout)
+
+    def test_a_stall_does_not_hide_a_release_that_did_not_arrive(self):
+        def stalled(body, now):
+            body["library_replays"] = [replay([("fault", 1)], [root("Mathlib.A", "fault", 3, iso(now - 7200))])]
+
+        self.with_status(stalled)
+        self.record(self.released)
+        self.serve(self.older)
+        result = self.check(61)
+        self.assertFails(result, "is stuck: root Mathlib.A")
+        self.assertIn("main's latest release", result.stdout)
+        self.assertIn("handed off 61 minutes ago", result.stdout)
+        self.assertEqual(result.stdout.count("FAIL:"), 1, result.stdout)
+        # A healthy status leaves the release alone to fail.
+        self.status = healthy
+        self.assertFails(self.check(61), "handed off 61 minutes ago")
+        self.assertNotIn("stuck", self.check(61).stdout)
+
+    def test_judges_only_replays_of_images_the_worker_still_uses(self):
+        # The pin moved to a new image (or environment); the old image's stuck root stays in the
+        # status, last changed long ago, and is history.
+        old = "2026-12-15T09:00:00Z"
+        stuck = root("FormalConjectures.ErdosProblems.«184»..«246»", "fault", 3, old, "exit code 128")
+
+        def retired(body, now):
+            body["library_replays"] = [
+                replay([("pass", 120), ("fault", 1)], [stuck], in_use=False),
+                replay([("pass", 40), ("running", 1)], [root("Mathlib.B", "running", 1, iso(now - 600))],
+                       image="d" * 64),
+            ]
+
+        self.with_status(retired)
+        self.assertPasses(self.check(1), "library images in use: 1 of 2")
+        # While the worker still uses it, the same root fails the check, however old it is.
+        self.with_status(lambda body, now: body.update(library_replays=[replay([("fault", 1)], [stuck])]))
+        self.assertFails(self.check(1), "is stuck: root FormalConjectures.ErdosProblems.«184»..«246»")
+
+    def test_names_a_pending_replay_that_holds_jobs_when_runs_stall(self):
+        def holding(body, now):
+            body["runs"]["last_finished_at"] = iso(now - 3 * 3600)
+            body["queue"]["verify"]["held"] = 6000
+            body["library_replays"] = [
+                replay([("pass", 40), ("running", 1)], [root("Mathlib.B", "running", 1, iso(now - 600))])
+            ]
+
+        self.with_status(holding)
+        self.assertFails(
+            self.check(1), "6000 verify jobs are held for the library replay of v4.33.1-fc-9097e2f9"
+        )
+        self.with_status(lambda body, now: body["runs"].update(last_finished_at=iso(now - 3 * 3600)))
+        self.assertNotIn("held for the library replay", self.check(1).stdout)
 
     def test_reports_a_stall_without_failing_while_qed_is_held(self):
         self.with_status(lambda body, now: body["runs"].update(last_finished_at=None))
@@ -346,6 +401,9 @@ class ProductionCheck(unittest.TestCase):
             for key in ("runs", "worker_starts"):
                 del body[key]
             del body["queue"]["verify"]
+            stuck = replay([("fault", 1)], [root("Mathlib.A", "fault", 3, iso(now - 7200))])
+            del stuck["in_use"]
+            body["library_replays"] = [stuck]
 
         self.with_status(older_release)
         self.record(self.released)

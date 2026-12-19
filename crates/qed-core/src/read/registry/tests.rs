@@ -316,11 +316,121 @@ async fn the_run_counts_read_only_the_last_day() {
         .execute(&pool)
         .await
         .unwrap();
-    let plan: Value = sqlx::query_scalar(&format!("explain (format json) {RUNS_SQL}"))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!scans_runs(&plan[0]["Plan"]), "{plan:#}");
+    let last_image = LAST_IMAGE_SQL.replace("$1::text[]", "array['v4.33.1-fc-test']::text[]");
+    for sql in [RUNS_SQL, &last_image] {
+        let plan: Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!scans_runs(&plan[0]["Plan"]), "{plan:#}");
+    }
     let runs = queue(&pool).await.unwrap().runs;
     assert_eq!((runs.last_hour.pass, runs.last_day.pass), (1, 3));
+}
+
+const PINNED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const RETIRED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const REPLAYING: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+/// A run in `env` that ended `mins_ago` minutes ago, whose attestation mounts `digest`.
+async fn run_mounting(pool: &PgPool, env: &str, digest: &str, mins_ago: i32) {
+    sqlx::query(
+        "insert into environments (id, toolchain) values ($1, 'test') on conflict do nothing",
+    )
+    .bind(env)
+    .execute(pool)
+    .await
+    .unwrap();
+    let attestation = serde_json::json!({"environment": {"id": env, "images": {
+        "environment": format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
+        "verify": format!("ghcr.io/stubbi/qed-verify@sha256:{}", "f".repeat(64)),
+    }}});
+    let verification: Uuid = sqlx::query_scalar(
+        "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
+                                    attestation_sha256, environment_id)
+         values ('fixture', now(), now(), 'fault', $1, $2, $3) returning id",
+    )
+    .bind(attestation)
+    .bind(format!("{:064x}", Uuid::new_v4().as_u128()))
+    .bind(env)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into runs (id, kind, visibility, state, result, environment_id, verification_id,
+                           started_at, finished_at)
+         values ($1, 'pair', 'private', 'finished', 'fault', $2, $3, now() - interval '3 days',
+                 now() - make_interval(mins => $4))",
+    )
+    .bind(Uuid::new_v4())
+    .bind(env)
+    .bind(verification)
+    .bind(mins_ago)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Each environment's image comes from its last run of the last day, and held jobs count by
+/// environment.
+#[tokio::test]
+async fn the_image_in_use_is_the_one_the_last_run_mounted() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    // fc-a: the pin moved from RETIRED to PINNED an hour ago. fc-b: only a run two days ago.
+    run_mounting(&pool, "v4.33.1-fc-a", RETIRED, 120).await;
+    run_mounting(&pool, "v4.33.1-fc-a", PINNED, 30).await;
+    run_mounting(&pool, "v4.33.1-fc-b", RETIRED, 2 * 24 * 60).await;
+    let held = verify_job(&pool, "M", 300, 60).await;
+    let delayed = verify_job(&pool, "M", 5, 60).await;
+    for (job, until) in [
+        (held, "j.run_after"),
+        (delayed, "j.run_after + interval '1 hour'"),
+    ] {
+        sqlx::query(&format!(
+            "insert into library_replay_holds (job_id, environment_id, until)
+             select j.id, 'v4.33.1-fc-c', {until} from jobs j where j.id = $1"
+        ))
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let environments = ["v4.33.1-fc-a", "v4.33.1-fc-b", "v4.33.1-fc-c"].map(String::from);
+    let used = replay_use(&pool, &environments).await.unwrap();
+    assert_eq!(
+        used.last_image,
+        HashMap::from([("v4.33.1-fc-a".to_string(), PINNED.to_string())])
+    );
+    assert_eq!(used.held, HashMap::from([("v4.33.1-fc-c".to_string(), 1)]));
+}
+
+/// The status lists every image with replay rows. The worker uses the one its environment's runs
+/// mount, and while jobs are held, the one whose replay moves; an image it pinned once is history.
+#[test]
+fn an_image_the_worker_pinned_once_is_not_in_use() {
+    let at = |mins: i64| DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::minutes(mins);
+    let listed = |environment, image_sha256, updated_at| ListedReplay {
+        environment,
+        image_sha256,
+        updated_at,
+    };
+    let used = ReplayUse {
+        last_image: HashMap::from([("fc-a".to_string(), PINNED.to_string())]),
+        held: HashMap::from([("fc-c".to_string(), 12)]),
+    };
+    let replays = [
+        // fc-a: runs mount PINNED; RETIRED's stuck root changed later, and is history.
+        listed("fc-a", RETIRED, at(500)),
+        listed("fc-a", PINNED, at(100)),
+        // fc-b: no run in the last day and no held job.
+        listed("fc-b", RETIRED, at(900)),
+        // fc-c: jobs are held for the replay whose roots move.
+        listed("fc-c", RETIRED, at(100)),
+        listed("fc-c", REPLAYING, at(800)),
+    ];
+    assert_eq!(used.in_use(&replays), [false, true, false, false, true]);
+    assert_eq!(ReplayUse::default().in_use(&replays), [false; 5]);
 }

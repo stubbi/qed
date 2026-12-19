@@ -446,10 +446,14 @@ It gives counts and times only and names no private run.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
   time of each in `first_seen`. No table records a start: a worker counts from its first claim
   whose job still names it, so the counts are a lower bound.
+- `in_use` on each entry of `library_replays` says whether the worker still uses that image: the
+  last run of its environment to end with a result in the last day mounted it, or verify jobs of
+  the environment are held for a replay and its roots changed last. Replay rows stay after the
+  worker pins another image, so an image not in use is history.
 
 Ready jobs with no run ending for hours, many abandoned runs, or many worker starts mean that
 QED has stopped making progress. The Production check (`scripts/check-production.sh`) reads
-these fields every two hours.
+these fields every two hours, and judges only the library replays in use.
 
 ## Errors
 

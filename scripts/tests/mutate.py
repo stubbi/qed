@@ -447,9 +447,12 @@ MUTATIONS = [
     ("the production check passes a worker that keeps restarting", PRODUCTION,
      "select($most > 4)", "select(false)", "test_check_production"),
     ("the production check passes a status that does not answer", PRODUCTION,
-     'status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)" ||',
-     'status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)" || true ||',
+     '  found "$SITE/api/v1/status does not answer.', '  true "$SITE/api/v1/status does not answer.',
      "test_check_production"),
+    ("the production check judges replays of images the worker no longer uses", PRODUCTION,
+     "select(.in_use == true)", "select(true)", "test_check_production"),
+    ("a stall hides a release that did not arrive", PRODUCTION,
+     '  problems+=("$*")', '  problem "$*"', "test_check_production"),
 ]
 
 
