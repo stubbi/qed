@@ -308,8 +308,10 @@ is in `exact` with `"match": "statement_sha256"` or `"match": "type_sha256"`, an
 starts with "Yes". With candidates only, it starts with "No exact match". A hash that matches
 nothing answers "No match. QED lists no verified theorem with this hash." A statement that nests
 brackets, `¬` and binders more than 400 levels deep is not compared (`parsed: false`). A `limit`
-outside 1 to 50 is refused with `bad_request`. The site asks the same at `/search?mode=statement`,
-and the MCP tool is `find_statement`.
+outside 1 to 50, or a statement longer than 20,000 bytes, is refused with `bad_request`. QED
+compares text only with verified statements of up to 20,000 bytes too, so a theorem with a longer
+statement is found here by its hashes only, and by its name in search. The site asks the same at
+`/search?mode=statement`, and the MCP tool is `find_statement`.
 
 ## Module records
 

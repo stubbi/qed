@@ -42,6 +42,16 @@ pub struct App {
 }
 
 impl App {
+    /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
+    /// 0053); 0 when this worker does not adopt step Jobs, which only the Kubernetes executor does.
+    pub fn adopt_secs(&self) -> i64 {
+        if self.kube.is_some() {
+            self.config.adopt_secs
+        } else {
+            0
+        }
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<App> {
         let kube_executor = config.executor == "kube";
         let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
@@ -112,7 +122,14 @@ impl App {
                 Arc::new(LocalExecutor::new(sandbox))
             }
             "kube" => {
-                let k = Arc::new(crate::kube::KubeExecutor::new(&config).await?);
+                let mut k = crate::kube::KubeExecutor::new(&config).await?;
+                if config.adopt_secs > 0 {
+                    k = k.with_journal(
+                        Arc::new(crate::kube::PgJournal(pool.clone())),
+                        config.adopt_secs,
+                    );
+                }
+                let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
             }
@@ -361,7 +378,15 @@ async fn finish_job(
     if let Err(error) = result {
         let error = format!("{error:#}");
         tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
-        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+        if let Err(error) = jobs::fail(
+            &app.pool,
+            job.id,
+            &app.config.worker_id,
+            job.locked_at,
+            &error,
+        )
+        .await
+        {
             tracing::error!(%error, "recording a job failure failed");
         }
     }
@@ -384,10 +409,22 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
 }
 
 /// Put back every job this worker holds, without using their attempts (`jobs::release_held`). A
-/// member that a pair group sent to run alone goes back with its mark (ADR 0046).
+/// member that a pair group sent to run alone goes back with its mark (ADR 0046). When the worker
+/// adopts, the runs of the jobs are suspended for the next worker to take up (ADR 0053), and this
+/// worker changes nothing of theirs in the cluster from here on.
 pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
     let alone = app.sent_alone.held();
-    jobs::release_held(&app.pool, &app.config.worker_id, why, &alone).await
+    if let Some(k) = &app.kube {
+        k.revoke_fences();
+    }
+    jobs::release_held(
+        &app.pool,
+        &app.config.worker_id,
+        why,
+        &alone,
+        app.adopt_secs() > 0,
+    )
+    .await
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
@@ -775,7 +812,10 @@ pub(crate) async fn keep_house(
             break;
         }
         keeper.progress();
-        match keeper.bounded(jobs::release_expired(&app.pool)).await {
+        match keeper
+            .bounded(jobs::release_expired(&app.pool, app.adopt_secs() > 0))
+            .await
+        {
             Some(Ok(n)) if n > 0 => {
                 tracing::info!(released = n, "released jobs whose lease ran out")
             }
@@ -818,6 +858,35 @@ pub(crate) async fn keep_house(
         }
         if last_reap.elapsed() >= REAP_INTERVAL {
             last_reap = std::time::Instant::now();
+            // Suspended runs nobody can take up any more go to the reaper (ADR 0053).
+            match keeper
+                .bounded(qed_core::db::runs::expire_suspended(
+                    &app.pool,
+                    app.adopt_secs(),
+                ))
+                .await
+            {
+                Some(Ok(n)) if n > 0 => {
+                    tracing::info!(abandoned = n, "abandoned suspended runs nobody took up");
+                    crate::metrics::runs_taken_up("expired", n);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "abandoning expired suspended runs failed")
+                }
+                None => tracing::warn!("abandoning expired suspended runs took too long"),
+            }
+            match keeper
+                .bounded(qed_core::db::runs::forget_journals(&app.pool))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "deleting the journals of ended runs failed")
+                }
+                None => tracing::warn!("deleting the journals of ended runs took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
@@ -848,9 +917,9 @@ pub(crate) async fn keep_house(
             if serve {
                 match keeper.bounded(clean_work_root(&app, started)).await {
                     Some(Ok(Some(left))) => left.log("an earlier worker"),
-                    Some(Ok(None)) => tracing::info!(
-                        "the last removal of what earlier workers left in the work root still runs"
-                    ),
+                    Some(Ok(None)) => {
+                        still_cleaning(&app.config.work_root);
+                    }
                     Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"),
                         "removing what earlier workers left in the work root failed"),
                     None => tracing::warn!(
@@ -1014,9 +1083,31 @@ pub async fn clean_work_root(
     ))
 }
 
-/// The work roots a removal runs in now.
-static CLEANING: std::sync::LazyLock<std::sync::Mutex<HashSet<std::path::PathBuf>>> =
-    std::sync::LazyLock::new(Default::default);
+/// How long a removal in the work root runs before housekeeping logs at warn that it still runs.
+/// Until it ends no other removal starts, and the volume fills.
+const CLEANING_TOO_LONG: Duration = Duration::from_secs(600);
+
+/// Housekeeping found the last removal in `root` still running: logged at info, and at warn with
+/// its age once it has run longer than [`CLEANING_TOO_LONG`]. Returns whether it warned.
+fn still_cleaning(root: &Path) -> bool {
+    let age = Cleaning::age(root).unwrap_or_default();
+    let too_long = age > CLEANING_TOO_LONG;
+    if too_long {
+        tracing::warn!(
+            seconds = age.as_secs(),
+            "the removal of what earlier workers left in the work root does not end; nothing \
+             else is removed there until it does"
+        );
+    } else {
+        tracing::info!("the last removal of what earlier workers left in the work root still runs");
+    }
+    too_long
+}
+
+/// The work roots a removal runs in now, with when it started.
+static CLEANING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A removal under way in a work root; it ends when dropped.
 struct Cleaning(std::path::PathBuf);
@@ -1025,9 +1116,17 @@ impl Cleaning {
     /// `None` while another removal runs in `root`.
     fn start(root: &Path) -> Option<Cleaning> {
         let mut roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
-        roots
-            .insert(root.to_path_buf())
-            .then(|| Cleaning(root.to_path_buf()))
+        if roots.contains_key(root) {
+            return None;
+        }
+        roots.insert(root.to_path_buf(), std::time::Instant::now());
+        Some(Cleaning(root.to_path_buf()))
+    }
+
+    /// How long the removal in `root` has run; `None` when none runs.
+    fn age(root: &Path) -> Option<Duration> {
+        let roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        roots.get(root).map(|started| started.elapsed())
     }
 }
 
@@ -1395,7 +1494,7 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(
-            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[])
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[], false)
                 .await
                 .unwrap(),
             4
@@ -1496,7 +1595,7 @@ mod tests {
         let _ = stop.send(true);
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
-        jobs::release_held(pool, &app.config.worker_id, "fixture stopped", &[])
+        jobs::release_held(pool, &app.config.worker_id, "fixture stopped", &[], false)
             .await
             .unwrap();
     }
@@ -2078,6 +2177,53 @@ mod tests {
         assert!(!work.join(format!("qed-run-{ended}")).exists());
     }
 
+    /// While a removal runs in the work root, as one housekeeping stopped waiting for does in its
+    /// thread, another removes nothing and returns `None`; the shutdown's clean then skips the
+    /// work root. Once the first ends, the next removes what is left.
+    #[tokio::test]
+    async fn cleaning_the_work_root_skips_while_a_removal_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        let ended: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'abandoned')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let work = &app.config.work_root;
+        std::fs::create_dir_all(work.join(format!("qed-run-{ended}/src"))).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+
+        let running = Cleaning::start(work).expect("no removal runs in a new work root");
+        assert!(Cleaning::start(work).is_none());
+        assert!(Cleaning::age(work).is_some());
+        assert_eq!(clean_work_root(&app, later).await.unwrap(), None);
+        assert!(work.join(format!("qed-run-{ended}/src")).exists());
+        // Housekeeping logs the removal at info, and at warn once it has run too long.
+        assert!(!still_cleaning(work));
+        if let Some(long_ago) =
+            std::time::Instant::now().checked_sub(CLEANING_TOO_LONG + Duration::from_secs(1))
+        {
+            CLEANING
+                .lock()
+                .unwrap()
+                .insert(work.to_path_buf(), long_ago);
+            assert!(still_cleaning(work));
+        }
+
+        drop(running);
+        assert_eq!(Cleaning::age(work), None);
+        let left = clean_work_root(&app, later).await.unwrap().unwrap();
+        assert_eq!(left.removed, 1);
+        assert!(!work.join(format!("qed-run-{ended}")).exists());
+        assert_eq!(Cleaning::age(work), None, "the removal ended");
+    }
+
     /// A job whose task panics goes back to the queue with what the panic said and uses its
     /// attempt, so that its lease ends now and its heartbeat stops; a job that always panics ends
     /// after its last attempt.
@@ -2117,7 +2263,7 @@ mod tests {
         );
         assert!(crate::metrics::task_panics("job") > panics);
         assert!(
-            !jobs::heartbeat(&pool, id, &app.config.worker_id, 120)
+            !jobs::heartbeat(&pool, id, &app.config.worker_id, None, 120)
                 .await
                 .unwrap(),
             "the lease is not renewed"
@@ -2236,7 +2382,7 @@ mod tests {
         let _ = cancel.send(true);
         house.abort();
         while loops.join_next().await.is_some() {}
-        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[])
+        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[], false)
             .await
             .unwrap();
         assert!(stamped.is_ok(), "housekeeping stamped no progress");
@@ -2350,13 +2496,6 @@ mod tests {
         assert!(health.check().healthy);
     }
 
-    static SIGNING_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
-        SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        futures::FutureExt::boxed(std::future::pending())
-    }
-
     fn signing_panics(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
         futures::FutureExt::boxed(async { panic!("the signing pass broke") })
     }
@@ -2365,6 +2504,14 @@ mod tests {
     /// pass starts beside it, though one is due on every pass.
     #[tokio::test]
     async fn a_hung_signing_pass_does_not_hold_housekeeping() {
+        // `Keeper::sign` is a function pointer, which captures nothing, so the count is a static
+        // that only this test sees.
+        static SIGNING_PASSES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+            SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(std::future::pending())
+        }
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;

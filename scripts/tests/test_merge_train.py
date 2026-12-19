@@ -80,6 +80,20 @@ class Train(unittest.TestCase):
         self.assertEqual(self.merges(), [])
         self.assertIn(["pr", "edit", "4", "-R", "stubbi/qed", "--remove-label", "ship"], self.edits())
 
+    def test_a_ship_label_run_is_not_one_of_the_checks(self):
+        # It only wakes the train: cancelled, failed in set-up or waiting for a fork's approval.
+        for status, conclusion in (("completed", "cancelled"), ("completed", "failure"),
+                                   ("completed", "action_required"), ("waiting", None), ("queued", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.s.state["runs"] = [
+                    workflow_run(1, "CI", HEAD, "pull_request", "2026-12-02T09:00:00Z"),
+                    workflow_run(2, "Ship label", HEAD, "pull_request", "2026-12-02T09:05:00Z",
+                                 status=status, conclusion=conclusion),
+                ]
+                self.train()
+                self.assertEqual(len(self.merges()), 1)
+                self.assertEqual(self.edits(), [])
+
     def test_takes_a_conflicting_pull_request_off_the_train(self):
         self.pr["mergeable"] = False
         self.train()

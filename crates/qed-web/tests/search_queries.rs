@@ -194,12 +194,19 @@ async fn suggestions_complete_searches_and_names() {
         "/api/v1/suggest?q=theorem%20t%20%3A%201%20%2B%201%20%3D%202",
     )
     .await;
+    // The link asks the statement search for the statement typed, under the name its form sends.
+    let link = v["statement_search"].as_str().unwrap_or_default();
+    let path = link
+        .find("/search?")
+        .map(|at| &link[at..])
+        .unwrap_or_default();
     assert!(
-        v["statement_search"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("mode=statement")
+        path.starts_with("/search?mode=statement&statement=theorem"),
+        "{link}"
     );
+    let r = a.get(path).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("theorem t : 1 + 1 = 2"), "{}", r.body);
     // Too little to go on, and unknown parameters.
     let v = json(&a, "/api/v1/suggest?q=q").await;
     assert!(qs(&v).is_empty() && theorems(&v).is_empty());

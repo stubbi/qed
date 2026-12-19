@@ -10,7 +10,8 @@ web and worker `QED_BASE_URL` to `https://qedsquare.com`.
       The configured canonical host never redirects to itself.
 - [ ] Serve `/api`, `/api/*` and `/mcp` directly on `qed.so` after cutover. Existing CLI
       clients reject redirects, and cross-origin redirects can remove authorization.
-      Keep MCP's explicit host checks and its stable `so.qed/qed` registry identity.
+      Keep MCP's explicit host checks and its stable `so.qed/qed` registry identity. (Superseded: the registry entry was published as
+      `com.qedsquare/qed` on 6 Dec 2026.)
 - [ ] Recognize the new public domain as production without depending on `QED_ENV`.
       Production rejects development fixtures and development signing keys.
 - [ ] Update public examples, CLI and DOI defaults, preview-image labels and the

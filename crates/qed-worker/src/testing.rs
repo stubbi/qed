@@ -57,6 +57,46 @@ fn environment(root: &Path) -> crate::config::Environments {
     crate::config::Environments::load(&env, false).unwrap()
 }
 
+/// A job of `kind` with `payload`, claimed by worker `w`, and claimed by it again once that
+/// claim's lease ran out and the lease expiry put the job back: the earlier claim and the later.
+pub async fn claimed_twice(
+    pool: &PgPool,
+    kind: &str,
+    payload: serde_json::Value,
+) -> (jobs::Job, jobs::Job) {
+    let id = jobs::enqueue(pool, jobs::NewJob::new(kind, payload))
+        .await
+        .unwrap();
+    let (kinds, classes) = ([kind.to_string()], ["M".to_string()]);
+    let earlier = jobs::claim(pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(earlier.id, id);
+    sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::release_expired(pool, false).await.unwrap(), 1);
+    let later = jobs::claim(pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(later.id, id);
+    assert_ne!(later.locked_at, earlier.locked_at);
+    (earlier, later)
+}
+
+/// The state of the job `id`.
+pub async fn job_state(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// An App of worker `w` on `pool` whose steps go to `executor`, with the Kubernetes executor
 /// `kube` when there is one, and the cost classes `classes` (`M=4`).
 pub fn app(

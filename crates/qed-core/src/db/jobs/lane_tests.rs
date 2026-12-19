@@ -250,7 +250,7 @@ async fn a_queued_check_is_announced() {
         .unwrap();
     assert_eq!(job.id, id);
     assert!(
-        crate::db::jobs::heartbeat(&pool, id, "w", 60)
+        crate::db::jobs::heartbeat(&pool, id, "w", job.locked_at, 60)
             .await
             .unwrap()
     );

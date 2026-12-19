@@ -10,7 +10,9 @@
 #    since, it is not tried again on its own. No record means publish.
 # 3. The commit is the merge of a pull request into main, and every workflow run on the pull
 #    request's head before the merge passed, with each job in REQUIRED_JOBS successful in
-#    REQUIRED_WORKFLOW. A CI run whose jobs were skipped tested nothing.
+#    REQUIRED_WORKFLOW. A CI run whose jobs were skipped tested nothing. Ship label
+#    (.github/workflows/ship-label.yaml) only wakes the merge train and checks nothing; its runs
+#    do not count.
 # 4. REQUIRED_WORKFLOW passed on the commit's exact tree. Pull request CI checks out GitHub's
 #    synthetic merge of the head onto main, and its job `tested <tree>` names that merge's tree
 #    once every other job passed. When it names this commit's tree, main did not move between that
@@ -163,6 +165,8 @@ echo "${SHA:0:7} is the merge of #$number (head ${head:0:7}, merged $merged_at).
 # The newest run of each workflow on the tested head, ignoring runs that started after the merge.
 runs="$(bash "$(dirname "${BASH_SOURCE[0]}")/workflow-runs.sh" "$REPO" "$head" pull_request "$merged_at")" ||
   fail "unable to read complete workflow runs for #$number"
+# A Ship label run that was cancelled, failed in set-up or waits for approval says nothing of the head.
+runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" || fail "unable to read the workflow runs for #$number"
 jq -r '.[] | "\(.conclusion // .status)\t\(.name)\t\(.html_url)"' <<<"$runs"
 
 jq -e --arg w "$REQUIRED_WORKFLOW" 'any(.[]; .name == $w)' <<<"$runs" >/dev/null ||

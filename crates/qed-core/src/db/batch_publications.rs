@@ -632,17 +632,26 @@ pub async fn begin_check(pool: &PgPool, id: Uuid, job: Uuid) -> anyhow::Result<B
 }
 
 /// Put job `job` back for `secs` without using an attempt: another job holds its source's check.
-/// False when the lease was lost.
-pub async fn defer_job(pool: &PgPool, job: Uuid, worker: &str, secs: i64) -> anyhow::Result<bool> {
+/// Only while it is `worker`'s under the claim of `locked_at` (`jobs::Job::locked_at`; `None`
+/// matches any); false otherwise, when the lease was lost.
+pub async fn defer_job(
+    pool: &PgPool,
+    job: Uuid,
+    worker: &str,
+    locked_at: Option<DateTime<Utc>>,
+    secs: i64,
+) -> anyhow::Result<bool> {
     Ok(sqlx::query(
         "update jobs set state = 'queued', attempts = greatest(attempts - 1, 0),
              run_after = now() + make_interval(secs => $3), locked_by = null, lease_expires_at = null,
              updated_at = now()
-         where id = $1 and locked_by = $2 and state = 'running'",
+         where id = $1 and locked_by = $2 and state = 'running'
+           and ($4::timestamptz is null or locked_at = $4)",
     )
     .bind(job)
     .bind(worker)
     .bind(secs as f64)
+    .bind(locked_at)
     .execute(pool)
     .await?
     .rows_affected()

@@ -91,16 +91,19 @@ fn normalize_resources(c: &mut Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn normalize_pod(mut spec: Value, actual_pod: bool) -> anyhow::Result<Value> {
+/// The Pod spec without the defaults the API server adds. With `profile`, it must have the exact
+/// cloud RuntimeClass, priority and offline security profile.
+fn normalize_pod(mut spec: Value, actual_pod: bool, profile: bool) -> anyhow::Result<Value> {
     ensure!(spec.is_object(), "strict dependency Pod spec missing");
     // These are the exact cloud RuntimeClass, priority and offline security profile. A later
     // cluster revision with a different default needs separate qualification, never a fallback.
     ensure!(
-        spec["runtimeClassName"] == "gvisor-qed"
-            && spec["priorityClassName"] == "qed-verify"
-            && spec["restartPolicy"] == "Never"
-            && spec["automountServiceAccountToken"] == false
-            && spec["enableServiceLinks"] == false,
+        !profile
+            || (spec["runtimeClassName"] == "gvisor-qed"
+                && spec["priorityClassName"] == "qed-verify"
+                && spec["restartPolicy"] == "Never"
+                && spec["automountServiceAccountToken"] == false
+                && spec["enableServiceLinks"] == false),
         "strict dependency Pod profile differs"
     );
     let node = spec
@@ -274,12 +277,16 @@ fn absent_or_empty(v: &Value, key: &str) -> bool {
     })
 }
 
-fn normalize_job(
+/// The Job spec without the defaults the API server adds, its generated selector and labels; its
+/// template's labels must be `expected_labels`. `admitted` for a Job as the API server stores it.
+/// With `profile`, its Pod must have the exact cloud profile ([`normalize_pod`]).
+pub(super) fn normalize_job(
     mut spec: Value,
     name: &str,
     uid: &str,
     expected_labels: &Value,
     admitted: bool,
+    profile: bool,
 ) -> anyhow::Result<Value> {
     ensure!(spec.is_object(), "strict dependency Job spec missing");
     if admitted {
@@ -345,7 +352,7 @@ fn normalize_job(
     let pod = template
         .get_mut("spec")
         .context("Job template Pod spec missing")?;
-    *pod = normalize_pod(std::mem::take(pod), false)?;
+    *pod = normalize_pod(std::mem::take(pod), false, profile)?;
     Ok(spec)
 }
 
@@ -410,7 +417,7 @@ impl Readback {
             StrictDependencyReadback::pinned_digest(&image).is_some(),
             "strict verifier image is not pinned"
         );
-        let expected = normalize_job(sent["spec"].clone(), &name, &uid, &labels, false)?;
+        let expected = normalize_job(sent["spec"].clone(), &name, &uid, &labels, false, true)?;
         let expected_pod = expected["template"]["spec"].clone();
         let mut r = Self {
             name,
@@ -460,6 +467,7 @@ impl Readback {
                 &self.name,
                 &self.uid,
                 &self.labels,
+                true,
                 true
             )? == self.expected,
             "strict dependency admitted Job spec differs"
@@ -525,7 +533,7 @@ impl Readback {
             "strict dependency Pod owner differs"
         );
         ensure!(
-            normalize_pod(raw["spec"].clone(), true)? == self.expected_pod,
+            normalize_pod(raw["spec"].clone(), true, true)? == self.expected_pod,
             "strict dependency actual Pod spec differs"
         );
         let identity = (name.to_string(), uid.to_string());

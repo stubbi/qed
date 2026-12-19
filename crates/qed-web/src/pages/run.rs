@@ -550,7 +550,8 @@ pub struct LiveUpdate {
     pub data: serde_json::Value,
 }
 
-/// Where a run stands now. `done` only once the run's state is no longer `running`.
+/// Where a run stands now. `done` only once the run's state is neither `running` nor
+/// `suspended`: a suspended run goes on once the next worker takes it up (ADR 0053).
 pub async fn live_update(db: &sqlx::PgPool, id: Uuid) -> Result<LiveUpdate, sqlx::Error> {
     let done = |data: serde_json::Value| LiveUpdate {
         event: "done",
@@ -563,7 +564,7 @@ pub async fn live_update(db: &sqlx::PgPool, id: Uuid) -> Result<LiveUpdate, sqlx
             None => done(serde_json::json!({})),
         });
     };
-    if run.state != "running" {
+    if run.state != "running" && run.state != "suspended" {
         let url = format!("/v/{}", run.verification_id.unwrap_or(run.id));
         let result = run.result.unwrap_or_else(|| "fault".into());
         return Ok(done(serde_json::json!({"result": result, "url": url})));

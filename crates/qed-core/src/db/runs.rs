@@ -1,5 +1,6 @@
 //! Runs while they happen: steps and their logs, written as they run.
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -7,15 +8,242 @@ use crate::run::{StepKind, StepRecord};
 
 /// The executor runs that are running, by id as text: verification runs, the roots of a library
 /// replay (ADR 0048), whose step Jobs and volumes are labelled with their run id too, and the
-/// running pair groups, whose volume is named after the group (ADR 0046). The worker's reaper
-/// keeps their Jobs and volumes, and its reading of the room counts them.
+/// running pair groups, whose volume is named after the group (ADR 0046). A suspended run and a
+/// root put back by a stop until `adopt_until` count too: the next worker may adopt their Jobs
+/// (ADR 0053). The worker's reaper keeps their Jobs and volumes, and its reading of the room
+/// counts them.
 pub const RUNNING_SQL: &str = "select id::text from runs where state = 'running'
+     union all select id::text from runs where state = 'suspended'
      union all select run_id::text from library_replays where state = 'running'
+     union all select run_id::text from library_replays
+         where adopt_until is not null and state = 'waiting' and adopt_until > now()
      union all select distinct run_group::text from jobs
          where state = 'running' and run_group is not null";
 
+/// A worker's claim of a job ([`super::jobs::Job::locked_at`]), under which it takes up or makes
+/// the job's run.
+#[derive(Debug, Clone, Copy)]
+pub struct Claim<'a> {
+    pub job: Uuid,
+    pub worker: &'a str,
+    pub locked_at: Option<DateTime<Utc>>,
+    /// How long a renewal of the job's lease lasts.
+    pub lease_secs: i64,
+}
+
+impl Claim<'_> {
+    /// Lock the job in `tx` and renew its lease, while it is still this claim's and its lease has
+    /// not run out ([`super::jobs::hold_lease`]). False when nothing may be made under the claim.
+    async fn hold(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> anyhow::Result<bool> {
+        super::jobs::hold_lease(tx, self.job, self.worker, self.locked_at, self.lease_secs).await
+    }
+}
+
+/// What [`take_up`] did with a suspended run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeUp {
+    /// Resumed: taken up this many times in all, this time included.
+    Resumed(i32),
+    /// Abandoned: suspended too long ago, or in another environment.
+    Abandoned,
+    /// Nothing changed: the claim no longer holds the job, or its lease ran out. That is a lost
+    /// lease: the lease expiry puts the job back.
+    Lost,
+}
+
+/// Take up the suspended run `run` that the job of `claim` names (ADR 0053), under that claim:
+/// resume it under its own id when it was suspended less than `window_secs` ago and its
+/// environment is `environment`, and abandon it otherwise. The job names it no more either way. A
+/// resumed run starts its live record again, since its steps are recorded again from the first.
+/// A run is made `running` only while the claim holds the job and its lease runs, so the lease
+/// expiry finds it if that lease runs out later.
+pub async fn take_up(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    run: Uuid,
+    environment: &str,
+    window_secs: i64,
+) -> anyhow::Result<TakeUp> {
+    let mut tx = pool.begin().await?;
+    if !claim.hold(&mut tx).await? {
+        return Ok(TakeUp::Lost);
+    }
+    let job = claim.job;
+    sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
+        .bind(job)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    let resumed: Option<i32> = sqlx::query_scalar(
+        "update runs set state = 'running', suspended_at = null, resumes = resumes + 1,
+                updated_at = now()
+         where id = $1 and job_id = $2 and state = 'suspended' and environment_id = $3
+           and suspended_at > now() - make_interval(secs => $4)
+         returning resumes",
+    )
+    .bind(run)
+    .bind(job)
+    .bind(environment)
+    .bind(window_secs as f64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if resumed.is_some() {
+        sqlx::query("delete from run_log_chunks where run_id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from run_steps where run_id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        abandon_suspended_in(&mut tx, run).await?;
+    }
+    tx.commit().await?;
+    Ok(resumed.map_or(TakeUp::Abandoned, TakeUp::Resumed))
+}
+
+/// Abandon the suspended run `run` that the job `job` names, which will not be taken up, and have
+/// the job name it no more (ADR 0053). Its Jobs and volume are then the reaper's. Abandoning needs
+/// no claim: it makes nothing run.
+pub async fn abandon_suspended(pool: &PgPool, job: Uuid, run: Uuid) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
+        .bind(job)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    abandon_suspended_in(&mut tx, run).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn abandon_suspended_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run: Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "update runs set state = 'abandoned', suspended_at = null, finished_at = now(),
+                updated_at = now()
+         where id = $1 and state = 'suspended'",
+    )
+    .bind(run)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Abandon the suspended runs nobody can take up any more (ADR 0053): suspended at least
+/// `window_secs` ago, or whose job no longer names them. Their Jobs and volumes are then the
+/// reaper's. Returns how many.
+pub async fn expire_suspended(pool: &PgPool, window_secs: i64) -> anyhow::Result<u64> {
+    let r = sqlx::query(
+        "update runs r set state = 'abandoned', suspended_at = null, finished_at = now(),
+                updated_at = now()
+         where r.state = 'suspended'
+           and (r.suspended_at is null
+                or r.suspended_at <= now() - make_interval(secs => $1)
+                or not exists (select 1 from jobs j where j.id = r.job_id and j.resume_run = r.id))",
+    )
+    .bind(window_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// The journal entry of an attempt of a step of `run` whose Job had the identity `identity_sha256`
+/// (ADR 0053, decision 5).
+pub async fn journal_entry(
+    pool: &PgPool,
+    run: Uuid,
+    identity_sha256: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(
+        "select entry from run_step_journal where run_id = $1 and identity_sha256 = $2",
+    )
+    .bind(run)
+    .bind(identity_sha256)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Record an attempt in the journal. An attempt with the same identity keeps its first entry: the
+/// same Job on the same inputs, which either may stand for.
+pub async fn journal(
+    pool: &PgPool,
+    run: Uuid,
+    identity_sha256: &str,
+    entry: &serde_json::Value,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into run_step_journal (run_id, identity_sha256, entry) values ($1, $2, $3)
+         on conflict (run_id, identity_sha256) do nothing",
+    )
+    .bind(run)
+    .bind(identity_sha256)
+    .bind(entry)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Delete the journal entries of runs that no longer run ([`RUNNING_SQL`]). Returns how many.
+pub async fn forget_journals(pool: &PgPool) -> anyhow::Result<u64> {
+    let r = sqlx::query(&format!(
+        "delete from run_step_journal j
+         where not exists (select 1 from ({RUNNING_SQL}) as running(id)
+                           where running.id = j.run_id::text)"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
+
 pub async fn create_run(
     pool: &PgPool,
+    id: Uuid,
+    candidate_id: Option<Uuid>,
+    job_id: Option<Uuid>,
+    kind: &str,
+    runner: &str,
+    environment_id: &str,
+) -> anyhow::Result<()> {
+    insert_run(pool, id, candidate_id, job_id, kind, runner, environment_id).await
+}
+
+/// Make the run `id` of the job of `claim`, under that claim: only while the claim holds the job
+/// and its lease runs, so the lease expiry finds the run if that lease runs out later (ADR 0053).
+/// False when the claim no longer holds the job or its lease ran out, and no run was made: that is
+/// a lost lease.
+pub async fn create_claimed_run(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    id: Uuid,
+    candidate_id: Option<Uuid>,
+    kind: &str,
+    runner: &str,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !claim.hold(&mut tx).await? {
+        return Ok(false);
+    }
+    insert_run(
+        &mut *tx,
+        id,
+        candidate_id,
+        Some(claim.job),
+        kind,
+        runner,
+        environment_id,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn insert_run<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
     id: Uuid,
     candidate_id: Option<Uuid>,
     job_id: Option<Uuid>,
@@ -33,7 +261,7 @@ pub async fn create_run(
     .bind(kind)
     .bind(runner)
     .bind(environment_id)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }
@@ -237,6 +465,31 @@ pub async fn abandon(pool: &PgPool, run: Uuid) -> anyhow::Result<()> {
         .bind(run)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// Abandon the running run `run` of `job` while the job is still running under the claim of
+/// `locked_at` (`jobs::Job::locked_at`; `None` abandons it as [`abandon`] does). A run taken up
+/// (ADR 0053) may be another claim's by now: one whose lease ran out leaves it as it is, to the
+/// claim that has it or to the lease reaper.
+pub async fn abandon_claimed(
+    pool: &PgPool,
+    run: Uuid,
+    job: Uuid,
+    locked_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "update runs set state = 'abandoned', finished_at = now(), updated_at = now()
+         where id = $1 and state = 'running'
+           and ($3::timestamptz is null
+                or exists (select 1 from jobs j where j.id = $2 and j.state = 'running'
+                             and j.locked_at = $3))",
+    )
+    .bind(run)
+    .bind(job)
+    .bind(locked_at)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use qed_core::read::statement::MAX_STATEMENT_BYTES;
 use qed_core::read::{
     self, fields, kernels, library_replay, log as qlog, registry, runs, search, stats, suggest,
     theorems, verifications,
@@ -802,8 +803,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             })
             .collect(),
         statement_search: crate::pages::search::looks_like_statement(trimmed).then(|| {
-            st.cfg
-                .url(&format!("/search?mode=statement&q={}", util::q(trimmed)))
+            st.cfg.url(&format!(
+                "/search?mode=statement&statement={}",
+                util::q(trimmed)
+            ))
         }),
     })
 }
@@ -1988,7 +1991,7 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
 #[derive(Deserialize, Default, JsonSchema)]
 pub struct FindBody {
     /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
-    #[schemars(length(max = 20000))]
+    #[schemars(length(max = MAX_STATEMENT_BYTES))]
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
@@ -2043,9 +2046,9 @@ pub async fn find_statement_json(
             "Send the SHA-256 of the exported type, as theorem records give it in type_sha256.",
         ));
     }
-    if statement.is_some_and(|s| s.len() > 20_000) {
+    if statement.is_some_and(|s| s.len() > MAX_STATEMENT_BYTES) {
         return Err(ApiError::bad_request(
-            "The statement is longer than 20,000 characters.",
+            format!("The statement is longer than {MAX_STATEMENT_BYTES} bytes."),
             "Send only the statement, without its proof.",
         ));
     }

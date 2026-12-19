@@ -200,6 +200,30 @@ pub struct KubernetesAttemptTiming {
     pub job_signal: Option<i32>,
     pub job_timed_out: Option<bool>,
     pub job_out_of_memory: Option<bool>,
+    /// Set when a worker that took up a stopped worker's run used this attempt instead of running
+    /// it again (ADR 0053). Its other fields are then those of the attempt as it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<AdoptedAttempt>,
+}
+
+/// Where an adopted attempt came from (ADR 0053).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AdoptedAttempt {
+    /// `journal`: the attempt had ended and its outputs were checked, and the worker that took up
+    /// the run restored them from the staging bucket against the journal's digests. `job`: its
+    /// step Job was still in the cluster, and the worker followed it to its end.
+    pub from: AdoptedFrom,
+    /// The step Job that ran the attempt.
+    pub job: String,
+    /// The SHA-256 of the Job's identity: its pod spec and deadline, and the digest of its inputs.
+    pub identity_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptedFrom {
+    Journal,
+    Job,
 }
 
 impl KubernetesAttemptTiming {

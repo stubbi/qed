@@ -491,7 +491,7 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
         modules: &root.modules,
         mode: rt.mode.as_str(),
     };
-    db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+    db::claim(&pool, &row, run_id, &app.config.worker_id, 60, 0)
         .await
         .unwrap()
         .unwrap();
@@ -503,10 +503,20 @@ async fn a_running_root_keeps_its_jobs_and_a_stopped_worker_puts_it_back() {
     let claim = db::Claim {
         attempt: 1,
         interruptions: 0,
+        run_id,
+        resumes: 0,
     };
-    run_root(&app, &rt, root, run_id, claim, cancel)
-        .await
-        .unwrap();
+    run_root(
+        &app,
+        &rt,
+        root,
+        run_id,
+        claim,
+        std::time::Instant::now(),
+        cancel,
+    )
+    .await
+    .unwrap();
     let rows = db::roots(
         &pool,
         &rt.identity.image_sha256,
@@ -557,7 +567,7 @@ async fn a_root_that_faults_for_good_lets_its_jobs_go_and_the_others_run() {
             modules: &root.modules,
             mode: rt.mode.as_str(),
         };
-        db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+        db::claim(&pool, &row, run_id, &app.config.worker_id, 60, 0)
             .await
             .unwrap()
             .unwrap();
@@ -689,7 +699,7 @@ async fn worker_restarts_during_a_root_do_not_end_the_replay() {
     for stopped in 0..db::MAX_ATTEMPTS {
         let worker = format!("stopped-{stopped}");
         assert!(
-            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60)
+            db::claim(&pool, &row, Uuid::new_v4(), &worker, 60, 0)
                 .await
                 .unwrap()
                 .is_some()
@@ -1173,15 +1183,23 @@ async fn a_record_counts_a_run_cut_off_by_a_stopping_worker() {
         mode: rt.mode.as_str(),
     };
     let run_id = Uuid::new_v4();
-    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60)
+    let claim = db::claim(&pool, &row, run_id, &app.config.worker_id, 60, 0)
         .await
         .unwrap()
         .unwrap();
     let (stop, cancel) = tokio::sync::watch::channel(false);
     stop.send(true).unwrap();
-    run_root(&app, &rt, root, run_id, claim, cancel)
-        .await
-        .unwrap();
+    run_root(
+        &app,
+        &rt,
+        root,
+        run_id,
+        claim,
+        std::time::Instant::now(),
+        cancel,
+    )
+    .await
+    .unwrap();
     let state: String = sqlx::query_scalar("select state from library_replays where root = $1")
         .bind(&root.root)
         .fetch_one(&pool)

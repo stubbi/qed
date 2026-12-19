@@ -1,18 +1,22 @@
 # Merges pull requests labelled `ship` one at a time once every check on their head is green, and
 # labels pull requests that conflict with main (scripts/merge-train.sh). It squashes; the label
 # `merge-commit` keeps the commits. It runs on every event that can change what it would do: a
-# pull request is labelled `ship`, a `ship` pull request is marked ready or gets a new head, a
-# check workflow finishes, or main moves. A schedule every six hours catches up after a missed event. Each
-# run takes every `ship` pull request, so a run started by any one event serves them all. The
-# account's Actions minutes are shared (docs/deployment.md, "Actions minutes"); a run every ten
-# minutes cost 4,320 of them in 30 days. Mark a draft ready first: the train skips drafts.
+# check workflow finishes, among them Ship label when a pull request is labelled `ship` or a `ship`
+# pull request is marked ready (ship-label.yaml), or main moves. A new head of a pull request
+# starts CI, whose end starts the train. A pull request that conflicts with main gets no
+# pull_request run, so its `ship` label starts nothing; the train labels it `conflict` when main
+# moves or at the next schedule. A schedule every six hours catches up after a missed
+# event. Each run takes every `ship` pull request, so a run started by any one event serves them
+# all. The account's Actions minutes are shared (docs/deployment.md, "Actions minutes"); a run
+# every ten minutes cost 4,320 of them in 30 days. Mark a draft ready first: the train skips drafts.
+#
+# It has no pull_request_target trigger. GitHub blocks that event in public repositories unless an
+# Actions event policy allows it, and every such run ended in startup_failure.
 name: Merge train
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
-    types: [labeled, ready_for_review, synchronize]
-  workflow_run: # zizmor: ignore[dangerous-triggers] as above: main's script, the API only.
-    workflows: [CI, CLI archives, Mirror images]
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
+    workflows: [CI, CLI archives, Mirror images, Ship label]
     types: [completed]
   push:
     branches: [main]
@@ -22,11 +26,6 @@ on:
 
 permissions: {}
 
-# One step at a time: two runs could merge two pull requests against the same main.
-concurrency:
-  group: merge-train
-  cancel-in-progress: false
-
 env:
   # The rule of scripts/check-merged-pr.sh: every job of CI succeeded on the head.
   REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
@@ -34,12 +33,19 @@ env:
 jobs:
   train:
     name: Merge train
+    # A Ship label run that did not succeed was another label: it has nothing for the train.
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name != 'pull_request_target' || github.event.label.name == 'ship' ||
-       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship')))
+      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'Ship label' ||
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # One step at a time: two runs could merge two pull requests against the same main. GitHub
+    # keeps one waiting member of a group and cancels it for a newer one. On the job, a run whose
+    # condition above is false never joins the group, so it cannot cancel a waiting step.
+    concurrency:
+      group: merge-train
+      cancel-in-progress: false
     # Admits main only and holds the ID and key of the merge train App, which is installed on
     # stubbi/qed alone (docs/deployment.md, "Owner steps"), so a workflow on another branch or in
     # another repository cannot mint its token. The token is scoped to this repository.

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 IMAGES = ".github/workflows/images.yaml"
 CI = ".github/workflows/ci.yaml"
 TRAIN = ".github/workflows/merge-train.yaml"
+SHIP = ".github/workflows/ship-label.yaml"
 GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
@@ -112,11 +113,25 @@ MUTATIONS = [
      "    - cron: '41 */6 * * *'\n", "    - cron: '*/10 * * * *'\n", "test_actions_budget"),
     ("the production check runs twice an hour again", ".github/workflows/production-check.yaml",
      "    - cron: '7 */2 * * *'\n", "    - cron: '7,37 * * * *'\n", "test_actions_budget"),
-    ("the train no longer starts when a draft is marked ready", TRAIN,
-     "types: [labeled, ready_for_review, synchronize]", "types: [labeled, synchronize]", "test_pipeline"),
+    ("the train no longer starts when a draft is marked ready", SHIP,
+     "types: [labeled, ready_for_review]", "types: [labeled]", "test_pipeline"),
     ("the train skips a ship pull request that gets a new head", TRAIN,
-     " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
-     "", "test_pipeline"),
+     "workflows: [CI, CLI archives,", "workflows: [CLI archives,", "test_pipeline"),
+    # The merge train starts from its label
+    ("a ship label no longer wakes the train", TRAIN, "Mirror images, Ship label]", "Mirror images]",
+     "test_pipeline"),
+    ("the train listens to pull_request_target again", TRAIN,
+     "on:\n  workflow_run:", "on:\n  pull_request_target:\n    types: [labeled]\n  workflow_run:", "test_pipeline"),
+    ("the train runs after a Ship label run for another label", TRAIN,
+     "github.event.workflow_run.conclusion == 'success'", "true", "test_pipeline"),
+    ("the relay wakes the train for any label", SHIP,
+     "github.event.label.name == 'ship' ||", "github.event.label.name != '' ||", "test_pipeline"),
+    ("the relay runs with a token that may write", SHIP,
+     "    timeout-minutes: 2\n    permissions: {}\n", "    timeout-minutes: 2\n    permissions:\n      contents: write\n",
+     "test_pipeline"),
+    ("a train run that is skipped cancels a waiting step", TRAIN,
+     "permissions: {}\n\nenv:", "permissions: {}\n\nconcurrency:\n  group: merge-train\n  cancel-in-progress: false\n\nenv:",
+     "test_pipeline"),
     # Images
     ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
      "COPY --from=environments /opt/qed/environments /opt/qed/environments",
@@ -499,7 +514,14 @@ MUTATIONS = [
     ("the rerun reruns a later attempt", "scripts/rerun-ci.sh",
      'if [[ "$(field .run_attempt)" == 1 ]]; then', "if true; then", "test_rerun_ci"),
     ("the rerun starts Images twice", "scripts/rerun-ci.sh",
-     'and .created_at >= \\"$ended\\" and', "and", "test_rerun_ci"),
+     '(.created_at >= \\"$ended\\" or', "(true or", "test_rerun_ci"),
+    ("the rerun starts Images beside one that is queued or running", "scripts/rerun-ci.sh",
+     '(.created_at >= \\"$ended\\" or .status != \\"completed\\")', '.created_at >= \\"$ended\\"', "test_rerun_ci"),
+    ("the rerun cancels CI on a newer commit of main", "scripts/rerun-ci.sh",
+     '  if [[ "$tip" != "$SHA" ]]; then\n    say "$BASE moved on to ${tip:0:7}, so CI',
+     '  if false; then\n    say "$BASE moved on to ${tip:0:7}, so CI', "test_rerun_ci"),
+    ("the gate reruns CI when a job was cancelled before its first step", GATE,
+     'def in_setup: .conclusion == "failure" and', "def in_setup: true and", "test_check_merged_pr"),
     ("a publish job's second gate asks for a rerun", IMAGES,
      "      - name: Check again inside the concurrency group\n        id: gate\n        env:\n",
      '      - name: Check again inside the concurrency group\n        id: gate\n        env:\n          RERUN_SETUP_FAILURES: "true"\n',
@@ -508,6 +530,9 @@ MUTATIONS = [
     ("CI pulls Postgres from ECR Public", CI,
      "image: ghcr.io/stubbi/qed-mirror/postgres:", "image: public.ecr.aws/docker/library/postgres:", "test_mirror_images"),
     ("CI pulls Postgres without its token", CI, "          password: ${{ github.token }}\n", "", "test_mirror_images"),
+    ("the step memory run pulls the verifier image anonymously", ".github/workflows/step-memory.yaml",
+     '        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"\n',
+     "        run: true\n", "test_mirror_images"),
     ("BuildKit comes from Docker Hub", "scripts/install-ci-tools.sh",
      "BUILDKIT_IMAGE=ghcr.io/stubbi/qed-mirror/moby/buildkit:", "BUILDKIT_IMAGE=moby/buildkit:", "test_mirror_images"),
     ("a base image comes from ECR Public", "deploy/verify/Dockerfile",
@@ -526,6 +551,13 @@ MUTATIONS = [
      "    echo green\n  else\n    echo pending", "    echo green\n  else\n    echo green", "test_merge_train"),
     ("the merge train merges with a failed check", "scripts/merge-train.sh",
      '    completed/*) bad+=("$name") ;;\n', "", "test_merge_train"),
+    ("the merge train takes a pull request off for its Ship label run", "scripts/merge-train.sh",
+     """  runs="$(jq --arg relay "$RELAY_WORKFLOW" '[.[] | select(.name != $relay)]' <<<"$runs")" || return\n""",
+     "", "test_merge_train"),
+    ("the gate refuses a merge for its Ship label run", GATE,
+     """runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" ||""", "true ||", "test_check_merged_pr"),
+    ("ship.sh labels a pull request that conflicts with main", "scripts/ship.sh",
+     '[[ "$mergeable" != false ]] ||', "true ||", "test_ship"),
     # Production check
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),

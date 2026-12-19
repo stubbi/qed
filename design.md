@@ -29,6 +29,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Status in lists | Approved | One square and the status word; the re-check date on hover |
 | Provenance on hover | Approved | No visible labels such as "author's docstring"; the source is named on hover |
 | Corner radii | Approved | 2 px for controls, 3 px for containers |
+| Design system | Approved | One set of tokens, radii, control sizes, page heads and patterns for every page; see [Design system](#design-system) |
 | Tabs | Approved | One tab style: the active tab in weight 600 with a 2 px accent underline, inactive tabs muted |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
@@ -242,12 +243,15 @@ use the hashed asset URLs. A public contact address can be set with `QED_PRESS_E
 | Header mark | QED and square | `/` |
 | Header | Explore | `/explore` |
 | Header | Connect your agent | `/connect` |
-| Header | Sign in | `/auth` |
+| Header | Sign in | `/auth`; once signed in, **@handle** to the profile |
+| Header, signed in | New proof | `/workspace` |
+| Header, interior pages | The search field | `/explore`; below 600 px a search icon |
 | Footer | About | `/about` |
 | Footer | Learn | `/learn`, which leads to the course |
 | Footer | GitHub | The configured QED repository URL |
 
-Use plain text links. Keep the header quiet and aligned with the mark.
+Use plain text links. Keep the header quiet and aligned with the mark. The link of the current
+section, in the header or the footer, is underlined in ink and carries `aria-current="page"`.
 The home footer contains About, Learn and GitHub; the document footer adds Press. Keep it within the same viewport as the hero, aligned
 to the side gutter. The lower corner pause action is an accessibility control, separate from
 footer navigation.
@@ -314,6 +318,115 @@ Typography, spacing and control treatments must be reviewed at 390 and 1280 pixe
 Check text against the brightest moving regions and with keyboard focus visible.
 Follow WCAG 2.2 AA and the plain writing rules in [AGENTS.md](AGENTS.md).
 
+## Design system
+
+Every page outside the copper hero is built from the parts below. A new page or component reuses
+them. When nothing fits, the new part is added here, with its tokens, in the same change. The
+landing, the profile, the signed-in home and the record pages are the reference for anything this
+section does not settle.
+
+### Colour tokens
+
+Colours are custom properties of `:root` and of the document shell `.qd`. Rules use the variable,
+never the value. The hero keeps its own scoped `--qs-*` values. Older names in `:root` hold the same values as the shell's:
+`--paper` is `--qa-paper`, `--ink-3` and `--line` are `--qa-muted`, `--accent` is `--qa-focus`.
+New rules use the names below.
+The avatar discs and the activity grid are palettes of their own and may share a value with a token.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--qa-paper` | `#10100f` | Page |
+| `--qa-surface` | `#191917` | Fields, hover fill of outlined controls, boxed statements |
+| `--card` | `#151514` | Cards, notes, empty states, the video frame, badges |
+| `--code-bg` | `#1e1e1c` | Code blocks, Lean statements, logs, inline code |
+| `--qa-ink` | `#f5f3ed` | Titles, names, values |
+| `--qa-body` | `#c6c4bd` | Paragraphs, options, secondary links |
+| `--qa-muted` | `#a6a49c` | Labels, counts, captions, dates |
+| `--qa-rule` | `#343430` | Dividers, list rules, tab baseline |
+| `--card-line` | `#2a2a27` | Card border |
+| `--control-line` | `#45443f` | Tags, chips, notes, card hover border |
+| `--control` | `#69675f` | Borders of buttons and fields; 3:1 against the page |
+| `--light`, `--light-ink` | `#f3f0e8`, `#201d18` | Search fields, primary actions, chosen tags; hover `#fff` |
+| `--qa-focus` (accent) | `#e6c18e` | Focus ring, active tab, conditional status, error border |
+| `--good`, `--bad`, `--warn` | `#b5d6b2`, `#f1b5a9`, `#e6c18e` | Verdict and result words and marks |
+| `--hl` | `rgba(230,193,142,.3)` | Marked query words, the targeted log line |
+
+### Shape
+
+| Radius | Use |
+| --- | --- |
+| 0 | The square, in every use |
+| 2 px | Controls: buttons, fields, tags, chips, pills, code blocks, the header search, the focus ring |
+| 3 px | Containers: cards, boxes, notes, notices, menus and suggestion lists, the hero and main search fields, which hold a button |
+| 50 % | Avatars and the cells of the activity grid |
+
+No other radius, and no fully rounded pill or counter. Separation comes from 1 px rules and
+borders. Shadows mark only what floats above the page: the light search fields, every suggestion
+list, and Learn's corner player.
+
+### Controls
+
+| Size | Height | Use |
+| --- | --- | --- |
+| Compact | 32 px | Tags, filter chips, tools inside a section (copy, find in log) |
+| Side | 36 px | Actions in the profile's side column: Follow, Edit profile; full width there |
+| Default | 44 px | Every other button and field, and links styled as buttons such as **More results** |
+| Header field | 30 px | The header search, the one control smaller than 32 px, with a 44 px row around it |
+| Large | 48 px | The one primary action of a form or page (Sign in, Verify privately, Reply, the press kit, back to top), and the fields of the narrow sign-in and settings column |
+
+A primary action is light: `--light` with `--light-ink`, weight 600, hover `#fff`. Every other
+button is outlined: transparent, a 1 px `--control` border, ink text, weight 600, hover
+`--qa-surface`. A page has at most one primary action in view. A toggled control such as
+**Following** keeps its outline and takes an ink border. Fields are `--qa-surface` with a
+`--control` border and 16 px text, so phones do not zoom. Fields for Lean source are the
+exception: 14 px JetBrains Mono, as code reads elsewhere, and Learn's proof fields keep their
+border inside the ring. On focus the border clears and the 2 px
+accent ring shows. No target is smaller than 24 px; a control standing on its own is 44 px.
+
+### Focus and hover
+
+The focus ring is 2 px in the accent, 3 px from controls and links in lists, 2 px from fields,
+inside the tab for tabs. Hover underlines text links, fills outlined controls with
+`--qa-surface`, turns light ones `#fff`, and brightens a card's border to `--control-line`.
+
+### Page heads
+
+| Kind | Pages | Head |
+| --- | --- | --- |
+| Display document | About, Connect your agent, Press | A label when it adds a fact (Connect shows its date; Press has none), title `clamp(40px, 5.3vw, 68px)`, lead 21 px; 86 px above and 89 px below, 55 and 45 px on phones |
+| Interior page | Workspace, statement search, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
+| Record | Theorem, run, published proof, proof graph | Owner and repository as the label, the name in JetBrains Mono `clamp(22px, 3vw, 34px)`, the evidence line |
+| Identity column | Profiles, their lists, the signed-in home | No page title; the name in the side column at 26 px |
+| Course | Learn | As [Learn](#learn) records |
+
+The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
+
+### Sections, lists and boxes
+
+- Section headings: 20 px, weight 600, under a 1 px rule, on record, interior and settings pages.
+  Panels of the profile and the home use 16 px, and their small column headings 13 px muted.
+  Display documents use `clamp(26px, 2.6vw, 34px)`.
+- Lists are rows divided by 1 px `--qa-rule` rules, with no box. A boxed list (the home's columns)
+  uses `--qa-surface`, a `--qa-rule` border and 3 px.
+- Tabs: 44 px tall, 14 px, weight 600; inactive in muted ink, the active one in ink with a 2 px
+  accent underline, on a 1 px rule. Each tab has its own address.
+- Filter tags and chips are compact controls: 32 px, 13 px text, a `--control-line` border, 2 px
+  radius; a chosen tag is light.
+- Labels that only state a fact (**Claimed**, **Not claimed yet**, a course's facts) are 12 to
+  13 px text in a 2 px box with a `--control-line` border; **Claimed** is light. A fixture's label
+  takes the warning colour for its border and words.
+- Notices: an error or a step that needs attention is a 3 px box with a 1 px accent border; a
+  note in the flow of a record has a 2 px accent bar on the left.
+- Disclosures fold secondary material under `details` with a plus sign that becomes a minus.
+- Empty states lead with the outlined square at 10 px with a 1.5 px border.
+
+### Squares
+
+The square follows [AGENTS.md](AGENTS.md#brand). The mark's square is 11 px after the 28 px
+wordmark. Status in a list is one 8 px square with the status word. The kernel strip appears only
+on run pages and the run detail of a theorem. Learn's progress squares and the certificate badge
+are the only other uses.
+
 ## Explore
 
 `/explore` is the page behind the header link. Browsing and search are one page: an empty query
@@ -326,7 +439,7 @@ gutters.
 
 | Area | Rule |
 | --- | --- |
-| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's warm light surface and dark Search action, with a 2 px radius. Placeholder **Search theorems**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
+| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's warm light surface and dark Search action, with a 3 px radius. Placeholder **Search theorems**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
 | Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
 | Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
 | Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |
@@ -399,8 +512,8 @@ suggestions open under it at every size. Pressing `/` outside a text field focus
 | Size | Where | Rule |
 | --- | --- | --- |
 | Hero | The copper home | The hero's surface and Search action. The suggestion box matches the explore list. The field has no `required`, so an empty search opens `/explore`. This keeps the page within its 16,384-byte budget. |
-| Main | Explore, the signed-in home | 60 px tall, 56 px below 760 px; 2 px radius |
-| Header | Every other page | 30 px tall, at most 320 px wide, with a `/` key hint. Below 600 px it becomes a search icon that links to `/explore`. |
+| Main | Explore, the signed-in home | 60 px tall, 56 px below 760 px; 3 px radius, as the hero's |
+| Header | Every other page | 30 px tall, at most 320 px wide, 2 px radius, with a `/` key hint. Below 600 px it becomes a search icon that links to `/explore`. |
 
 Theorem suggestions name the project and show the use count, with the typed part marked.
 
@@ -415,17 +528,9 @@ conclusion in full ink. Then the project as owner and repository, field, module 
 Query words are marked where a word or a part of a Lean name starts. For a query, published QED
 proofs that match come first in their own box, **Published on QED**.
 
-| Token | Value | Use |
-| --- | --- | --- |
-| Page | `#10100f` | Surface |
-| Card | `#151514`, border `#2a2a27`, hover border `#45443f`, radius 3 px | Result card |
-| Statement | `#1e1e1c`, radius 2 px | Lean statement block |
-| Rule | `#343430` | Dividers, tab baseline |
-| Control border | `#45443f` | Tags, chips |
-| Body | `#c6c4bd` | Docstring, options |
-| Muted | `#a6a49c` | Counts, captions, hypotheses |
-| Match | `rgba(230,193,142,.3)` | Marked query words |
-| Conditional | `#e6c18e` | Conditional status and reason |
+The card uses the [design system](#design-system)'s tokens: `--card` with a `--card-line`
+border that turns `--control-line` on hover, the statement on `--code-bg`, hypotheses in muted
+ink, marked query words in `--hl`, and the conditional status and reason in the accent.
 
 ### Empty states
 
@@ -470,6 +575,18 @@ of the last check), **Pinned** results, the activity grid and **Recent activity*
 round cells, never the square. At 390 px the avatar is 96 px beside the name, two numbers show,
 and the grid is hidden.
 
+The Certificates tab shows only when the account holds a certificate; otherwise its address
+returns 404. Counts are exact up to 10,000 and then read **more than 10,000**. **Last checked by
+QED** is the latest finished run of any outcome. Without a picture the avatar is the person's
+initials on one of five coloured discs, chosen from the login, the same on the profile, in lists,
+in the feed and in Settings. A picture someone removed stays removed; signing in with GitHub does
+not restore it. GitHub pictures of unclaimed owners load under a fetch budget, so some show
+initials first. Pinned results are chosen on their own Settings page, `/settings/pins`. An
+account whose handle became reserved for a GitHub owner is offered a rename in Settings.
+
+**Follow** is an outlined 36 px control in the side column. Once followed it reads **Following**
+and its border turns to the ink colour; it never fills, so its words keep their contrast.
+
 An owner nobody claimed shows the GitHub avatar, the login and **Not claimed yet** with a link to
 sign in with GitHub. It has no biography, pins or edit action. A profile with no verified result
 is not indexed and is not in the sitemap. QED has no pages for projects as such.
@@ -501,6 +618,10 @@ follows nobody opens on New across QED. On the right, the registry: the verified
 to follow** with **Follow** or **Follow back**, **Most used in 30 days** and **Fields**. Below 768
 px the columns stack: search, your projects and runs in a row that scrolls sideways, the feed, the
 registry. When signed in, the mark leads to Home.
+
+A feed entry names QED as the one that verifies: **{n} new results verified in owner/repo**, never
+the owner as the subject. A re-check shows the run's outcome and Lean version and links the run;
+it does not list which results changed.
 
 ## Discussions and forks
 

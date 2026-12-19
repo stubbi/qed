@@ -956,19 +956,77 @@ is open in stubbi/qed#177.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
-an attempt: queued at once, their runs abandoned, their candidates queued with the reason `the
-worker stopped before the run ended; the run starts again` (`jobs::release_held`). Last, it deletes
-those runs' Jobs and volumes, so that the next worker finds the quota free.
+an attempt: queued at once, their candidates queued with the reason `the worker stopped before the
+run ended; the run starts again` (`jobs::release_held`). Their runs are suspended, and keep their
+step Jobs and volumes for the next worker ("Taking up a run"). With `QED_ADOPT_SECS` at 0, or for a
+pair group, the runs are abandoned instead, and the worker deletes their Jobs and volumes so that
+the next worker finds the quota free.
 
 A worker that dies without SIGTERM (out of memory, a failed liveness probe, a node that goes away)
 leaves its jobs to the lease expiry: the next worker's housekeeping queues each again at once,
-abandons its run and queues its candidate with the reason `the worker stopped renewing its lease`
-(`jobs::release_expired`). A run cut off either way is an interruption, counted in
+suspends its run as above, or abandons it, and queues its candidate with the reason `the worker
+stopped renewing its lease` (`jobs::release_expired`). A run cut off either way is an interruption, counted in
 `jobs.interruptions`. It says nothing about the job, so the job keeps the attempt it was claimed
 for, stays on its first attempt, and may join a pair group again. A crash can be the run's own
 doing, though: once a job has used its 20 interruptions (`jobs::MAX_INTERRUPTIONS`), each lease
-expiry uses an attempt, so a job that kills its worker ends `failed`, and its candidate a `fault`,
-after 25 runs with the default five attempts. A stop the worker was told of never uses an attempt.
+expiry uses an attempt and abandons the run, as each attempt is a run of its own, so a job that
+kills its worker ends `failed`, and its candidate a `fault`, after 25 runs with the default five
+attempts. A stop the worker was told of never uses an attempt.
+
+**Taking up a run** (ADR 0053). A queued job whose run is suspended is claimed before the others of
+its class, interactive checks included, within the verify budget. A resumed check may take a run
+held for checks; a resumed batch run counts as batch work, and waits while batch work holds its
+part of the room ("Room held for checks"). Its lease is renewed from the
+claim on. Its claim takes the run up under the same id when the run was suspended less than
+`QED_ADOPT_SECS` ago and its environment is the job's; otherwise the run is abandoned and the job
+runs under a new one. The worker lists the run's Jobs by their `qed.so/run` label. It keeps the
+step Jobs whose identity, computed again from the Job's own spec as the API server stores it,
+equals the one the Job's annotation names, and whose pod, owned by the Job's UID, has a node. It
+deletes the rest, the copies among them. Then the pipeline runs from its first step, in an empty
+run directory, as for a new run. Nothing a step decides is taken from the earlier worker. For each
+attempt the worker computes the identity its step Job would have: the SHA-256 of the Job's spec
+without what the API server adds, its placement and its time to live, with the step directory
+numbered 0 (image, command, environment, mounts, resources, deadline, sandbox), and of the digest
+of every file the step mounts as it is in the run directory (name, size, mode and SHA-256). It uses
+what the earlier worker left only when the identities are equal, so the attempt is the one a fresh
+run would make:
+
+- **The journal.** An attempt whose Job ended, whose outputs the worker copied back and checked,
+  and whose log is at most 16 MiB is in `run_step_journal` before its Job is deleted, with how
+  its pod ended as the API server said, which the next worker reads with its own code, and the
+  digests of its log and of its copy back's index. The archive and the log stay in the staging
+  bucket. A worker that takes the run up reads both back, checks them against those digests, and
+  puts the outputs in the run directory as the copy back would have; when either does not check
+  out, the attempt runs again. A run goes on past a step only once that step's Job is deleted, so
+  a Job that the next worker finds is one whose step still held its paths: no later step changed
+  what it read or wrote.
+- **A step Job that still runs** (or ended while no worker ran) is followed to its end, and its
+  outputs are copied back and checked as for any step. When it cannot be followed, or failed in
+  the sandbox, it is deleted and the attempt runs again, after its paths are copied onto the volume
+  again.
+
+Every other Job of the run that writes a path a step uses, or reads a path the step writes, is
+deleted before the step copies anything onto its paths. One that only reads what the step reads
+stays, and the step's copy waits until its pod ended. Until a step copies its paths, what the
+volume holds there counts as unknown: its first copy clears them. A counted replay retry (whose deadline is set when it is submitted), a strict
+dependency readback, a step of a pair group and the local executor have no identity, so they always
+run again. A worker that may have lost a lease makes no Job, copy or deletion for its run once the lease,
+less a margin of a quarter of it and at most 10 seconds, passed since its last renewal or its
+claim, so two workers never work on one volume. Each claim of a job has its own mark
+(`jobs.locked_at`): a renewal, a record, a completion, a failure, a wait for room and an abandon
+hold only under it, so a claim whose lease ran out writes nothing once the job was claimed again.
+A run is taken up or made only while its claim holds the job and its lease runs on the database's
+clock, so the lease expiry finds every run that is running. On one worker a run's fence is one
+task's from before it makes the run's directory until after it removed it: a later claim of the
+same job on that worker cannot take the run up meanwhile, and one task's steps and end use and
+delete only what that task made. The
+trust boundary is unchanged: an adopted attempt gives the trusted side the exit code, the files
+it hashes and the log that a fresh attempt on the same inputs would give, and the pipeline judges
+them as it would.
+
+A library replay root put back by a stop keeps its run id until `QED_ADOPT_SECS` after the stop
+(`library_replays.adopt_until`), or for as long after its lease ran out, and its next claim takes
+it up the same way.
 
 The worker renews a job's lease from the start of its run until the transaction that records the
 run commits, or until the job is back in the queue, so a slow end of a run (the executor's
@@ -1853,8 +1911,8 @@ whole library at a tag). Workers take classes by configuration (`QED_CLASSES=S=2
 with one loop per positive class. A class with zero slots or omitted from the configuration
 is parked. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
-again and the run it left behind is marked abandoned in the same statement; the first 20 times
-that uses no attempt ("When the worker stops"). Verify jobs are leased
+again and the run it left behind is marked suspended or abandoned in the same statement; the
+first 20 times that uses no attempt ("When the worker stops"). Verify jobs are leased
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
 
@@ -1874,6 +1932,9 @@ Two bands of interactive work, each first in, first out:
 | -100 (`jobs::INTERACTIVE_PRIORITY`) | a sender's jobs within their share | `native::enqueue`, `learn::submit` |
 | -50 (`jobs::OVERFLOW_PRIORITY`) | a sender's jobs past their share | the same |
 | 0 and more | batch work | the registry, sweeps, batches, operators |
+
+A job that takes up a suspended run ("Taking up a run") goes before both bands and on batch work's
+turn too, within the verify budget: its run already holds its memory and its volume.
 
 A share is how many interactive verify jobs one sender may have queued or running at -100: three
 for a draft's owner (`native::OWNER_SHARE`), two for a learner, guests included
@@ -1971,7 +2032,9 @@ its verdict 2.6 ms after; a course check's stream its claim 21 ms after
 runs the room leaves after the library replay are held for checks: a batch verify job is claimed
 only while fewer than the room less the held runs batch verify runs run
 (`jobs::claim_within_reserving`, `jobs::claim_elastic_reserving`). Checks still take any free run,
-held or not, by the rules of "Interactive checks"; 0 is those rules unchanged. While the rest of
+held or not, by the rules of "Interactive checks"; 0 is those rules unchanged. A job that takes up a
+suspended run (ADR 0053) goes before every other job whenever there is room for it: a check in
+any free run, a batch run only within batch work's part, so a held run stays free for a check. While the rest of
 the room is full, a claim takes a check alone, along the partial index `jobs_interactive_ready`
 (15 shared blocks to choose it beside 100,000 queued batch jobs and 100,000 ended checks). With two
 of five runs held and batch work in the other three, two checks were claimed a median of 9 to 10 ms

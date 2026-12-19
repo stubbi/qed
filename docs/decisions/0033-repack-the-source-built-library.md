@@ -85,3 +85,4 @@ library workspace hash and the compiled linked module's hash were unchanged thro
 no-build check. The trial took 59.4 s, with a cgroup peak of 1.78 GB (1,778,503,680 bytes). This
 covers the library extracted and bound read-only on a hosted runner. Mounting the image as a
 Kubernetes image volume, and the general registry delivery path, need their own qualification.
+Production gVisor qualification in the cluster remains outstanding.

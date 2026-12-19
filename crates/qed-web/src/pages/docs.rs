@@ -64,6 +64,16 @@ pub struct ConnectPage {
     pub entries: String,
     /// Where to ask for a witness key to be registered.
     pub register: String,
+    /// When the page last changed, as shown and as ISO 8601: the JSON-LD's `dateModified`.
+    pub modified: (String, &'static str),
+}
+
+/// `DOCS_MODIFIED` as the site writes dates, `6 Dec 2026`.
+fn modified_text() -> String {
+    chrono::NaiveDate::parse_from_str(DOCS_MODIFIED, "%Y-%m-%d").map_or_else(
+        |_| DOCS_MODIFIED.to_owned(),
+        |d| d.format("%-d %b %Y").to_string(),
+    )
 }
 
 /// Where a witness asks QED's operators to register a key: the issue form of QED's repository.
@@ -157,6 +167,7 @@ pub async fn connect(State(st): State<Shared>) -> Response {
             listed: util::n(listed),
             entries: util::n(c.log_entries),
             register: witness_registration(&st.cfg),
+            modified: (modified_text(), DOCS_MODIFIED),
         },
         None,
     )
@@ -208,4 +219,14 @@ pub async fn page_markdown(
         &st.cfg.url(&format!("/{}", page.trim_end_matches(".md"))),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_modified_date_is_shown_as_a_date() {
+        // A typo in DOCS_MODIFIED would show the raw text and break the JSON-LD's date.
+        assert!(chrono::NaiveDate::parse_from_str(super::DOCS_MODIFIED, "%Y-%m-%d").is_ok());
+        assert_ne!(super::modified_text(), super::DOCS_MODIFIED);
+    }
 }

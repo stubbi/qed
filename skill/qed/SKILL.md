@@ -1,6 +1,6 @@
 ---
 name: qed
-description: Find, check and cite Lean 4 theorems that QED (qedsquare.com) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. After proving, upload Lean source to QED for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
+description: Find, check and cite Lean 4 theorems that QED (qedsquare.com) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. Search before you compile, name the lemmas you use, and import only what they need. After proving, upload Lean source to QED for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
 ---
 
 # QED
@@ -63,6 +63,35 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    `status`; page with `cursor`.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
+
+## While proving: search first, compile last
+
+Find what a proof needs before you compile, name it in the proof, import only what it needs, and
+only then compile.
+
+QED's search covers the theorems QED verified and lists, its registry. That includes some, not
+all, of Mathlib's lemmas (project `mathlib`). The rest join once QED indexes the library. Until
+then, to find a library lemma QED does not list, you can run `exact?` or `apply?` while you write
+and keep the step Lean prints after "Try this", never the search tactic.
+
+1. Search QED first. For a statement, call `find_statement`. For a goal, call `search_theorems`
+   with its target written as a Lean statement, or with words. Read each result with
+   `get_theorem`: its `statement`, `module`, `environment` and `axioms`.
+2. Name the exact lemmas in the proof: `exact`, `apply`, `refine` and `rw [...]` with names, and
+   `simp only [...]` in place of bare `simp`. Keep `exact?`, `apply?`, `rw?` and `aesop` out of
+   the proof. At every compile, `exact?`, `apply?` and `simp` without `only` search the imported
+   library, and `aesop` tries many rules. `simp?` prints the `simp only [...]` to keep. `ring`,
+   `omega`, `linarith`, `norm_num` and `positivity` are fine.
+3. Import only what the named lemmas need: the module of each (`module` in a QED record, or the
+   module that declares a library lemma) and the statement's own imports, in place of
+   `import Mathlib`. If a tactic such as `norm_num`, `positivity` or `simp` fails only with the
+   shorter header, the header lacks one of its extensions: compile with the statement's header or
+   `import Mathlib` instead.
+4. Only now compile. With the lemmas named, Lean fills in implicit arguments, instances and
+   coercions. It still searches for instances and unifies terms, and does far less searching than
+   for a proof that leaves its lemmas to a tactic.
+5. Submit as "Verify and publish a draft" says. The verdict comes from QED's kernels, whatever
+   tactics the proof used.
 
 ## Modules QED already compiled
 

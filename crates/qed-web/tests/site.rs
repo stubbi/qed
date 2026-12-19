@@ -165,6 +165,23 @@ async fn the_site_the_api_and_mcp() {
         assert!(r.body.starts_with("# "), "{md} is not markdown");
     }
 
+    // llms.txt names every section an agent may need (AGENTS.md, Search and agents), and each
+    // link answers.
+    let llms = a.get("/llms.txt").await.body;
+    for section in [
+        "/explore?q=prime",
+        "/connect.md",
+        "/about.md",
+        "/learn/lean-4-from-scratch",
+        "/press",
+    ] {
+        assert!(
+            llms.contains(&format!("https://qedsquare.com{section}")),
+            "llms.txt lacks {section}"
+        );
+        assert_eq!(a.get(section).await.status, StatusCode::OK, "{section}");
+    }
+
     // Sitemaps list only listed theorems, and robots.txt points at them.
     let r = a.get("/robots.txt").await;
     assert!(
@@ -235,7 +252,8 @@ async fn the_site_the_api_and_mcp() {
     assert_eq!(r.body.lines().count() as i64, listed);
     let r = a.get("/server.json").await;
     let v: serde_json::Value = serde_json::from_str(&r.body).expect("server.json");
-    assert_eq!(v["name"], "so.qed/qed");
+    assert_eq!(v["name"], "com.qedsquare/qed");
+    assert_eq!(v["repository"]["url"], "https://github.com/stubbi/qed");
     assert_eq!(v["remotes"][0]["url"], "https://qedsquare.com/mcp");
 
     // qed.show redirects permanently to qedsquare.com.
