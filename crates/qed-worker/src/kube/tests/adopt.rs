@@ -739,7 +739,9 @@ async fn a_verify_job_whose_worker_stops_is_recorded_by_the_next_one() {
         recorded(&pool, &setup, id).await,
         [("suspended".to_string(), 0, None, None)]
     );
-    assert_eq!(step_jobs(&setup).len(), 1);
+    // Steps with no identity may have run before the step that was held: they run again.
+    let made_before = step_jobs(&setup).len();
+    assert!(made_before >= 1);
     // The next worker's pod starts with an empty work root.
     let _ = std::fs::remove_dir_all(
         setup
@@ -772,9 +774,9 @@ async fn a_verify_job_whose_worker_stops_is_recorded_by_the_next_one() {
         "the verdict of a fresh run"
     );
     assert_eq!(
-        step_jobs(&setup).len(),
-        fresh_steps,
-        "the step Job left was followed, not made again"
+        step_jobs(&setup).len() - made_before,
+        fresh_steps - 1,
+        "the next worker made every step Job of a fresh run but the one it followed"
     );
     assert_eq!(
         (job_state(&pool, id).await.0, job_state(&pool, id).await.1),
