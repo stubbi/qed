@@ -222,15 +222,16 @@ fn a_rejection_in_a_recheck_takes_it_back() {
         reason(evaluate(&m, Some(0), &link(E, &[], &t), &[], V1)),
         rejected
     );
-    // A may_reject record against the rejecting build sets the rejection aside.
-    let wrong = defect("d-reject", Effect::MayReject, &["build-l4l-2"]);
-    assert_eq!(
-        evaluate(&m, Some(0), &link(S, &[E], &t), &[wrong], V1),
-        Ok(vec![])
-    );
-    // One against another build does not.
-    let other = defect("d-other", Effect::MayReject, &["l4l-1"]);
-    assert!(evaluate(&m, Some(0), &link(S, &[E], &t), &[other], V1).is_err());
+    // Boundary review, round 2, BL2: a may_reject record excuses nothing until its scope
+    // predicate is read (ADR 0052, Work 4), not even one against the rejecting build.
+    for named in ["build-l4l-2", "l4l-2", V1, IMAGE, S] {
+        let wrong = defect("d-reject", Effect::MayReject, &[named]);
+        assert_eq!(
+            reason(evaluate(&m, Some(0), &link(S, &[E], &t), &[wrong], V1)),
+            rejected,
+            "{named}"
+        );
+    }
 }
 
 #[test]
@@ -335,21 +336,6 @@ fn a_module_without_an_acceptance_in_the_chain_does_not_count() {
     );
 }
 
-/// A check counts as an acceptance only when every counted kernel of it accepted. A may_reject
-/// record sets a rejection aside, and the other kernel's acceptance in that check is still not
-/// one by every counted kernel.
-#[test]
-fn an_excused_rejection_is_no_acceptance() {
-    let t = table(IMAGE, "c1");
-    let mut m = [module("x")];
-    m[0].checks = vec![check(E, IMAGE, ["lc-1", "l4l-2"], false)];
-    let wrong = defect("d-reject", Effect::MayReject, &["build-l4l-2"]);
-    assert_eq!(
-        reason(evaluate(&m, Some(0), &link(E, &[], &t), &[wrong], V1)),
-        Some(Reason::NoAcceptance)
-    );
-}
-
 /// Boundary review, round 1, M1. X states `Lib.c = 2` and is accepted in E, where `Lib.c` is 1,
 /// through a kernel defect; a may_accept record takes E's acceptance back. S, where `Lib.c` is 2,
 /// re-checks X and rightly accepts it. T goes back to E's image. S's acceptance says nothing of
@@ -449,13 +435,19 @@ fn a_check_by_fewer_than_the_counted_kernels_is_no_acceptance() {
         ),
         Ok(vec![])
     );
-    // An environment whose counted kernels the link does not name accepts nothing.
-    let mut l = link(S, &[E], &same);
-    l.counted.remove(S);
-    assert_eq!(
-        reason(evaluate(&m, Some(0), &l, &[d], V1)),
-        Some(Reason::MayAccept {
-            records: vec!["d1".into()]
-        })
-    );
+    // An environment whose counted kernels the link does not name, or names as none, accepts
+    // nothing (boundary review, round 2: the empty set was not tested).
+    for counted in [None, Some(BTreeSet::new())] {
+        let mut l = link(S, &[E], &same);
+        l.counted.remove(S);
+        if let Some(none) = counted {
+            l.counted.insert(S.into(), none);
+        }
+        assert_eq!(
+            reason(evaluate(&m, Some(0), &l, std::slice::from_ref(&d), V1)),
+            Some(Reason::MayAccept {
+                records: vec!["d1".into()]
+            })
+        );
+    }
 }

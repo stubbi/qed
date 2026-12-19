@@ -1339,28 +1339,34 @@ import it by that hash. Loading a closure computes every entry's key and every m
 from the stored rows, and a difference refuses the submission (`registry_entry_damaged`).
 
 **Sealed runs.** What the registry records of a run is read from its sealed attestation, which must
-hash to the digest it was sealed with and agree with the verification row: the environment, the
+hash to the digest it was sealed with, be the one the transparency log holds for the run, and
+agree with the verification row: the environment, the
 library image (`environment.images["environment"]`), the verifier, and each counted kernel step
 (`kind: kernel`, `counts: true`), whose outputs name the registry module it checked
 (`registry_module_sha256`), its binary (`binary_sha256`), its build (`kernel_build_sha256`) and its
 export parser (`parser`). Every counted step names the same module. A module is recorded only from
 a run that passed, whose counted kernels all accepted it and named its hash; a re-check only from a
-run whose kernels named the module's hash, in the module's scope. A run is the check of one module.
+run whose kernels named the module's hash, in the module's scope. A re-check is an acceptance only
+when its run passed, and a rejection only when a counted kernel rejected; a run that failed
+otherwise records nothing. A run is the check of one module. A run of a module the scope holds
+already (the same file in another namespace) is recorded against it, with its check, its imports
+and its namespace's names, and a retry of a recorded run gets what it recorded.
 
 **Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
 the submission's own Lean module. A namespace binds each name, and each display name (the name
-without its private prefix, as Lean prints it), once per scope, so no two entries of a namespace
-print alike.
+without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
+namespace print alike and a public binding never changes what a private one resolves to. A name
+lookup reads the name's one binding on its key and checks its scope.
 
 **Scopes.** A public run makes public entries; a private run makes entries private to its
 requester. The scope comes from the sealed verification, never from the caller. A public run
 imports public modules only. A module is recorded once per scope, and so is an entry: a later run
 of the same scope that repeats an entry lists the stored one again, so an entry may be in many
 modules. Another account's identical private declaration is its own entry. Every read takes a
-scope and probes each scope it may see on its own index key, so another owner's private module
-answers as a missing one does: same query, same response. A namespace (`<account>/<rest>`) belongs
-to the account its first part names and binds each Lean module name and each declaration name
-once per scope, for good.
+scope, and a module or entry lookup probes each scope it may see on its own index key, so another
+owner's private module answers as a missing one does: same query, same response. A namespace
+(`<account>/<rest>`) belongs to the account its first part names and binds each Lean module name
+and each declaration name once, for good.
 
 **Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
 registry modules, 256 imports) hold for the export and its whole transitive registry closure
@@ -1370,21 +1376,26 @@ imports' closure sums is within the limits, so is their union; otherwise one agg
 256 x 256 member rows decides. A refusal (`closure_too_large`) names the sizes and the limits.
 
 **Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
-made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it, unless an
-active `may_reject` record excuses that rejection, (3) some acceptance of it in the chain rests on
+made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it (a `may_reject`
+record excuses no rejection until a record's scope predicate is read, ADR 0052 Work 4), (3) some
+acceptance of it in the chain rests on
 no binary, kernel build, verifier, image or environment that an active `may_accept` record names,
 where an acceptance is a check in which every counted kernel of its environment took part and
 accepted, (4) one such acceptance was made with `L`'s library image, or else the acceptance of the
 run that made it still holds and every library constant its entries name has the same
 `closure_sha256` in `L`'s image, which declares none of its names (an acceptance made with a third
 image never stands in for either), and (5) the trusted checks of decisions 2 to 4 under the current
-verifier passed in `L`, once per verifier, from stored data. An entry counts where its module and
+verifier passed in `L` with `L`'s image, once per verifier and image, from stored data. An entry
+counts where its module and
 every module of its closure count. Counting is computed when asked, never stored: a `may_accept`
 record takes back the modules it touches and everything whose closure holds one at once, and a
-withdrawal gives back what no other active record holds. `touched_by` names every run a record
-touches in one pass: the runs that made such a module and the runs whose registry imports hold
+withdrawal gives back what no other active record holds. `touched_by` names, in keyset pages, every
+run a record touches: the runs that recorded such a module and the runs whose registry imports hold
 one, which `registry_run_imports` records; relist and the listing of a run of the export kind ask
-`run_counting` of each. A refusal is `entry_not_counted`, naming each module and why. Until ADR
+`run_counting` of each. Only a defect record starts it: the runs a rejecting re-check or a change
+of counted kernels touches are found by ADR 0052 Work 8's triggers, which are not built yet; until
+then counting at intake still reads them live. A refusal is `entry_not_counted`, naming each
+module and why. Until ADR
 0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a record's
 scope predicate is not read, so a record takes back everything its identities touch.
 

@@ -5,8 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use futures::TryStreamExt;
-
 use super::super::testdb;
 use super::*;
 use crate::registry_entries::counting::{Effect, LibraryImage, Reason};
@@ -117,6 +115,19 @@ fn attestation(env: &str, image: &str, module_sha256: &str, kernels: &[Kernel]) 
             s
         })
         .collect();
+    a.claim.result = RunResult::of_steps(&a.steps);
+    a.seal().unwrap()
+}
+
+/// `a` with an analysis step that rejected, so the run failed though its kernels accepted.
+fn failing(mut a: Attestation) -> Attestation {
+    let mut s = a.steps[0].clone();
+    s.idx = a.steps.len() as u32;
+    s.name = "analyze".into();
+    s.kind = StepKind::Analyze;
+    s.verdict = StepVerdict::Rejected;
+    s.outputs.clear();
+    a.steps.push(s);
     a.claim.result = RunResult::of_steps(&a.steps);
     a.seal().unwrap()
 }
@@ -245,7 +256,7 @@ impl Fx {
         .fetch_one(&self.pool)
         .await
         .unwrap();
-        sqlx::query_scalar(
+        let v: Uuid = sqlx::query_scalar(
             "insert into verifications (candidate_id, environment_id, verifier_version,
                  started_at, finished_at, result, attestation, attestation_sha256, visibility,
                  owner_id)
@@ -260,7 +271,26 @@ impl Fx {
         .bind((visibility == "private").then_some(owner))
         .fetch_one(&self.pool)
         .await
-        .unwrap()
+        .unwrap();
+        self.log(v, &a.attestation_sha256).await;
+        v
+    }
+
+    /// The transparency log's entry for the run `v` with the attestation `sha`.
+    async fn log(&self, v: Uuid, sha: &str) {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        sqlx::query(
+            "insert into log_entries (seq, prev, verification_id, attestation_sha256, entry_sha256)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(n as i64)
+        .bind(h('0'))
+        .bind(v)
+        .bind(sha)
+        .bind(crate::sha256_hex(format!("log-{n}").as_bytes()))
+        .execute(&self.pool)
+        .await
+        .unwrap();
     }
 
     /// The module `d` with a sealed run whose kernels checked it.
@@ -348,8 +378,19 @@ fn export(bytes: u64) -> Sizes {
     }
 }
 
+/// Every run `d` touches, read in pages of two.
 async fn touched(pool: &PgPool, d: &Defect) -> Vec<Touched> {
-    touched_by(pool, d).try_collect().await.unwrap()
+    let mut all: Vec<Touched> = Vec::new();
+    loop {
+        let after = all.last().map(|t| t.verification_id);
+        let page = touched_by(pool, d, after, 2).await.unwrap();
+        assert!(page.len() <= 2);
+        let done = page.len() < 2;
+        all.extend(page);
+        if done {
+            return all;
+        }
+    }
 }
 
 async fn count(pool: &PgPool, table: &str) -> i64 {
@@ -505,19 +546,6 @@ async fn private_entries_never_resolve_for_another_account() {
             .namespace,
         "bob/drafts"
     );
-    let again = fx
-        .seal(&draft(
-            alice,
-            "private",
-            "alice/drafts2",
-            "Draft.A",
-            "A.secret",
-        ))
-        .await;
-    assert!(matches!(
-        fx.record(&again).await,
-        Err(RecordError::ModuleExists(_))
-    ));
     // A namespace belongs to the account whose name it starts with.
     let squat = fx
         .seal(&draft(bob, "private", "alice/x", "Draft.Z", "Z.z"))
@@ -856,6 +884,16 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
             .unwrap(),
         vec![]
     );
+    // Boundary review, round 2, BL1: E's image changes under its id, Lib.c unchanged. The made
+    // acceptance still stands in, but the trusted checks run again with the new image.
+    let moved = table(NEW_IMAGE, 'c');
+    assert_eq!(
+        counting(&fx.pool, &c, &link(E, &[], &moved), &[], &v)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     // Decision 13: a successor counts it at once; its trusted checks are due there.
     assert_eq!(
         counting(&fx.pool, &c, &link(S, &[E], &same), &[], &v)
@@ -939,10 +977,17 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
             module_sha256: fresh.module_sha256.clone()
         }]
     );
-    record_trusted_check(&fx.pool, fresh.id, &v2, E, Err("a name is declared twice"))
-        .await
-        .unwrap();
-    record_trusted_check(&fx.pool, fresh.id, &v2, E, Ok(()))
+    record_trusted_check(
+        &fx.pool,
+        fresh.id,
+        &v2,
+        E,
+        IMAGE,
+        Err("a name is declared twice"),
+    )
+    .await
+    .unwrap();
+    record_trusted_check(&fx.pool, fresh.id, &v2, E, IMAGE, Ok(()))
         .await
         .unwrap();
     match counting(&fx.pool, &cz, &link(E, &[], &same), &[], &v2).await {
@@ -1075,6 +1120,51 @@ async fn a_check_is_read_from_its_sealed_run() {
     let r = record_check(&mut tx, &fx.gate, x.id, run).await;
     assert!(
         matches!(r, Err(RecordError::Verification(ref w)) if w.contains("seal")),
+        "{r:?}"
+    );
+    tx.rollback().await.unwrap();
+    // Boundary review, round 2, BL3: a run that failed, though every counted kernel accepted X,
+    // is no acceptance of X.
+    let failed = fx
+        .run(
+            a,
+            "public",
+            &failing(attestation(
+                S,
+                NEW_IMAGE,
+                &x.module_sha256,
+                &kernels("lc", "l4l"),
+            )),
+        )
+        .await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_check(&mut tx, &fx.gate, x.id, failed).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("did not pass")),
+        "{r:?}"
+    );
+    tx.rollback().await.unwrap();
+    // Boundary review, round 2, BL4: a row whose attestation and hash were replaced together
+    // agrees with itself, but not with the log.
+    let logged = fx
+        .run(
+            a,
+            "public",
+            &attestation(S, IMAGE, &x.module_sha256, &kernels("lc", "l4l")),
+        )
+        .await;
+    let swapped = attestation(S, NEW_IMAGE, &x.module_sha256, &kernels("lc", "l4l"));
+    sqlx::query("update verifications set attestation = $2, attestation_sha256 = $3 where id = $1")
+        .bind(logged)
+        .bind(serde_json::to_value(&swapped).unwrap())
+        .bind(&swapped.attestation_sha256)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_check(&mut tx, &fx.gate, x.id, logged).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("logged")),
         "{r:?}"
     );
     tx.rollback().await.unwrap();
@@ -1470,10 +1560,11 @@ async fn nothing_is_recorded_while_the_path_is_off() {
     fx.record(&m).await.unwrap();
 }
 
-/// Production review, round 1, L5: a name lookup probes each scope on the bindings' key with that
-/// scope's own key, never reading a row of another scope to filter it out.
+/// Production review, round 1, L5, with round 2's BL5: a namespace binds a name once, so a name
+/// lookup reads that one binding on `registry_bindings_key`, never a scan, and answers another
+/// account as it answers a missing name.
 #[tokio::test]
-async fn name_lookups_probe_each_scope_on_its_key() {
+async fn name_lookups_read_one_binding_on_its_key() {
     let fx = fixture!();
     fx.add(draft(
         fx.alice,
@@ -1483,9 +1574,9 @@ async fn name_lookups_probe_each_scope_on_its_key() {
         "OMA.solution",
     ))
     .await;
-    for (sql, name) in [
-        (resolve_module_sql(), "Sol"),
-        (resolve_name_sql(), "OMA.solution"),
+    for (sql, kind, name) in [
+        (resolve_module_sql(), "module", "Sol"),
+        (resolve_name_sql(), "constant", "OMA.solution"),
     ] {
         let mut tx = fx.pool.begin().await.unwrap();
         sqlx::query("set local enable_seqscan = off")
@@ -1494,30 +1585,45 @@ async fn name_lookups_probe_each_scope_on_its_key() {
             .unwrap();
         let plan: Vec<String> = sqlx::query_scalar(&format!("explain (costs off) {sql}"))
             .bind("alice/pr-1")
-            .bind(if name == "Sol" { "module" } else { "constant" })
+            .bind(kind)
             .bind(name)
             .bind(Some(fx.bob))
             .fetch_all(&mut *tx)
             .await
             .unwrap();
         let plan = plan.join("\n");
+        assert!(plan.contains("registry_bindings_key"), "{plan}");
         assert!(
             plan.lines()
-                .any(|l| l.contains("Index Cond") && l.contains("scope_owner IS NULL")),
+                .any(|l| l.contains("Index Cond") && l.contains("name =")),
             "{plan}"
         );
-        assert!(
-            plan.lines()
-                .any(|l| l.contains("Index Cond") && l.contains("scope_owner =")),
-            "{plan}"
-        );
-        assert!(
-            !plan
-                .lines()
-                .any(|l| l.contains("Filter") && l.contains("scope_owner")),
-            "{plan}"
-        );
+        assert!(!plan.contains("Seq Scan"), "{plan}");
     }
+    let bob = Scope::Owner(fx.bob);
+    assert_eq!(
+        resolve_module(&fx.pool, bob, "alice/pr-1", "Sol")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_name(&fx.pool, bob, "alice/pr-1", "OMA.solution")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        resolve_name(
+            &fx.pool,
+            Scope::Owner(fx.alice),
+            "alice/pr-1",
+            "OMA.solution"
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
 }
 
 /// The worker appends records and never changes or removes one; the site only reads them.
@@ -1563,4 +1669,240 @@ async fn the_worker_appends_and_the_site_reads() {
             .map(|c| c.to_string());
         assert_eq!(code.as_deref(), Some("42501"), "{sql}");
     }
+}
+
+/// Production review, round 2, M1. The same module sent again into another namespace, or into
+/// the same one by another run, is recorded against the module the scope holds: the run gets its
+/// check, imports and names, and relist reaches it. A worker that retries after its commit gets
+/// what the run recorded, and adds nothing.
+#[tokio::test]
+async fn the_same_module_records_again_in_another_namespace_and_on_retry() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let first = fx
+        .seal(&draft(a, "private", "alice/pr-1", "Sol", "OMA.solution"))
+        .await;
+    let p = fx.record(&first).await.unwrap();
+    let second = fx
+        .seal(&draft(a, "private", "alice/pr-2", "Sol", "OMA.solution"))
+        .await;
+    let q = fx.record(&second).await.unwrap();
+    assert_eq!(
+        (q.id, &q.module_sha256, &q.entries),
+        (p.id, &p.module_sha256, &p.entries)
+    );
+    assert_eq!(q.reused, 1);
+    let mine = Scope::Owner(a);
+    assert_eq!(
+        resolve_module(&fx.pool, mine, "alice/pr-2", "Sol")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        p.id
+    );
+    assert_eq!(
+        resolve_name(&fx.pool, mine, "alice/pr-2", "OMA.solution")
+            .await
+            .unwrap()
+            .unwrap()
+            .entry_sha256,
+        p.entries[0]
+    );
+    let third = fx
+        .seal(&draft(a, "private", "alice/pr-1", "Sol", "OMA.solution"))
+        .await;
+    assert_eq!(fx.record(&third).await.unwrap().id, p.id);
+
+    let tables = [
+        "registry_modules",
+        "registry_entries",
+        "registry_checks",
+        "registry_bindings",
+        "registry_run_imports",
+    ];
+    let mut before = Vec::new();
+    for t in tables {
+        before.push(count(&fx.pool, t).await);
+    }
+    for m in [&first, &second, &third] {
+        let r = fx.record(m).await.unwrap();
+        assert_eq!((r.id, &r.entries), (p.id, &p.entries));
+    }
+    for (t, b) in tables.iter().zip(&before) {
+        assert_eq!(count(&fx.pool, t).await, *b, "{t}");
+    }
+
+    let d = defect("d", Effect::MayAccept, &[binary("lc")]);
+    let mut expected: Vec<Touched> = [&first, &second, &third]
+        .iter()
+        .map(|m| Touched {
+            verification_id: m.verification_id,
+            module: Some(p.id),
+        })
+        .collect();
+    expected.sort_by_key(|t| t.verification_id);
+    assert_eq!(touched(&fx.pool, &d).await, expected);
+    let same = table(IMAGE, 'c');
+    let l = link(E, &[], &same);
+    for m in [&first, &second, &third] {
+        let refused = run_counting(
+            &fx.pool,
+            m.verification_id,
+            &l,
+            std::slice::from_ref(&d),
+            &verifier(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), "entry_not_counted");
+        assert!(
+            run_counting(&fx.pool, m.verification_id, &l, &[], &verifier())
+                .await
+                .is_ok()
+        );
+    }
+}
+
+/// Boundary review, round 2, BL5. A namespace binds a name once, whatever the scope: its owner's
+/// public and private entries never print alike in it, and a public binding never changes what a
+/// private one resolves to.
+#[tokio::test]
+async fn a_public_and_a_private_binding_of_one_name_collide() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let public = fx
+        .add(draft(a, "public", "alice/lib", "Lib.Foo", "foo"))
+        .await;
+    // The same declaration, private, is another scope's entry, so the name would bind another.
+    let private = fx
+        .seal(&draft(a, "private", "alice/lib", "Drafts.Foo", "foo"))
+        .await;
+    assert!(matches!(
+        fx.record(&private).await,
+        Err(RecordError::NameBound(n)) if n == "foo"
+    ));
+    let shown = fx
+        .seal(&draft(
+            a,
+            "private",
+            "alice/lib",
+            "Drafts.Bar",
+            "_private.Drafts.Bar.0.foo",
+        ))
+        .await;
+    assert!(matches!(
+        fx.record(&shown).await,
+        Err(RecordError::NameBound(_))
+    ));
+    let module = fx
+        .seal(&draft(a, "private", "alice/lib", "Lib.Foo", "bar"))
+        .await;
+    assert!(matches!(
+        fx.record(&module).await,
+        Err(RecordError::ModuleNameBound(_))
+    ));
+    // A private name first, then a public one.
+    fx.add(draft(a, "private", "alice/mixed", "Drafts.Baz", "baz"))
+        .await;
+    let later = fx
+        .seal(&draft(a, "public", "alice/mixed", "Lib.Baz", "baz"))
+        .await;
+    assert!(matches!(
+        fx.record(&later).await,
+        Err(RecordError::NameBound(n)) if n == "baz"
+    ));
+    // Each name resolves to what it was first bound to, for the scopes that may see it.
+    let mine = Scope::Owner(a);
+    assert_eq!(
+        resolve_name(&fx.pool, mine, "alice/lib", "foo")
+            .await
+            .unwrap()
+            .unwrap()
+            .entry_sha256,
+        public.entries[0]
+    );
+    assert!(
+        resolve_name(&fx.pool, Scope::Public, "alice/mixed", "baz")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve_name(&fx.pool, mine, "alice/mixed", "baz")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Production review, round 2, L1 and L4. Two records of one module at once, and two modules
+/// that share 4,000 entries in opposite orders at once, each in its own transaction: both
+/// succeed. Entries are inserted in key order, so the two never wait on each other in a cycle.
+#[tokio::test]
+async fn records_at_once_of_one_module_or_shared_entries_both_succeed() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let one = fx
+        .seal(&draft(a, "private", "alice/a", "Sol", "OMA.solution"))
+        .await;
+    let two = fx
+        .seal(&draft(a, "private", "alice/b", "Sol", "OMA.solution"))
+        .await;
+    let (r1, r2) = tokio::join!(fx.record(&one), fx.record(&two));
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(r1.id, r2.id);
+    assert_eq!(count(&fx.pool, "registry_modules").await, 1);
+    assert_eq!(count(&fx.pool, "registry_checks").await, 2);
+
+    let many: Vec<Entry> = (0..4000).map(|i| theorem(&format!("E{i}"), 64)).collect();
+    let mut forward = draft(a, "private", "alice/fwd", "Fwd", "E0");
+    forward.entries = many.clone();
+    let mut backward = draft(a, "private", "alice/rev", "Rev", "E0");
+    backward.entries = many.into_iter().rev().collect();
+    let (f, b) = (fx.seal(&forward).await, fx.seal(&backward).await);
+    let (rf, rb) = tokio::join!(fx.record(&f), fx.record(&b));
+    let (rf, rb) = (rf.unwrap(), rb.unwrap());
+    assert_eq!(rf.reused + rb.reused, 4000);
+    assert_eq!(count(&fx.pool, "registry_entries").await, 4001);
+}
+
+/// Production review, round 2, L3. A module of the limit's 20,000 entries, each referring to the
+/// one before it, is resolved with one lookup per reference, not a scan of the earlier entries,
+/// which takes seconds.
+#[test]
+fn references_to_earlier_entries_resolve_in_one_pass() {
+    let n: usize = 20_000;
+    let keys: Vec<String> = (0..n).map(|i| format!("{i:064x}")).collect();
+    let entries: Vec<Entry> = (0..n)
+        .map(|i| {
+            let mut e = theorem(&format!("T{i}"), 64);
+            e.entries = keys[i.saturating_sub(1)..i].to_vec();
+            e
+        })
+        .collect();
+    let none = HashSet::new();
+    let start = std::time::Instant::now();
+    assert!(unresolved_reference(&entries, &keys, &none).is_none());
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_millis(300), "{took:?}");
+
+    let named = |found: Option<(&Entry, &str)>| {
+        found.map(|(e, r)| (e.constants[0].name.clone(), r.to_string()))
+    };
+    // A later entry, or an earlier statement entry, is no dependency; one in the closure is.
+    let mut later = entries[..3].to_vec();
+    later[0].entries = vec![keys[2].clone()];
+    assert_eq!(
+        named(unresolved_reference(&later, &keys[..3], &none)),
+        Some(("T0".to_string(), keys[2].clone()))
+    );
+    let closure: HashSet<String> = [keys[2].clone()].into();
+    assert!(unresolved_reference(&later, &keys[..3], &closure).is_none());
+    let mut statement = entries[..3].to_vec();
+    statement[1].statement = true;
+    assert_eq!(
+        named(unresolved_reference(&statement, &keys[..3], &none)),
+        Some(("T2".to_string(), keys[1].clone()))
+    );
 }

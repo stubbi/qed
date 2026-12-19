@@ -17,9 +17,11 @@
 //!    carries.
 //!
 //! **Scopes.** Every read takes a [`Scope`]. A private record is seen by its owner only, and a
-//! request whose result would be public sees public records only. Every lookup probes each scope
-//! it may see on its own index key, so another owner's private record is never read: it answers
-//! as a record that does not exist would, through the same query, with the same response.
+//! request whose result would be public sees public records only. A module or entry lookup
+//! probes each scope it may see on its own index key, so another owner's private record is never
+//! read: it answers as a record that does not exist would, through the same query, with the same
+//! response. A namespace binds a name once, whatever the scope, so a name lookup reads that one
+//! binding on its key and checks its scope, with the same response as a missing name.
 //!
 //! **Sealed runs only.** What the registry records of a run (its environment, library image,
 //! verifier, the module its counted kernels checked and their results) is read from the run's
@@ -30,7 +32,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use futures::stream::{BoxStream, StreamExt};
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -230,8 +231,6 @@ pub enum RecordError {
     UnknownImport(String),
     #[error(transparent)]
     OverLimit(#[from] OverLimit),
-    #[error("the registry module {0} is recorded in this scope already")]
-    ModuleExists(String),
     #[error("the namespace binds {0}, or a name printed as it, already")]
     NameBound(String),
     #[error("the namespace binds the Lean module name {0} already")]
@@ -278,7 +277,8 @@ pub struct Recorded {
     pub module_sha256: String,
     /// Each entry's key, in the run's order.
     pub entries: Vec<String>,
-    /// How many of them the scope held already, from an earlier module, and are listed again.
+    /// How many of them the scope held before this call and are listed again: all of them when
+    /// the scope held the module already.
     pub reused: usize,
 }
 
@@ -345,15 +345,12 @@ async fn probe_modules<'e, E: PgExecutor<'e>>(
     .await
 }
 
-/// The binding of kind `$2` and name `$3` in the namespace `n`, probed in the public scope and in
-/// the scope of the owner `$4` on `registry_bindings_key`, each with its own key, public first.
-const BINDING: &str = "select s.* from (
-         select b.*, 0 as preference from registry_bindings b
-          where b.namespace_id = n.id and b.kind = $2 and b.name = $3 and b.scope_owner is null
-         union all
-         select b.*, 1 from registry_bindings b
-          where b.namespace_id = n.id and b.kind = $2 and b.name = $3 and b.scope_owner = $4
-     ) s order by s.preference limit 1";
+/// The binding of kind `$2` and name `$3` in the namespace `n`, read on `registry_bindings_key`,
+/// if it is public or the owner `$4`'s. A namespace binds a name once, whatever the scope, so the
+/// one row is all a probe reads.
+const BINDING: &str = "select b.* from registry_bindings b
+     where b.namespace_id = n.id and b.kind = $2 and b.name = $3
+       and (b.scope_owner is null or b.scope_owner = $4)";
 
 fn resolve_module_sql() -> String {
     format!(
@@ -637,7 +634,7 @@ pub async fn module_counting(
     evaluate(pool, members, Some(module), link, defects, verifier).await
 }
 
-/// Whether a run still counts in `link`: the module it made, if any, and every module of its
+/// Whether a run still counts in `link`: the module it recorded, if any, and every module of its
 /// registry imports' closures. What `relist` asks of each run [`touched_by`] names, and what the
 /// listing of a run of the export kind asks, in the transaction that lists it and after the run
 /// is recorded, so that a record that arrived while the run was checked is read then.
@@ -649,7 +646,7 @@ pub async fn run_counting(
     verifier: &str,
 ) -> Result<Vec<Due>, IntakeError> {
     let made: Option<i64> = sqlx::query_scalar(
-        "select id from registry_modules where verification_id = $1 order by id limit 1",
+        "select module_id from registry_checks where verification_id = $1 and kind = 'made'",
     )
     .bind(verification_id)
     .fetch_optional(pool)
@@ -748,11 +745,13 @@ async fn facts(
     }
     let trusted: HashMap<i64, Result<(), String>> = sqlx::query(
         "select module_id, passed, reason from registry_trusted_checks
-         where module_id = any($1) and verifier_sha256 = $2 and environment_id = $3",
+         where module_id = any($1) and verifier_sha256 = $2 and environment_id = $3
+           and image_digest = $4",
     )
     .bind(&ids)
     .bind(verifier)
     .bind(&link.environment)
+    .bind(link.image.digest())
     .fetch_all(pool)
     .await?
     .iter()
@@ -956,14 +955,17 @@ pub async fn load(pool: &PgPool, closure: &Closure) -> Result<Vec<LoadedModule>,
 }
 
 /// The sealed run `id`, as the registry reads it: its stored attestation must hash to the digest
-/// it was sealed with and agree with the verification row on runner, environment and result. The
+/// it was sealed with, which the transparency log must hold for this run, and agree with the
+/// verification row on runner, environment and result. The
 /// scope is the verification's: a private run is its requester's.
 async fn sealed_run(conn: &mut PgConnection, id: Uuid) -> Result<SealedRun, RecordError> {
     let v = sqlx::query(
         "select v.visibility, v.owner_id, c.owner_id as candidate_owner,
                 c.visibility as candidate_visibility, v.environment_id, v.result, v.runner,
-                v.attestation, v.attestation_sha256
+                v.attestation, v.attestation_sha256, l.seq is not null as logged
          from verifications v left join candidates c on c.id = v.candidate_id
+         left join log_entries l
+           on l.verification_id = v.id and l.attestation_sha256 = v.attestation_sha256
          where v.id = $1",
     )
     .bind(id)
@@ -976,6 +978,11 @@ async fn sealed_run(conn: &mut PgConnection, id: Uuid) -> Result<SealedRun, Reco
         .map_err(|_| wrong("its attestation is not one QED seals"))?;
     if a.attestation_sha256 != sealed || !a.check_seal() {
         return Err(wrong("its attestation does not hash to its seal"));
+    }
+    // The row's attestation and hash agree with each other; the log says they are the ones QED
+    // sealed for this run.
+    if !v.get::<bool, _>("logged") {
+        return Err(wrong("its attestation is not the one QED logged for it"));
     }
     let facts = RunFacts::of(&a).map_err(RecordError::Verification)?;
     if v.get::<String, _>("runner") != "qed" || facts.runner != "qed" {
@@ -1047,8 +1054,10 @@ async fn settle<T>(
 /// have accepted the module whose hash they name, which must be the hash of `m`. The scope is
 /// the verification's: a private run makes private entries of its requester, a public run public
 /// ones, which may import public modules only. The namespace is the owner's, made on first use.
-/// An entry the scope holds already, from an earlier module, is listed again, not copied. On any
-/// error nothing of the module stays.
+/// An entry the scope holds already, from an earlier module, is listed again, not copied. A
+/// module the scope holds already, from another run, is recorded against: this run's check, its
+/// imports and its namespace's names are added to it. A retry of a recorded run gets what it
+/// recorded. On any error nothing of the module stays.
 pub async fn record_module(
     tx: &mut Transaction<'_, Postgres>,
     gate: &ExportChecks,
@@ -1089,6 +1098,10 @@ async fn record_module_in(
         return Err(RecordError::Verification(
             "its counted kernels checked another module than this one".into(),
         ));
+    }
+    // A run is the check of one module: a retry of a recorded run gets what it recorded.
+    if let Some(done) = recorded(conn, m.verification_id).await? {
+        return Ok(done);
     }
     let owner = run
         .owner
@@ -1160,23 +1173,11 @@ async fn record_module_in(
     .await?
     .into_iter()
     .collect();
-    for (i, e) in m.entries.iter().enumerate() {
-        let earlier = |r: &String| {
-            keys[..i]
-                .iter()
-                .zip(&m.entries)
-                .any(|(k, d)| k == r && !d.statement)
-        };
-        if let Some(r) = e
-            .entries
-            .iter()
-            .find(|r| !in_closure.contains(*r) && !earlier(r))
-        {
-            return Err(RecordError::Invalid(format!(
-                "{} refers to the entry {r}, which is not in its closure or earlier in the module, or is a statement entry",
-                e.constants[0].name
-            )));
-        }
+    if let Some((e, r)) = unresolved_reference(&m.entries, &keys, &in_closure) {
+        return Err(RecordError::Invalid(format!(
+            "{} refers to the entry {r}, which is not in its closure or earlier in the module, or is a statement entry",
+            e.constants[0].name
+        )));
     }
 
     let id: Option<i64> = sqlx::query_scalar(
@@ -1208,17 +1209,22 @@ async fn record_module_in(
     .bind(&run.attestation_sha256)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(id) = id else {
-        return Err(RecordError::ModuleExists(module_sha256));
+    // The scope holds the module already, from another run: this run records against it, in
+    // its own namespace. Its entries, closure and order are the module's, since its hash is.
+    let (id, made) = match id {
+        Some(id) => (id, true),
+        None => (held_module(conn, &module_sha256, scope_owner).await?, false),
     };
-    sqlx::query(
-        "insert into registry_module_closure (module_id, member_id)
-         select $1, unnest($2::bigint[])",
-    )
-    .bind(id)
-    .bind(&member_ids)
-    .execute(&mut *conn)
-    .await?;
+    if made {
+        sqlx::query(
+            "insert into registry_module_closure (module_id, member_id)
+             select $1, unnest($2::bigint[])",
+        )
+        .bind(id)
+        .bind(&member_ids)
+        .execute(&mut *conn)
+        .await?;
+    }
 
     // Entries: new ones are inserted; ones the scope holds already are listed again.
     let rows: Vec<Value> = m
@@ -1250,6 +1256,7 @@ async fn record_module_in(
          from jsonb_to_recordset($3) as e(entry_sha256 text, kind text, levels jsonb, form text,
               lines text, lines_sha256 text, entry_refs jsonb, closure_sha256 text, axioms jsonb,
               statement boolean, copy boolean)
+         order by e.entry_sha256
          on conflict do nothing
          returning entry_sha256",
     )
@@ -1326,18 +1333,21 @@ async fn record_module_in(
     .bind(Value::Array(library))
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "insert into registry_module_entries (module_id, position, entry_id)
-         select $1, t.position - 1, t.entry_id
-         from unnest($2::bigint[]) with ordinality as t(entry_id, position)",
-    )
-    .bind(id)
-    .bind(&ids)
-    .execute(&mut *conn)
-    .await?;
+    if made {
+        sqlx::query(
+            "insert into registry_module_entries (module_id, position, entry_id)
+             select $1, t.position - 1, t.entry_id
+             from unnest($2::bigint[]) with ordinality as t(entry_id, position)",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+    }
 
     // The namespace binds the Lean module name, and every declaration name and display name,
-    // once in the scope and for good. A name it binds to the same entry already stays as it is.
+    // once and for good, whatever the scope. A name it binds to the same module or entry already
+    // stays as it is.
     let bound: Option<i32> = sqlx::query_scalar(
         "insert into registry_bindings (namespace_id, kind, name, display_name, module_id,
              scope_owner)
@@ -1351,7 +1361,17 @@ async fn record_module_in(
     .fetch_optional(&mut *conn)
     .await?;
     if bound.is_none() {
-        return Err(RecordError::ModuleNameBound(m.lean_module.clone()));
+        let held: Option<i64> = sqlx::query_scalar(
+            "select module_id from registry_bindings
+             where namespace_id = $1 and kind = 'module' and name = $2",
+        )
+        .bind(namespace_id)
+        .bind(&m.lean_module)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held != Some(id) {
+            return Err(RecordError::ModuleNameBound(m.lean_module.clone()));
+        }
     }
     let wanted: BTreeMap<&str, (i64, i32)> = m
         .entries
@@ -1395,16 +1415,10 @@ async fn record_module_in(
     if !unbound.is_empty() {
         let same: HashMap<String, (i64, i32)> = sqlx::query_as::<_, (String, i64, i32)>(
             "select name, entry_id, position from registry_bindings
-              where namespace_id = $1 and kind = 'constant' and name = any($2)
-                and scope_owner is null and $3::uuid is null
-             union all
-             select name, entry_id, position from registry_bindings
-              where namespace_id = $1 and kind = 'constant' and name = any($2)
-                and scope_owner = $3",
+             where namespace_id = $1 and kind = 'constant' and name = any($2)",
         )
         .bind(namespace_id)
         .bind(&unbound)
-        .bind(scope_owner)
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
@@ -1422,6 +1436,7 @@ async fn record_module_in(
         ModuleId(id),
         &run.facts.verifier_sha256,
         &env,
+        &image,
         Ok(()),
     )
     .await?;
@@ -1431,6 +1446,78 @@ async fn record_module_in(
         module_sha256,
         reused: keys.len() - added.len(),
         entries: keys,
+    })
+}
+
+/// What the run `verification_id` recorded, if it recorded a module: a retry gets it again.
+async fn recorded(
+    conn: &mut PgConnection,
+    verification_id: Uuid,
+) -> Result<Option<Recorded>, RecordError> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "select m.id, m.module_sha256
+         from registry_checks c join registry_modules m on m.id = c.module_id
+         where c.verification_id = $1 and c.kind = 'made'",
+    )
+    .bind(verification_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((id, module_sha256)) = row else {
+        return Ok(None);
+    };
+    let entries: Vec<String> = sqlx::query_scalar(
+        "select e.entry_sha256
+         from registry_module_entries me join registry_entries e on e.id = me.entry_id
+         where me.module_id = $1 order by me.position",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some(Recorded {
+        id: ModuleId(id),
+        module_sha256,
+        reused: entries.len(),
+        entries,
+    }))
+}
+
+/// The module of `module_sha256` the scope of `owner` holds, probed on its key.
+async fn held_module(
+    conn: &mut PgConnection,
+    module_sha256: &str,
+    owner: Option<Uuid>,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "select id from registry_modules
+          where module_sha256 = $1 and scope_owner is null and $2::uuid is null
+         union all
+         select id from registry_modules where module_sha256 = $1 and scope_owner = $2",
+    )
+    .bind(module_sha256)
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// The first reference of `entries` (whose keys are `keys`) that is neither in `in_closure` nor
+/// an earlier entry of the module that is not a statement entry, with the entry that makes it.
+/// One lookup per reference, so a module of the limit's 20,000 entries takes no quadratic scan.
+fn unresolved_reference<'a>(
+    entries: &'a [Entry],
+    keys: &[String],
+    in_closure: &HashSet<String>,
+) -> Option<(&'a Entry, &'a str)> {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (i, (k, e)) in keys.iter().zip(entries).enumerate() {
+        if !e.statement {
+            first.entry(k.as_str()).or_insert(i);
+        }
+    }
+    entries.iter().enumerate().find_map(|(i, e)| {
+        e.entries
+            .iter()
+            .find(|r| !in_closure.contains(*r) && first.get(r.as_str()).is_none_or(|&j| j >= i))
+            .map(|r| (e, r.as_str()))
     })
 }
 
@@ -1564,6 +1651,13 @@ async fn record_check_in(
     if run.facts.result == RunResult::Fault {
         return Err(RecordError::Verification("it ended in a fault".into()));
     }
+    // Only a run that passed is an acceptance. One that failed is a rejection only when a counted
+    // kernel rejected the module; otherwise it says nothing of the module.
+    if run.facts.result != RunResult::Pass && run.facts.kernels.iter().all(|k| k.accepted) {
+        return Err(RecordError::Verification(
+            "it did not pass, and no counted kernel rejected the module".into(),
+        ));
+    }
     let row: Option<(String, Option<Uuid>)> =
         sqlx::query_as("select module_sha256, scope_owner from registry_modules where id = $1")
             .bind(module.0)
@@ -1666,23 +1760,26 @@ async fn insert_run_imports(
 }
 
 /// Record the outcome of the trusted checks of decisions 2 to 4 over a module under `verifier`
-/// in `environment`, from stored data. The first outcome stays.
+/// in `environment` with the library image `image_digest`, from stored data. The first outcome
+/// stays. An environment whose image changes under the same id runs them again.
 pub async fn record_trusted_check<'e, E: PgExecutor<'e>>(
     ex: E,
     module: ModuleId,
     verifier: &str,
     environment: &str,
+    image_digest: &str,
     outcome: Result<(), &str>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into registry_trusted_checks (module_id, verifier_sha256, environment_id, passed,
-             reason)
-         values ($1, $2, $3, $4, $5)
+        "insert into registry_trusted_checks (module_id, verifier_sha256, environment_id,
+             image_digest, passed, reason)
+         values ($1, $2, $3, $4, $5, $6)
          on conflict do nothing",
     )
     .bind(module.0)
     .bind(verifier)
     .bind(environment)
+    .bind(image_digest)
     .bind(outcome.is_ok())
     .bind(
         outcome
@@ -1694,16 +1791,23 @@ pub async fn record_trusted_check<'e, E: PgExecutor<'e>>(
     Ok(())
 }
 
-/// Every run a defect record touches, each once, in order of verification id, read in one pass
-/// as a stream: the runs that made a module one of whose checks names something the record names
-/// (a binary, a kernel build, a verifier, an image or an environment), or whose closure holds
-/// such a module, and the runs whose registry imports hold one. When a record arrives or is
-/// withdrawn, `relist` asks [`run_counting`] of each under the records then active, and lists or
-/// takes it back (ADR 0052, decision 6). Read from indexes and stored closures, without
-/// recursion; a consumer that stops may resume after the last id it handled.
-pub fn touched_by<'a>(pool: &'a PgPool, defect: &Defect) -> BoxStream<'a, sqlx::Result<Touched>> {
+/// One page of the runs a defect record touches, each once, in order of verification id, after
+/// `after` and at most `limit`: the runs that recorded a module one of whose checks names
+/// something the record names (a binary, a kernel build, a verifier, an image or an environment),
+/// or whose closure holds such a module, and the runs whose registry imports hold one. When a
+/// record arrives or is withdrawn, `relist` asks [`run_counting`] of each under the records then
+/// active, and lists or takes it back (ADR 0052, decision 6), and asks for the next page after
+/// the last id it handled. Read from indexes and stored closures, without recursion. Only a
+/// defect record starts this: the runs a rejecting re-check or a new counted kernel touches are
+/// found by ADR 0052 Work 8's triggers, not here.
+pub async fn touched_by(
+    pool: &PgPool,
+    defect: &Defect,
+    after: Option<Uuid>,
+    limit: i64,
+) -> sqlx::Result<Vec<Touched>> {
     let affects: Vec<String> = defect.affects.iter().cloned().collect();
-    sqlx::query(
+    let rows = sqlx::query(
         "with direct as (
              select c.module_id from registry_checks c
               where c.verifier_sha256 = any($1) or c.image_digest = any($1)
@@ -1718,24 +1822,29 @@ pub fn touched_by<'a>(pool: &'a PgPool, defect: &Defect) -> BoxStream<'a, sqlx::
              select cl.module_id from registry_module_closure cl
               join direct d on d.module_id = cl.member_id
          ), runs as (
-             select m.verification_id, m.id as module_id
-               from registry_modules m join touched t on t.module_id = m.id
+             select c.verification_id, c.module_id
+               from registry_checks c join touched t on t.module_id = c.module_id
+              where c.kind = 'made' and ($2::uuid is null or c.verification_id > $2)
              union all
              select i.verification_id, null::bigint
                from registry_run_imports i join touched t on t.module_id = i.module_id
+              where $2::uuid is null or i.verification_id > $2
          )
          select verification_id, max(module_id) as module_id
-         from runs group by verification_id order by verification_id",
+         from runs group by verification_id order by verification_id limit $3",
     )
     .bind(affects)
-    .fetch(pool)
-    .map(|r| {
-        r.map(|r| Touched {
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Touched {
             verification_id: r.get("verification_id"),
             module: r.get::<Option<i64>, _>("module_id").map(ModuleId),
         })
-    })
-    .boxed()
+        .collect())
 }
 
 async fn constants_of(
