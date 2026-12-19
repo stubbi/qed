@@ -641,11 +641,8 @@ pub async fn preview(
     let mut connection = pool.acquire().await?;
     let attestation: Value = sqlx::query_scalar(
         "select v.attestation from candidates c join projects p on p.id = c.project_id
-         join verifications v on v.id = $3
+         join verifications v on v.id = $3 and v.candidate_id = c.id
          where c.id = $1 and c.owner_id = $2 and p.owner_id = $2
-           and (v.candidate_id = c.id
-                or exists (select 1 from input_cache_hits h
-                           where h.candidate_id = c.id and h.verification_id = v.id))
            and c.source_id = 'native' and c.visibility = 'private'
            and v.visibility = 'private' and v.result = 'pass' and v.runner = 'qed'",
     )

@@ -137,6 +137,25 @@ async fn push(pool: &PgPool, owner: &Account, project: &str, r: &Revision) -> na
     native::draft(pool, owner.id, id).await.unwrap()
 }
 
+/// Whether, within 5 seconds, a session waits for a lock in a statement that contains `statement`.
+async fn waits_in(pool: &PgPool, statement: &str) -> bool {
+    for _ in 0..100 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity
+                            where wait_event_type = 'Lock' and position($1 in query) > 0)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
 #[test]
 fn every_part_of_the_key_changes_it() {
     let verifier = json!({"binary_sha256": "b", "verify_image": "i", "settings_sha256": "s"});
@@ -365,11 +384,15 @@ async fn a_public_verdict_answers_anyone_until_it_is_superseded() {
     let reused = b.reused_from.expect("a public verdict answers");
     assert_eq!(reused.verification_id, verification);
     assert_eq!(b.verification_id, Some(verification));
-    // Bob may preview what answered him, and may not publish it as his: a release needs a run
-    // of his own draft.
+    // Bob may not publish what answered him as his: a release needs a run of his own draft. Nor
+    // does a preview read alice's attestation through his draft: it reads the draft's own runs.
     assert!(matches!(
         native::publish(&pool, bob.id, b.id, verification).await,
         Err(native::Error::Reused)
+    ));
+    assert!(matches!(
+        native::preview(&pool, bob.id, b.id, verification).await,
+        Err(native::Error::DraftMissing)
     ));
     // Alice's recheck fails: her release is withdrawn, and the pass answers no one. Bob's draft
     // does not keep it: it runs on its own.
@@ -543,20 +566,10 @@ async fn a_supersession_waits_for_a_fresh_request_of_the_same_draft() {
             queued
         }
     });
-    for _ in 0..100 {
-        let waiting: bool = sqlx::query_scalar(
-            "select exists (select 1 from pg_stat_activity
-                            where wait_event_type = 'Lock'
-                              and query like '%from input_cache_hits h join candidates c%')",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert!(
+        waits_in(&pool, "from input_cache_hits h join candidates c").await,
+        "the sweep waits for the draft before it writes a job"
+    );
     // The request queues the draft's run, as `native::queue` does, and ends.
     sqlx::query(
         "insert into jobs (kind, payload, idempotency_key, cost_class) values ('verify', $1, $2, 'S')",
@@ -581,6 +594,116 @@ async fn a_supersession_waits_for_a_fresh_request_of_the_same_draft() {
     let answered = native::draft(&pool, alice.id, answered.id).await.unwrap();
     assert_eq!(answered.state, "queued");
     assert!(answered.reused_from.is_none());
+}
+
+/// The other way round: a supersession holds the draft whose run it queues, and a fresh upload of
+/// that draft waits for it on the draft's row, before it writes a job, then finds the run queued.
+#[tokio::test]
+async fn a_fresh_upload_waits_for_a_supersession_of_the_same_draft() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = account(&pool, "alice").await;
+    let p = worker(&pool, "w1", "v1").await;
+    let proof = revision("theorem proof : True := trivial");
+    let k = key_of(&p, &proof);
+    let source = push(&pool, &alice, "research", &proof).await.id;
+    verdict(&pool, source, "pass", Some(&k)).await;
+    let answered = push(&pool, &alice, "teaching", &proof).await;
+    assert!(answered.reused_from.is_some());
+
+    // A sweep of the source passes again and queues the answered draft, and has not ended ...
+    let mut sweep = pool.begin().await.unwrap();
+    assert_eq!(supersede(&mut sweep, source).await.unwrap(), 1);
+    // ... when its owner uploads it again with `?fresh=true`.
+    let request = tokio::spawn({
+        let (pool, alice, proof) = (
+            pool.clone(),
+            Account {
+                id: alice.id,
+                name: alice.name.clone(),
+            },
+            proof.clone(),
+        );
+        async move {
+            native::enqueue_with(&pool, &alice, "teaching", &proof, Reuse::Never)
+                .await
+                .unwrap()
+        }
+    });
+    assert!(
+        waits_in(&pool, "from candidates where id = $1 for update").await,
+        "the request waits for the draft before it writes a job"
+    );
+    sweep.commit().await.unwrap();
+    let (id, created) = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+        .await
+        .expect("the request goes on once the sweep ends")
+        .unwrap();
+    assert_eq!((id, created), (answered.id, false));
+    assert_eq!(jobs_of(&pool, answered.id).await, 1);
+    let answered = native::draft(&pool, alice.id, answered.id).await.unwrap();
+    assert_eq!(answered.state, "queued");
+    assert!(answered.reused_from.is_none());
+}
+
+/// A later verdict that removed no row stops the answer: a worker of a release before the cache,
+/// during a rollback, records one without [`supersede`]. A lookup reads only a candidate's latest
+/// pass or fail, so the earlier pass, whose release that fail withdraws, answers no one. The next
+/// verdict under a worker with the cache removes the row and queues the draft it answered.
+#[tokio::test]
+async fn a_later_verdict_without_a_supersession_stops_the_answer() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = account(&pool, "alice").await;
+    let bob = account(&pool, "bob").await;
+    let p = worker(&pool, "w1", "v1").await;
+    let proof = revision("theorem proof : True := trivial");
+    let k = key_of(&p, &proof);
+    let a = push(&pool, &alice, "research", &proof).await;
+    let pass = verdict(&pool, a.id, "pass", Some(&k)).await;
+    // Published: `native::publish` makes the row public.
+    let mut tx = pool.begin().await.unwrap();
+    make_public(&mut tx, pass).await.unwrap();
+    tx.commit().await.unwrap();
+    let answered = push(&pool, &bob, "reading", &proof).await;
+    assert_eq!(answered.reused_from.map(|r| r.verification_id), Some(pass));
+
+    // The earlier release's worker records a fail, and removes nothing.
+    sqlx::query(
+        "insert into verifications
+            (candidate_id, verifier_version, started_at, finished_at, result, attestation,
+             attestation_sha256)
+         values ($1, 'before the cache', now(), clock_timestamp(), 'fail', '{}', $2)",
+    )
+    .bind(a.id)
+    .bind(crate::sha256_hex(Uuid::new_v4().as_bytes()))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows: i64 =
+        sqlx::query_scalar("select count(*) from input_cache where verification_id = $1")
+            .bind(pass)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "the row of the pass is still there");
+    for (owner, project) in [(&alice, "teaching"), (&bob, "again")] {
+        let draft = push(&pool, owner, project, &proof).await;
+        assert_eq!(draft.state, "queued", "{project}");
+        assert!(draft.reused_from.is_none(), "{project}");
+        assert_eq!(jobs_of(&pool, draft.id).await, 1, "{project}");
+    }
+
+    // A worker with the cache records the next verdict: it removes the row and runs the draft.
+    verdict(&pool, a.id, "fail", Some(&k)).await;
+    let answered = native::draft(&pool, bob.id, answered.id).await.unwrap();
+    assert_eq!(answered.state, "queued");
+    assert!(answered.reused_from.is_none());
+    assert_eq!(jobs_of(&pool, answered.id).await, 1);
 }
 
 /// A published draft's later runs stay public: its release shows the draft's latest verdict, so

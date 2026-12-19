@@ -22,7 +22,9 @@
 //! **Which verdicts answer.** Passes and fails of ordinary runs. A fault, a refusal among them,
 //! never answers and is never cached. A later pass or fail of a candidate removes its earlier
 //! rows, so a superseded verdict never answers, and queues a run of every draft it answered, so
-//! no draft keeps it either ([`supersede`]). A request for a fresh run never takes an answer, and
+//! no draft keeps it either ([`supersede`]). A lookup also reads only a candidate's latest pass or
+//! fail, so a later verdict recorded without [`supersede`], by a worker of an earlier release
+//! during a rollback, stops the answer too. A request for a fresh run never takes an answer, and
 //! the worker's sweeps never look.
 //!
 //! **Who may be answered.** Only a native draft, whose result stays private to its owner, takes
@@ -350,13 +352,19 @@ pub async fn lookup(
         .await
 }
 
-/// [`lookup`]: the two scopes by exact digest, through their indexes, and nothing else.
+/// [`lookup`]: the two scopes by exact digest, through their indexes, and nothing else. A row
+/// answers only while its verification is its candidate's latest pass or fail, in the order the
+/// release's `withdrawn` reads them: a later verdict that removed no row, as a worker of a release
+/// before the cache records one during a rollback, stops it as [`supersede`] would.
 const LOOKUP_SQL: &str = "select c.verification_id, c.key_sha256, v.result,
         nullif(v.attestation #>> '{claim,reason}', '') as reason, v.attestation_sha256,
         c.verified_at
  from input_cache c join verifications v on v.id = c.verification_id
  where (c.owner_sha256 = $1 or c.public_sha256 = $2)
    and v.result in ('pass', 'fail') and v.runner = 'qed'
+   and not exists (select 1 from verifications l
+                   where l.candidate_id = v.candidate_id and l.result in ('pass', 'fail')
+                     and (l.finished_at, l.id) > (v.finished_at, v.id))
  order by c.verified_at desc, c.verification_id desc limit 1
  for share of c";
 

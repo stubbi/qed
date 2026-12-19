@@ -1626,8 +1626,12 @@ among them, is never cached and never answers. A private base capture or depende
 nothing. A later pass or fail of the same candidate removes its earlier rows: a recheck that fails
 withdraws the earlier pass from the cache, as it withdraws a release. The latest verdict answers.
 Every draft that a removed row answered, and that has no run of its own, is queued in the same
-transaction and runs (`input_cache::supersede`): no draft keeps a verdict that is no longer the
-latest, after a failed recheck or a sweep in a new environment alike.
+transaction and runs (`input_cache::supersede`), after a failed recheck or a sweep in a new
+environment alike. A lookup also reads only a verification that is its candidate's latest pass or
+fail. So a later verdict that removed no row stops the answer too: during a rollback, a worker of a
+release before the cache records verdicts without removing any. A draft answered before such a
+verdict keeps its answer until the candidate's next pass or fail under a worker with the cache,
+which removes the row and queues the draft.
 
 **Who may be answered.** This follows ADR 0025 decision 3. Only a native draft takes an answer,
 and its result stays private to its owner: it is answered from the owner's own verifications of
