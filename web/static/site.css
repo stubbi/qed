@@ -872,8 +872,8 @@ body.home-page { background:#000; }
 .tc-list>li{border-bottom:1px solid var(--qa-rule)}
 .tc-list summary,.tc-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;min-height:56px;padding:8px 4px;font-size:14px}
 .tc-list summary::-webkit-details-marker{display:none}
-.tc-list summary::after{content:"+";color:var(--qa-muted)}
-.tc-list [open]>summary::after{content:"−"}
+.tc-list summary::after{content:"+" / "";color:var(--qa-muted)}
+.tc-list [open]>summary::after{content:"−" / ""}
 .tc-list [open]{padding-bottom:16px}
 .tc-list summary:hover{background:var(--qa-surface)}
 .tc-v{font:600 15px var(--mono);overflow-wrap:anywhere}
