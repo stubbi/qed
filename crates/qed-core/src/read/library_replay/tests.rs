@@ -208,7 +208,7 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
     .await;
     seal(&pool, ENV_A, &a, &old, &"e".repeat(64)).await;
 
-    // Image a, the current key: six roots that have not passed, of which the status shows five.
+    // Image a, the current key: six roots that have not passed, all of which the status shows.
     let long = format!(
         "kernel:qed-lean4lean: the step ran, but its outputs could not be copied back: PUT \
          https://fsn1.objects.example/qed-staging/x failed {}",
@@ -310,20 +310,27 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
     assert_eq!(
         shown,
         [
-            "New.Run",
-            "New.Wait",
-            "New.Fault1",
             "New.Fail",
-            "New.Fault2"
-        ]
+            "New.Fault1",
+            "New.Fault2",
+            "New.Fault3",
+            "New.Wait",
+            "New.Run"
+        ],
+        "fails, faults, waits, then running roots"
     );
-    let run = &current.not_passed[0];
+    let run = &current.not_passed[5];
     assert_eq!(
         (run.state.as_str(), run.attempts, run.reason.as_deref()),
         ("running", 1, None)
     );
     assert_eq!(run.finished_at, None);
-    let wait = &current.not_passed[1];
+    assert_eq!(
+        (run.modules, run.split, run.stuck.as_deref()),
+        (1, false, None)
+    );
+    assert_eq!(run.evidence, None);
+    let wait = &current.not_passed[4];
     assert_eq!(
         (wait.state.as_str(), wait.attempts, wait.interruptions),
         ("waiting", 0, 1)
@@ -332,11 +339,12 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
         wait.reason.as_deref(),
         Some("waiting for room in QED's cluster: no node had room")
     );
-    let fault = &current.not_passed[2];
+    let fault = &current.not_passed[1];
     assert_eq!(
         (fault.state.as_str(), fault.attempts, fault.interruptions),
         ("fault", 3, 2)
     );
+    assert_eq!(fault.evidence, None, "its record has no steps");
     let reason = fault.reason.as_deref().unwrap();
     assert_eq!(reason, public_reason(&long));
     assert_eq!(reason.chars().count(), REASON_CHARS);
@@ -344,13 +352,172 @@ async fn the_status_shows_the_current_key_its_unpassed_roots_and_older_keys() {
     assert!(fault.finished_at.is_some_and(|f| f > fault.started_at));
     assert_eq!(fault.updated_at, updated_at(&pool, "New.Fault1").await);
     assert_eq!(
-        current.not_passed[3].reason.as_deref(),
+        current.not_passed[0].reason.as_deref(),
         Some("kernel:qed-leanchecker: (kernel) declaration type mismatch")
     );
+    assert_eq!((current.plan.as_ref(), current.held_jobs), (None, 0));
     assert_eq!(second.older.len(), 1);
     assert_eq!(second.older[0].kernels_sha256, old);
     assert_eq!(second.older[0].roots, counts(&[("fault", 1), ("pass", 2)]));
     assert_eq!(second.older[0].updated_at, updated_at(&pool, "Old.C").await);
+}
+
+/// A root's evidence, a split, the worker's plan with a stuck root, and the jobs held for the
+/// replay, as the status shows them: numbers and QED's own step names, no log.
+#[tokio::test]
+async fn the_status_shows_each_roots_evidence_and_the_workers_plan() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV_A).await;
+    let (a, k) = ("a".repeat(64), "2".repeat(64));
+    insert(
+        &pool,
+        &Row::new(&a, &k, "FC.«184»..FC.«246»", "fault", 90, 80),
+    )
+    .await;
+    insert(
+        &pool,
+        &Row::new(&a, &k, "FC.«184»..FC.«214»", "pass", 70, 60),
+    )
+    .await;
+    insert(
+        &pool,
+        &Row {
+            attempts: 3,
+            reason: Some("kernel:lean-4.33.1: the kernel exited with 128, which is no verdict"),
+            ..Row::new(&a, &k, "FC.«231»", "fault", 50, 20)
+        },
+    )
+    .await;
+    insert(&pool, &Row::new(&a, &k, "FC.«232»", "running", 5, 1)).await;
+    let record = serde_json::json!({
+    "schema": "qed.library-replay/v3", "attempt": 3, "mode": "shared",
+    "memory_bytes": 20u64 << 30, "modules": ["FC.«231»"], "targets": ["FC.«231»"],
+    "steps": [
+        {"name": "check:library-parts", "verdict": "ok", "outputs": {}},
+        {"name": "check:modules", "verdict": "ok", "exit_code": 0, "wall_ms": 9000,
+         "peak_memory_bytes": 0, "outputs": {}},
+        {"name": "kernel:lean-4.33.1", "verdict": "fault", "exit_code": 128, "signal": null,
+         "wall_ms": 300000, "peak_memory_bytes": 0, "reason": "the kernel exited with 128",
+         "log": {"sha256": "x"},
+         "outputs": {"module_replay_mode": "shared", "kubernetes_timing": {
+            "attempts": [{"memory_limit_bytes": 20u64 << 30, "job_exit_code": 128,
+                          "job_signal": null, "job_out_of_memory": false,
+                          "job_timed_out": false, "container_wall_ms": 290000,
+                          "node": "qed-lean-xyz"}],
+            "cpu_ms": null, "peak_memory_bytes": null}}},
+        {"name": "kernel:lean4lean", "verdict": "ok", "exit_code": 0, "outputs": {}}
+    ]});
+    sqlx::query("update library_replays set record = $1 where root = 'FC.«231»'")
+        .bind(&record)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let whole = modules_sha256(&["FC.«184»..FC.«246»".to_string()]);
+    sqlx::query(
+        "insert into library_replay_splits
+            (image_sha256, kernels_sha256, root, modules_sha256, reason)
+         values ($1, $2, 'FC.«184»..FC.«246»', $3, 'ran out of memory')",
+    )
+    .bind(&a)
+    .bind(&k)
+    .bind(&whole)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let one = modules_sha256(&["FC.«231»".to_string()]);
+    let why = "faulted on each of its 3 attempts, the last with 20480 MiB; its one module cannot \
+               be split";
+    let stuck = serde_json::json!([{"root": "FC.«231»", "modules_sha256": one, "why": why}]);
+    crate::db::library_replay::write_plan(
+        &pool,
+        &crate::db::library_replay::Plan {
+            image_sha256: &a,
+            kernels_sha256: &k,
+            environment_id: ENV_A,
+            mode: "shared",
+            modules_per_root: 64,
+            runs: 2,
+            memory_bytes: vec![10 << 30, 16 << 30, 20 << 30],
+            modules: 4000,
+            roots: 71,
+            split: 1,
+            left_roots: 1,
+            stuck,
+            state: "stuck",
+            started_at: None,
+            progress_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Two verify jobs held for the replay.
+    for _ in 0..2 {
+        let job: uuid::Uuid = sqlx::query_scalar(
+            "insert into jobs (kind, payload) values ('verify', '{}') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into library_replay_holds (job_id, environment_id, until)
+             values ($1, $2, now() + interval '6 hours')",
+        )
+        .bind(job)
+        .bind(ENV_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let got = status(&pool).await.unwrap();
+    let current = &got[0].current;
+    let shown: Vec<&str> = current.not_passed.iter().map(|r| r.root.as_str()).collect();
+    assert_eq!(
+        shown,
+        ["FC.«231»", "FC.«232»", "FC.«184»..FC.«246»"],
+        "a split root comes last"
+    );
+    let stuck = &current.not_passed[0];
+    assert_eq!(stuck.stuck.as_deref(), Some(why));
+    assert!(!stuck.split);
+    let e = stuck.evidence.as_ref().expect("evidence");
+    assert_eq!(
+        (e.attempt, e.mode.as_deref(), e.modules, e.memory_bytes),
+        (Some(3), Some("shared"), Some(1), Some(20 << 30))
+    );
+    let kernel = &e.steps[2];
+    assert_eq!(kernel.name, "kernel:lean-4.33.1");
+    assert_eq!(
+        kernel.resource,
+        Some(crate::library_replay::Resource::Exit128)
+    );
+    assert_eq!(kernel.runs.len(), 1);
+    assert_eq!(kernel.runs[0].memory_limit_bytes, 20 << 30);
+    assert_eq!(kernel.runs[0].container_wall_ms, Some(290000));
+    let shown = serde_json::to_string(&got).unwrap();
+    for private in ["qed-lean-xyz", "\"log\"", "\"sha256\":\"x\""] {
+        assert!(!shown.contains(private), "{private} in {shown}");
+    }
+    assert!(current.not_passed[2].split);
+    assert_eq!(current.not_passed[2].stuck, None);
+    let plan = current.plan.as_ref().expect("the plan");
+    assert_eq!(
+        (
+            plan.state.as_str(),
+            plan.runs,
+            plan.roots,
+            plan.split,
+            plan.left
+        ),
+        ("stuck", 2, 71, 1, 1)
+    );
+    assert_eq!(plan.memory_bytes, [10 << 30, 16 << 30, 20 << 30]);
+    assert_eq!(plan.stuck_count, 1);
+    assert_eq!(plan.stuck[0].root, "FC.«231»");
+    assert_eq!(current.held_jobs, 2);
 }
 
 /// Shared blocks a plan's root node read or found in the cache.

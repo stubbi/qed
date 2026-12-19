@@ -1078,6 +1078,7 @@ impl<'a> Context<'a> {
             stage: Stage::Replay,
             scratch: vec![],
             prestage: None,
+            prestage_source_export_dirs: false,
             memory: None,
             retry_memory: None,
             replay_memory_canary: false,
@@ -3790,9 +3791,8 @@ async fn fetch_repository(
                 "the project asks for {toolchain_file}; this environment is {}",
                 ctx.env.toolchain
             );
-        } else if let Err(why) = libraries::refuse_compiled(fetched, None) {
-            s.verdict = StepVerdict::Fault;
-            s.reason = why;
+        } else if let Err(refused) = libraries::refuse_compiled(fetched, None) {
+            record_refused(s, refused);
         } else {
             match comparator::read_project(&project_dir, &spec.comparators) {
                 Ok(read) => {
@@ -4196,12 +4196,10 @@ async fn run_project_input(
             .filter_map(|d| d.subdirectory.as_ref().map(|p| (d.name.clone(), p.clone())))
             .collect();
         if o.ok()
-            && let Err(why) =
+            && let Err(refused) =
                 libraries::refuse_compiled_dependencies(&project_dir, &provided, &subdirs)
         {
-            let s = &mut rec.steps[idx as usize];
-            s.verdict = StepVerdict::Fault;
-            s.reason = why;
+            record_refused(&mut rec.steps[idx as usize], refused);
         }
     }
     // A package the environment provides is read from the environment's own directory, never
@@ -4245,6 +4243,10 @@ async fn run_project_input(
         if native {
             c.ro.push(project_dir.clone());
             c.rw.push(project_dir.join(".lake"));
+            // The exporter will create this same directory later. Preparing it early allows
+            // the Kubernetes executor to include its directory metadata in the build's copy.
+            // If preparation fails, the ordinary export step still creates its own directory.
+            c.prestage_source_export_dirs = std::fs::create_dir(w.join("exports/describe")).is_ok();
         } else {
             c.rw.push(project_dir.clone());
         }
@@ -4615,10 +4617,12 @@ async fn run_project_input(
                                 ),
                             ]),
                         ),
+                        // A refusal by the capture policy names it; the ledger does not
+                        // schedule the same capture again under it (`qed_core::refusal`).
                         Err(error) => (
                             StepVerdict::Fault,
                             format!("registry package is not eligible: {error:#}"),
-                            BTreeMap::new(),
+                            registry_capture::fault_outputs(error),
                         ),
                     },
                 )
@@ -4820,6 +4824,21 @@ fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdic
             StepVerdict::Fault,
             "the compiler ended without an exit status".into(),
         ),
+    }
+}
+
+/// A fetch step whose tree the input scan did not admit faults. A tree the scan refused by the input
+/// policy is a refusal (`qed_core::refusal`): the step names the policy, so neither the job's
+/// retries nor a sweep runs the same inputs again under it. A scan that could not decide is an
+/// ordinary fault.
+fn record_refused(step: &mut StepRecord, refused: libraries::Refused) {
+    match refused.policy() {
+        Some(policy) => qed_core::refusal::refuse(step, policy, refused.reason().to_owned()),
+        None => {
+            step.verdict = StepVerdict::Fault;
+            step.reason = refused.reason().to_owned();
+            step.outputs.remove(qed_core::refusal::OUTPUT);
+        }
     }
 }
 

@@ -5,7 +5,9 @@ ADR 0018 (warm capacity), ADR 0021 and ADR 0048 (library replays), ADR 0023 (mod
 ADR 0025 (verification at registry scale), the `qed.kernel-build/v1` identity of ADR 0028 and the
 job classes of ADR 0030. Replaces the one-off profile work of stubbi/qed#258 with a rule. Amends the
 re-verification rules of `docs/verification.md` (decision 7). Touches the trust boundary
-(decisions 3, 6, 7 and 8) and needs a second reviewer.
+(decisions 3, 6, 7 and 8) and needs a second reviewer. Amended 19 Dec 2026: lean4lean for v4.33.1
+moved from `61ff34d` to `8a3735a` in place, before steps 4 to 6 exist ("Before the defect
+records").
 
 ## Context
 
@@ -321,6 +323,32 @@ the build.
 The sample stays. Its draw is weighted by reads and citations, so that the records people use are
 re-run most often. Its size comes from the re-check budget. Its purpose is unchanged: to catch
 images that no longer reproduce and builds that differ.
+
+### Before the defect records
+
+stubbi/qed#298 moved the counted lean4lean of v4.33.1 from `61ff34d` to `8a3735a` in the existing
+environments, not in a successor (decision 8), and the counted module kernels of v4.33.1 changed
+for stubbi/qed#176 in the same release. Nothing stored changed: every run made before keeps its
+attestation and its status, and its kernel steps name the binaries that ran
+(`binary_sha256`, `version`, `from`). Two records are owed once step 4 exists:
+
+- `component` kernel, `affects` every lean4lean build of `61ff34d`: each `binary_sha256` stored for
+  a kernel step whose lean4lean `version` is `61ff34d`. QED built that commit from 2 Dec 2026
+  (cf31ba2f), and its replay patch changed on 7 and 8 Dec (2125eba2, b199db1d), so there is more
+  than one; `6ef5e1c9…fb82ca` is the last, keyed in `keyed-binaries.sha256` since 14 Dec. `effect`
+  `may_accept`, `fixed_by` the `8a3735a` build, `source` lean4lean `ba5cc53` (a constructor field
+  read as recursive in one check and not in another gave a recursor that proves `False`). On the
+  two-kernel v4.33.1 profile it fails the listing rule, so each listed declaration in its scope
+  becomes `rechecking` (decision 6). The scope predicate should be narrower than `all`, for
+  example runs whose replayed modules declare an inductive type.
+- `component` kernel, `affects` every `qed-leanchecker` build of v4.33.1 before 19 Dec 2026: each
+  `binary_sha256` stored for its kernel steps before this change, `de0c2636…0651eb` the last.
+  `effect` `may_accept` (a redeclared theorem skipped unchecked, stubbi/qed#176), scope
+  module-replay runs. A run in a library environment lists only on a sealed
+  replay of its image (ADR 0048), and the `61ff34d` lean4lean refused eight Mathlib modules of the
+  pinned image, so no listing should fall in this scope; the record makes that checkable.
+
+Until then, listings made with those binaries stay as they are.
 
 ## Consequences
 

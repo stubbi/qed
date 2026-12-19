@@ -3,6 +3,56 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0440_input_refusals.sql (engine, 19 Dec 2026)
+
+A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,
+"Refusals"). New table `input_refusals`: one row per candidate's inputs (`candidate_id`,
+`input_generation`) and policy, with the verifier and the verification of the latest refusal. A
+refusal under a new verifier replaces the row, so the table holds at most one row per inputs and
+policy. The worker writes it in the transaction that records the run, and ends the job instead of
+trying it again. The fault sweep leaves out a candidate whose current inputs have a row under the
+input policy and its own verifier. On `registry_package_capture_retries`, the new state and outcome
+`refused`: a capture the capture policy refused, final for its row, which is never scheduled again.
+Writer: worker. No verdict, run, candidate or attestation changes. The previous binary reads
+neither and runs refused candidates again, as before.
+
+## 0438_interactive_jobs.sql (engine, 19 Dec 2026)
+
+- New partial index `jobs_verify_ended` on `jobs (finished_at) include (priority)` for verify jobs
+  that ended (`done` or `failed`): the claim reads whether the last one was interactive
+  (`jobs::BATCH_TURN`) in one backward step. Built first, in the migration's transaction, as
+  `jobs_running_group`: writes to `jobs` wait for the build, and the migration holds that lock
+  before the row locks of the update, so a draft sent meanwhile cannot deadlock with it. A test
+  fails when the read scans the ended jobs.
+- Queued verify jobs that a person waits for move to priority -100
+  (`jobs::INTERACTIVE_PRIORITY`): the jobs `native::enqueue` queued (`payload.via` `native`) and
+  course checks (`payload.course` true). Course checks were queued at 300 and drafts at 100.
+  Running and ended jobs, and a sweep's or a retry's job of a draft, keep their priority. A job
+  already below zero is left alone, so a second run changes nothing. Only queued verify jobs are
+  read, about 7,900 in production. No verdict, run or candidate changes. Writer: worker and site.
+
+## 0436_runs_finished.sql (engine, 19 Dec 2026)
+
+- New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where
+  `finished_at` is set. `GET /api/v1/status` counts the runs of every visibility that ended in the
+  last hour and day (only public runs by verdict), and reads when the last run ended with a result
+  (`qed_core::read::registry::RUNS_SQL`).
+  Without the index each call reads all of `runs`, which keeps every run. A test fails when the
+  counts scan the table. Reader: site.
+
+## 0435_library_replay_resilience.sql (engine, 19 Dec 2026)
+
+The library replay keeps going on its own and says where it stands (ADR 0048, decisions 8 to 10).
+New columns on `library_replays`: `created_at` (when the root's row was first written; rows that
+exist get the migration's time) and `room_waits` (waits for room since the root's last record,
+default 0). Both have constant defaults, so the table is not rewritten. New table
+`library_replay_splits`: one row per root split into its halves after it ran out of memory or
+time, referencing the root's row; evidence, so the worker appends and never changes or removes
+one. New table `library_replay_plans`: the worker's plan for an image under one key, one row per
+key, which it replaces on each pass of its loop; `GET /api/v1/status` reads it. Writer: the
+worker. No verdict or attestation changes; a root's record is now `qed.library-replay/v3`, which
+adds `memory_bytes`.
+
 ## 0434_job_interruptions.sql (engine, 19 Dec 2026)
 
 New column `jobs.interruptions` (integer, default 0): how often a job's run was cut off because

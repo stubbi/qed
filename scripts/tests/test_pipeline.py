@@ -180,9 +180,11 @@ class Actions(unittest.TestCase):
 
     def test_only_publish_jobs_can_sign_and_push(self):
         publishers = {("images.yaml", f"publish-{n}") for n in IMAGES} | {("library-images.yaml", "publish")}
+        # The mirror pushes only copies of pinned third-party images, and signs nothing.
+        mirror = ("mirror-images.yaml", "mirror")
         for file, name, job in jobs():
             if job["permissions"].get("packages") == "write":
-                self.assertIn((file, name), publishers)
+                self.assertIn((file, name), publishers | {mirror})
             if job["permissions"].get("id-token") == "write":
                 self.assertIn((file, name), publishers | {("cli-release.yaml", "publish")})
 
@@ -643,6 +645,49 @@ class Publishing(unittest.TestCase):
             self.assertFalse((ROOT / "crates" / crate / "build.rs").exists(), crate)
 
 
+class SetUpFailures(unittest.TestCase):
+    """CI on main that failed in GitHub's set-up of its jobs is rerun once (scripts/rerun-ci.sh)."""
+
+    workflow = WORKFLOWS["images.yaml"]
+
+    def test_only_the_rerun_job_may_rerun_ci_and_only_when_the_gate_asks(self):
+        writers = [(file, name) for file, name, job in jobs() if job["permissions"].get("actions") == "write"]
+        self.assertEqual(writers, [("images.yaml", "rerun-ci")])
+        job = self.workflow["jobs"]["rerun-ci"]
+        self.assertEqual(job["needs"], "gate")
+        self.assertTrue(only_on_main(job["if"]))
+        self.assertIn("needs.gate.outputs.rerun != ''", job["if"])
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
+        self.assertNotIn("environment", job)
+        checkout, rerun = steps(job)
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(rerun["env"], {"GH_TOKEN": "${{ github.token }}", "RUN": "${{ needs.gate.outputs.rerun }}",
+                                        "SHA": "${{ github.sha }}"})
+        self.assertEqual(rerun["run"], 'scripts/rerun-ci.sh "$RUN" "$SHA"')
+        self.assertEqual(self.workflow["jobs"]["gate"]["outputs"]["rerun"], "${{ steps.gate.outputs.rerun }}")
+
+    def test_only_the_first_gate_asks_for_a_rerun(self):
+        # The second gate of a publish job, and the gates of the other releases, fail and say how.
+        asking = [job for job, step in gate_steps() if step["env"].get("RERUN_SETUP_FAILURES") == "true"]
+        self.assertEqual(asking, ["gate"])
+        for file, name, job in jobs():
+            if (file, name) != ("images.yaml", "gate"):
+                for step in steps(job):
+                    self.assertNotIn("RERUN_SETUP_FAILURES", step.get("env", {}), f"{file} {name}")
+
+    def test_the_rerun_waits_for_the_slowest_ci_job_within_its_timeout(self):
+        script = (ROOT / "scripts" / "rerun-ci.sh").read_text()
+        wait = int(re.search(r'^wait="\$\{RERUN_WAIT_SECONDS:-([0-9]+)\}"$', script, re.M)[1]) / 60
+        ci = WORKFLOWS["ci.yaml"]["jobs"]
+        longest = max(max(map(int, re.findall(r"[0-9]+", str(job["timeout-minutes"])))) for job in ci.values())
+        self.assertGreaterEqual(wait, longest + ci["tested"]["timeout-minutes"])
+        self.assertLess(wait, self.workflow["jobs"]["rerun-ci"]["timeout-minutes"])
+
+
+# The Dockerfile frontend, from its copy in ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt).
+SYNTAX = r"^# syntax=ghcr\.io/stubbi/qed-mirror/docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$"
+
+
 class Dockerfiles(unittest.TestCase):
     # The data-only library is built and signed in its separate workflow.
     files = sorted(p for p in (ROOT / "deploy").glob("*/Dockerfile") if p.parent.name != "environment")
@@ -650,7 +695,7 @@ class Dockerfiles(unittest.TestCase):
     def test_bases_are_pinned_by_digest(self):
         for path in self.files:
             lines = path.read_text().splitlines()
-            self.assertRegex(lines[0], r"^# syntax=docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$", path)
+            self.assertRegex(lines[0], SYNTAX, path)
             stages = set()
             for line in lines:
                 match = re.match(r"^FROM\s+(\S+)(?:\s+AS\s+(\S+))?", line)
@@ -663,7 +708,7 @@ class Dockerfiles(unittest.TestCase):
     def test_library_image_builds_offline_and_contains_no_runtime(self):
         path = ROOT / "deploy/environment/Dockerfile"
         text = path.read_text()
-        self.assertRegex(text.splitlines()[0], r"^# syntax=docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$")
+        self.assertRegex(text.splitlines()[0], SYNTAX)
         self.assertIn("FROM ${QED_VERIFY_IMAGE} AS library", text)
         self.assertLess(text.index("RUN /bin/sh /recipe/fetch.sh"), text.index("RUN --network=none /bin/sh /recipe/build.sh"))
         final = text[text.index("FROM scratch"):]
@@ -677,7 +722,7 @@ class Dockerfiles(unittest.TestCase):
             users = re.findall(r"^USER\s+(\S+)", final, re.M)
             if path.parent.name in RUNTIMES:
                 continue
-            self.assertIn("FROM gcr.io/distroless/", final, path)
+            self.assertIn("FROM ghcr.io/stubbi/qed-mirror/distroless/", final, path)
             self.assertEqual(users[-1:], ["65532:65532"], path)
 
     def test_a_departure_from_the_runtime_rule_is_recorded_and_runs_as_its_user(self):
@@ -718,7 +763,7 @@ class Tools(unittest.TestCase):
         for name, _ in versions:
             self.assertRegex(text, rf"\n{name}_SHA256=[0-9a-f]{{64}}\n", name)
             self.assertIn(f'"${name}_SHA256"', text, f"{name} is checked")
-        self.assertRegex(text, r"\nBUILDKIT_IMAGE=moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}\n")
+        self.assertRegex(text, r"\nBUILDKIT_IMAGE=ghcr\.io/stubbi/qed-mirror/moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}\n")
         fetch = text[text.index("fetch() {") : text.index("\n}\n", text.index("fetch() {"))]
         self.assertRegex(fetch, r'echo "\$3  \$work/\$1" \| sha256sum --check --quiet - \|\| \{\n\s+echo "FAIL')
         requirements = (ROOT / "scripts" / "ci" / "requirements.txt").read_text()

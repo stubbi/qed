@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run on a disposable GitHub-hosted Linux runner after the candidate image passed
-# its ordinary smoke test. No login, publication, deployment or cluster access.
+# its ordinary smoke test. No publication, deployment or cluster access. It logs in nowhere; the
+# job's read-only ghcr.io login (packages: read) authenticates its pulls.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request ]] || {

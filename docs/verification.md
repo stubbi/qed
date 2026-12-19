@@ -218,6 +218,13 @@ The counted kernels of the module-replay profile read compiled modules, so the r
   lakefile cache configures the build, as the lakefile does, and is never on a module path. A
   package the environment links must still be the link to the environment's directory.
 
+Each of these findings is a refusal ("Refusals" below), and so is a checkout with more than
+2,000,000 entries: the scan decided from the tree alone (`libraries::Refused::Policy`), and the
+step's output `refusal_policy` is `qed.input-policy/1`. Projects that pin ProofWidgets are refused
+at `fetch:dependencies`: its repository holds `widget/package-lock.json.trace`, which has a Lake
+trace's name. A directory the scan cannot read, and a linked package that the fetch step replaced,
+are no decision of the policy (`Refused::Undecided`): those faults are retried as before.
+
 **What the kernels load.** `LEAN_PATH` is the environment's library directories (including the
 toolchain), the environment's packages the run links, then the run's own libraries: the project's
 build and each fetched package's build. Lean takes a module root from the first directory that has
@@ -280,6 +287,26 @@ a module-replay run in a library environment is listed only when its attestation
 replay of its library image by its own counted kernels (ADR 0021, ADR 0048). The toolchain's
 modules come from the checksum-pinned Lean release in the verifier image.
 
+A module kernel replays a module into the environment of the module's imports, so a constant whose
+name the imports have is a constant the replay cannot check on its own. Lean v4.33.1's replay does
+not send such a theorem to the kernel when the imported one has the same type, universe parameters
+and `all`, and Lean's import keeps the later module's copy, so a module could redeclare an imported
+theorem with any proof and every importer would load it unchecked (stubbi/qed#176). lean4lean's
+replay sends it, and its kernel refuses every name it has, including a theorem the module system
+realizes again: the library image `v4.33.1-fc-9097e2f9` has eight equation and congruence lemmas
+(`Quotient.lift.congr_simp` in six Mathlib modules among them) that a Mathlib module redeclares
+from its imports, each the same in its value too. Both counted module kernels of v4.33.1 now take
+the rule between the two (`QedModules.toReplay`): a theorem whose imported constant is a theorem
+with the same name, universe parameters, type, value and `all` (compared as expressions, binder
+names included) is left out of the replay, because its imported copy was checked where it was
+declared; any other constant whose name the imports have fails the module with the kernel's
+message `(kernel) constant has already been declared`. The fixtures `QedDupT` (another proof),
+`QedDupS` (a proof where the import's is `sorry`), `QedDupA` (a theorem where the import has an
+axiom, which Lean's import would keep over the axiom) and `QedDupI` (the same theorem) in
+`deploy/lean/replay/same-verdicts.sh` hold the image build to it. A fresh kernel imports the run
+with Lean's import and replays everything into an empty environment, so it checks the copy the
+import keeps and needs no such rule.
+
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
 when its image is built. A build that tries to write there ends in a fault, never in a rejection.
@@ -294,8 +321,9 @@ later commits and submissions of the library's repository.
 In the module-replay profile a run re-checks its own declarations on top of the environment's
 compiled modules. The library replay checks those modules once per library image and kernel
 profile, root by root (ADR 0048, stubbi/qed#158). The worker runs it when `QED_LIBRARY_REPLAY`
-names the image; each root is a run of its own in the cluster, with the step pods, the step limit
-and the step memory of a run.
+names the image; each root is a run of its own in the cluster, with the step pods and the step
+limit of a run, and up to `QED_LIBRARY_REPLAY_RUNS` roots run at once (1 by default), each with a
+run's room held back from verify jobs.
 
 - **Roots.** The worker lists every `.olean` of the image's library directories from the mounted
   volume and names each module as Lean's `String.toName` reads it back, with `«»` around a part
@@ -305,7 +333,11 @@ and the step memory of a run.
   `N` modules (`qed_verify::library_replay::split`). The counted kernels take each name as a prefix
   (ADR 0022), so a root's targets are subtrees. A module with more than `N` modules under it is a
   root `=M` of its own, which checks that `M` declares nothing; the modules under it are split
-  further.
+  further. A root of several targets that runs out of memory or time with all an attempt may have
+  is split into two halves (`library_replay::halves`): its targets in order, cut where the two
+  sides hold the nearest to half of its modules, each named as a root is. The halves replace it in
+  the plan (`library_replay_splits`), and are split in turn. A root of one target cannot be split,
+  since no name replays part of a target's modules.
 - **Checks.** `check:library-parts`, trusted: each module's `.olean` is a regular file and it has
   no other part or all four (`.olean.server`, `.olean.private`, `.ir`, `.ir.sig`); anything else
   is a fault. The production library is built with the module system, so all its modules have five
@@ -317,25 +349,28 @@ and the step memory of a run.
   one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
   step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
-  The module check and each kernel step that use all of the step memory run once more with 16 GiB,
-  the most the namespace's LimitRange allows a container, within the run's memory, before the step
-  is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
-  time, and a step that fell back is judged without its log, so a rejection found there is a fault.
-  A step that ends with exit code 128, no signal, and no reason but `Error` runs again in the same
-  way: runsc 20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory
-  kill so. Its record says it ended with 128, never that it ran out of memory, and a last attempt
-  that ends so is a fault. `RULES` 4 makes this part of the key: under 3 root
-  `FormalConjectures.ErdosProblems.«184»..` faulted so on each of its three attempts (15 Dec 2026).
-- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the result,
-  the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of
+  The module check and each kernel step ask for the memory of the root's attempt
+  (`QED_LIBRARY_REPLAY_MEMORY`: 10, 16 and 20 GiB by default), bounded by the run's memory and at
+  least `QED_STEP_MEMORY_MIN`. A step that runs out of it is a fault, and so is one that ends with exit
+  code 128, no signal, and no reason but `Error`: runsc 20261012.0, which the cluster runs under the
+  systemd cgroup driver, reports a memory kill so. Its record says it ended with 128, never that it
+  ran out of memory. A `shared` kernel step does not fall back to one process per target (ADR
+  0026): a root of several targets is split instead. `RULES` 5 makes this part of the key: under 4
+  root `FormalConjectures.ErdosProblems.«184»..` ended with 128 at 16 GiB on each of its three
+  attempts, and its module `«231»` needs 13.2 GiB natively (19 Dec 2026).
+- **Records.** A root's record (`qed.library-replay/v3`) holds its modules, the steps, the result,
+  the attempt, the runs cut off before it and the memory its steps asked for, and goes to the blob
+  store under its SHA-256. A row of
   `library_replays` keys it by the image's digest, `kernels_sha256` (the SHA-256 of the profile's
   name, the toolchain, the SHA-256 of `qed-modcheck`, each counted module kernel with its command
   and the SHA-256 of its binary, and the version of QED's own rules that run and judge a root,
   `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is
-  final; a fault is tried again, three attempts in all; a wait for room uses no attempt. A run cut
+  final; a fault is tried again, three attempts in all; a wait for room uses no attempt, and each
+  wait since the root's last record doubles the one before, from a minute up to fifteen. A run cut
   off without a record for a reason outside the root is an interruption: a worker told to stop puts
   the root back; a killed worker's root is taken over when its lease runs out, or put back by a
-  worker that replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first
+  worker that replays other kernels; or the cluster had no room for a step's retry with more
+  memory. The first
   40 of a root use no attempt; after that a takeover or a refused retry uses one, so a root that
   itself stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under
   other kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet
@@ -348,8 +383,9 @@ and the step memory of a run.
   of time, memory or stack, and lean4lean's `deep recursion: <loop>` and
   `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
   message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
-  any line wins over a stop. A root that faulted on each of its attempts stops the replay too: no
-  set can cover the image, and the held verify jobs run without one. A root that failed wrongly
+  any line wins over a stop. A root that faulted on each of its attempts and is not split is stuck:
+  no set can cover the image under its key, and the held verify jobs run without one. The other
+  roots still run, so that one pass finds every root that does not pass. A root that failed wrongly
   keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
   a new replay under it (ADR 0048).
 - **The set.** When passing roots cover every module of the image and no root failed, the worker
@@ -361,8 +397,9 @@ and the step memory of a run.
   database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
   A run recorded before the set existed names none and is not listed. A run that names no set QED
   holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
-  conditional or open theorem. While roots are left, the worker holds the verify jobs of the
-  image's environment until the replay ends, without using their attempts.
+  conditional or open theorem. While the replay is pending, the worker holds the verify jobs of
+  the image's environment without using their attempts: until a set is sealed, a root fails or is
+  stuck, or no root has ended for six hours. A stalled replay holds no job until a root ends again.
 
 A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
 replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
@@ -415,9 +452,69 @@ the counted steps only:
   stays a rejection through `Outcome::special_files`. None of these cases is a pass.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
-(30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
-fail. A run the cluster had no room for is not a fault and is not recorded: its job waits for room
+(30 s, doubling, capped at one hour) until its attempts run out. A refusal is the exception: its
+job ends at its first attempt ("Refusals"). A fault never becomes a pass or a fail. A run the cluster had no room for is not a fault and is not recorded: its job waits for room
 without using an attempt ("Waiting for room" below).
+
+### Refusals
+
+A refusal is a fault that QED's own policy decided from a run's inputs alone (`qed_core::refusal`).
+It is no pass and no fail, since QED did not check the proof, and the candidate shows the fault
+with its reason. The same inputs under the same policy and verifier are refused again, so the step
+that refuses names the policy and its version in its output `refusal_policy`:
+
+| `refusal_policy` | Step | What it refuses |
+| --- | --- | --- |
+| `qed.input-policy/1` | `fetch:source`, `fetch:dependencies`, counted | A checkout, or a package Lake cloned for it, that holds a compiled Lean file, a Lake build directory or trace, or a native library; a package Lake left that is no directory; more than 2,000,000 entries ("What a run may bring") |
+| `qed.registry-capture-policy/1` | `capture:registry-package`, not counted | Observed import views of a registry package whose roles, parts or order differ from what the capture requires (`import_coverage::check_package_ordinary_coverage`), such as "ordinary package import role or relative order differs" (stubbi/qed#254) |
+
+A run is refused when its first counted fault is a refusal at a fetch step. Its job ends at once,
+whatever attempts it has left (`jobs::finish_refused`), and `input_refusals` records the
+candidate's inputs (its id and input generation), the policy, the verifier and the verification.
+The row holds the latest refusal of those inputs under that policy, so a refusal under a new
+verifier replaces it. Only a job that let the candidate choose its environment, as the fault sweep
+does, records its refusal. A job that names one, such as an environment sweep's, may have been
+refused where the candidate itself would not run, so it ends without a record and the fault sweep
+runs the candidate as before.
+The fault sweep leaves out each candidate whose current inputs have a row under the input policy
+and the sweeping worker's verifier, in its list and again under the candidate's lock
+("Re-verification"). Under another verifier the candidate runs once more, and a second refusal
+adds the row that the later sweeps read. A run that faulted for another reason before the scan,
+such as a fetch that lost the network, records no refusal.
+
+The verifier (`qed_worker::refusal::verifier`) is the SHA-256 of the worker's verify image
+(`QED_VERIFY_IMAGE`), its default environment, and each environment it serves with that
+environment's images. A release publishes a new verify image whenever the verifier's code changes,
+the two policies included (docs/deployment.md, "Verifier inputs"). So a relaxed policy reaches
+every candidate it refused, once. An environment added, changed or removed gives a new verifier
+too: a candidate may then take another environment, or link a package it fetched before. The
+workers of a deployment serve the same environments, so they share one verifier.
+
+A new verify image is a new verifier whatever changed in it, so refused candidates do not wait
+for a change to the policy. In December 2026 the verify image changed in 64 of 131 releases,
+several times a day. A refused candidate therefore still runs about four times a day: once at
+each release with a new verify image. Before, it ran at every six-hourly sweep and every release,
+about twelve times a day, and its job spent every attempt each time.
+
+Which environment a candidate takes is the worker's own code (`Environments::choose`), and is not
+part of the verifier. A release that routes a candidate to another environment, such as one that
+provides a package the candidate fetched and the scan refused, reaches the candidates refused
+before only at the next release with a new verify image. To run them sooner, delete their rows
+from `input_refusals` (docs/operations.md, "Refused inputs").
+
+A capture refusal leaves the proof's pass as it is. Its row in the capture ledger
+(`registry_package_capture_retries`) ends `refused`, for good: the ledger schedules no recapture of
+it. The ledger keys its rows by the registry build profile, which names the verify image
+(`RegistryBuildProfile`), so a release that changes the capture policy is a new profile. A row of
+an earlier profile is no longer read, as before for every state. Nothing queues a run to capture
+under the new profile: the ledger schedules no recapture of a refused row, and the fault sweep
+does not run a candidate whose proof passed. The capture waits for the candidate's next run, from
+the daily sample or an environment sweep, which records it in a row of its own. An operator who
+wants it sooner queues a verify job for the candidate (docs/operations.md, "Refused inputs").
+
+Every other fault is retried as before: a scan that could not read a directory, a linked package
+the fetch step replaced, a toolchain or a package revision the environment does not have, a time
+limit, a memory kill, a sandbox or storage error, an observer that did not finish.
 
 ### Logs
 
@@ -1196,18 +1293,24 @@ The kernels' built-in support (GMP acceleration of `Nat.div`, `Nat.mod`, `Nat.gc
 `Nat.decEq`; `autoParam`) is tied to the definitions of their own toolchain, and those changed between
 v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about it. So:
 
-- **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
-  last on that toolchain). lean4lean bounds its work with fuel (`Lean4Lean/FuelConfig.lean`): by
-  default one `whnf` call unfolds at most 100,000 definitions at its head, and one lazy delta
-  reduction takes at most 1,000 steps. Lean's kernel bounds neither when it replays a module. A
-  `decide +kernel` search in continuation-passing style needs more of the first. Checking by
-  definitional equality that entry 138 of a `![…]` vector is a given number needs more of the
-  second. QED runs lean4lean with `--config:whnf=1000000000` and `--config:lazyDelta=1000000000`.
-  At the measured 100,000 unfoldings per second, either bound outlasts the step's time limit
-  (ADR 0050). The other fuel fields keep their defaults. A counted kernel that gives up on its
-  own, as lean4lean does when a fuel counter runs out, exits 1. A run's kernel step records a
-  rejection, and a library replay root records a fault; that is a known gap (ADR 0050).
-  In the core environment both replay the run's whole import closure
+- **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `8a3735a`, the
+  last on that toolchain). It adds two fixes to `61ff34d`, which QED built before 19 Dec 2026:
+  `ba5cc53` reads each constructor field of an inductive type from one normalization, where a
+  field read as recursive in one check and not in another gave a recursor that proves `False`; and
+  `8a3735a` bounds `Nat` numerals at 128 MB as Lean v4.33.1's kernel does (`LEAN_NAT_MAX_SIZE`,
+  lean4#14849), with its messages `the kernel refused …` (stubbi/qed#298). A run checked by a
+  `61ff34d` build names that binary's SHA-256 in its kernel step (`6ef5e1c9…` for the last one),
+  so a defect record can select every such run (ADR 0052). lean4lean bounds its work with fuel
+  (`Lean4Lean/FuelConfig.lean`): by default one `whnf` call unfolds at most 100,000 definitions at
+  its head, and one lazy delta reduction takes at most 1,000 steps. Lean's kernel bounds neither
+  when it replays a module. A `decide +kernel` search in continuation-passing style needs more of
+  the first. Checking by definitional equality that entry 138 of a `![…]` vector is a given number
+  needs more of the second. QED runs lean4lean with `--config:whnf=1000000000` and
+  `--config:lazyDelta=1000000000`. At the measured 100,000 unfoldings per second, either bound
+  outlasts the step's time limit (ADR 0050). The other fuel fields keep their defaults. A counted
+  kernel that gives up on its own, as lean4lean does when a fuel counter runs out, exits 1. A
+  run's kernel step records a rejection, and a library replay root records a fault; that is a
+  known gap (ADR 0050). In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
@@ -1364,7 +1467,9 @@ whose runs take a library's compiled modules as given (ADR 0021, decision 4); an
 candidates that a listed theorem rests on, each in the environment of that listing. Every six
 hours, and once when a new worker or verifier starts, one more attempt for each candidate whose
 last run ended in a fault: a fault is no verdict, so a candidate gets one once the infrastructure
-works again. Idempotency keys make each sweep
+works again. A candidate whose current inputs were refused under the input policy and the
+sweeping worker's verifier is left out, since its inputs would be refused again ("Refusals"); a
+new verify image runs it once more. Idempotency keys make each sweep
 happen once however many workers run, and queue each candidate once per sweep.
 
 A run of inputs that QED already gave a verdict, pass or fail, builds every challenge module from
@@ -1662,6 +1767,60 @@ that uses no attempt ("When the worker stops"). Verify jobs are leased
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
 
+### Interactive checks
+
+A person waits at the screen for some runs: a course check, and a draft sent from the
+workspace, the API or the MCP server. Their verify jobs are interactive: a priority below zero.
+Batch work is queued at zero or more, from 50 for an operator's `submit-project` to 300 for a
+sweep job; the registry's at 100. `prioritize-batch` takes 0 to 1000. Course checks were queued at
+300 until 19 Dec 2026, behind every ready registry job. With about three runs at once and 25
+batch runs an hour, a learner waited 2,070 s and more.
+
+Two bands of interactive work, each first in, first out:
+
+| Priority | What | Set by |
+| --- | --- | --- |
+| -100 (`jobs::INTERACTIVE_PRIORITY`) | a sender's jobs within their share | `native::enqueue`, `learn::submit` |
+| -50 (`jobs::OVERFLOW_PRIORITY`) | a sender's jobs past their share | the same |
+| 0 and more | batch work | the registry, sweeps, batches, operators |
+
+A share is how many interactive verify jobs one sender may have queued or running at -100: three
+for a draft's owner (`native::OWNER_SHARE`), two for a learner, guests included
+(`learn::LEARNER_SHARE`). The course's identity owns every course draft, so a course check counts
+its learner's checks, not the owner's. Past the share a job waits behind everyone else's share,
+and still before all batch work. It is not queued as batch work: the elastic claim orders batch
+work across classes by ready time, so it would wait behind the older registry backlog. One sender
+can still hold back others' jobs past their share, which are first in, first out; that is the
+trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
+process, bound how fast a sender fills the bands: 20 drafts an hour per account
+(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
+60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+
+When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
+raised to the sender's band, its own or one a sweep queued; a course check also marks every
+queued job of its draft to ask for what the course's rules follow (`course: true`). A sweep that
+verifies a draft with its verdict again stays batch work, and a course check of such a draft
+reads the verdict it has at once (`learn::finished`). The fault sweep (`retry_faults`) queues a
+draft's next attempt as batch work: nobody is known to watch it, since a learner's check stays
+open until its page is read again, and a draft that always faults would otherwise take a slot
+ahead of new checks on every sweep. Migration 0438 moved the course checks and drafts still
+queued to -100, and for an hour after it starts the worker moves those that site pods of the
+earlier release queued after it (`jobs::RAISE_EARLIER_DRAFTS`).
+
+The elastic claim takes a ready interactive job before batch work of every class, and lends it an
+idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first
+within its own class. One rule keeps batch work going: when no batch verify job runs and the
+verify job that ended last was interactive, batch work goes first for that claim
+(`jobs::BATCH_TURN`, read along `jobs_verify_ended`). The job's end counts, not its run's: a job
+can end without a run, and a fault that is tried again is no end. A stream of checks therefore
+keeps batch work at no run for at most the one check that ends next, and a check waits for at most
+one batch job to end. With a room of one run, checks and batch work alternate. No slot is kept
+empty for checks: one idle slot of about three would cost the registry a third of its runs.
+The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
+batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
+against a room of one and of three runs. Tests in `db/native.rs` and `qed-web/tests/learn.rs`
+check that one owner's or one learner's many jobs wait behind another sender's first.
+
 ### Elastic small jobs
 
 The optional `QED_ELASTIC_SMALL_CLASSES=on` uses the same class counts as reservations and
@@ -1669,15 +1828,16 @@ one task pool whose size is their sum (at most 4096 configured slots). It change
 path. A ready job within its positive class reservation comes before any borrowed slot.
 All running jobs of that class count against the reservation, including non-verify work.
 Inside each class the order is priority, ready time, then stable job ID. Across classes the
-oldest ready class candidate goes first. This keeps newer work in another class from
+oldest ready class candidate goes first. Interactive jobs are taken as a band of their own, before
+batch work ("Interactive checks"). This keeps newer work in another class from
 continually replacing older ready class candidates when the cluster has less room than the
 sum of reservations. Priority still governs work within a class.
 
 If no reservable job can be leased, a ready S verification may borrow an idle slot. No
 other class or job kind can borrow. Larger jobs reclaim the next available slots
 non-preemptively: a newly queued M or L job can wait for an already borrowed S
-verification to finish, but another S job cannot borrow ahead of it. The worker never
-cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
+verification to finish, but another S batch job cannot borrow ahead of it. An interactive one
+can. The worker never cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
 slot. All running verify jobs across workers, including unreleased expired leases, count
 against the smaller of configured total slots and the current room budget. When room
 is unread, there are no new verify leases; when room is unknown or unbounded, the

@@ -231,6 +231,24 @@ pub struct RegistryRuntime {
     pool: PgPool,
 }
 
+/// The registry build profile of the verify image the worker runs: the core environment's
+/// `verify` pin, which `Environments::bind_verify_image` sets to `QED_VERIFY_IMAGE`. A new verify
+/// image is a new profile, and a new verifier too (`crate::refusal`), so a capture the capture
+/// policy refused is final for its profile.
+pub(crate) fn build_profile(environments: &Environments) -> anyhow::Result<RegistryBuildProfile> {
+    let (env, _, _) = environments
+        .by_id
+        .get("v4.33.1-core")
+        .context("qualified registry core environment is missing")?;
+    let image = env
+        .images
+        .get("verify")
+        .context("registry verifier image pin missing")?;
+    let image_sha = StrictDependencyReadback::pinned_digest(image)
+        .context("registry verifier image is not immutable")?;
+    Ok(RegistryBuildProfile::new(LEAN_RELEASE, image_sha)?)
+}
+
 impl RegistryRuntime {
     pub fn load(
         config: &Config,
@@ -242,16 +260,7 @@ impl RegistryRuntime {
             config.executor == "kube",
             "registry producer requires the pinned gVisor executor"
         );
-        let (env, _, _) = environments
-            .by_id
-            .get("v4.33.1-core")
-            .context("qualified registry core environment is missing")?;
-        let image = env
-            .images
-            .get("verify")
-            .context("registry verifier image pin missing")?;
-        let image_sha = StrictDependencyReadback::pinned_digest(image)
-            .context("registry verifier image is not immutable")?;
+        let build = build_profile(environments)?;
         let name = config.environments_dir.join("toolchain-v4.33.1.json");
         let meta = name.symlink_metadata()?;
         ensure!(
@@ -267,7 +276,6 @@ impl RegistryRuntime {
                 && manifest.platform().variant.is_empty(),
             "registry installed toolchain identity differs from the pinned release"
         );
-        let build = RegistryBuildProfile::new(LEAN_RELEASE, image_sha)?;
         let storage = RegistryStorage::new(config, pool.clone())?;
         ensure!(
             storage.store_id() == policy.store_sha256,

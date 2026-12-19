@@ -55,6 +55,32 @@ const MAX_RAW_VIEW_BYTES: u64 = 16 << 20;
 const MAX_CAPTURE_EXPORT_BYTES: u64 = 256 << 20;
 pub const CAPTURE_STEP: &str = "capture:registry-package";
 
+/// A capture that the registry capture policy refused (`qed_core::refusal::CAPTURE_POLICY`): an
+/// import view that the observers read in full does not have the roles or the order the policy
+/// requires. Decided from the package's own views alone, so the same source, inputs and profile
+/// are refused again: a refused capture is final for its build profile, which names the verify
+/// image that holds the policy (`qed_core::db::package_capture_retry`).
+/// Every other capture error, an observer that did not finish or storage that failed among them,
+/// may go otherwise another time.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Ineligible(pub String);
+
+/// The outputs of a capture step that faulted with `error`: the capture policy, when it refused
+/// ([`Ineligible`]), and nothing otherwise.
+pub(super) fn fault_outputs(error: &anyhow::Error) -> BTreeMap<String, serde_json::Value> {
+    error
+        .downcast_ref::<Ineligible>()
+        .map(|_| {
+            (
+                qed_core::refusal::OUTPUT.to_owned(),
+                json!(qed_core::refusal::CAPTURE_POLICY),
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
 /// Exact frozen evidence file, always created by the trusted verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegistryEvidenceFile {
@@ -564,7 +590,7 @@ fn read_views(
                     dep_roots.len(),
                 )
             }
-            .map_err(anyhow::Error::msg)?;
+            .map_err(|why| anyhow::Error::new(Ineligible(why)))?;
             writer.save_view(
                 &bound,
                 output.observer,
@@ -989,6 +1015,26 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The import-observation refusal of stubbi/qed#254 names the capture policy, also below the
+    /// context of an outer step. An observer that did not finish is no refusal.
+    #[test]
+    fn only_an_ineligible_view_is_a_capture_refusal() {
+        let refused = anyhow::Error::new(Ineligible(
+            "ordinary package import role or relative order differs".into(),
+        ))
+        .context("registry capture");
+        assert_eq!(
+            fault_outputs(&refused),
+            BTreeMap::from([(
+                qed_core::refusal::OUTPUT.to_owned(),
+                json!(qed_core::refusal::CAPTURE_POLICY)
+            )])
+        );
+        assert!(format!("{refused:#}").contains("relative order differs"));
+        let unfinished = anyhow::anyhow!("observer batch did not finish");
+        assert!(fault_outputs(&unfinished).is_empty());
+    }
 
     #[test]
     fn observer_output_roster_is_exact_and_plain() {

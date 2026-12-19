@@ -7,7 +7,9 @@ amends it again: a capable counted kernel can replay all of a run's modules in o
 shared imports, each module against the environment of its own imports. This requires a trusted
 rollout opt-in; the default and the older descriptors keep the process-per-module command. ADR 0048
 implements decision 3's environment replay: a library image's own modules, replayed root by root,
-and the replay set a run names.
+and the replay set a run names. Amended 19 Dec 2026: a module may declare a name its imports have
+only as the same theorem, which its replay leaves out (stubbi/qed#176, "What the run takes as
+given").
 
 ## Context
 
@@ -76,6 +78,15 @@ images workflow's build from source (ADR 0019). That build runs the code of ever
 of ProofWidgets' npm tooling with write access to the build tree, so a module in the image rests on
 those sources at their pins, their build tooling and the build runner, as well as on the workflow's
 signing identity.
+
+A run's module replays into the environment of its imports, so a name it shares with them is taken
+from the imports. Until 19 Dec 2026 Lean's replay did not check a theorem of the run whose name,
+type, universe parameters and `all` an import had, whatever its proof, and Lean's import then kept
+the run's copy for every importer (stubbi/qed#176); lean4lean refused every such name, the honest
+duplicates of the module system too. Both counted module kernels now leave out a theorem that is
+the same as the imported one in its value as well, and refuse any other constant whose name the
+imports have (`QedModules.toReplay`, `docs/verification.md`). What the run takes from its imports
+for that theorem is a copy equal to one a replay checked, or to the toolchain's.
 
 ## Consequences
 

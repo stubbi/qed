@@ -27,6 +27,7 @@ pub mod package_capture_retry;
 pub mod private_dependencies;
 pub mod profiles;
 pub mod record;
+pub mod refusals;
 pub mod registry;
 #[cfg(test)]
 mod roles;

@@ -380,11 +380,11 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 }
 
 /// The version of QED's own rules that turn a replay's output into a root's verdict: the listing
-/// and split of the modules (`library_modules`, `split`), the parts check (`module_parts`), the
-/// reading of `qed-modcheck`'s report with the `=M` rule, and the steps of a root with what they
-/// mount and the classifiers that judge them (`pipeline::library_replay`). It is part of
-/// `kernels_sha256`. Raise it with every change to them that can turn a root's pass, fail or
-/// fault into another, so that the image is replayed again under the new rules (ADR 0048).
+/// and split of the modules (`library_modules`, `split`, [`halves`]), the parts check
+/// (`module_parts`), the reading of `qed-modcheck`'s report with the `=M` rule, and the steps of a
+/// root with what they mount and the classifiers that judge them (`pipeline::library_replay`). It
+/// is part of `kernels_sha256`. Raise it with every change to them that can turn a root's pass,
+/// fail or fault into another, so that the image is replayed again under the new rules (ADR 0048).
 ///
 /// 2: a root's kernel step reads lean4lean's `at <declaration>: (kernel) …` lines, so a lean4lean
 /// rejection is a fail and its stops are faults (14 Dec 2026).
@@ -399,14 +399,90 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 /// (`local::RUNTIME_ERROR_EXIT`): runsc 20261012.0 reports a memory kill so under the systemd
 /// cgroup driver. Under 3 root `FormalConjectures.ErdosProblems.«184»..` faulted so on each of
 /// its three attempts (15 Dec 2026).
-pub const RULES: u32 = 4;
+///
+/// 5: a root's step runs again with the memory of its attempt (`QED_LIBRARY_REPLAY_MEMORY`, by
+/// default 10, 16 and 20 GiB), a kernel step in `shared` mode no longer falls back to one process
+/// per target, and a root of several targets that ran out of memory or time is split into its
+/// [`halves`]. Under 4 the same root ended with exit code 128 at 16 GiB on each attempt; natively
+/// its module `«231»` needs 13.2 GiB (19 Dec 2026).
+pub const RULES: u32 = 5;
 
-/// The memory a root's `check:modules` or kernel step runs with once more after it used all of
-/// the step memory (`QED_STEP_MEMORY`, 10Gi in production): the most the LimitRange of namespace
-/// qed-verify allows a container (stubbi/cloud `deploy/apps/qed/namespaces.yaml`). The Kubernetes
-/// executor bounds it by the run's memory (`QED_RUN_MEMORY`, 20Gi), so the step waits for the
-/// root's other kernel step to end. A step that runs out of this too is a fault, as before.
-pub const ROOT_RETRY_MEMORY_BYTES: u64 = 16 << 30;
+/// The two roots a root is split into when it ran out of memory or time with all it could use
+/// (ADR 0048, decision 8): its targets in order, cut where the two sides hold the nearest to half
+/// of its modules. Each half is named as [`split`] names a root, so a split root's modules are
+/// covered by its halves and by nothing else. `None` for a `=M` root and for a root of one target:
+/// a kernel target is a prefix (ADR 0022), so no name replays part of one target's modules.
+pub fn halves(root: &Root) -> Option<[Root; 2]> {
+    if root.declares_nothing.is_some() || root.targets.len() < 2 {
+        return None;
+    }
+    let under: Vec<Vec<String>> = root
+        .targets
+        .iter()
+        .map(|t| {
+            let t = components(t);
+            root.modules
+                .iter()
+                .filter(|m| components(m).starts_with(&t))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    // The plan gives each module to exactly one target; a root that does not is no root `split`
+    // made, and is not split further.
+    if under.iter().map(Vec::len).sum::<usize>() != root.modules.len() {
+        return None;
+    }
+    let total = root.modules.len();
+    let mut before = 0;
+    let mut cut = 1;
+    let mut best = usize::MAX;
+    for (i, u) in under.iter().enumerate().take(under.len() - 1) {
+        before += u.len();
+        let off = (2 * before).abs_diff(total);
+        if off < best {
+            best = off;
+            cut = i + 1;
+        }
+    }
+    let half = |targets: &[String], under: &[Vec<String>]| {
+        let mut modules: Vec<String> = under.iter().flatten().cloned().collect();
+        modules.sort();
+        Root {
+            root: match targets {
+                [one] => one.clone(),
+                [first, .., last] => format!("{first}..{last}"),
+                [] => unreachable!("each side keeps a target"),
+            },
+            targets: targets.to_vec(),
+            declares_nothing: None,
+            modules,
+        }
+    };
+    Some([
+        half(&root.targets[..cut], &under[..cut]),
+        half(&root.targets[cut..], &under[cut..]),
+    ])
+}
+
+/// The roots of `plan` with each root in `split` replaced by its [`halves`], and theirs in turn,
+/// in the order of the plan. `split` names a root by its name and the SHA-256 of its modules, as
+/// its row does. The same plan and splits give the same roots.
+pub fn expand(plan: &[Root], split: &BTreeSet<(String, String)>) -> Vec<Root> {
+    let mut out = Vec::with_capacity(plan.len());
+    let mut stack: Vec<Root> = plan.iter().rev().cloned().collect();
+    while let Some(root) = stack.pop() {
+        let is_split = split.contains(&(root.root.clone(), root.modules_sha256()));
+        match is_split.then(|| halves(&root)).flatten() {
+            Some([first, second]) => {
+                stack.push(second);
+                stack.push(first);
+            }
+            None => out.push(root),
+        }
+    }
+    out
+}
 
 /// What binds a replay to the programs that check it: the kernel profile's name, the toolchain,
 /// each counted module kernel and the module check with the SHA-256 of its binary, and the
