@@ -224,8 +224,8 @@
   }
 
   // A fragment opens the details it names.
-  var openHash = function () { var d = document.getElementById(location.hash.slice(1)); if (d && d.open === false) d.open = true; };
-  openHash(); addEventListener("hashchange", openHash);
+  function openHash() { var t = document.getElementById(location.hash.slice(1)); if (t && t.open === false) t.open = true; }
+  openHash(); window.addEventListener("hashchange", openHash);
 
   // Suggestions under a search field, in the ARIA combobox pattern: searches that complete what
   // was typed, theorems by Lean name, fields, and statement search. Arrow keys move through them
