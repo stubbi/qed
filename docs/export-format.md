@@ -182,10 +182,12 @@ in order, the writer visits its fields in this order and writes what it has not 
 
 - `def`, `thm`, `opaque`: the name, the universe parameter names, the type, the value, the names of
   `all`;
-- an inductive block: for each type its name, its universe parameter names, its type, the names of
-  its `all` and of its `ctors`; for each constructor its name, its universe parameter names, its
-  type and the name of its type; for each recursor its name, its universe parameter names, its type,
-  the names of its `all`, and for each rule the constructor's name and the right-hand side.
+- an inductive block: its types in the order of the first type's `all`, each with its name, its
+  universe parameter names, its type, the names of its `all` and of its `ctors`; then its
+  constructors, type by type in that order and each type's in the order of its `ctors`, each with
+  its name, its universe parameter names, its type and the name of its type; then its recursors in
+  name order, each with its name, its universe parameter names, its type, the names of its `all`,
+  and for each rule the constructor's name and the right-hand side.
 
 Visiting a name visits its prefix first. Visiting a level visits its parts in order (`max` and
 `imax` left then right, a parameter's name). Visiting an expression visits, in order:
@@ -220,11 +222,31 @@ The reader runs in the analysis child of stubbi/qed#318 (`crates/qed-verify/src/
 which limits its own address space (`QED_ANALYSIS_MEMORY_MIB`, 1 GiB by default) and, for this
 kind, its CPU to 5 s (ADR 0056, decision 1). It never runs anything from the export.
 
-The request (`Ask::Delta`) names the delta export's path, the name table's path and SHA-256, the
-image's digest, the environment, and every registry module of the submission's closure with its
-entries, which the worker looks up before it starts the child. The reader takes registry entries
-through the `Registry` trait of `crates/qed-verify/src/delta.rs`; the registry (ADR 0056, decision
-6) gives it the modules a submission imports.
+The request (`DeltaRequest`, sent as `Ask::Delta`; `Analyzer::delta` in the worker) names the
+delta export's path, the name table's path, the image's digest and the environment the table's
+header must name, the environment's Lean version and githash, which header imports are registry
+modules (module name to registry module hash), every registry module of the submission's closure
+with its entries, the theorems that are statement entries, the pair's target if any, and where to
+write the canonical export. The worker looks the registry modules up before it starts the child.
+The reader takes them through the `Registry` trait of `crates/qed-verify/src/delta.rs`, which has
+one method, `module(hash)`; the child uses `InMemoryRegistry` over the request's modules, and the
+registry (ADR 0056, decision 6) implements the trait over its store, returning only modules the
+submitter may see. A `RegistryEntry` holds what the reader resolves, compares and prints with: the
+name, kind, universe parameters, type, closure, statement and (for a theorem) value hashes, binder
+kinds, axioms, whether it is a copy or a statement entry, and why it does not count, if it does not.
+
+The reader works in this order, and the first rule a submission breaks is the refusal it gets:
+the limits on the bytes, lines, imports, declarations and depth; the imports (library modules by
+name, registry modules by the request's map); the registry closure and its entries; each `extern`
+line against the library closure and the entries; the new names; the axioms; the order of the
+declarations; the canonical export and the closure's size; the printed statements; the pin.
+The deepest expression it takes is 10,000, chosen here: the printer stops at depth 400 and every
+walk of the reader is iterative, so this only bounds the work of one expression.
+
+`qed-verify read-delta` reads one export as intake does, in an analysis child with these limits,
+and prints the outcome and what the reading used. `.github/workflows/export-delta.yaml` runs it on
+a real module of Init and on the fixture module, and writes the reader's wall time, CPU time and
+peak memory to the run's summary.
 
 The answer either refuses the submission or reads it. A refusal is no verdict and records no run:
 it has a code, a message and, where there is one, the constant it is about.
@@ -234,22 +256,29 @@ it has a code, a message and, where there is one, the constant it is about.
 | `export_malformed` | the bytes are not a delta export this reader takes: bad JSON, an index out of order, a reference to a later line, an `mdata` line, a name part with `«` or `»`, a header for another format |
 | `export_too_large` | over 16 MiB, a line over 1 MiB, over 20,000 new declarations, over 256 imports, or an expression nested deeper than the reader follows |
 | `registry_closure_too_large` | the export and its registry closure together over decision 1's caps |
-| `wrong_environment` | the export's Lean version, or the table's image or environment, is not the request's |
-| `unresolved_name` | a constant resolves to nothing: not in the library closure, not the submission's, not an imported entry |
+| `wrong_environment` | the export's Lean version or githash is not the environment's |
+| `unresolved_name` | a constant resolves to nothing: not in the library closure, not the submission's, not an imported entry; or an import that is neither a library module nor a registry module the submitter may see |
 | `ambiguous_name` | a constant resolves to two different declarations |
 | `environment_mismatch` | the client's type for an external constant is not the one QED holds |
 | `name_taken` | a new name that the library image declares (outside the one allowed copy of a theorem), or that an entry of the closure has |
 | `private_name` | a new private name whose module part is not the submission's module |
-| `display_name_taken` | a new name whose display name is that of a library constant or an entry of the closure |
-| `declaration_kind` | an `axiom` or `quot` line |
+| `display_name_taken` | a new name whose display name is that of a library constant, a library private constant's display name, or an entry of the closure |
+| `declaration_kind` | an `axiom` or `quot` line, or a statement entry that is not a theorem |
 | `unsafe_or_partial` | an unsafe or partial declaration, `_unsafe_rec` included |
-| `axiom_not_allowed` | a closure that rests on an axiom other than `propext`, `Classical.choice` and `Quot.sound`, or on `sorryAx` outside a statement entry |
+| `axiom_not_allowed` | a closure that rests on an axiom other than `propext`, `Classical.choice` and `Quot.sound`, on `sorryAx` outside a statement entry's proof, or a mention of a statement entry |
 | `native_decide` | `Lean.ofReduceBool` or `Lean.ofReduceNat` in a closure, or a mention of `Lean.reduceBool` or `Lean.reduceNat` |
 | `entry_not_counted` | an imported entry that does not count in this environment |
 | `cyclic` | declarations that mention each other where no kernel can add them in order |
 
+A table of another image or environment, or a table or export QED cannot read, is no refusal: the
+answer is a fault on QED's side, and the request ends without a verdict.
+
 A reading gives the canonical export (its path, SHA-256 and size) and, for each new declaration, its
 name, display name, kind, universe parameters, `type_sha256`, `closure_sha256`,
 `statement_sha256`, axioms, whether it is a copy of a library theorem and whether it is left out
-because the closure holds that theorem, and its statement as QED prints it, with binder kinds from
-the name table and the entries. It also reports the reader's wall time, CPU time and peak memory.
+because the closure holds that theorem, whether it is a statement entry, and its statement as QED
+prints it, with binder kinds from the name table and the entries. With a target it gives the pin
+(decision 3): the first expected name the submission declares, and whether its statement, with
+universe parameters renamed by position, is the target's (or `Not` of it, for a disproof). A pin
+that does not hold is a verdict, not a refusal. `Analyzer::delta` also reports the reader's wall
+time, CPU time and peak memory.

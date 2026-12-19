@@ -218,6 +218,41 @@ enum Cmd {
         #[arg(long)]
         name: String,
     },
+    /// Read a submitted delta export as intake does (ADR 0056, Work 3): in an analysis child of
+    /// this binary with the reader's memory and CPU, unless `--in-process`. Prints the outcome as
+    /// JSON and what the reading used; exits 1 unless it reads, or is refused with `--expect`.
+    ReadDelta {
+        #[arg(long)]
+        table: PathBuf,
+        #[arg(long)]
+        export: PathBuf,
+        /// The environment id; the table's header must name it.
+        #[arg(long)]
+        environment: String,
+        /// Header imports that are registry modules, as `Module=hash`; with `--registry`.
+        #[arg(long = "registry-import")]
+        registry_imports: Vec<String>,
+        /// A JSON file holding the registry modules of the closure.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// The pair's target, its expected names (comma separated) and whether it is a disproof.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, requires = "target")]
+        expected: Option<String>,
+        #[arg(long, requires = "target")]
+        disproof: bool,
+        #[arg(long)]
+        canonical_out: Option<PathBuf>,
+        /// The refusal code to expect instead of a reading.
+        #[arg(long)]
+        expect: Option<String>,
+        #[arg(long)]
+        in_process: bool,
+        /// The child's address space in MiB.
+        #[arg(long, default_value_t = 1024)]
+        memory_mib: u64,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -769,6 +804,88 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     c.differ.is_empty() && c.missing.is_empty(),
                     "the delta export does not hash as the whole export"
                 );
+            }
+        }
+        Cmd::ReadDelta {
+            table,
+            export,
+            environment,
+            registry_imports,
+            registry,
+            target,
+            expected,
+            disproof,
+            canonical_out,
+            expect,
+            in_process,
+            memory_mib,
+        } => {
+            use qed_verify::delta;
+            let header = qed_verify::name_table::Table::open(&table)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .header;
+            let registry: Vec<delta::RegistryModule> = match registry {
+                Some(p) => serde_json::from_slice(&std::fs::read(&p)?)?,
+                None => Vec::new(),
+            };
+            let registry_imports = registry_imports
+                .iter()
+                .map(|s| {
+                    s.split_once('=')
+                        .map(|(m, h)| (m.to_string(), h.to_string()))
+                        .context("--registry-import takes Module=hash")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let request = delta::DeltaRequest {
+                export: std::path::absolute(&export)?,
+                table: std::path::absolute(&table)?,
+                image: header.image.clone(),
+                environment,
+                lean_version: header.lean.version.clone(),
+                lean_githash: header.lean.githash.clone(),
+                registry_imports,
+                registry,
+                statements: Vec::new(),
+                target: target.map(|name| delta::Target {
+                    name,
+                    expected: expected
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                    disproof,
+                }),
+                canonical_out: canonical_out.map(std::path::absolute).transpose()?,
+            };
+            let analyzer = if in_process {
+                pipeline::Analyzer::in_process()
+            } else {
+                pipeline::Analyzer::child(std::env::current_exe()?, memory_mib << 20, 1)
+            };
+            let (outcome, usage) = analyzer
+                .delta(&request, std::time::Duration::from_secs(60))
+                .await;
+            let outcome = outcome.map_err(|e| anyhow::anyhow!("the reading stopped: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            println!(
+                "read in {} ms wall, {} ms CPU, peak memory {} KiB ({})",
+                usage.wall_ms,
+                usage.cpu_ms,
+                usage.peak_memory_bytes >> 10,
+                if in_process {
+                    "in process"
+                } else {
+                    "in a child"
+                }
+            );
+            match (&outcome, expect) {
+                (delta::Outcome::Read(_), None) => {}
+                (delta::Outcome::Refused(r), Some(code)) if r.code == code => {}
+                (_, expect) => anyhow::bail!(
+                    "the reading did not end as expected ({})",
+                    expect.map_or("a reading".into(), |c| format!("refused with {c}"))
+                ),
             }
         }
         Cmd::Witness(WitnessCmd::Keygen { out }) => {

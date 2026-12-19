@@ -165,6 +165,22 @@ pub(crate) enum Level {
     Param(u32),
 }
 
+/// The last part of a name, as the export writes it: a string or a number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum NamePart {
+    Anonymous,
+    Str(String),
+    Num(u64),
+}
+
+/// A definition's reducibility hints, as the export writes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Hints {
+    Opaque,
+    Abbrev,
+    Regular(u64),
+}
+
 /// One constant of the export.
 #[derive(Debug, Clone)]
 pub struct Const {
@@ -184,12 +200,19 @@ pub struct Const {
     pub is_unsafe: bool,
     /// The line of the export the constant is declared on.
     pub line: u64,
+    /// The names of `all`, for the kinds that have it (definitions, theorems, opaques, inductive
+    /// types and recursors), as the export lists them.
+    pub all: Vec<String>,
+    /// A definition's reducibility hints, when the export gives them.
+    pub hints: Option<Hints>,
 }
 
 /// A parsed, hashed export.
 pub struct Export {
     pub meta: Meta,
     names: Vec<String>,
+    /// Each name's prefix and last part, by name index: what a writer of the export needs.
+    name_parts: Vec<(u32, NamePart)>,
     levels: Vec<Level>,
     /// The distinct lists of universe arguments of the export's constants, as level indices.
     level_lists: Vec<Vec<u32>>,
@@ -341,6 +364,7 @@ impl Export {
         let mut total: u64 = 0;
         let mut p = Parser { line: 0 };
         let mut names: Vec<String> = vec![String::new()];
+        let mut name_parts: Vec<(u32, NamePart)> = vec![(0, NamePart::Anonymous)];
         let mut level_hash: Vec<Hash> = vec![zero_hash()];
         let mut levels: Vec<Level> = vec![Level::Zero];
         let mut level_lists: Vec<Vec<u32>> = Vec::new();
@@ -447,10 +471,12 @@ impl Export {
                             "the name part {part:?} has « or », which a delta export may not have"
                         ));
                     }
+                    name_parts.push((pre, NamePart::Str(part.to_string())));
                     join_name(&names[pre as usize], &escape_part(part))
                 } else if let Some(s) = obj.get("num") {
                     let pre = p.idx(&s["pre"], names.len(), "name prefix")?;
                     let k = p.u(&s["i"], "name number")?;
+                    name_parts.push((pre, NamePart::Num(k)));
                     join_name(&names[pre as usize], &k.to_string())
                 } else {
                     return p.err("a name entry is neither str nor num");
@@ -555,6 +581,17 @@ impl Export {
                     safety: String::new(),
                     is_unsafe: false,
                     line,
+                    all: match d.get("all").and_then(Value::as_array) {
+                        None => vec![],
+                        Some(all) => {
+                            let mut v = Vec::with_capacity(all.len());
+                            for a in all {
+                                v.push(names[p.idx(a, names.len(), "all")? as usize].clone());
+                            }
+                            v
+                        }
+                    },
+                    hints: None,
                 })
             };
             if let Some(d) = obj.get("axiom") {
@@ -569,6 +606,14 @@ impl Export {
                     return p.err("unknown definition safety");
                 }
                 c.is_unsafe = c.safety == "unsafe";
+                c.hints = match &d["hints"] {
+                    Value::String(h) if h == "opaque" => Some(Hints::Opaque),
+                    Value::String(h) if h == "abbrev" => Some(Hints::Abbrev),
+                    h => h["regular"].as_u64().map(Hints::Regular),
+                };
+                if delta && c.hints.is_none() {
+                    return p.err("a definition without reducibility hints");
+                }
                 new_consts.push(c);
             } else if let Some(d) = obj.get("thm") {
                 let mut c = mk(&p, d, Kind::Thm)?;
@@ -674,6 +719,7 @@ impl Export {
         let mut e = Export {
             meta,
             names,
+            name_parts,
             levels,
             level_lists,
             exprs,
@@ -703,6 +749,58 @@ impl Export {
 
     pub(crate) fn name_str(&self, n: u32) -> &str {
         &self.names[n as usize]
+    }
+
+    /// Name `n`'s prefix and last part.
+    pub(crate) fn name_part(&self, n: u32) -> &(u32, NamePart) {
+        &self.name_parts[n as usize]
+    }
+
+    /// The index of the name spelled `name`, when the export has it.
+    pub(crate) fn name_index(&self, name: &str) -> Option<u32> {
+        // Names are few next to expressions; a scan is enough for a writer's handful of lookups.
+        self.names.iter().position(|n| n == name).map(|i| i as u32)
+    }
+
+    /// The universe arguments of a `const` expression, by the index [`Expr::Const`] holds.
+    pub(crate) fn level_list(&self, ls: u32) -> &[u32] {
+        &self.level_lists[ls as usize]
+    }
+
+    /// Recursor rules and constructor links of constant `i`: `(constructor or type name, fields,
+    /// right-hand side)`; see [`Const`].
+    pub(crate) fn rules_of(&self, i: usize) -> &[(String, u64, u32)] {
+        &self.consts[i].rules
+    }
+
+    /// The numbers that make up the shape of an inductive type, a constructor or a recursor.
+    pub(crate) fn shape_of(&self, i: usize) -> &[u64] {
+        &self.consts[i].shape
+    }
+
+    /// The members of inductive block `b`, by constant index, in the order of the export.
+    pub(crate) fn block(&self, b: usize) -> &[usize] {
+        &self.blocks[b]
+    }
+
+    /// The deepest nesting of any expression of the export: a leaf counts 1, and every other
+    /// expression one more than its deepest part. Computed in one pass, since every part comes
+    /// before the expression that uses it.
+    pub fn max_depth(&self) -> u64 {
+        let mut depth: Vec<u64> = Vec::with_capacity(self.exprs.len());
+        let mut max = 0;
+        for e in &self.exprs {
+            let d = |x: &u32| depth[*x as usize];
+            let mine = 1 + match e {
+                Expr::App(a, b) | Expr::Binder { ty: a, body: b, .. } => d(a).max(d(b)),
+                Expr::Let(a, b, c) => d(a).max(d(b)).max(d(c)),
+                Expr::Proj(_, _, a) | Expr::MData(a) => d(a),
+                _ => 0,
+            };
+            depth.push(mine);
+            max = max.max(mine);
+        }
+        max
     }
 
     pub(crate) fn let_name(&self, e: u32) -> Option<u32> {
@@ -816,6 +914,12 @@ impl Export {
     /// list, or when the lists differ and a name in either is not [`plain_name`]: no renaming makes
     /// those the statement of a declaration with the parameters `to`.
     pub fn type_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        self.expr_hash_as(i, self.consts[i].ty, to)
+    }
+
+    /// The hash of expression `root`, a part of declaration `i`, with `i`'s universe parameters
+    /// renamed to `to` as [`Export::type_hash_as`] renames them.
+    fn expr_hash_as(&self, i: usize, root: u32, to: &[String]) -> Option<Hash> {
         let c = &self.consts[i];
         if c.level_params.len() != to.len() || named_twice(&c.level_params) || named_twice(to) {
             return None;
@@ -832,7 +936,7 @@ impl Export {
         let mut levels: HashMap<u32, Hash> = HashMap::new();
         let mut done: HashMap<u32, Hash> = HashMap::new();
         // Children before parents, without recursion: an untrusted export can nest deeply.
-        let mut stack = vec![(c.ty, false)];
+        let mut stack = vec![(root, false)];
         while let Some((e, ready)) = stack.pop() {
             if done.contains_key(&e) {
                 continue;
@@ -874,7 +978,7 @@ impl Export {
             };
             done.insert(e, hash);
         }
-        done.get(&c.ty).copied()
+        done.get(&root).copied()
     }
 
     /// The hash of level `l` with its parameters renamed by `rename`; `None` when it mentions a
@@ -917,6 +1021,24 @@ impl Export {
     pub fn statement_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
         let ty = self.type_hash_as(i, to)?;
         Some(self.statement_hash_of(to, ty, &self.a().type_refs[i]))
+    }
+
+    /// For a theorem `i` whose type is `Not t`: what `t` states with `i`'s universe parameters
+    /// renamed to `to`, as [`Export::statement_hash_as`] computes it for a type. `None` when the
+    /// type is not `Not` applied to one argument, or the renaming does not apply.
+    pub fn negated_statement_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        let Expr::App(f, t) = self.exprs[self.consts[i].ty as usize] else {
+            return None;
+        };
+        let Expr::Const(n, ls) = self.exprs[f as usize] else {
+            return None;
+        };
+        if self.names[n as usize] != "Not" || !self.level_lists[ls as usize].is_empty() {
+            return None;
+        }
+        let hash = self.expr_hash_as(i, t, to)?;
+        let refs = self.collect_refs(&[t], self.consts[i].block, i).ok()?;
+        Some(self.statement_hash_of(to, hash, &refs))
     }
 
     /// The lines of the declarations that rest on an axiom outside `permitted`, and how many
@@ -1693,7 +1815,7 @@ pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
 }
 
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
-fn escape_part(part: &str) -> String {
+pub(crate) fn escape_part(part: &str) -> String {
     if plain_name(part) {
         part.to_string()
     } else {
@@ -1717,7 +1839,7 @@ pub(crate) fn plain_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
-fn join_name(pre: &str, part: &str) -> String {
+pub(crate) fn join_name(pre: &str, part: &str) -> String {
     if pre.is_empty() {
         part.to_string()
     } else {

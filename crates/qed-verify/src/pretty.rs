@@ -59,20 +59,63 @@ pub struct Binder {
     pub kind: u8,
 }
 
+/// What a delta export's reader trusts about the constants outside it (ADR 0056, decision 3): the
+/// binder kinds of each constant's leading `∀`s, from the name table for a library constant and
+/// from the entry for a registry entry, and which of them are inductive types. The printer takes
+/// these, never the kinds the client's `extern` lines give.
+#[derive(Debug, Clone, Default)]
+pub struct Trusted {
+    /// Binder kinds by constant name, one digit each ([`crate::export::Export::binder_kinds`]).
+    pub binders: HashMap<String, String>,
+    /// The inductive types among the constants outside the export.
+    pub inductives: HashSet<String>,
+}
+
 /// The type of constant `i` of the export, as Lean would print it, with the declaration's own
 /// binders when they fit. `run` names the constants the run declared (its own modules' and its
 /// fetched packages'); an instance among them is never hidden behind notation.
 pub fn type_text(x: &Export, i: usize, own: Option<&[Binder]>, run: &HashSet<String>) -> String {
-    print_root(x, x.type_root(i), own, run)
+    print_root(x, x.type_root(i), own, run, None)
+}
+
+/// The type of constant `i` of a delta export, with the binder kinds of the constants outside it
+/// taken from `trusted`.
+pub fn type_text_trusted(x: &Export, i: usize, run: &HashSet<String>, trusted: &Trusted) -> String {
+    print_root(x, x.type_root(i), None, run, Some(trusted))
 }
 
 /// The value of definition `i`, for a statement that is a `def … : Prop`: what a proof of it
 /// proves.
 pub fn value_text(x: &Export, i: usize, run: &HashSet<String>) -> Option<String> {
-    Some(print_root(x, x.value_root(i)?, None, run))
+    value_text_with(x, i, run, None)
 }
 
-fn print_root(x: &Export, root: u32, own: Option<&[Binder]>, run: &HashSet<String>) -> String {
+/// The value of constant `i` of a delta export, with binder kinds from `trusted`.
+pub fn value_text_trusted(
+    x: &Export,
+    i: usize,
+    run: &HashSet<String>,
+    trusted: &Trusted,
+) -> Option<String> {
+    value_text_with(x, i, run, Some(trusted))
+}
+
+fn value_text_with(
+    x: &Export,
+    i: usize,
+    run: &HashSet<String>,
+    trusted: Option<&Trusted>,
+) -> Option<String> {
+    Some(print_root(x, x.value_root(i)?, None, run, trusted))
+}
+
+fn print_root(
+    x: &Export,
+    root: u32,
+    own: Option<&[Binder]>,
+    run: &HashSet<String>,
+    trusted: Option<&Trusted>,
+) -> String {
     let mut p = Printer {
         x,
         used: 0,
@@ -81,6 +124,7 @@ fn print_root(x: &Export, root: u32, own: Option<&[Binder]>, run: &HashSet<Strin
         own: None,
         run,
         mentions: HashMap::new(),
+        trusted,
     };
     if let Some(b) = own
         && p.count(root) == b.len()
@@ -120,6 +164,8 @@ struct Printer<'a> {
     run: &'a HashSet<String>,
     /// Whether an expression mentions a constant of `run`, by expression index.
     mentions: HashMap<u32, bool>,
+    /// For a delta export: binder kinds and inductive types of the constants outside it.
+    trusted: Option<&'a Trusted>,
 }
 
 /// A bound variable: its display name and its binder's type.
@@ -637,7 +683,8 @@ impl Printer<'_> {
         let Some(n) = self.x.index_of(head) else {
             return false;
         };
-        let binders = self.binders_of(self.x.type_root(n), args.len());
+        let mut binders = self.binders_of(self.x.type_root(n), args.len());
+        self.trust_kinds(head, &mut binders);
         let on_run_type = args
             .iter()
             .zip(&binders)
@@ -660,7 +707,9 @@ impl Printer<'_> {
         let (h, _) = self.spine(a);
         match self.head_const(h) {
             Some(n) => {
-                self.run.contains(n) && self.x.find(n).is_some_and(|c| c.kind == Kind::Inductive)
+                self.run.contains(n)
+                    && (self.x.find(n).is_some_and(|c| c.kind == Kind::Inductive)
+                        || self.trusted.is_some_and(|t| t.inductives.contains(n)))
             }
             None => false,
         }
@@ -771,13 +820,29 @@ impl Printer<'_> {
     /// The binder kinds of the first `n` arguments of constant `name`, from its type in the export.
     /// Arguments past the type's leading binders are shown.
     fn binder_infos(&self, name: u32, n: usize) -> Vec<u8> {
-        match self.x.const_type_by_name(self.x.name_str(name)) {
-            Some(t) => self
-                .binders_of(t, n)
-                .into_iter()
-                .map(|(bi, _)| bi)
-                .collect(),
+        let head = self.x.name_str(name);
+        match self.x.const_type_by_name(head) {
+            Some(t) => {
+                let mut binders = self.binders_of(t, n);
+                self.trust_kinds(head, &mut binders);
+                binders.into_iter().map(|(bi, _)| bi).collect()
+            }
             None => vec![0; n],
+        }
+    }
+
+    /// For a delta export, replace the binder kinds of `head`, a constant outside it, by the
+    /// trusted ones. Past the trusted leading `∀`s an argument is shown, as past the export's.
+    fn trust_kinds(&self, head: &str, binders: &mut [(u8, Option<u32>)]) {
+        let Some(kinds) = self.trusted.and_then(|t| t.binders.get(head)) else {
+            return;
+        };
+        let kinds = kinds.as_bytes();
+        for (k, b) in binders.iter_mut().enumerate() {
+            b.0 = match kinds.get(k) {
+                Some(d @ b'0'..=b'3') => d - b'0',
+                _ => 0,
+            };
         }
     }
 

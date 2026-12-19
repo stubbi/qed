@@ -13,6 +13,10 @@ on:
       - deploy/lean/**
       - crates/qed-verify/src/export.rs
       - crates/qed-verify/src/name_table.rs
+      - crates/qed-verify/src/delta.rs
+      - crates/qed-verify/src/canonical.rs
+      - crates/qed-verify/src/pretty.rs
+      - crates/qed-verify/src/pipeline/analyze.rs
       - crates/qed-verify/src/main.rs
       - scripts/export-delta-check.sh
   workflow_dispatch:

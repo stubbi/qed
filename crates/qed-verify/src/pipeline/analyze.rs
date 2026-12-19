@@ -32,6 +32,7 @@ use super::{
     read_export, record_pair_verdict, restrict, signal_name,
 };
 use crate::analysis::{self, Finding, PairVerdict};
+use crate::delta::{self, DeltaRequest, InMemoryRegistry};
 use crate::env::Reference;
 use crate::export::{Export, Limits};
 use crate::spec::PairStyle;
@@ -111,7 +112,7 @@ impl Analyzer {
         };
         match child.ask(Ask::Pair(request), timeout).await {
             Ok((Answer::Pair(report), usage)) => (*report, usage),
-            Ok((Answer::Restrict(_), usage)) => (
+            Ok((Answer::Restrict(_) | Answer::Delta(_), usage)) => (
                 PairReport::fault("the analysis answered another request".into()),
                 usage,
             ),
@@ -130,15 +131,40 @@ impl Analyzer {
         };
         match child.ask(Ask::Restrict(request), timeout).await {
             Ok((Answer::Restrict(checked), _)) => checked,
-            Ok((Answer::Pair(_), _)) => Err("the analysis answered another request".into()),
+            Ok((Answer::Pair(_) | Answer::Delta(_), _)) => {
+                Err("the analysis answered another request".into())
+            }
             Err((reason, _)) => Err(reason),
+        }
+    }
+
+    /// The reading of a submitted delta export (ADR 0056, Work 3), and what it used. In a child
+    /// the reader also holds itself to [`delta::CPU_SECONDS`] of CPU; a child that reaches its
+    /// memory or CPU, or does not finish in `timeout`, gives no reading and `Err` says why. The
+    /// request carries the registry modules of the submission's closure.
+    pub async fn delta(
+        &self,
+        request: &DeltaRequest,
+        timeout: Duration,
+    ) -> (Result<delta::Outcome, String>, Usage) {
+        let Some(child) = &self.child else {
+            let (out, usage) = in_process(|_| {
+                delta::read(request, &InMemoryRegistry::new(request.registry.clone()))
+            })
+            .await;
+            return (Ok(out), usage);
+        };
+        match child.ask(Ask::Delta(request), timeout).await {
+            Ok((Answer::Delta(outcome), usage)) => (Ok(*outcome), usage),
+            Ok((_, usage)) => (Err("the analysis answered another request".into()), usage),
+            Err((reason, usage)) => (Err(reason), usage),
         }
     }
 }
 
 /// What a trusted step used, for its record. A child reports its own CPU time and peak memory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Usage {
+pub struct Usage {
     pub wall_ms: u64,
     pub cpu_ms: u64,
     pub peak_memory_bytes: u64,
@@ -382,6 +408,7 @@ struct Envelope<'a> {
 enum Ask<'a> {
     Pair(&'a PairRequest<'a>),
     Restrict(&'a RestrictRequest),
+    Delta(&'a DeltaRequest),
 }
 
 /// A request as the child reads it: the schema first, so that a request of another schema is
@@ -398,6 +425,7 @@ struct Received {
 enum Asked {
     Pair(Box<PairRequest<'static>>),
     Restrict(RestrictRequest),
+    Delta(Box<DeltaRequest>),
 }
 
 /// A child's reply.
@@ -413,6 +441,7 @@ struct Reply {
 enum Answer {
     Pair(Box<PairReport>),
     Restrict(Result<Checked, String>),
+    Delta(Box<delta::Outcome>),
 }
 
 impl Child {
@@ -629,7 +658,14 @@ async fn read_tail(mut r: impl AsyncRead + Unpin, keep: usize) -> std::io::Resul
 /// aborts; the parent records each as a fault with the end of standard error.
 pub fn child_main() -> ! {
     let input = std::io::stdin().lock();
-    let code = match answer_one(input, std::io::stdout().lock(), limit_self) {
+    let limit = |memory: u64, cpu: Option<u64>| {
+        limit_self(memory)?;
+        match cpu {
+            Some(seconds) => limit_cpu(seconds),
+            None => Ok(()),
+        }
+    };
+    let code = match answer_one(input, std::io::stdout().lock(), limit) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("qed analyze: {e:#}");
@@ -639,12 +675,27 @@ pub fn child_main() -> ! {
     std::process::exit(code)
 }
 
-/// Read one request from `input`, hold this process to the address space it names with `limit`,
-/// and write the answer to `output`.
+/// Hold this process to `seconds` of CPU: the kernel sends SIGXCPU when it has used them, and
+/// SIGKILL a second later.
+fn limit_cpu(seconds: u64) -> std::io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: seconds as libc::rlim_t,
+        rlim_max: (seconds + 1) as libc::rlim_t,
+    };
+    // SAFETY: setrlimit reads only the `rlimit` value on this stack frame.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CPU, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read one request from `input`, hold this process to the address space it names with `limit`
+/// (and, for a delta export's reading, to [`delta::CPU_SECONDS`] of CPU), and write the answer to
+/// `output`.
 fn answer_one(
     input: impl Read,
     mut output: impl Write,
-    limit: impl FnOnce(u64) -> std::io::Result<()>,
+    limit: impl FnOnce(u64, Option<u64>) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     let received: Received = serde_json::from_reader(std::io::BufReader::new(input))?;
     anyhow::ensure!(
@@ -655,15 +706,20 @@ fn answer_one(
     let address_space = received
         .address_space
         .ok_or_else(|| anyhow::anyhow!("the request names no address space"))?;
-    limit(address_space)
-        .map_err(|e| anyhow::anyhow!("the analysis could not limit its memory: {e}"))?;
     let asked: Asked = serde_json::from_value(received.ask)?;
+    let cpu = matches!(asked, Asked::Delta(_)).then_some(delta::CPU_SECONDS);
+    limit(address_space, cpu)
+        .map_err(|e| anyhow::anyhow!("the analysis could not limit its memory: {e}"))?;
     // The child holds only its own memory, so its parse waits for no other run.
     let turn = ExportReads::own_process();
     let started = Instant::now();
     let answer = match asked {
         Asked::Pair(request) => Answer::Pair(Box::new(pair(&request, &turn))),
         Asked::Restrict(request) => Answer::Restrict(request.run(&turn)),
+        Asked::Delta(request) => Answer::Delta(Box::new(delta::read(
+            &request,
+            &InMemoryRegistry::new(request.registry.clone()),
+        ))),
     };
     let usage = Usage {
         wall_ms: ms(started.elapsed()),
@@ -751,7 +807,7 @@ mod tests {
         let err = answer_one(
             &br#"{"schema":"qed.analysis/v0","ask":{"kind":"restrict","request":{}}}"#[..],
             &mut out,
-            |_| panic!("a request of another schema set a limit"),
+            |_, _| panic!("a request of another schema set a limit"),
         )
         .unwrap_err();
         assert!(err.to_string().contains("qed.analysis/v0"), "{err}");
@@ -773,7 +829,11 @@ mod tests {
         answer_one(
             request(r#""address_space":268435456,"#).as_bytes(),
             &mut out,
-            |m| {
+            |m, cpu| {
+                assert_eq!(
+                    cpu, None,
+                    "a restrict request is not held to the reader's CPU"
+                );
                 limited = Some(m);
                 Ok(())
             },
@@ -782,11 +842,52 @@ mod tests {
         assert_eq!(limited, Some(256 << 20));
         let reply: Reply = serde_json::from_slice(&out).unwrap();
         assert!(matches!(reply.answer, Answer::Restrict(Err(_))));
-        let err = answer_one(request("").as_bytes(), Vec::new(), |_| {
+        let err = answer_one(request("").as_bytes(), Vec::new(), |_, _| {
             panic!("a request without an address space set a limit")
         })
         .unwrap_err();
         assert!(err.to_string().contains("no address space"), "{err}");
+    }
+
+    /// A delta export's reading holds the child to the reader's CPU as well as its memory, and
+    /// answers with the reader's outcome.
+    #[test]
+    fn a_delta_reading_is_held_to_the_readers_cpu() {
+        let req = DeltaRequest {
+            export: "/nonexistent/export.ndjson".into(),
+            table: "/nonexistent/table".into(),
+            image: "img".into(),
+            environment: "env".into(),
+            lean_version: "4.33.1".into(),
+            lean_githash: "abc".into(),
+            registry_imports: BTreeMap::new(),
+            registry: vec![],
+            statements: vec![],
+            target: None,
+            canonical_out: None,
+        };
+        let body = serde_json::to_vec(&Envelope {
+            schema: SCHEMA,
+            address_space: 1 << 30,
+            ask: Ask::Delta(&req),
+        })
+        .unwrap();
+        let mut cpu = None;
+        let mut out = Vec::new();
+        answer_one(&body[..], &mut out, |_, c| {
+            cpu = Some(c);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cpu, Some(Some(delta::CPU_SECONDS)));
+        let reply: Reply = serde_json::from_slice(&out).unwrap();
+        let Answer::Delta(outcome) = reply.answer else {
+            panic!("not a delta answer");
+        };
+        assert!(
+            matches!(*outcome, delta::Outcome::Fault { .. }),
+            "{outcome:?}"
+        );
     }
 
     /// A child that runs out of memory says so, with the limit, in the step's reason.
