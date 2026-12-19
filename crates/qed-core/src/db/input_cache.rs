@@ -204,23 +204,36 @@ pub async fn supersede(
         return Ok(0);
     }
     // A draft answered from the cache has no verify job (`reused_from`); one with a job runs or
-    // ran on its own already.
-    let queued = sqlx::query(
-        "with drafts as (
-             select h.candidate_id from input_cache_hits h
-             where h.verification_id = any($1)
-               and not exists (select 1 from jobs j
-                               where j.idempotency_key = 'verify:' || h.candidate_id || ':native')),
-         runs as (
-             insert into jobs (kind, payload, idempotency_key, cost_class)
-             select 'verify', jsonb_build_object('candidate', candidate_id, 'via', 'native'),
-                    'verify:' || candidate_id || ':native', 'S'
-             from drafts
-             on conflict (idempotency_key) where idempotency_key is not null do nothing)
-         update candidates set state = 'queued', reason = null, updated_at = now()
-         where id in (select candidate_id from drafts)",
+    // ran on its own already. The drafts are locked before their jobs are written, in the order
+    // `native` queues a draft's own run (`native::run_again`, a fresh upload), so this and a
+    // fresh request at the same moment wait for each other one way only, never both ways.
+    let drafts: Vec<Uuid> = sqlx::query_scalar(
+        "select c.id from input_cache_hits h join candidates c on c.id = h.candidate_id
+         where h.verification_id = any($1)
+           and not exists (select 1 from jobs j
+                           where j.idempotency_key = 'verify:' || h.candidate_id || ':native')
+         order by c.id
+         for update of c",
     )
     .bind(&removed)
+    .fetch_all(&mut **tx)
+    .await?;
+    if drafts.is_empty() {
+        return Ok(0);
+    }
+    // A draft whose own run a fresh request queued while this waited keeps that run.
+    let queued = sqlx::query(
+        "with runs as (
+             insert into jobs (kind, payload, idempotency_key, cost_class)
+             select 'verify', jsonb_build_object('candidate', d.id, 'via', 'native'),
+                    'verify:' || d.id || ':native', 'S'
+             from unnest($1::uuid[]) as d(id)
+             on conflict (idempotency_key) where idempotency_key is not null do nothing
+             returning (payload->>'candidate')::uuid as id)
+         update candidates set state = 'queued', reason = null, updated_at = now()
+         where id in (select id from runs)",
+    )
+    .bind(&drafts)
     .execute(&mut **tx)
     .await?
     .rows_affected();

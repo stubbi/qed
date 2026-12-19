@@ -174,8 +174,8 @@ pub async fn enqueue_with(
     draft_at(pool, owner, project, revision, None, &json!({}), reuse).await
 }
 
-/// [`enqueue_with`], never answered from the cache, at the interactive `priority` the caller chose, with `extra` in the payload of the
-/// draft's verify jobs. A course check chooses by its learner's share, not the course's, which
+/// [`enqueue_with`] at the interactive `priority` the caller chose, with `extra` in the payload of
+/// the draft's verify jobs. A course check chooses by its learner's share, not the course's, which
 /// owns every course draft, and asks for what the course's rules follow (`learn::submit`). Never
 /// answered from the cache: `learn::submit` shares course drafts itself.
 ///
@@ -266,8 +266,13 @@ async fn draft_at(
             Some(p) => p,
             None => owner_priority(&mut tx, owner.id).await?,
         };
-        // A fresh request for a draft the cache answered gives it a run of its own.
+        // A fresh request for a draft the cache answered gives it a run of its own. The draft is
+        // locked before its job is queued ([`queue`]).
         if reuse == Reuse::Never && input_cache::reused_from(&mut tx, id).await?.is_some() {
+            sqlx::query("select 1 from candidates where id = $1 for update")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             queue(&mut tx, id, priority, extra).await?;
         }
         sqlx::query(
@@ -356,7 +361,9 @@ pub async fn run_again(pool: &PgPool, owner: &Account, id: Uuid) -> Result<bool,
 }
 
 /// Queue the verify job of draft `id`, the first or, for a draft answered from the cache, its
-/// own run.
+/// own run. The caller holds the draft's row: it made the draft, or locked it first, as
+/// `input_cache::supersede` does before it queues the run of a draft whose answer it removed. So
+/// two that queue the same draft at once wait for each other one way only, never both ways.
 async fn queue(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,

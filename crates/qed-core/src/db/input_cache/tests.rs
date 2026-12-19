@@ -508,6 +508,81 @@ async fn a_superseded_verdict_runs_the_drafts_it_answered() {
     assert_eq!(later.reused_from.map(|r| r.verification_id), Some(second));
 }
 
+/// A fresh request and a supersession queue the same answered draft at once. Both take the draft
+/// before its job, so the supersession waits for the request and then leaves the run it queued;
+/// neither waits for the other both ways.
+#[tokio::test]
+async fn a_supersession_waits_for_a_fresh_request_of_the_same_draft() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = account(&pool, "alice").await;
+    let p = worker(&pool, "w1", "v1").await;
+    let proof = revision("theorem proof : True := trivial");
+    let k = key_of(&p, &proof);
+    let source = push(&pool, &alice, "research", &proof).await.id;
+    verdict(&pool, source, "pass", Some(&k)).await;
+    let answered = push(&pool, &alice, "teaching", &proof).await;
+    assert!(answered.reused_from.is_some());
+
+    // The request holds the draft (`native::run_again`, or a fresh upload) ...
+    let mut fresh = pool.begin().await.unwrap();
+    sqlx::query("select 1 from candidates where id = $1 for update")
+        .bind(answered.id)
+        .execute(&mut *fresh)
+        .await
+        .unwrap();
+    // ... when a sweep of the source passes again, and waits for it.
+    let sweep = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let queued = supersede(&mut tx, source).await.unwrap();
+            tx.commit().await.unwrap();
+            queued
+        }
+    });
+    for _ in 0..100 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity
+                            where wait_event_type = 'Lock'
+                              and query like '%from input_cache_hits h join candidates c%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The request queues the draft's run, as `native::queue` does, and ends.
+    sqlx::query(
+        "insert into jobs (kind, payload, idempotency_key, cost_class) values ('verify', $1, $2, 'S')",
+    )
+    .bind(json!({"candidate": answered.id, "via": "native"}))
+    .bind(format!("verify:{}:native", answered.id))
+    .execute(&mut *fresh)
+    .await
+    .unwrap();
+    sqlx::query("update candidates set state = 'queued' where id = $1")
+        .bind(answered.id)
+        .execute(&mut *fresh)
+        .await
+        .unwrap();
+    fresh.commit().await.unwrap();
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), sweep)
+        .await
+        .expect("the sweep goes on once the request ends")
+        .unwrap();
+    assert_eq!(queued, 0, "the draft keeps the run the request queued");
+    assert_eq!(jobs_of(&pool, answered.id).await, 1);
+    let answered = native::draft(&pool, alice.id, answered.id).await.unwrap();
+    assert_eq!(answered.state, "queued");
+    assert!(answered.reused_from.is_none());
+}
+
 /// A published draft's later runs stay public: its release shows the draft's latest verdict, so
 /// anyone may be answered from it, as from the verification it published.
 #[tokio::test]
