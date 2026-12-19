@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
+use qed_core::db::jobs;
 use qed_verify::telemetry::AdoptedFrom;
+use uuid::Uuid;
 
 use super::*;
 
@@ -619,4 +621,170 @@ async fn a_journaled_attempt_is_read_by_the_worker_that_counts_it() {
             assert_eq!(step_jobs(&setup).len(), 2, "{format}: a Job of its own");
         }
     }
+}
+
+/// A step that ends at once and writes nothing.
+fn ends_at_once(_: &Path) -> i32 {
+    0
+}
+
+/// A worker on `setup`'s cluster and `pool`, as `QED_EXECUTOR=kube` makes it: its executor keeps
+/// step Jobs, journals them in `pool`, and adopts them for `QED_ADOPT_SECS` (1,800 by default).
+fn app_on(setup: &Setup, pool: &sqlx::PgPool, worker: &str) -> Arc<crate::app::App> {
+    let root = setup._root.path();
+    let mut settings = spec::test_settings(&root.join("work"));
+    settings.max_output_bytes = 1 << 20;
+    settings.chunk_bytes = 1 << 16;
+    let k = Arc::new(
+        KubeExecutor::with(setup.cluster.clone(), setup.staging.clone(), settings)
+            .unwrap()
+            .with_journal(Arc::new(crate::kube::PgJournal(pool.clone())), 1800),
+    );
+    let mut app = crate::testing::app(pool, root, k.clone(), Some(k), "M=1");
+    app.config.worker_id = worker.into();
+    Arc::new(app)
+}
+
+/// A run of a verify job as it was recorded: its state, how often it was taken up, and its
+/// verification's result and reason.
+type Recorded = (String, i32, Option<String>, Option<String>);
+
+/// What a verify job's runs recorded, with paths and run ids as `ROOT` and `RUN`.
+async fn recorded(pool: &sqlx::PgPool, setup: &Setup, job: Uuid) -> Vec<Recorded> {
+    let rows: Vec<(Uuid, Recorded)> =
+        sqlx::query_as::<_, (Uuid, String, i32, Option<String>, Option<String>)>(
+            "select r.id, r.state, r.resumes, v.result, v.reason
+         from runs r left join verifications v on v.id = r.verification_id
+         where r.job_id = $1 order by r.created_at",
+        )
+        .bind(job)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(run, state, resumes, result, reason)| (run, (state, resumes, result, reason)))
+        .collect();
+    let root = setup._root.path().display().to_string();
+    rows.into_iter()
+        .map(|(run, (state, resumes, result, reason))| {
+            let reason = reason.map(|r| r.replace(&root, "ROOT").replace(&run.to_string(), "RUN"));
+            (state, resumes, result, reason)
+        })
+        .collect()
+}
+
+async fn job_state(pool: &sqlx::PgPool, job: Uuid) -> (String, i32, Option<Uuid>) {
+    sqlx::query_as("select state, attempts, resume_run from jobs where id = $1")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The verify path end to end, against a real Postgres. A worker runs a pair, and while the
+/// cluster runs its first step the worker stops: it puts its job back (`app::release_held`, as on
+/// SIGTERM) and exits. The run is suspended and its job queued with it, its attempt unused. The
+/// next worker claims the job first, takes the run up, adopts the step Job that still runs, and
+/// follows it. The run is recorded once, under its own id, with the verdict and the step Jobs a
+/// fresh run of the pair has.
+#[tokio::test]
+async fn a_verify_job_whose_worker_stops_is_recorded_by_the_next_one() {
+    let Some(fresh_pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let pool = crate::testing::pool().await.unwrap();
+    let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+
+    // A fresh run of the pair, for what the run taken up must equal.
+    let plain = setup_simulated(ends_at_once);
+    let fresh_app = app_on(&plain, &fresh_pool, "w");
+    let (_, fresh_job) = crate::testing::pair(&fresh_pool, "pair").await;
+    let job = jobs::claim(&fresh_pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::verify::run(&fresh_app, &job).await.unwrap();
+    let fresh = recorded(&fresh_pool, &plain, fresh_job).await;
+    assert_eq!(fresh.len(), 1, "{fresh:?}");
+    assert_eq!(fresh[0].0, "finished", "{fresh:?}");
+    let fresh_steps = step_jobs(&plain).len();
+    assert!(fresh_steps > 0);
+
+    // The first worker runs it, until the cluster runs its first step.
+    let setup = setup_simulated(ends_at_once);
+    setup.cluster.held.send_replace(vec![String::new()]);
+    let first = app_on(&setup, &pool, "w");
+    let (_, id) = crate::testing::pair(&pool, "pair").await;
+    let job = jobs::claim(&pool, "w", &kinds, &classes, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let running_run = {
+        let first = first.clone();
+        tokio::spawn(async move { crate::verify::run(&first, &job).await })
+    };
+    running(&setup, 1).await;
+    // It stops: its job goes back with its run suspended, and the process exits.
+    assert_eq!(
+        crate::app::release_held(&first, "stopped").await.unwrap(),
+        1
+    );
+    running_run.abort();
+    let _ = running_run.await;
+    let (state, attempts, suspended) = job_state(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("queued", 0));
+    let suspended = suspended.expect("the job takes its run up");
+    assert_eq!(
+        recorded(&pool, &setup, id).await,
+        [("suspended".to_string(), 0, None, None)]
+    );
+    assert_eq!(step_jobs(&setup).len(), 1);
+    // The next worker's pod starts with an empty work root.
+    let _ = std::fs::remove_dir_all(
+        setup
+            .dir
+            .parent()
+            .unwrap()
+            .join(format!("qed-run-{suspended}")),
+    );
+
+    // The next worker claims the job first and takes its run up with the step Job left.
+    let next = app_on(&setup, &pool, "w2");
+    let job = jobs::claim_within(&pool, "w2", &kinds, &classes, 60, Some(3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((job.id, job.resume_run), (id, Some(suspended)));
+    setup.cluster.held.send_replace(vec![]);
+    crate::verify::run(&next, &job).await.unwrap();
+
+    let taken_up = recorded(&pool, &setup, id).await;
+    assert_eq!(taken_up.len(), 1, "one run: {taken_up:?}");
+    assert_eq!(
+        (taken_up[0].0.as_str(), taken_up[0].1),
+        ("finished", 1),
+        "{taken_up:?}"
+    );
+    assert_eq!(
+        (&taken_up[0].2, &taken_up[0].3),
+        (&fresh[0].2, &fresh[0].3),
+        "the verdict of a fresh run"
+    );
+    assert_eq!(
+        step_jobs(&setup).len(),
+        fresh_steps,
+        "the step Job left was followed, not made again"
+    );
+    assert_eq!(
+        (job_state(&pool, id).await.0, job_state(&pool, id).await.1),
+        (
+            job_state(&fresh_pool, fresh_job).await.0,
+            job_state(&fresh_pool, fresh_job).await.1
+        )
+    );
+    assert!(
+        setup.cluster.kept.lock().unwrap().is_empty(),
+        "no step Job is left"
+    );
 }

@@ -262,7 +262,8 @@ pub async fn claim_elastic(
 }
 
 /// A job of `kinds` in `band` within the `reserved` classes, else, when `borrow`, a small
-/// verification in an idle slot.
+/// verification in an idle slot; asked for at `asked` ([`super::Job::claimed`]).
+#[allow(clippy::too_many_arguments)]
 async fn take_or_borrow(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     worker: &str,
