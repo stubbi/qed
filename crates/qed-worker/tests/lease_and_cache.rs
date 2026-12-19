@@ -961,7 +961,13 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         )
         .await
         .unwrap(),
-        0,
-        "its latest run names the basis"
+        1,
+        "the second candidate, whose job this test took away, and not the public one"
     );
+    assert_eq!(
+        queued(public).await,
+        0,
+        "its latest run names the basis, so SQL leaves it out"
+    );
+    assert_eq!(queued(second).await, 1);
 }
