@@ -53,12 +53,19 @@ second claimant of the name seldom exists. When it does, the project that arrive
 Renaming a handle does not recompute addresses. A published address stays what it was. The old
 name still resolves to the project, and the page's canonical URL is the stored address.
 
+A change to a project's `repo_key`, `repo_url`, slug or owner recomputes its address, and the old
+address then answers 404 with no redirect, because QED keeps no record of former addresses.
+
 ### Resolution
 
 - A path resolves to the longest project address that is a prefix of it. The rest is the
   declaration name.
 - A directory project wins over a theorem of the same name. Such a theorem is reachable through
   its `p/{slug}` address and the API.
+- A profile's own files win over a repository of the same name: `/{owner}/avatar/{file}`,
+  `/{owner}/feed.xml`, `/{owner}/cite.bib` and `/{owner}/cite.json` are served before a project
+  address is resolved. A repository named `feed.xml`, `cite.bib` or `cite.json` has no page at
+  its address, and a theorem of a repository named `avatar` has none at `/{owner}/avatar/{Decl}`.
 - Case folding applies to the owner and repository segments only. A request in upper case
   answers 308 to lower case. A declaration name keeps its case.
 - `-` is not a Lean identifier. A project whose path has a `-` segment gets `p/{slug}`, so that
